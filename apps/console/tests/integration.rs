@@ -1300,7 +1300,7 @@ POST /console/api/user/autorag/rag-a/delete | 403 | {}
         .run_cases(
             r#"
 POST /console/api/admin/branches | 200 | {"branch_id":"admin/r1","scope":{"kind":"namespace","target":"global"}}
-POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fast_forward"}
+POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fail_on_conflict","merge_id":"admin-r1-merge"} | {"merge_id":"admin-r1-merge","strategy":"fail_on_conflict","applied":0,"skipped":0,"conflicts":[]}
 POST /console/api/admin/branches/delete | 200 | {"branch_id":"admin/r1"}
 POST /console/api/admin/projections/create | 200 | {"projection_id":"proj-admin","export_path":"/admin/s","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
 POST /console/api/admin/projections/proj-admin/delete | 200 | {}
