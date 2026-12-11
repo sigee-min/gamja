@@ -4,8 +4,8 @@
 use contracts::{
     ObjectService,
     branch::{
-        ApplyReport, BranchMergeApplier, MemberService, MergeCtx, TableMergePort, TypedChange,
-        TypedChangePayload,
+        ApplyOutcome, ApplyReport, BranchMergeApplier, MemberService, MergeCtx, MergeStrategy,
+        TableMergePort, TypedChange, TypedChangePayload,
     },
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, PreparedReceipt, Result};
@@ -34,7 +34,7 @@ impl BranchMergeApplier for TableMergeApplier {
         MemberService::Table
     }
 
-    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyReport> {
+    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome> {
         let [change] = batch else {
             return Err(Error::InvalidArgument(
                 "table merge requires one ordered mutation".into(),
@@ -88,49 +88,84 @@ impl BranchMergeApplier for S3MergeApplier {
         MemberService::S3
     }
 
-    fn apply(&self, batch: &[TypedChange], _ctx: &MergeCtx) -> Result<ApplyReport> {
-        let mut applied = 0u64;
-        for change in batch {
-            let TypedChangePayload::S3Object {
-                dataset_id,
-                bucket: _,
-                key,
-                receipt,
-                application_metadata,
-            } = &change.payload
-            else {
-                return Err(Error::InvalidArgument(
-                    "S3MergeApplier received non-S3 TypedChangePayload".into(),
-                ));
-            };
-            match receipt {
-                Some(rcpt) => {
-                    let blob = (self.blob_resolver)(*dataset_id)?;
-                    let mut reader = ReceiptChunkReader::new(blob, rcpt.clone());
-                    self.objects.put_object(
+    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome> {
+        let [change] = batch else {
+            return Err(Error::InvalidArgument(
+                "S3 merge requires one ordered mutation".into(),
+            ));
+        };
+        let TypedChangePayload::S3Object {
+            dataset_id,
+            key,
+            receipt,
+            application_metadata,
+            main_version,
+            ..
+        } = &change.payload
+        else {
+            return Err(Error::InvalidArgument(
+                "S3MergeApplier received non-S3 TypedChangePayload".into(),
+            ));
+        };
+        let condition = match ctx.strategy {
+            MergeStrategy::PreferBranch => ObjectCondition::Any,
+            _ => main_version.map_or(ObjectCondition::Missing, ObjectCondition::Version),
+        };
+        let result = match receipt {
+            Some(rcpt) => {
+                let blob = (self.blob_resolver)(*dataset_id)?;
+                let mut reader = ReceiptChunkReader::new(blob, rcpt.clone());
+                self.objects
+                    .put_object(
                         *dataset_id,
                         key,
                         &mut reader,
-                        ObjectCondition::Any,
+                        condition,
                         application_metadata,
-                    )?;
-                }
-                None => {
-                    match self
-                        .objects
-                        .delete_object(*dataset_id, key, ObjectCondition::Any)
-                    {
-                        Ok(()) | Err(Error::NotFound) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
+                    )
+                    .map(|_| ())
             }
-            applied = applied.saturating_add(1);
+            None => self.objects.delete_object(*dataset_id, key, condition),
+        };
+        match result {
+            Ok(()) => {}
+            Err(Error::NotFound) if receipt.is_none() && condition == ObjectCondition::Any => {}
+            Err(err @ (Error::Conflict(_) | Error::NotFound))
+                if condition != ObjectCondition::Any =>
+            {
+                let main = head_main_object(self.objects.as_ref(), *dataset_id, key)?;
+                if main.as_ref().map(|info| info.version) == *main_version {
+                    return Err(err);
+                }
+                return Ok(match ctx.strategy {
+                    MergeStrategy::PreferMain => ApplyOutcome::Advanced(ApplyReport {
+                        applied: 0,
+                        skipped: 1,
+                    }),
+                    _ => ApplyOutcome::Conflict {
+                        main_etag: main.as_ref().map(object_info_etag),
+                        main_version: main.map(|info| info.version),
+                    },
+                });
+            }
+            Err(err) => return Err(err),
         }
-        Ok(ApplyReport {
-            applied,
+        Ok(ApplyOutcome::Advanced(ApplyReport {
+            applied: 1,
             skipped: 0,
-        })
+        }))
+    }
+}
+
+pub(super) fn head_main_object(
+    objects: &dyn ObjectService,
+    dataset: DatasetId,
+    key: &str,
+) -> Result<Option<ObjectInfo>> {
+    match objects.head_object(dataset, key) {
+        Ok(info) => Ok(Some(info)),
+        Err(Error::NotFound) => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -139,11 +174,6 @@ pub(crate) fn object_info_etag(info: &ObjectInfo) -> String {
     info.content_hash
         .map(|h| model::hex::encode(&h.0))
         .unwrap_or_else(|| model::hex::encode(&info.version.0))
-}
-
-/// Compute the canonical version identifier string for an [`ObjectInfo`].
-pub(crate) fn object_info_version_id(info: &ObjectInfo) -> String {
-    model::hex::encode(&info.version.0)
 }
 
 /// Bounded-memory streaming [`Read`] adapter reading 64 KiB chunks from a [`PreparedReceipt`].

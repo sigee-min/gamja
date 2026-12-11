@@ -23,8 +23,9 @@ use contracts::{
     replication::ReplicaGroupId,
     table::{
         AttributeValue, CdcEventKind, GetItemReq, Item, KeyCondition, KeyScalar, PartitionId,
-        PollCdcReq, PutItemReq, QueryReq, ReturnValues, StreamConsumerPort, TableBranchContext,
-        TableId, TableKey, TablePort, TableSchema, VectorQueryReq, VectorSearchPort,
+        PollCdcReq, PutItemReq, QueryReq, ReturnValues, StreamConsumerPort, StreamSpecification,
+        StreamViewType, TableBranchContext, TableId, TableKey, TablePort, TableSchema, TableSpec,
+        VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::{
@@ -65,6 +66,16 @@ fn table_schema_with_gsi_and_vec(id: u64, name: &str) -> TableSchema {
             "created_at_ms": 1700000000000
         }}"#
     ))
+}
+
+fn table_spec_with_stream(name: &str) -> TableSpec {
+    let mut spec = TableSpec::from(table_schema_with_gsi_and_vec(1, name));
+    spec.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewAndOldImages),
+        label_ms: 1,
+    });
+    spec
 }
 
 fn make_row(pk: &str, sk: i64, tag: &str, cat: &str, emb: [f32; 4]) -> Item {
@@ -414,6 +425,9 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         .put_object_bytes(ds, "existing.txt", b"v1-main", ObjectCondition::Any, b"")?
         .into_info();
 
+    objs.put_object_bytes(ds, "metadata.txt", b"same", ObjectCondition::Any, b"")?;
+    let metadata = contracts::object_meta::encode_upload_metadata("text/plain")?;
+
     let br_id = BranchId::parse("feat/ac2-s3")?;
     br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
         branch_id: br_id.clone(),
@@ -434,7 +448,10 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         objs.put_object_bytes(ds, &env_key, body, ObjectCondition::Any, b"")?;
     }
 
-    // Typed S3 diff: 3 typed DiffKey::S3 entries, zero hex keys.
+    let metadata_key = sel.encode_envelope("metadata.txt")?;
+    objs.put_object_bytes(ds, &metadata_key, b"same", ObjectCondition::Any, &metadata)?;
+
+    // Typed S3 diff includes metadata-only changes, even when both content ETags match.
     let diff = match br_client.call(&BranchRpcReq::DiffBranches(DiffBranchReq {
         source_branch: br_id.clone(),
         target_branch: BranchId::main(),
@@ -444,8 +461,18 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         BranchRpcResp::Diff(page) => page,
         other => panic!("unexpected DiffBranches resp: {other:?}"),
     };
-    assert_eq!(diff.entries.len(), 3);
+    assert_eq!(diff.entries.len(), 4);
     assert!(diff.entries.iter().all(|e| e.service == MemberService::S3));
+    let metadata_diff = diff
+        .entries
+        .iter()
+        .find(|entry| matches!(&entry.key, DiffKey::S3 { key, .. } if key == "metadata.txt"))
+        .expect("metadata-only diff entry");
+    assert_eq!(
+        metadata_diff.change,
+        contracts::branch::BranchDiffKind::Modified
+    );
+    assert_eq!(metadata_diff.branch_etag, metadata_diff.main_etag);
     assert!(!serde_json::to_string(&diff).unwrap().contains("key_hex"));
 
     // Merge through live AgentBranchRpc -> S3MergeApplier -> ObjectService.
@@ -458,7 +485,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         BranchRpcResp::Merge(r) => r,
         other => panic!("unexpected MergeBranch resp: {other:?}"),
     };
-    assert_eq!(report.applied, 3);
+    assert_eq!(report.applied, 4);
     assert!(report.conflicts.is_empty());
 
     // Verify new version on `main` and exact payloads.
@@ -472,7 +499,109 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     assert_eq!(got, b"v2-branch");
     assert_eq!(objs.head_object(ds, "new-a.txt")?.size, 9);
     assert_eq!(objs.head_object(ds, "new-b.txt")?.size, 9);
+    assert_eq!(
+        objs.head_object(ds, "metadata.txt")?.application_metadata,
+        metadata
+    );
 
+    let shard = node.microstore_router().shard_for_dataset_healthy(ds)?;
+    let objs = Arc::new(objs);
+    let applier = Arc::new(pool::branch::S3MergeApplier::with_single_blob(
+        Arc::clone(&objs) as Arc<dyn ObjectService>,
+        shard.pool().blob(),
+    ));
+    let store = shard.branch_store().with_merge_registry(Arc::new(
+        pool::branch::MergeApplierRegistry::new()
+            .with_s3_objects(Arc::clone(&objs) as Arc<dyn ObjectService>)
+            .with_applier(applier.clone()),
+    ));
+
+    for convergent in [true, false] {
+        let key = if convergent {
+            "convergent.txt"
+        } else {
+            "late-write.txt"
+        };
+        objs.put_object_bytes(ds, key, b"base", ObjectCondition::Any, b"")?;
+        let source = BranchId::parse(if convergent {
+            "convergent-s3"
+        } else {
+            "late-s3"
+        })?;
+        br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: source.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket(bucket_name.into()),
+            as_of: None,
+        }))?;
+        let envelope = BranchSelector {
+            branch_name: Some(source.as_str().to_owned()),
+            as_of_ms: None,
+        }
+        .encode_envelope(key)?;
+        let branch_bytes = if convergent {
+            b"same".as_slice()
+        } else {
+            b"branch".as_slice()
+        };
+        objs.put_object_bytes(ds, &envelope, branch_bytes, ObjectCondition::Any, b"")?;
+        let req = test_merge_req(&source, source.as_str());
+        let stopped = if convergent {
+            let main = objs
+                .put_object_bytes(ds, key, b"same", ObjectCondition::Any, b"")?
+                .into_info();
+            let display = store.diff_branches(&DiffBranchReq {
+                source_branch: source,
+                target_branch: BranchId::main(),
+                cursor: None,
+                limit: None,
+            })?;
+            assert!(display.entries.is_empty());
+            let report = store.merge_branch(&req)?;
+            assert_eq!(objs.head_object(ds, key)?.version, main.version);
+            report
+        } else {
+            let main = Arc::clone(&objs);
+            let hook = Arc::new(move || {
+                main.put_object_bytes(ds, key, b"concurrent", ObjectCondition::Any, b"")?;
+                Ok(())
+            });
+            let registry = store
+                .merge_registry()
+                .as_ref()
+                .clone()
+                .with_applier(Arc::new(InterruptMerge {
+                    inner: applier.clone(),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    fail_after: usize::MAX,
+                    before: Some((1, hook)),
+                }));
+            let injected = shard.branch_store().with_merge_registry(Arc::new(registry));
+            injected.merge_branch(&req)?
+        };
+        assert_eq!((stopped.applied, stopped.conflicts.len()), (0, 1));
+        assert!(stopped.committed_generation.is_none());
+        assert_eq!(stopped.conflicts[0].service, MemberService::S3);
+        assert_ne!(
+            stopped.conflicts[0].base_etag,
+            stopped.conflicts[0].main_etag
+        );
+        let main = objs.head_object(ds, key)?;
+        let mut body = Vec::new();
+        objs.get_range(&main, 0, main.size, &mut body)?;
+        assert_eq!(
+            body,
+            if convergent {
+                b"same".as_slice()
+            } else {
+                b"concurrent".as_slice()
+            }
+        );
+        let resumed = store.merge_branch(&req)?;
+        assert_eq!(resumed.applied, 0);
+        assert_eq!(resumed.conflicts, stopped.conflicts);
+        assert_eq!(objs.head_object(ds, key)?.version, main.version);
+    }
     Ok(())
 }
 
@@ -626,31 +755,31 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
 // Faults are injected around the actual TableMergeApplier, not a fake row store.
 type BeforeMerge = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
-struct InterruptTableMerge {
+struct InterruptMerge {
     inner: Arc<dyn contracts::branch::BranchMergeApplier>,
     calls: std::sync::atomic::AtomicUsize,
     fail_after: usize,
-    before: Option<BeforeMerge>,
+    before: Option<(usize, BeforeMerge)>,
 }
-impl contracts::branch::BranchMergeApplier for InterruptTableMerge {
+impl contracts::branch::BranchMergeApplier for InterruptMerge {
     fn service(&self) -> MemberService {
-        MemberService::Table
+        self.inner.service()
     }
     fn apply(
         &self,
         batch: &[contracts::branch::TypedChange],
         ctx: &contracts::branch::MergeCtx,
-    ) -> Result<contracts::branch::ApplyReport> {
+    ) -> Result<contracts::branch::ApplyOutcome> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        if call == 1
-            && let Some(before) = &self.before
+        if let Some((at, before)) = &self.before
+            && call == *at
         {
             before()?;
         }
         let report = self.inner.apply(batch, ctx)?;
         if call == self.fail_after {
             return Err(model::Error::OutcomeUnknown(
-                "injected loss after committed table service effect".into(),
+                "injected loss after committed service effect".into(),
             ));
         }
         Ok(report)
@@ -660,7 +789,7 @@ impl contracts::branch::BranchMergeApplier for InterruptTableMerge {
 fn interrupted_store(
     rt: &TableRuntime,
     fail_after: usize,
-    before: Option<BeforeMerge>,
+    before: Option<(usize, BeforeMerge)>,
 ) -> pool::branch::BranchStore {
     let store = rt.branch_store();
     let registry = store.merge_registry().as_ref().clone();
@@ -669,14 +798,12 @@ fn interrupted_store(
             .applier(MemberService::Table)
             .expect("real table applier"),
     );
-    store.with_merge_registry(Arc::new(registry.with_applier(Arc::new(
-        InterruptTableMerge {
-            inner,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            fail_after,
-            before,
-        },
-    ))))
+    store.with_merge_registry(Arc::new(registry.with_applier(Arc::new(InterruptMerge {
+        inner,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_after,
+        before,
+    }))))
 }
 fn branch_context(id: &BranchId) -> TableBranchContext {
     TableBranchContext {
@@ -744,10 +871,8 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
         let node = AgentNode::start(cfg.clone())?;
         assert_eq!(node.microstore_router().shards().len(), 4);
         let table_router = node.table_router().expect("table router");
-        let schema =
-            table_router.create_table(&table_schema_with_gsi_and_vec(1, "merge_restart").into())?;
+        let schema = table_router.create_table(&table_spec_with_stream("merge_restart"))?;
         let rt = table_router.engine_for_table(schema.id)?;
-        rt.set_cdc_stream_enabled(schema.id, true)?;
         let id = BranchId::parse("merge-restart-source")?;
         create_table_branch(&rt, &id, &schema.name, None)?;
         let branch = branch_context(&id);
@@ -820,85 +945,107 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
 }
 
 #[test]
-fn table_merge_conflict_at_service_boundary_and_after_resume_is_not_overwritten() -> Result<()> {
-    use model::Error;
-    let dir = tempfile::tempdir()?;
-    let cfg = k4_agent_cfg(
-        "merge-conflict",
-        "rack-a",
-        &dir.path().join("data"),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        false,
-        32,
-    );
-    let node = AgentNode::start(cfg)?;
-    assert_eq!(node.microstore_router().shards().len(), 4);
-    let router = node.table_router().expect("table router");
-    let schema =
-        router.create_table(&table_schema_with_gsi_and_vec(1, "merge_conflicts").into())?;
-    let rt = router.engine_for_table(schema.id)?;
-    let tid = schema.id;
-    rt.set_cdc_stream_enabled(tid, true)?;
-    let first = BranchId::parse("preflight-race")?;
-    create_table_branch(&rt, &first, &schema.name, None)?;
-    for pk in ["a", "b"] {
-        rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&first)))?;
-    }
-    let main = Arc::clone(&rt);
-    let injected = interrupted_store(
-        &rt,
-        usize::MAX,
-        Some(Arc::new(move || {
-            main.put_item(&test_put(tid, "a", "concurrent"))?;
-            Ok(())
-        })),
-    );
-    let req = test_merge_req(&first, "race-before-service");
-    assert!(matches!(
-        injected.merge_branch(&req),
-        Err(Error::Conflict(_))
-    ));
-    let report = rt.merge_branch(&req)?;
-    assert_eq!((report.applied, report.conflicts.len()), (0, 1));
-    assert!(report.committed_generation.is_none());
-    assert_eq!(cdc_count(&rt, tid)?, 1);
-    drop(injected);
+fn table_merge_conflict_at_service_boundary_can_resume_without_replaying_cdc() -> Result<()> {
+    use contracts::branch::{BranchStatus, DeleteBranchReq};
 
-    let next = BranchId::parse("resume-conflict")?;
-    create_table_branch(&rt, &next, &schema.name, None)?;
-    for pk in ["c", "d"] {
-        rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&next)))?;
+    for committed_prefix in [0, 1] {
+        let dir = tempfile::tempdir()?;
+        let cfg = k4_agent_cfg(
+            "merge-conflict",
+            "rack-a",
+            &dir.path().join("data"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            32,
+        );
+        let node = AgentNode::start(cfg.clone())?;
+        assert_eq!(node.microstore_router().shards().len(), 4);
+        let router = node.table_router().expect("table router");
+        let schema = router.create_table(&table_spec_with_stream("merge_conflicts"))?;
+        let tid = schema.id;
+        let rt = router.engine_for_table(tid)?;
+        let source = BranchId::parse("late-conflict")?;
+        create_table_branch(&rt, &source, &schema.name, None)?;
+        for pk in ["a", "b", "c"] {
+            rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&source)))?;
+        }
+
+        let conflict_pk = ["a", "b"][committed_prefix];
+        let main = Arc::clone(&rt);
+        let injected = interrupted_store(
+            &rt,
+            usize::MAX,
+            Some((
+                committed_prefix + 1,
+                Arc::new(move || {
+                    main.put_item(&test_put(tid, conflict_pk, "concurrent"))?;
+                    Ok(())
+                }),
+            )),
+        );
+        let req = test_merge_req(&source, "race-before-service");
+        let stopped = injected.merge_branch_with_page_size(&req, 3)?.0;
+        assert_eq!(
+            (stopped.applied, stopped.skipped),
+            (committed_prefix as u64, 0)
+        );
+        assert_eq!(stopped.conflicts.len(), 1);
+        let conflict = &stopped.conflicts[0];
+        assert!(matches!(&conflict.key, DiffKey::Table { table, pk }
+            if *table == schema.name && pk.get("pk") == Some(&AttributeValue::S(conflict_pk.into()))));
+        assert_ne!(conflict.main_etag, conflict.base_etag);
+        assert!(stopped.committed_generation.is_none());
+        assert_eq!(cdc_count(&rt, tid)?, committed_prefix + 1);
+        drop((injected, rt, router));
+        node.shutdown()?;
+
+        let node = AgentNode::start(cfg)?;
+        let router = node.table_router().expect("table router");
+        let rt = router.engine_for_table(tid)?;
+        let retry = rt.merge_branch(&req)?;
+        assert_eq!(retry.conflicts, stopped.conflicts);
+        assert_eq!(retry.applied, stopped.applied);
+        assert_eq!(rt.get_branch(&source)?.status, BranchStatus::Merging);
+
+        let recovery = MergeBranchReq {
+            strategy: MergeStrategy::PreferMain,
+            merge_id: req.merge_id.filter(|_| committed_prefix != 0),
+            ..req
+        };
+        let recovered = rt.merge_branch(&recovery)?;
+        assert_eq!(recovered.merge_id, stopped.merge_id);
+        assert_eq!((recovered.applied, recovered.skipped), (2, 1));
+        assert!(recovered.conflicts.is_empty());
+        assert!(recovered.committed_generation.is_some());
+        assert_eq!(rt.merge_branch(&recovery)?, recovered);
+        assert_eq!(rt.get_branch(&source)?.status, BranchStatus::Merged);
+        assert_eq!(cdc_count(&rt, tid)?, 3);
+        let item = rt
+            .get_item(&GetItemReq {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String(conflict_pk.into()),
+                    sk: Some(KeyScalar::Number("1".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item
+            .expect("concurrent row");
+        assert_eq!(
+            item.get("tag"),
+            Some(&AttributeValue::S("concurrent".into()))
+        );
+
+        rt.delete_branch(&DeleteBranchReq { branch_id: source })?;
+        let snap = rt.branch_store().store().snapshot()?;
+        assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+        drop((snap, rt, router));
+        node.shutdown()?;
     }
-    let req = test_merge_req(&next, "resume-conflict-id");
-    let injected = interrupted_store(&rt, 1, None);
-    assert!(matches!(
-        injected.merge_branch_with_page_size(&req, 1),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    rt.put_item(&test_put(tid, "d", "concurrent"))?;
-    let report = rt.merge_branch(&req)?;
-    assert_eq!((report.applied, report.conflicts.len()), (1, 1));
-    assert!(report.committed_generation.is_none());
-    assert_eq!(cdc_count(&rt, tid)?, 3);
-    let item = rt
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("d".into()),
-                sk: Some(KeyScalar::Number("1".into())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })?
-        .item
-        .expect("concurrent row");
-    assert_eq!(
-        item.get("tag"),
-        Some(&AttributeValue::S("concurrent".into()))
-    );
-    drop((injected, rt, router));
-    node.shutdown()
+    Ok(())
 }
 
 #[test]
@@ -918,6 +1065,36 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     let schema = router.create_table(&table_schema_with_gsi_and_vec(1, "merge_history").into())?;
     let rt = router.engine_for_table(schema.id)?;
     let tid = schema.id;
+    let stores = node.microstore_router();
+    let shard = stores.shard_for_key(&tid.0.to_be_bytes()).shard_id;
+    let mut unrelated = None;
+    for i in 0..16 {
+        let candidate = router.create_table(
+            &table_schema_with_gsi_and_vec(1, &format!("merge_history_other_{i}")).into(),
+        )?;
+        if stores.shard_for_key(&candidate.id.0.to_be_bytes()).shard_id == shard {
+            unrelated = Some(candidate.id);
+            break;
+        }
+    }
+    let unrelated = unrelated.expect("second table on the same shard");
+    rt.put_item(&test_put(unrelated, "a", "other-before"))?;
+    let before = BranchId::parse("before-unrelated-write")?;
+    create_table_branch(&rt, &before, &schema.name, None)?;
+    rt.put_item(&test_put(unrelated, "a", "other-after"))?;
+    let after = BranchId::parse("after-unrelated-write")?;
+    create_table_branch(&rt, &after, &schema.name, None)?;
+    for (source, target) in [(&before, &after), (&after, &before)] {
+        let page = rt.diff_branches(&DiffBranchReq {
+            source_branch: source.clone(),
+            target_branch: target.clone(),
+            cursor: None,
+            limit: Some(1),
+        })?;
+        assert!(page.entries.is_empty());
+        assert!(page.next_cursor.is_none());
+    }
+
     rt.put_item(&test_put(tid, "a", "base"))?;
     let old = BranchId::parse("older")?;
     create_table_branch(&rt, &old, &schema.name, None)?;
@@ -1026,11 +1203,9 @@ fn table_merge_checkpoint_and_cdc_survive_primary_loss_and_follower_restart() ->
     let (p_router, f_router) = (primary.microstore_router(), follower.microstore_router());
     assert_eq!((p_router.shards().len(), f_router.shards().len()), (4, 4));
     let tables = primary.table_router().expect("primary table router");
-    let schema =
-        tables.create_table(&table_schema_with_gsi_and_vec(1, "replicated_merge").into())?;
+    let schema = tables.create_table(&table_spec_with_stream("replicated_merge"))?;
     let tid = schema.id;
     let rt = tables.engine_for_table(tid)?;
-    rt.set_cdc_stream_enabled(tid, true)?;
     let id = BranchId::parse("replicated-merge")?;
     create_table_branch(&rt, &id, &schema.name, None)?;
     for pk in ["a", "b"] {

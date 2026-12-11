@@ -419,12 +419,12 @@ impl contracts::branch::TableMergePort for TableEngine {
         item: Option<&Item>,
         base_etag: Option<&str>,
         merge: &contracts::branch::MergeCtx,
-    ) -> Result<contracts::branch::ApplyReport> {
+    ) -> Result<contracts::branch::ApplyOutcome> {
         use branch::{
             codec::{decode_merge_progress, encode_merge_progress},
             keys as br,
         };
-        use contracts::branch::{ApplyReport, BranchStatus, MergeStrategy};
+        use contracts::branch::{ApplyOutcome, ApplyReport, BranchStatus, MergeStrategy};
         let row_key = keys::row_key(table_id, key)?;
         if row_key != merge.cursor {
             return Err(Error::InvalidArgument(
@@ -468,7 +468,7 @@ impl contracts::branch::TableMergePort for TableEngine {
         };
         self.with_table_io_class(&schema, || {
             self.bridge.before_write(&ctx)?;
-            let report = self.execute_write_tx(table_id, &ctx, |tx| {
+            let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
                 let progress_key = br::branch_merge_key(&merge.merge_id)?;
                 let mut progress = tx
                     .get(&progress_key)?
@@ -490,10 +490,10 @@ impl contracts::branch::TableMergePort for TableEngine {
                 let current = tx.get(&row_key)?.as_deref().map(branch::codec::row_etag);
                 let conflict = current.as_deref() != base_etag;
                 let report = if conflict && merge.strategy == MergeStrategy::FailOnConflict {
-                    return Err(Error::Conflict(
-                        "main row changed since branch base; merge stopped at durable cursor"
-                            .into(),
-                    ));
+                    return Ok(ApplyOutcome::Conflict {
+                        main_etag: current,
+                        main_version: None,
+                    });
                 } else if conflict && merge.strategy == MergeStrategy::PreferMain {
                     ApplyReport {
                         applied: 0,
@@ -515,13 +515,15 @@ impl contracts::branch::TableMergePort for TableEngine {
                 };
                 progress.advance(merge, report)?;
                 tx.put_branch_kv(&progress_key, &encode_merge_progress(&progress)?)?;
-                Ok(report)
+                Ok(ApplyOutcome::Advanced(report))
             })?;
-            self.bridge.after_commit(&ctx, self.store.generation()?)?;
-            if report.applied != 0 {
-                self.record_write(table_id);
+            if let ApplyOutcome::Advanced(report) = outcome {
+                self.bridge.after_commit(&ctx, self.store.generation()?)?;
+                if report.applied != 0 {
+                    self.record_write(table_id);
+                }
             }
-            Ok(report)
+            Ok(outcome)
         })
     }
 }

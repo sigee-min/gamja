@@ -2,13 +2,13 @@
 //! Typed overlay scanning, key/value decoding, and 3-way base-etag resolution for branch diff/merge.
 
 use super::{
-    appliers::{object_info_etag, object_info_version_id},
+    appliers::{head_main_object, object_info_etag},
     registry::MergeApplierRegistry,
 };
 use branch::{
     iter::{HistoryIter, RangeScanner, ScanRange},
     keys::{self, OverlayEntry},
-    view::View,
+    view::{View, get_branch_from_snapshot},
 };
 use contracts::{
     branch::{
@@ -47,9 +47,31 @@ pub(super) fn scan_typed_page(
     after_exclusive: Option<&[u8]>,
     limit: usize,
 ) -> Result<ScannedPage> {
+    let target_ref = (!target_branch.is_main())
+        .then(|| get_branch_from_snapshot(ctx.snap, target_branch))
+        .transpose()?;
+    let scope = match (&ctx.source_ref.scope, target_ref.as_ref().map(|b| &b.scope)) {
+        (source, Some(target))
+            if !ctx.source_ref.branch_id.is_main()
+                && source != target
+                && (matches!(source, BranchScope::Table(_))
+                    || matches!(target, BranchScope::Table(_))) =>
+        {
+            return Err(Error::InvalidArgument(
+                "branch diff requires matching scopes".into(),
+            ));
+        }
+        (_, Some(target)) if ctx.source_ref.branch_id.is_main() => target,
+        (source, _) => source,
+    };
+    let table_prefix = match scope {
+        BranchScope::Table(name) => Some(table_decoder(ctx)?.row_prefix(ctx.snap, name)?),
+        _ => None,
+    };
+    let range_end = table_prefix.as_deref().and_then(keys::prefix_end);
     let range = ScanRange {
-        start_inclusive: &[],
-        end_exclusive: None,
+        start_inclusive: table_prefix.as_deref().unwrap_or_default(),
+        end_exclusive: range_end.as_deref(),
         after_exclusive,
         forward: true,
     };
@@ -58,13 +80,29 @@ pub(super) fn scan_typed_page(
     let mut src_iter = RangeScanner::new(ctx.snap, &ctx.source_ref.branch_id, range)?;
     let mut dst_iter = RangeScanner::new(ctx.snap, target_branch, range)?;
     let mut extra = Vec::new();
-    if !ctx.merge_candidates && !target_branch.is_main() {
+    let table_end = keys::prefix_end(TABLE_KEY_PREFIX);
+    if !ctx.merge_candidates
+        && !target_branch.is_main()
+        && matches!(scope, BranchScope::Table(_) | BranchScope::Namespace(_))
+    {
+        let table_range = if table_prefix.is_some() {
+            range
+        } else {
+            ScanRange {
+                start_inclusive: TABLE_KEY_PREFIX,
+                end_exclusive: table_end.as_deref(),
+                ..range
+            }
+        };
         // Distinct historical bases can differ without a top-level overlay. Enumerate the
         // ancestor overlays and history candidates, not the whole live table.
         for view in [&source_view, &target_view] {
             for (id, cutoff) in view.chain.iter().zip(&view.overlay_cutoffs).skip(1) {
                 extra.push(ExtraScanner::Overlay(RangeScanner::new_at(
-                    ctx.snap, id, *cutoff, range,
+                    ctx.snap,
+                    id,
+                    *cutoff,
+                    table_range,
                 )?));
             }
         }
@@ -72,7 +110,7 @@ pub(super) fn scan_typed_page(
             extra.push(ExtraScanner::History(HistoryIter::new(
                 ctx.snap,
                 source_view.as_of_gen.min(target_view.as_of_gen),
-                range,
+                table_range,
             )?));
         }
     }
@@ -89,7 +127,7 @@ pub(super) fn scan_typed_page(
         src_iter.ensure_buffered()?;
         dst_iter.ensure_buffered()?;
         for iter in &mut extra {
-            iter.ensure_table_key()?;
+            iter.ensure_buffered()?;
         }
         let Some(user_key) = src_iter
             .head_key()
@@ -168,19 +206,10 @@ impl ExtraScanner<'_> {
             Self::History(i) => i.discard_head(),
         }
     }
-    fn ensure_table_key(&mut self) -> Result<()> {
-        loop {
-            match self {
-                Self::Overlay(i) => i.ensure_buffered()?,
-                Self::History(i) => i.ensure_buffered()?,
-            }
-            if self
-                .head_key()
-                .is_none_or(|k| k.starts_with(TABLE_KEY_PREFIX))
-            {
-                return Ok(());
-            }
-            self.discard_head();
+    fn ensure_buffered(&mut self) -> Result<()> {
+        match self {
+            Self::Overlay(i) => i.ensure_buffered(),
+            Self::History(i) => i.ensure_buffered(),
         }
     }
 }
@@ -227,15 +256,11 @@ fn classify_s3_change(
         _ => dataset_id.0.to_string(),
     };
     let main_info = match ctx.registry.s3_objects() {
-        Some(objs) => match objs.head_object(dataset_id, obj_key) {
-            Ok(info) => Some(info),
-            Err(Error::NotFound) => None,
-            Err(err) => return Err(err),
-        },
+        Some(objs) => head_main_object(objs.as_ref(), dataset_id, obj_key)?,
         None => None,
     };
     let main_etag = main_info.as_ref().map(object_info_etag);
-    let version_id = main_info.as_ref().map(object_info_version_id);
+    let main_version = main_info.as_ref().map(|info| info.version);
 
     let (branch_etag, receipt, app_meta) = match src_val {
         Some(Some(raw)) => match decode_branch_entry(raw)? {
@@ -254,15 +279,29 @@ fn classify_s3_change(
         None => (main_etag.clone(), None, Vec::new()),
     };
 
-    let target_etag = match dst_val {
-        Some(Some(raw)) => match decode_branch_entry(raw)? {
-            BranchObjectEntry::LiveReceipt { receipt, .. } => {
-                Some(model::hex::encode(&receipt.content_hash.0))
-            }
-            BranchObjectEntry::Deleted => None,
-        },
-        Some(None) => None,
-        None => main_etag.clone(),
+    let main_metadata = main_info
+        .as_ref()
+        .map(|info| info.application_metadata.as_slice());
+    let branch_metadata = match src_val {
+        Some(_) => receipt.as_ref().map(|_| app_meta.as_slice()),
+        None => main_metadata,
+    };
+    let dst_entry = dst_val
+        .and_then(Option::as_deref)
+        .map(decode_branch_entry)
+        .transpose()?;
+    let (target_etag, target_metadata) = match &dst_entry {
+        Some(BranchObjectEntry::LiveReceipt {
+            receipt,
+            application_metadata,
+            ..
+        }) => (
+            Some(model::hex::encode(&receipt.content_hash.0)),
+            Some(application_metadata.as_slice()),
+        ),
+        Some(BranchObjectEntry::Deleted) => (None, None),
+        None if dst_val.is_some() => (None, None),
+        None => (main_etag.clone(), main_metadata),
     };
 
     let base_etag = read_base_etag_from_hist(
@@ -273,15 +312,24 @@ fn classify_s3_change(
         |raw| Ok(String::from_utf8_lossy(raw).into_owned()),
     )?;
 
-    let Some(change) = diff_kind(branch_etag.as_deref(), target_etag.as_deref()) else {
-        return Ok(None);
+    let change = match diff_kind(branch_etag.as_deref(), target_etag.as_deref()) {
+        Some(kind) => kind,
+        None if branch_metadata != target_metadata => BranchDiffKind::Modified,
+        None if ctx.merge_candidates && src_val.is_some() && main_etag != base_etag => {
+            if branch_etag.is_some() {
+                BranchDiffKind::Modified
+            } else {
+                BranchDiffKind::Deleted
+            }
+        }
+        None => return Ok(None),
     };
     let entry = BranchDiffEntry {
         service: MemberService::S3,
         key: DiffKey::S3 {
             bucket: bucket.clone(),
             key: obj_key.to_owned(),
-            version_id,
+            version_id: main_version.map(|version| version.to_string()),
         },
         change,
         base_etag,
@@ -296,8 +344,20 @@ fn classify_s3_change(
             key: obj_key.to_owned(),
             receipt,
             application_metadata: app_meta,
+            main_version,
         },
     }))
+}
+
+fn table_decoder<'a>(ctx: &ScanCtx<'a>) -> Result<&'a dyn super::registry::TableBranchDecoder> {
+    ctx.registry
+        .table_decoder()
+        .map(std::sync::Arc::as_ref)
+        .ok_or_else(|| {
+            Error::InvalidArgument(
+                "no TableBranchDecoder registered for table branch diff/merge".into(),
+            )
+        })
 }
 
 fn classify_table_change(
@@ -309,11 +369,7 @@ fn classify_table_change(
     target_view: &View,
     target_main: bool,
 ) -> Result<Option<TypedChange>> {
-    let decoder = ctx.registry.table_decoder().ok_or_else(|| {
-        Error::InvalidArgument(
-            "no TableBranchDecoder registered for table branch diff/merge".into(),
-        )
-    })?;
+    let decoder = table_decoder(ctx)?;
     let Some(mut decoded) = decoder.decode_row(ctx.snap, user_key, None)? else {
         return Ok(None); // Derived keys are maintained by the service transition.
     };

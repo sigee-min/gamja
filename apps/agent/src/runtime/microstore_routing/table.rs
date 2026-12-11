@@ -427,7 +427,7 @@ impl contracts::branch::TableMergePort for MicroStoreTableRouter {
         item: Option<&Item>,
         base_etag: Option<&str>,
         ctx: &contracts::branch::MergeCtx,
-    ) -> Result<contracts::branch::ApplyReport> {
+    ) -> Result<contracts::branch::ApplyOutcome> {
         let rt = self.engine_for_table(table_id)?;
         contracts::branch::TableMergePort::apply_merge_item(
             rt.engine(),

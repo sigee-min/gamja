@@ -5,7 +5,7 @@ use crate::{
     branch::{BranchDiffEntry, BranchId, MemberService, MergeStrategy},
     table::{Item, TableId, TableKey},
 };
-use model::{DatasetId, PreparedReceipt, Result};
+use model::{DatasetId, ObjectVersion, PreparedReceipt, Result};
 
 /// Typed payload carried by a [`TypedChange`] for per-service write-path application.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +23,8 @@ pub enum TypedChangePayload {
         key: String,
         receipt: Option<PreparedReceipt>,
         application_metadata: Vec<u8>,
+        /// Version observed on main while scanning this candidate, if present.
+        main_version: Option<ObjectVersion>,
     },
 }
 
@@ -52,6 +54,16 @@ pub struct ApplyReport {
     pub skipped: u64,
 }
 
+/// Service outcome for an ordered merge effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    Advanced(ApplyReport),
+    Conflict {
+        main_etag: Option<String>,
+        main_version: Option<ObjectVersion>,
+    },
+}
+
 /// Table-only internal merge capability. The row transition, CDC and merge cursor must
 /// commit together under the owning table writer; a conflict leaves all three unchanged.
 pub trait TableMergePort: Send + Sync {
@@ -62,11 +74,11 @@ pub trait TableMergePort: Send + Sync {
         item: Option<&Item>,
         base_etag: Option<&str>,
         ctx: &MergeCtx,
-    ) -> Result<ApplyReport>;
+    ) -> Result<ApplyOutcome>;
 }
 
 /// Service-owned write-path applier invoked during typed branch merge.
 pub trait BranchMergeApplier: Send + Sync {
     fn service(&self) -> MemberService;
-    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyReport>;
+    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome>;
 }

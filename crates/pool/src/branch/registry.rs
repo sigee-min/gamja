@@ -22,6 +22,9 @@ pub struct DecodedTableRow {
 
 /// Service-owned decoder turning raw `\x82tbl/<tid>/row/...` overlay entries into typed table keys/items.
 pub trait TableBranchDecoder: Send + Sync {
+    /// Resolve a named table's row key prefix from the scan snapshot.
+    fn row_prefix(&self, snap: &Snapshot, table: &str) -> Result<Vec<u8>>;
+
     /// Decode a raw table row key and optional raw encoded row value from `snap`.
     /// Returns `Ok(None)` for derived non-row table keys (e.g. `/lsi/` index entries).
     fn decode_row(

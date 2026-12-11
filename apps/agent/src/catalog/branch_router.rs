@@ -33,6 +33,10 @@ struct MicroStoreTableBranchDecoder {
 }
 
 impl TableBranchDecoder for MicroStoreTableBranchDecoder {
+    fn row_prefix(&self, snap: &volume::Snapshot, name: &str) -> Result<Vec<u8>> {
+        table::engine::branch::branch_row_prefix(snap, name)
+    }
+
     fn decode_row(
         &self,
         snap: &volume::Snapshot,

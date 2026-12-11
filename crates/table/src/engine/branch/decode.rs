@@ -1,11 +1,14 @@
 //! Typed decoding of `\x82tbl/<tid>/row/...` branch overlay entries for diff and merge.
 
 use crate::{
-    engine::{TableEngine, codec::decode_row_from_snapshot_with_limit},
+    engine::{
+        TableEngine, codec::decode_row_from_snapshot_with_limit,
+        schema_cache::global_table_name_key,
+    },
     keys,
 };
 use contracts::table::{AttributeValue, Item, KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey};
-use model::Result;
+use model::{Error, Result};
 use volume::Snapshot;
 
 const ROW_TAG: &[u8] = b"/row/";
@@ -39,6 +42,14 @@ pub fn parse_row_key_table_id(raw_key: &[u8]) -> Option<TableId> {
     Some(TableId(tid))
 }
 
+/// Resolve the row range for a named table from the snapshot being diffed.
+pub fn branch_row_prefix(snap: &Snapshot, table: &str) -> Result<Vec<u8>> {
+    let id = snap
+        .get_with(&global_table_name_key(table)?, model::binary::read_u64_be)?
+        .ok_or(Error::NotFound)?;
+    keys::row_prefix(TableId(id))
+}
+
 impl TableEngine {
     /// Decode a raw `\x82tbl/<tid>/row/...` key (and optional encoded row bytes) from `snap`.
     /// Returns `Ok(None)` for derived non-row table keys such as `/lsi/` index entries.
@@ -52,7 +63,7 @@ impl TableEngine {
             return Ok(None);
         };
         let key = keys::decode_row_key(table_id, raw_key)?;
-        let schema = self.get_table_schema(table_id)?;
+        let schema = self.get_table_schema_from_snap(snap, table_id)?;
         let mut pk = Item::new();
         pk.insert(
             schema.key_schema.partition_key.name.clone(),

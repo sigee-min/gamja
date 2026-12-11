@@ -533,8 +533,8 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
     use crate::branch::{DecodedTableRow, MergeApplierRegistry, TableBranchDecoder};
     use contracts::{
         branch::{
-            ApplyReport, BranchMergeApplier, DiffKey, MemberService, MergeCtx, TypedChange,
-            TypedChangePayload,
+            ApplyOutcome, ApplyReport, BranchMergeApplier, DiffKey, MemberService, MergeCtx,
+            TypedChange, TypedChangePayload,
         },
         table::{AttributeValue, Item},
     };
@@ -543,6 +543,11 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
 
     struct FakeTableDecoder;
     impl TableBranchDecoder for FakeTableDecoder {
+        fn row_prefix(&self, _snap: &volume::Snapshot, table: &str) -> model::Result<Vec<u8>> {
+            assert_eq!(table, "orders");
+            Ok(b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".to_vec())
+        }
+
         fn decode_row(
             &self,
             _snap: &volume::Snapshot,
@@ -587,7 +592,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
         fn service(&self) -> MemberService {
             MemberService::Table
         }
-        fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> model::Result<ApplyReport> {
+        fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> model::Result<ApplyOutcome> {
             let call_no = self.calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
             if *self.fail_on_call.lock() == Some(call_no) {
                 return Err(model::Error::OutcomeUnknown(
@@ -614,14 +619,22 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
                 let curr = tx.get(&raw_key)?.as_deref().map(branch::codec::row_etag);
                 let conflict = curr != change.entry.base_etag;
                 let outcome = if conflict && ctx.strategy == MergeStrategy::FailOnConflict {
-                    return Err(model::Error::Conflict("main changed".into()));
+                    return Ok(ApplyOutcome::Conflict {
+                        main_etag: curr,
+                        main_version: None,
+                    });
                 } else if conflict && ctx.strategy == MergeStrategy::PreferMain {
                     ApplyReport {
                         applied: 0,
                         skipped: 1,
                     }
                 } else {
-                    crate::branch::catalog::record_main_preimage(tx, &raw_key, generation)?;
+                    let change = if item.is_some() {
+                        branch::keys::HistoryChangeKind::Put
+                    } else {
+                        branch::keys::HistoryChangeKind::Delete
+                    };
+                    crate::branch::catalog::record_main_preimage(tx, &raw_key, generation, change)?;
                     match item {
                         Some(m) => {
                             let Some(AttributeValue::S(s)) = m.get("val") else {
@@ -643,9 +656,12 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
                     &progress_key,
                     &branch::codec::encode_merge_progress(&progress)?,
                 )?;
-                Ok(outcome)
+                Ok(ApplyOutcome::Advanced(outcome))
             })?;
-            if report.applied == 1 {
+            if matches!(
+                report,
+                ApplyOutcome::Advanced(ApplyReport { applied: 1, .. })
+            ) {
                 self.applied_ids.lock().push(id.clone());
             }
             Ok(report)

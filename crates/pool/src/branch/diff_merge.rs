@@ -13,8 +13,9 @@ use branch::{
 };
 use contracts::{
     branch::{
-        BranchDiffEntry, BranchStatus, DiffBranchReq, DiffPage, MAX_BRANCH_DIFF_LIMIT,
-        MemberService, MergeBranchReq, MergeCtx, MergeReport, MergeStrategy,
+        ApplyOutcome, ApplyReport, BranchDiffEntry, BranchDiffKind, BranchScope, BranchStatus,
+        DiffBranchReq, DiffPage, MAX_BRANCH_DIFF_LIMIT, MemberService, MergeBranchReq, MergeCtx,
+        MergeReport, MergeStrategy,
     },
     storage::KvDurabilityPort,
 };
@@ -103,12 +104,17 @@ pub(super) fn merge_branch_with_page_size(
         let mut source = get_branch_from_snapshot(&snap, &req.source_branch)?;
         let binding = snap.get(&binding_key)?;
         let existing = snap.get_with(&merge_key, decode_merge_progress)?;
+        let recovering = matches!(source.scope, BranchScope::Table(_))
+            && req.strategy == MergeStrategy::PreferMain
+            && existing.as_ref().is_some_and(|progress| {
+                !progress.completed && progress.strategy == MergeStrategy::FailOnConflict
+            });
         let mut progress = match existing {
             Some(progress) => {
                 if binding.as_deref() != Some(merge_id.as_bytes())
                     || progress.source_branch != req.source_branch
                     || progress.target_branch != req.target_branch
-                    || progress.strategy != req.strategy
+                    || (progress.strategy != req.strategy && !recovering)
                 {
                     return Err(Error::Conflict(
                         "merge_id is bound to another source incarnation or merge parameters"
@@ -193,6 +199,19 @@ pub(super) fn merge_branch_with_page_size(
             }
         }
         drop(snap);
+        if recovering {
+            // Persist the recovery policy before the writer consumes the existing cursor.
+            progress.strategy = req.strategy;
+            commit_branch_ops(
+                store,
+                bridge,
+                &[OwnedKvOp::Put(
+                    merge_key.clone(),
+                    encode_merge_progress(&progress)?,
+                )],
+                true,
+            )?;
+        }
         if source.status == BranchStatus::Active {
             source.status = BranchStatus::Merging;
             progress.merged_at_ms = now_ms;
@@ -249,7 +268,7 @@ pub(super) fn merge_branch_with_page_size(
                 if req.strategy == MergeStrategy::PreferMain {
                     progress.advance(
                         &ctx,
-                        contracts::branch::ApplyReport {
+                        ApplyReport {
                             applied: 0,
                             skipped: 1,
                         },
@@ -271,8 +290,26 @@ pub(super) fn merge_branch_with_page_size(
                     format!("no BranchMergeApplier registered for service '{service}'").into(),
                 )
             })?;
-            let result = applier.apply(std::slice::from_ref(&change.typed), &ctx)?;
-            progress.advance(&ctx, result)?;
+            let outcome = applier.apply(std::slice::from_ref(&change.typed), &ctx)?;
+            match outcome {
+                ApplyOutcome::Advanced(result) => progress.advance(&ctx, result)?,
+                ApplyOutcome::Conflict {
+                    main_etag,
+                    main_version,
+                } => {
+                    let mut entry = change.typed.entry;
+                    entry.change = match (&entry.branch_etag, &main_etag) {
+                        (None, _) => BranchDiffKind::Deleted,
+                        (Some(_), None) => BranchDiffKind::Added,
+                        (Some(_), Some(_)) => BranchDiffKind::Modified,
+                    };
+                    entry.main_etag = main_etag;
+                    if let contracts::branch::DiffKey::S3 { version_id, .. } = &mut entry.key {
+                        *version_id = main_version.map(|version| version.to_string());
+                    }
+                    return Ok(report(&progress, vec![entry]));
+                }
+            }
             if service == MemberService::Table {
                 let durable = store
                     .snapshot()?
