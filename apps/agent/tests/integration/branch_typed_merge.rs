@@ -2,7 +2,7 @@
 //! 1. Table branch merge (100 rows) updates every GSI, emits 100 CDC `Insert` records, and makes
 //!    merged embeddings immediately visible to `vector_query` on `main` with no rebuild.
 //! 2. Bucket branch merge on a K=4 multi-shard `AgentNode` creates new object versions on `main`
-//!    and fires configured S3 notifications once per object via live `AgentS3MergeNotifier` -> SQS.
+//!    through the ordinary ObjectService publication path.
 //! 3. Three-way conflict detection (`main_etag != base_etag`): `FailOnConflict` writes nothing;
 //!    `PreferBranch` and `PreferMain` resolve deterministically.
 //! 4. Killing merge after page 1 and resuming with the same `merge_id` applies each key once
@@ -21,13 +21,10 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::{Create, Directory, Kind as ContainerKind},
     replication::ReplicaGroupId,
-    sqs::{CreateQueueReq, ReceiveMessageReq, SqsPort},
     table::{
-        AttributeType, AttributeValue, CdcEventKind, EnsurePlatformTableSpec,
-        EnsurePlatformTablesRequest, GetItemReq, Item, KeyAttribute, KeyCondition, KeyScalar,
-        KeySchema, PartitionId, PlatformService, PlatformTableEnsurePort, PollCdcReq, PutItemReq,
-        QueryReq, ReturnValues, StreamConsumerPort, TableBranchContext, TableId, TableKey,
-        TableName, TablePort, TableSchema, VectorQueryReq, VectorSearchPort,
+        AttributeValue, CdcEventKind, GetItemReq, Item, KeyCondition, KeyScalar, PartitionId,
+        PollCdcReq, PutItemReq, QueryReq, ReturnValues, StreamConsumerPort, TableBranchContext,
+        TableId, TableKey, TablePort, TableSchema, VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::{
@@ -82,7 +79,14 @@ fn make_row(pk: &str, sk: i64, tag: &str, cat: &str, emb: [f32; 4]) -> Item {
 }
 
 fn open_test_table_runtime(path: &std::path::Path) -> Result<(Arc<Owner>, Arc<TableRuntime>)> {
-    drop(pool::Pool::create_image(path, 64 << 20, Limits::default())?);
+    open_table_runtime_with_size(path, 64 << 20)
+}
+
+fn open_table_runtime_with_size(
+    path: &std::path::Path,
+    bytes: u64,
+) -> Result<(Arc<Owner>, Arc<TableRuntime>)> {
+    drop(pool::Pool::create_image(path, bytes, Limits::default())?);
     let owner = Arc::new(Owner::open_for_serving(
         &[path.to_path_buf()],
         Limits::default(),
@@ -375,8 +379,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
 }
 
 #[test]
-fn ac2_k4_bucket_branch_merge_creates_new_versions_and_fires_s3_notifications_once_per_object()
--> Result<()> {
+fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cfg = k4_agent_cfg(
         "ac2-s3-merge",
@@ -405,73 +408,6 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions_and_fires_s3_notifications_on
         creation_token: None,
     })?;
     let ds = DatasetId(created.dataset);
-
-    // Create SQS queue and configure `_gamja.s3.notifications` for `ac2-notify-bucket`.
-    let sqs = pki.sqs(node.rpc_addr())?;
-    let tokio_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let queue_url = tokio_rt.block_on(async {
-        let q = sqs
-            .create_queue(&CreateQueueReq {
-                namespace: "default".into(),
-                queue_name: "ac2-merge-events".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        q.queue_url
-    });
-
-    // Ensure `_gamja.s3.notifications` platform table and write the bucket notification rule.
-    const S3_NOTIFICATIONS_TABLE: &str = "_gamja.s3.notifications";
-    let table_router = node.table_router().expect("table router");
-    let ensure_resp = table_router.ensure_platform_tables(&EnsurePlatformTablesRequest {
-        tables: vec![EnsurePlatformTableSpec {
-            name: S3_NOTIFICATIONS_TABLE.to_owned(),
-            service: PlatformService::S3,
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".to_owned(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: Vec::new(),
-            gsis: Vec::new(),
-            ttl: None,
-        }],
-    })?;
-    let notif_tid = ensure_resp
-        .tables
-        .iter()
-        .find(|r| r.name == S3_NOTIFICATIONS_TABLE)
-        .expect("s3 notifications table")
-        .table_id;
-    let notif_json = serde_json::json!({
-        "queue_configurations": [{
-            "id": "rule-merge-put",
-            "queue_arn": "arn:aws:sqs:us-east-1:default:ac2-merge-events",
-            "events": ["s3:ObjectCreated:*"],
-            "prefix": "",
-            "suffix": ".txt"
-        }]
-    })
-    .to_string();
-    table_router.put_item(&PutItemReq {
-        table_id: notif_tid,
-        item: BTreeMap::from([
-            ("pk".into(), AttributeValue::S(bucket_name.into())),
-            ("config_json".into(), AttributeValue::S(notif_json)),
-        ]),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    assert!(
-        table_router
-            .get_table_schema_by_name(&TableName::parse(S3_NOTIFICATIONS_TABLE)?)
-            .is_ok()
-    );
 
     // Seed initial object `existing.txt` on `main`.
     let base_info = objs
@@ -512,7 +448,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions_and_fires_s3_notifications_on
     assert!(diff.entries.iter().all(|e| e.service == MemberService::S3));
     assert!(!serde_json::to_string(&diff).unwrap().contains("key_hex"));
 
-    // Merge through live AgentBranchRpc -> S3MergeApplier -> AgentS3MergeNotifier -> SQS.
+    // Merge through live AgentBranchRpc -> S3MergeApplier -> ObjectService.
     let report = match br_client.call(&BranchRpcReq::MergeBranch(MergeBranchReq {
         source_branch: br_id,
         target_branch: BranchId::main(),
@@ -537,36 +473,6 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions_and_fires_s3_notifications_on
     assert_eq!(objs.head_object(ds, "new-a.txt")?.size, 9);
     assert_eq!(objs.head_object(ds, "new-b.txt")?.size, 9);
 
-    // Verify configured S3 notification fired ONCE per object via live SQS queue!
-    let msgs = tokio_rt.block_on(async {
-        sqs.receive_message(&ReceiveMessageReq {
-            queue_url,
-            max_number_of_messages: Some(10),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .messages
-    });
-    assert_eq!(
-        msgs.len(),
-        3,
-        "expected exactly 1 S3 notification per merged object"
-    );
-    let mut notified_keys: Vec<String> = msgs
-        .iter()
-        .map(|m| {
-            let v: serde_json::Value = serde_json::from_str(&m.body).unwrap();
-            assert_eq!(v["Records"][0]["eventSource"], "aws:s3");
-            assert_eq!(v["Records"][0]["eventName"], "ObjectCreated:Put");
-            v["Records"][0]["s3"]["object"]["key"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    notified_keys.sort();
-    assert_eq!(notified_keys, ["existing.txt", "new-a.txt", "new-b.txt"]);
     Ok(())
 }
 
@@ -574,8 +480,34 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions_and_fires_s3_notifications_on
 fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() -> Result<()> {
     fn measure_for_table_size(total_rows: i64, changed_rows: i64) -> Result<(u64, u64)> {
         let dir = tempfile::tempdir()?;
-        let (_owner, rt) = open_test_table_runtime(&dir.path().join("ac6.img"))?;
+        let stores = pool::MicroStoreRouter::open_with_image_capacity(
+            pool::MicroStoreConfig {
+                nvme_shards_per_disk: 4,
+                ..Default::default()
+            },
+            vec![pool::DiskSpec {
+                disk_id: "scale".into(),
+                control_path: dir.path().join("scale"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+            4 << 30,
+        )?;
+        assert_eq!(stores.shards().len(), 4);
         let tid = TableId(506);
+        let shard = stores.shard_for_key_healthy(&tid.0.to_be_bytes())?;
+        let store = shard.raw_store();
+        let rt = TableRuntime::open(
+            Arc::clone(&store),
+            shard.runtime().clone(),
+            TableRuntimeConfig {
+                partition_id: PartitionId(1),
+                group_id: ReplicaGroupId([7; 16]),
+                auto_rag_poll_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )?;
         let schema: TableSchema = j(&format!(
             r#"{{
                 "id": {},
@@ -595,18 +527,32 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         ));
         rt.create_table(&schema)?;
 
-        for i in 0..total_rows {
-            let item = BTreeMap::from([
-                ("pk".into(), AttributeValue::S(format!("row-{i:06}"))),
-                ("v".into(), AttributeValue::S("base".into())),
-            ]);
-            rt.put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
+        // Populate the real row keyspace with the canonical codec in bounded batches.
+        // Fixture preparation is deliberately outside the measured production diff/merge path.
+        for start in (0..total_rows).step_by(256) {
+            let mut tx = table::engine::write_tx::TableWriteTx::new(
+                store.snapshot()?,
+                Arc::clone(rt.engine().slab_port()),
+            );
+            for i in start..(start + 256).min(total_rows) {
+                let pk = format!("row-{i:06}");
+                let item = BTreeMap::from([
+                    ("pk".into(), AttributeValue::S(pk.clone())),
+                    ("v".into(), AttributeValue::S("base".into())),
+                ]);
+                let key = table::keys::row_key(
+                    tid,
+                    &TableKey {
+                        pk: KeyScalar::String(pk),
+                        sk: None,
+                    },
+                )?;
+                let raw = table::engine::codec::encode_row_for_write_tx(&mut tx, &item, None)?;
+                tx.put(&key, &raw)?;
+            }
+            tx.apply_to_store(&store, Duration::from_secs(5))?;
         }
+        store.flush_delta_overlay()?;
 
         let br = BranchId::parse("feat/scale-10")?;
         rt.create_branch(&CreateBranchReq {
@@ -661,18 +607,544 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
     }
 
     let (diff_small, merge_small) = measure_for_table_size(50, 10)?;
-    let (diff_large, merge_large) = measure_for_table_size(2_000, 10)?;
+    let (diff_large, merge_large) = measure_for_table_size(1_000_000, 10)?;
 
-    // Exact invariance: 40x larger table must do the exact same O(10) data reads!
+    // Exact invariance: one million rows must perform the same actual KV work as 50 rows.
     assert_eq!(diff_small, diff_large);
     assert_eq!(merge_small, merge_large);
     assert!(
-        diff_large <= 35,
+        diff_large <= 64,
         "expected O(10) diff reads, got {diff_large}"
     );
     assert!(
-        merge_large <= 70,
+        merge_large <= 512,
         "expected O(10) merge reads, got {merge_large}"
     );
     Ok(())
+}
+
+// Faults are injected around the actual TableMergeApplier, not a fake row store.
+type BeforeMerge = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+struct InterruptTableMerge {
+    inner: Arc<dyn contracts::branch::BranchMergeApplier>,
+    calls: std::sync::atomic::AtomicUsize,
+    fail_after: usize,
+    before: Option<BeforeMerge>,
+}
+impl contracts::branch::BranchMergeApplier for InterruptTableMerge {
+    fn service(&self) -> MemberService {
+        MemberService::Table
+    }
+    fn apply(
+        &self,
+        batch: &[contracts::branch::TypedChange],
+        ctx: &contracts::branch::MergeCtx,
+    ) -> Result<contracts::branch::ApplyReport> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call == 1
+            && let Some(before) = &self.before
+        {
+            before()?;
+        }
+        let report = self.inner.apply(batch, ctx)?;
+        if call == self.fail_after {
+            return Err(model::Error::OutcomeUnknown(
+                "injected loss after committed table service effect".into(),
+            ));
+        }
+        Ok(report)
+    }
+}
+
+fn interrupted_store(
+    rt: &TableRuntime,
+    fail_after: usize,
+    before: Option<BeforeMerge>,
+) -> pool::branch::BranchStore {
+    let store = rt.branch_store();
+    let registry = store.merge_registry().as_ref().clone();
+    let inner = Arc::clone(
+        registry
+            .applier(MemberService::Table)
+            .expect("real table applier"),
+    );
+    store.with_merge_registry(Arc::new(registry.with_applier(Arc::new(
+        InterruptTableMerge {
+            inner,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_after,
+            before,
+        },
+    ))))
+}
+fn branch_context(id: &BranchId) -> TableBranchContext {
+    TableBranchContext {
+        branch_name: Some(id.as_str().to_owned()),
+        as_of_ms: None,
+    }
+}
+fn test_put(tid: TableId, pk: &str, value: &str) -> PutItemReq {
+    PutItemReq {
+        table_id: tid,
+        item: make_row(pk, 1, value, "c", [1.0, 0.0, 0.0, 0.0]),
+        condition: None,
+        return_values: ReturnValues::None,
+    }
+}
+fn test_merge_req(id: &BranchId, merge_id: &str) -> MergeBranchReq {
+    MergeBranchReq {
+        source_branch: id.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+        merge_id: Some(merge_id.into()),
+    }
+}
+fn create_table_branch(
+    rt: &TableRuntime,
+    id: &BranchId,
+    name: &str,
+    parent: Option<BranchId>,
+) -> Result<()> {
+    rt.create_branch(&CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: parent,
+        scope: BranchScope::Table(name.into()),
+        as_of: None,
+    })?;
+    Ok(())
+}
+fn cdc_count(rt: &TableRuntime, tid: TableId) -> Result<usize> {
+    Ok(rt
+        .poll_cdc(&PollCdcReq {
+            table_id: tid,
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 100,
+        })?
+        .records
+        .len())
+}
+
+#[test]
+fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source_fence()
+-> Result<()> {
+    use contracts::branch::{BranchStatus, DeleteBranchReq};
+    use model::Error;
+    for fail_after in [1, 2] {
+        let dir = tempfile::tempdir()?;
+        let cfg = k4_agent_cfg(
+            "merge-restart",
+            "rack-a",
+            &dir.path().join("data"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            32,
+        );
+        let node = AgentNode::start(cfg.clone())?;
+        assert_eq!(node.microstore_router().shards().len(), 4);
+        let table_router = node.table_router().expect("table router");
+        let schema =
+            table_router.create_table(&table_schema_with_gsi_and_vec(1, "merge_restart").into())?;
+        let rt = table_router.engine_for_table(schema.id)?;
+        rt.set_cdc_stream_enabled(schema.id, true)?;
+        let id = BranchId::parse("merge-restart-source")?;
+        create_table_branch(&rt, &id, &schema.name, None)?;
+        let branch = branch_context(&id);
+        for pk in ["a", "b"] {
+            rt.put_item_branch(&test_put(schema.id, pk, "branch"), Some(&branch))?;
+        }
+        let req = test_merge_req(&id, "merge-restart-id");
+        let injected = interrupted_store(&rt, fail_after, None);
+        assert!(matches!(
+            injected.merge_branch_with_page_size(&req, 2),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(cdc_count(&rt, schema.id)?, fail_after);
+        assert_eq!(rt.get_branch(&id)?.status, BranchStatus::Merging);
+        assert!(
+            rt.put_item_branch(
+                &test_put(schema.id, "0-behind-cursor", "late"),
+                Some(&branch)
+            )
+            .is_err()
+        );
+        assert!(
+            rt.delete_branch(&DeleteBranchReq {
+                branch_id: id.clone()
+            })
+            .is_err()
+        );
+        drop((injected, rt, table_router));
+        node.shutdown()?;
+
+        let restarted = AgentNode::start(cfg)?;
+        let router = restarted.table_router().expect("table router");
+        let rt = router.engine_for_table(schema.id)?;
+        assert_eq!(rt.get_branch(&id)?.status, BranchStatus::Merging);
+        assert!(
+            rt.put_item_branch(
+                &test_put(schema.id, "0-behind-cursor", "late"),
+                Some(&branch)
+            )
+            .is_err()
+        );
+
+        // Same merge ID concurrent invocations serialize; both report the same committed result.
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| rt.merge_branch(&req));
+            let right = scope.spawn(|| rt.merge_branch(&req));
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let (left, right) = (left?, right?);
+        assert_eq!((left.applied, right.applied), (2, 2));
+        assert_eq!(left.committed_generation, right.committed_generation);
+        assert!(left.committed_generation.is_some());
+        assert_eq!(cdc_count(&rt, schema.id)?, 2);
+        rt.delete_branch(&DeleteBranchReq {
+            branch_id: id.clone(),
+        })?;
+        {
+            let snap = rt.branch_store().store().snapshot()?;
+            assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+            assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+        }
+        create_table_branch(&rt, &id, &schema.name, None)?;
+        assert!(matches!(rt.merge_branch(&req), Err(Error::Conflict(_))));
+        assert_eq!(rt.get_branch(&id)?.overlay_key_count, 0);
+        assert_eq!(cdc_count(&rt, schema.id)?, 2);
+        drop((rt, router));
+        restarted.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn table_merge_conflict_at_service_boundary_and_after_resume_is_not_overwritten() -> Result<()> {
+    use model::Error;
+    let dir = tempfile::tempdir()?;
+    let cfg = k4_agent_cfg(
+        "merge-conflict",
+        "rack-a",
+        &dir.path().join("data"),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        false,
+        32,
+    );
+    let node = AgentNode::start(cfg)?;
+    assert_eq!(node.microstore_router().shards().len(), 4);
+    let router = node.table_router().expect("table router");
+    let schema =
+        router.create_table(&table_schema_with_gsi_and_vec(1, "merge_conflicts").into())?;
+    let rt = router.engine_for_table(schema.id)?;
+    let tid = schema.id;
+    rt.set_cdc_stream_enabled(tid, true)?;
+    let first = BranchId::parse("preflight-race")?;
+    create_table_branch(&rt, &first, &schema.name, None)?;
+    for pk in ["a", "b"] {
+        rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&first)))?;
+    }
+    let main = Arc::clone(&rt);
+    let injected = interrupted_store(
+        &rt,
+        usize::MAX,
+        Some(Arc::new(move || {
+            main.put_item(&test_put(tid, "a", "concurrent"))?;
+            Ok(())
+        })),
+    );
+    let req = test_merge_req(&first, "race-before-service");
+    assert!(matches!(
+        injected.merge_branch(&req),
+        Err(Error::Conflict(_))
+    ));
+    let report = rt.merge_branch(&req)?;
+    assert_eq!((report.applied, report.conflicts.len()), (0, 1));
+    assert!(report.committed_generation.is_none());
+    assert_eq!(cdc_count(&rt, tid)?, 1);
+    drop(injected);
+
+    let next = BranchId::parse("resume-conflict")?;
+    create_table_branch(&rt, &next, &schema.name, None)?;
+    for pk in ["c", "d"] {
+        rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&next)))?;
+    }
+    let req = test_merge_req(&next, "resume-conflict-id");
+    let injected = interrupted_store(&rt, 1, None);
+    assert!(matches!(
+        injected.merge_branch_with_page_size(&req, 1),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    rt.put_item(&test_put(tid, "d", "concurrent"))?;
+    let report = rt.merge_branch(&req)?;
+    assert_eq!((report.applied, report.conflicts.len()), (1, 1));
+    assert!(report.committed_generation.is_none());
+    assert_eq!(cdc_count(&rt, tid)?, 3);
+    let item = rt
+        .get_item(&GetItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("d".into()),
+                sk: Some(KeyScalar::Number("1".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item
+        .expect("concurrent row");
+    assert_eq!(
+        item.get("tag"),
+        Some(&AttributeValue::S("concurrent".into()))
+    );
+    drop((injected, rt, router));
+    node.shutdown()
+}
+
+#[test]
+fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = k4_agent_cfg(
+        "merge-history",
+        "rack-a",
+        &dir.path().join("data"),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        false,
+        32,
+    );
+    let node = AgentNode::start(cfg)?;
+    assert_eq!(node.microstore_router().shards().len(), 4);
+    let router = node.table_router().expect("table router");
+    let schema = router.create_table(&table_schema_with_gsi_and_vec(1, "merge_history").into())?;
+    let rt = router.engine_for_table(schema.id)?;
+    let tid = schema.id;
+    rt.put_item(&test_put(tid, "a", "base"))?;
+    let old = BranchId::parse("older")?;
+    create_table_branch(&rt, &old, &schema.name, None)?;
+    rt.put_item(&test_put(tid, "a", "newer"))?;
+    let new = BranchId::parse("newer")?;
+    create_table_branch(&rt, &new, &schema.name, None)?;
+    // Neither branch overlays a; the effective pinned bases differ.
+    let diff = |source: &BranchId, target: &BranchId| {
+        rt.diff_branches(&DiffBranchReq {
+            source_branch: source.clone(),
+            target_branch: target.clone(),
+            cursor: None,
+            limit: Some(100),
+        })
+    };
+    let page = diff(&old, &new)?;
+    assert_eq!(page.entries.len(), 1);
+    assert_ne!(page.entries[0].branch_etag, page.entries[0].main_etag);
+    rt.put_item_branch(&test_put(tid, "a", "newer"), Some(&branch_context(&old)))?;
+    assert!(diff(&old, &BranchId::main())?.entries.is_empty());
+    let report = rt.merge_branch(&test_merge_req(&old, "convergent"))?;
+    assert_eq!((report.applied, report.conflicts.len()), (0, 1));
+    assert!(report.committed_generation.is_none());
+
+    rt.put_item_branch(
+        &test_put(tid, "b", "parent-before"),
+        Some(&branch_context(&new)),
+    )?;
+    let child = BranchId::parse("child-pinned")?;
+    create_table_branch(&rt, &child, &schema.name, Some(new.clone()))?;
+    rt.put_item_branch(
+        &test_put(tid, "b", "parent-after"),
+        Some(&branch_context(&new)),
+    )?;
+    let nested = diff(&child, &new)?;
+    assert_eq!(nested.entries.len(), 1);
+    assert_ne!(nested.entries[0].branch_etag, nested.entries[0].main_etag);
+    let mut invalid = test_merge_req(&child, "non-main-target");
+    invalid.target_branch = new;
+    assert!(matches!(
+        rt.merge_branch(&invalid),
+        Err(model::Error::InvalidArgument(_))
+    ));
+    drop((rt, router));
+    node.shutdown()
+}
+
+#[test]
+fn table_merge_checkpoint_and_cdc_survive_primary_loss_and_follower_restart() -> Result<()> {
+    use super::{
+        bind_ephemeral_listeners,
+        wave16a_multishard::{ReplSpec, attach_repl},
+    };
+    use contracts::branch::BranchStatus;
+    let dir = tempfile::tempdir()?;
+    let mut listeners = bind_ephemeral_listeners(2).into_iter();
+    let p_listener = listeners.next().unwrap();
+    let f_listener = listeners.next().unwrap();
+    let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
+    let p_root = dir.path().join("primary");
+    let f_root = dir.path().join("follower");
+    let mut p_cfg = k4_agent_cfg(
+        "merge-primary",
+        "rack-a",
+        &p_root.join("data"),
+        p_addr,
+        false,
+        32,
+    );
+    let mut f_cfg = k4_agent_cfg(
+        "merge-follower",
+        "rack-b",
+        &f_root.join("data"),
+        f_addr,
+        false,
+        32,
+    );
+    attach_repl(
+        &mut p_cfg,
+        ReplSpec {
+            role: "primary",
+            replica_id: 1,
+            group_id: 27,
+            peer_id: 2,
+            peer_node: "merge-follower",
+            peer_rack: "rack-b",
+            peer_addr: f_addr,
+            root: &p_root,
+        },
+    );
+    attach_repl(
+        &mut f_cfg,
+        ReplSpec {
+            role: "follower",
+            replica_id: 2,
+            group_id: 27,
+            peer_id: 1,
+            peer_node: "merge-primary",
+            peer_rack: "rack-a",
+            peer_addr: p_addr,
+            root: &f_root,
+        },
+    );
+    let primary = AgentNode::start_with_listener(p_cfg, p_listener)?;
+    let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
+    let (p_router, f_router) = (primary.microstore_router(), follower.microstore_router());
+    assert_eq!((p_router.shards().len(), f_router.shards().len()), (4, 4));
+    let tables = primary.table_router().expect("primary table router");
+    let schema =
+        tables.create_table(&table_schema_with_gsi_and_vec(1, "replicated_merge").into())?;
+    let tid = schema.id;
+    let rt = tables.engine_for_table(tid)?;
+    rt.set_cdc_stream_enabled(tid, true)?;
+    let id = BranchId::parse("replicated-merge")?;
+    create_table_branch(&rt, &id, &schema.name, None)?;
+    for pk in ["a", "b"] {
+        rt.put_item_branch(&test_put(tid, pk, "branch"), Some(&branch_context(&id)))?;
+    }
+    let req = test_merge_req(&id, "replicated-merge-id");
+    let injected = interrupted_store(&rt, 1, None);
+    assert!(matches!(
+        injected.merge_branch(&req),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(cdc_count(&rt, tid)?, 1);
+    let shard_id = p_router
+        .shard_for_key_healthy(&tid.0.to_be_bytes())?
+        .shard_id;
+    p_router
+        .shard_by_id(shard_id)
+        .unwrap()
+        .runtime()
+        .read_fence()?;
+    let follower_shard = f_router.shard_by_id(shard_id).unwrap();
+    assert_eq!(
+        follower_shard.branch_store().get_branch(&id)?.status,
+        BranchStatus::Merging
+    );
+    assert!(
+        follower_shard
+            .branch_store()
+            .has_merge_id("replicated-merge-id")?
+    );
+    drop((follower_shard, injected, rt, tables, p_router, f_router));
+    primary.shutdown()?;
+    follower.shutdown()?;
+    f_cfg.network.rpc_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let restarted = AgentNode::start(f_cfg)?;
+    let stores = restarted.microstore_router();
+    let shard = stores.shard_by_id(shard_id).unwrap();
+    let bs = shard.branch_store();
+    assert_eq!(bs.get_branch(&id)?.status, BranchStatus::Merging);
+    assert!(bs.has_merge_id("replicated-merge-id")?);
+    let tables = restarted
+        .table_router()
+        .expect("reopened follower table router");
+    let rt = tables.engine_for_table(tid)?;
+    assert_eq!(cdc_count(&rt, tid)?, 1);
+    assert!(
+        rt.merge_branch(&req).is_err(),
+        "follower may not execute a pending merge"
+    );
+    drop((rt, tables, bs, shard, stores));
+    restarted.shutdown()
+}
+
+#[test]
+fn routed_merge_id_cannot_attach_to_recreated_branch_on_another_shard() -> Result<()> {
+    use contracts::branch::DeleteBranchReq;
+    let dir = tempfile::tempdir()?;
+    let cfg = k4_agent_cfg(
+        "merge-identity",
+        "rack-a",
+        &dir.path().join("data"),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        false,
+        32,
+    );
+    let node = AgentNode::start(cfg)?;
+    let stores = node.microstore_router();
+    assert_eq!(stores.shards().len(), 4);
+    let tables = node.table_router().expect("table router");
+    let first = tables.create_table(&table_schema_with_gsi_and_vec(1, "identity_first").into())?;
+    let first_shard = stores
+        .shard_for_key_healthy(&first.id.0.to_be_bytes())?
+        .shard_id;
+    let mut second = None;
+    for i in 0..16 {
+        let schema = tables.create_table(
+            &table_schema_with_gsi_and_vec(1, &format!("identity_other_{i}")).into(),
+        )?;
+        if stores
+            .shard_for_key_healthy(&schema.id.0.to_be_bytes())?
+            .shard_id
+            != first_shard
+        {
+            second = Some(schema);
+            break;
+        }
+    }
+    let second = second.expect("table on a different shard");
+    let br = test_pki()
+        .console_peer_pool()
+        .branch_client(node.rpc_addr(), Duration::from_secs(5))?;
+    let id = BranchId::parse("reused-branch-name")?;
+    let create = |name: &str| {
+        BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table(name.into()),
+            as_of: None,
+        })
+    };
+    br.call(&create(&first.name))?;
+    let req = test_merge_req(&id, "retained-cross-shard-id");
+    let result = br.call(&BranchRpcReq::MergeBranch(req.clone()))?;
+    assert!(
+        matches!(result, BranchRpcResp::Merge(report) if report.committed_generation.is_some())
+    );
+    br.call(&BranchRpcReq::DeleteBranch(DeleteBranchReq {
+        branch_id: id.clone(),
+    }))?;
+    br.call(&create(&second.name))?;
+    assert!(matches!(
+        br.call(&BranchRpcReq::MergeBranch(req)),
+        Err(model::Error::Conflict(_))
+    ));
+    drop((br, tables, stores));
+    node.shutdown()
 }

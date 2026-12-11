@@ -62,7 +62,7 @@ fn write_common_fields(w: &mut BinaryWriter, version: u16, meta: &BranchRef) -> 
     w.write_u8(match meta.status {
         BranchStatus::Active => 0,
         BranchStatus::Merged => 1,
-        BranchStatus::Deleted => 2,
+        BranchStatus::Deleted => 2,BranchStatus::Merging=>3,
     });
     Ok(())
 }
@@ -151,7 +151,7 @@ fn read_common_fields(r: &mut BinaryReader<'_>, expected_version: u16) -> Result
     let status = match r.read_u8()? {
         0 => BranchStatus::Active,
         1 => BranchStatus::Merged,
-        2 => BranchStatus::Deleted,
+        2 => BranchStatus::Deleted,3=>BranchStatus::Merging,
         other => {
             return Err(Error::Corruption(
                 format!("corrupt BranchRef: unknown status tag {other}").into(),
@@ -230,7 +230,202 @@ pub fn decode_ref_with_format(bytes: &[u8]) -> Result<(BranchRef, BranchFrameFor
     } else {
         Err(Error::Corruption("corrupt BranchRef: invalid magic".into()))
     }
+}
+
+/// Fingerprint the encoded durable table row for three-way validation under the table writer.
+pub fn row_etag(raw: &[u8]) -> String {
+    model::hex::encode(blake3::hash(raw).as_bytes())
+}
+
+/// Durable service checkpoint record for resumable, idempotent branch merges.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeProgress {
+    pub merge_id: String,
+    pub source_branch: BranchId,
+    pub target_branch: BranchId,
+    pub strategy: MergeStrategy,
+    pub next_cursor: Option<Vec<u8>>,
+    pub applied: u64,
+    pub skipped: u64,
+    pub completed: bool,
+    pub committed_generation: Option<u64>,
+    pub merged_at_ms: u64,
+}
+
+impl MergeProgress {
+    /// Advance only on a strictly ordered service result with matching merge identity.
+    pub fn advance(
+        &mut self,
+        ctx: &contracts::branch::MergeCtx,
+        report: contracts::branch::ApplyReport,
+    ) -> Result<()> {
+        if self.completed
+            || self.merge_id != ctx.merge_id
+            || self.source_branch != ctx.source_branch
+            || self.target_branch != ctx.target_branch
+            || self.strategy != ctx.strategy
+            || self
+                .next_cursor
+                .as_ref()
+                .is_some_and(|prior| prior >= &ctx.cursor)
+            || report.applied.saturating_add(report.skipped) != 1
+        {
+            return Err(Error::Conflict(
+                "merge checkpoint does not admit service result".into(),
+            ));
+        }
+        self.next_cursor = Some(ctx.cursor.clone());
+        self.applied = self.applied.saturating_add(report.applied);
+        self.skipped = self.skipped.saturating_add(report.skipped);
+        Ok(())
+    }
+}
+
+/// Encodes [`MergeProgress`] into a `GJBM01` BLAKE3-sealed binary frame.
+pub fn encode_merge_progress(progress: &MergeProgress) -> Result<Vec<u8>> {
+    validate_merge_id(&progress.merge_id)?;
+    seal_blake3_frame_with(MERGE_PROGRESS_MAGIC, 128, |out| {
+        let mut w = BinaryWriter::from_vec(std::mem::take(out));
+        let res = (|| -> Result<()> {
+            w.write_u16_be(REF_VERSION);
+            w.write_str_u16(
+                &progress.merge_id,
+                MAX_MERGE_ID_BYTES,
+                "merge_id",
+                Endian::Big,
+            )?;
+            w.write_str_u16(
+                progress.source_branch.as_str(),
+                MAX_BRANCH_ID_BYTES,
+                "source_branch",
+                Endian::Big,
+            )?;
+            w.write_str_u16(
+                progress.target_branch.as_str(),
+                MAX_BRANCH_ID_BYTES,
+                "target_branch",
+                Endian::Big,
+            )?;
+            w.write_u8(match progress.strategy {
+                MergeStrategy::FailOnConflict => 0,
+                MergeStrategy::PreferBranch => 1,
+                MergeStrategy::PreferMain => 2,
+            });
+            match &progress.next_cursor {
+                Some(cursor) => {
+                    w.write_u8(1);
+                    w.write_bytes_u32(
+                        cursor,
+                        volume::tree::MAX_KEY_BYTES,
+                        "merge_next_cursor",
+                        Endian::Big,
+                    )?;
+                }
+                None => w.write_u8(0),
+            }
+            w.write_u64_be(progress.applied);
+            w.write_u64_be(progress.skipped);
+            w.write_u8(u8::from(progress.completed));
+            match progress.committed_generation {
+                Some(g) => {
+                    w.write_u8(1);
+                    w.write_u64_be(g);
+                }
+                None => w.write_u8(0),
+            }
+            w.write_u64_be(progress.merged_at_ms);
+            Ok(())
+        })();
+        *out = w.into_bytes();
+        res
+    })
+}
+
+/// Decodes and BLAKE3-verifies a `GJBM01` [`MergeProgress`] frame.
+pub fn decode_merge_progress(bytes: &[u8]) -> Result<MergeProgress> {
+    let body = verify_blake3_frame(bytes, MERGE_PROGRESS_MAGIC, MERGE_PROGRESS_MIN_BODY_BYTES)?;
+    let mut r = BinaryReader::new(body, "MergeProgress");
+    let version = r.read_u16_be()?;
+    if version != REF_VERSION {
+        return Err(Error::Corruption(
+            format!("corrupt MergeProgress: unsupported version {version}").into(),
+        ));
+    }
+    let merge_id = r
+        .read_str_u16(MAX_MERGE_ID_BYTES, "merge_id", Endian::Big)?
+        .to_owned();
+    validate_merge_id(&merge_id)
+        .map_err(|_| Error::Corruption("invalid merge_id in MergeProgress frame".into()))?;
+    let source_branch =
+        BranchId::parse(r.read_str_u16(MAX_BRANCH_ID_BYTES, "source_branch", Endian::Big)?)
+            .map_err(|_| {
+                Error::Corruption("invalid source_branch in MergeProgress frame".into())
+            })?;
+    let target_branch =
+        BranchId::parse(r.read_str_u16(MAX_BRANCH_ID_BYTES, "target_branch", Endian::Big)?)
+            .map_err(|_| {
+                Error::Corruption("invalid target_branch in MergeProgress frame".into())
+            })?;
+    let strategy = match r.read_u8()? {
+        0 => MergeStrategy::FailOnConflict,
+        1 => MergeStrategy::PreferBranch,
+        2 => MergeStrategy::PreferMain,
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt MergeProgress: unknown strategy tag {other}").into(),
+            ));
+        }
+    };
+    let next_cursor = match r.read_u8()? {
+        0 => None,
+        1 => Some(
+            r.read_bytes_u32(
+                volume::tree::MAX_KEY_BYTES,
+                "merge_next_cursor",
+                Endian::Big,
+            )?
+            .to_vec(),
+        ),
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt MergeProgress: unknown cursor flag {other}").into(),
+            ));
+        }
+    };
+    let applied = r.read_u64_be()?;
+    let skipped = r.read_u64_be()?;
+    let completed = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt MergeProgress: unknown completed flag {other}").into(),
+            ));
+        }
+    };
+    let committed_generation = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_u64_be()?),
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt MergeProgress: unknown generation flag {other}").into(),
+            ));
+        }
+    };
+    let merged_at_ms = r.read_u64_be()?;
+    r.finish()?;
+    Ok(MergeProgress {
+        merge_id,
+        source_branch,
+        target_branch,
+        strategy,
+        next_cursor,
+        applied,
+        skipped,
+        completed,
+        committed_generation,
+        merged_at_ms,
+    })
 }
 
 /// Fixed-width 24-byte per-branch lineage/mutation generation counters stored at `\x82branch_state/<id>`.

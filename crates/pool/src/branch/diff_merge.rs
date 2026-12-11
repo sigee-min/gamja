@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `O(|delta|)` typed branch diff and resumable per-service write-path merge.
+//! Typed branch diff and resumable per-service write-path merge. Main-target scans are delta-only.
 
 use super::{
     commit::{OwnedKvOp, commit_branch_ops},
@@ -14,55 +14,48 @@ use branch::{
 use contracts::{
     branch::{
         BranchDiffEntry, BranchStatus, DiffBranchReq, DiffPage, MAX_BRANCH_DIFF_LIMIT,
-        MemberService, MergeBranchReq, MergeCtx, MergeReport, MergeStrategy, TypedChange,
+        MemberService, MergeBranchReq, MergeCtx, MergeReport, MergeStrategy,
     },
     storage::KvDurabilityPort,
 };
 use model::{Error, Result};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use volume::Store;
 
-/// Exact data-key read counters recorded during a typed diff or merge operation.
+/// Logical volume read delta across the entire operation (including service writes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiffReadStats {
-    pub overlay_entries_scanned: u64,
-    pub main_point_reads: u64,
-    pub hist_lookups: u64,
+    pub logical_key_reads: u64,
 }
 
 impl DiffReadStats {
     pub const fn total_data_reads(self) -> u64 {
-        self.overlay_entries_scanned
-            .saturating_add(self.main_point_reads)
-            .saturating_add(self.hist_lookups)
+        self.logical_key_reads
     }
 }
-
-/// Scan ONLY `\x82br/<source>\0` (and `\x82br/<target>\0` for branch-to-branch diffs) in `O(|delta|)`
-/// and return one typed [`DiffPage`] (at most [`MAX_BRANCH_DIFF_LIMIT`] = 1,000 entries).
-pub(super) fn diff_branches_with_stats(
+/// Scan the source overlay for main-target diffs, and effective historical table candidates
+/// for branch-to-branch diffs; return one bounded typed page.
+pub(super) fn diff_branches(
     store: &Arc<Store>,
     registry: &MergeApplierRegistry,
     req: &DiffBranchReq,
-) -> Result<(DiffPage, DiffReadStats)> {
+) -> Result<DiffPage> {
     let snap = store.snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
-    let _target_ref = get_branch_from_snapshot(&snap, &req.target_branch)?;
     if req.source_branch == req.target_branch {
-        return Ok((DiffPage::default(), DiffReadStats::default()));
+        return Ok(DiffPage::default());
     }
     let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
     let limit = req
         .limit
         .unwrap_or(MAX_BRANCH_DIFF_LIMIT)
         .min(MAX_BRANCH_DIFF_LIMIT);
-    let mut stats = DiffReadStats::default();
     let mut scan_ctx = ScanCtx {
         snap: &snap,
         registry,
         source_ref: &source_ref,
         decode_payload: false,
-        stats: &mut stats,
+        merge_candidates: false,
     };
     let page = scan_typed_page(&mut scan_ctx, &req.target_branch, after.as_deref(), limit)?;
     let next_cursor = if page.has_more {
@@ -70,14 +63,11 @@ pub(super) fn diff_branches_with_stats(
     } else {
         None
     };
-    let entries = page.changes.into_iter().map(|c| c.entry).collect();
-    Ok((
-        DiffPage {
-            entries,
-            next_cursor,
-        },
-        stats,
-    ))
+    let entries = page.changes.into_iter().map(|c| c.typed.entry).collect();
+    Ok(DiffPage {
+        entries,
+        next_cursor,
+    })
 }
 
 /// Resumable, three-way, per-service write-path branch merge.
@@ -88,128 +78,139 @@ pub(super) fn merge_branch_with_page_size(
     req: &MergeBranchReq,
     now_ms: u64,
     page_size: usize,
-) -> Result<(MergeReport, DiffReadStats)> {
+    check_identity: impl FnOnce(&str) -> Result<()>,
+) -> Result<MergeReport> {
     bridge.before_write(0)?;
-    if !req.target_branch.is_main() {
-        return Err(Error::InvalidArgument(
-            "typed branch merge currently supports target_branch = 'main' only".into(),
-        ));
-    }
     let page_limit = page_size.clamp(1, MAX_BRANCH_DIFF_LIMIT);
+    let binding_key = keys::branch_merge_binding_key(&req.source_branch);
+    // A caller without an explicit ID can retry an interrupted invocation by its durable source
+    // binding. A completed ID cannot attach to a different incarnation after deletion.
     let merge_id = match &req.merge_id {
         Some(id) => id.clone(),
-        None => generate_merge_id()?,
+        None => match store.snapshot()?.get(&binding_key)? {
+            Some(raw) => decode_binding(&raw)?,
+            None => generate_merge_id()?,
+        },
     };
+    let _execution = keys::lock_merge(&merge_id);
+    check_identity(&merge_id)?;
     let merge_key = keys::branch_merge_key(&merge_id)?;
-    let mut stats = DiffReadStats::default();
 
-    // Step 1: Check durable checkpoint for resumable / idempotent execution.
-    let existing_progress = store
-        .snapshot()?
-        .get_with(&merge_key, decode_merge_progress)?;
-    if let Some(progress) = &existing_progress {
-        if progress.source_branch != req.source_branch
-            || progress.target_branch != req.target_branch
-            || progress.strategy != req.strategy
-        {
-            return Err(Error::Conflict(
-                "merge_id is already bound to different merge parameters".into(),
-            ));
-        }
-        if progress.completed {
-            return Ok((
-                MergeReport {
-                    merge_id: progress.merge_id.clone(),
-                    source_branch: progress.source_branch.clone(),
-                    target_branch: progress.target_branch.clone(),
-                    strategy: progress.strategy,
-                    applied: progress.applied,
-                    skipped: progress.skipped,
-                    conflicts: Vec::new(),
-                    committed_generation: progress.committed_generation,
-                    merged_at_ms: progress.merged_at_ms,
-                },
-                stats,
-            ));
-        }
-    }
-
-    let snap = store.snapshot()?;
-    let mut source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
-    if source_ref.status != BranchStatus::Active {
-        return Err(Error::Conflict(
-            format!("source branch '{}' is not active", req.source_branch).into(),
-        ));
-    }
-    drop(snap);
-
-    // Step 2: Fresh merge pre-flight conflict scan across all pages BEFORE writing anything.
-    if existing_progress.is_none() && req.strategy == MergeStrategy::FailOnConflict {
-        let mut conflicts = Vec::new();
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let snap = store.snapshot()?;
-            let mut scan_ctx = ScanCtx {
-                snap: &snap,
-                registry,
-                source_ref: &source_ref,
-                decode_payload: false,
-                stats: &mut stats,
-            };
-            let page = scan_typed_page(
-                &mut scan_ctx,
-                &req.target_branch,
-                cursor.as_deref(),
-                page_limit,
-            )?;
-            drop(snap);
-            for change in &page.changes {
-                if is_conflict(&change.entry) {
-                    conflicts.push(change.entry.clone());
+    let (mut source_ref, mut progress) = {
+        let _catalog = keys::lock_catalog();
+        let _source = keys::lock_overlay(&req.source_branch);
+        let snap = store.snapshot()?;
+        let mut source = get_branch_from_snapshot(&snap, &req.source_branch)?;
+        let binding = snap.get(&binding_key)?;
+        let existing = snap.get_with(&merge_key, decode_merge_progress)?;
+        let mut progress = match existing {
+            Some(progress) => {
+                if binding.as_deref() != Some(merge_id.as_bytes())
+                    || progress.source_branch != req.source_branch
+                    || progress.target_branch != req.target_branch
+                    || progress.strategy != req.strategy
+                {
+                    return Err(Error::Conflict(
+                        "merge_id is bound to another source incarnation or merge parameters"
+                            .into(),
+                    ));
                 }
+                if progress.completed {
+                    if source.status != BranchStatus::Merged {
+                        return Err(Error::Corruption(
+                            "completed merge source is not merged".into(),
+                        ));
+                    }
+                    return Ok(report(&progress, Vec::new()));
+                }
+                if source.status != BranchStatus::Merging {
+                    return Err(Error::Corruption(
+                        "unfinished merge has no source lifecycle fence".into(),
+                    ));
+                }
+                progress
             }
-            if !page.has_more {
-                break;
-            }
-            cursor = page.last_raw_key;
-        }
-        if !conflicts.is_empty() {
-            return Ok((
-                MergeReport {
-                    merge_id,
+            None => {
+                if source.status != BranchStatus::Active || binding.is_some() {
+                    return Err(Error::Conflict(
+                        "source branch already has a merge or is not active".into(),
+                    ));
+                }
+                MergeProgress {
+                    merge_id: merge_id.clone(),
                     source_branch: req.source_branch.clone(),
                     target_branch: req.target_branch.clone(),
                     strategy: req.strategy,
+                    next_cursor: None,
                     applied: 0,
                     skipped: 0,
-                    conflicts,
+                    completed: false,
                     committed_generation: None,
                     merged_at_ms: now_ms,
-                },
-                stats,
-            ));
-        }
-    }
+                }
+            }
+        };
 
-    // Step 3: Paged apply through per-service BranchMergeAppliers with durable per-page checkpoint.
-    let mut progress = existing_progress.unwrap_or_else(|| MergeProgress {
-        merge_id: merge_id.clone(),
-        source_branch: req.source_branch.clone(),
-        target_branch: req.target_branch.clone(),
-        strategy: req.strategy,
-        next_cursor: None,
-        applied: 0,
-        skipped: 0,
-        completed: false,
-        committed_generation: None,
-        merged_at_ms: now_ms,
-    });
-    let ctx = MergeCtx {
-        merge_id: merge_id.clone(),
-        source_branch: req.source_branch.clone(),
-        target_branch: req.target_branch.clone(),
-        strategy: req.strategy,
-        now_ms,
+        // A fresh preflight (and the remaining suffix on resume) sees a single immutable
+        // snapshot. Table application also checks the pinned base at the owning writer so a
+        // concurrent main mutation cannot silently overwrite a conflict after this scan.
+        {
+            let mut conflicts = Vec::new();
+            let mut cursor = progress.next_cursor.clone();
+            loop {
+                let mut scan_ctx = ScanCtx {
+                    snap: &snap,
+                    registry,
+                    source_ref: &source,
+                    decode_payload: false,
+                    merge_candidates: true,
+                };
+                let page = scan_typed_page(
+                    &mut scan_ctx,
+                    &req.target_branch,
+                    cursor.as_deref(),
+                    page_limit,
+                )?;
+                for change in &page.changes {
+                    if registry.applier(change.typed.entry.service).is_none() {
+                        return Err(Error::InvalidArgument(
+                            "no registered service merge applier".into(),
+                        ));
+                    }
+                    if req.strategy == MergeStrategy::FailOnConflict
+                        && is_conflict(&change.typed.entry)
+                    {
+                        conflicts.push(change.typed.entry.clone());
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                cursor = page.last_raw_key;
+            }
+            if !conflicts.is_empty() {
+                return Ok(report(&progress, conflicts));
+            }
+        }
+        drop(snap);
+        if source.status == BranchStatus::Active {
+            source.status = BranchStatus::Merging;
+            progress.merged_at_ms = now_ms;
+            commit_branch_ops(
+                store,
+                bridge,
+                &[
+                    OwnedKvOp::Put(
+                        keys::branch_meta_key(&source.branch_id),
+                        encode_ref(&source)?,
+                    ),
+                    OwnedKvOp::Put(binding_key.clone(), merge_id.as_bytes().to_vec()),
+                    OwnedKvOp::Put(merge_key.clone(), encode_merge_progress(&progress)?),
+                ],
+                true,
+            )?;
+        }
+        (source, progress)
     };
 
     loop {
@@ -219,7 +220,7 @@ pub(super) fn merge_branch_with_page_size(
             registry,
             source_ref: &source_ref,
             decode_payload: true,
-            stats: &mut stats,
+            merge_candidates: true,
         };
         let page = scan_typed_page(
             &mut scan_ctx,
@@ -229,73 +230,131 @@ pub(super) fn merge_branch_with_page_size(
         )?;
         drop(snap);
 
-        let mut by_service: BTreeMap<MemberService, Vec<TypedChange>> = BTreeMap::new();
-        let mut page_skipped = 0u64;
+        // Execute in raw-key order; table appliers advance this exact cursor in the same
+        // transaction as their effect. No checkpoint can leap over an uncommitted operation.
         for change in page.changes {
-            if is_conflict(&change.entry) && req.strategy == MergeStrategy::PreferMain {
-                page_skipped = page_skipped.saturating_add(1);
-                continue;
+            let service = change.typed.entry.service;
+            let ctx = MergeCtx {
+                merge_id: merge_id.clone(),
+                source_branch: req.source_branch.clone(),
+                target_branch: req.target_branch.clone(),
+                strategy: req.strategy,
+                now_ms,
+                cursor: change.raw_key,
+            };
+            if service != MemberService::Table && is_conflict(&change.typed.entry) {
+                if req.strategy == MergeStrategy::FailOnConflict {
+                    return Ok(report(&progress, vec![change.typed.entry]));
+                }
+                if req.strategy == MergeStrategy::PreferMain {
+                    progress.advance(
+                        &ctx,
+                        contracts::branch::ApplyReport {
+                            applied: 0,
+                            skipped: 1,
+                        },
+                    )?;
+                    commit_branch_ops(
+                        store,
+                        bridge,
+                        &[OwnedKvOp::Put(
+                            merge_key.clone(),
+                            encode_merge_progress(&progress)?,
+                        )],
+                        true,
+                    )?;
+                    continue;
+                }
             }
-            by_service
-                .entry(change.entry.service)
-                .or_default()
-                .push(change);
-        }
-
-        let mut page_applied = 0u64;
-        for (service, batch) in &by_service {
-            let applier = registry.applier(*service).ok_or_else(|| {
+            let applier = registry.applier(service).ok_or_else(|| {
                 Error::InvalidArgument(
                     format!("no BranchMergeApplier registered for service '{service}'").into(),
                 )
             })?;
-            let report = applier.apply(batch, &ctx)?;
-            page_applied = page_applied.saturating_add(report.applied);
-            page_skipped = page_skipped.saturating_add(report.skipped);
+            let result = applier.apply(std::slice::from_ref(&change.typed), &ctx)?;
+            progress.advance(&ctx, result)?;
+            if service == MemberService::Table {
+                let durable = store
+                    .snapshot()?
+                    .get_with(&merge_key, decode_merge_progress)?;
+                if durable.as_ref() != Some(&progress) {
+                    return Err(Error::Corruption(
+                        "table merge effect did not atomically advance its checkpoint".into(),
+                    ));
+                }
+            } else {
+                // S3 publication and checkpoint will be unified at its native mutation boundary
+                // after the branch-registry change; the table path has no separate checkpoint.
+                commit_branch_ops(
+                    store,
+                    bridge,
+                    &[OwnedKvOp::Put(
+                        merge_key.clone(),
+                        encode_merge_progress(&progress)?,
+                    )],
+                    true,
+                )?;
+            }
+        }
+        if page.has_more {
+            continue;
         }
 
-        progress.applied = progress.applied.saturating_add(page_applied);
-        progress.skipped = progress.skipped.saturating_add(page_skipped);
-
-        if page.has_more {
-            progress.next_cursor = page.last_raw_key;
-            let encoded = encode_merge_progress(&progress)?;
-            commit_branch_ops(
-                store,
-                bridge,
-                &[OwnedKvOp::Put(merge_key.clone(), encoded)],
-                true,
-            )?;
-        } else {
-            let committed_gen = store.generation()?;
-            progress.next_cursor = None;
-            progress.completed = true;
-            progress.committed_generation = Some(committed_gen);
-            progress.merged_at_ms = now_ms;
-            source_ref.status = BranchStatus::Merged;
-            let ops = [
+        // Completion is serialized with deletion/recreation and concurrent branch writers.
+        let _catalog = keys::lock_catalog();
+        let _source = keys::lock_overlay(&req.source_branch);
+        let snap = store.snapshot()?;
+        source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
+        if source_ref.status != BranchStatus::Merging
+            || snap.get(&binding_key)?.as_deref() != Some(merge_id.as_bytes())
+            || snap.get_with(&merge_key, decode_merge_progress)?.as_ref() != Some(&progress)
+        {
+            return Err(Error::Conflict(
+                "source lifecycle or merge checkpoint changed during merge".into(),
+            ));
+        }
+        let committed_gen = snap.generation();
+        drop(snap);
+        progress.next_cursor = None;
+        progress.completed = true;
+        progress.committed_generation = Some(committed_gen);
+        progress.merged_at_ms = now_ms;
+        source_ref.status = BranchStatus::Merged;
+        commit_branch_ops(
+            store,
+            bridge,
+            &[
                 OwnedKvOp::Put(
                     keys::branch_meta_key(&req.source_branch),
                     encode_ref(&source_ref)?,
                 ),
                 OwnedKvOp::Put(merge_key, encode_merge_progress(&progress)?),
-            ];
-            commit_branch_ops(store, bridge, &ops, true)?;
-            return Ok((
-                MergeReport {
-                    merge_id: progress.merge_id,
-                    source_branch: progress.source_branch,
-                    target_branch: progress.target_branch,
-                    strategy: progress.strategy,
-                    applied: progress.applied,
-                    skipped: progress.skipped,
-                    conflicts: Vec::new(),
-                    committed_generation: progress.committed_generation,
-                    merged_at_ms: progress.merged_at_ms,
-                },
-                stats,
-            ));
-        }
+            ],
+            true,
+        )?;
+        return Ok(report(&progress, Vec::new()));
+    }
+}
+
+fn decode_binding(raw: &[u8]) -> Result<String> {
+    let id = std::str::from_utf8(raw)
+        .map_err(|_| Error::Corruption("invalid merge binding encoding".into()))?;
+    contracts::branch::validate_merge_id(id)
+        .map_err(|_| Error::Corruption("invalid merge binding identity".into()))?;
+    Ok(id.to_owned())
+}
+
+fn report(progress: &MergeProgress, conflicts: Vec<BranchDiffEntry>) -> MergeReport {
+    MergeReport {
+        merge_id: progress.merge_id.clone(),
+        source_branch: progress.source_branch.clone(),
+        target_branch: progress.target_branch.clone(),
+        strategy: progress.strategy,
+        applied: progress.applied,
+        skipped: progress.skipped,
+        conflicts,
+        committed_generation: progress.committed_generation,
+        merged_at_ms: progress.merged_at_ms,
     }
 }
 

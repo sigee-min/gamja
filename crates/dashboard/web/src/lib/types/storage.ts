@@ -270,7 +270,7 @@ export type AsOfPoint =
   | { kind: 'generation'; value: number }
   | { kind: 'timestamp_ms'; value: number };
 
-export type BranchStatus = 'active' | 'merged' | 'deleted';
+export type BranchStatus = 'active' | 'merging' | 'merged' | 'deleted';
 
 export interface BranchRef {
   branch_id: string;

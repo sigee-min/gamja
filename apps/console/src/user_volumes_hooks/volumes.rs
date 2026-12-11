@@ -185,7 +185,7 @@ fn snapshot_display_name(branch_id: &str) -> String {
 
 const fn snapshot_state(status: BranchStatus) -> &'static str {
     match status {
-        BranchStatus::Active | BranchStatus::Merged => "ready",
+        BranchStatus::Active | BranchStatus::Merging | BranchStatus::Merged => "ready",
         BranchStatus::Deleted => "deleted",
     }
 }

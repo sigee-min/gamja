@@ -164,9 +164,21 @@ impl<'a> HistoryIter<'a> {
             self.buf.clear();
             self.pos = 0;
             let page = if self.range.forward {
-                self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
+                self.snap.scan_prefix_bounded(
+                    &self.prefix,
+                    self.cursor.as_deref(),
+                    std::ops::Bound::Unbounded,
+                    false,
+                    MAX_SCAN,
+                )?
             } else {
-                self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
+                self.snap.scan_prefix_bounded(
+                    &self.prefix,
+                    self.cursor.as_deref(),
+                    std::ops::Bound::Unbounded,
+                    true,
+                    MAX_SCAN,
+                )?
             };
             if page.entries.is_empty() {
                 self.exhausted = true;

@@ -4,10 +4,9 @@
 use contracts::{
     ObjectService,
     branch::{
-        ApplyReport, BranchMergeApplier, MemberService, MergeCtx, S3MergeEvent, S3MergeNotifier,
-        TypedChange, TypedChangePayload,
+        ApplyReport, BranchMergeApplier, MemberService, MergeCtx, TableMergePort, TypedChange,
+        TypedChangePayload,
     },
-    table::{DeleteItemReq, PutItemReq, ReturnValues, TablePort},
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, PreparedReceipt, Result};
 use objects::SyncBlobPort;
@@ -18,14 +17,14 @@ use std::{
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Applies merged table rows through [`TablePort`] (`put_item` / `delete_item`), ensuring
+/// Applies merged table rows through the owning [`TableMergePort`], ensuring
 /// GSI, LSI, CDC, and vector index maintenance execute identically to client writes.
 pub struct TableMergeApplier {
-    table: Arc<dyn TablePort>,
+    table: Arc<dyn TableMergePort>,
 }
 
 impl TableMergeApplier {
-    pub fn new(table: Arc<dyn TablePort>) -> Self {
+    pub fn new(table: Arc<dyn TableMergePort>) -> Self {
         Self { table }
     }
 }
@@ -35,43 +34,29 @@ impl BranchMergeApplier for TableMergeApplier {
         MemberService::Table
     }
 
-    fn apply(&self, batch: &[TypedChange], _ctx: &MergeCtx) -> Result<ApplyReport> {
-        let mut applied = 0u64;
-        for change in batch {
-            let TypedChangePayload::TableItem {
-                table_id,
-                key,
-                item,
-            } = &change.payload
-            else {
-                return Err(Error::InvalidArgument(
-                    "TableMergeApplier received non-table TypedChangePayload".into(),
-                ));
-            };
-            match item {
-                Some(row) => {
-                    self.table.put_item(&PutItemReq {
-                        table_id: *table_id,
-                        item: row.clone(),
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })?;
-                }
-                None => {
-                    self.table.delete_item(&DeleteItemReq {
-                        table_id: *table_id,
-                        key: key.clone(),
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })?;
-                }
-            }
-            applied = applied.saturating_add(1);
-        }
-        Ok(ApplyReport {
-            applied,
-            skipped: 0,
-        })
+    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyReport> {
+        let [change] = batch else {
+            return Err(Error::InvalidArgument(
+                "table merge requires one ordered mutation".into(),
+            ));
+        };
+        let TypedChangePayload::TableItem {
+            table_id,
+            key,
+            item,
+        } = &change.payload
+        else {
+            return Err(Error::InvalidArgument(
+                "TableMergeApplier received non-table payload".into(),
+            ));
+        };
+        self.table.apply_merge_item(
+            *table_id,
+            key,
+            item.as_ref(),
+            change.entry.base_etag.as_deref(),
+            ctx,
+        )
     }
 }
 
@@ -79,11 +64,10 @@ impl BranchMergeApplier for TableMergeApplier {
 pub type BlobPortResolver = Arc<dyn Fn(DatasetId) -> Result<Arc<dyn SyncBlobPort>> + Send + Sync>;
 
 /// Applies merged bucket objects through [`ObjectService`] (`put_object` / `delete_object`),
-/// creating new object versions on `main` and firing configured S3 notifications once per object.
+/// creating new object versions on `main`. Object publication owns event production.
 pub struct S3MergeApplier {
     objects: Arc<dyn ObjectService>,
     blob_resolver: BlobPortResolver,
-    notifier: Option<Arc<dyn S3MergeNotifier>>,
 }
 
 impl S3MergeApplier {
@@ -91,17 +75,11 @@ impl S3MergeApplier {
         Self {
             objects,
             blob_resolver,
-            notifier: None,
         }
     }
 
     pub fn with_single_blob(objects: Arc<dyn ObjectService>, blob: Arc<dyn SyncBlobPort>) -> Self {
         Self::new(objects, Arc::new(move |_| Ok(Arc::clone(&blob))))
-    }
-
-    pub fn with_notifier(mut self, notifier: Arc<dyn S3MergeNotifier>) -> Self {
-        self.notifier = Some(notifier);
-        self
     }
 }
 
@@ -115,7 +93,7 @@ impl BranchMergeApplier for S3MergeApplier {
         for change in batch {
             let TypedChangePayload::S3Object {
                 dataset_id,
-                bucket,
+                bucket: _,
                 key,
                 receipt,
                 application_metadata,
@@ -129,24 +107,13 @@ impl BranchMergeApplier for S3MergeApplier {
                 Some(rcpt) => {
                     let blob = (self.blob_resolver)(*dataset_id)?;
                     let mut reader = ReceiptChunkReader::new(blob, rcpt.clone());
-                    let outcome = self.objects.put_object(
+                    self.objects.put_object(
                         *dataset_id,
                         key,
                         &mut reader,
                         ObjectCondition::Any,
                         application_metadata,
                     )?;
-                    let info = outcome.into_info();
-                    if let Some(notifier) = &self.notifier {
-                        notifier.on_object_event(S3MergeEvent {
-                            event_name: "s3:ObjectCreated:Put",
-                            bucket: bucket.clone(),
-                            key: key.clone(),
-                            size: info.size,
-                            etag: Some(object_info_etag(&info)),
-                            version_id: Some(object_info_version_id(&info)),
-                        })?;
-                    }
                 }
                 None => {
                     match self
@@ -155,16 +122,6 @@ impl BranchMergeApplier for S3MergeApplier {
                     {
                         Ok(()) | Err(Error::NotFound) => {}
                         Err(err) => return Err(err),
-                    }
-                    if let Some(notifier) = &self.notifier {
-                        notifier.on_object_event(S3MergeEvent {
-                            event_name: "s3:ObjectRemoved:Delete",
-                            bucket: bucket.clone(),
-                            key: key.clone(),
-                            size: 0,
-                            etag: None,
-                            version_id: None,
-                        })?;
                     }
                 }
             }

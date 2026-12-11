@@ -419,6 +419,27 @@ impl TablePort for MicroStoreTableRouter {
     }
 }
 
+impl contracts::branch::TableMergePort for MicroStoreTableRouter {
+    fn apply_merge_item(
+        &self,
+        table_id: TableId,
+        key: &TableKey,
+        item: Option<&Item>,
+        base_etag: Option<&str>,
+        ctx: &contracts::branch::MergeCtx,
+    ) -> Result<contracts::branch::ApplyReport> {
+        let rt = self.engine_for_table(table_id)?;
+        contracts::branch::TableMergePort::apply_merge_item(
+            rt.engine(),
+            table_id,
+            key,
+            item,
+            base_etag,
+            ctx,
+        )
+    }
+}
+
 impl StreamConsumerPort for MicroStoreTableRouter {
     delegate_table_tid!(
         poll_cdc(PollCdcReq) -> PollCdcResp;

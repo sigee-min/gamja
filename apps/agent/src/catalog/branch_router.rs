@@ -9,12 +9,12 @@ use contracts::{
     ObjectService,
     block::VolumeId,
     branch::{
-        AsOfPoint, DiffPage, S3MergeNotifier, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
+        AsOfPoint, DiffPage, TableMergePort, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
         BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
         MergeBranchReq, MergeReport,
     },
     containers::{Directory, Kind as ContainerKind, RetireKind},
-    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TablePort, TableName, TableSchema},
+    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{
@@ -60,9 +60,8 @@ fn build_merge_registry(
     router: &Arc<MicroStoreRouter>,
     table_router: &Arc<MicroStoreTableRouter>,
     objects: Arc<dyn ObjectService>,
-    notifier: Option<Arc<dyn S3MergeNotifier>>,
 ) -> Arc<MergeApplierRegistry> {
-    let table_port: Arc<dyn TablePort> = Arc::clone(table_router) as Arc<dyn TablePort>;
+    let table_port: Arc<dyn TableMergePort> = Arc::clone(table_router) as Arc<dyn TableMergePort>;
     let decoder: Arc<dyn TableBranchDecoder> = Arc::new(MicroStoreTableBranchDecoder {
         table_router: Arc::clone(table_router),
     });
@@ -71,10 +70,7 @@ fn build_merge_registry(
         let shard = blob_router.shard_for_dataset_healthy(dataset)?;
         Ok(shard.pool().blob())
     });
-    let mut s3_applier = S3MergeApplier::new(Arc::clone(&objects), blob_resolver);
-    if let Some(n) = notifier {
-        s3_applier = s3_applier.with_notifier(n);
-    }
+    let s3_applier = S3MergeApplier::new(Arc::clone(&objects), blob_resolver);
     Arc::new(
         MergeApplierRegistry::new()
             .with_applier(Arc::new(TableMergeApplier::new(table_port)))
@@ -102,7 +98,7 @@ impl MicroStoreBranchRouter {
         table_router: Arc<MicroStoreTableRouter>,
     ) -> Self {
         let merge_registry =
-            build_merge_registry(&router, &table_router, Arc::clone(&catalog.objects), None);
+            build_merge_registry(&router, &table_router, Arc::clone(&catalog.objects));
         Self {
             router,
             catalog,
@@ -112,15 +108,9 @@ impl MicroStoreBranchRouter {
         }
     }
 
-    /// Override the S3 merge target (`ObjectService`) and optional post-merge notification
-    /// dispatcher (e.g. `branched_user` + `AgentS3MergeNotifier` on the live agent write path).
-    pub fn with_s3_merge_pipeline(
-        mut self,
-        objects: Arc<dyn ObjectService>,
-        notifier: Option<Arc<dyn S3MergeNotifier>>,
-    ) -> Self {
-        self.merge_registry =
-            build_merge_registry(&self.router, &self.table_router, objects, notifier);
+    /// Override the S3 publication target with the live user ObjectService.
+    pub fn with_s3_merge_pipeline(mut self, objects: Arc<dyn ObjectService>) -> Self {
+        self.merge_registry = build_merge_registry(&self.router, &self.table_router, objects);
         self
     }
 
@@ -405,10 +395,22 @@ impl MicroStoreBranchRouter {
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
         let shard = self.shard_for_branch(&req.source_branch)?;
-        shard
+        let (report, _) = shard
             .branch_store()
             .with_merge_registry(Arc::clone(&self.merge_registry))
-            .merge_branch(req)
+            .merge_branch_checked(req, contracts::branch::MAX_BRANCH_DIFF_LIMIT, |merge_id| {
+                for other in self.router.shards().iter() {
+                    if other.shard_id != shard.shard_id
+                        && other.branch_store().has_merge_id(merge_id)?
+                    {
+                        return Err(Error::Conflict(
+                            "merge_id is already bound on another shard".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(report)
     }
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {

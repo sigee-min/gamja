@@ -14,7 +14,8 @@ use contracts::{
         BRANCH_TS_PREFIX,
     },
 };
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
+use parking_lot::{Mutex, MutexGuard};
 use volume::Value;
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
@@ -50,12 +51,35 @@ pub const MAIN_LAST_GEN: &[u8] = BRANCH_MAIN_LAST_GEN;
 
 /// Number of striped lock shards for per-branch overlay serialization.
 pub const BRANCH_LOCK_SHARDS: usize = 64;
+static CATALOG_LOCK: Mutex<()> = Mutex::new(());
+static OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_LOCK_SHARDS] =
+    [const { CachePadded::new(Mutex::new(())) }; BRANCH_LOCK_SHARDS];
+static MERGE_LOCKS: [CachePadded<Mutex<()>>; BRANCH_LOCK_SHARDS] =
+    [const { CachePadded::new(Mutex::new(())) }; BRANCH_LOCK_SHARDS];
+
+/// Lifecycle mutations take catalog before overlay. Service writes take overlay before table.
+pub fn lock_catalog() -> MutexGuard<'static, ()> {
+    CATALOG_LOCK.lock()
+}
+
+pub fn lock_overlay(branch_id: &BranchId) -> MutexGuard<'static, ()> {
+    OVERLAY_LOCKS[branch_lock_shard(branch_id)].lock()
+}
+
+/// Serializes a merge identifier for the entire invocation, independently of catalog/overlay locks.
+pub fn lock_merge(merge_id: &str) -> MutexGuard<'static, ()> {
+    MERGE_LOCKS[lock_shard(merge_id.as_bytes())].lock()
+}
 
 /// Map `branch_id` to a deterministic 64-shard overlay lock index (`0..BRANCH_LOCK_SHARDS`).
 #[inline]
 pub fn branch_lock_shard(branch_id: &BranchId) -> usize {
+    lock_shard(branch_id.as_bytes())
+}
+
+fn lock_shard(bytes: &[u8]) -> usize {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in branch_id.as_str().as_bytes() {
+    for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -178,6 +202,11 @@ pub fn branch_merge_key(merge_id: &str) -> Result<Vec<u8>> {
     key.extend_from_slice(MERGE_PROGRESS);
     key.extend_from_slice(merge_id.as_bytes());
     Ok(key)
+}
+
+/// Per-incarnation merge binding; the NUL discriminator cannot occur in a validated merge ID.
+pub fn branch_merge_binding_key(branch_id: &BranchId) -> Vec<u8> {
+    [MERGE_PROGRESS, b"\0", branch_id.as_bytes()].concat()
 }
 
 /// Encode catalog metadata key: `\x82branch/<branch_id>`.

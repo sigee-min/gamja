@@ -277,6 +277,7 @@ impl Snapshot {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.inner.count_key_reads(1);
         let started = self.sample_read_start();
         let result = self.get_measured(key);
         let bytes = result
@@ -296,6 +297,7 @@ impl Snapshot {
     /// Zero-copy point lookup invoking `f` directly on overlay `Arc<[u8]>` slices and
     /// inline B+Tree leaf slices without `retain_value` or `Budget::reserve` on inline hits.
     pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        self.inner.count_key_reads(1);
         let started = self.sample_read_start();
         let mut bytes = 0u64;
         let result = self.get_with_measured(key, |slice| {
@@ -363,6 +365,7 @@ impl Snapshot {
         keys: &[&[u8]],
         mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
+        self.inner.count_key_reads(keys.len() as u64);
         let started = std::time::Instant::now();
         self.check_pin()?;
         let _working = self.inner.reserve(

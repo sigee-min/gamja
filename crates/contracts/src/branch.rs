@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 pub use crate::branch_merge::{
-    ApplyReport, BranchMergeApplier, MergeCtx, S3MergeEvent, S3MergeNotifier, TypedChange,
-    TypedChangePayload,
+    ApplyReport, BranchMergeApplier, MergeCtx, TableMergePort, TypedChange, TypedChangePayload,
 };
 
 /// Reserved canonical name for the default trunk branch.
@@ -331,6 +330,7 @@ fn reject_control_chars(value: &str, label: &str) -> Result<()> {
 pub enum BranchStatus {
     #[default]
     Active,
+    Merging,
     Merged,
     Deleted,
 }
@@ -339,6 +339,7 @@ impl BranchStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Merging => "merging",
             Self::Merged => "merged",
             Self::Deleted => "deleted",
         }
@@ -520,7 +521,8 @@ impl CreateBranchReq {
     }
 }
 
-/// Request to compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
+/// Request for typed differences; main-target comparisons scan the source delta, while
+/// historical branch comparisons also examine lineage and history candidates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffBranchReq {
@@ -573,9 +575,9 @@ impl MergeBranchReq {
                 "source_branch cannot be reserved 'main'".into(),
             ));
         }
-        if self.source_branch == self.target_branch {
+        if !self.target_branch.is_main() {
             return Err(Error::InvalidArgument(
-                "source_branch and target_branch must differ".into(),
+                "typed branch merge supports target_branch = main only".into(),
             ));
         }
         if let Some(id) = &self.merge_id {

@@ -59,7 +59,6 @@ export function BranchPanel({
   const [diffSource, setDiffSource] = React.useState<BranchRef | null>(null);
   const [diffTarget, setDiffTarget] = React.useState('main');
   const [mergeSource, setMergeSource] = React.useState<BranchRef | null>(null);
-  const [mergeTarget, setMergeTarget] = React.useState('main');
   const [mergeStrategy, setMergeStrategy] = React.useState<MergeStrategy>('fail_on_conflict');
   const [mergeConflictReport, setMergeConflictReport] = React.useState<MergeReport | null>(null);
   const mergeReq = useLatestRequest();
@@ -92,7 +91,7 @@ export function BranchPanel({
     if (!mergeSource || busy || !metadataReady) return;
     const token = mergeReq.begin();
     setMergeConflictReport(null);
-    const outcome = await mergeBranch(mergeSource.branch_id, mergeTarget, mergeStrategy);
+    const outcome = await mergeBranch(mergeSource.branch_id, mergeStrategy);
     if (!mergeReq.isCurrent(token)) return;
     if (outcome.kind === 'committed') closeMerge();
     if (outcome.kind === 'conflict') setMergeConflictReport(outcome.report);
@@ -159,7 +158,6 @@ export function BranchPanel({
           mergeReq.invalidate();
           setMergeConflictReport(null);
           setMergeSource(b);
-          setMergeTarget('main');
           setMergeStrategy('fail_on_conflict');
         }}
         onDelete={setDeleteTarget}
@@ -190,15 +188,9 @@ export function BranchPanel({
 
       <BranchMergeDialog
         source={mergeSource}
-        target={mergeTarget}
         strategy={mergeStrategy}
-        branches={branches}
         busy={busy || !metadataReady}
         conflictReport={mergeConflictReport}
-        onTargetChange={(target) => {
-          setMergeConflictReport(null);
-          setMergeTarget(target);
-        }}
         onStrategyChange={setMergeStrategy}
         onSubmit={handleMerge}
         onClose={closeMerge}

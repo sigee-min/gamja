@@ -1,6 +1,7 @@
 import type * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import {
   Dialog,
   DialogContent,
@@ -30,12 +31,9 @@ import { formatDiffKey } from './BranchDiffDialog';
 
 export interface BranchMergeDialogProps {
   source: BranchRef | null;
-  target: string;
   strategy: MergeStrategy;
-  branches: BranchRef[];
   busy: boolean;
   conflictReport: MergeReport | null;
-  onTargetChange: (target: string) => void;
   onStrategyChange: (strategy: MergeStrategy) => void;
   onSubmit: (event: React.FormEvent) => void;
   onClose: () => void;
@@ -43,12 +41,9 @@ export interface BranchMergeDialogProps {
 
 export function BranchMergeDialog({
   source,
-  target,
   strategy,
-  branches,
   busy,
   conflictReport,
-  onTargetChange,
   onStrategyChange,
   onSubmit,
   onClose,
@@ -64,23 +59,7 @@ export function BranchMergeDialog({
         </DialogHeader>
         <form onSubmit={onSubmit} className="min-w-0 space-y-3">
           <FormField label={t('branches.merge_target')} className="space-y-1">
-            {(control) => (
-              <Select value={target} onValueChange={onTargetChange} disabled={busy}>
-                <SelectTrigger {...control}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="main">main</SelectItem>
-                  {branches
-                    .filter((b) => b.status === 'active' && b.branch_id !== source?.branch_id)
-                    .map((b) => (
-                      <SelectItem key={b.branch_id} value={b.branch_id}>
-                        {b.branch_id}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-            )}
+            {(control) => <Input {...control} value="main" readOnly disabled={busy} />}
           </FormField>
 
           <FormField label={t('branches.strategy')} className="space-y-1">

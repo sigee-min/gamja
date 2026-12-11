@@ -107,7 +107,7 @@ export function BranchListTable({
                         onClick: () => onDiff(b),
                         disabled: !metadataReady,
                       },
-                      ...(b.status === 'active'
+                      ...(b.status === 'active' || b.status === 'merging'
                         ? [
                             {
                               label: t('branches.merge'),
@@ -124,7 +124,7 @@ export function BranchListTable({
                         ariaLabel: t('branches.delete_branch_label', { id: b.branch_id }),
                         icon: Trash2,
                         danger: true,
-                        disabled: !metadataReady,
+                        disabled: !metadataReady || b.status === 'merging',
                         onClick: () => onDelete(b),
                       },
                     ]}

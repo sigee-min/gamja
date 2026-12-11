@@ -113,7 +113,6 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const mergeBranch = React.useCallback(
     async (
       sourceBranch: string,
-      targetBranch: string,
       strategy: MergeStrategy,
     ): Promise<MergeOutcome> => {
       if (busy || !metadataReady) return { kind: 'failed' };
@@ -122,7 +121,7 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         const report = await mergeAdminBranch(
           {
             source_branch: sourceBranch,
-            target_branch: targetBranch || 'main',
+            target_branch: 'main',
             strategy,
           },
           csrfToken,

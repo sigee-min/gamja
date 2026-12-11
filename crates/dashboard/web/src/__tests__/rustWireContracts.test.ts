@@ -154,7 +154,7 @@ const ROLLUP_WINDOWS: readonly RollupWindow[] = [
   'one_hour',
 ];
 const BRANCH_SCOPE_KINDS: readonly BranchScopeKind[] = ['bucket', 'table', 'volume', 'namespace'];
-const BRANCH_STATUSES: readonly BranchStatus[] = ['active', 'merged', 'deleted'];
+const BRANCH_STATUSES: readonly BranchStatus[] = ['active', 'merging', 'merged', 'deleted'];
 const BRANCH_DIFF_KINDS: readonly BranchDiffKind[] = ['added', 'modified', 'deleted'];
 const MERGE_STRATEGIES: readonly MergeStrategy[] = [
   'fail_on_conflict',

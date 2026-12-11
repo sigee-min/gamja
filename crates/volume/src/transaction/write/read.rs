@@ -39,6 +39,7 @@ impl Transaction<'_> {
     }
     /// Read a guard from the committed root under this writer's existing lease.
     pub fn get_committed(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.inner.count_key_reads(1);
         if key.len() > tree::MAX_KEY_BYTES {
             return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
         }
@@ -59,6 +60,7 @@ impl Transaction<'_> {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
+        self.inner.count_key_reads(1);
         self.run(key.len(), |transaction| {
             if key.len() > tree::MAX_KEY_BYTES {
                 return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
@@ -152,6 +154,40 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn logical_key_read_counter_includes_points_misses_and_scan_materializations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir.path().join("key-read-counter"), 2 << 20);
+        store
+            .transaction(|tx| {
+                tx.put(b"p:a", b"a")?;
+                tx.put(b"p:b", b"b")?;
+                tx.put(b"outside", b"x")
+            })
+            .unwrap();
+        let before = store.logical_key_reads();
+        let snap = store.snapshot().unwrap();
+        assert!(snap.get(b"missing").unwrap().is_none());
+        assert!(
+            snap.get_with(b"p:a", |raw| Ok(raw.len()))
+                .unwrap()
+                .is_some()
+        );
+        snap.visit_inline_sorted(&[b"p:a", b"p:b"], |_, value| {
+            assert!(value.is_some());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(snap.scan_prefix(b"p:", None, 2).unwrap().entries.len(), 2);
+        assert_eq!(store.logical_key_reads() - before, 6);
+        drop(snap);
+        let mut tx = store.begin_write().unwrap();
+        assert!(tx.get(b"p:a").unwrap().is_some());
+        assert!(tx.get_committed(b"missing").unwrap().is_none());
+        assert_eq!(store.logical_key_reads() - before, 8);
+        tx.abort().unwrap();
     }
 
     #[test]

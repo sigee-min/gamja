@@ -4,13 +4,13 @@ use super::TableRuntime;
 use contracts::{
     branch::{
         BranchId, BranchRef, BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq,
-        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
+        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport, TableMergePort,
     },
     table::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
         MultiVectorQueryReq, MultiVectorQueryResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableBranchContext, TablePort, UpdateItemReq, UpdateItemResp,
-        VectorQueryReq, VectorQueryResp,
+        ScanReq, ScanResp, TableBranchContext, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+        VectorQueryResp,
     },
 };
 use model::Result;
@@ -58,7 +58,7 @@ impl TableRuntime {
     /// table engine's typed diff decoder and write-path [`TableMergeApplier`].
     pub fn branch_store(&self) -> BranchStore {
         let engine = Arc::new(self.engine.clone());
-        let table_port: Arc<dyn TablePort> = Arc::clone(&engine) as Arc<dyn TablePort>;
+        let table_port: Arc<dyn TableMergePort> = Arc::clone(&engine) as Arc<dyn TableMergePort>;
         let decoder: Arc<dyn TableBranchDecoder> = Arc::new(EngineTableBranchDecoder(engine));
         let registry = Arc::new(
             MergeApplierRegistry::new()

@@ -109,6 +109,7 @@ pub(super) fn prefixed_key(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
 pub(super) struct PagedCursor<'a> {
     snap: &'a Snapshot,
     pub(super) range: ScanRange<'a>,
+    key_prefix: Vec<u8>,
     cursor: Option<Vec<u8>>,
     exhausted: bool,
     page: Option<Scan>,
@@ -166,6 +167,7 @@ impl<'a> PagedCursor<'a> {
             Self {
                 snap,
                 range,
+                key_prefix: key_prefix.to_vec(),
                 cursor,
                 exhausted,
                 page: None,
@@ -221,7 +223,15 @@ impl<'a> PagedCursor<'a> {
             if self.exhausted {
                 return Ok(());
             }
-            let page = if self.range.forward {
+            let page = if !self.key_prefix.is_empty() {
+                self.snap.scan_prefix_bounded(
+                    &self.key_prefix,
+                    self.cursor.as_deref(),
+                    std::ops::Bound::Unbounded,
+                    !self.range.forward,
+                    MAX_SCAN,
+                )?
+            } else if self.range.forward {
                 self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
             } else {
                 self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?

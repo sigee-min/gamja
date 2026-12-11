@@ -148,7 +148,7 @@ describe('FormField accessibility', () => {
     });
   });
 
-  it('links both merge selects to their visible labels', async () => {
+  it('labels the fixed merge target and strategy control', async () => {
     const user = userEvent.setup();
     function Merge() {
       const [strategy, setStrategy] = useState<'fail_on_conflict' | 'prefer_branch' | 'prefer_main'>(
@@ -166,12 +166,9 @@ describe('FormField accessibility', () => {
             overlay_key_count: 0,
             status: 'active',
           }}
-          target="main"
           strategy={strategy}
-          branches={[]}
           busy={false}
           conflictReport={null}
-          onTargetChange={vi.fn()}
           onStrategyChange={setStrategy}
           onSubmit={vi.fn()}
           onClose={vi.fn()}
@@ -180,7 +177,7 @@ describe('FormField accessibility', () => {
     }
     render(<Merge />);
     const dialog = within(screen.getByRole('dialog'));
-    expectLabelledControl(dialog, 'combobox', 'Merge target branch');
+    expect(await expectNativeField(user, dialog, 'Merge target branch')).toHaveAttribute('readonly');
     await selectOption(user, dialog, 'Merge strategy', 'prefer_branch');
   });
 

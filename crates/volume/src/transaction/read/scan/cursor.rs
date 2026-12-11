@@ -89,6 +89,7 @@ pub(in crate::transaction) fn materialize_candidate(
     let charged = Row::charge(inner, candidate.key.len(), candidate.value_len())?;
     let mut lease = inner.reserve(charged, Class::General)?;
     let (key, value) = candidate.materialize(reader)?;
+    inner.count_key_reads(1);
     let actual = Row::charge(inner, key.capacity(), value.capacity())?;
     if actual > lease.bytes() {
         lease.merge(inner.reserve(actual - lease.bytes(), Class::General)?);
@@ -124,6 +125,7 @@ pub(in crate::transaction) fn next_row_where(
     match cursor.next_where(reader, include)? {
         None => Ok(None),
         Some((key, value)) => {
+            inner.count_key_reads(1);
             lease.resize(Row::charge(inner, key.capacity(), value.capacity())?)?;
             Ok(Some(Row { key, value, lease }))
         }
@@ -145,6 +147,7 @@ pub(in crate::transaction) fn retain_row(inner: &Inner, key: &[u8], value: &[u8]
     let mut lease = inner.reserve(charged, Class::General)?;
     #[cfg(any(test, feature = "test-fast-sync"))]
     OVERLAY_ROW_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    inner.count_key_reads(1);
     let key = key.to_vec();
     let value = value.to_vec();
     lease.resize(Row::charge(inner, key.capacity(), value.capacity())?)?;

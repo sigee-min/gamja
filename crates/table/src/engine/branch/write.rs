@@ -20,7 +20,7 @@ use branch::{
     DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
     keys::{
         HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, PIN, TS,
-        branch_hist_pair_keys, branch_ts_key, encode_live_value,
+        branch_hist_pair_keys, branch_ts_key, encode_live_value, lock_overlay,
     },
 };
 use contracts::{
@@ -30,23 +30,9 @@ use contracts::{
         TableBranchContext, TableConflict, TableId, TableKey, UpdateItemReq, UpdateItemResp,
     },
 };
-use model::{
-    CachePadded, Error, Result,
-    hash::{FxIntHasher, splitmix64},
-};
-use parking_lot::Mutex;
-use std::{collections::BTreeMap, hash::Hasher};
+use model::{Error, Result};
+use std::collections::BTreeMap;
 use volume::{PAGE_BYTES, Snapshot, tree::BulkEstimate};
-
-const BRANCH_OVERLAY_LOCK_SHARDS: usize = 64;
-static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_OVERLAY_LOCK_SHARDS] =
-    [const { CachePadded::new(Mutex::new(())) }; BRANCH_OVERLAY_LOCK_SHARDS];
-
-fn branch_lock_shard(branch_id: &BranchId) -> usize {
-    let mut hasher = FxIntHasher::default();
-    hasher.write(branch_id.as_str().as_bytes());
-    (splitmix64(hasher.finish()) as usize) & (BRANCH_OVERLAY_LOCK_SHARDS - 1)
-}
 
 // Each captured table key adds a preimage and a generation-index entry.
 const HISTORY_OPS_PER_KEY: usize = 2;
@@ -386,12 +372,16 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let (returned, pending) = {
+            let _branch_guard = lock_overlay(write.branch_id);
             let _write_guard = self.lock_write_shard(write.table_id);
-            let _branch_guard = BRANCH_OVERLAY_LOCKS[branch_lock_shard(write.branch_id)].lock();
             self.run_write_tx_locked_deferred(write.table_id, &ctx, |tx| {
                 let snap = tx
                     .snapshot_ref()
                     .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+                let meta = branch::get_branch_from_snapshot(snap, write.branch_id)?;
+                if meta.status != contracts::branch::BranchStatus::Active {
+                    return Err(contracts::table::branch_not_active(write.branch_id));
+                }
                 let view = View::open(snap, write.sel)?;
                 enforce_split_range_snapshot(snap, write.table_id, &write.key.pk)?;
                 let r_key = keys::row_key(write.table_id, write.key)?;

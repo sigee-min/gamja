@@ -460,7 +460,7 @@ describe('Admin branch merge outcomes', () => {
     expect(screen.queryByRole('button', { name: 'Merge' })).not.toBeInTheDocument();
   });
 
-  it('clears reported conflicts when changing target or reopening the dialog', async () => {
+  it('fixes the merge target to main even when another active branch exists and clears conflicts on reopening', async () => {
     const user = userEvent.setup();
     vi.mocked(api.listAdminBranches).mockResolvedValue([
       SAMPLE_BRANCH,
@@ -476,18 +476,20 @@ describe('Admin branch merge outcomes', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Merge' }));
     expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
 
-    await user.click(within(dialog).getByRole('combobox', { name: 'Merge target branch' }));
-    await user.click(await screen.findByRole('option', { name: 'exp/other' }));
-    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(dialog).queryByRole('table')).not.toBeInTheDocument();
+    const target = within(dialog).getByRole('textbox', { name: 'Merge target branch' });
+    expect(target).toHaveValue('main');
+    expect(target).toHaveAttribute('readonly');
+    expect(within(dialog).queryByRole('combobox', { name: 'Merge target branch' })).not.toBeInTheDocument();
+    expect(api.mergeAdminBranch).toHaveBeenCalledWith(
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', strategy: 'fail_on_conflict' },
+      'csrf-admin',
+    );
 
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     await user.click(merge);
     dialog = screen.getByRole('dialog');
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(within(dialog).getByRole('combobox', { name: 'Merge target branch' })).toHaveTextContent(
-      'main',
-    );
+    expect(within(dialog).getByRole('textbox', { name: 'Merge target branch' })).toHaveValue('main');
   });
 
   it('keeps the dialog actionable after a merge request fails without retaining old conflicts', async () => {
@@ -527,7 +529,7 @@ describe('Admin branch merge outcomes', () => {
     await user.click(merge);
     const firstDialog = screen.getByRole('dialog');
     await user.click(within(firstDialog).getByRole('button', { name: 'Merge' }));
-    expect(within(firstDialog).getByRole('combobox', { name: 'Merge target branch' })).toBeDisabled();
+    expect(within(firstDialog).getByRole('textbox', { name: 'Merge target branch' })).toBeDisabled();
     await user.click(within(firstDialog).getByRole('button', { name: 'Cancel' }));
     await user.click(merge);
 

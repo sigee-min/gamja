@@ -206,7 +206,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
             base_timestamp_ms: 50,
             created_at_ms: 60,
             overlay_key_count: 8,
-            status: BranchStatus::Active,
+            status: BranchStatus::Merging,
             owner: None,
         },
     ];

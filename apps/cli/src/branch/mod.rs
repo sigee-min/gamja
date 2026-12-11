@@ -17,7 +17,7 @@ pub const BRANCH_USAGE: &str = "Usage:
   gamja branch create <branch-id> --scope <bucket|table|volume|namespace>:<target> [--parent <branch>] [--as-of <latest|gen:<n>|ts:<ms>|<ms>>] [--json]
   gamja branch list [--scope <bucket|table|volume|namespace>:<target>] [--json]
   gamja branch diff --source <branch> [--target <branch>] [--cursor <token>] [--limit <n>] [--json]
-  gamja branch merge --source <branch> [--target <branch>] [--strategy fail-on-conflict|prefer-branch|prefer-main] [--merge-id <id>] [--json]
+  gamja branch merge --source <branch> [--strategy fail-on-conflict|prefer-branch|prefer-main] [--merge-id <id>] [--json]
   gamja branch delete <branch-id> [--json]
 
 Target Flags (Cluster mTLS):
@@ -199,7 +199,6 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
 fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut json_flag = false;
     let mut source: Option<String> = None;
-    let mut target: Option<String> = None;
     let mut strategy = MergeStrategy::FailOnConflict;
     let mut merge_id: Option<String> = None;
     let mut cursor = ArgCursor::new(args);
@@ -207,7 +206,6 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         match flag {
             "--json" => json_flag = true,
             "--source" => source = Some(cursor.next_string("--source requires branch id")?),
-            "--target" => target = Some(cursor.next_string("--target requires branch id")?),
             "--strategy" => {
                 strategy = cursor.next_parsed(
                     "--strategy requires fail-on-conflict|prefer-branch|prefer-main",
@@ -215,14 +213,8 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
                 )?;
             }
             "--merge-id" => merge_id = Some(cursor.next_string("--merge-id requires id")?),
-            other if !other.starts_with('-') => {
-                if source.is_none() {
-                    source = Some(other.to_owned());
-                } else if target.is_none() {
-                    target = Some(other.to_owned());
-                } else {
-                    return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
-                }
+            other if !other.starts_with('-') && source.is_none() => {
+                source = Some(other.to_owned());
             }
             _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
@@ -231,10 +223,7 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         source_branch: BranchId::parse(source.ok_or(Error::InvalidArgument(
             "branch merge requires --source <branch>".into(),
         ))?)?,
-        target_branch: match target {
-            Some(t) => BranchId::parse(t)?,
-            None => BranchId::main(),
-        },
+        target_branch: BranchId::main(),
         strategy,
         merge_id,
     };

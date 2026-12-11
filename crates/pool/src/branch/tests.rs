@@ -587,44 +587,68 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
         fn service(&self) -> MemberService {
             MemberService::Table
         }
-        fn apply(&self, batch: &[TypedChange], _ctx: &MergeCtx) -> model::Result<ApplyReport> {
+        fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> model::Result<ApplyReport> {
             let call_no = self.calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
             if *self.fail_on_call.lock() == Some(call_no) {
-                return Err(model::Error::OutcomeUnknown("injected page-2 crash".into()));
+                return Err(model::Error::OutcomeUnknown(
+                    "injected service interruption".into(),
+                ));
             }
-            let branches = BranchStore::new(Arc::clone(&self.store));
-            let mut applied = 0u64;
-            for change in batch {
-                let TypedChangePayload::TableItem { key, item, .. } = &change.payload else {
-                    continue;
+            let [change] = batch else {
+                panic!("ordered merge must invoke one effect")
+            };
+            let TypedChangePayload::TableItem { key, item, .. } = &change.payload else {
+                panic!("table test received another service");
+            };
+            let contracts::table::KeyScalar::String(id) = &key.pk else {
+                panic!("unexpected key")
+            };
+            let raw_key = [
+                b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".as_slice(),
+                id.as_bytes(),
+            ]
+            .concat();
+            let generation = self.store.generation()?.saturating_add(1);
+            let progress_key = branch::keys::branch_merge_key(&ctx.merge_id)?;
+            let report = self.store.transaction(|tx| {
+                let curr = tx.get(&raw_key)?.as_deref().map(branch::codec::row_etag);
+                let conflict = curr != change.entry.base_etag;
+                let outcome = if conflict && ctx.strategy == MergeStrategy::FailOnConflict {
+                    return Err(model::Error::Conflict("main changed".into()));
+                } else if conflict && ctx.strategy == MergeStrategy::PreferMain {
+                    ApplyReport {
+                        applied: 0,
+                        skipped: 1,
+                    }
+                } else {
+                    crate::branch::catalog::record_main_preimage(tx, &raw_key, generation)?;
+                    match item {
+                        Some(m) => {
+                            let Some(AttributeValue::S(s)) = m.get("val") else {
+                                panic!("missing val")
+                            };
+                            tx.put(&raw_key, s.as_bytes())?;
+                        }
+                        None => tx.delete(&raw_key)?,
+                    }
+                    ApplyReport {
+                        applied: 1,
+                        skipped: 0,
+                    }
                 };
-                let contracts::table::KeyScalar::String(id) = &key.pk else {
-                    continue;
-                };
+                let raw = tx.get(&progress_key)?.expect("merge progress");
+                let mut progress = branch::codec::decode_merge_progress(&raw)?;
+                progress.advance(ctx, outcome)?;
+                tx.put(
+                    &progress_key,
+                    &branch::codec::encode_merge_progress(&progress)?,
+                )?;
+                Ok(outcome)
+            })?;
+            if report.applied == 1 {
                 self.applied_ids.lock().push(id.clone());
-                let raw_key = [
-                    b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".as_slice(),
-                    id.as_bytes(),
-                ]
-                .concat();
-                match item {
-                    Some(m) => {
-                        let v = match m.get("val") {
-                            Some(AttributeValue::S(s)) => s.as_bytes().to_vec(),
-                            _ => Vec::new(),
-                        };
-                        branches.put_main(&raw_key, &v)?;
-                    }
-                    None => {
-                        branches.delete_main(&raw_key)?;
-                    }
-                }
-                applied += 1;
             }
-            Ok(ApplyReport {
-                applied,
-                skipped: 0,
-            })
+            Ok(report)
         }
     }
 
@@ -670,8 +694,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
     assert_eq!(page1.entries.len(), 2);
     assert!(page1.next_cursor.is_some());
     // Must only touch O(|page|) keys, never all 50 main rows.
-    assert!(stats1.overlay_entries_scanned <= 3);
-    assert!(stats1.main_point_reads <= 3);
+    assert!(stats1.total_data_reads() <= 20, "actual reads: {stats1:?}");
 
     let (page2, _) = branches.diff_branches_with_stats(&DiffBranchReq {
         source_branch: b1.clone(),
@@ -697,7 +720,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
     ));
 
     // 2. Resumable per-page checkpointing: crash on page 2, resume with same merge_id -> apply each key once (AC #4).
-    *applier.fail_on_call.lock() = Some(2);
+    *applier.fail_on_call.lock() = Some(3);
     let err = branches
         .merge_branch_with_page_size(
             &MergeBranchReq {
@@ -711,7 +734,15 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
         .expect_err("page 2 must fail with injected crash");
     assert!(matches!(err, model::Error::OutcomeUnknown(_)));
     assert_eq!(applier.applied_ids.lock().len(), 2);
-    assert_eq!(branches.get_branch(&b1)?.status, BranchStatus::Active);
+    assert_eq!(branches.get_branch(&b1)?.status, BranchStatus::Merging);
+    assert!(view1.put(&row_key("k000"), b"late").is_err());
+    assert!(
+        branches
+            .delete_branch(&DeleteBranchReq {
+                branch_id: b1.clone()
+            })
+            .is_err()
+    );
 
     *applier.fail_on_call.lock() = None;
     let (resumed, _) = branches.merge_branch_with_page_size(
@@ -747,6 +778,39 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
     )?;
     assert_eq!(idempotent.applied, 3);
     assert_eq!(applier.applied_ids.lock().len(), 3);
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: b1.clone(),
+    })?;
+    {
+        let snap = store.snapshot()?;
+        assert_eq!(crate::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(crate::branch::overlay_entry_count(&snap)?, 0);
+        assert!(
+            snap.scan_prefix(&branch::keys::branch_ohist_branch_prefix(&b1), None, 1)?
+                .entries
+                .is_empty()
+        );
+        assert!(snap.get(&branch::keys::branch_meta_key(&b1))?.is_none());
+        assert!(snap.get(&branch::keys::branch_state_key(&b1))?.is_none());
+        assert!(
+            snap.get(&branch::keys::branch_merge_binding_key(&b1))?
+                .is_none()
+        );
+        assert!(
+            branches.has_merge_id("resume-1")?,
+            "retain operation identity, not source state"
+        );
+    }
+    create_branch(&branches, &b1, None, BranchScope::Table("orders".into()))?;
+    assert!(matches!(
+        branches.merge_branch(&MergeBranchReq {
+            source_branch: b1,
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: Some("resume-1".into()),
+        }),
+        Err(model::Error::Conflict(_))
+    ));
 
     // 3. 3-way conflict detection: FailOnConflict writes nothing; PreferMain skips conflict; PreferBranch overwrites (AC #3).
     let b_c1 = BranchId::parse("feat-conflict-1")?;

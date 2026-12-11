@@ -103,6 +103,22 @@ pub fn stored_branch_from_snapshot(
         .ok_or(Error::NotFound)
 }
 
+/// Whether a retained child depends on this parent's overlay history.
+pub fn has_live_child(snap: &Snapshot, parent: &BranchId) -> Result<bool> {
+    let found = snap
+        .scan_prefix_iter(keys::META, volume::tree::MAX_SCAN)
+        .visit_until(|_, raw| {
+            let entry = decode_ref(raw)?;
+            if entry.status != BranchStatus::Deleted && entry.parent_branch.as_ref() == Some(parent)
+            {
+                Ok(std::ops::ControlFlow::Break(()))
+            } else {
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+        })?;
+    Ok(found.is_some())
+}
+
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
 pub fn read_base_at(
     snap: &Snapshot,

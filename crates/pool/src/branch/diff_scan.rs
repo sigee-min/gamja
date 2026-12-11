@@ -3,12 +3,12 @@
 
 use super::{
     appliers::{object_info_etag, object_info_version_id},
-    diff_merge::DiffReadStats,
     registry::MergeApplierRegistry,
 };
 use branch::{
-    iter::{RangeScanner, ScanRange},
+    iter::{HistoryIter, RangeScanner, ScanRange},
     keys::{self, OverlayEntry},
+    view::View,
 };
 use contracts::{
     branch::{
@@ -19,13 +19,18 @@ use contracts::{
 };
 use model::{Error, Result};
 use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
-use std::{cmp::Ordering, ops::ControlFlow};
+use std::ops::ControlFlow;
 use volume::Snapshot;
 
 pub(super) struct ScannedPage {
-    pub(super) changes: Vec<TypedChange>,
+    pub(super) changes: Vec<ScannedChange>,
     pub(super) last_raw_key: Option<Vec<u8>>,
     pub(super) has_more: bool,
+}
+
+pub(super) struct ScannedChange {
+    pub(super) raw_key: Vec<u8>,
+    pub(super) typed: TypedChange,
 }
 
 pub(super) struct ScanCtx<'a> {
@@ -33,7 +38,7 @@ pub(super) struct ScanCtx<'a> {
     pub(super) registry: &'a MergeApplierRegistry,
     pub(super) source_ref: &'a BranchRef,
     pub(super) decode_payload: bool,
-    pub(super) stats: &'a mut DiffReadStats,
+    pub(super) merge_candidates: bool,
 }
 
 pub(super) fn scan_typed_page(
@@ -48,42 +53,84 @@ pub(super) fn scan_typed_page(
         after_exclusive,
         forward: true,
     };
+    let source_view = View::open_branch(ctx.snap, &ctx.source_ref.branch_id, None)?;
+    let target_view = View::open_branch(ctx.snap, target_branch, None)?;
     let mut src_iter = RangeScanner::new(ctx.snap, &ctx.source_ref.branch_id, range)?;
-    let mut dst_iter = if target_branch.is_main() {
-        None
-    } else {
-        Some(RangeScanner::new(ctx.snap, target_branch, range)?)
-    };
-
+    let mut dst_iter = RangeScanner::new(ctx.snap, target_branch, range)?;
+    let mut extra = Vec::new();
+    if !ctx.merge_candidates && !target_branch.is_main() {
+        // Distinct historical bases can differ without a top-level overlay. Enumerate the
+        // ancestor overlays and history candidates, not the whole live table.
+        for view in [&source_view, &target_view] {
+            for (id, cutoff) in view.chain.iter().zip(&view.overlay_cutoffs).skip(1) {
+                extra.push(ExtraScanner::Overlay(RangeScanner::new_at(
+                    ctx.snap, id, *cutoff, range,
+                )?));
+            }
+        }
+        if source_view.as_of_gen != target_view.as_of_gen {
+            extra.push(ExtraScanner::History(HistoryIter::new(
+                ctx.snap,
+                source_view.as_of_gen.min(target_view.as_of_gen),
+                range,
+            )?));
+        }
+    }
+    let mut inherited = source_view.clone();
+    if !inherited.chain.is_empty() {
+        inherited.chain.remove(0);
+        inherited.overlay_cutoffs.remove(0);
+    }
     let mut changes = Vec::with_capacity(limit.min(256));
     let mut last_raw_key = None;
     let mut has_more = false;
 
     loop {
         src_iter.ensure_buffered()?;
-        if let Some(di) = dst_iter.as_mut() {
-            di.ensure_buffered()?;
+        dst_iter.ensure_buffered()?;
+        for iter in &mut extra {
+            iter.ensure_table_key()?;
         }
-        let next = next_overlay_pair(&mut src_iter, dst_iter.as_mut())?;
-        let Some((user_key, src_val, dst_val)) = next else {
+        let Some(user_key) = src_iter
+            .head_key()
+            .into_iter()
+            .chain(dst_iter.head_key())
+            .chain(extra.iter().filter_map(ExtraScanner::head_key))
+            .min()
+            .map(<[u8]>::to_vec)
+        else {
             break;
         };
-        ctx.stats.overlay_entries_scanned = ctx.stats.overlay_entries_scanned.saturating_add(1);
 
-        let Some(typed) =
-            classify_typed_change(ctx, &user_key, src_val.as_ref(), dst_val.as_ref())?
+        let src_val = take_overlay(&mut src_iter, &user_key)?;
+        let dst_val = take_overlay(&mut dst_iter, &user_key)?;
+        for iter in &mut extra {
+            if iter.head_key() == Some(user_key.as_slice()) {
+                iter.discard_head();
+            }
+        }
+        let Some(typed) = classify_typed_change(
+            ctx,
+            &user_key,
+            src_val.as_ref(),
+            dst_val.as_ref(),
+            &inherited,
+            &target_view,
+            target_branch.is_main(),
+        )?
         else {
             continue;
         };
-
         if changes.len() >= limit {
             has_more = true;
             break;
         }
-        last_raw_key = Some(user_key);
-        changes.push(typed);
+        last_raw_key = Some(user_key.clone());
+        changes.push(ScannedChange {
+            raw_key: user_key,
+            typed,
+        });
     }
-
     Ok(ScannedPage {
         changes,
         last_raw_key,
@@ -92,68 +139,48 @@ pub(super) fn scan_typed_page(
 }
 
 type OverlayVal = Option<Vec<u8>>;
-type OverlayPair = (Vec<u8>, Option<OverlayVal>, Option<OverlayVal>);
 
-fn next_overlay_pair(
-    src_iter: &mut RangeScanner<'_>,
-    mut dst_iter: Option<&mut RangeScanner<'_>>,
-) -> Result<Option<OverlayPair>> {
-    let Some(dst) = dst_iter.as_mut() else {
-        let Some((k, v)) = src_iter.head_entry()? else {
-            return Ok(None);
-        };
-        let row = (k.to_vec(), Some(v.map(<[u8]>::to_vec)), None);
-        src_iter.discard_head();
-        return Ok(Some(row));
-    };
-
-    enum Side {
-        Src,
-        Dst,
-        Both,
+fn take_overlay(iter: &mut RangeScanner<'_>, key: &[u8]) -> Result<Option<OverlayVal>> {
+    if iter.head_key() != Some(key) {
+        return Ok(None);
     }
-    let side = match (src_iter.head_key(), dst.head_key()) {
-        (None, None) => return Ok(None),
-        (Some(_), None) => Side::Src,
-        (None, Some(_)) => Side::Dst,
-        (Some(sk), Some(dk)) => match sk.cmp(dk) {
-            Ordering::Less => Side::Src,
-            Ordering::Greater => Side::Dst,
-            Ordering::Equal => Side::Both,
-        },
-    };
-    match side {
-        Side::Src => {
-            let Some((k, v)) = src_iter.head_entry()? else {
-                return Ok(None);
-            };
-            let row = (k.to_vec(), Some(v.map(<[u8]>::to_vec)), None);
-            src_iter.discard_head();
-            Ok(Some(row))
+    let value = iter.head_entry()?.map(|(_, v)| v.map(<[u8]>::to_vec));
+    iter.discard_head();
+    Ok(value)
+}
+
+// S3 historical record capture is sequenced with the native object transaction change; only
+// table historical candidates can be resolved by the existing branch history at this point.
+enum ExtraScanner<'a> {
+    Overlay(RangeScanner<'a>),
+    History(HistoryIter<'a>),
+}
+impl ExtraScanner<'_> {
+    fn head_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Overlay(i) => i.head_key(),
+            Self::History(i) => i.head_key(),
         }
-        Side::Dst => {
-            let Some((k, v)) = dst.head_entry()? else {
-                return Ok(None);
-            };
-            let row = (k.to_vec(), None, Some(v.map(<[u8]>::to_vec)));
-            dst.discard_head();
-            Ok(Some(row))
+    }
+    fn discard_head(&mut self) {
+        match self {
+            Self::Overlay(i) => i.discard_head(),
+            Self::History(i) => i.discard_head(),
         }
-        Side::Both => {
-            let Some((k, sv)) = src_iter.head_entry()? else {
-                return Ok(None);
-            };
-            let Some((_, dv)) = dst.head_entry()? else {
-                return Ok(None);
-            };
-            let row = (
-                k.to_vec(),
-                Some(sv.map(<[u8]>::to_vec)),
-                Some(dv.map(<[u8]>::to_vec)),
-            );
-            src_iter.discard_head();
-            dst.discard_head();
-            Ok(Some(row))
+    }
+    fn ensure_table_key(&mut self) -> Result<()> {
+        loop {
+            match self {
+                Self::Overlay(i) => i.ensure_buffered()?,
+                Self::History(i) => i.ensure_buffered()?,
+            }
+            if self
+                .head_key()
+                .is_none_or(|k| k.starts_with(TABLE_KEY_PREFIX))
+            {
+                return Ok(());
+            }
+            self.discard_head();
         }
     }
 }
@@ -163,12 +190,23 @@ fn classify_typed_change(
     user_key: &[u8],
     src_val: Option<&OverlayVal>,
     dst_val: Option<&OverlayVal>,
+    inherited: &View,
+    target_view: &View,
+    target_main: bool,
 ) -> Result<Option<TypedChange>> {
     if let Some((dataset_id, obj_key)) = parse_dataset_obj_key(user_key) {
         return classify_s3_change(ctx, user_key, dataset_id, obj_key, src_val, dst_val);
     }
     if user_key.starts_with(TABLE_KEY_PREFIX) {
-        return classify_table_change(ctx, user_key, src_val, dst_val);
+        return classify_table_change(
+            ctx,
+            user_key,
+            src_val,
+            dst_val,
+            inherited,
+            target_view,
+            target_main,
+        );
     }
     Err(Error::InvalidArgument(
         "untyped raw branch key cannot be diffed or merged; only typed service keys are supported"
@@ -189,14 +227,11 @@ fn classify_s3_change(
         _ => dataset_id.0.to_string(),
     };
     let main_info = match ctx.registry.s3_objects() {
-        Some(objs) => {
-            ctx.stats.main_point_reads = ctx.stats.main_point_reads.saturating_add(1);
-            match objs.head_object(dataset_id, obj_key) {
-                Ok(info) => Some(info),
-                Err(Error::NotFound) => None,
-                Err(err) => return Err(err),
-            }
-        }
+        Some(objs) => match objs.head_object(dataset_id, obj_key) {
+            Ok(info) => Some(info),
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        },
         None => None,
     };
     let main_etag = main_info.as_ref().map(object_info_etag);
@@ -236,7 +271,6 @@ fn classify_s3_change(
         user_key,
         main_etag.as_ref(),
         |raw| Ok(String::from_utf8_lossy(raw).into_owned()),
-        ctx.stats,
     )?;
 
     let Some(change) = diff_kind(branch_etag.as_deref(), target_etag.as_deref()) else {
@@ -271,48 +305,55 @@ fn classify_table_change(
     user_key: &[u8],
     src_val: Option<&OverlayVal>,
     dst_val: Option<&OverlayVal>,
+    inherited: &View,
+    target_view: &View,
+    target_main: bool,
 ) -> Result<Option<TypedChange>> {
     let decoder = ctx.registry.table_decoder().ok_or_else(|| {
         Error::InvalidArgument(
             "no TableBranchDecoder registered for table branch diff/merge".into(),
         )
     })?;
-    let src_live = src_val.and_then(|v| v.as_deref());
-    let Some(decoded) = decoder.decode_row(
-        ctx.snap,
-        user_key,
-        if ctx.decode_payload { src_live } else { None },
-    )?
-    else {
-        // Derived non-row key (e.g. /lsi/) is maintained by TableEngine on merge.
-        return Ok(None);
+    let Some(mut decoded) = decoder.decode_row(ctx.snap, user_key, None)? else {
+        return Ok(None); // Derived keys are maintained by the service transition.
     };
+    let current = ctx.snap.get(user_key)?;
+    let base = if ctx.source_ref.branch_id.is_main() {
+        current.as_deref().map(<[u8]>::to_vec)
+    } else {
+        inherited.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
+    };
+    let branch = src_val.cloned().unwrap_or_else(|| base.clone());
+    let target = if target_main {
+        current.as_deref().map(<[u8]>::to_vec)
+    } else if let Some(overlay) = dst_val {
+        overlay.clone()
+    } else {
+        target_view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
+    };
+    let main_etag = current.as_deref().map(branch::codec::row_etag);
+    let base_etag = base.as_deref().map(branch::codec::row_etag);
+    let branch_etag = branch.as_deref().map(branch::codec::row_etag);
+    let target_etag = target.as_deref().map(branch::codec::row_etag);
 
-    ctx.stats.main_point_reads = ctx.stats.main_point_reads.saturating_add(1);
-    let main_val = ctx.snap.get(user_key)?;
-    let main_etag = main_val.as_deref().map(blake3_hex);
-    let branch_etag = match src_val {
-        Some(Some(bytes)) => Some(blake3_hex(bytes)),
-        Some(None) => None,
-        None => main_etag.clone(),
+    let change = match diff_kind(branch_etag.as_deref(), target_etag.as_deref()) {
+        Some(kind) => kind,
+        // An explicit source edit converging with main is still a three-way conflict,
+        // even though it is not a display difference.
+        None if ctx.merge_candidates && src_val.is_some() && main_etag != base_etag => {
+            if branch_etag.is_some() {
+                BranchDiffKind::Modified
+            } else {
+                BranchDiffKind::Deleted
+            }
+        }
+        None => return Ok(None),
     };
-    let target_etag = match dst_val {
-        Some(Some(bytes)) => Some(blake3_hex(bytes)),
-        Some(None) => None,
-        None => main_etag.clone(),
-    };
-    let base_etag = read_base_etag_from_hist(
-        ctx.snap,
-        ctx.source_ref.base_generation,
-        user_key,
-        main_etag.as_ref(),
-        |raw| Ok(blake3_hex(raw)),
-        ctx.stats,
-    )?;
-
-    let Some(change) = diff_kind(branch_etag.as_deref(), target_etag.as_deref()) else {
-        return Ok(None);
-    };
+    if ctx.decode_payload && branch.is_some() {
+        decoded = decoder
+            .decode_row(ctx.snap, user_key, branch.as_deref())?
+            .ok_or_else(|| Error::Corruption("table row decoder changed classification".into()))?;
+    }
     let entry = BranchDiffEntry {
         service: MemberService::Table,
         key: DiffKey::Table {
@@ -322,7 +363,7 @@ fn classify_table_change(
         change,
         base_etag,
         branch_etag,
-        main_etag,
+        main_etag: if target_main { main_etag } else { target_etag },
     };
     Ok(Some(TypedChange {
         entry,
@@ -343,23 +384,17 @@ fn diff_kind(branch_etag: Option<&str>, target_etag: Option<&str>) -> Option<Bra
     }
 }
 
-fn blake3_hex(bytes: &[u8]) -> String {
-    model::hex::encode(blake3::hash(bytes).as_bytes())
-}
-
 fn read_base_etag_from_hist(
     snap: &Snapshot,
     base_gen: u64,
     user_key: &[u8],
     current_main_etag: Option<&String>,
     decode_live: impl Fn(&[u8]) -> Result<String>,
-    stats: &mut DiffReadStats,
 ) -> Result<Option<String>> {
     let hist_prefix = keys::branch_hist_prefix(user_key)?;
     if !snap.may_contain_prefix(&hist_prefix) {
         return Ok(current_main_etag.cloned());
     }
-    stats.hist_lookups = stats.hist_lookups.saturating_add(1);
     let initial_after = keys::branch_hist_key(user_key, base_gen)?;
     let found = volume::PageCursorIter::from_fetcher(
         &hist_prefix,

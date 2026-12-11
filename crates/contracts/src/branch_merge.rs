@@ -1,5 +1,5 @@
 //! Typed branch merge execution contracts: [`BranchMergeApplier`], [`TypedChange`],
-//! [`MergeCtx`], [`ApplyReport`], and [`S3MergeNotifier`].
+//! [`MergeCtx`], and [`ApplyReport`].
 
 use crate::{
     branch::{BranchDiffEntry, BranchId, MemberService, MergeStrategy},
@@ -41,6 +41,8 @@ pub struct MergeCtx {
     pub target_branch: BranchId,
     pub strategy: MergeStrategy,
     pub now_ms: u64,
+    /// Raw row/overlay cursor committed with the service effect.
+    pub cursor: Vec<u8>,
 }
 
 /// Per-batch application counts returned by [`BranchMergeApplier::apply`].
@@ -50,24 +52,21 @@ pub struct ApplyReport {
     pub skipped: u64,
 }
 
+/// Table-only internal merge capability. The row transition, CDC and merge cursor must
+/// commit together under the owning table writer; a conflict leaves all three unchanged.
+pub trait TableMergePort: Send + Sync {
+    fn apply_merge_item(
+        &self,
+        table_id: TableId,
+        key: &TableKey,
+        item: Option<&Item>,
+        base_etag: Option<&str>,
+        ctx: &MergeCtx,
+    ) -> Result<ApplyReport>;
+}
+
 /// Service-owned write-path applier invoked during typed branch merge.
 pub trait BranchMergeApplier: Send + Sync {
     fn service(&self) -> MemberService;
     fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyReport>;
-}
-
-/// Event emitted once per object applied by the S3 branch merge applier.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct S3MergeEvent {
-    pub event_name: &'static str,
-    pub bucket: String,
-    pub key: String,
-    pub size: u64,
-    pub etag: Option<String>,
-    pub version_id: Option<String>,
-}
-
-/// Notification sink invoked by the S3 branch merge applier after each committed object change.
-pub trait S3MergeNotifier: Send + Sync {
-    fn on_object_event(&self, event: S3MergeEvent) -> Result<()>;
 }

@@ -3,19 +3,12 @@
 //! [`contracts::storage::KvDurabilityPort`], and branch lifecycle locks.
 
 use crate::{Pool, WRITE_WAIT, approval::is_allowed_tkv1_kv_key};
-use contracts::{
-    branch::BranchId,
-    storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, encode_tkv1_ops},
-};
-use model::{CachePadded, Result};
-use parking_lot::{Mutex, MutexGuard};
+use contracts::storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, encode_tkv1_ops};
+use model::Result;
 use std::borrow::Cow;
 use volume::{KvCommitFailure, KvGuard, KvOp, Store};
 
-const OVERLAY_LOCK_SHARDS: usize = 64;
-static BRANCH_CATALOG_LOCK: Mutex<()> = Mutex::new(());
-static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; OVERLAY_LOCK_SHARDS] =
-    [const { CachePadded::new(Mutex::new(())) }; OVERLAY_LOCK_SHARDS];
+pub(crate) use branch::keys::{lock_catalog, lock_overlay};
 
 pub(crate) enum OwnedKvOp {
     Put(Vec<u8>, Vec<u8>),
@@ -35,23 +28,6 @@ impl OwnedKvOp {
             Self::Delete(k) => KvOp::Delete(k.as_slice()),
         }
     }
-}
-
-pub(crate) fn lock_catalog() -> MutexGuard<'static, ()> {
-    BRANCH_CATALOG_LOCK.lock()
-}
-
-pub(super) fn branch_lock_shard(branch_id: &BranchId) -> usize {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in branch_id.as_str().as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & (OVERLAY_LOCK_SHARDS - 1)
-}
-
-pub(crate) fn lock_overlay(branch_id: &BranchId) -> MutexGuard<'static, ()> {
-    BRANCH_OVERLAY_LOCKS[branch_lock_shard(branch_id)].lock()
 }
 
 fn encode_kv_ops_batch(guards: &[KvGuard<'_>], ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
