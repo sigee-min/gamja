@@ -54,27 +54,6 @@ pub(crate) fn lock_overlay(branch_id: &BranchId) -> MutexGuard<'static, ()> {
     BRANCH_OVERLAY_LOCKS[branch_lock_shard(branch_id)].lock()
 }
 
-pub(super) fn lock_two_overlays(
-    a: &BranchId,
-    b: &BranchId,
-) -> (MutexGuard<'static, ()>, Option<MutexGuard<'static, ()>>) {
-    let sa = branch_lock_shard(a);
-    let sb = branch_lock_shard(b);
-    if sa == sb {
-        (BRANCH_OVERLAY_LOCKS[sa].lock(), None)
-    } else if sa < sb {
-        (
-            BRANCH_OVERLAY_LOCKS[sa].lock(),
-            Some(BRANCH_OVERLAY_LOCKS[sb].lock()),
-        )
-    } else {
-        (
-            BRANCH_OVERLAY_LOCKS[sb].lock(),
-            Some(BRANCH_OVERLAY_LOCKS[sa].lock()),
-        )
-    }
-}
-
 fn encode_kv_ops_batch(guards: &[KvGuard<'_>], ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
     let mutations = ops.iter().map(|op| match *op {
         KvOp::Put(k, v) => KvBatchOp::Put(k, v),

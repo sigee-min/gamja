@@ -12,7 +12,7 @@ use crate::{
         commit::{
             OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog, lock_overlay,
         },
-        diff_merge,
+        diff_merge::{self,DiffReadStats},
     },
 };
 use branch::{
@@ -24,7 +24,7 @@ use branch::{
 };
 use contracts::{
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
+        AsOfPoint, DiffPage, MAX_BRANCH_DIFF_LIMIT, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
         CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
     branch_cow::pins::HistoryPinKind,
@@ -400,22 +400,41 @@ impl BranchStore {
         Ok(())
     }
 
-    /// Compute `O(|delta|)` key differences between `source_branch` and `target_branch`.
-    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
-        req.validate()?;
-        diff_merge::diff_branches(&self.store, req)
+    /// Compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
+    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
+        Ok(self.diff_branches_with_stats(req)?.0)
     }
 
-    /// Atomically merge `source_branch` into `target_branch` under the requested [`contracts::branch::MergeStrategy`].
-    pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+    /// Compute `O(|delta|)` typed differences and return exact data-key read counters.
+    pub fn diff_branches_with_stats(
+        &self,
+        req: &DiffBranchReq,
+    ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
-        diff_merge::merge_branch(
+        diff_merge::diff_branches_with_stats(&self.store, &self.registry, req)
+    }
+
+    /// Merge `source_branch` into `target_branch` through registered per-service write-path appliers.
+    pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        Ok(self
+            .merge_branch_with_page_size(req, MAX_BRANCH_DIFF_LIMIT)?
+            .0)
+    }
+
+    /// Merge `source_branch` with an explicit page size (bounded to `1..=1000`) and return read stats.
+    pub fn merge_branch_with_page_size(
+        &self,
+        req: &MergeBranchReq,
+        page_size: usize,
+    ) -> Result<(MergeReport, DiffReadStats)> {
+        req.validate()?;
+        diff_merge::merge_branch_with_page_size(
             &self.store,
             self.bridge(),
-            &self.pin_cache,
+            &self.registry,
             req,
             self.now_ms(),
-            self.frame_format.current(),
+            page_size,
         )
     }
 

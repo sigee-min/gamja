@@ -227,9 +227,10 @@ impl ObjectService for BranchObjectRouter {
                     Ok(info)
                 })
             }
-            None => self
-                .inner
-                .put_object(dataset, key, input, condition, metadata),
+            None => {
+                self.inner
+                    .put_object(dataset, key, input, condition, metadata)
+            }
         }
     }
 
@@ -303,7 +304,9 @@ impl ObjectService for BranchObjectRouter {
                 condition,
                 Some(&sel),
             ),
-            None => self.inner.delete_object(dataset, key, condition),
+            None => {
+                self.inner.delete_object(dataset, key, condition)
+            }
         }
     }
 

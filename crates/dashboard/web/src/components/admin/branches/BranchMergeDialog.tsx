@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/table';
 import { t } from '@/lib/i18n';
 import type { BranchRef, MergeReport, MergeStrategy } from '@/lib/types';
+import { formatDiffKey } from './BranchDiffDialog';
 
 export interface BranchMergeDialogProps {
   source: BranchRef | null;
@@ -94,8 +95,8 @@ export function BranchMergeDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="fail_on_conflict">fail_on_conflict</SelectItem>
-                  <SelectItem value="fast_forward">fast_forward</SelectItem>
-                  <SelectItem value="source_wins">source_wins</SelectItem>
+                  <SelectItem value="prefer_branch">prefer_branch</SelectItem>
+                  <SelectItem value="prefer_main">prefer_main</SelectItem>
                 </SelectContent>
               </Select>
             )}
@@ -144,19 +145,24 @@ function MergeConflictDetails({ report }: { report: MergeReport }) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {report.conflicts.map((conflict) => (
-                <TableRow key={conflict.key_hex}>
-                  <TableCell className="break-all font-code text-xs">{conflict.key_hex}</TableCell>
-                  <TableCell className="font-code text-xs">{conflict.source_kind}</TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {conflict.source_size ?? '-'}
-                  </TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {conflict.target_size ?? '-'}
-                  </TableCell>
-                  <TableCell className="break-words text-xs">{conflict.reason}</TableCell>
-                </TableRow>
-              ))}
+              {report.conflicts.map((conflict) => {
+                const label = formatDiffKey(conflict.key);
+                return (
+                  <TableRow key={label}>
+                    <TableCell className="break-all font-code text-xs">{label}</TableCell>
+                    <TableCell className="font-code text-xs">{conflict.change}</TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {conflict.branch_etag ?? '-'}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {conflict.main_etag ?? '-'}
+                    </TableCell>
+                    <TableCell className="break-words text-xs">
+                      {conflict.base_etag ?? '-'}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </div>

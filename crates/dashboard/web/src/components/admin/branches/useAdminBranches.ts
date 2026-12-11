@@ -29,9 +29,9 @@ export interface CreateBranchInput {
   asOfRaw: string;
 }
 
-// Request the existing server cap explicitly (DiffBranchReq in contracts::branch).
+// Request the existing server cap explicitly (MAX_BRANCH_DIFF_LIMIT in contracts::branch).
 // The same bound drives the dialog's potentially-incomplete warning.
-export const BRANCH_DIFF_REQUEST_LIMIT = 4096;
+export const BRANCH_DIFF_REQUEST_LIMIT = 1000;
 
 type DiffState = {
   entries: Settled<BranchDiffEntry[]> | null;

@@ -8,11 +8,13 @@ use crate::{
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, BranchGeneration, TableRuntime},
 };
 use contracts::{
+    ObjectService,
     block::{BlockBranchCloneResp, VolumeId},
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
     branch_rpc::{BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp},
     branch_stack::StackBranchPort,
     slab::SlabPort,
+    sqs::SqsPort,
     table::{
         BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableId,
         TableSchema,

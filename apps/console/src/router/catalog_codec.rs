@@ -67,7 +67,7 @@ pub(super) fn parse_diff_from_query(
     let target = query_param(params, "target")
         .or_else(|| query_param(params, "target_branch"))
         .unwrap_or("main");
-    let prefix_hex = query_param(params, "prefix_hex").map(str::to_owned);
+    let cursor = query_param(params, "cursor").map(str::to_owned);
     let limit = query_param(params, "limit")
         .map(|s| {
             s.parse::<usize>()
@@ -77,7 +77,7 @@ pub(super) fn parse_diff_from_query(
     let req = DiffBranchReq {
         source_branch: BranchId::parse(source)?,
         target_branch: BranchId::parse(target)?,
-        prefix_hex,
+        cursor,
         limit,
     };
     req.validate()?;

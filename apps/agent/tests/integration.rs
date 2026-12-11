@@ -8,6 +8,8 @@
 mod asymmetric_replication;
 #[path = "integration/auto_rag_multishard.rs"]
 mod auto_rag_multishard;
+#[path = "integration/branch_typed_merge.rs"]
+mod branch_typed_merge;
 #[path = "integration/device_evacuation.rs"]
 mod device_evacuation;
 #[path = "integration/k4_harness.rs"]
@@ -101,6 +103,8 @@ pub(crate) struct TestAgentPki {
     nfs_key: Vec<u8>,
     csi_cert: Vec<u8>,
     csi_key: Vec<u8>,
+    sqs_cert: Vec<u8>,
+    sqs_key: Vec<u8>,
 }
 
 impl TestAgentPki {
@@ -183,6 +187,11 @@ impl TestAgentPki {
             .unwrap()
     }
 
+    pub(crate) fn sqs(&self, addr: SocketAddr) -> Result<transport::SqsRpcClient> {
+        transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.sqs_cert, &self.sqs_key)?
+            .sqs_client(addr, Duration::from_secs(5))
+    }
+
     pub(crate) fn csi_writer_id(&self) -> [u8; 16] {
         pki::peer_writer_identity(&self.csi_cert).unwrap()
     }
@@ -205,6 +214,7 @@ pub(crate) fn test_pki() -> &'static TestAgentPki {
             sign_leaf(&ca, now, 4, PeerRole::Console, "console-1").unwrap();
         let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
         let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
+        let (sqs_cert, sqs_key) = sign_leaf(&ca, now, 8, PeerRole::GatewaySqs, "gw-sqs-1").unwrap();
         let tls_dir = dir.path().join("pki");
         write_pki_files_atomic(&tls_dir, &ca_pem, &ag_c, &ag_k).unwrap();
         TestAgentPki {
@@ -219,6 +229,8 @@ pub(crate) fn test_pki() -> &'static TestAgentPki {
             nfs_key,
             csi_cert,
             csi_key,
+            sqs_cert,
+            sqs_key,
         }
     })
 }

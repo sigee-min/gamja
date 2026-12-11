@@ -20,7 +20,10 @@ use contracts::{
         AutoRagPolicy, AutoRagStats, AutoRagStatusReply,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
-    branch::{BranchDiffEntry, BranchDiffKind, BranchRef, BranchStatus, MergeReport},
+    branch::{
+        BranchDiffEntry, BranchDiffKind, BranchRef, BranchStatus, DiffKey, DiffPage, MemberService,
+        MergeReport,
+    },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
     table::{
@@ -247,19 +250,28 @@ impl BranchRpcHandler for MockClusterRpc {
             BranchRpcReq::ListBranches { .. } => Ok(BranchRpcResp::Branches(
                 self.branches.lock().values().cloned().collect(),
             )),
-            BranchRpcReq::DiffBranches(_) => Ok(BranchRpcResp::Diff(vec![BranchDiffEntry {
-                key_hex: "6b31".into(),
-                kind: BranchDiffKind::Added,
-                source_size: Some(4),
-                target_size: None,
-            }])),
+            BranchRpcReq::DiffBranches(_) => Ok(BranchRpcResp::Diff(DiffPage {
+                entries: vec![BranchDiffEntry {
+                    service: MemberService::S3,
+                    key: DiffKey::S3 {
+                        bucket: "docs".into(),
+                        key: "k1".into(),
+                        version_id: None,
+                    },
+                    change: BranchDiffKind::Added,
+                    base_etag: None,
+                    branch_etag: Some("etag-1".into()),
+                    main_etag: None,
+                }],
+                next_cursor: None,
+            })),
             BranchRpcReq::MergeBranch(r) => Ok(BranchRpcResp::Merge(MergeReport {
+                merge_id: r.merge_id.unwrap_or_else(|| "cli-merge-1".into()),
                 source_branch: r.source_branch,
                 target_branch: r.target_branch,
                 strategy: r.strategy,
-                merged_keys: 2,
-                deleted_keys: 0,
-                overwritten_keys: 0,
+                applied: 2,
+                skipped: 0,
                 conflicts: Vec::new(),
                 committed_generation: Some(5),
                 merged_at_ms: 1_700_000_001_000,
@@ -746,7 +758,7 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     for (sub, need) in [
         (
             "branch",
-            "gamja branch create|--strategy fast-forward|source-wins|fail-on-conflict|--as-of|--controller|--agent",
+            "gamja branch create|--strategy fail-on-conflict|prefer-branch|prefer-main|--merge-id|--as-of|--controller|--agent",
         ),
         (
             "mount",
@@ -851,10 +863,12 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     );
     assert_eq!(
         clij(
-            &format!("branch merge --source remote-exp --strategy fast-forward {aflags} --json"),
+            &format!(
+                "branch merge --source remote-exp --strategy fail-on-conflict {aflags} --json"
+            ),
             None
         )["strategy"],
-        json!("fast_forward")
+        json!("fail_on_conflict")
     );
     assert_eq!(
         clij(&format!("branch delete remote-exp {aflags} --json"), None)["deleted"],

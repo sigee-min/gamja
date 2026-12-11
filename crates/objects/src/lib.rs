@@ -12,6 +12,10 @@ pub use branch::{
     decode_branch_object_key, encode_branch_object_key,
 };
 pub use branch_codec::{encode_branch_object_key_bytes, encode_object_preimage};
+pub use branch_codec::{
+    BranchObjectEntry,  decode_branch_entry,
+    parse_dataset_obj_key,
+};
 
 use contracts::{
     BlobPort, NamespacePort, ObjectPublication, ObjectService,

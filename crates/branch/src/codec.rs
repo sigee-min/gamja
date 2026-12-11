@@ -5,6 +5,7 @@
 use contracts::branch::{
     BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope, BranchStatus,
     MAX_BRANCH_ID_BYTES, MAX_BRANCH_OWNER_BYTES, MAX_BRANCH_SCOPE_BYTES,
+    MAX_MERGE_ID_BYTES, MergeStrategy, validate_merge_id,
 };
 use model::{
     Error, Result,
@@ -15,6 +16,8 @@ use model::{
 
 /// Canonical magic header for legacy `GJBR01` BLAKE3-sealed [`BranchRef`] catalog entries.
 pub const REF_MAGIC: &[u8; 6] = &Magic::BranchRef.as_6();
+/// Canonical magic header for BLAKE3-sealed [`MergeProgress`] checkpoint entries.
+pub const MERGE_PROGRESS_MAGIC: &[u8; 6] = &Magic::BranchMergeProgress.as_6();
 /// Canonical magic header for `GJBR02` BLAKE3-sealed [`BranchRef`] entries carrying optional owner.
 pub const REF_MAGIC_V2: &[u8; 6] = &Magic::BranchRefV2.as_6();
 /// Binary wire format version for `GJBR01` frames.
@@ -23,6 +26,7 @@ pub const REF_VERSION: u16 = 1;
 pub const REF_VERSION_V2: u16 = 2;
 const BRANCH_REF_MIN_BODY_BYTES: usize = 2 + 2 + 1 + 1 + 2 + 8 * 4 + 1;
 const BRANCH_REF_V2_MIN_BODY_BYTES: usize = BRANCH_REF_MIN_BODY_BYTES + 1;
+const MERGE_PROGRESS_MIN_BODY_BYTES: usize = 2 + 2 + 2 + 2 + 1 + 1 + 8 + 8 + 1 + 1 + 8;
 
 fn write_common_fields(w: &mut BinaryWriter, version: u16, meta: &BranchRef) -> Result<()> {
     w.write_u16_be(version);
@@ -226,6 +230,7 @@ pub fn decode_ref_with_format(bytes: &[u8]) -> Result<(BranchRef, BranchFrameFor
     } else {
         Err(Error::Corruption("corrupt BranchRef: invalid magic".into()))
     }
+#[derive(Clone, Debug, PartialEq, Eq)]
 }
 
 /// Fixed-width 24-byte per-branch lineage/mutation generation counters stored at `\x82branch_state/<id>`.

@@ -8,7 +8,7 @@
 use crate::shared::controller_unavailable;
 use contracts::{
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchPort,
+        AsOfPoint, DiffPage, BranchFrameFormat, BranchId, BranchOwner, BranchPort,
         BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
         MergeReport,
     },
@@ -69,10 +69,10 @@ impl BranchPort for RpcBranchBackend {
         }
     }
 
-    fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+    fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         req.validate()?;
         match self.client.call(&BranchRpcReq::DiffBranches(req.clone()))? {
-            BranchRpcResp::Diff(entries) => Ok(entries),
+            BranchRpcResp::Diff(page) => Ok(page),
             _ => Err(unexpected_rpc_reply("BranchRpcResp::Diff")),
         }
     }
@@ -149,7 +149,7 @@ impl BranchPort for UnavailableBranchBackend {
         Err(controller_unavailable())
     }
 
-    fn diff_branches(&self, _req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+    fn diff_branches(&self, _req: &DiffBranchReq) -> Result<DiffPage> {
         Err(controller_unavailable())
     }
 
@@ -349,11 +349,11 @@ impl BranchPort for InMemoryBranchBackend {
         Ok(())
     }
 
-    fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+    fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         req.validate()?;
         let _ = self.get_branch(&req.source_branch)?;
         let _ = self.get_branch(&req.target_branch)?;
-        Ok(Vec::new())
+        Ok(DiffPage::default())
     }
 
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
@@ -368,16 +368,16 @@ impl BranchPort for InMemoryBranchBackend {
                 format!("source branch '{}' is not active", req.source_branch).into(),
             ));
         }
-        let merged_keys = src.overlay_key_count;
+        let applied = src.overlay_key_count;
         src.status = contracts::branch::BranchStatus::Merged;
         guard.next_gen = guard.next_gen.saturating_add(1);
         Ok(MergeReport {
+            merge_id: req.merge_id.clone().unwrap_or_else(|| "test-merge".into()),
             source_branch: req.source_branch.clone(),
             target_branch: req.target_branch.clone(),
             strategy: req.strategy,
-            merged_keys,
-            deleted_keys: 0,
-            overwritten_keys: 0,
+            applied,
+            skipped: 0,
             conflicts: Vec::new(),
             committed_generation: Some(guard.next_gen),
             merged_at_ms: crate::shared::now_ms(),
@@ -466,7 +466,7 @@ impl BranchCatalogService {
         self.backend.create_branch(req)
     }
 
-    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         req.validate()?;
         self.backend.diff_branches(req)
     }
@@ -580,9 +580,10 @@ mod tests {
                 )
                 .unwrap()
             )?
+            .entries
             .iter()
             .all(|e| matches!(
-                e.kind,
+                e.change,
                 BranchDiffKind::Added | BranchDiffKind::Modified | BranchDiffKind::Deleted
             ))
         );

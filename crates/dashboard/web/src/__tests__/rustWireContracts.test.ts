@@ -157,9 +157,9 @@ const BRANCH_SCOPE_KINDS: readonly BranchScopeKind[] = ['bucket', 'table', 'volu
 const BRANCH_STATUSES: readonly BranchStatus[] = ['active', 'merged', 'deleted'];
 const BRANCH_DIFF_KINDS: readonly BranchDiffKind[] = ['added', 'modified', 'deleted'];
 const MERGE_STRATEGIES: readonly MergeStrategy[] = [
-  'fast_forward',
-  'source_wins',
   'fail_on_conflict',
+  'prefer_branch',
+  'prefer_main',
 ];
 const PROJECTION_SOURCE_KINDS: readonly ProjectionSource['kind'][] = [
   's3_bucket',
@@ -330,9 +330,9 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
     assertEnumMember(branchRef.scope.kind, BRANCH_SCOPE_KINDS);
     assertEnumMember(branchRef.status, BRANCH_STATUSES);
     expect(branchRef.scope).toEqual({ kind: 'bucket', target: 'knowledge-base' });
-    assertEnumMember(branchDiffReply.entries[0].kind, BRANCH_DIFF_KINDS);
+    assertEnumMember(branchDiffReply.entries[0].change, BRANCH_DIFF_KINDS);
     assertEnumMember(mergeReport.strategy, MERGE_STRATEGIES);
-    assertEnumMember(mergeReport.conflicts[0].source_kind, BRANCH_DIFF_KINDS);
+    assertEnumMember(mergeReport.conflicts[0].change, BRANCH_DIFF_KINDS);
     expect(mergeReport.conflicts).toHaveLength(1);
 
     assertEnumMember(projectionS3Ro.source.kind, PROJECTION_SOURCE_KINDS);

@@ -34,11 +34,13 @@ fn assert_branched_overlay(router: &MicroStoreRouter, shard: u32) -> Result<()> 
     let diff = ms.branch_store().diff_branches(&DiffBranchReq {
         source_branch: id,
         target_branch: BranchId::main(),
-        prefix_hex: None,
+        cursor: None,
         limit: Some(64),
     })?;
     assert!(
-        diff.iter().any(|e| e.kind == BranchDiffKind::Added),
+        diff.entries
+            .iter()
+            .any(|e| e.change == BranchDiffKind::Added),
         "shard {shard} branched S3 overlay missing on follower: {diff:?}"
     );
     Ok(())

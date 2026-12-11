@@ -51,20 +51,22 @@ impl UserRouterState {
             (true, false, "/console/api/user/branches/diff") => {
                 let params = parse_query(query);
                 let req = parse_diff_from_query(&params)?;
-                let entries = self.user_ops.user_diff_branches(auth, &req).await?;
+                let page = self.user_ops.user_diff_branches(auth, &req).await?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
                     "target_branch": req.target_branch,
-                    "entries": entries,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             (false, true, "/console/api/user/branches/diff") => {
                 let req: DiffBranchReq = parse_json(body_bytes)?;
-                let entries = self.user_ops.user_diff_branches(auth, &req).await?;
+                let page = self.user_ops.user_diff_branches(auth, &req).await?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
                     "target_branch": req.target_branch,
-                    "entries": entries,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             (false, true, "/console/api/user/branches/merge") => {

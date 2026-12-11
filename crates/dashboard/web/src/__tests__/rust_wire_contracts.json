@@ -1179,27 +1179,39 @@
     "target_branch": "main",
     "entries": [
       {
-        "key_hex": "646f63732f612e6d64",
-        "kind": "modified",
-        "source_size": 4096,
-        "target_size": 2048
+        "service": "s3",
+        "key": {
+          "service": "s3",
+          "bucket": "docs-bucket",
+          "key": "docs/a.md"
+        },
+        "change": "modified",
+        "base_etag": "etag-base",
+        "branch_etag": "etag-branch",
+        "main_etag": "etag-main"
       }
-    ]
+    ],
+    "next_cursor": null
   },
   "merge_report": {
+    "merge_id": "merge-sample-1",
     "source_branch": "exp-rerank-v2",
     "target_branch": "main",
     "strategy": "fail_on_conflict",
-    "merged_keys": 13,
-    "deleted_keys": 1,
-    "overwritten_keys": 0,
+    "applied": 13,
+    "skipped": 1,
     "conflicts": [
       {
-        "key_hex": "646f63732f612e6d64",
-        "source_kind": "modified",
-        "source_size": 4096,
-        "target_size": 2048,
-        "reason": "target modified concurrently"
+        "service": "s3",
+        "key": {
+          "service": "s3",
+          "bucket": "docs-bucket",
+          "key": "docs/a.md"
+        },
+        "change": "modified",
+        "base_etag": "etag-base",
+        "branch_etag": "etag-branch",
+        "main_etag": "etag-main"
       }
     ],
     "committed_generation": 89,

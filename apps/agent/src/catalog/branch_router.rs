@@ -6,20 +6,83 @@
 use super::Catalog;
 use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
+    ObjectService,
     block::VolumeId,
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
+        AsOfPoint, DiffPage, S3MergeNotifier, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
         BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
         MergeBranchReq, MergeReport,
     },
     containers::{Directory, Kind as ContainerKind, RetireKind},
-    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
+    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TablePort, TableName, TableSchema},
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
-use pool::{MicroStoreRouter, MicroStoreShard};
+use pool::{
+    MicroStoreRouter, MicroStoreShard,
+    branch::{
+        BlobPortResolver, DecodedTableRow, MergeApplierRegistry, S3MergeApplier,
+        TableBranchDecoder, TableMergeApplier,
+    },
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 const BRANCH_SHARD_CACHE_CAP: usize = 4096;
+
+struct MicroStoreTableBranchDecoder {
+    table_router: Arc<MicroStoreTableRouter>,
+}
+
+impl TableBranchDecoder for MicroStoreTableBranchDecoder {
+    fn decode_row(
+        &self,
+        snap: &volume::Snapshot,
+        raw_key: &[u8],
+        raw_value: Option<&[u8]>,
+    ) -> Result<Option<DecodedTableRow>> {
+        let Some(table_id) = table::engine::branch::parse_row_key_table_id(raw_key) else {
+            return Ok(None);
+        };
+        let rt = self.table_router.engine_for_table(table_id)?;
+        let Some(decoded) = rt.decode_branch_row(snap, raw_key, raw_value)? else {
+            return Ok(None);
+        };
+        Ok(Some(DecodedTableRow {
+            table_id: decoded.table_id,
+            table_name: decoded.table_name,
+            key: decoded.key,
+            pk: decoded.pk,
+            item: decoded.item,
+        }))
+    }
+}
+
+fn build_merge_registry(
+    router: &Arc<MicroStoreRouter>,
+    table_router: &Arc<MicroStoreTableRouter>,
+    objects: Arc<dyn ObjectService>,
+    notifier: Option<Arc<dyn S3MergeNotifier>>,
+) -> Arc<MergeApplierRegistry> {
+    let table_port: Arc<dyn TablePort> = Arc::clone(table_router) as Arc<dyn TablePort>;
+    let decoder: Arc<dyn TableBranchDecoder> = Arc::new(MicroStoreTableBranchDecoder {
+        table_router: Arc::clone(table_router),
+    });
+    let blob_router = Arc::clone(router);
+    let blob_resolver: BlobPortResolver = Arc::new(move |dataset: DatasetId| {
+        let shard = blob_router.shard_for_dataset_healthy(dataset)?;
+        Ok(shard.pool().blob())
+    });
+    let mut s3_applier = S3MergeApplier::new(Arc::clone(&objects), blob_resolver);
+    if let Some(n) = notifier {
+        s3_applier = s3_applier.with_notifier(n);
+    }
+    Arc::new(
+        MergeApplierRegistry::new()
+            .with_applier(Arc::new(TableMergeApplier::new(table_port)))
+            .with_applier(Arc::new(s3_applier))
+            .with_table_decoder(decoder)
+            .with_s3_objects(objects),
+    )
+}
 
 /// Single source of truth for routing COW branch catalog and overlay operations across
 /// all mounted [`MicroStoreShard`]s so `base_generation` and `\x82br/` keys always match
@@ -28,6 +91,7 @@ pub struct MicroStoreBranchRouter {
     router: Arc<MicroStoreRouter>,
     catalog: Arc<Catalog>,
     table_router: Arc<MicroStoreTableRouter>,
+    merge_registry: Arc<MergeApplierRegistry>,
     branch_shards: ShardedCache<String, u32>,
 }
 
@@ -37,12 +101,27 @@ impl MicroStoreBranchRouter {
         catalog: Arc<Catalog>,
         table_router: Arc<MicroStoreTableRouter>,
     ) -> Self {
+        let merge_registry =
+            build_merge_registry(&router, &table_router, Arc::clone(&catalog.objects), None);
         Self {
             router,
             catalog,
             table_router,
+            merge_registry,
             branch_shards: ShardedCache::new(BRANCH_SHARD_CACHE_CAP),
         }
+    }
+
+    /// Override the S3 merge target (`ObjectService`) and optional post-merge notification
+    /// dispatcher (e.g. `branched_user` + `AgentS3MergeNotifier` on the live agent write path).
+    pub fn with_s3_merge_pipeline(
+        mut self,
+        objects: Arc<dyn ObjectService>,
+        notifier: Option<Arc<dyn S3MergeNotifier>>,
+    ) -> Self {
+        self.merge_registry =
+            build_merge_registry(&self.router, &self.table_router, objects, notifier);
+        self
     }
 
     pub fn router(&self) -> &Arc<MicroStoreRouter> {
@@ -308,7 +387,7 @@ impl MicroStoreBranchRouter {
         Ok(created)
     }
 
-    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         req.validate()?;
         let shard = if !req.source_branch.is_main() {
             self.shard_for_branch(&req.source_branch)?
@@ -317,13 +396,19 @@ impl MicroStoreBranchRouter {
         } else {
             self.router.primary_shard()
         };
-        shard.branch_store().diff_branches(req)
+        shard
+            .branch_store()
+            .with_merge_registry(Arc::clone(&self.merge_registry))
+            .diff_branches(req)
     }
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
         let shard = self.shard_for_branch(&req.source_branch)?;
-        shard.branch_store().merge_branch(req)
+        shard
+            .branch_store()
+            .with_merge_registry(Arc::clone(&self.merge_registry))
+            .merge_branch(req)
     }
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {

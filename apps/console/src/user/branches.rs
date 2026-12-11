@@ -8,7 +8,7 @@ use crate::{
 use contracts::{
     authz::{Arn, parse_arn},
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
+        AsOfPoint, DiffPage, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
         BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
     branch_stack::stack_arn,
@@ -382,7 +382,7 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
         req: &DiffBranchReq,
-    ) -> ApiResult<Vec<BranchDiffEntry>> {
+    ) -> ApiResult<DiffPage> {
         req.validate()?;
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {

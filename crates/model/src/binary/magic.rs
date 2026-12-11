@@ -118,6 +118,8 @@ define_magics! {
     BranchRef => b"GJBR01",
     /// Branch reference v2 sealed binary frame carrying optional owner (`crates/branch/src/codec.rs`).
     BranchRefV2 => b"GJBR02",
+    /// Resumable branch merge progress sealed binary frame (`crates/branch/src/codec.rs`).
+    BranchMergeProgress => b"GJBM01",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
     BranchObjectRecord => b"\x82BROBJ1\0",
 
@@ -411,7 +413,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 121);
+        assert_eq!(Magic::ALL.len(), 122);
     }
 
     #[test]

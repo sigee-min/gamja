@@ -66,26 +66,28 @@ const SAMPLE_BRANCH: BranchRef = {
 };
 
 const CONFLICT_REPORT: MergeReport = {
+  merge_id: 'merge-test-1',
   source_branch: SAMPLE_BRANCH.branch_id,
   target_branch: 'main',
   strategy: 'fail_on_conflict',
-  merged_keys: 0,
-  deleted_keys: 0,
-  overwritten_keys: 0,
+  applied: 0,
+  skipped: 0,
   conflicts: [
     {
-      key_hex: '646f632331',
-      source_kind: 'modified',
-      source_size: 128,
-      target_size: 64,
-      reason: 'Target key changed since branch base generation',
+      service: 'table',
+      key: { service: 'table', table: 'docs_rag', pk: { id: { S: 'doc#1' } } },
+      change: 'modified',
+      base_etag: 'etag-base-1',
+      branch_etag: 'etag-branch-1',
+      main_etag: 'etag-main-1',
     },
     {
-      key_hex: '646f632332',
-      source_kind: 'deleted',
-      source_size: null,
-      target_size: 0,
-      reason: 'Target key was added after the branch base generation',
+      service: 'table',
+      key: { service: 'table', table: 'docs_rag', pk: { id: { S: 'doc#2' } } },
+      change: 'deleted',
+      base_etag: 'etag-base-2',
+      branch_etag: null,
+      main_etag: 'etag-main-2',
     },
   ],
   merged_at_ms: 1_700_000_001_000,
@@ -280,7 +282,7 @@ describe('Admin branch diff outcomes', () => {
     expect(dialog.getByText('Computing diff...')).toBeInTheDocument();
     expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
     expect(api.diffAdminBranches).toHaveBeenCalledWith(
-      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 4096 },
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 1000 },
       'csrf-admin',
     );
 
@@ -296,7 +298,7 @@ describe('Admin branch diff outcomes', () => {
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
     expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
     expect(api.diffAdminBranches).toHaveBeenLastCalledWith(
-      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: TARGET_BRANCH.branch_id, limit: 4096 },
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: TARGET_BRANCH.branch_id, limit: 1000 },
       'csrf-admin',
     );
 
@@ -334,13 +336,14 @@ describe('Admin branch diff outcomes', () => {
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it.each([4095, 4096])('bounds rendered rows and reports possible incompleteness at the cap (%i entries)', async (count) => {
+  it.each([999, 1000])('bounds rendered rows and reports possible incompleteness at the cap (%i entries)', async (count) => {
     const user = userEvent.setup();
     const entries = Array.from({ length: count }, (_, i) => ({
-      key_hex: i.toString(16).padStart(8, '0'),
-      kind: 'modified' as const,
-      source_size: 128,
-      target_size: 64,
+      service: 's3' as const,
+      key: { service: 's3' as const, bucket: 'docs', key: `k-${i.toString().padStart(4, '0')}` },
+      change: 'modified' as const,
+      branch_etag: 'etag-b',
+      main_etag: 'etag-m',
     }));
     vi.mocked(api.diffAdminBranches).mockResolvedValue({
       source_branch: SAMPLE_BRANCH.branch_id,
@@ -353,14 +356,14 @@ describe('Admin branch diff outcomes', () => {
     const dialog = within(screen.getByRole('dialog'));
     const table = within(await dialog.findByRole('table'));
     expect(api.diffAdminBranches).toHaveBeenCalledWith(
-      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 4096 },
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 1000 },
       'csrf-admin',
     );
     expect(table.getAllByRole('row')).toHaveLength(26); // 25 entries + header
-    expect(table.getByText(entries[0].key_hex)).toBeInTheDocument();
-    expect(table.queryByText(entries[25].key_hex)).not.toBeInTheDocument();
-    const warning = 'Result limit reached (4096 entries). This comparison may be incomplete.';
-    if (count === 4096) {
+    expect(table.getByText('docs/k-0000')).toBeInTheDocument();
+    expect(table.queryByText('docs/k-0025')).not.toBeInTheDocument();
+    const warning = 'Result limit reached (1000 entries). This comparison may be incomplete.';
+    if (count === 1000) {
       expect(dialog.getByRole('status')).toHaveTextContent(warning);
     } else {
       expect(dialog.queryByText(warning)).not.toBeInTheDocument();
@@ -368,14 +371,14 @@ describe('Admin branch diff outcomes', () => {
 
     await user.click(dialog.getByRole('button', { name: 'Next page' }));
     expect(table.getAllByRole('row')).toHaveLength(26);
-    expect(table.queryByText(entries[0].key_hex)).not.toBeInTheDocument();
-    expect(table.getByText(entries[25].key_hex)).toBeInTheDocument();
+    expect(table.queryByText('docs/k-0000')).not.toBeInTheDocument();
+    expect(table.getByText('docs/k-0025')).toBeInTheDocument();
 
     await user.click(dialog.getByRole('button', { name: 'Last page' }));
-    expect(table.getAllByRole('row')).toHaveLength(count - 4075 + 1);
-    expect(table.getByText(entries[count - 1].key_hex)).toBeInTheDocument();
+    expect(table.getAllByRole('row')).toHaveLength(count - 975 + 1);
+    expect(table.getByText(`docs/k-${(count - 1).toString().padStart(4, '0')}`)).toBeInTheDocument();
     expect(dialog.getByRole('button', { name: 'Next page' })).toBeDisabled();
-    if (count === 4096) {
+    if (count === 1000) {
       expect(dialog.getByRole('status')).toHaveTextContent(warning);
     }
     expect(api.diffAdminBranches).toHaveBeenCalledTimes(1);
@@ -399,10 +402,9 @@ describe('Admin branch merge outcomes', () => {
       .mockResolvedValueOnce(report)
       .mockResolvedValueOnce({
         ...CONFLICT_REPORT,
-        strategy: 'source_wins',
-        merged_keys: 1,
-        deleted_keys: 1,
-        overwritten_keys: 2,
+        strategy: 'prefer_branch',
+        applied: 2,
+        skipped: 0,
         conflicts: [],
         committed_generation: 0,
       });
@@ -418,21 +420,21 @@ describe('Admin branch merge outcomes', () => {
     );
     const region = within(dialog).getByRole('region', { name: 'Merge conflicts (2)' });
     const conflicts = within(region).getByRole('table');
-    const modified = within(conflicts).getByRole('row', { name: /646f632331/ });
+    const modified = within(conflicts).getByRole('row', { name: /doc#1/ });
     expect(within(modified).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
-      '646f632331',
+      'docs_rag:{"id":{"S":"doc#1"}}',
       'modified',
-      '128',
-      '64',
-      'Target key changed since branch base generation',
+      'etag-branch-1',
+      'etag-main-1',
+      'etag-base-1',
     ]);
-    const deleted = within(conflicts).getByRole('row', { name: /646f632332/ });
+    const deleted = within(conflicts).getByRole('row', { name: /doc#2/ });
     expect(within(deleted).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
-      '646f632332',
+      'docs_rag:{"id":{"S":"doc#2"}}',
       'deleted',
       '-',
-      '0',
-      'Target key was added after the branch base generation',
+      'etag-main-2',
+      'etag-base-2',
     ]);
     expect(screen.queryByText('Merged exp/rag-v2 into main')).not.toBeInTheDocument();
     expect(api.listAdminBranches).toHaveBeenCalledTimes(1);
@@ -444,12 +446,12 @@ describe('Admin branch merge outcomes', () => {
     expect(submit).toBeEnabled();
 
     await user.click(within(dialog).getByRole('combobox', { name: 'Merge strategy' }));
-    await user.click(await screen.findByRole('option', { name: 'source_wins' }));
+    await user.click(await screen.findByRole('option', { name: 'prefer_branch' }));
     await user.click(submit);
 
     expect(api.mergeAdminBranch).toHaveBeenNthCalledWith(
       2,
-      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', strategy: 'source_wins' },
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', strategy: 'prefer_branch' },
       'csrf-admin',
     );
     expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
@@ -555,15 +557,23 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
     vi.mocked(api.diffAdminBranches).mockResolvedValue({
       source_branch: 'exp/rag-v2',
       target_branch: 'main',
-      entries: [{ key_hex: '646f632331', kind: 'modified', source_size: 128, target_size: 64 }],
+      entries: [
+        {
+          service: 'table',
+          key: { service: 'table', table: 'docs_rag', pk: { id: { S: 'doc#1' } } },
+          change: 'modified',
+          branch_etag: 'etag-b',
+          main_etag: 'etag-m',
+        },
+      ],
     });
     vi.mocked(api.mergeAdminBranch).mockResolvedValue({
+      merge_id: 'merge-dataview-1',
       source_branch: 'exp/rag-v2',
       target_branch: 'main',
       strategy: 'fail_on_conflict',
-      merged_keys: 3,
-      deleted_keys: 0,
-      overwritten_keys: 0,
+      applied: 3,
+      skipped: 0,
       conflicts: [],
       committed_generation: 8,
       merged_at_ms: 1_700_000_001_000,
@@ -605,7 +615,7 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
     // Diff dialog
     await user.click(screen.getByRole('button', { name: 'Diff' }));
     const diffDlg = await screen.findByRole('dialog');
-    expect(await within(diffDlg).findByText('646f632331')).toBeInTheDocument();
+    expect(await within(diffDlg).findByText('docs_rag:{"id":{"S":"doc#1"}}')).toBeInTheDocument();
     await user.click(within(diffDlg).getAllByRole('button', { name: 'Close' })[0]);
 
     // Merge dialog

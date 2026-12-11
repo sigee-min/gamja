@@ -1585,7 +1585,7 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
             r#"{"source_branch":"tenant-a/1","target_branch":"main","strategy":"fail_on_conflict"}"#,
         )
         .await;
-    assert_eq!(merge["merged_keys"], 1);
+    assert_eq!(merge["applied"], 2);
     fx.a.run_cases(
         r#"
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v3"}]}
