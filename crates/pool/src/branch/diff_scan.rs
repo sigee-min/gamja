@@ -6,7 +6,7 @@ use super::{
     registry::MergeApplierRegistry,
 };
 use branch::{
-    iter::{HistoryIter, RangeScanner, ScanRange},
+    iter::{RangeScanner, ScanRange},
     keys::{self, OverlayEntry},
     view::{View, get_branch_from_snapshot},
 };
@@ -19,7 +19,10 @@ use contracts::{
 };
 use model::{Error, Result};
 use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
-use std::ops::ControlFlow;
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ops::ControlFlow,
+};
 use volume::Snapshot;
 
 pub(super) struct ScannedPage {
@@ -98,20 +101,33 @@ pub(super) fn scan_typed_page(
         // ancestor overlays and history candidates, not the whole live table.
         for view in [&source_view, &target_view] {
             for (id, cutoff) in view.chain.iter().zip(&view.overlay_cutoffs).skip(1) {
-                extra.push(ExtraScanner::Overlay(RangeScanner::new_at(
+                extra.push(ExtraScanner::Overlay(Box::new(RangeScanner::new_at(
                     ctx.snap,
                     id,
                     *cutoff,
                     table_range,
-                )?));
+                )?)));
             }
         }
-        if source_view.as_of_gen != target_view.as_of_gen {
-            extra.push(ExtraScanner::History(HistoryIter::new(
+        if ctx.source_ref.branch_id.is_main() || source_view.as_of_gen != target_view.as_of_gen {
+            let min_gen = if ctx.source_ref.branch_id.is_main() {
+                target_view.as_of_gen
+            } else {
+                source_view.as_of_gen.min(target_view.as_of_gen)
+            };
+            let max_gen = (!ctx.source_ref.branch_id.is_main())
+                .then(|| source_view.as_of_gen.max(target_view.as_of_gen));
+            let history_prefix = table_prefix.as_deref().unwrap_or(TABLE_KEY_PREFIX);
+            let candidates = collect_changed_candidates(
                 ctx.snap,
-                source_view.as_of_gen.min(target_view.as_of_gen),
-                table_range,
-            )?));
+                history_prefix,
+                min_gen,
+                max_gen,
+                after_exclusive,
+            )?;
+            if !candidates.is_empty() {
+                extra.push(ExtraScanner::Changed(candidates));
+            }
         }
     }
     let mut inherited = source_view.clone();
@@ -187,29 +203,77 @@ fn take_overlay(iter: &mut RangeScanner<'_>, key: &[u8]) -> Result<Option<Overla
     Ok(value)
 }
 
+// Enumerate main drift candidates via the generation-ordered change index (`\x82branch_hgen/`)
+// so scan cost scales with the compared generation window rather than retained pre-base history.
+fn collect_changed_candidates(
+    snap: &Snapshot,
+    key_prefix: &[u8],
+    min_gen: u64,
+    max_gen: Option<u64>,
+    after_exclusive: Option<&[u8]>,
+) -> Result<VecDeque<Vec<u8>>> {
+    let mut keys = BTreeSet::new();
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut page_limit = 64usize.min(crate::SCAN_PAGE);
+    loop {
+        // When an upper generation bound exists, scan one bounded raw page at a time so we stop
+        // immediately once `entry.generation > max_gen` instead of scanning post-window entries.
+        let scan_prefix = if max_gen.is_some() {
+            None
+        } else {
+            Some(key_prefix)
+        };
+        let page =
+            branch::changed_since(snap, scan_prefix, min_gen, cursor.as_deref(), page_limit)?;
+        let mut past_max = false;
+        for entry in page.keys {
+            if max_gen.is_some_and(|max| entry.generation > max) {
+                past_max = true;
+                break;
+            }
+            if entry.key.starts_with(key_prefix)
+                && after_exclusive.is_none_or(|after| entry.key.as_slice() > after)
+            {
+                keys.insert(entry.key);
+            }
+        }
+        if past_max {
+            break;
+        }
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
+        page_limit = page_limit.saturating_mul(2).min(crate::SCAN_PAGE);
+    }
+    Ok(keys.into_iter().collect())
+}
+
 // S3 historical record capture is sequenced with the native object transaction change; only
 // table historical candidates can be resolved by the existing branch history at this point.
 enum ExtraScanner<'a> {
-    Overlay(RangeScanner<'a>),
-    History(HistoryIter<'a>),
+    Overlay(Box<RangeScanner<'a>>),
+    Changed(VecDeque<Vec<u8>>),
 }
 impl ExtraScanner<'_> {
     fn head_key(&self) -> Option<&[u8]> {
         match self {
             Self::Overlay(i) => i.head_key(),
-            Self::History(i) => i.head_key(),
+            Self::Changed(keys) => keys.front().map(Vec::as_slice),
         }
     }
     fn discard_head(&mut self) {
         match self {
             Self::Overlay(i) => i.discard_head(),
-            Self::History(i) => i.discard_head(),
+            Self::Changed(keys) => {
+                keys.pop_front();
+            }
         }
     }
     fn ensure_buffered(&mut self) -> Result<()> {
         match self {
             Self::Overlay(i) => i.ensure_buffered(),
-            Self::History(i) => i.ensure_buffered(),
+            Self::Changed(_) => Ok(()),
         }
     }
 }

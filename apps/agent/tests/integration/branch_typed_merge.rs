@@ -516,6 +516,8 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             .with_applier(applier.clone()),
     ));
 
+    use contracts::branch::{BranchStatus, DeleteBranchReq};
+
     for convergent in [true, false] {
         let key = if convergent {
             "convergent.txt"
@@ -534,24 +536,29 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             scope: BranchScope::Bucket(bucket_name.into()),
             as_of: None,
         }))?;
-        let envelope = BranchSelector {
+        let selector = BranchSelector {
             branch_name: Some(source.as_str().to_owned()),
             as_of_ms: None,
-        }
-        .encode_envelope(key)?;
+        };
+        let envelope = selector.encode_envelope(key)?;
         let branch_bytes = if convergent {
             b"same".as_slice()
         } else {
             b"branch".as_slice()
         };
         objs.put_object_bytes(ds, &envelope, branch_bytes, ObjectCondition::Any, b"")?;
+        let extra_key = "late-z-other.txt";
+        if !convergent {
+            let extra_env = selector.encode_envelope(extra_key)?;
+            objs.put_object_bytes(ds, &extra_env, b"other-branch", ObjectCondition::Any, b"")?;
+        }
         let req = test_merge_req(&source, source.as_str());
         let stopped = if convergent {
             let main = objs
                 .put_object_bytes(ds, key, b"same", ObjectCondition::Any, b"")?
                 .into_info();
             let display = store.diff_branches(&DiffBranchReq {
-                source_branch: source,
+                source_branch: source.clone(),
                 target_branch: BranchId::main(),
                 cursor: None,
                 limit: None,
@@ -586,6 +593,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             stopped.conflicts[0].base_etag,
             stopped.conflicts[0].main_etag
         );
+        assert_eq!(store.get_branch(&source)?.status, BranchStatus::Active);
         let main = objs.head_object(ds, key)?;
         let mut body = Vec::new();
         objs.get_range(&main, 0, main.size, &mut body)?;
@@ -601,7 +609,245 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         assert_eq!(resumed.applied, 0);
         assert_eq!(resumed.conflicts, stopped.conflicts);
         assert_eq!(objs.head_object(ds, key)?.version, main.version);
+        assert_eq!(store.get_branch(&source)?.status, BranchStatus::Active);
+
+        if !convergent {
+            // Zero-effect late conflict unfences the source, allowing strategy recovery while
+            // preserving the concurrent main write and applying non-conflicting objects.
+            assert!(matches!(
+                objs.head_object(ds, extra_key),
+                Err(model::Error::NotFound)
+            ));
+            let recovery = MergeBranchReq {
+                strategy: MergeStrategy::PreferMain,
+                ..req
+            };
+            let recovered = store.merge_branch(&recovery)?;
+            assert_eq!((recovered.applied, recovered.skipped), (1, 1));
+            assert!(recovered.conflicts.is_empty());
+            assert!(recovered.committed_generation.is_some());
+            assert_eq!(store.merge_branch(&recovery)?, recovered);
+            assert_eq!(store.get_branch(&source)?.status, BranchStatus::Merged);
+            let after_main = objs.head_object(ds, key)?;
+            assert_eq!(after_main.version, main.version);
+            let mut preserved = Vec::new();
+            objs.get_range(&after_main, 0, after_main.size, &mut preserved)?;
+            assert_eq!(preserved, b"concurrent");
+            let other_info = objs.head_object(ds, extra_key)?;
+            let mut other_body = Vec::new();
+            objs.get_range(&other_info, 0, other_info.size, &mut other_body)?;
+            assert_eq!(other_body, b"other-branch");
+        }
+        store.delete_branch(&DeleteBranchReq { branch_id: source })?;
     }
+
+    // Zero-effect late S3 conflict can also be abandoned directly by deleting the unfenced source.
+    let abort_key = "abort-late.txt";
+    let abort_extra = "abort-z-unapplied.txt";
+    objs.put_object_bytes(ds, abort_key, b"base", ObjectCondition::Any, b"")?;
+    let abort_source = BranchId::parse("late-s3-abort")?;
+    br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+        branch_id: abort_source.clone(),
+        parent_branch: None,
+        scope: BranchScope::Bucket(bucket_name.into()),
+        as_of: None,
+    }))?;
+    let abort_sel = BranchSelector {
+        branch_name: Some(abort_source.as_str().to_owned()),
+        as_of_ms: None,
+    };
+    objs.put_object_bytes(
+        ds,
+        &abort_sel.encode_envelope(abort_key)?,
+        b"branch-abort",
+        ObjectCondition::Any,
+        b"",
+    )?;
+    objs.put_object_bytes(
+        ds,
+        &abort_sel.encode_envelope(abort_extra)?,
+        b"never-published",
+        ObjectCondition::Any,
+        b"",
+    )?;
+    let main_abort = Arc::clone(&objs);
+    let abort_hook = Arc::new(move || {
+        main_abort.put_object_bytes(
+            ds,
+            abort_key,
+            b"concurrent-abort",
+            ObjectCondition::Any,
+            b"",
+        )?;
+        Ok(())
+    });
+    let abort_registry = store
+        .merge_registry()
+        .as_ref()
+        .clone()
+        .with_applier(Arc::new(InterruptMerge {
+            inner: applier.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_after: usize::MAX,
+            before: Some((1, abort_hook)),
+        }));
+    let abort_injected = shard
+        .branch_store()
+        .with_merge_registry(Arc::new(abort_registry));
+    let abort_stopped =
+        abort_injected.merge_branch(&test_merge_req(&abort_source, "late-abort"))?;
+    assert_eq!(
+        (abort_stopped.applied, abort_stopped.conflicts.len()),
+        (0, 1)
+    );
+    assert!(abort_stopped.committed_generation.is_none());
+    assert_eq!(
+        store.get_branch(&abort_source)?.status,
+        BranchStatus::Active
+    );
+    let concurrent_info = objs.head_object(ds, abort_key)?;
+    store.delete_branch(&DeleteBranchReq {
+        branch_id: abort_source.clone(),
+    })?;
+    assert!(matches!(
+        store.get_branch(&abort_source),
+        Err(model::Error::NotFound)
+    ));
+    let preserved_info = objs.head_object(ds, abort_key)?;
+    assert_eq!(preserved_info.version, concurrent_info.version);
+    let mut preserved_body = Vec::new();
+    objs.get_range(&preserved_info, 0, preserved_info.size, &mut preserved_body)?;
+    assert_eq!(preserved_body, b"concurrent-abort");
+    assert!(matches!(
+        objs.head_object(ds, abort_extra),
+        Err(model::Error::NotFound)
+    ));
+
+    // Simulate interruption right after fencing (`BranchStatus::Merging`, zero committed effects):
+    // both `FailOnConflict` retry (unfences source for deletion) and direct `PreferMain` switch
+    // (preserves concurrent main write and applies remaining objects) must recover safely.
+    for direct_prefer_main in [false, true] {
+        let suffix = if direct_prefer_main { "pm" } else { "unfence" };
+        let ckey = format!("fenced-{suffix}.txt");
+        let okey = format!("fenced-z-{suffix}.txt");
+        objs.put_object_bytes(ds, &ckey, b"base", ObjectCondition::Any, b"")?;
+        let fenced_source = BranchId::parse(format!("late-s3-fenced-{suffix}"))?;
+        br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: fenced_source.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket(bucket_name.into()),
+            as_of: None,
+        }))?;
+        let fsel = BranchSelector {
+            branch_name: Some(fenced_source.as_str().to_owned()),
+            as_of_ms: None,
+        };
+        objs.put_object_bytes(
+            ds,
+            &fsel.encode_envelope(&ckey)?,
+            b"branch-fenced",
+            ObjectCondition::Any,
+            b"",
+        )?;
+        objs.put_object_bytes(
+            ds,
+            &fsel.encode_envelope(&okey)?,
+            b"other-fenced",
+            ObjectCondition::Any,
+            b"",
+        )?;
+        let main_fenced = Arc::clone(&objs);
+        let ckey_hook = ckey.clone();
+        let crash_hook = Arc::new(move || {
+            main_fenced.put_object_bytes(
+                ds,
+                &ckey_hook,
+                b"concurrent-fenced",
+                ObjectCondition::Any,
+                b"",
+            )?;
+            Err(model::Error::OutcomeUnknown(
+                "injected crash after fence before first S3 apply".into(),
+            ))
+        });
+        let crash_registry = store
+            .merge_registry()
+            .as_ref()
+            .clone()
+            .with_applier(Arc::new(InterruptMerge {
+                inner: applier.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_after: usize::MAX,
+                before: Some((1, crash_hook)),
+            }));
+        let crash_injected = shard
+            .branch_store()
+            .with_merge_registry(Arc::new(crash_registry));
+        let req = test_merge_req(&fenced_source, &format!("fenced-zero-{suffix}"));
+        assert!(matches!(
+            crash_injected.merge_branch(&req),
+            Err(model::Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(
+            store.get_branch(&fenced_source)?.status,
+            BranchStatus::Merging
+        );
+        assert!(matches!(
+            store.delete_branch(&DeleteBranchReq {
+                branch_id: fenced_source.clone(),
+            }),
+            Err(model::Error::Conflict(_))
+        ));
+        let main_info = objs.head_object(ds, &ckey)?;
+        if direct_prefer_main {
+            let recovered = store.merge_branch(&MergeBranchReq {
+                strategy: MergeStrategy::PreferMain,
+                merge_id: None,
+                ..req
+            })?;
+            assert_eq!(recovered.merge_id, format!("fenced-zero-{suffix}"));
+            assert_eq!((recovered.applied, recovered.skipped), (1, 1));
+            assert!(recovered.conflicts.is_empty());
+            assert!(recovered.committed_generation.is_some());
+            assert_eq!(
+                store.get_branch(&fenced_source)?.status,
+                BranchStatus::Merged
+            );
+            assert_eq!(objs.head_object(ds, &ckey)?.version, main_info.version);
+            let other = objs.head_object(ds, &okey)?;
+            let mut obody = Vec::new();
+            objs.get_range(&other, 0, other.size, &mut obody)?;
+            assert_eq!(obody, b"other-fenced");
+        } else {
+            let unfenced = store.merge_branch(&req)?;
+            assert_eq!((unfenced.applied, unfenced.conflicts.len()), (0, 1));
+            assert!(unfenced.committed_generation.is_none());
+            assert_eq!(
+                store.get_branch(&fenced_source)?.status,
+                BranchStatus::Active
+            );
+            assert_eq!(objs.head_object(ds, &ckey)?.version, main_info.version);
+            assert!(matches!(
+                objs.head_object(ds, &okey),
+                Err(model::Error::NotFound)
+            ));
+        }
+        store.delete_branch(&DeleteBranchReq {
+            branch_id: fenced_source,
+        })?;
+        let preserved = objs.head_object(ds, &ckey)?;
+        assert_eq!(preserved.version, main_info.version);
+        let mut pbody = Vec::new();
+        objs.get_range(&preserved, 0, preserved.size, &mut pbody)?;
+        assert_eq!(pbody, b"concurrent-fenced");
+    }
+
+    store.delete_branch(&DeleteBranchReq {
+        branch_id: BranchId::parse("feat/ac2-s3")?,
+    })?;
+    let snap = store.store().snapshot()?;
+    assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+    assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
     Ok(())
 }
 
@@ -748,6 +994,223 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
     assert!(
         merge_large <= 512,
         "expected O(10) merge reads, got {merge_large}"
+    );
+    Ok(())
+}
+
+#[test]
+fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history() -> Result<()> {
+    use contracts::branch::DeleteBranchReq;
+    use contracts::table::{BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq};
+
+    fn write_batch_rows(
+        rt: &TableRuntime,
+        tid: TableId,
+        prefix: &str,
+        value: &str,
+        count: i64,
+    ) -> Result<()> {
+        for start in (0..count).step_by(25) {
+            let ops = (start..(start + 25).min(count))
+                .map(|i| {
+                    BatchWriteOp::Put(BTreeMap::from([
+                        ("pk".into(), AttributeValue::S(format!("{prefix}-{i:06}"))),
+                        ("v".into(), AttributeValue::S(value.into())),
+                    ]))
+                })
+                .collect();
+            let resp = rt.batch_write(&BatchWriteReq {
+                tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+            })?;
+            assert!(resp.unprocessed.is_empty());
+        }
+        Ok(())
+    }
+
+    fn measure_for_pre_base_history(pre_base_rows: i64, delta_rows: i64) -> Result<(u64, u64)> {
+        let dir = tempfile::tempdir()?;
+        let stores = pool::MicroStoreRouter::open_with_image_capacity(
+            pool::MicroStoreConfig {
+                nvme_shards_per_disk: 4,
+                ..Default::default()
+            },
+            vec![pool::DiskSpec {
+                disk_id: "hist-scale".into(),
+                control_path: dir.path().join("hist-scale"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+            4 << 30,
+        )?;
+        assert_eq!(stores.shards().len(), 4);
+        let tid = TableId(507);
+        let shard = stores.shard_for_key_healthy(&tid.0.to_be_bytes())?;
+        let store = shard.raw_store();
+        let rt = TableRuntime::open(
+            Arc::clone(&store),
+            shard.runtime().clone(),
+            TableRuntimeConfig {
+                partition_id: PartitionId(1),
+                group_id: ReplicaGroupId([8; 16]),
+                auto_rag_poll_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )?;
+        let schema: TableSchema = j(&format!(
+            r#"{{
+                "id": {},
+                "name": "hist_scale_tbl",
+                "key_schema": {{
+                    "partition_key": {{"name": "pk", "kind": "String"}},
+                    "sort_key": null
+                }},
+                "lsis": [],
+                "gsis": [],
+                "vector_indexes": [],
+                "ttl": null,
+                "throughput": {{"read_capacity_units": 0, "write_capacity_units": 0}},
+                "created_at_ms": 1700000000000
+            }}"#,
+            tid.0
+        ));
+        rt.create_table(&schema)?;
+
+        // Pin an early anchor branch so pre-base history stays retained in `_hist` and `hist_gen`.
+        let anchor = BranchId::parse("hist/pin-anchor")?;
+        rt.create_branch(&CreateBranchReq {
+            branch_id: anchor.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("hist_scale_tbl".into()),
+            as_of: None,
+        })?;
+
+        // Populate pre-base rows through the real table write path so every row records
+        // retained pre-base `_hist` + `hist_gen` entries.
+        write_batch_rows(&rt, tid, "row", "pre-base", pre_base_rows)?;
+        store.flush_delta_overlay()?;
+
+        let older = BranchId::parse("hist/older")?;
+        let older_ref = rt.create_branch(&CreateBranchReq {
+            branch_id: older.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("hist_scale_tbl".into()),
+            as_of: None,
+        })?;
+
+        // Apply a small real production delta between `older` and `newer` (updates + delete + add).
+        assert!(delta_rows >= 3);
+        for i in 0..(delta_rows - 2) {
+            let item = BTreeMap::from([
+                ("pk".into(), AttributeValue::S(format!("row-{i:06}"))),
+                ("v".into(), AttributeValue::S("post-older".into())),
+            ]);
+            rt.put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        rt.delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String(format!("row-{:06}", delta_rows - 2)),
+                sk: None,
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        rt.put_item(&PutItemReq {
+            table_id: tid,
+            item: BTreeMap::from([
+                ("pk".into(), AttributeValue::S("row-added-delta".into())),
+                ("v".into(), AttributeValue::S("brand-new".into())),
+            ]),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        store.flush_delta_overlay()?;
+
+        let newer = BranchId::parse("hist/newer")?;
+        let newer_ref = rt.create_branch(&CreateBranchReq {
+            branch_id: newer.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("hist_scale_tbl".into()),
+            as_of: None,
+        })?;
+        assert!(older_ref.base_generation < newer_ref.base_generation);
+
+        let bs = rt.branch_store();
+        let (page, diff_stats) = bs.diff_branches_with_stats(&DiffBranchReq {
+            source_branch: older.clone(),
+            target_branch: newer.clone(),
+            cursor: None,
+            limit: Some(100),
+        })?;
+        assert_eq!(page.entries.len(), delta_rows as usize);
+        assert!(page.next_cursor.is_none());
+
+        // Verify pagination yields the exact same ordered entries.
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = bs.diff_branches(&DiffBranchReq {
+                source_branch: older.clone(),
+                target_branch: newer.clone(),
+                cursor: cursor.clone(),
+                limit: Some(2),
+            })?;
+            paged.extend(p.entries);
+            cursor = p.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, page.entries);
+
+        // Verify reverse direction finds the exact same delta cardinality.
+        let rev = bs.diff_branches(&DiffBranchReq {
+            source_branch: newer.clone(),
+            target_branch: older.clone(),
+            cursor: None,
+            limit: Some(100),
+        })?;
+        assert_eq!(rev.entries.len(), delta_rows as usize);
+
+        // Write post-`newer` history to prove the generation upper bound avoids unbounded tail scans.
+        write_batch_rows(&rt, tid, "post", "after-newer", 500)?;
+        store.flush_delta_overlay()?;
+
+        let (page_after_post, post_stats) = bs.diff_branches_with_stats(&DiffBranchReq {
+            source_branch: older.clone(),
+            target_branch: newer.clone(),
+            cursor: None,
+            limit: Some(100),
+        })?;
+        assert_eq!(page_after_post.entries, page.entries);
+
+        for br in [anchor, older, newer] {
+            rt.delete_branch(&DeleteBranchReq { branch_id: br })?;
+        }
+        let snap = bs.store().snapshot()?;
+        assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+        Ok((diff_stats.total_data_reads(), post_stats.total_data_reads()))
+    }
+
+    let (diff_small, _) = measure_for_pre_base_history(25, 5)?;
+    let (diff_large, diff_after_post) = measure_for_pre_base_history(2_000, 5)?;
+
+    // Exact invariance: 2,000 retained pre-base history rows must perform the same KV reads as 25.
+    assert_eq!(diff_small, diff_large);
+    assert!(
+        diff_large <= 64,
+        "expected O(5) historical diff reads, got {diff_large}"
+    );
+    assert!(
+        diff_after_post <= diff_large + 128,
+        "post-window history must not trigger an unbounded scan, got {diff_after_post}"
     );
     Ok(())
 }

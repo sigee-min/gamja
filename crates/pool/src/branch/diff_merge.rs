@@ -104,11 +104,17 @@ pub(super) fn merge_branch_with_page_size(
         let mut source = get_branch_from_snapshot(&snap, &req.source_branch)?;
         let binding = snap.get(&binding_key)?;
         let existing = snap.get_with(&merge_key, decode_merge_progress)?;
-        let recovering = matches!(source.scope, BranchScope::Table(_))
-            && req.strategy == MergeStrategy::PreferMain
-            && existing.as_ref().is_some_and(|progress| {
-                !progress.completed && progress.strategy == MergeStrategy::FailOnConflict
-            });
+        let recovering = existing.as_ref().is_some_and(|progress| {
+            !progress.completed
+                && progress.strategy == MergeStrategy::FailOnConflict
+                && match source.scope {
+                    BranchScope::Table(_) => req.strategy == MergeStrategy::PreferMain,
+                    _ => {
+                        has_no_committed_effects(progress)
+                            && req.strategy != MergeStrategy::FailOnConflict
+                    }
+                }
+        });
         let mut progress = match existing {
             Some(progress) => {
                 if binding.as_deref() != Some(merge_id.as_bytes())
@@ -195,6 +201,19 @@ pub(super) fn merge_branch_with_page_size(
                 cursor = page.last_raw_key;
             }
             if !conflicts.is_empty() {
+                if source.status == BranchStatus::Merging
+                    && !matches!(source.scope, BranchScope::Table(_))
+                    && has_no_committed_effects(&progress)
+                {
+                    drop(snap);
+                    unfence_zero_effect_merge_locked(
+                        store,
+                        bridge,
+                        &mut source,
+                        &binding_key,
+                        &merge_key,
+                    )?;
+                }
                 return Ok(report(&progress, conflicts));
             }
         }
@@ -263,6 +282,17 @@ pub(super) fn merge_branch_with_page_size(
             };
             if service != MemberService::Table && is_conflict(&change.typed.entry) {
                 if req.strategy == MergeStrategy::FailOnConflict {
+                    if has_no_committed_effects(&progress) {
+                        unfence_zero_effect_merge(
+                            store,
+                            bridge,
+                            &req.source_branch,
+                            &merge_id,
+                            &binding_key,
+                            &merge_key,
+                            &progress,
+                        )?;
+                    }
                     return Ok(report(&progress, vec![change.typed.entry]));
                 }
                 if req.strategy == MergeStrategy::PreferMain {
@@ -306,6 +336,17 @@ pub(super) fn merge_branch_with_page_size(
                     entry.main_etag = main_etag;
                     if let contracts::branch::DiffKey::S3 { version_id, .. } = &mut entry.key {
                         *version_id = main_version.map(|version| version.to_string());
+                    }
+                    if service != MemberService::Table && has_no_committed_effects(&progress) {
+                        unfence_zero_effect_merge(
+                            store,
+                            bridge,
+                            &req.source_branch,
+                            &merge_id,
+                            &binding_key,
+                            &merge_key,
+                            &progress,
+                        )?;
                     }
                     return Ok(report(&progress, vec![entry]));
                 }
@@ -371,6 +412,61 @@ pub(super) fn merge_branch_with_page_size(
         )?;
         return Ok(report(&progress, Vec::new()));
     }
+}
+
+fn has_no_committed_effects(progress: &MergeProgress) -> bool {
+    !progress.completed
+        && progress.applied == 0
+        && progress.skipped == 0
+        && progress.next_cursor.is_none()
+}
+
+fn unfence_zero_effect_merge(
+    store: &Arc<Store>,
+    bridge: &dyn KvDurabilityPort,
+    source_branch: &contracts::branch::BranchId,
+    merge_id: &str,
+    binding_key: &[u8],
+    merge_key: &[u8],
+    expected: &MergeProgress,
+) -> Result<()> {
+    let _catalog = keys::lock_catalog();
+    let _source = keys::lock_overlay(source_branch);
+    let snap = store.snapshot()?;
+    let mut source = get_branch_from_snapshot(&snap, source_branch)?;
+    if source.status != BranchStatus::Merging
+        || snap.get(binding_key)?.as_deref() != Some(merge_id.as_bytes())
+        || snap.get_with(merge_key, decode_merge_progress)?.as_ref() != Some(expected)
+    {
+        return Err(Error::Conflict(
+            "source lifecycle or merge checkpoint changed during merge".into(),
+        ));
+    }
+    drop(snap);
+    unfence_zero_effect_merge_locked(store, bridge, &mut source, binding_key, merge_key)
+}
+
+fn unfence_zero_effect_merge_locked(
+    store: &Arc<Store>,
+    bridge: &dyn KvDurabilityPort,
+    source: &mut contracts::branch::BranchRef,
+    binding_key: &[u8],
+    merge_key: &[u8],
+) -> Result<()> {
+    source.status = BranchStatus::Active;
+    commit_branch_ops(
+        store,
+        bridge,
+        &[
+            OwnedKvOp::Put(
+                keys::branch_meta_key(&source.branch_id),
+                encode_ref(source)?,
+            ),
+            OwnedKvOp::Delete(binding_key.to_vec()),
+            OwnedKvOp::Delete(merge_key.to_vec()),
+        ],
+        true,
+    )
 }
 
 fn decode_binding(raw: &[u8]) -> Result<String> {
