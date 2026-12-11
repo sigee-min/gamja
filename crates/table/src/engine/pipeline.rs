@@ -446,16 +446,18 @@ impl contracts::branch::TableMergePort for TableEngine {
             condition: None,
             return_values: contracts::table::ReturnValues::None,
         };
-        if let Some(req) = &put {
+        let prepared_put_key = if let Some(req) = &put {
             let prepared = self.prepare_put_item(req)?;
-            if &prepared.key != key {
+            if keys::row_key(table_id, &prepared.key)? != row_key {
                 return Err(Error::InvalidArgument(
                     "table merge item has different primary key".into(),
                 ));
             }
+            Some(prepared.key)
         } else {
             self.prepare_delete_item(&delete)?;
-        }
+            None
+        };
         let ctx = WriteContext {
             table_id,
             kind: if put.is_some() {
@@ -498,11 +500,11 @@ impl contracts::branch::TableMergePort for TableEngine {
                         skipped: 1,
                     }
                 } else {
-                    match &put {
-                        Some(req) => {
-                            self.apply_put_item_tx(tx, req, key, None)?;
+                    match (&put, &prepared_put_key) {
+                        (Some(req), Some(put_key)) => {
+                            self.apply_put_item_tx(tx, req, put_key, None)?;
                         }
-                        None => {
+                        _ => {
                             self.apply_delete_item_tx(tx, &delete, None)?;
                         }
                     }

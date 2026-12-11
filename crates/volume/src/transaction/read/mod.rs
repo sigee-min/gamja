@@ -1,6 +1,7 @@
 mod admit;
 mod batch;
 mod cached;
+mod delta;
 mod scan;
 mod snapshot;
 
