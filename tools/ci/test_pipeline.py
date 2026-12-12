@@ -61,6 +61,35 @@ def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
 
 
 class DeploySelectionTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("helm"), "native Helm available in deploy and mise")
+    def test_native_release_chart_parity(self):
+        import layout
+        import deploy_release
+
+        root = ci_policy.REPO_ROOT
+        deploy_release.check_component_manifest()
+        deploy_release.check_run_sh_manifest_smoke()
+        with tempfile.TemporaryDirectory() as tmp:
+            version = "9.8.7-rc.1"
+            subprocess.run(["bash", str(root / "tools/ci/package-helm.sh"), version, tmp],
+                           cwd=root / "apps/csi", env=dict(os.environ, OWNER="orchard"), check=True)
+            for chart, name in (("helm", "gamja"), ("controller", "gamja-controller")):
+                archive = pathlib.Path(tmp) / f"{name}-{version}.tgz"
+                layout.verify_chart(archive, root / "tools/deploy" / chart, name)
+                metadata = subprocess.check_output(["helm", "show", "chart", archive], text=True)
+                for field in ("version", "appVersion"):
+                    self.assertIn(f"{field}: {version}", metadata)
+
+    @unittest.skipUnless(shutil.which("mise"), "developer environment")
+    def test_nested_developer_commands(self):
+        root = ci_policy.REPO_ROOT
+        for verb in ("build", "test", "check"):
+            command = ["mise", "run", verb, "help"]
+            observed = [subprocess.check_output(command, cwd=cwd, text=True)
+                        for cwd in (root, root / "crates/contracts/src")]
+            self.assertIn("Gamja Unified", observed[0])
+            self.assertEqual(*observed)
+
     def test_chart_manifest_and_link_payloads(self):
         import layout
         import tarfile
@@ -1302,12 +1331,44 @@ class TierTests(unittest.TestCase):
                     self.assertFalse(scope["full"])
                     plan = planning.create_plan(scope)
                     self.assertEqual(sum(plan["assignments"], []), ["orchard"])
+                self.exercise_component(root, metadata)
                 scope = affected.ci_scope([], metadata, full=True)
                 plan = planning.create_plan(scope, tier="nightly")
                 self.assertEqual(plan, planning.create_plan(scope, tier="nightly"))
                 with self.assertRaises(SystemExit):
                     nightly.run(dict(plan, assignments=[["heavy"]]))
                 nightly.run(plan)
+
+    def exercise_component(self, root, metadata):
+        import release
+
+        row = dict(id="harvest", package="orchard", binary="orchard", image="fruit",
+                   dockerfile="tools/deploy/docker/harvest/Dockerfile", envVar="HARVEST_IMAGE")
+        dockerfile = root / row["dockerfile"]
+        dockerfile.parent.mkdir(parents=True)
+        dockerfile.write_text("FROM scratch\nCOPY target/debug/orchard /orchard\n")
+        (root / "tools/deploy/components.json").write_text(json.dumps({"components": [row]}))
+        scripts = root / "tools/ci"
+        scripts.mkdir()
+        for script in ("run.sh", "components.py"):
+            shutil.copy(ci_policy.REPO_ROOT / "tools/ci" / script, scripts)
+        nested = root / "apps/orchard/src"
+        subprocess.run(["bash", scripts / "run.sh", "build", "harvest"], cwd=nested, check=True)
+        self.assertEqual(subprocess.check_output([root / "target/debug/orchard"]), b"fruit\n")
+        command = subprocess.check_output([
+            "bash", "-c", 'source "$1"; docker() { echo "$*"; }; build_docker harvest', "_", scripts / "run.sh",
+        ], cwd=nested, text=True)
+        self.assertEqual(command.strip(), f"build -f {row['dockerfile']} -t fruit:local .")
+        with mock.patch.dict(components.MANIFEST, components=[row]), mock.patch.object(release, "ROOT", root):
+            result = release.prepare(dict(EVENT_NAME="workflow_dispatch", INPUT_TAG="v1.0.0", REPO_OWNER="Orchard"))
+            self.assertEqual(json.loads(result["components"]), [{k: row[k] for k in ("id", "image", "dockerfile")}])
+        with mock.patch.dict(affected.BINARY_PACKAGES, orchard="orchard"), mock.patch.object(
+                affected, "REQUIRED_BINARIES", ("orchard",)):
+            scope = affected.ci_scope(["apps/orchard/src/main.rs"], metadata)
+            self.assertEqual(scope["deploy_binaries"], ["orchard"])
+            self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+            self.assertEqual(set(sum(planning.create_plan(scope)["assignments"], [])),
+                             {"orchard", "deploy", "metrics"})
 
     def test_measured_caps_and_scheduled_costs(self):
         sample = timing.load_timings()
