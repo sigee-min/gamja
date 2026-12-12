@@ -480,10 +480,9 @@ pub fn serve_with_shutdown_on_bound(
         ));
     }
 
-    let cert_gen = upstream_tls.as_ref().map_or(0, |s| s.load().generation);
     // Start not-ready; `BoundProxyService` publishes ready only once its own bound
     // serving socket is registered and accepting connections.
-    let metrics = EdgeMetrics::new(false, cert_gen);
+    let metrics = EdgeMetrics::new(false, upstream_tls.clone());
     let (server, bound_addr) = build_bound_proxy_server(&cfg, upstream_tls, Arc::clone(&metrics))?;
 
     let probe_rt = if let Some(metrics_bind) = cfg.metrics_bind {

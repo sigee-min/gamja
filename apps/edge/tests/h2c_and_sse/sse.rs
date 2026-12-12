@@ -110,7 +110,7 @@ async fn exercise_console(role: EdgeRole, events: &'static str, api: &'static st
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
     cfg.upstreams = loopback_upstreams(upstream_addr);
-    let metrics = EdgeMetrics::new(true, 0);
+    let metrics = EdgeMetrics::new(true, None);
     let edge = RunningEdge::start(cfg, None, metrics).await;
 
     // 1. Both HTTP/1.1 and HTTP/2 (h2c) work on the plaintext listener.

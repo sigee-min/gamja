@@ -196,6 +196,34 @@ async fn spawn_mtls_upstream(
     addr
 }
 
+async fn assert_failed_upstream_handshake(
+    addr: SocketAddr,
+    sni: &'static str,
+    connector: TlsConnector,
+    slot: &ClusterTlsSlot,
+    metrics: &EdgeMetrics,
+) {
+    // Keep the downstream identity valid but switch the upstream to an unrelated CA.
+    slot.store(TestPki::generate().upstream_tls().load_full());
+    let raw = TcpStream::connect(addr).await.expect("connect");
+    let mut tls = connector
+        .connect(ServerName::try_from(sni).expect("sni"), raw)
+        .await
+        .expect("downstream TLS");
+    let mut buf = [0; 1];
+    let result = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf))
+        .await
+        .expect("connection closed");
+    assert!(matches!(result, Ok(0) | Err(_)));
+    assert_eq!(metrics.upstream_errors_total.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        metrics
+            .upstream_mtls_handshakes_total
+            .load(Ordering::Relaxed),
+        2
+    );
+}
+
 #[tokio::test]
 async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -214,7 +242,7 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let front_addr = listener.local_addr().expect("addr");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let metrics = EdgeMetrics::new(true, upstream_tls.load().generation);
+    let metrics = EdgeMetrics::new(true, Some(Arc::clone(&upstream_tls)));
     let shared = Arc::new(TcpFrontdoorShared {
         protocol: TcpProtocol::Pgwire,
         listener_cfg: TcpListenerConfig::new(
@@ -248,6 +276,12 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
         assert_eq!(&resp, b"PG:SELECT 1");
     }
 
+    assert_eq!(
+        metrics
+            .upstream_mtls_handshakes_total
+            .load(Ordering::Relaxed),
+        1
+    );
     // 2. Rotate upstream PeerRole::Edge cert via the shared slot and verify PG17 direct TLS
     let gen1 = upstream_tls.load().generation;
     upstream_tls.store(Arc::new(
@@ -303,6 +337,20 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
+    assert_eq!(
+        metrics
+            .upstream_mtls_handshakes_total
+            .load(Ordering::Relaxed),
+        2
+    );
+    assert_failed_upstream_handshake(
+        front_addr,
+        "pg-a.gamja.local",
+        pki.pg_direct_client_connector(),
+        &upstream_tls,
+        &metrics,
+    )
+    .await;
     let _ = shutdown_tx.send(true);
     server_task.await.expect("shutdown");
 }
@@ -343,6 +391,8 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let front_addr = listener.local_addr().expect("addr");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let upstream_tls = pki.upstream_tls();
+    let metrics = EdgeMetrics::new(true, Some(Arc::clone(&upstream_tls)));
     let shared = Arc::new(TcpFrontdoorShared {
         protocol: TcpProtocol::Kvstore,
         listener_cfg: TcpListenerConfig {
@@ -352,13 +402,13 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
         },
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
-        upstream_tls: pki.upstream_tls(),
+        upstream_tls: Arc::clone(&upstream_tls),
         semaphore: Arc::new(Semaphore::new(64)),
         per_ip: PerIpTracker::new(16),
         preauth_timeout: Duration::from_secs(2),
         connect_timeout: Duration::from_secs(2),
         drain_timeout: Duration::from_secs(2),
-        metrics: EdgeMetrics::new(true, 1),
+        metrics: Arc::clone(&metrics),
     });
     let server_task = tokio::spawn(serve_tcp_listener(listener, shared, shutdown_rx));
 
@@ -376,6 +426,12 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
         tls.read_exact(&mut resp).await.expect("read");
         assert_eq!(&resp, b"A:PING");
     }
+    assert_eq!(
+        metrics
+            .upstream_mtls_handshakes_total
+            .load(Ordering::Relaxed),
+        1
+    );
     // Route B
     {
         let raw = TcpStream::connect(front_addr).await.expect("connect");
@@ -411,6 +467,20 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
     assert_eq!(hits_a.load(Ordering::SeqCst), 1);
     assert_eq!(hits_b.load(Ordering::SeqCst), 1);
 
+    assert_eq!(
+        metrics
+            .upstream_mtls_handshakes_total
+            .load(Ordering::Relaxed),
+        2
+    );
+    assert_failed_upstream_handshake(
+        front_addr,
+        "kv-a.gamja.local",
+        pki.client_connector(),
+        &upstream_tls,
+        &metrics,
+    )
+    .await;
     let _ = shutdown_tx.send(true);
     server_task.await.expect("shutdown");
 }
@@ -436,7 +506,8 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     // Case A: per-IP cap (2) < global semaphore (4) -> exercises per-IP rejection while global permits remain.
     let semaphore = Arc::new(Semaphore::new(4));
     let per_ip = PerIpTracker::new(2);
-    let metrics = EdgeMetrics::new(true, 1);
+    let upstream_tls = pki.upstream_tls();
+    let metrics = EdgeMetrics::new(true, Some(Arc::clone(&upstream_tls)));
     let shared = Arc::new(TcpFrontdoorShared {
         protocol: TcpProtocol::Kvstore,
         listener_cfg: TcpListenerConfig::new(
@@ -445,7 +516,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
         ),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
-        upstream_tls: pki.upstream_tls(),
+        upstream_tls: Arc::clone(&upstream_tls),
         semaphore: Arc::clone(&semaphore),
         per_ip: Arc::clone(&per_ip),
         preauth_timeout: Duration::from_millis(80),
@@ -549,13 +620,13 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
         ),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
-        upstream_tls: pki.upstream_tls(),
+        upstream_tls: Arc::clone(&upstream_tls),
         semaphore: Arc::clone(&sem_b),
         per_ip: Arc::clone(&per_ip_b),
         preauth_timeout: Duration::from_secs(2),
         connect_timeout: Duration::from_secs(2),
         drain_timeout: Duration::from_secs(2),
-        metrics: EdgeMetrics::new(true, 1),
+        metrics: EdgeMetrics::new(true, Some(upstream_tls)),
     });
     let server_task_b = tokio::spawn(serve_tcp_listener(listener_b, shared_b, shutdown_rx_b));
 
@@ -653,15 +724,18 @@ fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
         common::free_loopback_addr(),
         UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"),
     ));
-    let metrics = EdgeMetrics::new(false, 1);
-    assert!(build_proxy_server(&cfg, Some(pki.upstream_tls()), Arc::clone(&metrics)).is_err());
+    let upstream_tls = pki.upstream_tls();
+    let metrics = EdgeMetrics::new(false, Some(Arc::clone(&upstream_tls)));
+    assert!(
+        build_proxy_server(&cfg, Some(Arc::clone(&upstream_tls)), Arc::clone(&metrics)).is_err()
+    );
 
     let shared = Arc::new(TcpFrontdoorShared {
         protocol: TcpProtocol::Pgwire,
         listener_cfg: cfg.tcp.pgwire.clone().expect("pgwire"),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: Some(pki.ext_pg_direct_server_tls(&dir)),
-        upstream_tls: pki.upstream_tls(),
+        upstream_tls: Arc::clone(&upstream_tls),
         semaphore: Arc::new(Semaphore::new(16)),
         per_ip: PerIpTracker::new(8),
         preauth_timeout: Duration::from_secs(1),

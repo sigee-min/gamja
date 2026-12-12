@@ -209,6 +209,7 @@ async fn handle_connection(client: TcpStream, shared: Arc<TcpFrontdoorShared>) {
         }
     };
 
+    shared.metrics.inc_upstream_mtls_handshakes();
     let _ = copy_bidirectional_with_sizes(
         &mut client_tls,
         &mut upstream_io,

@@ -269,6 +269,12 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         gen_2 > gen_1,
         "renew must advance ClusterTlsSlot generation"
     );
+    // Scrape before any HTTP peer has observed the replacement identity.
+    let metrics_text = scrape(probe_addr).await;
+    assert!(
+        metrics_text.contains(&format!("gamja_edge_upstream_cert_generation {gen_2}\n")),
+        "metrics did not publish rotated cert generation {gen_2}: {metrics_text}"
+    );
     let expected_fp_2 = model::hex::encode(&edge_fp_2);
     let r_rot = h1.send(make_req()).await;
     assert_eq!(r_rot.status(), StatusCode::OK);
@@ -284,8 +290,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     );
     let _ = r_rot.into_body().collect().await;
 
-    // A follow-up request on the rotated generation reuses the new pooled H2 connection, and
-    // `/metrics` publishes the updated certificate generation.
+    // Reusing the rotated H2 connection must leave the handshake count at two.
     let r_rot_reuse = h1.send(make_req()).await;
     assert_eq!(r_rot_reuse.status(), StatusCode::OK);
     assert_eq!(r_rot_reuse.headers()["x-conn-id"].to_str().unwrap(), conn_2);
@@ -295,27 +300,14 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     );
     let _ = r_rot_reuse.into_body().collect().await;
 
-    let metrics_resp = send_h1_request(
-        probe_addr,
-        Request::builder()
-            .method(Method::GET)
-            .uri("/metrics")
-            .header(header::HOST, "localhost")
-            .body(Empty::<Bytes>::new())
-            .expect("metrics req"),
-    )
-    .await;
-    assert_eq!(metrics_resp.status(), StatusCode::OK);
-    let metrics_body = metrics_resp
-        .into_body()
-        .collect()
-        .await
-        .expect("metrics body")
-        .to_bytes();
-    let metrics_text = std::str::from_utf8(&metrics_body).expect("utf8 metrics");
+    let metrics_text = scrape(probe_addr).await;
     assert!(
-        metrics_text.contains(&format!("gamja_edge_upstream_cert_generation {gen_2}\n")),
-        "metrics did not publish rotated cert generation {gen_2}: {metrics_text}"
+        metrics_text.contains("gamja_edge_upstream_mtls_handshakes_total 2\n"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("gamja_edge_upstream_errors_total 0\n"),
+        "{metrics_text}"
     );
     // The rotated slot generation also drives ClusterHttpClient's new connections.
     let (peer_fp_2, peer_conn_2) = cluster_client_identity(&upstream_tls, upstream_addr).await;
@@ -343,9 +335,36 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     );
     let _ = r_after.into_body().collect().await;
 
+    let metrics_text = scrape(probe_addr).await;
+    assert!(
+        metrics_text.contains("gamja_edge_upstream_errors_total 1\n"),
+        "{metrics_text}"
+    );
+
     daemon.stop().expect("daemon stop");
     upstream_shutdown.notify_one();
     let _ = upstream_task.await;
+}
+
+async fn scrape(probe_addr: SocketAddr) -> String {
+    let metrics_resp = send_h1_request(
+        probe_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .header(header::HOST, "localhost")
+            .body(Empty::<Bytes>::new())
+            .expect("metrics req"),
+    )
+    .await;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = metrics_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("metrics body")
+        .to_bytes();
+    String::from_utf8(metrics_body.to_vec()).expect("utf8 metrics")
 }
 
 /// Send one request through a fresh [`ClusterHttpClient`] dialing with `slot` and return the

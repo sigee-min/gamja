@@ -110,7 +110,7 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
     data_cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     data_cfg.upstream_tls = false;
     data_cfg.upstreams = upstreams.clone();
-    let data_edge = RunningEdge::start(data_cfg, None, EdgeMetrics::new(true, 0)).await;
+    let data_edge = RunningEdge::start(data_cfg, None, EdgeMetrics::new(true, None)).await;
 
     let sigv4 = |s: &str| {
         format!(
@@ -262,7 +262,7 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
     ctrl_cfg.upstreams = upstreams.clone();
     // Restricted entry point: id-vault management is dialed only for allowlisted clients.
     ctrl_cfg.id_vault_admin_cidrs = vec!["127.0.0.0/8".parse().unwrap()];
-    let ctrl_edge = RunningEdge::start(ctrl_cfg, None, EdgeMetrics::new(true, 0)).await;
+    let ctrl_edge = RunningEdge::start(ctrl_cfg, None, EdgeMetrics::new(true, None)).await;
 
     let ctrl_cases: &[(&str, &str, Option<String>, &str)] = &[
         ("GET", "/console/api/snapshot", None, "console-admin"),
@@ -304,7 +304,7 @@ async fn loopback_dispatch_covers_all_data_and_control_upstreams() {
         ..RouterConfig::unified_default()
     };
     public_cfg.upstreams = upstreams;
-    let public_edge = RunningEdge::start(public_cfg, None, EdgeMetrics::new(true, 0)).await;
+    let public_edge = RunningEdge::start(public_cfg, None, EdgeMetrics::new(true, None)).await;
     let (admin, edge) = ("admin.gamja.local", "edge.gamja.local");
     let public_cases: &[(&str, RouteCase<&str>)] = &[
         (

@@ -38,30 +38,31 @@ pub fn install_rustls_ring_provider() {
 /// Parse PEM certificate chain + PEM private key into Pingora's `CertKey`,
 /// verifying that the leaf certificate public key matches the private key.
 pub fn parse_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertKey> {
-    let certs_der: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| {
+    use pki::tls::CertChainError;
+    let certs_der = pki::tls::parse_cert_chain(cert_pem).map_err(|e| match e {
+        CertChainError::Empty => {
+            Error::InvalidArgument("client certificate PEM contains no certificates".into())
+        }
+        CertChainError::Malformed(e) => {
             Error::InvalidArgument(format!("invalid client certificate PEM: {e}").into())
-        })?;
-    if certs_der.is_empty() {
-        return Err(Error::InvalidArgument(
-            "client certificate PEM contains no certificates".into(),
-        ));
-    }
+        }
+    })?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
         Error::InvalidArgument(format!("invalid client private key PEM: {e}").into())
     })?;
     let key_secret = key.secret_der().to_vec();
-    let certified = CertifiedKey::from_der(
-        certs_der.clone(),
-        key,
-        &rustls::crypto::ring::default_provider(),
-    )
-    .map_err(|e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()))?;
+    let certified =
+        CertifiedKey::from_der(certs_der, key, &rustls::crypto::ring::default_provider()).map_err(
+            |e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()),
+        )?;
     certified.keys_match().map_err(|e| {
         Error::InvalidArgument(format!("certificate and private key do not match: {e}").into())
     })?;
-    let certs: Vec<Vec<u8>> = certs_der.into_iter().map(|c| c.as_ref().to_vec()).collect();
+    let certs: Vec<Vec<u8>> = certified
+        .cert
+        .into_iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
     Ok(CertKey::new(certs, key_secret))
 }
 
@@ -302,6 +303,46 @@ mod tests {
             })
             .expect("sign leaf");
         (leaf.cert_pem, kp.key_pem.to_string())
+    }
+
+    #[test]
+    fn downstream_parsers_agree_on_chains_and_key_mismatches() {
+        let (ca, leaf, key) = make_edge_cert_material(10, "edge");
+        let (_, wrong_key) = issue_edge_cert(&ca, 11, "other");
+        let chain = format!("{leaf}\n{}", ca.cert_pem());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let server = |cert: &[u8], key: &[u8]| {
+            model::fs::atomic_write(&cert_path, cert, None).expect("cert");
+            model::fs::atomic_write(&key_path, key, Some(0o600)).expect("key");
+            build_downstream_rustls_server_config(&cert_path, &key_path)
+        };
+        let parsed = parse_cert_key_pem(chain.as_bytes(), key.as_bytes()).expect("chain");
+        assert_eq!(parsed.intermediates().len(), 1);
+        assert!(server(chain.as_bytes(), key.as_bytes()).is_ok());
+        for (cert, private_key, diagnostic) in [
+            (
+                "",
+                key.as_str(),
+                "client certificate PEM contains no certificates",
+            ),
+            (
+                "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+                key.as_str(),
+                "invalid client certificate PEM",
+            ),
+            (
+                chain.as_str(),
+                wrong_key.as_str(),
+                "invalid certificate/key pair",
+            ),
+        ] {
+            let err = parse_cert_key_pem(cert.as_bytes(), private_key.as_bytes())
+                .expect_err("invalid pair");
+            assert!(err.to_string().contains(diagnostic), "{err}");
+            assert!(server(cert.as_bytes(), private_key.as_bytes()).is_err());
+        }
     }
 
     #[test]
