@@ -1008,3 +1008,40 @@ fn conflict_replans_the_whole_hash_against_the_new_root() {
     );
     assert_eq!(table.transact_write_calls.load(SeqCst), 4);
 }
+
+#[test]
+fn client_name_validation_is_atomic_for_hello_and_client_setname() {
+    use bytes::Bytes;
+    let (engine, _, _) = make_engine(1000, None);
+    for prefix in [&["HELLO", "3", "SETNAME"][..], &["CLIENT", "SETNAME"][..]] {
+        let mut session = SessionState::new(1, "tenant", "default", false);
+        let mut cmd: Vec<_> = prefix
+            .iter()
+            .map(|s| Bytes::from_static(s.as_bytes()))
+            .collect();
+        let name = "é".repeat(64);
+        cmd.push(Bytes::from(name.clone()));
+        let _ = engine.execute(&mut session, &cmd);
+        assert_eq!(session.client_name.as_deref(), Some(name.as_str()));
+        cmd.pop();
+        session.resp_version = RespVersion::Resp2;
+        let before = session.clone();
+        for bad in [
+            Bytes::from(format!("{name}a")),
+            Bytes::from(vec![0xff]),
+            Bytes::from_static(b"control\x00"),
+            Bytes::from_static(b"a b"),
+        ] {
+            cmd.push(bad);
+            assert!(matches!(
+                engine.execute(&mut session, &cmd),
+                RespValue::SimpleError(_)
+            ));
+            assert_eq!(session, before);
+            cmd.pop();
+        }
+        cmd.push(Bytes::new());
+        let _ = engine.execute(&mut session, &cmd);
+        assert_eq!(session.client_name, None);
+    }
+}

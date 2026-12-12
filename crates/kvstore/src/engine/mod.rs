@@ -91,6 +91,10 @@ impl SessionState {
         hello.commit(self)
     }
 
+    fn set_client_name(&mut self, name: &str) {
+        self.client_name = (!name.is_empty()).then(|| name.to_owned());
+    }
+
     /// Return the active `(namespace, cluster, db)` keyspace.
     pub fn keyspace(&self) -> Keyspace {
         Keyspace {
@@ -135,13 +139,7 @@ impl<'a> Hello<'a> {
                 let raw = args
                     .next()
                     .ok_or_else(|| RespValue::error("ERR syntax error in HELLO SETNAME"))?;
-                let value = std::str::from_utf8(raw)
-                    .map_err(|_| RespValue::error("ERR invalid client name"))?;
-                if value.len() > 128 {
-                    return Err(RespValue::error(INVALID_CLIENT_NAME));
-                }
-                validate_client_name(value)?;
-                name = Some(value);
+                name = Some(parse_client_name(raw)?);
             } else {
                 return Err(RespValue::error("ERR syntax error"));
             }
@@ -161,7 +159,7 @@ impl<'a> Hello<'a> {
     /// Finish negotiation without further fallible checks after successful auth.
     pub fn commit(self, session: &mut SessionState) -> RespValue {
         if let Some(name) = self.name {
-            session.client_name = (!name.is_empty()).then(|| name.to_owned());
+            session.set_client_name(name);
         }
         if let Some(version) = self.version {
             session.resp_version = version;
@@ -434,17 +432,10 @@ impl KvEngine {
                 if rest.len() != 1 {
                     return arity_err("CLIENT SETNAME");
                 }
-                let Ok(name) = std::str::from_utf8(&rest[0]) else {
-                    return RespValue::error("ERR invalid client name");
-                };
-                if let Err(err) = validate_client_name(name) {
-                    return err;
+                match parse_client_name(&rest[0]) {
+                    Ok(name) => session.set_client_name(name),
+                    Err(err) => return err,
                 }
-                session.client_name = if name.is_empty() {
-                    None
-                } else {
-                    Some(name.to_owned())
-                };
                 RespValue::ok()
             }
             "INFO" => {
@@ -481,9 +472,11 @@ pub(crate) fn arity_err(cmd: &str) -> RespValue {
 const INVALID_CLIENT_NAME: &str =
     "ERR Client names cannot contain spaces, newlines or special characters.";
 
-fn validate_client_name(name: &str) -> Result<(), RespValue> {
-    if name.bytes().any(|b| b < 0x21) {
+/// Parse the UTF-8 name for HELLO and CLIENT SETNAME. The empty name clears it.
+pub fn parse_client_name(raw: &[u8]) -> Result<&str, RespValue> {
+    let name = std::str::from_utf8(raw).map_err(|_| RespValue::error("ERR invalid client name"))?;
+    if name.len() > 128 || name.bytes().any(|b| b < 0x21) {
         return Err(RespValue::error(INVALID_CLIENT_NAME));
     }
-    Ok(())
+    Ok(name)
 }

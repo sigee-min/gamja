@@ -372,6 +372,34 @@ async fn streamed_engine_replies_match_wire_in_both_versions() {
 }
 
 #[tokio::test]
+async fn hello_and_client_names_share_byte_limits_and_preserve_state() {
+    let stack = LiveKvStoreStack::start().await;
+    let token = tenant_token(&stack, "tenant-names", &stack.pod_a).await;
+    let mut client = stack.connect_pod_a_tls().await;
+    assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+    let valid = "é".repeat(64);
+    for prefix in [&["HELLO", "3", "SETNAME"][..], &["CLIENT", "SETNAME"][..]] {
+        let mut command = prefix.to_vec();
+        command.push(&valid);
+        assert!(!is_error(&client.cmd(&command).await));
+        command.pop();
+        for bad in [&format!("{valid}a"), "bad name", "bad\n"] {
+            let mut rejected = command.clone();
+            rejected.push(bad);
+            assert!(is_error(&client.cmd(&rejected).await));
+            assert_eq!(
+                client.cmd(&["CLIENT", "GETNAME"]).await,
+                RespValue::bulk(valid.clone())
+            );
+        }
+        command.push("");
+        assert!(!is_error(&client.cmd(&command).await));
+        assert_eq!(client.cmd(&["CLIENT", "GETNAME"]).await, RespValue::Null);
+    }
+    stack.shutdown().await;
+}
+
+#[tokio::test]
 async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
     let budget_bytes = 3 * PREAUTH_MIN_CONN_CHARGE;
     let stack = LiveKvStoreStack::start_with(|cfg| {
