@@ -1,5 +1,37 @@
 {{- include "gamja-operator.validate" . }}
 {{- $name := include "gamja-operator.name" . }}
+{{- $secret := printf "%s-probes" $name }}
+{{- $dns := printf "%s.%s.svc" $name .Release.Namespace }}
+{{- /* Keep the trust root stable across upgrades. Only the public CA goes to the monitor namespace. */}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secret }}
+{{- $data := dict }}
+{{- if $existing }}
+{{- $data = pick $existing.data "ca.crt" "tls.crt" "tls.key" }}
+{{- else }}
+{{- $ca := genCAWithKey $dns 3650 (genPrivateKey "ecdsa") }}
+{{- $leaf := genSignedCertWithKey $dns nil (list $dns) 3650 $ca (genPrivateKey "ecdsa") }}
+{{- $data = dict "ca.crt" ($ca.Cert | b64enc) "tls.crt" ($leaf.Cert | b64enc) "tls.key" ($leaf.Key | b64enc) }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secret }}
+  namespace: {{ .Release.Namespace | quote }}
+type: kubernetes.io/tls
+data:
+  {{- toYaml $data | nindent 2 }}
+---
+{{- if .Values.serviceMonitor.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $secret }}
+  namespace: {{ default .Release.Namespace .Values.serviceMonitor.namespace | quote }}
+data:
+  ca.crt: |
+    {{- index $data "ca.crt" | b64dec | nindent 4 }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,6 +47,7 @@ spec:
   template:
     metadata:
       annotations:
+        checksum/probes: {{ index $data "tls.crt" | sha256sum }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "gamja-operator.labels" . | nindent 8 }}
@@ -53,12 +86,14 @@ spec:
               protocol: TCP
           livenessProbe:
             httpGet:
+              scheme: HTTPS
               path: /healthz
               port: metrics
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
             httpGet:
+              scheme: HTTPS
               path: /readyz
               port: metrics
             initialDelaySeconds: 3
@@ -70,6 +105,9 @@ spec:
               drop:
                 - ALL
           volumeMounts:
+            - name: probes
+              mountPath: /etc/gamja-probes
+              readOnly: true
             - name: config
               mountPath: /etc/gamja
               readOnly: true
@@ -78,6 +116,10 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        - name: probes
+          secret:
+            secretName: {{ $secret }}
+            defaultMode: 0440
         - name: config
           configMap:
             name: {{ $name }}-config

@@ -62,30 +62,35 @@ struct LeaseTiming {
     renew_period: Duration,
     follower_period: Duration,
     api_budget: Duration,
-    renewal_window: Duration,
 }
 
 impl LeaseTiming {
     fn from_config(config: &LeaderElectionConfig) -> Self {
-        // Reserve part of the configured lease for follower observation and acquisition.
+        // A renewal can just miss a snapshot. Budget one poll interval, one
+        // full observation GET and one combined acquisition GET + PUT. Round
+        // the advertised TTL down to whole seconds, never the reservation.
+        let renew_period = config.renew_period.min(config.lease_duration / 3);
+        let target_budget = renew_period / 2;
+        // With a short lease, leave a whole second for failover and keep
+        // a two-second TTL where possible. Scale the API budget to fit.
+        let minimum_ttl = (config.lease_duration.as_secs() - 1).min(2);
         let lease_seconds = config
             .lease_duration
-            .saturating_sub(config.renew_period)
+            .saturating_sub(target_budget * 3)
             .as_secs()
-            .clamp(1, i32::MAX as u64) as i32;
+            .clamp(minimum_ttl, i32::MAX as u64) as i32;
         let lease_ttl = Duration::from_secs(lease_seconds.cast_unsigned().into());
-        let renew_period = config.renew_period.min(lease_ttl / 2);
-        let follower_period = renew_period / 2;
-        let api_budget = follower_period;
-        // Fence the incumbent early to leave time for a stalled renewal.
-        let renewal_window = lease_ttl - api_budget;
+        let renew_period = renew_period.min(lease_ttl * 3 / 4);
+        let api_budget = (renew_period / 2).min((config.lease_duration - lease_ttl) / 3);
+        let follower_period = api_budget;
+        // A holder fences from write start. Followers wait the full advertised
+        // TTL from GET completion, even if their own API budget differs.
         Self {
             lease_seconds,
             lease_ttl,
             renew_period,
             follower_period,
             api_budget,
-            renewal_window,
         }
     }
 }
@@ -292,10 +297,7 @@ impl LeaseElector {
         }
 
         if has_active_term && let Some(cached) = self.current_lease.take() {
-            match self
-                .replace_lease(cached, timing.lease_seconds, timing.renewal_window)
-                .await
-            {
+            match self.replace_lease(cached, timing).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) if is_conflict(&err) && Instant::now() < api_deadline => {}
                 Err(err) => return Err(err),
@@ -336,9 +338,7 @@ impl LeaseElector {
         let now_ts = MicroTime(timestamp_from_ms(self.clock.now_ms()));
         let Some(mut lease) = existing else {
             self.observed = None;
-            return self
-                .create_lease(now_ts, timing.lease_seconds, timing.renewal_window)
-                .await;
+            return self.create_lease(now_ts, timing).await;
         };
 
         let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
@@ -367,15 +367,13 @@ impl LeaseElector {
             return Ok(ClaimOutcome::NotLeader);
         }
 
-        self.replace_lease_with_time(lease, now_ts, timing.lease_seconds, timing.renewal_window)
-            .await
+        self.replace_lease_with_time(lease, now_ts, timing).await
     }
 
     async fn create_lease(
         &mut self,
         now_ts: MicroTime,
-        lease_seconds: i32,
-        renewal_window: Duration,
+        timing: LeaseTiming,
     ) -> kube::Result<ClaimOutcome> {
         let lease = Lease {
             metadata: ObjectMeta {
@@ -385,47 +383,44 @@ impl LeaseElector {
             },
             spec: Some(LeaseSpec {
                 holder_identity: Some(self.config.holder_identity.clone()),
-                lease_duration_seconds: Some(lease_seconds),
+                lease_duration_seconds: Some(timing.lease_seconds),
                 acquire_time: Some(now_ts.clone()),
                 renew_time: Some(now_ts),
                 lease_transitions: Some(0),
                 ..LeaseSpec::default()
             }),
         };
-        self.write_lease(lease, renewal_window).await
+        self.write_lease(lease, timing.lease_ttl).await
     }
 
     async fn replace_lease(
         &mut self,
         lease: Lease,
-        lease_seconds: i32,
-        renewal_window: Duration,
+        timing: LeaseTiming,
     ) -> kube::Result<ClaimOutcome> {
         let now_ts = MicroTime(timestamp_from_ms(self.clock.now_ms()));
-        self.replace_lease_with_time(lease, now_ts, lease_seconds, renewal_window)
-            .await
+        self.replace_lease_with_time(lease, now_ts, timing).await
     }
 
     async fn replace_lease_with_time(
         &mut self,
         mut lease: Lease,
         now_ts: MicroTime,
-        lease_seconds: i32,
-        renewal_window: Duration,
+        timing: LeaseTiming,
     ) -> kube::Result<ClaimOutcome> {
         if lease.metadata.resource_version.is_none() {
             return Ok(ClaimOutcome::NotLeader);
         }
         let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
         spec.renew_time = Some(now_ts);
-        spec.lease_duration_seconds = Some(lease_seconds);
-        self.write_lease(lease, renewal_window).await
+        spec.lease_duration_seconds = Some(timing.lease_seconds);
+        self.write_lease(lease, timing.lease_ttl).await
     }
 
     async fn write_lease(
         &mut self,
         mut lease: Lease,
-        renewal_window: Duration,
+        lease_ttl: Duration,
     ) -> kube::Result<ClaimOutcome> {
         // The same holder and timestamps can appear in multiple conditional writes.
         let mut nonce = [0; 16];
@@ -440,7 +435,7 @@ impl LeaseElector {
         let prev_resource_version = lease.metadata.resource_version.clone();
         let create = prev_resource_version.is_none();
         let write_started = Instant::now();
-        let deadline = write_started + renewal_window;
+        let deadline = write_started + lease_ttl;
         self.pending_write = Some(PendingWrite {
             prev_resource_version,
             write_id,

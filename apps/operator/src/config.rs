@@ -4,11 +4,15 @@ use contracts::validation::MAX_CONFIG_BYTES;
 use gateway_kit::GatewayConfig;
 use model::{Error, Result, fs::read_text};
 use serde::Deserialize;
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use transport::public_client::endpoint_origin;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/gamja/operator.toml";
-pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
+pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
 pub const DEFAULT_REGION: &str = "us-east-1";
 pub const DEFAULT_STS_AUDIENCE: &str = "gamja-sts";
 pub const DEFAULT_RESYNC_INTERVAL_S: u64 = 300;
@@ -28,6 +32,7 @@ pub struct OperatorConfig {
     pub resync_interval_s: u64,
     pub max_concurrent_reconciles: usize,
     pub bind: SocketAddr,
+    pub probe_tls_dir: Option<PathBuf>,
     pub lease_name: String,
     pub lease_namespace: String,
     pub holder_identity: String,
@@ -49,6 +54,7 @@ struct OperatorConfigWire {
     max_concurrent_reconciles: usize,
     #[serde(default = "default_bind")]
     bind: String,
+    probe_tls_dir: Option<PathBuf>,
     #[serde(default = "default_lease_name")]
     lease_name: String,
     #[serde(default)]
@@ -122,6 +128,7 @@ impl OperatorConfig {
             resync_interval_s: wire.resync_interval_s,
             max_concurrent_reconciles: wire.max_concurrent_reconciles,
             bind,
+            probe_tls_dir: wire.probe_tls_dir,
             lease_name: wire.lease_name.trim().to_owned(),
             lease_namespace,
             holder_identity,
@@ -135,6 +142,11 @@ impl OperatorConfig {
     pub fn validate(&self) -> Result<()> {
         endpoint_origin(&self.gamja_endpoint)
             .map_err(|err| Error::InvalidArgument(format!("gamja_endpoint: {err}").into()))?;
+        if !self.bind.ip().is_loopback() && self.probe_tls_dir.is_none() {
+            return Err(Error::InvalidArgument(
+                "non-loopback probes require probe_tls_dir".into(),
+            ));
+        }
         if self.region.is_empty() {
             return Err(Error::InvalidArgument("region must not be empty".into()));
         }

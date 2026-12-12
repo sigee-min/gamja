@@ -99,9 +99,19 @@ impl OperatorRuntime {
         controllers: Vec<Box<dyn ControllerSpec>>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let http_server = OperatorHttpServer::start(self.config.bind, self.metrics.clone()).await?;
+        let http_server = self.start_http_server().await?;
         self.run_with_server(controllers, shutdown, http_server)
             .await
+    }
+
+    /// Bind and validate the configured probe listener before starting election.
+    pub async fn start_http_server(&self) -> Result<OperatorHttpServer> {
+        OperatorHttpServer::start(
+            self.config.bind,
+            self.config.probe_tls_dir.as_deref(),
+            self.metrics.clone(),
+        )
+        .await
     }
 
     /// Run with an already started probe server, supervising its entire remaining lifetime.

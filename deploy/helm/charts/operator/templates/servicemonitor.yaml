@@ -31,6 +31,13 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
+      scheme: https
+      tlsConfig:
+        serverName: {{ printf "%s.%s.svc" $name .Release.Namespace | quote }}
+        ca:
+          configMap:
+            name: {{ $name }}-probes
+            key: ca.crt
       interval: {{ $sm.interval }}
       scrapeTimeout: {{ $sm.scrapeTimeout }}
 {{- end }}

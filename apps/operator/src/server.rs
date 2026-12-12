@@ -1,12 +1,13 @@
-//! Plain-text HTTP/1.1 `:8080` probe and Prometheus metrics server (`/healthz`, `/readyz`, `/metrics`).
+//! HTTPS or loopback HTTP/1.1 `:8080` probe and Prometheus metrics server (`/healthz`, `/readyz`, `/metrics`).
 
 use crate::metrics::OperatorMetrics;
 use bytes::Bytes;
-use gateway_kit::http::{HttpServerConfig, serve_api_http};
+use contracts::validation::MAX_CONFIG_BYTES;
+use gateway_kit::http::{HttpServerConfig, serve_api_http, serve_probe_https};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
-use model::{Error, Result};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use model::{Error, Result, fs::read_bounded};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::metrics::PROMETHEUS_CONTENT_TYPE;
 
@@ -22,7 +23,11 @@ pub struct OperatorHttpServer {
 }
 
 impl OperatorHttpServer {
-    pub async fn start(bind: SocketAddr, metrics: Arc<OperatorMetrics>) -> Result<Self> {
+    pub async fn start(
+        bind: SocketAddr,
+        tls_dir: Option<&Path>,
+        metrics: Arc<OperatorMetrics>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         let cfg = HttpServerConfig::api(
@@ -30,13 +35,32 @@ impl OperatorHttpServer {
             PROBE_REQUEST_TIMEOUT,
             PROBE_DRAIN_TIMEOUT,
         );
-        Self::spawn(addr, move |stopping| {
-            serve_api_http(listener, None, cfg, stopping, move |req, _| {
-                let metrics = metrics.clone();
-                async move { handle_request(req, &metrics) }
+        let handler = move |req, _peer| {
+            let metrics = metrics.clone();
+            async move { handle_request(req, &metrics) }
+        };
+        if let Some(dir) = tls_dir {
+            let dir = dir.to_owned();
+            let acceptor = tokio::task::spawn_blocking(move || {
+                pki::tls::server_with_client_auth(
+                    &read_bounded(&dir.join("tls.crt"), MAX_CONFIG_BYTES)?,
+                    &read_bounded(&dir.join("tls.key"), MAX_CONFIG_BYTES)?,
+                    &read_bounded(&dir.join("ca.crt"), MAX_CONFIG_BYTES)?,
+                    true,
+                )
             })
-        })
-        .await
+            .await
+            .map_err(Error::backend)??;
+            Self::spawn(addr, move |stopping| {
+                serve_probe_https(listener, acceptor, cfg, stopping, handler)
+            })
+            .await
+        } else {
+            Self::spawn(addr, move |stopping| {
+                serve_api_http(listener, None, cfg, stopping, handler)
+            })
+            .await
+        }
     }
 
     /// Supervise a probe listener that validates its configuration on the first poll.

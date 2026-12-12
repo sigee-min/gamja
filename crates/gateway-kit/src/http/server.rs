@@ -7,6 +7,7 @@ use super::h2::{
     DetectedProtocol, Http2Tuning, PrefixedIo, build_http1_builder, build_http2_builder,
     detect_protocol_bounded, normalize_h2_authority_host,
 };
+mod streams;
 use bytes::Bytes;
 use contracts::controller::PeerRole;
 use http::{Request, Response, StatusCode};
@@ -18,6 +19,9 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+#[cfg(feature = "http-mtls")]
+pub use streams::serve_probe_https;
+use streams::serve_streams;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -373,42 +377,13 @@ where
         }
     }
 
-    let max_conns = config.max_connections;
-    let drain_timeout = config.drain_timeout;
-    let http1_reserve = http1_reserve(&config);
-    let config = Arc::new(config);
-    let handler = Arc::new(handler);
-    run_accept_loop(
+    serve_streams(
         listener,
-        max_conns,
-        drain_timeout,
+        config,
+        protocol,
         stopping,
-        move |stream, peer, conn_stop| {
-            let h = Arc::clone(&handler);
-            let cfg = Arc::clone(&config);
-            let reserve = http1_reserve.clone();
-            async move {
-                let peer_addr = Some(peer);
-                serve_http_connection(
-                    stream,
-                    protocol,
-                    &cfg,
-                    reserve.as_ref(),
-                    conn_stop,
-                    move |mut req| {
-                        let h = Arc::clone(&h);
-                        async move {
-                            if let Err(status) = normalize_h2_authority_host(&mut req) {
-                                return reject_response(status, b"invalid host or :authority");
-                            }
-                            req.extensions_mut().insert(peer);
-                            h(req, peer_addr).await.map(Either::Left)
-                        }
-                    },
-                )
-                .await;
-            }
-        },
+        handler,
+        |stream| async { Some(stream) },
     )
     .await
 }

@@ -14,6 +14,7 @@ data:
     resync_interval_s = {{ int .Values.config.resyncIntervalSeconds }}
     max_concurrent_reconciles = {{ int .Values.config.maxConcurrentReconciles }}
     bind = "0.0.0.0:{{ int .Values.metricsPort }}"
+    probe_tls_dir = "/etc/gamja-probes"
     lease_name = {{ .Values.leaderElection.leaseName | quote }}
     lease_namespace = {{ .Release.Namespace | quote }}
     lease_duration_s = {{ int .Values.leaderElection.leaseDurationSeconds }}

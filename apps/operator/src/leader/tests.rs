@@ -118,7 +118,8 @@ async fn renewal_ready_at_expiry_starts_a_new_term_after_controller_stops() -> T
 
     advance(timing.renew_period).await;
     let (renew, reply) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
-    assert_eq!(Instant::now() + timing.api_budget, deadline);
+    assert_eq!(timing.api_budget, Duration::from_millis(2500));
+    assert_eq!(deadline - Instant::now(), Duration::from_secs(2));
     lease = written_lease(renew).await?;
     lease.metadata.resource_version = Some("2".to_owned());
 
@@ -158,7 +159,7 @@ async fn delayed_commit_with_matching_timestamps_cannot_inherit_retry_deadline()
     let (first, first_reply) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
     let mut first = written_lease(first).await?;
     let first_started = Instant::now();
-    let first_deadline = first_started + timing.renewal_window;
+    let first_deadline = first_started + timing.lease_ttl;
 
     // The first PUT times out, then commits after the next GET has taken its snapshot.
     advance(timing.api_budget).await;
@@ -170,7 +171,7 @@ async fn delayed_commit_with_matching_timestamps_cannot_inherit_retry_deadline()
 
     let (retry, conflict) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
     let retry = written_lease(retry).await?;
-    let retry_deadline = Instant::now() + timing.renewal_window;
+    let retry_deadline = Instant::now() + timing.lease_ttl;
     assert!(retry_deadline > first_deadline);
     assert_eq!(
         retry.metadata.resource_version,
@@ -243,4 +244,22 @@ async fn delayed_snapshot_dates_each_resource_version_from_completion() -> TestR
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn lease_budget_covers_a_missed_poll_observation_and_acquisition() {
+    let (mut elector, _) = setup();
+    for seconds in 2..=60 {
+        for period in 1..seconds {
+            elector.config.lease_duration = Duration::from_secs(seconds);
+            elector.config.renew_period = Duration::from_secs(period);
+            let timing = LeaseTiming::from_config(&elector.config);
+            assert!(timing.api_budget > Duration::ZERO);
+            assert!(timing.renew_period < timing.lease_ttl);
+            assert!(
+                timing.follower_period + timing.api_budget * 2 + timing.lease_ttl
+                    <= elector.config.lease_duration
+            );
+        }
+    }
 }
