@@ -576,6 +576,7 @@ fn filtered_vector_delta_sealed_include_item_false_and_2pc_codec() -> Result<()>
     );
 
     let rec = crate::engine::codec::PreparedTxRecord {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([7; 16])),
         tx_id: TransactId([7; 16]),
         partition_id: PartitionId(3),
         table_id: tid,
@@ -744,6 +745,11 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     );
 
     let (tx1, tx2, pid) = (TransactId([1; 16]), TransactId([2; 16]), PartitionId(1));
+    let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+    src.attach_decisions(decisions.clone())?;
+    for id in [tx1, tx2] {
+        decisions.reserve(id, tid2, pid);
+    }
     let del_act = TransactWriteAction::Delete {
         table_id: tid2,
         key: k1.clone(),
@@ -751,6 +757,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     };
     assert!(
         src.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx1),
             tx_id: tx1,
             partition_id: pid,
             action: del_act.clone()
@@ -759,28 +766,35 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     );
     assert!(matches!(
         src.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx2),
             tx_id: tx2,
             partition_id: pid,
             action: del_act.clone()
         }),
         Err(Error::Conflict(_))
     ));
+    decisions.finish(tx1, contracts::table::decision::Outcome::Abort);
     src.abort_transact(&AbortTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx1),
         table_id: tid2,
         tx_id: tx1,
         partition_id: pid,
     })?;
     src.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx2),
         tx_id: tx2,
         partition_id: pid,
         action: del_act,
     })?;
+    decisions.finish(tx2, contracts::table::decision::Outcome::Commit);
     src.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx2),
         table_id: tid2,
         tx_id: tx2,
         partition_id: pid,
     })?;
     src.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx2),
         table_id: tid2,
         tx_id: tx2,
         partition_id: pid,

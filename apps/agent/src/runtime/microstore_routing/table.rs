@@ -115,6 +115,9 @@ impl MicroStoreTableRouter {
             self.maintenance.clone(),
             shard.branch_frame_format.clone(),
         )?;
+        runtime
+            .engine()
+            .attach_decisions(self.participant_authority())?;
         if let Some(reader) = self.auto_rag_reader.load_full() {
             runtime
                 .auto_rag()

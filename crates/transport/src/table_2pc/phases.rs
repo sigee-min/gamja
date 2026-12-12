@@ -1,10 +1,10 @@
 //! Parallel `FanoutPool` 2PC Phase-1 Prepare, parallel Abort, and bounded-retry Phase-2 Commit.
 
 use super::{ResolvedTxAction, Tx2pcCancelKind, Tx2pcError, Tx2pcItemFailure};
+use contracts::table::decision::*;
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, TableConflictReason,
-    TableId, TablePort, TransactId, TransactWriteAction, TransactWriteReq,
-    is_partition_moved_error,
+    AbortTransactReq, CommitTransactReq, PrepareTransactReq, TableConflictReason, TableId,
+    TablePort, TransactId, TransactWriteReq, is_partition_moved_error,
 };
 use std::{
     collections::BTreeSet,
@@ -17,41 +17,150 @@ const COMMIT_BACKOFF_BASE_MS: u64 = 5;
 const COMMIT_BACKOFF_MAX_MS: u64 = 40;
 
 #[derive(Clone)]
-pub(super) struct PreparedEntry {
-    table_id: TableId,
-    tx_id: TransactId,
-    partition_id: PartitionId,
+struct PreparedEntry {
+    decision_id: DecisionId,
+    participant: Participant,
     port: Arc<dyn TablePort>,
 }
 
-struct PrepareJob {
-    index: usize,
-    table_id: TableId,
-    tx_id: TransactId,
-    partition_id: PartitionId,
-    port: Arc<dyn TablePort>,
-    action: TransactWriteAction,
+fn uncertain() -> Tx2pcError {
+    Tx2pcError::OutcomeUnknown("2PC decision or delivery could not be confirmed".into())
 }
 
-impl PrepareJob {
-    fn new(base_tx: TransactId, action: &TransactWriteAction, meta: &ResolvedTxAction) -> Self {
-        Self {
-            index: meta.index,
-            table_id: meta.table_id,
-            tx_id: base_tx.derive_sub_tx_id(meta.index),
-            partition_id: meta.partition_id,
-            port: Arc::clone(&meta.port),
-            action: action.clone(),
+fn entries(base: TransactId, attempt: u64, resolved: &[ResolvedTxAction]) -> Vec<PreparedEntry> {
+    let root = if attempt == 1 {
+        base
+    } else {
+        TransactId::from_token_and_digest(
+            "retry",
+            model::ChunkId::from_bytes(&[base.0.as_slice(), &attempt.to_be_bytes()].concat()).0,
+        )
+    };
+    resolved
+        .iter()
+        .map(|meta| PreparedEntry {
+            decision_id: DecisionId::table(base),
+            participant: Participant {
+                table: meta.table_id,
+                partition: meta.partition_id,
+                action: root.derive_sub_tx_id(meta.index),
+            },
+            port: meta.port.clone(),
+        })
+        .collect()
+}
+
+pub(super) fn coordinate(
+    authority: &dyn DecisionPort,
+    base: TransactId,
+    digest: [u8; 32],
+    req: &TransactWriteReq,
+    resolved: &[ResolvedTxAction],
+) -> Result<(), Tx2pcError> {
+    let id = DecisionId::table(base);
+    let mut attempt = 1;
+    let (jobs, mut record) = loop {
+        let jobs = entries(base, attempt, resolved);
+        let mut participants: Vec<_> = jobs.iter().map(|j| j.participant).collect();
+        participants.sort_unstable();
+        let reservation = Reservation {
+            id,
+            digest,
+            attempt,
+            participants,
+        };
+        let reply = authority
+            .decision(&DecisionRequest::Reserve(reservation.clone()))
+            .map_err(|_| uncertain())?;
+        let existing = match reply {
+            DecisionReply::Record(r) => r,
+            DecisionReply::Rejected if attempt == 1 => {
+                let DecisionReply::Record(r) = authority
+                    .decision(&DecisionRequest::Lookup(id))
+                    .map_err(|_| uncertain())?
+                else {
+                    return Err(uncertain());
+                };
+                r
+            }
+            _ => return Err(uncertain()),
+        };
+        if existing.reservation.id != id || existing.reservation.digest != digest {
+            return Err(uncertain());
         }
+        if existing.settled() && existing.decision == Some(Outcome::Commit) {
+            return Ok(());
+        }
+        if attempt == 1 && existing.settled() && existing.decision == Some(Outcome::Abort) {
+            attempt = existing
+                .reservation
+                .attempt
+                .checked_add(1)
+                .ok_or_else(uncertain)?;
+            continue;
+        }
+        if attempt == 1 && existing.reservation.attempt > 1 {
+            attempt = existing.reservation.attempt;
+            continue;
+        }
+        if existing.reservation != reservation {
+            return Err(uncertain());
+        }
+        break (jobs, existing);
+    };
+    let mut failure = None;
+    if record.decision.is_none() {
+        failure = prepare_parallel(id, req, &jobs).err();
+        let outcome = if failure.is_some() {
+            Outcome::Abort
+        } else {
+            Outcome::Commit
+        };
+        let decision = DecisionRequest::Decide {
+            reservation: record.reservation.clone(),
+            revision: record.revision,
+            outcome,
+            votes: if outcome == Outcome::Commit {
+                record.reservation.participants.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        let reply = authority.decision(&decision).map_err(|_| uncertain())?;
+        let DecisionReply::Record(winner) = reply else {
+            return Err(uncertain());
+        };
+        if winner.reservation != record.reservation || winner.decision != Some(outcome) {
+            return Err(uncertain());
+        }
+        record = winner;
     }
-
-    fn entry(&self) -> PreparedEntry {
-        PreparedEntry {
-            table_id: self.table_id,
-            tx_id: self.tx_id,
-            partition_id: self.partition_id,
-            port: Arc::clone(&self.port),
-        }
+    let outcome = record.decision.ok_or_else(uncertain)?;
+    let pending = jobs
+        .into_iter()
+        .filter(|j| record.acknowledged.binary_search(&j.participant).is_err())
+        .collect();
+    let results = model::exec::global_fanout_pool()
+        .map(pending, move |job: PreparedEntry| {
+            let delivered = match outcome {
+                Outcome::Commit => commit_entry_with_retry(&job).is_ok(),
+                Outcome::Abort => abort_entry(&job),
+            };
+            (job.participant, delivered)
+        })
+        .map_err(|_| uncertain())?;
+    let mut confirmed = true;
+    for (participant, delivered) in results {
+        confirmed &= delivered && record.acknowledge(authority, participant).is_ok();
+    }
+    if !confirmed {
+        return Err(uncertain());
+    }
+    match outcome {
+        Outcome::Commit => Ok(()),
+        Outcome::Abort => Err(failure.unwrap_or(Tx2pcError::Request(
+            contracts::table::TableConflict::TransactionAborted.into(),
+        ))),
     }
 }
 
@@ -92,79 +201,58 @@ impl PrepareFailure {
 }
 
 enum PrepareSlot {
-    Prepared(PreparedEntry),
+    Prepared,
     Failed {
         index: usize,
         failure: PrepareFailure,
-        entry: PreparedEntry,
     },
     PartitionMoved(TableId),
-    Panicked(PreparedEntry),
+    Panicked,
 }
 
-fn run_prepare_job(job: PrepareJob) -> PrepareSlot {
-    let entry = job.entry();
-    let prep_req = PrepareTransactReq {
-        tx_id: job.tx_id,
-        partition_id: job.partition_id,
-        action: job.action,
-    };
-    match catch_unwind(AssertUnwindSafe(|| {
-        job.port.prepare_transact_item(&prep_req)
-    })) {
-        Ok(Ok(resp)) if resp.prepared => PrepareSlot::Prepared(entry),
-        Ok(Ok(_)) => PrepareSlot::Failed {
-            index: job.index,
-            failure: PrepareFailure::Cancel(
-                Tx2pcCancelKind::ConditionalCheckFailed,
-                "Transaction item prepare returned false".to_owned(),
-            ),
-            entry,
-        },
-        Ok(Err(err)) if is_partition_moved_error(&err) => PrepareSlot::PartitionMoved(job.table_id),
-        Ok(Err(err)) => PrepareSlot::Failed {
-            index: job.index,
-            failure: PrepareFailure::from_error(err),
-            entry,
-        },
-        Err(_) => PrepareSlot::Panicked(entry),
-    }
-}
-
-pub(super) fn prepare_parallel(
-    base_tx: TransactId,
+fn prepare_parallel(
+    decision_id: DecisionId,
     req: &TransactWriteReq,
-    resolved: &[ResolvedTxAction],
-) -> std::result::Result<Vec<PreparedEntry>, Tx2pcError> {
-    let slots: Vec<PrepareSlot> = if resolved.len() <= 1 {
-        req.items
-            .iter()
-            .zip(resolved)
-            .map(|(item, meta)| run_prepare_job(PrepareJob::new(base_tx, item, meta)))
-            .collect()
-    } else {
-        let jobs: Vec<PrepareJob> = req
-            .items
-            .iter()
-            .zip(resolved)
-            .map(|(item, meta)| PrepareJob::new(base_tx, item, meta))
-            .collect();
-        let attempted: Vec<PreparedEntry> = jobs.iter().map(PrepareJob::entry).collect();
-        match model::exec::global_fanout_pool().map(jobs, run_prepare_job) {
-            Ok(slots) => slots,
-            Err(_) => {
-                let msg = if abort_all(&attempted) {
-                    "2PC prepare fan-out failed; attempted participants aborted"
-                } else {
-                    "2PC prepare fan-out failed and participant abort was not confirmed; item locks may persist"
-                };
-                return Err(Tx2pcError::OutcomeUnknown(msg.to_owned()));
+    entries: &[PreparedEntry],
+) -> Result<(), Tx2pcError> {
+    let jobs = req
+        .items
+        .iter()
+        .cloned()
+        .zip(entries.iter().cloned())
+        .enumerate()
+        .collect();
+    let slots = model::exec::global_fanout_pool()
+        .map(jobs, move |(index, (action, entry))| {
+            let p = entry.participant;
+            let request = PrepareTransactReq {
+                decision_id,
+                tx_id: p.action,
+                partition_id: p.partition,
+                action,
+            };
+            match catch_unwind(AssertUnwindSafe(|| {
+                entry.port.prepare_transact_item(&request)
+            })) {
+                Ok(Ok(resp)) if resp.prepared => PrepareSlot::Prepared,
+                Ok(Ok(_)) => PrepareSlot::Failed {
+                    index,
+                    failure: PrepareFailure::Cancel(
+                        Tx2pcCancelKind::ConditionalCheckFailed,
+                        "Transaction item prepare returned false".into(),
+                    ),
+                },
+                Ok(Err(err)) if is_partition_moved_error(&err) => {
+                    PrepareSlot::PartitionMoved(p.table)
+                }
+                Ok(Err(err)) => PrepareSlot::Failed {
+                    index,
+                    failure: PrepareFailure::from_error(err),
+                },
+                Err(_) => PrepareSlot::Panicked,
             }
-        }
-    };
-
-    let mut prepared = Vec::with_capacity(resolved.len());
-    let mut indeterminate = Vec::new();
+        })
+        .map_err(|_| uncertain())?;
     let mut moved_tables = BTreeSet::new();
     let mut cancel_failures: Vec<Tx2pcItemFailure> = Vec::new();
     let mut request_failure: Option<model::Error> = None;
@@ -172,12 +260,8 @@ pub(super) fn prepare_parallel(
 
     for slot in slots {
         match slot {
-            PrepareSlot::Prepared(entry) => prepared.push(entry),
-            PrepareSlot::Failed {
-                index,
-                failure,
-                entry,
-            } => match failure {
+            PrepareSlot::Prepared => (),
+            PrepareSlot::Failed { index, failure } => match failure {
                 PrepareFailure::Cancel(kind, message) => cancel_failures.push(Tx2pcItemFailure {
                     index,
                     kind,
@@ -192,15 +276,13 @@ pub(super) fn prepare_parallel(
                         kind: Tx2pcCancelKind::TransactionConflict,
                         message,
                     });
-                    indeterminate.push(entry);
                 }
             },
             PrepareSlot::PartitionMoved(tid) => {
                 moved_tables.insert(tid);
             }
-            PrepareSlot::Panicked(entry) => {
+            PrepareSlot::Panicked => {
                 panicked = true;
-                indeterminate.push(entry);
             }
         }
     }
@@ -210,8 +292,6 @@ pub(super) fn prepare_parallel(
         || request_failure.is_some()
         || panicked
     {
-        prepared.extend(indeterminate);
-        abort_all_confirmed(&prepared)?;
         if !moved_tables.is_empty() {
             return Err(Tx2pcError::PartitionMoved(
                 moved_tables.into_iter().collect(),
@@ -229,33 +309,6 @@ pub(super) fn prepare_parallel(
         return Err(Tx2pcError::Internal("2PC prepare worker panicked".into()));
     }
 
-    Ok(prepared)
-}
-
-pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result<(), Tx2pcError> {
-    if prepared.is_empty() {
-        return Ok(());
-    }
-    if prepared.len() == 1 {
-        return commit_entry_with_retry(&prepared[0]).map_err(|err| {
-            Tx2pcError::OutcomeUnknown(format!(
-                "2PC commit failed after prepare; transaction outcome unknown: {err}"
-            ))
-        });
-    }
-
-    let jobs: Vec<PreparedEntry> = prepared.to_vec();
-    let outcomes = model::exec::global_fanout_pool()
-        .map(jobs, |entry| commit_entry_with_retry(&entry))
-        .map_err(|_| Tx2pcError::Internal("2PC commit worker panicked".into()))?;
-
-    for outcome in outcomes {
-        if let Err(err) = outcome {
-            return Err(Tx2pcError::OutcomeUnknown(format!(
-                "2PC commit failed after prepare; transaction outcome unknown: {err}"
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -281,9 +334,10 @@ fn commit_entry_with_retry(entry: &PreparedEntry) -> std::result::Result<(), mod
     let mut backoff =
         model::ExponentialBackoff::from_millis(COMMIT_BACKOFF_BASE_MS, COMMIT_BACKOFF_MAX_MS);
     let req = CommitTransactReq {
-        table_id: entry.table_id,
-        tx_id: entry.tx_id,
-        partition_id: entry.partition_id,
+        decision_id: entry.decision_id,
+        table_id: entry.participant.table,
+        tx_id: entry.participant.action,
+        partition_id: entry.participant.partition,
     };
     let mut attempt = 0usize;
     loop {
@@ -293,8 +347,7 @@ fn commit_entry_with_retry(entry: &PreparedEntry) -> std::result::Result<(), mod
                 attempt += 1;
                 if attempt < MAX_COMMIT_ATTEMPTS && is_retryable_commit_error(&err) {
                     // Blocking FanoutPool worker thread; bounded backoff between idempotent commit_transact retries.
-                    #[allow(clippy::disallowed_methods)]
-                    std::thread::sleep(backoff.next_delay());
+                    std::thread::park_timeout(backoff.next_delay());
                     continue;
                 }
                 return Err(err);
@@ -304,41 +357,14 @@ fn commit_entry_with_retry(entry: &PreparedEntry) -> std::result::Result<(), mod
     }
 }
 
-/// Aborts every participant that may hold a prepared lock through one canonical path;
-/// returns `OutcomeUnknown` whenever any abort is not confirmed so callers never treat
-/// an incomplete rollback as a clean cancel or retry after a partition move.
-fn abort_all_confirmed(entries: &[PreparedEntry]) -> std::result::Result<(), Tx2pcError> {
-    if abort_all(entries) {
-        Ok(())
-    } else {
-        Err(Tx2pcError::OutcomeUnknown(
-            "2PC prepare failed and participant abort was not confirmed; item locks may persist"
-                .to_owned(),
-        ))
-    }
-}
-
 fn abort_entry(entry: &PreparedEntry) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         entry.port.abort_transact(&AbortTransactReq {
-            table_id: entry.table_id,
-            tx_id: entry.tx_id,
-            partition_id: entry.partition_id,
+            decision_id: entry.decision_id,
+            table_id: entry.participant.table,
+            tx_id: entry.participant.action,
+            partition_id: entry.participant.partition,
         })
     }))
     .is_ok_and(|res| res.is_ok())
-}
-
-/// Abort every entry in parallel; returns `true` only when every abort was confirmed.
-fn abort_all(entries: &[PreparedEntry]) -> bool {
-    match entries {
-        [] => true,
-        [entry] => abort_entry(entry),
-        _ => {
-            let jobs: Vec<PreparedEntry> = entries.to_vec();
-            model::exec::global_fanout_pool()
-                .map(jobs, |entry| abort_entry(&entry))
-                .is_ok_and(|results| results.into_iter().all(|ok| ok))
-        }
-    }
 }

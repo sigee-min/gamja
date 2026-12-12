@@ -3,7 +3,7 @@
 //! Shared across `apps/gw-table`, `transport::PooledTableClient`, and `apps/agent`'s
 //! `MicroStoreTableRouter`. Uses:
 //! - Single-participant atomic fast path (`TablePort::transact_write` with durable `tx_token/`).
-//! - Deterministic `TransactId::from_token_and_digest` + durable `2pc_done/` idempotency.
+//! - Durable reservation, terminal decision and per-action acknowledgments.
 //! - Bounded `model::exec::global_fanout_pool()` parallel Phase-1 prepare, parallel abort,
 //!   and bounded-retry parallel Phase-2 commit.
 
@@ -20,7 +20,7 @@ use contracts::table::{
     is_partition_moved_error,
 };
 use model::{Error, Result, time::now_ms};
-use phases::{commit_prepared, prepare_parallel};
+
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Resolved participant routing metadata for one item in a `TransactWriteReq`.
@@ -220,8 +220,7 @@ impl Table2pcCoordinator {
         }
 
         let base_tx = base_tx_for_request(req, req_digest)?;
-        let prepared = prepare_parallel(base_tx, req, &resolved)?;
-        commit_prepared(&prepared)?;
+        phases::coordinate(resolver, base_tx, req_digest, req, &resolved)?;
 
         Ok(TransactWriteResp {
             committed_at_ms: now_ms(),

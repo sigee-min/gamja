@@ -80,6 +80,8 @@ pub struct TableEngine {
     pub(crate) default_partition_id: PartitionId,
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(crate) decisions:
+        Arc<std::sync::OnceLock<Arc<dyn contracts::table::decision::DecisionPort>>>,
     pub(crate) tx_lock_ttl_ms: u64,
     pub(crate) cdc_retention_ms: u64,
     pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64, u64)>>,
@@ -174,6 +176,7 @@ impl TableEngine {
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(model::time::now_ms),
+            decisions: Arc::default(),
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
             cdc_retention_ms: cdc_gate::CDC_STREAM_RETENTION_MS,
             cdc_reclaim_cursors: Arc::new(model::cache::ShardedCache::new(4096)),
@@ -336,7 +339,10 @@ impl TableEngine {
 
 impl TablePort for TableEngine {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.put_item_impl(req)
+        self.help_locked_row(self.put_item_impl(req), req.table_id, || {
+            let schema = self.get_table_schema(req.table_id)?;
+            contracts::table::TableKey::from_item(&req.item, &schema.key_schema)
+        })
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -344,11 +350,15 @@ impl TablePort for TableEngine {
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.update_item_impl(req)
+        self.help_locked_row(self.update_item_impl(req), req.table_id, || {
+            Ok(req.key.clone())
+        })
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.delete_item_impl(req)
+        self.help_locked_row(self.delete_item_impl(req), req.table_id, || {
+            Ok(req.key.clone())
+        })
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {

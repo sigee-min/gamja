@@ -64,6 +64,23 @@ impl DecisionStore<'_> {
                     return Ok(DecisionReply::Record(record));
                 }
                 let existing = rows.required(r.id)?;
+                // A settled abort is the only safe point to start a new attempt.
+                // CAS the entire previous row. Old action IDs cannot vote or settle again.
+                if existing.decision == Some(Outcome::Abort)
+                    && existing.settled()
+                    && existing.reservation.digest == r.digest
+                    && existing.reservation.attempt.checked_add(1) == Some(r.attempt)
+                    && r.participants.iter().all(|p| {
+                        existing
+                            .reservation
+                            .participants
+                            .iter()
+                            .all(|old| p.action != old.action)
+                    })
+                    && rows.put(&record, Some(existing.encode()?))?
+                {
+                    return Ok(DecisionReply::Record(record));
+                }
                 if existing.reservation == *r {
                     Ok(DecisionReply::Record(existing))
                 } else {

@@ -13,7 +13,7 @@ impl DecisionRecord {
 }
 
 impl Writer<'_> {
-    fn write_id(&mut self, id: &DecisionId) -> Result<()> {
+    pub(super) fn write_id(&mut self, id: &DecisionId) -> Result<()> {
         self.buf.extend_from_slice(&id.scope);
         self.buf.extend_from_slice(&id.transaction.0);
         Ok(())
@@ -103,7 +103,7 @@ impl Writer<'_> {
 }
 
 impl Reader<'_> {
-    fn read_id(&mut self) -> Result<DecisionId> {
+    pub(super) fn read_id(&mut self) -> Result<DecisionId> {
         Ok(DecisionId {
             scope: self.take()?,
             transaction: TransactId(self.take()?),

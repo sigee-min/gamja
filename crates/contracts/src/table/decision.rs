@@ -12,6 +12,14 @@ pub struct DecisionId {
 }
 
 impl DecisionId {
+    /// The table namespace is shared by local and gateway coordinators.
+    pub fn table(transaction: TransactId) -> Self {
+        Self {
+            scope: model::ChunkId::from_bytes(b"gamja/table/2pc/v1").0,
+            transaction,
+        }
+    }
+
     pub fn key(self) -> Vec<u8> {
         [self.scope.as_slice(), &self.transaction.0].concat()
     }
@@ -71,6 +79,29 @@ pub struct DecisionRecord {
 }
 
 impl DecisionRecord {
+    pub fn acknowledge(&self, port: &dyn DecisionPort, participant: Participant) -> Result<()> {
+        let outcome = self
+            .decision
+            .ok_or_else(|| Error::outcome_unknown("missing decision"))?;
+        let reply = port.decision(&DecisionRequest::Ack {
+            reservation: self.reservation.clone(),
+            outcome,
+            participant,
+        })?;
+        match reply {
+            DecisionReply::Record(r)
+                if r.reservation == self.reservation
+                    && r.decision == self.decision
+                    && r.acknowledged.binary_search(&participant).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::outcome_unknown(
+                "unconfirmed transaction acknowledgment",
+            )),
+        }
+    }
+
     pub fn settled(&self) -> bool {
         self.decision.is_some() && self.acknowledged == self.reservation.participants
     }
@@ -84,7 +115,8 @@ pub struct DecisionCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionRequest {
-    /// Must succeed before prepare. Replays return the existing state, even after settlement.
+    /// Must succeed before prepare. Identical reservations replay the existing state.
+    /// A fresh set of action IDs may advance a fully acknowledged abort by one attempt.
     Reserve(Reservation),
     Lookup(DecisionId),
     /// Commit requires exactly the canonical participant votes. Abort carries none.
@@ -155,4 +187,121 @@ pub enum DecisionReply {
 /// An ambiguous result must retain all participant fences until an authoritative lookup.
 pub trait DecisionPort: Send + Sync {
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply>;
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub struct TestDecisions(parking_lot::Mutex<Vec<DecisionRecord>>);
+
+#[cfg(feature = "test-support")]
+impl DecisionPort for TestDecisions {
+    fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+        assert!(request.is_valid());
+        let mut rows = self.0.lock();
+        let id = match request {
+            DecisionRequest::Lookup(id) => *id,
+            DecisionRequest::Reserve(r)
+            | DecisionRequest::Decide { reservation: r, .. }
+            | DecisionRequest::Ack { reservation: r, .. } => r.id,
+            DecisionRequest::Unresolved { .. } => panic!("unexpected test scan"),
+        };
+        let row = rows.iter_mut().find(|r| r.reservation.id == id);
+        let fresh = |r: &Reservation| DecisionRecord {
+            reservation: r.clone(),
+            revision: 1,
+            decision: None,
+            acknowledged: vec![],
+        };
+        let Some(row) = row else {
+            if let DecisionRequest::Reserve(r) = request {
+                rows.push(fresh(r));
+                return Ok(DecisionReply::Record(fresh(r)));
+            }
+            return Ok(DecisionReply::Absent);
+        };
+        match request {
+            DecisionRequest::Lookup(_) => (),
+            DecisionRequest::Reserve(r) if *r == row.reservation => (),
+            DecisionRequest::Reserve(r)
+                if row.settled()
+                    && row.decision == Some(Outcome::Abort)
+                    && row.reservation.attempt + 1 == r.attempt
+                    && row.reservation.digest == r.digest =>
+            {
+                *row = fresh(r)
+            }
+            DecisionRequest::Decide {
+                reservation,
+                revision,
+                outcome,
+                ..
+            } if *reservation == row.reservation
+                && row.revision == *revision
+                && row.decision.is_none() =>
+            {
+                row.decision = Some(*outcome);
+                row.revision += 1;
+            }
+            DecisionRequest::Ack {
+                reservation,
+                outcome,
+                participant,
+            } if *reservation == row.reservation && row.decision == Some(*outcome) => {
+                if let Err(i) = row.acknowledged.binary_search(participant) {
+                    row.acknowledged.insert(i, *participant);
+                    row.revision += 1;
+                }
+            }
+            _ => return Ok(DecisionReply::Rejected),
+        }
+        Ok(DecisionReply::Record(row.clone()))
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl TestDecisions {
+    pub fn reserve(&self, action: TransactId, table: TableId, partition: PartitionId) {
+        self.reserve_group(
+            action,
+            vec![Participant {
+                action,
+                table,
+                partition,
+            }],
+        );
+    }
+    pub fn reserve_group(&self, transaction: TransactId, mut participants: Vec<Participant>) {
+        participants.sort_unstable();
+        let reservation = Reservation {
+            id: DecisionId::table(transaction),
+            digest: [9; 32],
+            attempt: 1,
+            participants,
+        };
+        assert!(matches!(
+            self.decision(&DecisionRequest::Reserve(reservation)),
+            Ok(DecisionReply::Record(_))
+        ));
+    }
+    pub fn finish(&self, transaction: TransactId, outcome: Outcome) {
+        let Ok(DecisionReply::Record(r)) =
+            self.decision(&DecisionRequest::Lookup(DecisionId::table(transaction)))
+        else {
+            panic!("missing test reservation")
+        };
+        let votes = if outcome == Outcome::Commit {
+            r.reservation.participants.clone()
+        } else {
+            vec![]
+        };
+        assert!(matches!(
+            self.decision(&DecisionRequest::Decide {
+                reservation: r.reservation,
+                revision: r.revision,
+                outcome,
+                votes
+            }),
+            Ok(DecisionReply::Record(_))
+        ));
+    }
 }

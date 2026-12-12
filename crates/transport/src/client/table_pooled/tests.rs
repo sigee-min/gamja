@@ -724,6 +724,7 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
 
     // 1. commit_transact & abort_transact route to PartitionId(2) on Agent B (never primary A).
     cli.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([9; 16])),
         tx_id: TransactId([9; 16]),
         partition_id: PartitionId(2),
         action: TransactWriteAction::Delete {
@@ -738,11 +739,13 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
     // Evict directory to verify table_id-addressed commit/abort refreshes and routes deterministically.
     cli.invalidate_directory(tid);
     cli.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([9; 16])),
         table_id: tid,
         tx_id: TransactId([9; 16]),
         partition_id: PartitionId(2),
     })?;
     cli.abort_transact(&AbortTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([10; 16])),
         table_id: tid,
         tx_id: TransactId([10; 16]),
         partition_id: PartitionId(2),

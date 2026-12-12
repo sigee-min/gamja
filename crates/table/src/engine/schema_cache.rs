@@ -1018,7 +1018,11 @@ mod tests {
         })?;
         let tx_id = TransactId([tx_seed; 16]);
         let partition_id = PartitionId(1);
+        let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+        engine.attach_decisions(decisions.clone())?;
+        decisions.reserve(tx_id, tid, partition_id);
         engine.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_id),
             tx_id,
             partition_id,
             action: TransactWriteAction::Put {
@@ -1027,7 +1031,9 @@ mod tests {
                 condition: None,
             },
         })?;
+        decisions.finish(tx_id, contracts::table::decision::Outcome::Commit);
         engine.commit_transact(&CommitTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_id),
             table_id: tid,
             tx_id,
             partition_id,
@@ -1118,8 +1124,12 @@ mod tests {
             }),
             Err(Error::NotFound)
         ));
+        let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+        engine.attach_decisions(decisions.clone())?;
+        decisions.reserve(TransactId([9; 16]), tid, PartitionId(1));
         assert!(matches!(
             engine.prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(TransactId([9u8; 16])),
                 tx_id: TransactId([9u8; 16]),
                 partition_id: PartitionId(1),
                 action: TransactWriteAction::Put {

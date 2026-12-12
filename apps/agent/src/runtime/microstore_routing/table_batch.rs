@@ -7,7 +7,7 @@
 
 use super::table::MicroStoreTableRouter;
 use crate::table_runtime::TableRuntime;
-use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
+use contracts::table::decision::*;
 use contracts::table::*;
 use model::{Error, Result};
 use std::{
@@ -183,5 +183,83 @@ impl MicroStoreTableRouter {
     pub(super) fn abort_transact_sharded(&self, req: &AbortTransactReq) -> Result<()> {
         req.validate()?;
         self.table_port_for_table(req.table_id)?.abort_transact(req)
+    }
+}
+
+// Engines live in the router cache. Keep only a weak edge back to that cache
+// so dropping the last router releases the stores and their worker handles.
+struct ParticipantAuthority {
+    template: MicroStoreTableRouter,
+    engines: std::sync::Weak<parking_lot::Mutex<std::collections::HashMap<u32, Arc<TableRuntime>>>>,
+}
+
+impl DecisionPort for ParticipantAuthority {
+    fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+        let mut router = self.template.clone();
+        router.engines = self
+            .engines
+            .upgrade()
+            .ok_or_else(|| Error::outcome_unknown("table router stopped"))?;
+        MicroStoreTx2pcResolver(&router).decision(request)
+    }
+}
+
+impl MicroStoreTableRouter {
+    pub(super) fn participant_authority(&self) -> Arc<dyn DecisionPort> {
+        let mut template = self.with_fences(&[]);
+        let engines = Arc::downgrade(&template.engines);
+        template.engines = Arc::default();
+        Arc::new(ParticipantAuthority { template, engines })
+    }
+
+    /// Continue even across empty buckets and revisit failed deliveries on the
+    /// next pass. An undecided attempt needs an expired participant to fence it.
+    pub(super) fn recover_decisions(&self, cursor: &mut DecisionCursor) -> Result<usize> {
+        let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
+        match self.get_table_schema_by_name(&name) {
+            Err(Error::NotFound) => return Ok(0),
+            other => {
+                other?;
+            }
+        }
+        let authority = MicroStoreTx2pcResolver(self);
+        let DecisionReply::Page { records, next } =
+            authority.decision(&DecisionRequest::Unresolved {
+                cursor: *cursor,
+                limit: MAX_DECISION_PAGE,
+            })?
+        else {
+            return Err(Error::outcome_unknown("missing decision page"));
+        };
+        *cursor = next.unwrap_or_default();
+        let mut count = 0;
+        for r in records {
+            let Some(outcome) = r.decision else { continue };
+            for p in &r.reservation.participants {
+                if r.acknowledged.binary_search(p).is_ok() {
+                    continue;
+                }
+                let decision_id = r.reservation.id;
+                let result = match outcome {
+                    Outcome::Commit => self.commit_transact(&CommitTransactReq {
+                        decision_id,
+                        table_id: p.table,
+                        tx_id: p.action,
+                        partition_id: p.partition,
+                    }),
+                    Outcome::Abort => self.abort_transact(&AbortTransactReq {
+                        decision_id,
+                        table_id: p.table,
+                        tx_id: p.action,
+                        partition_id: p.partition,
+                    }),
+                };
+                if result.is_ok() {
+                    r.acknowledge(&authority, *p)?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 }

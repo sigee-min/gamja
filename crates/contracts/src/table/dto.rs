@@ -354,6 +354,7 @@ pub struct TransactWriteResp {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrepareTransactReq {
+    pub decision_id: super::decision::DecisionId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
     pub action: TransactWriteAction,
@@ -365,6 +366,7 @@ impl PrepareTransactReq {
     }
 
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
+        self.decision_id.transaction.validate()?;
         self.tx_id.validate()?;
         self.partition_id.validate()?;
         self.action.validate_with_limit(max_item_bytes)
@@ -378,6 +380,7 @@ pub struct PrepareTransactResp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitTransactReq {
+    pub decision_id: super::decision::DecisionId,
     pub table_id: TableId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
@@ -385,6 +388,7 @@ pub struct CommitTransactReq {
 
 impl CommitTransactReq {
     pub fn validate(&self) -> Result<()> {
+        self.decision_id.transaction.validate()?;
         self.table_id.validate()?;
         self.tx_id.validate()?;
         self.partition_id.validate()
@@ -393,6 +397,7 @@ impl CommitTransactReq {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortTransactReq {
+    pub decision_id: super::decision::DecisionId,
     pub table_id: TableId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
@@ -400,6 +405,7 @@ pub struct AbortTransactReq {
 
 impl AbortTransactReq {
     pub fn validate(&self) -> Result<()> {
+        self.decision_id.transaction.validate()?;
         self.table_id.validate()?;
         self.tx_id.validate()?;
         self.partition_id.validate()

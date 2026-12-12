@@ -56,6 +56,7 @@ impl SlabPort for InlineOnly {
 /// Routes requests to four independent volume images, with Lambda tables on
 /// distinct shards. The table engines perform all actual writes and locking.
 pub(super) struct ShardedTables {
+    decisions: Arc<contracts::table::decision::TestDecisions>,
     shards: [TableEngine; SHARD_COUNT],
     /// Rows returned by queries on the alias table, to prove indexed reads stay bounded.
     alias_rows_read: AtomicUsize,
@@ -70,6 +71,7 @@ pub(super) struct ShardedTables {
 impl ShardedTables {
     pub(super) fn open(dir: &Path) -> Arc<Self> {
         let branch_frame_format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+        let decisions = Arc::new(contracts::table::decision::TestDecisions::default());
         let shards = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -77,13 +79,16 @@ impl ShardedTables {
             } else {
                 Group::create_image(path, 32 << 20).unwrap()
             };
-            TableEngine::new(
+            let engine = TableEngine::new(
                 Arc::new(Store::new(group, Limits::default()).unwrap()),
                 Arc::new(InlineOnly),
                 branch_frame_format.clone(),
-            )
+            );
+            engine.attach_decisions(decisions.clone()).unwrap();
+            engine
         });
         let tables = Arc::new(Self {
+            decisions,
             shards,
             alias_rows_read: AtomicUsize::new(0),
             next_transaction_gate: parking_lot::Mutex::new(None),
@@ -207,18 +212,34 @@ impl TablePort for ShardedTables {
         let mut id = [0; 16];
         getrandom::fill(&mut id).unwrap();
         let tx_id = TransactId(id);
+        self.decisions.reserve_group(
+            tx_id,
+            req.items
+                .iter()
+                .enumerate()
+                .map(|(i, a)| contracts::table::decision::Participant {
+                    table: a.table_id(),
+                    partition: PartitionId(i as u64 + 1),
+                    action: tx_id,
+                })
+                .collect(),
+        );
         let mut prepared = Vec::new();
         for (index, action) in req.items.iter().enumerate() {
             let table_id = action.table_id();
             let engine = self.engine(table_id);
             let partition_id = PartitionId(index as u64 + 1);
             if let Err(error) = engine.prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                 tx_id,
                 partition_id,
                 action: action.clone(),
             }) {
+                self.decisions
+                    .finish(tx_id, contracts::table::decision::Outcome::Abort);
                 for (table_id, partition_id) in prepared {
                     self.engine(table_id).abort_transact(&AbortTransactReq {
+                        decision_id: contracts::table::decision::DecisionId::table(tx_id),
                         tx_id,
                         table_id,
                         partition_id,
@@ -228,8 +249,11 @@ impl TablePort for ShardedTables {
             }
             prepared.push((table_id, partition_id));
         }
+        self.decisions
+            .finish(tx_id, contracts::table::decision::Outcome::Commit);
         for (table_id, partition_id) in prepared {
             self.engine(table_id).commit_transact(&CommitTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                 tx_id,
                 table_id,
                 partition_id,
@@ -305,8 +329,12 @@ async fn publish_update_tag_delete_leave_no_versions_or_blobs_on_four_shards() {
     let engine = tables.engine(FUNCTIONS_TABLE);
     let tx_id = TransactId([1; 16]);
     let partition_id = PartitionId(1);
+    tables
+        .decisions
+        .reserve(tx_id, FUNCTIONS_TABLE, partition_id);
     engine
         .prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_id),
             tx_id,
             partition_id,
             action: TransactWriteAction::ConditionCheck {
@@ -335,8 +363,12 @@ async fn publish_update_tag_delete_leave_no_versions_or_blobs_on_four_shards() {
     locked_update["RevisionId"] = revision.clone();
     request(&api, Method::PUT, &code, locked_update, 412).await;
     assert_eq!(objects.len(), 1);
+    tables
+        .decisions
+        .finish(tx_id, contracts::table::decision::Outcome::Abort);
     engine
         .abort_transact(&AbortTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_id),
             tx_id,
             table_id: FUNCTIONS_TABLE,
             partition_id,

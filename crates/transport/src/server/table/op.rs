@@ -84,7 +84,7 @@ enum BatchTxOp {
     BatchGet(BatchGetReq),
     BatchWrite(BatchWriteReq),
     TransactWrite(TransactWriteReq),
-    PrepareTransact(PrepareTransactReq),
+    PrepareTransact(Box<PrepareTransactReq>),
     CommitTransact(CommitTransactReq),
     AbortTransact(AbortTransactReq),
 }
@@ -541,7 +541,9 @@ pub(super) fn exec_rpc_request(
         TableRpcRequest::BatchGet(r) => ctx.batch_tx(BatchTxOp::BatchGet(r)),
         TableRpcRequest::BatchWrite(r) => ctx.batch_tx(BatchTxOp::BatchWrite(r)),
         TableRpcRequest::TransactWrite(r) => ctx.batch_tx(BatchTxOp::TransactWrite(r)),
-        TableRpcRequest::PrepareTransact(r) => ctx.batch_tx(BatchTxOp::PrepareTransact(r)),
+        TableRpcRequest::PrepareTransact(r) => {
+            ctx.batch_tx(BatchTxOp::PrepareTransact(Box::new(r)))
+        }
         TableRpcRequest::CommitTransact(r) => ctx.batch_tx(BatchTxOp::CommitTransact(r)),
         TableRpcRequest::AbortTransact(r) => ctx.batch_tx(BatchTxOp::AbortTransact(r)),
         TableRpcRequest::VectorQuery(r) => ctx.vector_cdc(VectorCdcOp::VectorQuery(r)),
