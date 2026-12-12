@@ -2161,6 +2161,7 @@ dependencies = [
 name = "gamja-gw-kvstore"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "auth",
  "base64 0.22.1",
  "bytes",

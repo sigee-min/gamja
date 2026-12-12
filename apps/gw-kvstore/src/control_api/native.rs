@@ -15,7 +15,9 @@ use gateway_kit::{
 };
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
-use kvstore::{CreateClusterInput, KvstoreClusterRecord, ModifyClusterInput, validate_cluster_id};
+use kvstore::{
+    ClusterPage, CreateClusterInput, KvstoreClusterRecord, ModifyClusterInput, validate_cluster_id,
+};
 use model::ErrorKind;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -210,6 +212,24 @@ async fn handle_create(
     }
 }
 
+/// Encode a native list page directly from the store records, moving each tag map.
+pub fn list_response(region: &str, page: ClusterPage, req_id: &str) -> Response<Full<Bytes>> {
+    #[derive(Serialize)]
+    struct NativeClusterPage {
+        clusters: Vec<NativeClusterView>,
+        next_token: Option<String>,
+    }
+    let view = NativeClusterPage {
+        clusters: page
+            .records
+            .into_iter()
+            .map(|record| NativeClusterView::from_record(region, record))
+            .collect(),
+        next_token: page.next_token,
+    };
+    json_ok(StatusCode::OK, &view, req_id)
+}
+
 async fn handle_list(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
@@ -247,18 +267,7 @@ async fn handle_list(
         })
         .await
     {
-        Ok((Ok(page), _cp_permit)) => {
-            let clusters: Vec<NativeClusterView> = page
-                .records
-                .into_iter()
-                .map(|r| NativeClusterView::from_record(&app.region, r))
-                .collect();
-            json_ok(
-                StatusCode::OK,
-                &json!({ "clusters": clusters, "next_token": page.next_token }),
-                req.req_id,
-            )
-        }
+        Ok((Ok(page), _cp_permit)) => list_response(&app.region, page, req.req_id),
         Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
