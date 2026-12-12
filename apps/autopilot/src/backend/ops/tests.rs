@@ -1,9 +1,8 @@
 //! Unit tests for Tier-1/Tier-2 OCP command handlers, maintenance guards, and promote resolution.
-#![allow(clippy::disallowed_types)]
 
 use super::{
     ActionCommand, CommandContext, ControllerOpsPort, dispatch_command,
-    promote::{find_maintenance_conflict, parse_erasure_policy, resolve_promote_term_request},
+    promote::{find_maintenance_conflict, resolve_promote_term_request},
     tier1_commands::dispatch_tier1_action,
     tier2_commands::dispatch_tier2_action,
 };
@@ -22,7 +21,8 @@ use contracts::{
         AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaGroupId, ReplicaId, ReplicaRole,
     },
 };
-use std::{collections::BTreeMap, sync::Mutex};
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 
 struct FakeControllerOps {
     snapshot: Result<ClusterSnapshot, String>,
@@ -53,15 +53,15 @@ impl FakeControllerOps {
     }
 
     fn ops(&self) -> Vec<AdminOpRequest> {
-        self.recorded_ops.lock().unwrap().clone()
+        self.recorded_ops.lock().clone()
     }
 
     fn policies(&self) -> Vec<PlacementPolicyRecord> {
-        self.recorded_policies.lock().unwrap().clone()
+        self.recorded_policies.lock().clone()
     }
 
     fn shield_calls(&self) -> Vec<String> {
-        self.shield_calls.lock().unwrap().clone()
+        self.shield_calls.lock().clone()
     }
 }
 
@@ -71,7 +71,7 @@ impl ControllerOpsPort for FakeControllerOps {
     }
 
     fn admin_execute(&self, req: &AdminOpRequest) -> Result<AdminOpReply, String> {
-        self.recorded_ops.lock().unwrap().push(req.clone());
+        self.recorded_ops.lock().push(req.clone());
         self.admin_reply.clone()
     }
 
@@ -82,7 +82,7 @@ impl ControllerOpsPort for FakeControllerOps {
         if let Some(err) = &self.policy_error {
             return Err(err.clone());
         }
-        self.recorded_policies.lock().unwrap().push(record.clone());
+        self.recorded_policies.lock().push(record.clone());
         Ok(record.clone())
     }
 
@@ -91,10 +91,7 @@ impl ControllerOpsPort for FakeControllerOps {
         action: &Tier1Action,
         _exec_ctx: &ExecutionContext,
     ) -> Result<serde_json::Value, String> {
-        self.shield_calls
-            .lock()
-            .unwrap()
-            .push(action.name().to_owned());
+        self.shield_calls.lock().push(action.name().to_owned());
         Ok(serde_json::json!({ "sealed": true, "via": "port" }))
     }
 
@@ -103,10 +100,7 @@ impl ControllerOpsPort for FakeControllerOps {
         action: &Tier1Action,
         _exec_ctx: &ExecutionContext,
     ) -> Result<serde_json::Value, String> {
-        self.shield_calls
-            .lock()
-            .unwrap()
-            .push(action.name().to_owned());
+        self.shield_calls.lock().push(action.name().to_owned());
         Ok(serde_json::json!({ "quarantined": true, "via": "port" }))
     }
 
@@ -115,10 +109,7 @@ impl ControllerOpsPort for FakeControllerOps {
         action: &Tier2Action,
         _exec_ctx: &ExecutionContext,
     ) -> Result<serde_json::Value, String> {
-        self.shield_calls
-            .lock()
-            .unwrap()
-            .push(action.name().to_owned());
+        self.shield_calls.lock().push(action.name().to_owned());
         Ok(serde_json::json!({ "restored": true, "via": "port" }))
     }
 }
@@ -525,7 +516,7 @@ fn tier2_commands_connected_failure_and_standalone_paths() {
 }
 
 #[test]
-fn promote_resolution_failure_paths_and_erasure_parsing() {
+fn promote_resolution_failure_paths() {
     let (snap, gid) = sample_snapshot(Vec::new());
 
     let err_group =
@@ -542,21 +533,156 @@ fn promote_resolution_failure_paths_and_erasure_parsing() {
     assert_eq!(node_id, "node-2");
     assert_eq!(req.peers.len(), 1);
     assert_eq!(req.peers[0].node, "node-1");
+}
 
-    assert_eq!(parse_erasure_policy("auto"), ErasurePolicy::Auto);
-    assert_eq!(
-        parse_erasure_policy("RS_2_1"),
-        ErasurePolicy::Manual(ErasureScheme::RS_2_1)
+#[test]
+fn malformed_erasure_policy_never_reaches_controller() {
+    let (snap, _) = sample_snapshot(Vec::new());
+    let mut ctrl = FakeControllerOps::ok(snap);
+    let exec = system_native();
+    ctrl.snapshot = Err("unexpected snapshot read".into());
+    for policy in ["unknown", "unspecified", "", "  ", "rs(4,3)", "auto!"] {
+        let action = Tier2Action::ChangeErasurePolicy {
+            target: "default".into(),
+            policy: policy.into(),
+            reason: "test".into(),
+        };
+        let err = dispatch_tier2_action(&action, &CommandContext::new(&ctrl, &exec)).unwrap_err();
+        assert!(err.contains("erasure policy"), "{err}");
+        assert!(ctrl.policies().is_empty());
+    }
+}
+
+#[test]
+fn supported_erasure_spellings_dispatch_typed_policies() {
+    let (snap, _) = sample_snapshot(Vec::new());
+    let ctrl = FakeControllerOps::ok(snap);
+    let exec = system_native();
+    let ctx = CommandContext::new(&ctrl, &exec);
+    for (spellings, expected) in [
+        (["auto", " AUTO "], ErasurePolicy::Auto),
+        (
+            ["RS_2_1", "rs(2,1)"],
+            ErasurePolicy::Manual(ErasureScheme::RS_2_1),
+        ),
+        (
+            ["rs_4_2", "rs(4,2)"],
+            ErasurePolicy::Manual(ErasureScheme::RS_4_2),
+        ),
+        (
+            ["rs_8_2", "rs(8,2)"],
+            ErasurePolicy::Manual(ErasureScheme::RS_8_2),
+        ),
+        (
+            ["lrc_12_2_2", "lrc(12,2,2)"],
+            ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2),
+        ),
+    ] {
+        for policy in spellings {
+            dispatch_tier2_action(
+                &Tier2Action::ChangeErasurePolicy {
+                    target: "default".into(),
+                    policy: policy.into(),
+                    reason: "test".into(),
+                },
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(ctrl.policies().last().unwrap().erasure_policy, expected);
+        }
+    }
+    assert_eq!(ctrl.policies().len(), 10);
+}
+
+fn assert_no_promotion(snap: ClusterSnapshot, target: &str) {
+    let ctrl = FakeControllerOps::ok(snap);
+    let exec = system_native();
+    let ctx = CommandContext::new(&ctrl, &exec);
+    let tier1 = dispatch_tier1_action(
+        &Tier1Action::PromoteHealthyStandby {
+            group_id: "cluster".into(),
+            standby_replica_id: target.into(),
+        },
+        &ctx,
     );
-    assert_eq!(
-        parse_erasure_policy("rs(8,2)"),
-        ErasurePolicy::Manual(ErasureScheme::RS_8_2)
+    let tier2 = dispatch_tier2_action(
+        &Tier2Action::ForceFailover {
+            group_id: "cluster".into(),
+            target_replica_id: target.into(),
+            reason: "test".into(),
+        },
+        &ctx,
     );
-    assert_eq!(
-        parse_erasure_policy("lrc(12,2,2)"),
-        ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2)
+    assert!(ctrl.ops().is_empty(), "dispatched promotion for {target}");
+    assert!(tier1.is_err() && tier2.is_err());
+}
+
+#[test]
+fn both_tiers_reject_ineligible_promotion_targets() {
+    let (mut snap, gid) = sample_snapshot(Vec::new());
+    let foreign = sample_agent(
+        "foreign",
+        3,
+        gid,
+        ReplicaRole::Follower,
+        NodeState::Active,
+        vec![],
     );
-    assert_eq!(parse_erasure_policy("unknown"), ErasurePolicy::Auto);
+    let foreign_id = foreign.replica_id.to_hex();
+    snap.agents.push(foreign);
+    for hint in ["foreign", &foreign_id, "node-1", "missing"] {
+        assert_no_promotion(snap.clone(), hint);
+    }
+    for state in [NodeState::Cordoned, NodeState::Degraded, NodeState::Fenced] {
+        snap.agents[1].node_state = state;
+        for hint in ["node-2", "standby-auto"] {
+            assert_no_promotion(snap.clone(), hint);
+        }
+    }
+    snap.agents[1].node_state = NodeState::Active;
+    snap.agents[1].role = ReplicaRole::Standalone;
+    assert_no_promotion(snap.clone(), "healthy-replica");
+    // The group leader remains ineligible even with stale follower telemetry.
+    snap.agents[0].role = ReplicaRole::Follower;
+    snap.replica_groups[0].members.truncate(1);
+    assert_no_promotion(snap.clone(), "node-1");
+    assert_no_promotion(snap, "standby-auto");
+}
+
+#[test]
+fn promotion_index_visits_each_agent_once_and_preserves_group_order() {
+    let (mut snap, gid) = sample_snapshot(Vec::new());
+    for id in 3..=100 {
+        snap.agents.push(sample_agent(
+            &format!("node-{id}"),
+            id,
+            gid,
+            ReplicaRole::Follower,
+            NodeState::Active,
+            vec![],
+        ));
+    }
+    let group = &mut snap.replica_groups[0];
+    group.members.insert(1, snap.agents[99].replica_id);
+    let mut visits = 0;
+    let members = super::promote::group_agents(group, snap.agents.iter().inspect(|_| visits += 1));
+    assert_eq!(visits, snap.agents.len());
+    assert_eq!(members.len(), 3);
+    let (node, req) =
+        resolve_promote_term_request(&snap, "cluster", "standby-auto", false).unwrap();
+    assert_eq!(node, "node-100");
+    assert_eq!(req.peers.len(), 2);
+}
+
+#[test]
+fn both_tiers_resolve_active_follower_by_replica_id() {
+    let (snap, _) = sample_snapshot(Vec::new());
+    let target = snap.agents[1].replica_id.to_hex();
+    for force in [true, false] {
+        let (node, req) = resolve_promote_term_request(&snap, "cluster", &target, force).unwrap();
+        assert_eq!(node, "node-2");
+        assert_eq!(req.force_subquorum, force);
+    }
 }
 
 #[test]
