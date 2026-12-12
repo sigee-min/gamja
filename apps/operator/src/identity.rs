@@ -105,7 +105,69 @@ impl std::error::Error for IdentityError {}
 
 struct CachedEntry {
     provider: Arc<CachingProvider>,
-    last_used_secs: u64,
+    touch: Touch,
+}
+
+// Break ties between accesses in the same second, including a touch at capacity.
+type Touch = (u64, u64);
+
+#[derive(Default)]
+struct ProviderCache {
+    namespaces: BTreeMap<Arc<str>, BTreeMap<Arc<str>, CachedEntry>>,
+    idle: BTreeMap<Touch, (Arc<str>, Arc<str>)>,
+    sequence: u64,
+}
+
+impl ProviderCache {
+    fn touch(&mut self, now: u64) -> Touch {
+        self.sequence = self.sequence.wrapping_add(1);
+        (now, self.sequence)
+    }
+
+    fn get(&mut self, ns: &str, role: &str, now: u64) -> Option<Arc<CachingProvider>> {
+        let touch = self.touch(now);
+        let entry = self.namespaces.get_mut(ns)?.get_mut(role)?;
+        let key = self.idle.remove(&entry.touch)?;
+        self.idle.insert(touch, key);
+        entry.touch = touch;
+        Some(entry.provider.clone())
+    }
+
+    fn insert(&mut self, ns: &str, role: &str, now: u64, provider: Arc<CachingProvider>) {
+        if self.idle.len() >= MAX_CACHED_PROVIDERS {
+            self.remove_oldest();
+        }
+        let touch = self.touch(now);
+        let key = (Arc::<str>::from(ns), Arc::<str>::from(role));
+        self.namespaces
+            .entry(key.0.clone())
+            .or_default()
+            .insert(key.1.clone(), CachedEntry { provider, touch });
+        self.idle.insert(touch, key);
+    }
+
+    fn remove_oldest(&mut self) {
+        if let Some((_, (ns, role))) = self.idle.pop_first()
+            && let Some(roles) = self.namespaces.get_mut(&ns)
+        {
+            roles.remove(&role);
+            if roles.is_empty() {
+                self.namespaces.remove(&ns);
+            }
+        }
+    }
+
+    fn evict_idle(&mut self, now: u64) -> usize {
+        let before = self.idle.len();
+        while self
+            .idle
+            .first_key_value()
+            .is_some_and(|(&(last, _), _)| now.saturating_sub(last) >= IDLE_EVICTION_SECS)
+        {
+            self.remove_oldest();
+        }
+        before - self.idle.len()
+    }
 }
 
 /// Per-namespace credential factory and bounded 1-hour idle-evicting cache.
@@ -115,7 +177,7 @@ pub struct NamespaceCredentials {
     gamja_endpoint: String,
     sts_audience: String,
     clock: Arc<dyn Clock>,
-    cache: Mutex<BTreeMap<(String, String), CachedEntry>>,
+    cache: Mutex<ProviderCache>,
 }
 
 impl NamespaceCredentials {
@@ -147,7 +209,7 @@ impl NamespaceCredentials {
             gamja_endpoint: gamja_endpoint.into(),
             sts_audience: sts_audience.into(),
             clock,
-            cache: Mutex::new(BTreeMap::new()),
+            cache: Mutex::default(),
         }
     }
 
@@ -166,14 +228,11 @@ impl NamespaceCredentials {
             return Err(IdentityError::InvalidConfig("role_arn must not be empty"));
         }
 
-        let now = self.clock.now_secs();
-        let key = (ns.to_owned(), role_arn.to_owned());
         let mut cache = self.cache.lock();
-        evict_idle_locked(&mut cache, now);
-
-        if let Some(entry) = cache.get_mut(&key) {
-            entry.last_used_secs = now;
-            return Ok(entry.provider.clone());
+        let now = self.clock.now_secs();
+        cache.evict_idle(now);
+        if let Some(provider) = cache.get(ns, role_arn, now) {
+            return Ok(provider);
         }
 
         let callback = build_token_callback(
@@ -202,21 +261,7 @@ impl NamespaceCredentials {
             self.clock.clone(),
         ));
 
-        if cache.len() >= MAX_CACHED_PROVIDERS
-            && let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used_secs)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
-        }
-        cache.insert(
-            key,
-            CachedEntry {
-                provider: provider.clone(),
-                last_used_secs: now,
-            },
-        );
+        cache.insert(ns, role_arn, now, provider.clone());
         Ok(provider)
     }
 
@@ -236,21 +281,13 @@ impl NamespaceCredentials {
 
     /// Evict cached providers that have been idle for at least [`IDLE_EVICTION_SECS`] (1 hour).
     pub fn evict_idle(&self) -> usize {
-        let now = self.clock.now_secs();
-        let mut cache = self.cache.lock();
-        evict_idle_locked(&mut cache, now)
+        self.cache.lock().evict_idle(self.clock.now_secs())
     }
 
     /// Current number of cached `(namespace, role_arn)` providers.
     pub fn cached_len(&self) -> usize {
-        self.cache.lock().len()
+        self.cache.lock().idle.len()
     }
-}
-
-fn evict_idle_locked(cache: &mut BTreeMap<(String, String), CachedEntry>, now_secs: u64) -> usize {
-    let before = cache.len();
-    cache.retain(|_, entry| now_secs.saturating_sub(entry.last_used_secs) < IDLE_EVICTION_SECS);
-    before.saturating_sub(cache.len())
 }
 
 fn build_token_callback(kube_client: Client, namespace: String, audience: String) -> TokenCallback {

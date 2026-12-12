@@ -1129,3 +1129,43 @@ fn scrape_escapes_counter_and_cumulative_histogram_labels() {
         assert!(text.lines().any(|actual| actual == line), "{line}");
     }
 }
+
+#[tokio::test]
+async fn identity_cache_refreshes_ties_and_expires_at_one_hour() -> Result<()> {
+    let (service, _handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let clock = FakeClock::new_ms(0);
+    let cache = NamespaceCredentials::with_clock(
+        Client::new(service, "gamja-system"),
+        HttpClient::new(HttpClientConfig::default())?,
+        "http://127.0.0.1:8080",
+        "gamja-sts",
+        clock.clone(),
+    );
+    let get = |ns: &str| {
+        cache
+            .for_namespace(ns, "arn:gamja:iam::acme:role/Stack")
+            .expect("provider")
+    };
+    let first = get("first");
+    let second = get("second");
+    for idx in 2..1024 {
+        get(&format!("tenant-{idx}"));
+    }
+    for _ in 0..1024 {
+        assert!(Arc::ptr_eq(&first, &get("first")));
+    }
+    get("overflow");
+    assert_eq!(cache.cached_len(), 1024);
+    assert!(Arc::ptr_eq(&first, &get("first")));
+    assert!(!Arc::ptr_eq(&second, &get("second")));
+    clock.advance_secs(3599);
+    assert!(Arc::ptr_eq(&first, &get("first")));
+    clock.advance_secs(1);
+    assert_eq!(cache.evict_idle(), 1023);
+    clock.advance_secs(3598);
+    assert_eq!(cache.evict_idle(), 0);
+    clock.advance_secs(1);
+    assert!(!Arc::ptr_eq(&first, &get("first")));
+    assert_eq!(cache.cached_len(), 1);
+    Ok(())
+}
