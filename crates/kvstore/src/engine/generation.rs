@@ -15,6 +15,14 @@ use std::collections::{BTreeMap, HashSet};
 
 const HIGH: &str = "high";
 
+/// Recognize a complete permanent fence, excluding pre-adoption roots in the same slot.
+pub fn is_generation_watermark(item: &Item) -> bool {
+    item.len() == 3
+        && matches!(item.get(ATTR_PK), Some(AttributeValue::S(_)))
+        && matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == WATERMARK_SK)
+        && matches!(schema::get_u64_attr(item, HIGH), Ok(Some(_)))
+}
+
 pub(super) struct Publication {
     pub version: u64,
     mark: Option<TransactWriteAction>,

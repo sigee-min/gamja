@@ -28,7 +28,7 @@ use kvstore::{
     Keyspace, RespDecoder, RespValue, RespVersion, encode_frame,
     engine::{
         KEYSPACE_STRIPES,
-        schema::{data_pk, stripe_pk},
+        schema::{data_pk, is_generation_watermark, stripe_pk},
     },
 };
 use model::{encoding::uri_encode, fs::atomic_write, time::format_amz_date};
@@ -412,8 +412,7 @@ impl LiveKvStoreStack {
         (pt, tid)
     }
 
-    /// Count total index + data rows across all 16 keyspace stripes and specified keys
-    /// for `(namespace, cluster, db)`.
+    /// Count residual index and data rows and verify each deleted key retains its fence.
     pub fn count_keyspace_rows(
         &self,
         namespace: &str,
@@ -427,14 +426,13 @@ impl LiveKvStoreStack {
             cluster: cluster.to_owned(),
             db,
         };
-        let mut pks: Vec<String> = (0..KEYSPACE_STRIPES)
-            .map(|stripe| stripe_pk(&ks, stripe).unwrap())
-            .collect();
-        for key in keys {
-            pks.push(data_pk(&ks, key.as_bytes()).unwrap());
-        }
+        let stripes = (0..KEYSPACE_STRIPES).map(|stripe| (stripe_pk(&ks, stripe).unwrap(), false));
+        let data = keys
+            .iter()
+            .map(|key| (data_pk(&ks, key.as_bytes()).unwrap(), true));
         let mut total = 0usize;
-        for pk in pks {
+        for (pk, is_data) in stripes.chain(data) {
+            let mut fences = 0;
             let mut cursor = None;
             loop {
                 let resp = pt
@@ -459,12 +457,23 @@ impl LiveKvStoreStack {
                         exclusive_start_key: cursor,
                     })
                     .unwrap();
-                total += resp.items.len();
+                for item in &resp.items {
+                    if is_data && is_generation_watermark(item) {
+                        fences += 1;
+                    } else {
+                        total += 1;
+                    }
+                }
                 cursor = resp.last_evaluated_key;
                 if cursor.is_none() {
                     break;
                 }
             }
+            assert_eq!(
+                fences,
+                usize::from(is_data),
+                "unexpected fence count for {pk}"
+            );
         }
         total
     }

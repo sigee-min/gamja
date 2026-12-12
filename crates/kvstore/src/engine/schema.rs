@@ -39,6 +39,8 @@ pub const ATTR_SK: &str = "sk";
 
 /// Metadata root sort key.
 pub const META_SK: &str = "R";
+pub use super::generation::is_generation_watermark;
+
 /// Permanent generation fence occupies the original root slot.
 pub const WATERMARK_SK: &str = "M";
 
