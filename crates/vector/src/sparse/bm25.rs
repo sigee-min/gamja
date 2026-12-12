@@ -2,8 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use model::IntHashMap;
-
 use crate::{Error, Result};
 
 /// Fixed maximum posting count per Block-Max WAND block.
@@ -114,47 +112,36 @@ impl PostingBlock {
         self.doc_ids.is_empty()
     }
 
-    /// Recomputes `max_doc_id`, `max_tf`, `min_doc_len`, and `block_max_score` over this block.
-    pub(crate) fn refresh_metadata(
-        &mut self,
-        doc_lens: &IntHashMap<u64, u32>,
-        avg_dl: f32,
-        params: Bm25Params,
-    ) {
-        if self.doc_ids.is_empty() {
-            self.max_doc_id = 0;
-            self.block_max_score = 0.0;
-            self.built_avg_dl = 0.0;
-            self.max_tf = 0.0;
-            self.min_doc_len = u32::MAX;
-            return;
-        }
-        self.max_doc_id = self.doc_ids[self.doc_ids.len() - 1];
-        let mut max_tf = 0.0f32;
-        let mut min_dl = u32::MAX;
-        let mut max_bm25 = 0.0f32;
-        for (&doc_id, &w) in self.doc_ids.iter().zip(self.weights.iter()) {
-            max_tf = max_tf.max(w);
-            let dl = doc_lens.get(&doc_id).copied().unwrap_or(1);
-            min_dl = min_dl.min(dl);
-            max_bm25 = max_bm25.max(bm25_tf(w, dl as f32, avg_dl, params));
-        }
+    fn set_bounds(&mut self, max_tf: f32, min_dl: u32, avg_dl: f32, params: Bm25Params) {
+        self.max_doc_id = self.doc_ids[self.len() - 1];
         self.max_tf = max_tf;
         self.min_doc_len = min_dl;
         self.built_avg_dl = avg_dl;
-        self.block_max_score = max_bm25;
+        self.block_max_score = bm25_tf(max_tf, min_dl as f32, avg_dl, params);
     }
 
-    /// Returns a guaranteed upper bound on `bm25_tf` for all documents in this block
-    /// under `current_avg_dl`.
+    // Collect extrema before publishing edits so a failed read leaves the list intact.
+    fn extrema_except<E>(
+        &self,
+        excluded: u64,
+        lookup: &mut impl FnMut(u64) -> std::result::Result<u32, E>,
+    ) -> std::result::Result<(f32, u32), E> {
+        let mut max_tf = 0.0_f32;
+        let mut min_dl = u32::MAX;
+        for (&id, &tf) in self.doc_ids.iter().zip(&self.weights) {
+            if id != excluded {
+                max_tf = max_tf.max(tf);
+                min_dl = min_dl.min(lookup(id)?.max(1));
+            }
+        }
+        Ok((max_tf, min_dl))
+    }
+
+    /// The frame stores no scoring parameters, so even with an unchanged
+    /// average its cached score may have been computed under a different k1 or b.
     #[inline]
     pub fn bm25_upper_bound(&self, current_avg_dl: f32, params: Bm25Params) -> f32 {
-        let raw = if self.built_avg_dl > 0.0 && current_avg_dl <= self.built_avg_dl {
-            self.block_max_score
-        } else {
-            bm25_tf(self.max_tf, self.min_doc_len as f32, current_avg_dl, params)
-        };
-        raw * BOUND_EPSILON
+        bm25_tf(self.max_tf, self.min_doc_len as f32, current_avg_dl, params) * BOUND_EPSILON
     }
 
     /// Returns a guaranteed upper bound on posting weight for inner-product scoring.
@@ -181,96 +168,119 @@ impl PostingList {
         self.blocks.iter().map(PostingBlock::len).sum()
     }
 
-    pub(crate) fn insert_or_update(
+    /// Insert or replace one posting. The supplied length is authoritative for
+    /// this document. Only a replacement or split needs other lengths.
+    pub fn upsert(
         &mut self,
         doc_id: u64,
         weight: f32,
-        doc_lens: &IntHashMap<u64, u32>,
+        doc_len: u32,
         avg_dl: f32,
         params: Bm25Params,
-    ) {
-        if self.blocks.is_empty() {
-            let mut blk = PostingBlock::new();
-            blk.doc_ids.push(doc_id);
-            blk.weights.push(weight);
-            blk.refresh_metadata(doc_lens, avg_dl, params);
-            self.blocks.push(blk);
-            self.doc_freq = 1;
-            return;
+        mut lookup: impl FnMut(u64) -> Result<u32>,
+    ) -> Result<BlockChange> {
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(Error::InvalidArgument(
+                "sparse posting weight must be finite and positive".into(),
+            ));
         }
-
-        let last_idx = self.blocks.len() - 1;
-        if doc_id > self.blocks[last_idx].max_doc_id {
-            if self.blocks[last_idx].len() < BLOCK_SIZE {
-                let blk = &mut self.blocks[last_idx];
-                blk.doc_ids.push(doc_id);
-                blk.weights.push(weight);
-                blk.refresh_metadata(doc_lens, avg_dl, params);
-            } else {
-                let mut blk = PostingBlock::new();
-                blk.doc_ids.push(doc_id);
-                blk.weights.push(weight);
-                blk.refresh_metadata(doc_lens, avg_dl, params);
-                self.blocks.push(blk);
+        let dl = doc_len.max(1);
+        let index = if self.blocks.last().is_none_or(|b| b.max_doc_id < doc_id) {
+            if self.blocks.last().is_none_or(|b| b.len() == BLOCK_SIZE) {
+                self.blocks.push(PostingBlock::new());
             }
-            self.doc_freq = self.doc_freq.saturating_add(1);
-            return;
-        }
-
-        let b_idx = self
-            .blocks
-            .partition_point(|b| b.max_doc_id < doc_id)
-            .min(last_idx);
-        let blk = &mut self.blocks[b_idx];
-        match blk.doc_ids.binary_search(&doc_id) {
+            self.blocks.len() - 1
+        } else {
+            self.blocks.partition_point(|b| b.max_doc_id < doc_id)
+        };
+        let block = &mut self.blocks[index];
+        let position = if block.is_empty() || doc_id > block.max_doc_id {
+            Err(block.len())
+        } else {
+            block.doc_ids.binary_search(&doc_id)
+        };
+        let pos = match position {
             Ok(pos) => {
-                blk.weights[pos] = weight;
-                blk.refresh_metadata(doc_lens, avg_dl, params);
+                let (tf, len) = block.extrema_except(doc_id, &mut lookup)?;
+                block.weights[pos] = weight;
+                block.set_bounds(tf.max(weight), len.min(dl), avg_dl, params);
+                return Ok(BlockChange::Updated(index));
             }
-            Err(pos) => {
-                blk.doc_ids.insert(pos, doc_id);
-                blk.weights.insert(pos, weight);
-                self.doc_freq = self.doc_freq.saturating_add(1);
-                if blk.len() > BLOCK_SIZE {
-                    let mid = blk.len() / 2;
-                    let right_ids = blk.doc_ids.split_off(mid);
-                    let right_ws = blk.weights.split_off(mid);
-                    blk.refresh_metadata(doc_lens, avg_dl, params);
-
-                    let mut right = PostingBlock::new();
-                    right.doc_ids = right_ids;
-                    right.weights = right_ws;
-                    right.refresh_metadata(doc_lens, avg_dl, params);
-                    self.blocks.insert(b_idx + 1, right);
+            Err(pos) => pos,
+        };
+        let change = if block.len() == BLOCK_SIZE {
+            // Stage only the full block until both halves have been read.
+            let mut left = block.clone();
+            left.doc_ids.insert(pos, doc_id);
+            left.weights.insert(pos, weight);
+            let mid = left.len() / 2;
+            let mut right = PostingBlock::new();
+            right.doc_ids = left.doc_ids.split_off(mid);
+            right.weights = left.weights.split_off(mid);
+            for half in [&mut left, &mut right] {
+                let (tf, len) = half.extrema_except(doc_id, &mut lookup)?;
+                if half.doc_ids.binary_search(&doc_id).is_ok() {
+                    half.set_bounds(tf.max(weight), len.min(dl), avg_dl, params);
                 } else {
-                    blk.refresh_metadata(doc_lens, avg_dl, params);
+                    half.set_bounds(tf, len, avg_dl, params);
                 }
             }
-        }
+            *block = left;
+            self.blocks.insert(index + 1, right);
+            BlockChange::Split(index)
+        } else {
+            block.doc_ids.insert(pos, doc_id);
+            block.weights.insert(pos, weight);
+            block.set_bounds(
+                block.max_tf.max(weight),
+                block.min_doc_len.min(dl),
+                avg_dl,
+                params,
+            );
+            BlockChange::Updated(index)
+        };
+        self.doc_freq += 1;
+        Ok(change)
     }
 
-    pub(crate) fn remove_doc(
+    /// Remove a posting, returning None when absent. Only survivors of the
+    /// affected block are looked up, before any mutation takes place.
+    pub fn remove<E>(
         &mut self,
         doc_id: u64,
-        doc_lens: &IntHashMap<u64, u32>,
         avg_dl: f32,
         params: Bm25Params,
-    ) -> bool {
-        let b_idx = self.blocks.partition_point(|b| b.max_doc_id < doc_id);
-        if b_idx >= self.blocks.len() {
-            return false;
-        }
-        let Ok(pos) = self.blocks[b_idx].doc_ids.binary_search(&doc_id) else {
-            return false;
+        mut lookup: impl FnMut(u64) -> std::result::Result<u32, E>,
+    ) -> std::result::Result<Option<BlockChange>, E> {
+        let index = self.blocks.partition_point(|b| b.max_doc_id < doc_id);
+        let Some(block) = self.blocks.get_mut(index) else {
+            return Ok(None);
         };
-        self.blocks[b_idx].doc_ids.remove(pos);
-        self.blocks[b_idx].weights.remove(pos);
-        self.doc_freq = self.doc_freq.saturating_sub(1);
-        if self.blocks[b_idx].is_empty() {
-            self.blocks.remove(b_idx);
+        let Ok(pos) = block.doc_ids.binary_search(&doc_id) else {
+            return Ok(None);
+        };
+        let change = if block.len() == 1 {
+            self.blocks.remove(index);
+            BlockChange::Removed(index)
         } else {
-            self.blocks[b_idx].refresh_metadata(doc_lens, avg_dl, params);
-        }
-        true
+            let (tf, len) = block.extrema_except(doc_id, &mut lookup)?;
+            block.doc_ids.remove(pos);
+            block.weights.remove(pos);
+            block.set_bounds(tf, len, avg_dl, params);
+            BlockChange::Updated(index)
+        };
+        self.doc_freq -= 1;
+        Ok(Some(change))
     }
+}
+
+/// Block slots touched by a successful posting mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockChange {
+    /// One new or modified block at this index.
+    Updated(usize),
+    /// Two resulting blocks starting at this index.
+    Split(usize),
+    /// The block at this former index was removed.
+    Removed(usize),
 }
