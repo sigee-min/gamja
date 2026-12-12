@@ -428,7 +428,7 @@ impl Writer<'_> {
 
     fn write_batch_get(&mut self, r: &BatchGetReq) -> Result<()> {
         r.validate()?;
-        self.u8(32);
+        self.u8(super::batch::BATCH_GET_TAG);
         self.opt(r.page_bytes.as_ref(), |w, bytes| {
             w.u32(*bytes);
             Ok(())

@@ -1,6 +1,6 @@
 //! Binary wire decoder for `TableRpcRequest`.
 
-use super::{MAX_SCHEMA_FENCES, Reader, TableRpcRequest};
+use super::{MAX_SCHEMA_FENCES, Reader, TableRpcRequest, batch::BATCH_GET_TAG};
 use crate::table::{
     dto::{
         AbortTransactReq, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
@@ -157,7 +157,7 @@ impl<'a> Reader<'a> {
     pub(crate) fn read_rpc_req(&mut self) -> Result<TableRpcRequest> {
         match self.u8()? {
             tag @ 0..=5 => self.read_crud_req(tag),
-            tag @ (7 | 32) => self.read_batch_req(tag),
+            tag @ (7 | BATCH_GET_TAG) => self.read_batch_req(tag),
             tag @ 8..=11 => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
             tag @ (14..=17 | 20 | 24..=25 | 29..=31) => self.read_directory_metrics_req(tag),
@@ -281,7 +281,7 @@ impl<'a> Reader<'a> {
 
     fn read_batch_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
         match tag {
-            32 => {
+            BATCH_GET_TAG => {
                 let r = BatchGetReq {
                     page_bytes: self.opt(Self::u32)?,
                     tables: self.vec(MAX_BATCH_GET_ITEMS, |r| {
