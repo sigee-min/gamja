@@ -29,24 +29,14 @@ pub(crate) enum WriteErr {
 
 /// Generation bound for classifying retired collection sub-rows during cleanup.
 #[derive(Debug, Clone, Copy)]
-enum RetiredBound {
+pub(super) enum RetiredBound {
     /// Key is live at `live_v`: only strictly older generations (`row_v < live_v`) are retired.
     StrictlyBefore(u64),
     /// Key is dead (tombstoned or expired) at `dead_v`: generations `row_v <= dead_v` are retired.
     UpTo(u64),
-    /// Metadata root `R` is physically absent: versioned sub-rows are orphaned while `R` stays absent.
-    AllVersionedWhileAbsent,
 }
 
 impl RetiredBound {
-    fn from_state(raw_meta: Option<&KeyMeta>, live_version: Option<u64>) -> Self {
-        match (live_version, raw_meta) {
-            (Some(live_v), _) => Self::StrictlyBefore(live_v),
-            (None, Some(meta)) => Self::UpTo(meta.version),
-            (None, None) => Self::AllVersionedWhileAbsent,
-        }
-    }
-
     fn is_retired(self, sk: &str) -> bool {
         let Some(row_v) = schema::parse_subrow_version(sk) else {
             return false;
@@ -54,7 +44,6 @@ impl RetiredBound {
         match self {
             Self::StrictlyBefore(live_v) => row_v < live_v,
             Self::UpTo(dead_v) => row_v <= dead_v,
-            Self::AllVersionedWhileAbsent => true,
         }
     }
 }
@@ -157,9 +146,6 @@ impl KvEngine {
         }
         let pk = schema::data_pk(ks, key)?;
         let raw_meta = self.get_raw_meta(&pk)?;
-        if !self.fence_reclamation(&pk, raw_meta.as_ref())? {
-            return Ok(0);
-        }
         let now = self.now_ms();
         let live_version = raw_meta
             .as_ref()
@@ -178,7 +164,19 @@ impl KvEngine {
         if max_deletes == 0 {
             return Ok(0);
         }
-        let bound = RetiredBound::from_state(raw_meta, live_version);
+        let Some(bound) = self.fence_reclamation(pk, raw_meta, live_version)? else {
+            return Ok(0);
+        };
+        self.reclaim_with_bound(pk, raw_meta, bound, max_deletes)
+    }
+
+    pub(super) fn reclaim_with_bound(
+        &self,
+        pk: &str,
+        raw_meta: Option<&KeyMeta>,
+        bound: RetiredBound,
+        max_deletes: usize,
+    ) -> Result<usize, RespValue> {
         let mut to_delete: Vec<TableKey> = Vec::new();
         let mut start_key = None;
         let mut hit_cap = false;
@@ -213,8 +211,10 @@ impl KvEngine {
         }
 
         let fence_cond = schema::meta_cas_condition(raw_meta);
-        let delete_tombstone =
-            !hit_cap && !has_non_retired && live_version.is_none() && raw_meta.is_some();
+        let delete_tombstone = !hit_cap
+            && !has_non_retired
+            && matches!(bound, RetiredBound::UpTo(_))
+            && raw_meta.is_some();
         let meta_key = schema::table_key(pk.to_owned(), META_SK);
 
         if to_delete.is_empty() {

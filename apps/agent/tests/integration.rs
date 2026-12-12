@@ -12,6 +12,8 @@ mod auto_rag_multishard;
 mod device_evacuation;
 #[path = "integration/k4_harness.rs"]
 mod k4_harness;
+#[path = "integration/kvstore_generation.rs"]
+mod kvstore_generation;
 #[path = "integration/legacy_lambda_guard.rs"]
 mod legacy_lambda_guard;
 #[path = "integration/lifecycle_workers.rs"]

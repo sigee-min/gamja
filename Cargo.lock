@@ -1949,6 +1949,7 @@ dependencies = [
  "erasure",
  "filesystem",
  "gateway-kit",
+ "kvstore",
  "metadata",
  "model",
  "objects",

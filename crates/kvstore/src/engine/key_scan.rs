@@ -1,13 +1,13 @@
 //! Key lifecycle and 16-way striped `SCAN` commands.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use bytes::Bytes;
-use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
+use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT, TransactWriteAction};
 
 use super::schema::{
-    self, ATTR_EXP_MS, ATTR_PK, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType,
-    Keyspace, MAX_CMD_KEYS, META_SK,
+    self, ATTR_EXP_MS, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType, Keyspace,
+    MAX_CMD_KEYS, META_SK,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, ScanCursorState, arity_err};
@@ -50,28 +50,20 @@ fn del_atomic(
     ks: &Keyspace,
     operands: &[(&[u8], String)],
 ) -> Result<i64, RespValue> {
-    let meta_keys: Vec<TableKey> = operands
-        .iter()
-        .map(|(_, pk)| schema::table_key(pk.clone(), META_SK))
-        .collect();
-
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let items = engine.batch_get_fences(&meta_keys)?;
+        let mut existing = match engine.generation_slots(operands.iter().map(|(_, pk)| pk)) {
+            Ok(slots) => slots,
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return Err(e),
+        };
         let now = engine.now_ms();
-        let mut existing: HashMap<String, KeyMeta> = HashMap::with_capacity(items.len());
-        for mut item in items {
-            if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) {
-                let meta = schema::parse_meta(item)?;
-                existing.insert(pk, meta);
-            }
-        }
-
         let mut deleted: i64 = 0;
         let mut actions = Vec::with_capacity(operands.len() + existing.len());
-        let mut reclaim_targets: Vec<(String, KeyMeta)> = Vec::new();
+        let mut reclaim_targets = Vec::new();
 
         for &(raw_key, ref pk) in operands {
-            let observed = existing.get(pk);
+            let slot = existing.remove(pk).unwrap_or_default();
+            let observed = slot.root.as_ref();
             // Even skipped operands must still be absent or tombstoned at commit.
             let Some(meta) = observed.filter(|m| m.adopting || m.kind != KeyType::Deleted) else {
                 actions.push(TransactWriteAction::ConditionCheck {
@@ -85,7 +77,9 @@ fn del_atomic(
                 deleted += 1;
             }
             let mut tombstone = meta.tombstone();
-            let publication = engine.publication(pk, Some(meta), false)?;
+            let publication = engine.plan_publication(pk, Some(meta), false, slot.mark)?;
+            tombstone.version = publication.version;
+            let bound = publication.retirement_bound();
             publication.publish(engine, pk, &mut tombstone, &mut actions);
             let idx_key = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
@@ -93,16 +87,16 @@ fn del_atomic(
                 key: idx_key,
                 condition: None,
             });
-            reclaim_targets.push((pk.clone(), tombstone));
+            reclaim_targets.push((pk, tombstone, bound));
         }
 
         match engine.transact_write_cond(actions) {
             Ok(()) => {
-                for (pk, tombstone) in reclaim_targets {
-                    let _ = engine.reclaim_retired_rows_pk(
-                        &pk,
+                for (pk, tombstone, bound) in reclaim_targets {
+                    let _ = engine.reclaim_with_bound(
+                        pk,
                         Some(&tombstone),
-                        None,
+                        bound,
                         INLINE_RECLAIM_LIMIT,
                     );
                 }

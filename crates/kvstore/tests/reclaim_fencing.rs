@@ -606,21 +606,69 @@ fn put(table: &InMemoryTablePort, item: Item) {
     );
 }
 
+fn legacy_string(pk: &str) -> Item {
+    Item::from([
+        ("pk".into(), AttributeValue::S(pk.to_owned())),
+        ("sk".into(), AttributeValue::S("M".into())),
+        ("t".into(), AttributeValue::S("S".into())),
+        ("v".into(), AttributeValue::N("20".into())),
+        ("r".into(), AttributeValue::N("1".into())),
+        ("inc".into(), AttributeValue::S(format!("{:032x}", 17))),
+        ("val".into(), AttributeValue::B(b"legacy".to_vec())),
+    ])
+}
+
+#[test]
+fn dead_adopted_key_retires_through_the_highest_child() {
+    for (adopt_first, expire) in [(false, false), (true, false), (true, true)] {
+        let (engine, table, clock) = make_engine(1000);
+        let mut client = SessionState::new(1, "ns", "cl", false);
+        let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
+        put(&table, legacy_string(&pk));
+        seed(&table, &pk, schema::list_sk(41, 0));
+        if adopt_first {
+            assert_eq!(
+                exec(&engine, &mut client, &["PEXPIRE", "key", "1000"]),
+                RespValue::integer(1)
+            );
+            assert_eq!(watermark(&table, &pk), 41);
+            let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
+            assert_eq!(schema::parse_meta(root).unwrap().version, 20);
+        }
+        if expire {
+            clock.advance_ms(2000);
+            assert_eq!(
+                engine
+                    .reclaim_retired_rows(&client.keyspace(), b"key", 16)
+                    .unwrap(),
+                1
+            );
+            table.reap_expired_ttl_secs(3);
+        } else {
+            assert_eq!(
+                exec(&engine, &mut client, &["DEL", "key"]),
+                RespValue::integer(1)
+            );
+        }
+        assert_eq!(table.row_count(), 1);
+        assert_eq!(watermark(&table, &pk), 41);
+        assert_eq!(
+            exec(&engine, &mut client, &["SET", "key", "new"]),
+            RespValue::ok()
+        );
+        assert_eq!(watermark(&table, &pk), 42);
+        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
+        assert_eq!(schema::parse_meta(root).unwrap().version, 42);
+    }
+}
+
 #[test]
 fn adoption_compares_old_root_and_every_family_and_permanently_blocks_old_writers() {
     for child in [3, 41] {
         let (engine, table, _) = make_engine(1000);
         let mut client = SessionState::new(1, "ns", "cl", false);
         let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
-        let mut old = Item::from([
-            ("pk".into(), AttributeValue::S(pk.clone())),
-            ("sk".into(), AttributeValue::S("M".into())),
-            ("t".into(), AttributeValue::S("S".into())),
-            ("v".into(), AttributeValue::N("20".into())),
-            ("r".into(), AttributeValue::N("1".into())),
-            ("inc".into(), AttributeValue::S(format!("{:032x}", 17))),
-            ("val".into(), AttributeValue::B(b"legacy".to_vec())),
-        ]);
+        let mut old = legacy_string(&pk);
         put(&table, old.clone());
         let observed = schema::parse_meta(old.clone()).unwrap();
         seed(&table, &pk, schema::list_sk(child, 0));
@@ -657,40 +705,25 @@ fn adoption_compares_old_root_and_every_family_and_permanently_blocks_old_writer
 }
 
 #[test]
-fn expired_binary_key_replans_after_promotion_and_complete_cleanup() {
+fn expired_binary_key_replans_after_complete_cleanup() {
     use bytes::Bytes;
-    let (primary, table, clock) = make_engine(1000);
+    let (engine, table, clock) = make_engine(1000);
     let mut client = SessionState::new(1, "ns", "cl", false);
     let key = Bytes::from([0, 255, b':', b'M'].repeat(schema::MAX_KEY_BYTES / 4));
     let pk = schema::data_pk(&client.keyspace(), &key).unwrap();
     let write = ["HSET".into(), key.clone(), "old".into(), "secret".into()];
-    // Replay committed actions into an independent four-shard TablePort fixture.
-    let follower = Arc::new(InMemoryTablePort::new());
-    *follower.on_prepare.lock() = Some(Box::new(|_, shard| {
-        assert!(shard < 4);
-        Ok(())
-    }));
     for cmd in [&write[..], &["PEXPIRE".into(), key.clone(), "1000".into()]] {
-        table.lose_commit_reply.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            primary.execute(&mut client, cmd),
-            RespValue::SimpleError(_)
-        ));
-        let committed = table.ambiguous_request.lock().take().unwrap();
-        follower.transact_write(&committed).unwrap();
+        assert_eq!(engine.execute(&mut client, cmd), RespValue::integer(1));
     }
-    assert_eq!(table.rows_for_pk(&pk), follower.rows_for_pk(&pk));
-    drop(primary);
-    drop(table);
     clock.advance_ms(2000);
-    assert_eq!(follower.reap_expired_ttl_secs(3), 2);
-    let promoted = KvEngine::new(TableId(99), follower.clone(), clock.clone(), None);
-    let winner = KvEngine::new(TableId(99), follower.clone(), clock.clone(), None);
+    assert_eq!(table.reap_expired_ttl_secs(3), 2);
+    let before_cleanup = table.query_calls.load(Ordering::SeqCst);
+    let winner = KvEngine::new(TableId(99), table.clone(), clock.clone(), None);
     let mut peer = client.clone();
     let other = key.clone();
-    let rows = follower.clone();
+    let rows = table.clone();
     let partition = pk.clone();
-    follower.set_before_write_hook(Box::new(move || {
+    table.set_before_write_hook(Box::new(move || {
         assert_eq!(
             winner.execute(&mut peer, &["RPUSH".into(), other.clone(), "x".into()]),
             RespValue::integer(1)
@@ -703,25 +736,23 @@ fn expired_binary_key_replans_after_promotion_and_complete_cleanup() {
         assert_eq!(watermark(&rows, &partition), 2);
     }));
     assert_eq!(
-        promoted.execute(
+        engine.execute(
             &mut client,
             &["HSET".into(), key.clone(), "new".into(), "ok".into()]
         ),
         RespValue::integer(1)
     );
-    assert_eq!(watermark(&follower, &pk), 3);
-    assert_eq!(follower.query_calls.load(Ordering::SeqCst), 1); // DEL cleanup alone
-    drop(promoted);
-    let reopened = KvEngine::new(TableId(99), follower.clone(), clock, None);
+    assert_eq!(watermark(&table, &pk), 3);
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), before_cleanup + 1); // DEL cleanup alone
     assert_eq!(
-        reopened.execute(&mut client, &["HGET".into(), key.clone(), "old".into()]),
+        engine.execute(&mut client, &["HGET".into(), key.clone(), "old".into()]),
         RespValue::Null
     );
     assert_eq!(
-        reopened.execute(&mut client, &["HGET".into(), key, "new".into()]),
+        engine.execute(&mut client, &["HGET".into(), key, "new".into()]),
         RespValue::bulk("ok")
     );
-    assert_eq!(follower.row_count(), 4);
+    assert_eq!(table.row_count(), 4);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use super::{
     KvEngine,
     schema::{self, ATTR_PK, ATTR_SK, KeyMeta, KeyType, META_SK, WATERMARK_SK},
-    storage::WriteErr,
+    storage::{RetiredBound, WriteErr},
 };
 use crate::resp::RespValue;
 use contracts::table::{
@@ -45,6 +45,10 @@ impl Publication {
         }
     }
 
+    pub(super) fn retirement_bound(&self) -> RetiredBound {
+        RetiredBound::UpTo(self.version)
+    }
+
     pub fn extra_actions(&self) -> usize {
         usize::from(self.mark.is_some())
     }
@@ -56,7 +60,11 @@ impl Publication {
         meta: &mut KeyMeta,
         actions: &mut Vec<TransactWriteAction>,
     ) {
-        debug_assert_eq!(self.version, meta.version);
+        // An in-place adoption keeps the existing child namespace. The
+        // permanent mark may already cover a higher retained generation.
+        debug_assert!(
+            meta.version == self.version || (self.mark.is_some() && meta.version < self.version)
+        );
         if let Some(mark) = self.mark {
             actions.push(mark);
         }
@@ -71,6 +79,12 @@ impl Publication {
 
 fn adoption_columns(projection: Option<&str>) -> Option<String> {
     projection.map(|cols| format!("{cols},{ATTR_SK},{HIGH}"))
+}
+
+#[derive(Default)]
+pub(super) struct GenerationSlots {
+    pub root: Option<KeyMeta>,
+    pub mark: Option<Item>,
 }
 
 impl KvEngine {
@@ -159,30 +173,38 @@ impl KvEngine {
         prev: Option<&KeyMeta>,
         allocate: bool,
     ) -> Result<Publication, RespValue> {
-        let observed = if prev.is_some_and(|m| m.adopting || !allocate) {
-            None
-        } else {
-            self.get_item(schema::table_key(pk, WATERMARK_SK))?
-        };
-        self.plan_publication(pk, prev, allocate, observed)
+        if let Some(m) = prev.filter(|m| !allocate && !m.adopting) {
+            return Ok(Publication {
+                version: m.version,
+                mark: None,
+                root: schema::meta_cas_condition(prev),
+            });
+        }
+        self.plan_publication(pk, prev, allocate, self.read_mark(pk, prev)?)
     }
 
-    /// MSET reads both slots in one bounded batch. A split snapshot during
-    /// adoption can return both roots, or a mark older than the new root.
-    pub(super) fn plan_replacements(
+    fn read_mark(&self, pk: &str, prev: Option<&KeyMeta>) -> Result<Option<Item>, RespValue> {
+        if prev.is_some_and(|m| m.adopting) {
+            Ok(None)
+        } else {
+            self.get_item(schema::table_key(pk, WATERMARK_SK))
+        }
+    }
+
+    /// DEL and MSET read both slots in one bounded batch. Retry split
+    /// observations that straddle adoption or a concurrent publication.
+    pub(super) fn generation_slots<'a>(
         &self,
-        order: &[String],
-    ) -> Result<BTreeMap<String, (Publication, KeyMeta)>, WriteErr> {
+        order: impl Iterator<Item = &'a String>,
+    ) -> Result<BTreeMap<String, GenerationSlots>, WriteErr> {
         let keys: Vec<_> = order
-            .iter()
             .flat_map(|pk| [META_SK, WATERMARK_SK].map(|sk| schema::table_key(pk, sk)))
             .collect();
         let cols = format!(
             "{ATTR_PK},{ATTR_SK},{HIGH},{}",
             super::storage::fence_columns()
         );
-        let mut roots = BTreeMap::new();
-        let mut marks = BTreeMap::new();
+        let mut slots = BTreeMap::<String, GenerationSlots>::new();
         for mut item in self
             .read_batch(&keys, Some(&cols))
             .map_err(WriteErr::Fatal)?
@@ -192,25 +214,41 @@ impl KvEngine {
                     "ERR missing partition key",
                 )));
             };
+            let slot = slots.entry(pk).or_default();
             if item.contains_key(HIGH) {
-                marks.insert(pk, item);
+                slot.mark = Some(item);
             } else {
                 let meta = schema::parse_meta(item).map_err(WriteErr::Fatal)?;
-                if roots.insert(pk, meta).is_some() {
+                if slot.root.replace(meta).is_some() {
                     return Err(WriteErr::Conflict);
                 }
             }
         }
-        let mut plans = BTreeMap::new();
-        for pk in order {
-            let prev = roots.get(pk);
-            let mark = marks.remove(pk);
-            if let (Some(root), Some(item)) = (prev, &mark) {
-                let high = schema::get_u64_attr(item, HIGH).map_err(WriteErr::Fatal)?;
-                if root.adopting || high.is_some_and(|n| n < root.version) {
+        for slot in slots.values() {
+            if let Some(root) = &slot.root {
+                if root.adopting != slot.mark.is_none() {
                     return Err(WriteErr::Conflict);
                 }
+                if let Some(item) = &slot.mark {
+                    let high = schema::get_u64_attr(item, HIGH).map_err(WriteErr::Fatal)?;
+                    if high.is_some_and(|n| n < root.version) {
+                        return Err(WriteErr::Conflict);
+                    }
+                }
             }
+        }
+        Ok(slots)
+    }
+
+    pub(super) fn plan_replacements(
+        &self,
+        order: &[String],
+    ) -> Result<BTreeMap<String, (Publication, KeyMeta)>, WriteErr> {
+        let mut slots = self.generation_slots(order.iter())?;
+        let mut plans = BTreeMap::new();
+        for pk in order {
+            let GenerationSlots { root, mark } = slots.remove(pk).unwrap_or_default();
+            let prev = root.as_ref();
             let publication = self
                 .plan_publication(pk, prev, true, mark)
                 .map_err(WriteErr::Fatal)?;
@@ -220,7 +258,9 @@ impl KvEngine {
         Ok(plans)
     }
 
-    fn plan_publication(
+    /// Without allocation, version is the inclusive retirement bound, even
+    /// if a previous in-place adoption kept an older live root.
+    pub(super) fn plan_publication(
         &self,
         pk: &str,
         prev: Option<&KeyMeta>,
@@ -229,13 +269,6 @@ impl KvEngine {
     ) -> Result<Publication, RespValue> {
         let old = prev.filter(|m| m.adopting);
         let root = schema::meta_cas_condition(prev.filter(|m| !m.adopting));
-        if let Some(m) = prev.filter(|m| !allocate && !m.adopting) {
-            return Ok(Publication {
-                version: m.version,
-                mark: None,
-                root,
-            });
-        }
         let (highest, condition) = match observed {
             Some(item) if old.is_none() && item.contains_key(HIGH) => {
                 let high = schema::get_u64_attr(&item, HIGH)?
@@ -284,11 +317,7 @@ impl KvEngine {
             condition: Some(condition),
         };
         Ok(Publication {
-            version: if allocate {
-                high
-            } else {
-                prev.map_or(high, |m| m.version)
-            },
+            version: high,
             mark: Some(mark),
             root,
         })
@@ -299,18 +328,21 @@ impl KvEngine {
         &self,
         pk: &str,
         prev: Option<&KeyMeta>,
-    ) -> Result<bool, RespValue> {
-        if prev.is_some_and(|m| !m.adopting) {
-            return Ok(true);
+        live_version: Option<u64>,
+    ) -> Result<Option<RetiredBound>, RespValue> {
+        if let Some(version) = live_version.filter(|_| prev.is_some_and(|m| !m.adopting)) {
+            return Ok(Some(RetiredBound::StrictlyBefore(version)));
         }
-        let plan = self.publication(pk, prev, false)?;
+        let plan = self.plan_publication(pk, prev, false, self.read_mark(pk, prev)?)?;
+        let bound =
+            live_version.map_or_else(|| plan.retirement_bound(), RetiredBound::StrictlyBefore);
+        if plan.mark.is_none() || (prev.is_none() && plan.version == 0) {
+            return Ok(Some(bound));
+        }
         let mut actions = Vec::new();
         if let Some(mut meta) = prev.cloned() {
             plan.publish(self, pk, &mut meta, &mut actions);
         } else {
-            if plan.mark.is_none() || plan.version == 0 {
-                return Ok(true);
-            }
             actions.extend(plan.mark);
             actions.push(TransactWriteAction::ConditionCheck {
                 table_id: self.table_id(),
@@ -319,8 +351,8 @@ impl KvEngine {
             });
         }
         match self.transact_write_cond(actions) {
-            Ok(()) => Ok(true),
-            Err(WriteErr::Conflict) => Ok(false),
+            Ok(()) => Ok(Some(bound)),
+            Err(WriteErr::Conflict) => Ok(None),
             Err(WriteErr::Fatal(e)) => Err(e),
         }
     }
