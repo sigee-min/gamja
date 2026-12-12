@@ -723,6 +723,7 @@ fn sample_shield_contracts() -> Result<(ShieldStatusReply, RestoreWormReply, Unq
         quarantined_by: "gamja-shield".to_owned(),
     };
     let status = ShieldStatusReply {
+        policy_revision: 0_u64,
         policy,
         active_worm_locks: vec![lock.clone()],
         quarantined_principals: vec![principal.clone()],

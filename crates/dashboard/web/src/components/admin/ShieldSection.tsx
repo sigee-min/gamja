@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
-import { SkeletonLines, StaleNotice } from '@/components/shared/state';
+import { ErrorState, SkeletonLines, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { QuarantinedPrincipalsCard } from './shield/QuarantinedPrincipalsCard';
@@ -21,6 +21,8 @@ export interface ShieldSectionProps {
 export function ShieldSection({ csrfToken }: ShieldSectionProps) {
   const {
     status,
+    policyConflict,
+    canEditPolicy,
     policyDraft,
     exemptPrincipalsText,
     exemptBucketsText,
@@ -64,6 +66,13 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     return t(outcome === 'acknowledged' ? 'shield.reconciliation_required' : 'op.err_local_timeout');
   }
 
+  if (!status) {
+    return statusError ? (
+      <ErrorState error={statusError} subject={t('shield.title')}
+        onRetry={() => void refreshStatus()} retrying={refreshingStatus} />
+    ) : <SkeletonLines lines={5} />;
+  }
+
   return (
     <div className="space-y-4">
       {statusError && (
@@ -100,20 +109,28 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
         quarantinedCount={status.quarantined_principals.length}
       />
 
-      {policyDraft ? (
-        <ShieldPolicyCard
-          policyDraft={policyDraft}
-          exemptPrincipalsText={exemptPrincipalsText}
-          exemptBucketsText={exemptBucketsText}
-          savingPolicy={savingPolicy}
-          onPatchPolicy={patchPolicyDraft}
-          onChangeExemptPrincipals={updateExemptPrincipalsText}
-          onChangeExemptBuckets={updateExemptBucketsText}
-          onSavePolicy={() => void savePolicy()}
-        />
-      ) : !statusError ? (
-        <SkeletonLines lines={5} />
-      ) : null}
+      {policyConflict && (
+        <div role="alert" className="space-y-2 text-sm text-warn-strong">
+          <p>{t('shield.conflict')}</p>
+          <Button disabled={refreshingStatus || savingPolicy} onClick={() => void refreshStatus(true)}>
+            {t('shield.discard')}
+          </Button>
+        </div>
+      )}
+      {policyDraft && (
+        <fieldset disabled={!canEditPolicy}>
+          <ShieldPolicyCard
+            policyDraft={policyDraft}
+            exemptPrincipalsText={exemptPrincipalsText}
+            exemptBucketsText={exemptBucketsText}
+            savingPolicy={savingPolicy}
+            onPatchPolicy={patchPolicyDraft}
+            onChangeExemptPrincipals={updateExemptPrincipalsText}
+            onChangeExemptBuckets={updateExemptBucketsText}
+            onSavePolicy={() => void savePolicy()}
+          />
+        </fieldset>
+      )}
 
       <WormLocksTableCard
         locks={status.active_worm_locks}

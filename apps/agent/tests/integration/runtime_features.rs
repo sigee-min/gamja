@@ -1312,6 +1312,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                 "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
                     200,
                     serde_json::to_vec(&contracts::security_shield::ShieldStatusReply {
+                        policy_revision: 0_u64,
                         policy: Default::default(),
                         active_worm_locks: vec![],
                         quarantined_principals: vec![],

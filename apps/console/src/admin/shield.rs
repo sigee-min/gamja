@@ -10,7 +10,7 @@
 use crate::shared::{controller_unavailable, proxy_transport::ProxyTransport};
 use auth::Authority;
 use contracts::security_shield::{
-    QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord,
+    QuarantinedPrincipal, ShieldPolicyReply, ShieldPolicyUpdate, ShieldStatusReply, WormLockRecord,
 };
 use model::Result;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -24,7 +24,7 @@ pub type ShieldFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + '
 /// Domain port abstracting Controller Raft persistence vs fail-closed unavailable backend.
 pub trait ShieldBackend: Send + Sync {
     fn status(&self) -> ShieldFuture<'_, ShieldStatusReply>;
-    fn update_policy(&self, policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy>;
+    fn update_policy(&self, update: ShieldPolicyUpdate) -> ShieldFuture<'_, ShieldPolicyReply>;
     fn seal_worm(&self, req: SealWormRequest, actor: String) -> ShieldFuture<'_, WormLockRecord>;
     fn restore_worm(&self, req: RestoreWormRequest) -> ShieldFuture<'_, RestoreWormReply>;
     fn quarantine(
@@ -60,11 +60,11 @@ impl ShieldBackend for ControllerShieldBackend {
         })
     }
 
-    fn update_policy(&self, policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy> {
+    fn update_policy(&self, update: ShieldPolicyUpdate) -> ShieldFuture<'_, ShieldPolicyReply> {
         let ctrl = self.controller.clone();
         Box::pin(async move {
             ProxyTransport::run_blocking("shield policy worker failed", move || {
-                ctrl.shield_update_policy(&policy)
+                ctrl.shield_update_policy(&update)
             })
             .await
         })
@@ -142,7 +142,7 @@ impl ShieldBackend for UnavailableShieldBackend {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
-    fn update_policy(&self, _policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy> {
+    fn update_policy(&self, _update: ShieldPolicyUpdate) -> ShieldFuture<'_, ShieldPolicyReply> {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
@@ -173,7 +173,8 @@ impl ShieldBackend for UnavailableShieldBackend {
 #[cfg(test)]
 #[derive(Default)]
 struct InMemoryShieldState {
-    policy: ShieldPolicy,
+    policy: contracts::security_shield::ShieldPolicy,
+    policy_revision: u64,
     worm_locks: std::collections::BTreeMap<String, WormLockRecord>,
     quarantined: std::collections::BTreeMap<String, QuarantinedPrincipal>,
     suspected_alerts_total: u64,
@@ -192,6 +193,7 @@ impl ShieldBackend for InMemoryShieldBackend {
         let guard = self.state.lock();
         let res = Ok(ShieldStatusReply {
             policy: guard.policy.clone(),
+            policy_revision: guard.policy_revision,
             active_worm_locks: guard.worm_locks.values().cloned().collect(),
             quarantined_principals: guard.quarantined.values().cloned().collect(),
             suspected_alerts_total: guard.suspected_alerts_total,
@@ -199,10 +201,18 @@ impl ShieldBackend for InMemoryShieldBackend {
         Box::pin(async move { res })
     }
 
-    fn update_policy(&self, policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy> {
+    fn update_policy(&self, update: ShieldPolicyUpdate) -> ShieldFuture<'_, ShieldPolicyReply> {
         let mut guard = self.state.lock();
-        guard.policy = policy.clone();
-        Box::pin(async move { Ok(policy) })
+        if update.expected_policy_revision != guard.policy_revision {
+            return Box::pin(async { Err(model::Error::Conflict("stale policy".into())) });
+        }
+        guard.policy = update.policy.clone();
+        guard.policy_revision += 1;
+        let reply = ShieldPolicyReply {
+            policy: update.policy,
+            policy_revision: guard.policy_revision,
+        };
+        Box::pin(async move { Ok(reply) })
     }
 
     fn seal_worm(&self, req: SealWormRequest, actor: String) -> ShieldFuture<'_, WormLockRecord> {
@@ -340,9 +350,9 @@ impl ConsoleShieldService {
     }
 
     /// Update the cluster Ransomware Shield policy.
-    pub async fn update_policy(&self, policy: ShieldPolicy) -> Result<ShieldPolicy> {
-        policy.validate()?;
-        self.backend.update_policy(policy).await
+    pub async fn update_policy(&self, update: ShieldPolicyUpdate) -> Result<ShieldPolicyReply> {
+        update.policy.validate()?;
+        self.backend.update_policy(update).await
     }
 
     /// Seal a fail-closed immutable WORM snapshot lock.
@@ -456,9 +466,12 @@ mod tests {
 
         assert!(is_503(svc.status().await.unwrap_err()));
         assert!(is_503(
-            svc.update_policy(ShieldPolicy::default())
-                .await
-                .unwrap_err()
+            svc.update_policy(ShieldPolicyUpdate {
+                expected_policy_revision: 0,
+                policy: Default::default()
+            })
+            .await
+            .unwrap_err()
         ));
         assert!(is_503(svc.seal_worm(seal, "admin").await.unwrap_err()));
         assert!(is_503(svc.restore_worm(restore).await.unwrap_err()));
@@ -475,7 +488,10 @@ mod tests {
             Box::pin(async { Err(Error::ResourceExhausted("transient status outage".into())) })
         }
 
-        fn update_policy(&self, _policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy> {
+        fn update_policy(
+            &self,
+            _update: ShieldPolicyUpdate,
+        ) -> ShieldFuture<'_, ShieldPolicyReply> {
             Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
         }
 

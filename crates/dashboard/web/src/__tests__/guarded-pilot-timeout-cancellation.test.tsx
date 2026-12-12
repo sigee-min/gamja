@@ -1,9 +1,10 @@
+import { createDeferred } from './deferred';
+import { DEFAULT_SHIELD_POLICY } from './shieldFixture';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import { ShieldSection } from '@/components/admin/ShieldSection';
-import { DEFAULT_SHIELD_POLICY } from '@/components/admin/shield/shieldTypes';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
@@ -31,22 +32,6 @@ import {
   LIVE_SYNC,
   SAMPLE_PRESCRIPTIONS,
 } from './fixtures';
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 const ADMIN_OP: ConsoleAdminOp = { action: 'node_cordon', target_node_id: 'node-1' };
 const ADMIN_PREVIEW: AdminOpPreviewReply = {
@@ -86,6 +71,7 @@ const SHIELD_STATUS: ShieldStatusReply = {
       quarantined_by: 'native-decision-engine',
     },
   ],
+  policy_revision: 7,
   suspected_alerts_total: 1,
 };
 
@@ -827,7 +813,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       exempt_buckets: ['existing-archive'],
     };
     vi.mocked(api.getShieldStatus).mockReturnValueOnce(initialRead.promise);
-    vi.mocked(api.updateShieldPolicy).mockImplementationOnce(async (policy) => policy);
+    vi.mocked(api.updateShieldPolicy).mockImplementationOnce(async ({ policy }) => ({ policy_revision: 8, policy }));
 
     render(
       <TooltipProvider>
@@ -859,7 +845,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
 
     await waitFor(() =>
       expect(api.updateShieldPolicy).toHaveBeenCalledExactlyOnceWith(
-        { ...serverPolicy, auto_worm_freeze: true },
+        { expected_policy_revision: 7, policy: { ...serverPolicy, auto_worm_freeze: true } },
         'csrf-admin',
       ),
     );
@@ -922,6 +908,11 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
         </NotificationProvider>
       </TooltipProvider>,
     );
+    const principalsDraft = await screen.findByLabelText('Exempt Principals');
+    const bucketsDraft = screen.getByLabelText('Exempt Buckets');
+    fireEvent.change(principalsDraft, { target: { value: 'svc:new-draft,  svc:other' } });
+    fireEvent.change(bucketsDraft, { target: { value: 'bucket:new-draft' } });
+    fireEvent.click(screen.getByRole('switch', { name: 'Auto WORM Freeze' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Release' }));
     const firstDialog = await screen.findByRole('alertdialog');
     fireEvent.change(within(firstDialog).getByPlaceholderText('user:mallory'), {
@@ -946,11 +937,9 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(within(unrelated).getByRole('button', { name: 'Execute' })).toBeEnabled();
     fireEvent.click(within(unrelated).getByRole('button', { name: 'Cancel' }));
 
-    const principalsDraft = screen.getByLabelText('Exempt Principals');
-    const bucketsDraft = screen.getByLabelText('Exempt Buckets');
-    fireEvent.change(principalsDraft, { target: { value: 'svc:new-draft,  svc:other' } });
-    fireEvent.change(bucketsDraft, { target: { value: 'bucket:new-draft' } });
-    fireEvent.click(screen.getByRole('switch', { name: 'Auto WORM Freeze' }));
+    expect(principalsDraft).toBeDisabled();
+    expect(bucketsDraft).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save Shield Policy' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Release' }));
     const staleSelection = await screen.findByRole('alertdialog');
     fireEvent.change(within(staleSelection).getByPlaceholderText('user:mallory'), {

@@ -257,6 +257,9 @@ pub struct RaftMeta {
     pub hook_dlq_head_seq: u64,
     #[serde(default)]
     pub domain_revisions: ControlDomainRevisions,
+    /// Global revision at the last policy commit. Pre-revision policies start at zero.
+    #[serde(default)]
+    pub shield_policy_revision: u64,
     #[serde(default)]
     pub dedup_head_seq: u64,
 }
@@ -279,6 +282,7 @@ impl Default for RaftMeta {
             outbox_dispatch_cursor: 0,
             hook_dlq_head_seq: 0,
             domain_revisions: ControlDomainRevisions::default(),
+            shield_policy_revision: 0,
             dedup_head_seq: 0,
         }
     }
@@ -391,6 +395,19 @@ impl RejectedKind {
 }
 
 impl ApplyOutcome {
+    /// Apply persists the replacement verbatim. Bind it to this outcome even
+    /// when another writer has already advanced the read snapshot.
+    pub(crate) fn into_shield_policy_reply(
+        self,
+        policy: contracts::security_shield::ShieldPolicy,
+    ) -> Result<contracts::security_shield::ShieldPolicyReply> {
+        let (policy_revision, _) = self.into_result()?;
+        Ok(contracts::security_shield::ShieldPolicyReply {
+            policy,
+            policy_revision,
+        })
+    }
+
     pub fn into_result(self) -> Result<(u64, Option<AuditEntry>)> {
         match self {
             Self::Ok { revision, audit } => Ok((revision, audit.map(|b| *b))),

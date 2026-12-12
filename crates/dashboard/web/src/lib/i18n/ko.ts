@@ -627,6 +627,8 @@ export const ko = {
   'shield.quarantine_pagination': '격리된 주체 페이지 이동',
   'shield.impact_restore': '\'{scope}\'을(를) 검증된 불변 WORM 잠금 \'{lock}\'(스냅샷 \'{snapshot}\', 세대 {gen})으로 복원합니다.',
   'shield.impact_release': '격리된 주체 \'{principal}\'(인시던트 \'{incident}\')을(를) 콘솔과 게이트웨이 인증 게이트 전반에서 해제합니다.',
+  'shield.conflict': '실드 정책이 변경되었습니다. 최신 정책을 다시 불러올 때까지 편집할 수 없습니다.',
+  'shield.discard': '초안 삭제 후 다시 불러오기',
   'shield.toast_saved': '랜섬웨어 실드 정책을 저장했습니다',
   'shield.toast_save_failed_status': '저장 실패 ({status})',
   'shield.toast_save_failed': '실드 정책을 저장하지 못했습니다',

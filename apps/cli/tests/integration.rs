@@ -962,9 +962,12 @@ roles:
         pki.ca_pem.clone(),
         |req, body| {
             let reply = if req.contains("POST /v1/ctrl/ops/shield/status") {
-                r#"{"policy":{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]},"active_worm_locks":[],"quarantined_principals":[],"suspected_alerts_total":2}"#.into()
+                r#"{"policy_revision":37,"policy":{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]},"active_worm_locks":[],"quarantined_principals":[],"suspected_alerts_total":2}"#.into()
             } else if req.contains("POST /v1/ctrl/ops/shield/policy") {
-                body.to_owned()
+                let update: contracts::security_shield::ShieldPolicyUpdate =
+                    serde_json::from_str(body).unwrap();
+                assert_eq!(update.expected_policy_revision, 37);
+                json!({"policy_revision": 39, "policy": update.policy}).to_string()
             } else if req.contains("POST /v1/ctrl/ops/shield/quarantine") {
                 r#"{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}"#.into()
             } else if req.contains("POST /v1/ctrl/ops/shield/unquarantine") {

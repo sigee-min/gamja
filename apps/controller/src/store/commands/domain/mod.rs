@@ -372,6 +372,7 @@ pub enum ControllerCommand {
     RotateScimToken(Box<RotateScimTokenCmd>),
     /// Persist or update the cluster Ransomware Shield policy in `OPS_STATE`.
     UpsertShieldPolicy {
+        expected_policy_revision: u64,
         policy: Box<ShieldPolicy>,
         audit: Box<AuditInput>,
     },

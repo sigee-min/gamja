@@ -49,7 +49,7 @@ mod tests {
             (CommandDomain::Tables, "delete_table", r#"{"cmd":"delete_table","table_name":"docs"}"#.into()),
             (CommandDomain::Ops, "record_outbox_event", r#"{"cmd":"record_outbox_event","event":{"specversion":"1.0","id":"e1","source":"ctrl/a","type":"io.gamja.ops.test","time_ms":1700000000000,"subject":"s","severity":"info","data":{"ok":true}},"created_at_ms":1700000000000}"#.into()),
             (CommandDomain::Ops, "set_scrub_iops", format!(r#"{{"cmd":"set_scrub_iops","config":{{"target_node_id":"n1","iops_limit":500,"updated_at_ms":1000}},"audit":{audit}}}"#)),
-            (CommandDomain::Shield, "upsert_shield_policy", format!(r#"{{"cmd":"upsert_shield_policy","policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{audit}}}"#)),
+            (CommandDomain::Shield, "upsert_shield_policy", format!(r#"{{"cmd":"upsert_shield_policy","expected_policy_revision":0,"policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{audit}}}"#)),
         ];
 
         let mut seen = HashSet::new();
@@ -203,7 +203,7 @@ mod tests {
             ),
             // Shield (6)
             format!(
-                r#"{{"cmd":"upsert_shield_policy","policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{audit}}}"#
+                r#"{{"cmd":"upsert_shield_policy","expected_policy_revision":0,"policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{audit}}}"#
             ),
             format!(
                 r#"{{"cmd":"seal_worm_snapshot","lock":{{"lock_id":"w1","scope":"bucket:b","snapshot_id":"s1","base_generation":1,"sealed_at_ms":1,"retain_until_ms":2,"sealed_by":"admin","principal_id":"u1","reason":"r"}},"audit":{audit}}}"#

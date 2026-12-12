@@ -1,11 +1,12 @@
+import { createDeferred } from './deferred';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { DEFAULT_SHIELD_POLICY } from './shieldFixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionBoundary } from '@/apps/SessionBoundary';
 import { type ReadySession, useConsoleSession } from '@/hooks/useConsoleSession';
 import { useUserInventory } from '@/hooks/useUserInventory';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import {
-  DEFAULT_SHIELD_POLICY,
   SHIELD_LOCAL_ACK_TIMEOUT_MS,
 } from '@/components/admin/shield/shieldTypes';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
@@ -286,6 +287,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
           quarantined_by: 'native-decision-engine',
         },
       ],
+      policy_revision: 7,
       suspected_alerts_total: 1,
     });
     vi.mocked(api.restoreShieldWorm).mockResolvedValue({
@@ -705,13 +707,6 @@ vi.mock('@/components/auth/LoginView', () => ({
   ),
 }));
 
-function pending<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 describe('Console session ownership', () => {
   afterEach(() => {
@@ -721,9 +716,9 @@ describe('Console session ownership', () => {
   });
 
   it.each(['logout', 'expiry'])('discards delayed reads and writes after %s', async (exit) => {
-    const confirmation = pending<typeof ADMIN_SESSION>();
-    const preview = pending<AdminOpPreviewReply>();
-    const signOut = pending<null>();
+    const confirmation = createDeferred<typeof ADMIN_SESSION>();
+    const preview = createDeferred<AdminOpPreviewReply>();
+    const signOut = createDeferred<null>();
     const toast = vi.fn();
     const next = { ...ADMIN_SESSION, principal: 'juniper-482', csrf_token: 'fresh' };
     vi.mocked(api.getSession)
@@ -780,7 +775,7 @@ describe('Console session ownership', () => {
   });
 
   it('revokes a user session on inventory 401 and ignores late catalog results', async () => {
-    const old = pending<Awaited<ReturnType<typeof api.getCatalog>>>();
+    const old = createDeferred<Awaited<ReturnType<typeof api.getCatalog>>>();
     vi.mocked(api.getSession)
       .mockResolvedValueOnce(USER_SESSION)
       .mockResolvedValueOnce({ ...USER_SESSION, principal: 'kestrel-928' });
@@ -812,8 +807,8 @@ describe('Console session ownership', () => {
   });
 
   it('ignores superseded confirmation, old expiry and logout failure after replacement', async () => {
-    const delayed = pending<typeof ADMIN_SESSION>();
-    const signOut = pending<null>();
+    const delayed = createDeferred<typeof ADMIN_SESSION>();
+    const signOut = createDeferred<null>();
     const next = { ...ADMIN_SESSION, principal: 'willow-73' };
     vi.mocked(api.getSession)
       .mockReturnValueOnce(delayed.promise)

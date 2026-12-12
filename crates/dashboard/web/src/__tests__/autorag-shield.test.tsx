@@ -1,9 +1,9 @@
+import { DEFAULT_SHIELD_POLICY } from './shieldFixture';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import {
-  DEFAULT_SHIELD_POLICY,
   SHIELD_LOCAL_ACK_TIMEOUT_MS,
   buildShieldLocalAcknowledgement,
   normalizeShieldPolicy,
@@ -1316,11 +1316,12 @@ describe('ShieldSection & shieldTypes helpers', () => {
         policy: DEFAULT_SHIELD_POLICY,
         active_worm_locks: [],
         quarantined_principals: [],
+        policy_revision: 7,
         suspected_alerts_total: 0,
       });
     vi.mocked(api.updateShieldPolicy)
       .mockRejectedValueOnce(new api.ApiError(500))
-      .mockImplementationOnce(async (p) => p);
+      .mockImplementationOnce(async ({ policy }) => ({ policy_revision: 8, policy }));
 
     wrap(<ShieldSection csrfToken="csrf-admin" />);
 
@@ -1345,10 +1346,13 @@ describe('ShieldSection & shieldTypes helpers', () => {
     await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
     await waitFor(() =>
       expect(api.updateShieldPolicy).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          min_burst_ops: 64,
-          auto_quarantine_principal: false,
-        }),
+        {
+          expected_policy_revision: 7,
+          policy: expect.objectContaining({
+            min_burst_ops: 64,
+            auto_quarantine_principal: false,
+          }),
+        },
         'csrf-admin',
       ),
     );
@@ -1374,6 +1378,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
         },
       ],
       quarantined_principals: [],
+      policy_revision: 7,
       suspected_alerts_total: 1,
     });
 

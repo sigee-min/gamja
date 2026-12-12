@@ -625,6 +625,8 @@ export const en = {
   'shield.quarantine_pagination': 'Quarantined principals pagination',
   'shield.impact_restore': 'Restore \'{scope}\' to verified immutable WORM lock \'{lock}\' (snapshot \'{snapshot}\', gen {gen}).',
   'shield.impact_release': 'Release quarantined principal \'{principal}\' (incident \'{incident}\') across Console and gateway auth gates.',
+  'shield.conflict': 'Shield policy changed. Your edits are paused until you reload the current policy.',
+  'shield.discard': 'Discard draft and reload',
   'shield.toast_saved': 'Saved Ransomware Shield policy',
   'shield.toast_save_failed_status': 'Save failed ({status})',
   'shield.toast_save_failed': 'Failed to save shield policy',

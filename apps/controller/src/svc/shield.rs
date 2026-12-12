@@ -9,8 +9,8 @@ use crate::{
 use contracts::{
     controller::{AgentRecord, PeerRole},
     security_shield::{
-        MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply,
-        WormLockRecord, derive_worm_lock_id, validate_path_safe_id,
+        MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, ShieldPolicyReply, ShieldPolicyUpdate,
+        ShieldStatusReply, WormLockRecord, derive_worm_lock_id, validate_path_safe_id,
     },
 };
 use model::{
@@ -169,7 +169,8 @@ impl<'a> ShieldService<'a> {
     }
 
     /// Update the persisted Ransomware Shield policy across controller quorum.
-    pub fn update_policy(&self, policy: &ShieldPolicy) -> Result<ShieldPolicy> {
+    pub fn update_policy(&self, update: ShieldPolicyUpdate) -> Result<ShieldPolicyReply> {
+        let policy = update.policy;
         policy.validate()?;
         self.ctx.require_leader()?;
         let now_ms = self.now_ms();
@@ -183,11 +184,11 @@ impl<'a> ShieldService<'a> {
             ),
         );
         let outcome = self.ctx.propose(ControllerCommand::UpsertShieldPolicy {
+            expected_policy_revision: update.expected_policy_revision,
             policy: Box::new(policy.clone()),
             audit: Box::new(audit),
         })?;
-        outcome.into_result()?;
-        Ok((*self.ctx.store().shield_policy()).clone())
+        outcome.into_shield_policy_reply(policy)
     }
 
     /// Seal a fail-closed immutable WORM snapshot lock across controller quorum.

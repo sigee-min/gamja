@@ -73,6 +73,7 @@ fn agent_shield_apply_status_reply_updates_and_preserves_last_known_on_invalid_i
 
     node.shield_runtime()
         .apply_status_reply(ShieldStatusReply {
+            policy_revision: 0_u64,
             policy: policy.clone(),
             active_worm_locks: vec![],
             quarantined_principals: vec![quarantined("user:mallory", "inc-1")],
@@ -94,6 +95,7 @@ fn agent_shield_apply_status_reply_updates_and_preserves_last_known_on_invalid_i
     assert!(
         node.shield_runtime()
             .apply_status_reply(ShieldStatusReply {
+                policy_revision: 0_u64,
                 policy: bad_policy,
                 active_worm_locks: vec![],
                 quarantined_principals: vec![],
@@ -114,6 +116,7 @@ fn agent_shield_apply_status_reply_updates_and_preserves_last_known_on_invalid_i
     assert!(
         node.shield_runtime()
             .apply_status_reply(ShieldStatusReply {
+                policy_revision: 0_u64,
                 policy: other_policy,
                 active_worm_locks: vec![],
                 quarantined_principals: vec![bad_rec],
@@ -152,6 +155,7 @@ fn agent_controller_shield_sync_propagates_quarantine_policy_and_survives_outage
     let revision = Arc::new(AtomicU64::new(1));
     let outage = Arc::new(AtomicBool::new(false));
     let shield_state = Arc::new(Mutex::new(ShieldStatusReply {
+        policy_revision: 0_u64,
         policy: initial_policy,
         active_worm_locks: vec![],
         quarantined_principals: vec![quarantined("user:mallory", "inc-1")],
@@ -325,6 +329,7 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
         exempt_buckets: vec![],
     };
     let shield_state = Arc::new(Mutex::new(ShieldStatusReply {
+        policy_revision: 0_u64,
         policy,
         active_worm_locks: vec![],
         quarantined_principals: vec![],

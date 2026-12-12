@@ -582,7 +582,7 @@ GET /console/api/ops/doctor | 200
 GET /console/api/ops/preflight | 200
 GET /console/api/ops/erasure | 200 | - | {"policy":"auto"}
 GET /console/api/admin/shield/status | 503
-POST /console/api/admin/shield/policy | 503 | {"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}
+POST /console/api/admin/shield/policy | 503 | {"expected_policy_revision":0,"policy":{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}}
 POST /console/api/admin/shield/worm/seal | 503 | {"lock_id":"worm-1","scope":"bucket:docs","snapshot_id":"snap-1","base_generation":1,"retain_secs":3600,"principal_id":"alice","reason":"test"}
 POST /console/api/admin/shield/worm/restore | 503 | {"lock_id":"worm-1","reason":"verify"}
 POST /console/api/admin/shield/quarantine | 503 | {"principal_id":"alice","reason":"burst"}
@@ -1240,7 +1240,7 @@ async fn console_security_shield_policy_worm_and_quarantine_enforcement() -> Res
     fx.adm
         .run_cases(&format!(
             r#"
-POST /console/api/admin/shield/policy | 200 | {pol_raw}
+POST /console/api/admin/shield/policy | 200 | {{"expected_policy_revision":0,"policy":{pol_raw}}}
 POST /console/api/admin/shield/worm/seal | 200 | {{"lock_id":"worm-42","scope":"bucket:bucket-a","snapshot_id":"snap-42","base_generation":42,"retain_secs":3600,"principal_id":"{}","reason":"burst"}}
 POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","target_scope":"bucket:bucket-a","target_generation":42,"reason":"clean"}}
 "#,

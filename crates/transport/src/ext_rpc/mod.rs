@@ -56,7 +56,7 @@ pub enum ShieldRpcReq {
 /// Typed binary-framed reply returned by `/v1/shield/*`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ShieldRpcResp {
-    Status(ShieldStatusReply),
+    Status(ShieldStatusReply<()>),
     Policy(ShieldPolicy),
     QuarantineList(Vec<QuarantinedPrincipal>),
     Events(Vec<CloudEvent>),
