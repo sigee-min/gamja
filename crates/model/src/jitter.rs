@@ -5,7 +5,7 @@
 //! `[base * (1 - bps/10_000), base * (1 + bps/10_000)]`.
 #![forbid(unsafe_code)]
 
-use crate::hash::splitmix64;
+use crate::hash::{SPLITMIX_GAMMA, splitmix64};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -17,7 +17,6 @@ const MAX_JITTER_BPS: u16 = 5_000;
 const BPS_DENOM: u128 = 10_000;
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 const MIN_NONZERO_INTERVAL: Duration = Duration::from_millis(1);
-const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 
 static FALLBACK_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -85,20 +84,7 @@ impl JitterSchedule {
     /// Clamped to `>= 1ms` whenever `base > Duration::ZERO`; returns
     /// [`Duration::ZERO`] when `base` is zero.
     pub fn next_interval(&mut self) -> Duration {
-        if self.base.is_zero() {
-            return Duration::ZERO;
-        }
-        let base_ns = self.base.as_nanos();
-        let bps = u128::from(self.jitter_bps);
-        let min_ns = base_ns * (BPS_DENOM - bps) / BPS_DENOM;
-        let max_ns = base_ns * (BPS_DENOM + bps) / BPS_DENOM;
-        let span = max_ns.saturating_sub(min_ns);
-        let offset = if span == 0 {
-            0
-        } else {
-            self.next_u128() % (span + 1)
-        };
-        duration_from_nanos_u128(min_ns + offset).max(MIN_NONZERO_INTERVAL)
+        self.sample_interval(self.jitter_bps, MIN_NONZERO_INTERVAL)
     }
 
     /// Sample the next deadline-bounded periodic interval uniformly in
@@ -109,20 +95,24 @@ impl JitterSchedule {
     /// peers. Clamped to `>= min(1ms, base)` whenever `base > Duration::ZERO`;
     /// returns [`Duration::ZERO`] when `base` is zero.
     pub fn next_bounded_interval(&mut self) -> Duration {
+        self.sample_interval(0, MIN_NONZERO_INTERVAL.min(self.base))
+    }
+
+    fn sample_interval(&mut self, upper_bps: u16, floor: Duration) -> Duration {
         if self.base.is_zero() {
             return Duration::ZERO;
         }
         let base_ns = self.base.as_nanos();
         let bps = u128::from(self.jitter_bps);
         let min_ns = base_ns * (BPS_DENOM - bps) / BPS_DENOM;
-        let span = base_ns.saturating_sub(min_ns);
+        let max_ns = base_ns * (BPS_DENOM + u128::from(upper_bps)) / BPS_DENOM;
+        let span = max_ns - min_ns;
         let offset = if span == 0 {
             0
         } else {
             self.next_u128() % (span + 1)
         };
-        let min_floor = MIN_NONZERO_INTERVAL.min(self.base);
-        duration_from_nanos_u128(min_ns + offset).max(min_floor)
+        duration_from_nanos_u128(min_ns + offset).max(floor)
     }
 
     #[inline]
@@ -158,6 +148,46 @@ fn duration_from_nanos_u128(nanos: u128) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_intervals_preserve_both_splitmix_advances() {
+        let mut symmetric = JitterSchedule::from_seed(Duration::from_secs(5), 2_000, 42);
+        let mut bounded = symmetric.clone();
+        assert_eq!(symmetric.clone().next_u64(), 0x28ef_e333_b266_f103);
+        for (wide, short) in [
+            (4_331_546_150, 4_960_099_101),
+            (4_635_048_791, 4_037_676_096),
+            (4_556_221_664, 4_654_254_268),
+        ] {
+            assert_eq!(symmetric.next_interval(), Duration::from_nanos(wide));
+            assert_eq!(bounded.next_bounded_interval(), Duration::from_nanos(short));
+            assert_eq!(symmetric.state, bounded.state);
+        }
+    }
+
+    #[test]
+    fn interval_floors_and_zero_span_draws() {
+        for base in [
+            Duration::ZERO,
+            Duration::from_micros(500),
+            Duration::from_millis(1),
+            Duration::MAX,
+        ] {
+            let mut fixed = JitterSchedule::from_seed(base, 0, 42);
+            let floor = if base.is_zero() {
+                base
+            } else {
+                MIN_NONZERO_INTERVAL
+            };
+            assert_eq!(fixed.next_interval(), base.max(floor));
+            assert_eq!(fixed.next_bounded_interval(), base);
+            assert_eq!(fixed.state, 42);
+            let mut heartbeat = JitterSchedule::from_seed(base, u16::MAX, 42);
+            for _ in 0..64 {
+                assert!((floor.min(base)..=base).contains(&heartbeat.next_bounded_interval()));
+            }
+        }
+    }
 
     #[test]
     fn same_seed_is_identical_and_distinct_seeds_diverge() {

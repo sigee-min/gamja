@@ -85,7 +85,7 @@ const fn default_gear_array() -> [u64; 256] {
     let mut state = DEFAULT_GEAR_SEED;
     let mut i = 0;
     while i < 256 {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        state = state.wrapping_add(crate::hash::SPLITMIX_GAMMA);
         let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

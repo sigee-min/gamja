@@ -333,18 +333,20 @@ impl ClusterTelemetrySummary {
 
 /// Compute `(p50_ms, p99_ms)` from a 64-bucket power-of-two nanosecond histogram.
 pub fn latency_percentiles_ms(histogram: &[u64]) -> (f64, f64) {
-    let total: u64 = histogram.iter().copied().sum();
+    // At most 64 u64 counts, so even 99 * total fits comfortably in u128.
+    let bins = &histogram[..histogram.len().min(64)];
+    let total: u128 = bins.iter().copied().map(u128::from).sum();
     if total == 0 {
         return (0.0, 0.0);
     }
-    let p50_target = (total as f64 * 0.50).ceil() as u64;
-    let p99_target = (total as f64 * 0.99).ceil() as u64;
-    let mut cumulative = 0u64;
+    let p50_target = total.div_ceil(2);
+    let p99_target = (total * 99).div_ceil(100);
+    let mut cumulative = 0u128;
     let mut p50_ms = 0.0;
     let mut p99_ms = 0.0;
     let mut got_p50 = false;
-    for (bucket, &count) in histogram.iter().take(64).enumerate() {
-        cumulative = cumulative.saturating_add(count);
+    for (bucket, &count) in bins.iter().enumerate() {
+        cumulative += u128::from(count);
         let ns = 1u64.checked_shl(bucket as u32).unwrap_or(u64::MAX);
         let ms = ns as f64 / 1_000_000.0;
         if !got_p50 && cumulative >= p50_target {
@@ -408,5 +410,48 @@ pub(crate) mod latency_histogram_serde {
         }
 
         deserializer.deserialize_tuple(64, Visitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::latency_percentiles_ms;
+
+    #[test]
+    fn exact_ranks_for_large_counts() {
+        let mut bins = [0; 64];
+        bins[..2].copy_from_slice(&[u64::MAX, 1]);
+        assert_eq!(latency_percentiles_ms(&bins), (1e-6, 1e-6));
+        bins[..2].copy_from_slice(&[1 << 52, (1 << 52) + 1]);
+        assert_eq!(latency_percentiles_ms(&bins), (2e-6, 2e-6));
+        bins.fill(u64::MAX);
+        assert_eq!(
+            latency_percentiles_ms(&bins),
+            ((1u64 << 31) as f64 / 1e6, (1u64 << 63) as f64 / 1e6)
+        );
+    }
+
+    #[test]
+    fn percentile_boundaries_use_only_the_first_64_bins() {
+        assert_eq!(latency_percentiles_ms(&[]), (0.0, 0.0));
+        assert_eq!(latency_percentiles_ms(&[0; 64]), (0.0, 0.0));
+        let mut bins = [0; 65];
+        bins[64] = u64::MAX;
+        bins[..2].copy_from_slice(&[99, 1]);
+        assert_eq!(latency_percentiles_ms(&bins), (1e-6, 1e-6));
+        bins[1] += 1;
+        assert_eq!(latency_percentiles_ms(&bins), (1e-6, 2e-6));
+    }
+
+    #[cfg(any(feature = "control", feature = "table"))]
+    #[test]
+    fn wire_histogram_requires_exact_width() {
+        for width in [63, 64, 65] {
+            let bins = serde_json::json!(vec![0u64; width]);
+            assert_eq!(
+                super::latency_histogram_serde::deserialize(bins).is_ok(),
+                width == 64
+            );
+        }
     }
 }

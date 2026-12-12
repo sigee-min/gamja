@@ -13,11 +13,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// Golden-ratio 64-bit mixing constant from Firefox / `rustc-hash` (FxHash64).
 const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
+/// Odd Weyl increment used to advance SplitMix64 state.
+pub const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// Deterministic SplitMix64 64-bit avalanche mixer for consistent hashing,
 /// cache sharding, and point filters.
 #[inline]
 pub const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = x.wrapping_add(SPLITMIX_GAMMA);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)

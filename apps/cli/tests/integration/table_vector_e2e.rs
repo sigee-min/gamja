@@ -145,7 +145,7 @@ fn build_vecs(
 ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
     let mut s = seed;
     let mut next = || -> f32 {
-        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        s = s.wrapping_add(model::hash::SPLITMIX_GAMMA);
         let z = ((s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
             ^ (((s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)) >> 27))
             .wrapping_mul(0x94d0_49bb_1331_11eb);
