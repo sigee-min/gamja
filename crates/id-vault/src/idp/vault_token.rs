@@ -142,12 +142,9 @@ impl OidcIdp {
         }
         let _role_arn = evaluate_vault_role_trust(iam, &claims, role_name)?;
 
-        let (groups, mut tags) = self
-            .dir
-            .effective_groups_and_tags(&claims.tenant, &user.user_id)?;
-        for (k, v) in &user.principal_tags {
-            tags.insert(k.clone(), v.clone());
-        }
+        let (groups, tags) =
+            self.dir
+                .user_groups_and_tags(&claims.tenant, &user.user_id, user.principal_tags)?;
         let vault_claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
             tenant: &claims.tenant,

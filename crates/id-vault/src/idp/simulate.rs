@@ -46,12 +46,9 @@ pub fn simulate_token(
         .ok_or(Error::NotFound)?;
     let tenant = idp.dir.get_or_default_tenant(&req.tenant)?;
     let email_allowed = is_email_allowed(&user.email, &tenant.email_policy.allowed_email_domains)?;
-    let (groups, mut tags) = idp
-        .dir
-        .effective_groups_and_tags(&req.tenant, &req.user_id)?;
-    for (k, v) in &user.principal_tags {
-        tags.insert(k.clone(), v.clone());
-    }
+    let (groups, tags) =
+        idp.dir
+            .user_groups_and_tags(&req.tenant, &req.user_id, user.principal_tags)?;
     let scope = if req.scopes.is_empty() {
         "openid profile email".to_owned()
     } else {

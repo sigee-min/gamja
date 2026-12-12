@@ -129,4 +129,17 @@ impl DirectoryService {
         })?;
         Ok((groups, tags))
     }
+
+    /// User tags override group tags. Enforce the limit on distinct keys after merging.
+    pub(in crate::idp) fn user_groups_and_tags(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        user_tags: BTreeMap<String, String>,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        let (groups, mut tags) = self.effective_groups_and_tags(tenant, user_id)?;
+        tags.extend(user_tags);
+        validate_principal_tags(&tags)?;
+        Ok((groups, tags))
+    }
 }
