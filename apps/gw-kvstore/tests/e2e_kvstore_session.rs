@@ -94,18 +94,34 @@ async fn e2e_ordered_mixed_pipeline_large_replies_and_cross_tenant_scan() {
             RespValue::ok()
         );
     }
-    let keys: Vec<String> = (0..24).map(|i| format!("big:{}", i % 4)).collect();
-    let mut pipeline: Vec<Vec<&str>> = keys.iter().map(|k| vec!["GET", k.as_str()]).collect();
-    pipeline.push(vec!["PING", "tail"]);
-    a.write_pipeline(&pipeline).await;
-    for i in 0..24 {
+    for size in [1usize, 24, 64] {
+        let before = stack.pod_a.plane().snapshot();
+        let keys: Vec<String> = (0..size).map(|i| format!("big:{}", i % 4)).collect();
+        let mut pipeline: Vec<Vec<&str>> = keys.iter().map(|k| vec!["GET", k.as_str()]).collect();
+        pipeline.extend([vec!["SELECT", "0"], vec!["GET", "k"], vec!["PING", "tail"]]);
+        a.write_pipeline(&pipeline).await;
+        for i in 0..size {
+            assert_eq!(
+                a.read_frame().await.unwrap(),
+                RespValue::bulk(values[i % 4].clone()),
+                "reply {i} out of order in batch of {size}"
+            );
+        }
+        assert_eq!(a.read_frame().await.unwrap(), RespValue::ok());
+        assert_eq!(a.read_frame().await.unwrap(), RespValue::bulk("v"));
+        assert_eq!(a.read_frame().await.unwrap(), RespValue::bulk("tail"));
+
+        let after = stack.pod_a.plane().snapshot();
         assert_eq!(
-            a.read_frame().await.unwrap(),
-            RespValue::bulk(values[i % 4].clone()),
-            "reply {i} out of order"
+            after.data.admitted_total - before.data.admitted_total,
+            size as u64 + 1
         );
+        assert_eq!(
+            after.control.admitted_total - before.control.admitted_total,
+            2
+        );
+        assert_eq!((after.data.inflight, after.control.inflight), (0, 0));
     }
-    assert_eq!(a.read_frame().await.unwrap(), RespValue::bulk("tail"));
 
     // 3. Cross-tenant SCAN over the live K >= 4 keyspace: same key names, disjoint views.
     let mut expected_a = BTreeSet::new();

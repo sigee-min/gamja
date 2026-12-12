@@ -10,14 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// Default deterministic seed used when `GAMJA_PROP_SEED` is not set.
 pub const DEFAULT_PROP_SEED: u64 = 0x5EED_4A4D_6A57_12A1;
 
-/// Single SplitMix64 mixing step.
-#[inline]
-pub const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
+pub use model::hash::splitmix64;
 
 /// Resolves the active property seed from `GAMJA_PROP_SEED` (decimal or `0x`-hex),
 /// falling back to `default_seed`.
@@ -77,7 +70,7 @@ impl PropRng {
     /// Produces the next pseudo-random `u64`.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.state = self.state.wrapping_add(model::hash::SPLITMIX_GAMMA);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -541,7 +534,7 @@ where
     let seed = prop_seed(default_seed);
     let cases = prop_cases(default_cases);
     for case in 0..cases {
-        let case_seed = splitmix64(seed ^ (case as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let case_seed = splitmix64(seed ^ (case as u64).wrapping_mul(model::hash::SPLITMIX_GAMMA));
         let mut rng = PropRng::new(case_seed);
         let res = catch_unwind(AssertUnwindSafe(|| body(&mut rng, case)));
         if let Err(payload) = res {

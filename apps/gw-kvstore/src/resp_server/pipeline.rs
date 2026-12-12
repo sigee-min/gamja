@@ -11,7 +11,7 @@ use crate::plane::{classify_resp_plane, resp_rejection_value};
 use bytes::Bytes;
 use gateway_kit::plane::{PlaneClass, PlanePermit};
 use kvstore::{RespValue, RespVersion, encoded_len, engine::ERR_NOAUTH};
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 use tokio::time::timeout_at;
 
 const ERR_SUBSCRIBED_CONTEXT: &str =
@@ -19,13 +19,17 @@ const ERR_SUBSCRIBED_CONTEXT: &str =
 
 /// One decoded pipeline frame awaiting its in-order reply.
 pub(super) enum PipelineEntry {
-    Command(Vec<Bytes>),
+    Command {
+        args: Vec<Bytes>,
+        kind: Option<CommandKind>,
+        class: PlaneClass,
+    },
     Invalid,
     Fatal(RespValue),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CommandKind {
+pub(super) enum CommandKind {
     Auth,
     Hello,
     Ping,
@@ -61,22 +65,34 @@ fn resp2_subscribed(conn: &ConnState) -> bool {
     conn.sub_count > 0 && conn.session.resp_version == RespVersion::Resp2
 }
 
-fn runs_on_engine(conn: &ConnState, entry: &PipelineEntry) -> bool {
-    matches!(entry, PipelineEntry::Command(args)
-        if classify_command(args) == Some(CommandKind::Engine))
-        && conn.session.authenticated
-        && !resp2_subscribed(conn)
+impl PipelineEntry {
+    pub(super) fn command(args: Vec<Bytes>) -> Self {
+        Self::Command {
+            kind: classify_command(&args),
+            class: classify_resp_plane(&args),
+            args,
+        }
+    }
+
+    fn engine_plane(&self) -> Option<PlaneClass> {
+        match self {
+            Self::Command {
+                kind: Some(CommandKind::Engine),
+                class,
+                ..
+            } => Some(*class),
+            _ => None,
+        }
+    }
 }
 
 /// Execute the next pipeline step: one maximal same-plane engine chunk or one non-engine entry.
 pub(super) async fn run_step(conn: &mut ConnState) -> SessionAction {
-    let Some(front) = conn.pending.front() else {
-        return SessionAction::Continue;
-    };
-    if let PipelineEntry::Command(args) = front
-        && runs_on_engine(conn, front)
+    // Authentication and subscription state may change between decoded entries.
+    if conn.session.authenticated
+        && !resp2_subscribed(conn)
+        && let Some(class) = conn.pending.front().and_then(PipelineEntry::engine_plane)
     {
-        let class = classify_resp_plane(args);
         return run_engine_chunk(conn, class).await;
     }
     let Some(entry) = conn.pending.pop_front() else {
@@ -99,19 +115,8 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
             return SessionAction::Continue;
         }
     };
-    let mut batch: Vec<Vec<Bytes>> = Vec::new();
-    while let Some(front) = conn.pending.front() {
-        if !matches!(
-            front,
-            PipelineEntry::Command(args)
-                if runs_on_engine(conn, front) && classify_resp_plane(args) == class
-        ) {
-            break;
-        }
-        if let Some(PipelineEntry::Command(args)) = conn.pending.pop_front() {
-            batch.push(args);
-        }
-    }
+    // Transfer the deque itself. Its head is the resume cursor across output stops.
+    let mut pending = std::mem::take(&mut conn.pending);
     let mut remaining = conn
         .server
         .limits
@@ -125,28 +130,23 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
         .server
         .executors
         .run(class, move || {
-            let mut replies = Vec::new();
-            let mut cmds = batch.into_iter();
             let mut initial_permit = Some(first_permit);
-            for cmd in cmds.by_ref() {
+            let replies = drain_chunk(&mut pending, class, |cmd| {
                 let permit = match initial_permit.take() {
                     Some(p) => Ok(p),
                     None => plane.try_acquire_post_auth(class),
                 };
                 let reply = match permit {
-                    Ok(_permit) => engine.execute_with_budget(&mut session, &cmd, &mut remaining),
+                    Ok(_permit) => engine.execute_with_budget(&mut session, cmd, &mut remaining),
                     Err(rej) => {
                         let reply = resp_rejection_value(rej);
                         remaining = remaining.saturating_sub(encoded_len(&reply, version));
                         reply
                     }
                 };
-                replies.push(reply);
-                if remaining == 0 {
-                    break;
-                }
-            }
-            (session, replies, cmds.collect::<Vec<_>>())
+                (reply, remaining == 0)
+            });
+            (session, replies, pending)
         })
         .await;
 
@@ -155,11 +155,32 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
         return SessionAction::Close;
     };
     conn.session = session;
-    for args in rest.into_iter().rev() {
-        conn.pending.push_front(PipelineEntry::Command(args));
-    }
+    conn.pending = rest;
     conn.push_replies(replies);
     SessionAction::Continue
+}
+
+fn drain_chunk(
+    pending: &mut VecDeque<PipelineEntry>,
+    class: PlaneClass,
+    mut execute: impl FnMut(&[Bytes]) -> (RespValue, bool),
+) -> Vec<RespValue> {
+    let mut replies = Vec::new();
+    while let Some(PipelineEntry::Command { args, .. }) = pending.pop_front_if(|entry| {
+        let matched = entry.engine_plane() == Some(class);
+        #[cfg(test)]
+        if matched {
+            tests::POPS.set(tests::POPS.get() + 1);
+        }
+        matched
+    }) {
+        let (reply, output_full) = execute(&args);
+        replies.push(reply);
+        if output_full {
+            break;
+        }
+    }
+    replies
 }
 
 async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAction {
@@ -180,13 +201,15 @@ async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAc
                 conn.push_frame(&RespValue::error("ERR invalid command frame"));
                 SessionAction::Continue
             }
-            PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd, None).await,
+            PipelineEntry::Command { args, kind, .. } => {
+                dispatch_command(conn, &args, kind, None).await
+            }
             PipelineEntry::Fatal(_) => SessionAction::Close,
         };
     }
 
     let class = match &entry {
-        PipelineEntry::Command(cmd) => classify_resp_plane(cmd),
+        PipelineEntry::Command { class, .. } => *class,
         PipelineEntry::Invalid | PipelineEntry::Fatal(_) => PlaneClass::default_unclassified(),
     };
     let permit = match conn.server.plane.try_acquire_post_auth(class) {
@@ -201,7 +224,9 @@ async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAc
             conn.push_frame(&RespValue::error("ERR invalid command frame"));
             SessionAction::Continue
         }
-        PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd, Some(permit)).await,
+        PipelineEntry::Command { args, kind, .. } => {
+            dispatch_command(conn, &args, kind, Some(permit)).await
+        }
         PipelineEntry::Fatal(_) => SessionAction::Close,
     }
 }
@@ -223,10 +248,11 @@ fn ping_reply(conn: &ConnState, args: &[Bytes]) -> RespValue {
 async fn dispatch_command(
     conn: &mut ConnState,
     cmd: &[Bytes],
+    kind: Option<CommandKind>,
     permit: Option<PlanePermit>,
 ) -> SessionAction {
     let args = cmd.get(1..).unwrap_or(&[]);
-    match classify_command(cmd) {
+    match kind {
         None => conn.push_frame(&RespValue::error("ERR empty or invalid command")),
         Some(kind)
             if resp2_subscribed(conn)
@@ -275,4 +301,47 @@ async fn dispatch_command(
         }
     }
     SessionAction::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static POPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn every_output_stop_resumes_without_requeueing() {
+        for size in [1, 24, 64] {
+            let mut pending: VecDeque<_> = (0..size)
+                .map(|i| {
+                    PipelineEntry::command(vec![Bytes::from_static(b"GET"), Bytes::from(vec![i])])
+                })
+                .collect();
+            pending.push_back(PipelineEntry::command(vec![
+                Bytes::from_static(b"SELECT"),
+                Bytes::from_static(b"0"),
+            ]));
+            let mut executed = 0;
+            POPS.set(0);
+            for _ in 0..size {
+                let replies = drain_chunk(&mut pending, PlaneClass::Data, |args| {
+                    assert_eq!(args[1][0], executed);
+                    executed += 1;
+                    (RespValue::ok(), true)
+                });
+                assert_eq!(replies.len(), 1);
+                assert_eq!(pending.len(), 1 + usize::from(size - executed));
+            }
+            assert_eq!(executed, size);
+            // Each matched pop beyond the executed count would be a requeued command.
+            let requeues = POPS.get() - usize::from(executed);
+            assert_eq!(requeues, 0);
+            assert_eq!(
+                pending.front().and_then(PipelineEntry::engine_plane),
+                Some(PlaneClass::Control)
+            );
+        }
+    }
 }

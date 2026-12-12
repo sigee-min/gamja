@@ -1568,7 +1568,7 @@ async fn plan_500_nodes_5ms_latency_concurrency_16_under_1s_bounded_parallelism(
 async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
     let mut seed: u64 = 0x57AC_1501_2026_0001;
     let mut next_u64 = || {
-        seed = splitmix64(seed.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        seed = splitmix64(seed.wrapping_add(model::hash::SPLITMIX_GAMMA));
         seed
     };
 

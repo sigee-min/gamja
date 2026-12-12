@@ -292,7 +292,7 @@ impl ConnState {
         while self.pending.len() < max_entries && !self.read_buf.is_empty() {
             match self.decoder.decode(&mut self.read_buf) {
                 Ok(Some(frame)) => self.pending.push_back(match frame.into_command_args() {
-                    Some(args) => PipelineEntry::Command(args),
+                    Some(args) => PipelineEntry::command(args),
                     None => PipelineEntry::Invalid,
                 }),
                 Ok(None) => return,

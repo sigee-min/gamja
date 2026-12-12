@@ -452,7 +452,7 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
     let mut rand_bytes = |len: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
-            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            seed = seed.wrapping_add(model::hash::SPLITMIX_GAMMA);
             let mut z = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;
