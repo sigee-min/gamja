@@ -1,9 +1,9 @@
-//! Demand-driven active-stripe pollers with baseline-gated activation and
+//! Demand-driven active-stripe pollers with pass-gated activation and
 //! lifecycle-bound query admission.
 //!
 //! A new stripe poller first runs the bounded baseline cycle of its delivery window
 //! ([`LookbackCursor`]) and publishes the outcome through a `watch` channel; subscriptions
-//! that need the stripe are confirmed only once it is [`Activation::Ready`]. A steady-state
+//! that need the stripe are confirmed after a pass started for their join. A steady-state
 //! [`WindowFault`] resets the stripe: every local subscriber routed through it is
 //! disconnected with an explicit reason and the poller exits.
 //!
@@ -42,7 +42,7 @@ pub(crate) const ACTIVATION_TIMED_OUT_ERR: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activation {
     Priming,
-    Ready,
+    Ready(u64),
     Failed(ActivationError),
 }
 
@@ -71,6 +71,7 @@ pub(crate) struct StripePollerHandle {
     stopped: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
     activation: watch::Receiver<Activation>,
+    started: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -79,8 +80,17 @@ impl StripePollerHandle {
         drop(self);
     }
 
-    pub(crate) fn activation(&self) -> watch::Receiver<Activation> {
-        self.activation.clone()
+    /// A pass already in progress may have scanned past a pre-join row.
+    pub(crate) fn next_pass(&self) -> (u64, watch::Receiver<Activation>) {
+        (
+            self.started.load(Ordering::SeqCst) + 1,
+            self.activation.clone(),
+        )
+    }
+
+    /// The creating command reserved its membership before this task was spawned.
+    pub(crate) fn first_pass(&self) -> (u64, watch::Receiver<Activation>) {
+        (1, self.activation.clone())
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -138,6 +148,7 @@ struct PollerRun {
     stopped: Arc<AtomicBool>,
     stop_rx: watch::Receiver<bool>,
     cursor: LookbackCursor,
+    started: Arc<AtomicU64>,
 }
 
 pub(crate) fn spawn_stripe_poller(spec: StripePollerSpec) -> StripePollerHandle {
@@ -145,7 +156,9 @@ pub(crate) fn spawn_stripe_poller(spec: StripePollerSpec) -> StripePollerHandle 
     let (activation_tx, activation) = watch::channel(Activation::Priming);
     let stopped = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + spec.activation_timeout;
+    let started = Arc::new(AtomicU64::new(0));
     let run = PollerRun {
+        started: Arc::clone(&started),
         pk: pubsub_pk(&spec.scope.namespace, &spec.scope.cluster, spec.stripe),
         spec,
         stopped: Arc::clone(&stopped),
@@ -157,6 +170,7 @@ pub(crate) fn spawn_stripe_poller(spec: StripePollerSpec) -> StripePollerHandle 
         stopped,
         stop_tx,
         activation,
+        started,
         task,
     }
 }
@@ -191,7 +205,7 @@ async fn run_poller(
         }
         BaselineOutcome::Stopped => return,
     }
-    let _ = activation_tx.send(Activation::Ready);
+    run.confirm_pass(&activation_tx);
 
     let mut schedule = JitterSchedule::new_random(run.spec.poll_interval, run.spec.jitter_bps);
     let mut delay = schedule.next_bounded_interval();
@@ -202,7 +216,8 @@ async fn run_poller(
             _ = tokio::time::sleep(delay) => {}
         }
         match run.cycle(None).await {
-            CycleOutcome::Complete | CycleOutcome::Backpressure | CycleOutcome::Failed => {}
+            CycleOutcome::Complete => run.confirm_pass(&activation_tx),
+            CycleOutcome::Backpressure | CycleOutcome::Failed => {}
             CycleOutcome::Stopped => return,
             CycleOutcome::Fault(fault) => {
                 if let Some(broker) = run.spec.broker.upgrade() {
@@ -218,6 +233,12 @@ async fn run_poller(
 }
 
 impl PollerRun {
+    // Only this task advances the pass number. Publish it after the last page
+    // has finished dispatching, never for a partial or failed pass.
+    fn confirm_pass(&self, tx: &watch::Sender<Activation>) {
+        tx.send_replace(Activation::Ready(self.started.load(Ordering::Relaxed)));
+    }
+
     /// Prime the cursor with one paginated pass, suppressing every observed row.
     /// Publications racing activation may be seen here or delivered in a later cycle.
     ///
@@ -259,6 +280,7 @@ impl PollerRun {
 
     /// Read the whole window once (page by page) and act on every row.
     async fn cycle(&mut self, deadline: Option<Instant>) -> CycleOutcome {
+        self.started.fetch_add(1, Ordering::SeqCst);
         let mut after_sk = match self.cursor.begin_cycle(self.spec.clock.now_ms()) {
             Ok(sk) => sk,
             Err(fault) => return CycleOutcome::Fault(fault),

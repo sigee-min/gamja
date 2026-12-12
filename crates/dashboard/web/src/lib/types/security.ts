@@ -102,33 +102,22 @@ export interface WorkloadOidcIssuerConfig {
 }
 
 export interface ExternalAuthConfig {
+  revision: number;
   oidc: OidcExternalAuthConfig;
   saml: SamlExternalAuthConfig;
   scim: ScimExternalAuthConfig;
-  workload_oidc_issuers?: WorkloadOidcIssuerConfig[];
+  workload_oidc_issuers: WorkloadOidcIssuerConfig[];
   updated_at_ms: number;
 }
 
-export interface ExternalAuthUpsertReq {
-  oidc: {
-    enabled: boolean;
-    preset: OidcPreset;
-    issuer_url: string;
-    client_id: string;
-    client_secret?: string | null;
-    admin_claim: string;
-    admin_value: string;
-  };
-  saml: {
-    enabled: boolean;
-    idp_metadata_url?: string | null;
-    idp_metadata_xml?: string | null;
-    sp_entity_id?: string | null;
-  };
-  scim: {
-    enabled: boolean;
-  };
-}
+export type ExternalAuthSection =
+  | { oidc: Omit<OidcExternalAuthConfig, 'client_secret_masked'> & { client_secret: string | null }; saml?: never; scim?: never }
+  | { saml: Omit<SamlExternalAuthConfig, 'acs_url'>; oidc?: never; scim?: never }
+  | { scim: Pick<ScimExternalAuthConfig, 'enabled'>; oidc?: never; saml?: never };
+
+export type ExternalAuthUpsertReq =
+  | { settings: { expected_revision: number; change: ExternalAuthSection }; replace_issuers?: never }
+  | { replace_issuers: WorkloadOidcIssuerConfig[]; settings?: never };
 
 export interface OidcDiscoveryTestResp {
   ok: boolean;

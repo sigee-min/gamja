@@ -281,13 +281,29 @@ pub fn client_tls_with(verifier: Arc<dyn ServerCertVerifier>) -> Result<Arc<Clie
     Ok(Arc::new(cfg))
 }
 
+/// PEM diagnostics for callers validating local TLS configuration.
+#[derive(Debug)]
+pub enum CertChainError {
+    Empty,
+    Malformed(rustls::pki_types::pem::Error),
+}
+
+// Keep peer-facing TLS failures generic while local configuration can report the cause.
+impl From<CertChainError> for Error {
+    fn from(_: CertChainError) -> Self {
+        invalid()
+    }
+}
+
 /// Parse a non-empty PEM certificate chain into owned `CertificateDer` entries.
-pub fn parse_cert_chain(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+pub fn parse_cert_chain(
+    pem: &[u8],
+) -> std::result::Result<Vec<CertificateDer<'static>>, CertChainError> {
     let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
+        .map_err(CertChainError::Malformed)?;
     if certs.is_empty() {
-        return Err(invalid());
+        return Err(CertChainError::Empty);
     }
     Ok(certs)
 }

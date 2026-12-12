@@ -11,39 +11,69 @@ fn issuer(i: usize) -> WorkloadOidcIssuerConfig {
     }
 }
 
-fn req_with(items: Vec<WorkloadOidcIssuerConfig>) -> ExternalAuthUpsertReq {
-    ExternalAuthUpsertReq {
-        workload_oidc_issuers: items,
-        ..Default::default()
+#[test]
+fn settings_snapshot_requires_all_sections_and_a_revision() {
+    let snapshot = serde_json::to_value(ExternalAuthConfig::default()).unwrap();
+    for key in ["revision", "oidc", "saml", "scim", "workload_oidc_issuers"] {
+        let mut partial = snapshot.clone();
+        partial.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<ExternalAuthConfig>(partial).is_err());
     }
+    for section in ["oidc", "saml", "scim"] {
+        for key in snapshot[section].as_object().unwrap().keys() {
+            let mut partial = snapshot.clone();
+            partial[section].as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<ExternalAuthConfig>(partial).is_err(),
+                "{section}.{key}"
+            );
+        }
+    }
+    let mut runtime = ExternalAuthRuntimeConfig::default();
+    runtime.config.revision = u64::MAX;
+    let request = ControllerExternalAuthUpsertReq {
+        expected_revision: u64::MAX,
+        change: ExternalAuthSection::Scim(ScimExternalAuthUpsertReq { enabled: true }),
+        bootstrap_secrets: None,
+    };
+    assert!(matches!(request.merge(runtime, 1), Err(Error::Conflict(_))));
 }
 
 #[test]
-fn external_auth_validation_redaction_and_legacy_compat() {
-    let mut req = ExternalAuthUpsertReq::default();
-    assert!(req.validate().is_ok());
-    req.oidc.enabled = true;
+fn external_auth_rejects_ambiguous_incomplete_and_masked_writes() {
+    for raw in [
+        r#"{}"#,
+        r#"{"settings":{"change":{"scim":{"enabled":true}}}}"#,
+        r#"{"settings":{"expected_revision":0,"change":{"scim":{}}}}"#,
+        r#"{"settings":{"expected_revision":0,"change":{"scim":{"enabled":true}}},"replace_issuers":[]}"#,
+        r#"{"settings":{"expected_revision":0,"change":{"scim":{"enabled":true},"saml":{"enabled":false}}}}"#,
+        r#"{"workload_oidc_issuers":[]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ExternalAuthUpsertReq>(raw).is_err(),
+            "{raw}"
+        );
+    }
+    let mut req = ControllerExternalAuthUpsertReq {
+        expected_revision: 0,
+        change: ExternalAuthSection::Oidc(OidcExternalAuthUpsertReq {
+            enabled: true,
+            ..Default::default()
+        }),
+        bootstrap_secrets: None,
+    };
     assert!(req.validate().is_err());
-    req.oidc.issuer_url = "https://idp.example.com".into();
-    req.oidc.client_id = "gamja-console".into();
-    req.oidc.client_secret = Some("super-secret-value-1234".into());
-    assert!(req.validate().is_ok() && !format!("{req:?}").contains("super-secret-value-1234"));
-    req.saml.enabled = true;
+    let ExternalAuthSection::Oidc(ref mut o) = req.change else {
+        unreachable!()
+    };
+    o.issuer_url = "https://idp.example.com".into();
+    o.client_id = "console".into();
+    o.client_secret = Some("****1234".into());
     assert!(req.validate().is_err());
-    req.saml.idp_metadata_url = Some("https://idp.example.com/saml/metadata".into());
-    assert!(req.validate().is_ok());
-
-    let cfg: ExternalAuthConfig = serde_json::from_str(
-        r#"{"oidc":{"enabled":false},"saml":{"enabled":false},"scim":{"enabled":false},"updated_at_ms":42}"#,
-    )
-    .unwrap();
-    assert!(cfg.workload_oidc_issuers.is_empty() && cfg.updated_at_ms == 42);
-    let lreq: ExternalAuthUpsertReq = serde_json::from_str(
-        r#"{"oidc":{"enabled":false},"saml":{"enabled":false},"scim":{"enabled":false}}"#,
-    )
-    .unwrap();
-    assert!(lreq.workload_oidc_issuers.is_empty() && lreq.validate().is_ok());
-
+    let cfg = ExternalAuthConfig {
+        updated_at_ms: 42,
+        ..Default::default()
+    };
     let empty_runtime = ExternalAuthRuntimeConfig::default();
     assert!(empty_runtime.is_uninitialized());
 
@@ -68,12 +98,12 @@ fn external_auth_validation_redaction_and_legacy_compat() {
 
 #[test]
 fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
-    let mut max_req = req_with((0..MAX_WORKLOAD_OIDC_ISSUERS).map(issuer).collect());
-    assert!(max_req.validate().is_ok());
-    max_req
-        .workload_oidc_issuers
-        .push(issuer(MAX_WORKLOAD_OIDC_ISSUERS));
-    assert!(max_req.validate().is_err());
+    let mut max_req = (0..MAX_WORKLOAD_OIDC_ISSUERS)
+        .map(issuer)
+        .collect::<Vec<_>>();
+    assert!(validate_workload_oidc_issuers(&max_req).is_ok());
+    max_req.push(issuer(MAX_WORKLOAD_OIDC_ISSUERS));
+    assert!(validate_workload_oidc_issuers(&max_req).is_err());
 
     for mutate_second in [
         (|s: &mut WorkloadOidcIssuerConfig| s.name = "  ISSUER-0 ".into())
@@ -82,7 +112,7 @@ fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
     ] {
         let mut second = issuer(1);
         mutate_second(&mut second);
-        assert!(req_with(vec![issuer(0), second]).validate().is_err());
+        assert!(validate_workload_oidc_issuers(&[issuer(0), second]).is_err());
     }
 
     for bad_url in [
@@ -95,7 +125,7 @@ fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
     ] {
         let mut it = issuer(0);
         it.issuer_url = bad_url.into();
-        assert!(req_with(vec![it]).validate().is_err());
+        assert!(validate_workload_oidc_issuers(&[it]).is_err());
     }
 
     let mut all_algs = issuer(0);
@@ -103,11 +133,11 @@ fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
         .iter()
         .map(|alg| alg.as_str().to_owned())
         .collect();
-    assert!(req_with(vec![all_algs]).validate().is_ok());
+    assert!(validate_workload_oidc_issuers(&[all_algs]).is_ok());
     for bad_alg in ["HS256", "none", "rs256", "PS256"] {
         let mut it = issuer(0);
         it.allowed_algorithms = vec![bad_alg.into()];
-        assert!(req_with(vec![it]).validate().is_err());
+        assert!(validate_workload_oidc_issuers(&[it]).is_err());
     }
 
     for bad_mutate in [
@@ -126,51 +156,59 @@ fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
     ] {
         let mut it = issuer(0);
         bad_mutate(&mut it);
-        assert!(req_with(vec![it]).validate().is_err());
+        assert!(validate_workload_oidc_issuers(&[it]).is_err());
     }
 
     let mut disabled_empty = issuer(0);
     disabled_empty.audiences.clear();
     disabled_empty.enabled = false;
-    assert!(req_with(vec![disabled_empty]).validate().is_ok());
+    assert!(validate_workload_oidc_issuers(&[disabled_empty]).is_ok());
 
     let mut blank_jwks = issuer(0);
     blank_jwks.jwks_uri_override = Some("   ".into());
     assert_eq!(blank_jwks.normalized().jwks_uri_override, None);
-    assert!(req_with(vec![blank_jwks.clone()]).validate().is_ok());
+    assert!(validate_workload_oidc_issuers(std::slice::from_ref(&blank_jwks)).is_ok());
     blank_jwks.jwks_uri_override = Some("https://keys.example.com/.well-known/jwks.json".into());
-    assert!(req_with(vec![blank_jwks]).validate().is_ok());
+    assert!(validate_workload_oidc_issuers(&[blank_jwks]).is_ok());
 }
 
 #[test]
 fn public_upsert_rejects_scim_token_and_bootstrap_while_controller_dto_validates_bootstrap() {
-    let from_ui: ExternalAuthUpsertReq =
-        serde_json::from_str(r#"{"scim":{"enabled":true}}"#).unwrap();
-    assert!(from_ui.scim.enabled);
-    assert!(from_ui.validate().is_ok());
+    let from_ui: ExternalAuthUpsertReq = serde_json::from_str(
+        r#"{"settings":{"expected_revision":0,"change":{"scim":{"enabled":true}}}}"#,
+    )
+    .unwrap();
+    let ExternalAuthUpsertReq::Settings {
+        expected_revision,
+        change,
+    } = from_ui
+    else {
+        unreachable!()
+    };
 
     // Public Console PUT DTO must reject caller-supplied SCIM static bearer tokens and bootstrap_secrets.
     assert!(
         serde_json::from_str::<ExternalAuthUpsertReq>(
-            r#"{"scim":{"enabled":true,"static_bearer_token":"scim_caller_supplied_0123456789"}}"#
+            r#"{"settings":{"expected_revision":0,"change":{"scim":{"enabled":true,"static_bearer_token":"scim_caller_supplied_0123456789"}}}}"#
         )
         .is_err()
     );
     assert!(
         serde_json::from_str::<ExternalAuthUpsertReq>(
-            r#"{"scim":{"enabled":true},"bootstrap_secrets":{"scim_static_bearer_token":"scim_caller_supplied_0123456789"}}"#
+            r#"{"settings":{"expected_revision":0,"change":{"scim":{"enabled":true}},"bootstrap_secrets":{"scim_static_bearer_token":"scim_caller_supplied_0123456789"}}}"#
         )
         .is_err()
     );
 
     // Internal Controller DTO accepts and validates bootstrap_secrets with redacted Debug.
-    let with_bootstrap = ControllerExternalAuthUpsertReq::from_public(
-        from_ui,
-        Some(ExternalAuthBootstrapSecrets {
+    let with_bootstrap = ControllerExternalAuthUpsertReq {
+        expected_revision,
+        change,
+        bootstrap_secrets: Some(ExternalAuthBootstrapSecrets {
             oidc_client_secret: Some(SecretString::new("oidc-bootstrap-secret-1234")),
             scim_static_bearer_token: Some(SecretString::new("scim_static_token_0123456789")),
         }),
-    );
+    };
     assert!(with_bootstrap.validate().is_ok());
     let dbg = format!("{with_bootstrap:?}");
     assert!(

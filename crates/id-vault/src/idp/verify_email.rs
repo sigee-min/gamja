@@ -41,13 +41,12 @@ struct StoredEmailVerification {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SendVerificationReq {
     pub tenant: String,
     pub user_id: String,
     #[serde(default)]
     pub email: Option<String>,
-    #[serde(default)]
-    pub client_ip: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -125,6 +124,7 @@ impl EmailVerifier {
         &self,
         keys: &crate::crypto::KeyHierarchy,
         req: &SendVerificationReq,
+        source_ip: std::net::IpAddr,
     ) -> Result<SendVerificationResp> {
         let user = self
             .dir
@@ -140,9 +140,7 @@ impl EmailVerifier {
         }
 
         self.check_rate_limit(&format!("addr:{}:{target_email}", req.tenant))?;
-        if let Some(ip) = &req.client_ip {
-            self.check_rate_limit(&format!("ip:{ip}"))?;
-        }
+        self.check_rate_limit(&format!("ip:{source_ip}"))?;
 
         if req.email.is_some() && target_email != user.email {
             let pending = target_email.clone();

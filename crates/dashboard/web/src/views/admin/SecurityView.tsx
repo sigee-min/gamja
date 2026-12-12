@@ -28,6 +28,7 @@ export function SecurityView({
   const [editing, setEditing] = React.useState<SsoProvider | null>(null);
   const {
     authState,
+    loadError,
     setAuthState,
     oidcSecretInput,
     setOidcSecretInput,
@@ -60,8 +61,9 @@ export function SecurityView({
       ]}
     >
       <TabsContent value="sso" className="space-y-4">
-        <SsoProvidersCard state={authState} onEdit={setEditing} />
-        <Sheet open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
+        {loadError && <p role="alert">{loadError.message}</p>}
+        {!loadError && authState.revision !== null && <SsoProvidersCard state={authState} onEdit={setEditing} />}
+        <Sheet open={authState.revision !== null && editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
           <SheetContent size="master-detail">
             <SheetHeader>
               <SheetTitle>{editing ? t(`security.${editing}_title`) : ''}</SheetTitle>
@@ -102,6 +104,7 @@ export function SecurityView({
                   rotateBusy={rotateBusy}
                   copiedKey={copiedKey}
                   saving={savingSection === 'scim'}
+                  refreshError={loadError}
                   onChange={(updater) =>
                     setAuthState((prev) => ({ ...prev, scim: updater(prev.scim) }))
                   }

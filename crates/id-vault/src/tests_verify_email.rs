@@ -238,8 +238,8 @@ async fn concurrent_invalid_attempts_enforce_attempt_limit_under_cas_conflicts()
                 tenant: "acme".into(),
                 user_id: "alice".into(),
                 email: None,
-                client_ip: None,
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         )
         .await?;
     let valid_otp = extract_otp(&h.mail.sent.lock().last().expect("mail").text_body);
@@ -323,8 +323,8 @@ async fn stale_invalid_attempt_stops_when_challenge_is_replaced() -> Result<()> 
                 tenant: "acme".into(),
                 user_id: "bob".into(),
                 email: None,
-                client_ip: None,
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         )
         .await?;
 
@@ -349,8 +349,8 @@ async fn stale_invalid_attempt_stops_when_challenge_is_replaced() -> Result<()> 
                 tenant: "acme".into(),
                 user_id: "bob".into(),
                 email: None,
-                client_ip: None,
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         )
         .await?;
     let otp2 = extract_otp(&h.mail.sent.lock().last().expect("mail").text_body);
@@ -479,8 +479,8 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
                 tenant: "acme".into(),
                 user_id: "carol".into(),
                 email: Some("new-carol@acme.test".into()),
-                client_ip: None,
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         )
         .await?;
 

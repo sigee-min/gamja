@@ -86,6 +86,8 @@ pub(super) enum SplitSnapshotRow {
 pub(super) struct DecodedSplitSnapshot {
     pub(super) schema: TableSchema,
     pub(super) epoch: u64,
+    pub(super) source_owner: u64,
+    pub(super) digest: [u8; 32],
     pub(super) start_pk: Vec<u8>,
     pub(super) end_pk: Option<Vec<u8>>,
     pub(super) after_row_key: Option<Vec<u8>>,
@@ -137,6 +139,8 @@ pub(super) fn begin_split_snapshot(
     out.push(0);
     let row_count_pos = out.len();
     out.extend_from_slice(&0u32.to_be_bytes());
+    // The source owner follows the count. Zero denotes an unfenced warm page.
+    out.extend_from_slice(&0u64.to_be_bytes());
     if out.len() > MAX_SPLIT_SNAPSHOT_BYTES {
         return Err(Error::ResourceExhausted(
             "split range snapshot header exceeds 8 MiB bound".into(),
@@ -199,6 +203,7 @@ pub(super) fn append_split_snapshot_raw_row(
 pub struct SplitSnapshotHeader<'a> {
     schema: TableSchema,
     epoch: u64,
+    frame: &'a [u8],
     body: model::binary::ByteCursor<'a>,
 }
 
@@ -217,6 +222,7 @@ impl<'a> SplitSnapshotHeader<'a> {
         Ok(Self {
             schema,
             epoch,
+            frame: bytes,
             body,
         })
     }
@@ -248,6 +254,7 @@ pub(super) fn decode_split_snapshot(
     let SplitSnapshotHeader {
         schema,
         epoch,
+        frame,
         body: mut cur,
     } = header;
     let start_len = cur.read_u16_be()? as usize;
@@ -278,6 +285,7 @@ pub(super) fn decode_split_snapshot(
         _ => return Err(Error::corruption("invalid split snapshot is_final flag")),
     };
     let row_count = cur.read_u32_be()? as usize;
+    let source_owner = cur.read_u64_be()?;
     let mut rows = Vec::with_capacity(row_count.min(4096));
     for _ in 0..row_count {
         let pk_len = cur.read_u16_be()? as usize;
@@ -318,6 +326,8 @@ pub(super) fn decode_split_snapshot(
     }
     cur.finish()?;
     Ok(DecodedSplitSnapshot {
+        digest: *blake3::hash(frame).as_bytes(),
+        source_owner,
         schema,
         epoch,
         start_pk,

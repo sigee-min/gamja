@@ -133,7 +133,7 @@ impl ExternalAuthSync {
         Ok(())
     }
 
-    async fn state_from_runtime(
+    pub(super) async fn state_from_runtime(
         &self,
         runtime: &ExternalAuthRuntimeConfig,
     ) -> Result<(

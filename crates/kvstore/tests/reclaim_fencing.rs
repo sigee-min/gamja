@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{InMemoryTablePort, MockClock, exec};
-use contracts::table::TableId;
+use contracts::table::{AttributeValue, Item, PutItemReq, ReturnValues, TableId, TablePort, codec};
 use kvstore::engine::schema;
 use kvstore::resp::RespValue;
 use kvstore::{KvEngine, SessionState};
@@ -398,4 +398,184 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
         exec(&engine, &mut sess1, &["HGET", "h_aba_del", "fresh_f"]),
         RespValue::bulk("fresh_v")
     );
+}
+
+fn seed(table: &InMemoryTablePort, pk: &str, sk: String) {
+    let item = Item::from([
+        (schema::ATTR_PK.into(), AttributeValue::S(pk.into())),
+        (schema::ATTR_SK.into(), AttributeValue::S(sk)),
+        (schema::ATTR_VAL.into(), AttributeValue::B(vec![42; 1024])),
+    ]);
+    let result = table.put_item(&PutItemReq {
+        table_id: TableId(99),
+        item,
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    assert!(result.is_ok(), "{result:?}");
+}
+
+fn oracle(table: &InMemoryTablePort, pk: &str) -> u64 {
+    table
+        .rows_for_pk(pk)
+        .into_iter()
+        .filter_map(|(sk, _)| schema::parse_subrow_version(&sk))
+        .max()
+        .unwrap_or_default()
+        + 1
+}
+
+#[test]
+fn each_family_can_supply_the_highest_retained_generation() {
+    for winner in 0..5 {
+        let (engine, table, _) = make_engine(1000);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        let key = "meteor-731";
+        let pk = schema::data_pk(&session.keyspace(), key.as_bytes()).unwrap();
+        for version in [15, 16, u64::MAX - 1] {
+            let keys = [
+                schema::hash_sk(version, b"field").unwrap(),
+                schema::list_sk(version, i64::MIN),
+                schema::set_sk(version, b"member").unwrap(),
+                schema::zset_member_sk(version, b"member").unwrap(),
+                schema::zset_score_sk(version, -3.5, b"member").unwrap(),
+            ];
+            for (i, sk) in keys.into_iter().enumerate() {
+                if version <= 16 || i == winner {
+                    seed(&table, &pk, sk);
+                }
+            }
+        }
+        let expected = oracle(&table, &pk);
+        assert_eq!(expected, u64::MAX);
+        assert_eq!(
+            exec(&engine, &mut session, &["SET", key, "ok"]),
+            RespValue::ok()
+        );
+        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
+        assert_eq!(schema::parse_meta(root.clone()).unwrap().version, expected);
+        assert!(matches!(
+            exec(&engine, &mut session, &["SET", key, "bad"]),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(table.get_raw_row(&pk, schema::META_SK), Some(root));
+    }
+}
+
+#[test]
+fn reaped_hash_bootstrap_bounds_candidate_reads_before_projection() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+    let mut first_bytes = None;
+    for count in [1, 128, 2048] {
+        let (engine, table, clock) = make_engine(10_000);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        let key = "meteor-731";
+        let pk = schema::data_pk(&session.keyspace(), key.as_bytes()).unwrap();
+        let payload = "v".repeat(1024);
+        assert_eq!(
+            exec(&engine, &mut session, &["HSET", key, "0000", &payload]),
+            RespValue::integer(1)
+        );
+        for i in 1..count {
+            seed(
+                &table,
+                &pk,
+                schema::hash_sk(1, format!("{i:04}").as_bytes()).unwrap(),
+            );
+        }
+        assert_eq!(
+            exec(&engine, &mut session, &["EXPIRE", key, "5"]),
+            RespValue::integer(1)
+        );
+        clock.advance_ms(6000);
+        assert!(table.reap_expired_ttl_secs(clock.now_ms() / 1000) >= 1);
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+        let expected = oracle(&table, &pk);
+        // Model decode-before-projection using real encoded attribute maps.
+        let encoded: BTreeMap<_, _> = table
+            .rows_for_pk(&pk)
+            .into_iter()
+            .map(|(sk, item)| {
+                (
+                    sk,
+                    codec::encode_attribute_value(&AttributeValue::M(item)).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(encoded.len(), count);
+        let stats = Arc::new([
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ]);
+        let counters = stats.clone();
+        table.query_calls.store(0, Ordering::SeqCst);
+        *table.query_page.lock() = Some(Box::new(move |req, page| {
+            assert_eq!(req.limit, 1);
+            assert!(!req.scan_index_forward && req.consistent_read);
+            assert_eq!(req.projection_expr.as_deref(), Some(schema::ATTR_SK));
+            assert!(req.exclusive_start_key.is_none());
+            for item in &mut page.items {
+                let AttributeValue::S(sk) = &item[schema::ATTR_SK] else {
+                    panic!()
+                };
+                let bytes = &encoded[sk];
+                let AttributeValue::M(mut decoded) = codec::decode_attribute_value(bytes)? else {
+                    panic!()
+                };
+                let AttributeValue::B(payload) = &decoded[schema::ATTR_VAL] else {
+                    panic!()
+                };
+                counters[0].fetch_add(bytes.len(), Ordering::SeqCst);
+                counters[1].fetch_add(1, Ordering::SeqCst);
+                counters[2].fetch_add(payload.len(), Ordering::SeqCst);
+                decoded.retain(|name, _| name == schema::ATTR_SK);
+                *item = decoded;
+            }
+            Ok(())
+        }));
+        assert_eq!(
+            exec(&engine, &mut session, &["SET", key, "ok"]),
+            RespValue::ok()
+        );
+        let pages = table.query_calls.load(Ordering::SeqCst);
+        let [bytes, decodes, payload] = stats.each_ref().map(|n| n.load(Ordering::SeqCst));
+        println!("orphans={count} pages={pages} bytes={bytes} decodes={decodes} payload={payload}");
+        assert_eq!(bytes, *first_bytes.get_or_insert(bytes));
+        assert_eq!((pages, decodes, payload), (5, 1, 1024));
+        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
+        assert_eq!(schema::parse_meta(root).unwrap().version, expected);
+    }
+}
+
+#[test]
+fn inconclusive_or_exhausted_recovery_never_publishes() {
+    for case in 0..4 {
+        let (engine, table, _) = make_engine(1000);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        let key = "meteor-731";
+        let pk = schema::data_pk(&session.keyspace(), key.as_bytes()).unwrap();
+        match case {
+            0 => seed(&table, &pk, schema::list_sk(u64::MAX, 0)),
+            1 => seed(&table, &pk, "H:broken".into()),
+            2 => {
+                *table.query_page.lock() = Some(Box::new(|_, _| {
+                    Err(model::Error::corruption("query failed"))
+                }))
+            }
+            _ => {
+                *table.query_page.lock() = Some(Box::new(move |_, page| {
+                    page.last_evaluated_key = Some(schema::table_key("pk", "cursor"));
+                    Ok(())
+                }))
+            }
+        }
+        assert!(matches!(
+            exec(&engine, &mut session, &["SET", key, "bad"]),
+            RespValue::SimpleError(_)
+        ));
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+    }
 }

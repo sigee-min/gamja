@@ -450,8 +450,8 @@ async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> 
                 tenant: "acme".to_owned(),
                 user_id: "alice".to_owned(),
                 email: None,
-                client_ip: Some("10.0.0.1".to_owned()),
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         )
         .await?;
     let sent: Vec<MailMessage> = std::mem::take(&mut *mail.sent.lock());
@@ -2136,3 +2136,5 @@ mod aws_compat {
         Ok(())
     }
 }
+
+mod listing;

@@ -26,6 +26,8 @@ use super::state::{
 };
 use crate::resp::RespValue;
 
+mod join;
+
 /// Hybrid bounded Pub/Sub broker combining microsecond in-pod delivery with
 /// demand-driven cross-pod `_gamja.kvstore.pubsub` fan-out.
 pub struct PubSubBroker {
@@ -123,6 +125,7 @@ impl PubSubBroker {
         let (disconnect_tx, disconnect_rx) = watch::channel(None);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let slot = SubscriberSlot {
+            commands: Arc::default(),
             scope: scope.clone(),
             tx,
             queued_bytes: Arc::clone(&queued_bytes),
@@ -159,7 +162,7 @@ impl PubSubBroker {
     }
 
     /// Subscribe `sub_id` to one or more exact channels (`SUBSCRIBE ch...`). Returns only
-    /// after every newly activated stripe completed its baseline scan.
+    /// after every required stripe completes a pass for the new registrations.
     pub async fn subscribe(
         self: &Arc<Self>,
         sub_id: u64,
@@ -170,7 +173,7 @@ impl PubSubBroker {
     }
 
     /// Subscribe `sub_id` to one or more glob patterns (`PSUBSCRIBE pat...`). Returns only
-    /// after every newly activated stripe completed its baseline scan.
+    /// after every required stripe completes a pass for the new registrations.
     pub async fn psubscribe(
         self: &Arc<Self>,
         sub_id: u64,
@@ -213,6 +216,7 @@ impl PubSubBroker {
             )));
         }
         let parsed = parse_names(raw, kind.label())?;
+        let command = self.lock_commands(sub_id).await?;
         let mut st = self.state.write().await;
         let (scope, existing_total, new_count) = {
             let Some(slot) = st.subscribers.get(&sub_id) else {
@@ -255,21 +259,15 @@ impl PubSubBroker {
                 st.total_subscriptions(sub_id),
             ));
         }
+        if added.is_empty() {
+            return Ok(frames);
+        }
+        let pending = join::Pending::new(self, command, kind, sub_id, scope, added);
         drop(st);
 
-        // Deliveries are routed only after every stripe finished its baseline, and before
-        // the confirmation is returned: nothing published after the reply is missed and a
-        // rolled-back subscription never queues messages.
         let activated = self.await_activation(activations.into_values()).await;
-        let mut st = self.state.write().await;
-        for name in &added {
-            if activated.is_ok() {
-                st.route_membership(kind, sub_id, &scope, name);
-            } else {
-                st.remove_membership(kind, sub_id, &scope, name);
-            }
-        }
-        activated.map(|()| frames)
+        pending.finish(activated).await?;
+        Ok(frames)
     }
 
     async fn remove_subscriptions(
@@ -279,6 +277,7 @@ impl PubSubBroker {
         raw: &[Bytes],
     ) -> Result<Vec<RespValue>, RespValue> {
         let (_, _, ack) = kind.verbs();
+        let _command = self.lock_commands(sub_id).await?;
         let mut st = self.state.write().await;
         let (scope, targets) = {
             let Some(slot) = st.subscribers.get(&sub_id) else {
@@ -307,16 +306,20 @@ impl PubSubBroker {
         Ok(frames)
     }
 
-    /// Wait (bounded by `activation_timeout`) until every stripe is `Ready`.
+    /// Wait (bounded by `activation_timeout`) until every stripe completes its required pass.
     async fn await_activation(
         &self,
-        activations: impl Iterator<Item = watch::Receiver<Activation>>,
+        activations: impl Iterator<Item = (u64, watch::Receiver<Activation>)>,
     ) -> Result<(), RespValue> {
         let mut pending: Vec<_> = activations
-            .map(|mut rx| {
+            .map(|(target, mut rx)| {
                 Box::pin(async move {
                     let state = rx
-                        .wait_for(|a| *a != Activation::Priming)
+                        .wait_for(|a| match a {
+                            Activation::Priming => false,
+                            Activation::Ready(pass) => *pass >= target,
+                            Activation::Failed(_) => true,
+                        })
                         .await
                         .map(|a| *a)
                         .map_err(|_| {
@@ -538,12 +541,12 @@ impl PubSubBroker {
         st: &mut BrokerState,
         scope: &PubSubScope,
         stripe: u8,
-    ) -> watch::Receiver<Activation> {
+    ) -> (u64, watch::Receiver<Activation>) {
         let key = (scope.clone(), stripe);
         if let Some(handle) = st.active_pollers.get(&key)
             && !handle.failed()
         {
-            return handle.activation();
+            return handle.next_pass();
         }
         let handle = spawn_stripe_poller(StripePollerSpec {
             broker: Arc::downgrade(self),
@@ -559,7 +562,7 @@ impl PubSubBroker {
             poll_counter: Arc::clone(&self.ddb_polls),
             query_permits: Arc::clone(&self.query_permits),
         });
-        let activation = handle.activation();
+        let activation = handle.first_pass();
         if let Some(previous) = st.active_pollers.insert(key, handle) {
             previous.stop();
         }

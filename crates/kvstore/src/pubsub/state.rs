@@ -203,6 +203,7 @@ impl SubscriberHandle {
 }
 
 pub(crate) struct SubscriberSlot {
+    pub(crate) commands: Arc<tokio::sync::Mutex<()>>,
     pub(crate) scope: PubSubScope,
     pub(crate) tx: mpsc::Sender<QueuedPubSubFrame>,
     pub(crate) queued_bytes: Arc<AtomicUsize>,

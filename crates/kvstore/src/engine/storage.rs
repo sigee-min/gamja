@@ -105,38 +105,43 @@ impl KvEngine {
         Ok(self.get_raw_meta(pk)?.filter(|m| m.is_live(now)))
     }
 
-    /// Determine the next monotonic generation `version` for `pk`.
-    ///
-    /// When `raw_meta` is present, bumps `raw_meta.version + 1` in O(1).
-    /// When `raw_meta` is physically absent (e.g. root reaped while children remained),
-    /// scans `pk` for the highest retained sub-row generation so old children can never
-    /// be exposed under a reused generation.
+    /// A retained root owns the generation. Only bootstrap after physical removal.
     pub(crate) fn next_version_for_pk(
         &self,
         pk: &str,
         raw_meta: Option<&KeyMeta>,
     ) -> Result<u64, RespValue> {
-        if let Some(m) = raw_meta {
-            return Ok(m.version.saturating_add(1));
-        }
-        let mut max_ver = 0u64;
-        let mut start_key = None;
-        loop {
-            let resp = self.query_pk(pk, QuerySkFilter::All, MAX_QUERY_LIMIT, start_key)?;
-            for item in &resp.items {
-                if let Some(AttributeValue::S(sk)) = item.get(ATTR_SK)
-                    && sk != META_SK
-                    && let Some(ver) = schema::parse_subrow_version(sk)
-                {
-                    max_ver = max_ver.max(ver);
-                }
+        let highest = match raw_meta {
+            Some(meta) => meta.version,
+            None => self.highest_retained_version(pk)?,
+        };
+        highest
+            .checked_add(1)
+            .ok_or_else(|| RespValue::error("ERR generation overflow"))
+    }
+
+    /// BeginsWith gives an exclusive prefix end. Fixed-width hex sorts numerically.
+    fn highest_retained_version(&self, pk: &str) -> Result<u64, RespValue> {
+        let mut highest = 0;
+        for prefix in schema::SUBROW_PREFIXES {
+            let mut req =
+                self.partition_query(pk, QuerySkFilter::BeginsWith(prefix), 1, None, false);
+            req.projection_expr = Some(ATTR_SK.into());
+            let page = self.table.query(&req).map_err(map_table_err)?;
+            match page.items.as_slice() {
+                [item] => match item.get(ATTR_SK) {
+                    Some(AttributeValue::S(sk)) if sk.starts_with(prefix) => {
+                        let version = schema::parse_subrow_version(sk)
+                            .ok_or_else(|| RespValue::error("ERR corrupt collection generation"))?;
+                        highest = highest.max(version);
+                    }
+                    _ => return Err(RespValue::error("ERR invalid generation key")),
+                },
+                [] if page.last_evaluated_key.is_none() && page.scanned_count == 0 => {}
+                _ => return Err(RespValue::error("ERR incomplete generation lookup")),
             }
-            match resp.last_evaluated_key {
-                Some(lk) => start_key = Some(lk),
-                None => break,
-            }
         }
-        Ok(max_ver.saturating_add(1))
+        Ok(highest)
     }
 
     /// Reclaim up to `max_deletes` retired collection sub-rows for `key`.
@@ -332,6 +337,24 @@ impl KvEngine {
         exclusive_start_key: Option<TableKey>,
         scan_index_forward: bool,
     ) -> Result<QueryResp, RespValue> {
+        let req = self.partition_query(
+            pk,
+            sk_filter,
+            limit,
+            exclusive_start_key,
+            scan_index_forward,
+        );
+        self.table.query(&req).map_err(map_table_err)
+    }
+
+    fn partition_query(
+        &self,
+        pk: &str,
+        sk_filter: QuerySkFilter<'_>,
+        limit: usize,
+        exclusive_start_key: Option<TableKey>,
+        scan_index_forward: bool,
+    ) -> QueryReq {
         let mut expr_attr_values = BTreeMap::new();
         expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
         let expression = match sk_filter {
@@ -346,7 +369,7 @@ impl KvEngine {
                 "pk = :pk AND sk BETWEEN :lo AND :hi".to_owned()
             }
         };
-        let req = QueryReq {
+        QueryReq {
             table_id: self.table_id,
             index_name: None,
             key_condition: KeyCondition {
@@ -361,8 +384,7 @@ impl KvEngine {
             scan_index_forward,
             limit,
             exclusive_start_key,
-        };
-        self.table.query(&req).map_err(map_table_err)
+        }
     }
 }
 

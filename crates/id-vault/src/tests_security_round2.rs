@@ -747,8 +747,8 @@ mod round2_tests {
                     tenant: "acme".into(),
                     user_id: "alice".into(),
                     email: Some("new@acme.test".into()),
-                    client_ip: None,
                 },
+                std::net::Ipv4Addr::LOCALHOST.into(),
             )
             .await?;
         let body = h.mail.sent.lock().last().expect("mail").text_body.clone();

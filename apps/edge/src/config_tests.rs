@@ -303,3 +303,76 @@ fn kvstore_control_upstream_env_and_validation() {
             .contains(&"kvstore.gamja.local".to_owned())
     );
 }
+
+#[test]
+fn mixed_case_sni_routes_are_unique_and_strict() {
+    use crate::tcp_config::TcpListenerConfig;
+    use std::fmt::Write;
+    let mut raw = String::from(
+        r#"
+bind = "127.0.0.1:5432"
+default_upstream = { addr = "fallback:5432", sni = "fallback" }
+[sni_routes]
+"#,
+    );
+    for i in 0..1000 {
+        writeln!(
+            raw,
+            r#""Tenant-{i}.EXAMPLE" = {{ addr = "node-{i}:5432", sni = "db-{i}" }}"#
+        )
+        .unwrap();
+    }
+    let listener: TcpListenerConfig = toml::from_str(&raw).unwrap();
+    for name in [
+        "tenant-999.example",
+        "TENANT-999.Example",
+        " Tenant-999.EXAMPLE ",
+    ] {
+        assert_eq!(
+            listener.resolve_upstream(Some(name)),
+            Some(&UpstreamTarget::new("node-999:5432", "db-999"))
+        );
+    }
+    for missing in [None, Some(" "), Some("unknown.example")] {
+        assert!(listener.resolve_upstream(missing).is_none());
+    }
+    raw.push_str(r#""tenant-999.example" = { addr = "other:5432", sni = "other" }"#);
+    assert!(
+        toml::from_str::<TcpListenerConfig>(&raw)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate SNI route")
+    );
+}
+
+#[test]
+fn partial_router_keeps_unified_redirect_unless_overridden() {
+    use crate::router::{RequestMeta, RouteTarget, route};
+    let redirect = RouteTarget::Redirect {
+        status: 302,
+        location: "/console/",
+    };
+    for (section, expected) in [
+        ("", redirect),
+        ("[router]\nregistry_host = 'registry.example'", redirect),
+        ("[router]\nunified_root_redirect = true", redirect),
+        (
+            "[router]\nregistry_host = 'registry.example'\nunified_root_redirect = false",
+            RouteTarget::Proxy(UpstreamService::GwS3),
+        ),
+    ] {
+        let cfg: EdgeConfig = toml::from_str(&format!("role = 'data'\n{section}")).unwrap();
+        assert_eq!(
+            route(
+                EdgeRole::Data,
+                &cfg.router,
+                &RequestMeta {
+                    method: "GET",
+                    path: "/",
+                    ..Default::default()
+                }
+            ),
+            expected
+        );
+    }
+}

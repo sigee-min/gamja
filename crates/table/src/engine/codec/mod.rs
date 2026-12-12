@@ -16,6 +16,7 @@ use contracts::{
         decode_attribute_value_with_limit, encode_item_into_with_limit,
     },
 };
+pub(crate) use meta::{ImportProgress, SplitImport};
 pub use meta::{
     SpfreshMapEntry, SplitFenceState, TableCounters, VecIndexManifest, decode_spfresh_table_key,
     decode_vec_delta, decode_vec_delta_into, encode_spfresh_table_key, encode_vec_delta_live,

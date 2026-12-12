@@ -1,7 +1,6 @@
 import {
   fetchJson,
   getAdminExternalAuth,
-  getAuthStatus,
   jsonPost,
   rotateAdminScimToken,
   saveAdminExternalAuth,
@@ -9,108 +8,87 @@ import {
   type RequestOptions,
 } from '@/lib/api';
 import type {
-  AuthStatus,
+  ExternalAuthSection,
   ExternalAuthConfig,
 } from '@/lib/types';
 import type {
   IlmPolicy,
   NormalizedExternalAuthState,
   OidcDiscoveryTestResp,
-  OidcPreset,
   ScimRotateTokenResp,
   SnapshotSchedule,
   TenantQuota,
 } from './types';
 
-function coercePreset(raw: unknown): OidcPreset {
-  if (raw === 'okta' || raw === 'google' || raw === 'entra' || raw === 'keycloak') {
-    return raw;
+function normalizeExternalAuth(ext: ExternalAuthConfig): NormalizedExternalAuthState {
+  const nullableString = (value: unknown) => value === null || typeof value === 'string';
+  if (!Number.isSafeInteger(ext?.revision) || ext.revision < 0 ||
+      !Number.isSafeInteger(ext.updated_at_ms) ||
+      !Array.isArray(ext.workload_oidc_issuers) ||
+      typeof ext.oidc?.enabled !== 'boolean' || typeof ext.saml?.enabled !== 'boolean' ||
+      typeof ext.scim?.enabled !== 'boolean' ||
+      !['custom', 'google', 'okta', 'entra', 'keycloak'].includes(ext.oidc.preset) ||
+      ![ext.oidc.issuer_url, ext.oidc.client_id, ext.oidc.admin_claim, ext.oidc.admin_value,
+        ext.saml.acs_url, ext.scim.scim_endpoint].every(value => typeof value === 'string') ||
+      ![ext.oidc.client_secret_masked, ext.scim.token_masked, ext.saml.idp_metadata_url,
+        ext.saml.idp_metadata_xml, ext.saml.sp_entity_id].every(nullableString)) {
+    throw new Error('Incomplete external authentication configuration');
   }
-  return 'custom';
-}
-
-function normalizeExternalAuth(
-  ext: ExternalAuthConfig | null | undefined,
-  authStatus: AuthStatus | null | undefined,
-): NormalizedExternalAuthState {
-  const raw = ext as Record<string, unknown> | null | undefined;
-  const oidcRaw = (raw?.oidc as Record<string, unknown> | undefined) ?? undefined;
-  const samlRaw = (raw?.saml as Record<string, unknown> | undefined) ?? undefined;
-  const scimRaw = (raw?.scim as Record<string, unknown> | undefined) ?? undefined;
-
   return {
-    oidc: {
-      enabled: Boolean(oidcRaw?.enabled ?? authStatus?.oidc_configured),
-      preset: coercePreset(oidcRaw?.preset),
-      issuer_url: String(oidcRaw?.issuer_url ?? oidcRaw?.issuer ?? authStatus?.oidc_issuer ?? ''),
-      client_id: String(oidcRaw?.client_id ?? ''),
-      client_secret_masked:
-        typeof oidcRaw?.client_secret_masked === 'string' ? oidcRaw.client_secret_masked : null,
-      admin_claim: String(oidcRaw?.admin_claim ?? 'groups'),
-      admin_value: String(oidcRaw?.admin_value ?? ''),
-    },
+    revision: ext.revision,
+    oidc: ext.oidc,
     saml: {
-      enabled: Boolean(samlRaw?.enabled ?? authStatus?.saml_configured),
-      idp_metadata_url: String(samlRaw?.idp_metadata_url ?? samlRaw?.metadata_url ?? ''),
-      idp_metadata_xml: String(samlRaw?.idp_metadata_xml ?? ''),
-      sp_entity_id: String(samlRaw?.sp_entity_id ?? samlRaw?.entity_id ?? authStatus?.saml_entity_id ?? ''),
-      acs_url: String(samlRaw?.acs_url ?? '/auth/saml/acs'),
+      enabled: ext.saml.enabled,
+      idp_metadata_url: ext.saml.idp_metadata_url ?? '',
+      idp_metadata_xml: ext.saml.idp_metadata_xml ?? '',
+      sp_entity_id: ext.saml.sp_entity_id ?? '',
+      acs_url: ext.saml.acs_url!,
     },
-    scim: {
-      enabled: Boolean(scimRaw?.enabled ?? authStatus?.scim_configured),
-      token_masked: typeof scimRaw?.token_masked === 'string' ? scimRaw.token_masked : null,
-      scim_endpoint: String(scimRaw?.scim_endpoint ?? scimRaw?.endpoint ?? '/scim/v2'),
-    },
-    updated_at_ms: typeof raw?.updated_at_ms === 'number' ? raw.updated_at_ms : 0,
+    scim: { ...ext.scim, scim_endpoint: ext.scim.scim_endpoint! },
+    updated_at_ms: ext.updated_at_ms,
   };
 }
 
-export async function loadExternalAuthState(): Promise<{
-  state: NormalizedExternalAuthState;
-  authStatus: AuthStatus | null;
-}> {
-  const [extRes, statusRes] = await Promise.allSettled([
-    getAdminExternalAuth(),
-    getAuthStatus(),
-  ]);
-  const ext = extRes.status === 'fulfilled' ? extRes.value : null;
-  const authStatus = statusRes.status === 'fulfilled' ? statusRes.value : null;
-  return {
-    state: normalizeExternalAuth(ext, authStatus),
-    authStatus,
-  };
+export async function loadExternalAuthState() {
+  return normalizeExternalAuth(await getAdminExternalAuth());
 }
 
 export async function saveExternalAuthState(
-  _section: 'oidc' | 'saml' | 'scim',
+  section: 'oidc' | 'saml' | 'scim',
   state: NormalizedExternalAuthState,
   oidcSecretOverride: string,
   csrfToken: string,
 ): Promise<NormalizedExternalAuthState> {
-  const updated = await saveAdminExternalAuth(
-    {
-      oidc: {
+  if (state.revision === null) throw new Error('Missing external authentication revision');
+  let change: ExternalAuthSection;
+  switch (section) {
+    case 'oidc':
+      change = { oidc: {
         enabled: state.oidc.enabled,
         preset: state.oidc.preset,
         issuer_url: state.oidc.issuer_url.trim(),
         client_id: state.oidc.client_id.trim(),
-        client_secret: oidcSecretOverride.trim() ? oidcSecretOverride.trim() : null,
+        client_secret: oidcSecretOverride.trim() || null,
         admin_claim: state.oidc.admin_claim.trim(),
         admin_value: state.oidc.admin_value.trim(),
-      },
-      saml: {
+      } };
+      break;
+    case 'saml':
+      change = { saml: {
         enabled: state.saml.enabled,
         idp_metadata_url: state.saml.idp_metadata_url.trim() || null,
         idp_metadata_xml: state.saml.idp_metadata_xml.trim() || null,
         sp_entity_id: state.saml.sp_entity_id.trim() || null,
-      },
-      scim: {
-        enabled: state.scim.enabled,
-      },
-    },
+      } };
+      break;
+    case 'scim':
+      change = { scim: { enabled: state.scim.enabled } };
+  }
+  const updated = await saveAdminExternalAuth(
+    { settings: { expected_revision: state.revision, change } },
     csrfToken,
   );
-  return normalizeExternalAuth(updated, null);
+  return normalizeExternalAuth(updated);
 }
 
 export function testOidcDiscovery(

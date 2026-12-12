@@ -1,7 +1,7 @@
 use crate::{
     api::{GuardedMutation, error_response, ok_json, propose_error_response, run_guarded_op},
     consensus::ConsensusEngine,
-    store::{ControllerCommand, RotateScimTokenCmd, StoredExternalAuthConfig},
+    store::{ControllerCommand, RotateScimTokenCmd},
     svc::shield::ShieldService,
 };
 use contracts::{
@@ -260,7 +260,7 @@ pub(super) fn handle_upsert_external_auth(
     req: ControllerExternalAuthUpsertReq,
 ) -> ControllerHttpResponse {
     let peer_role = peer.role;
-    run_guarded_op(
+    let result = run_guarded_op(
         consensus,
         &peer,
         req,
@@ -271,27 +271,25 @@ pub(super) fn handle_upsert_external_auth(
             r.validate()
         },
         |ctx, r| {
-            let prev = ctx.consensus.store().external_auth_internal();
-            let stored = StoredExternalAuthConfig::from_upsert(&r, &prev, ctx.now_ms);
-            let masked = stored.to_masked_config();
             let audit = ctx.audit(
                 "external_auth_upsert",
                 "external_auth",
-                format!(
-                    "oidc={} saml={} scim={}",
-                    stored.oidc.enabled, stored.saml.enabled, stored.scim.enabled
-                ),
+                format!("expected_revision={}", r.expected_revision),
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertExternalAuth {
-                    config: Box::new(stored),
+                    config: Box::new(r),
                     audit: Box::new(audit),
                 },
-                masked,
+                (),
             ))
         },
         |_, _| {},
-    )
+    );
+    if result.status != 200 {
+        return result;
+    }
+    ok_json(&consensus.store().external_auth_config())
 }
 
 pub(super) fn handle_rotate_scim_token(

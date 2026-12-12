@@ -44,22 +44,11 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
     let der = STANDARD
         .decode(b64)
         .map_err(|_| Error::InvalidArgument("invalid base64 certificate".into()))?;
-    let (_, cert_body) = read_der_tlv(&der, 0x30)?;
-    let (_, tbs_body) = read_der_tlv(cert_body, 0x30)?;
-    let mut rest = tbs_body;
-    if rest.first() == Some(&0xA0) {
-        let (after, _) = read_any_der_tlv(rest)?;
-        rest = after;
-    }
-    for _ in 0..5 {
-        let (after, _) = read_any_der_tlv(rest)?;
-        rest = after;
-    }
-    let (_, spki_body) = read_der_tlv(rest, 0x30)?;
+    let spki_body = certificate_spki(&der)?;
     let (spki_rest, alg_body) = read_der_tlv(spki_body, 0x30)?;
-    let (_, oid_bytes) = read_der_tlv(alg_body, 0x06)?;
-    let (_, bit_string) = read_der_tlv(spki_rest, 0x03)?;
-    if bit_string.is_empty() || bit_string[0] != 0 {
+    let (params, oid_bytes) = read_der_tlv(alg_body, 0x06)?;
+    let (trailing, bit_string) = read_der_tlv(spki_rest, 0x03)?;
+    if !trailing.is_empty() || bit_string.len() < 2 || bit_string[0] != 0 {
         return Err(Error::InvalidArgument("invalid SPKI bit string".into()));
     }
     let key_bytes = bit_string[1..].to_vec();
@@ -70,6 +59,14 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
     let alg = if oid_bytes == RSA_OID {
         PublicKeyAlgorithm::RsaSha256
     } else if oid_bytes == EC_OID {
+        // prime256v1 (1.2.840.10045.3.1.7), uncompressed SEC1 point.
+        const P256_OID: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+        let (extra, curve) = read_der_tlv(params, 0x06)?;
+        if !extra.is_empty() || curve != P256_OID || key_bytes.len() != 65 || key_bytes[0] != 0x04 {
+            return Err(Error::InvalidArgument(
+                "expected an uncompressed P-256 SAML signing key".into(),
+            ));
+        }
         PublicKeyAlgorithm::EcdsaP256Sha256
     } else {
         return Err(Error::InvalidArgument(
@@ -77,6 +74,44 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
         ));
     };
     Ok(CertPublicKey { alg, key_bytes })
+}
+
+/// Check certificate framing without changing trust in the configured pin.
+fn certificate_spki(der: &[u8]) -> Result<&[u8]> {
+    let (trailing, cert) = read_der_tlv(der, 0x30)?;
+    let (fields, tbs) = read_der_tlv(cert, 0x30)?;
+    let (fields, algorithm) = read_der_tlv(fields, 0x30)?;
+    let (params, oid) = read_der_tlv(algorithm, 0x06)?;
+    let (extra, signature) = read_der_tlv(fields, 0x03)?;
+    if !trailing.is_empty()
+        || !extra.is_empty()
+        || oid.is_empty()
+        || (!params.is_empty() && !read_any_der_tlv(params)?.0.is_empty())
+        || signature.len() < 2
+        || signature[0] != 0
+    {
+        return Err(Error::InvalidArgument(
+            "invalid X.509 certificate structure".into(),
+        ));
+    }
+
+    let mut rest = tbs;
+    if rest.first() == Some(&0xA0) {
+        rest = read_der_tlv(rest, 0xA0)?.0;
+    }
+    let (fields, _) = read_der_tlv(rest, 0x02)?; // serialNumber
+    let (mut fields, tbs_algorithm) = read_der_tlv(fields, 0x30)?;
+    if algorithm != tbs_algorithm {
+        return Err(Error::InvalidArgument(
+            "inconsistent X.509 signature algorithm".into(),
+        ));
+    }
+    for _ in 0..3 {
+        // issuer, validity, subject
+        fields = read_der_tlv(fields, 0x30)?.0;
+    }
+    let (_, spki) = read_der_tlv(fields, 0x30)?;
+    Ok(spki)
 }
 
 struct SignatureNodes<'a> {
