@@ -9,6 +9,7 @@ use crate::{
         extract_transact_action_key,
     },
 };
+use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::{
     AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -23,9 +24,15 @@ use contracts::table::{
 use model::Result;
 use std::{collections::BTreeSet, sync::Arc};
 
-struct PooledTx2pcResolver<'a>(&'a PooledTableClient);
+impl DecisionPort for PooledTableClient {
+    fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        self.primary_client()
+            .map_err(crate::table_2pc::decision::unknown)?
+            .decision(request)
+    }
+}
 
-impl Tx2pcResolver for PooledTx2pcResolver<'_> {
+impl Tx2pcResolver for PooledTableClient {
     fn resolve_actions(
         &self,
         req: &TransactWriteReq,
@@ -34,7 +41,7 @@ impl Tx2pcResolver for PooledTx2pcResolver<'_> {
         let mut out = Vec::with_capacity(req.items.len());
         for (index, action) in req.items.iter().enumerate() {
             let table_id = action.table_id();
-            let schema = self.0.schema_for(table_id).map_err(Tx2pcError::Request)?;
+            let schema = self.schema_for(table_id).map_err(Tx2pcError::Request)?;
             let key = extract_transact_action_key(action, &schema)
                 .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
             let composite = key
@@ -48,15 +55,9 @@ impl Tx2pcResolver for PooledTx2pcResolver<'_> {
             let pk_bytes = key
                 .encode_partition_key()
                 .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
-            let dir = self
-                .0
-                .directory_for(table_id)
-                .map_err(Tx2pcError::Request)?;
+            let dir = self.directory_for(table_id).map_err(Tx2pcError::Request)?;
             let range = dir.locate(&pk_bytes).map_err(Tx2pcError::Request)?;
-            let client = self
-                .0
-                .client_for_range(range)
-                .map_err(Tx2pcError::Request)?;
+            let client = self.client_for_range(range).map_err(Tx2pcError::Request)?;
             let port: Arc<dyn TablePort> = client;
             out.push(ResolvedTxAction {
                 index,
@@ -70,7 +71,7 @@ impl Tx2pcResolver for PooledTx2pcResolver<'_> {
     }
 
     fn refresh_directory(&self, table_id: TableId) {
-        let _ = self.0.refresh_directory(table_id);
+        let _ = PooledTableClient::refresh_directory(self, table_id);
     }
 }
 
@@ -119,8 +120,7 @@ impl TablePort for PooledTableClient {
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         let limit = self.max_item_bytes();
         req.validate_with_limit(limit)?;
-        let resolver = PooledTx2pcResolver(self);
-        match Table2pcCoordinator::execute_with_limit(&resolver, req, limit) {
+        match Table2pcCoordinator::execute_with_limit(self, req, limit) {
             Ok(resp) => Ok(resp),
             Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
                 if msg.contains("partition directory service is not mounted") =>

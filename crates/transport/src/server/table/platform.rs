@@ -1,6 +1,6 @@
 use super::{
-    TableServices,
-    op::{collect_request_targets, exec_rpc_request, negotiate_table_wire_version},
+    TableServices, negotiate_table_wire_version,
+    op::{collect_request_targets, exec_rpc_request},
     require_directory, require_platform_ensure,
 };
 use crate::{

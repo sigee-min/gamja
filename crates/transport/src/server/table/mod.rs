@@ -9,7 +9,7 @@ mod split;
 use contracts::table::{
     PartitionDirectoryPort, PlatformTableEnsurePort, SplitPurgePage, SplitPurgeReq, SplitSealReq,
     StreamConsumerPort, TableDdlPort, TableId, TablePort, TableScanPort, TableSchema,
-    VectorSearchPort,
+    TableWireVersion, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Instant};
@@ -179,4 +179,22 @@ pub(super) fn require_ddl(services: &TableServices) -> Result<&dyn TableDdlPort>
     services.ddl.as_deref().ok_or(Error::InvalidArgument(
         "table DDL service is not mounted".into(),
     ))
+}
+
+pub(super) fn negotiate_table_wire_version(headers: &hyper::HeaderMap) -> Result<TableWireVersion> {
+    let mut values = headers
+        .get_all(contracts::headers::TABLE_WIRE_VERSION)
+        .iter();
+    let Some(first) = values.next() else {
+        return Ok(TableWireVersion::V1);
+    };
+    if values.next().is_some() {
+        return Err(Error::InvalidArgument(
+            "duplicate x-gamja-table-wire-version header".into(),
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| Error::InvalidArgument("invalid x-gamja-table-wire-version header".into()))?;
+    TableWireVersion::from_header_value(Some(raw))
 }

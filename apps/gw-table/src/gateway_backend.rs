@@ -310,6 +310,9 @@ impl TableControlPlane for LiveTableBackend {
 }
 
 impl PartitionExecutor for LiveTableBackend {
+    fn decisions(&self) -> model::Result<&dyn contracts::table::decision::DecisionPort> {
+        Ok(&self.pooled)
+    }
     fn resolve_schema(
         &self,
         table_name: &str,

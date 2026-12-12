@@ -84,6 +84,9 @@ impl PinnedSchemaExecutor {
 }
 
 impl PartitionExecutor for PinnedSchemaExecutor {
+    fn decisions(&self) -> model::Result<&dyn contracts::table::decision::DecisionPort> {
+        self.inner.decisions()
+    }
     fn resolve_schema(
         &self,
         table_name: &str,

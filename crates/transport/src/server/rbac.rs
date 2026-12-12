@@ -554,11 +554,11 @@ mod tests {
         let golden: [(PeerRole, &str); 17] = [
             (
                 PeerRole::Agent,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,table/_gamja.table.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
             ),
             (
                 PeerRole::Controller,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,table/_gamja.table.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
             ),
             (
                 PeerRole::Console,

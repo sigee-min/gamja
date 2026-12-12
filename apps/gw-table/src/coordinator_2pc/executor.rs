@@ -1,6 +1,7 @@
 //! Partition execution port and canonical [`transport::table_2pc::Tx2pcResolver`] adapter.
 
 use crate::error::{DynamoError, DynamoErrorCode};
+use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, StreamConsumerPort,
     TableBranchContext, TableId, TablePort, TableScanPort, TableSchema, TransactWriteReq,
@@ -13,6 +14,11 @@ use transport::table_2pc::{
 
 /// Abstraction over live `PooledTableClient` / `AgentPool` and mock unit-test `TablePort`s.
 pub trait PartitionExecutor: Send + Sync {
+    fn decisions(&self) -> model::Result<&dyn DecisionPort> {
+        Err(model::Error::OutcomeUnknown(
+            "transaction authority is not mounted".into(),
+        ))
+    }
     fn resolve_schema(
         &self,
         table_name: &str,
@@ -110,6 +116,12 @@ impl<'a> GatewayTx2pcResolver<'a> {
         let msg = err.message.clone();
         *self.last_error.lock() = Some(err);
         Tx2pcError::Request(model::Error::backend_message(msg))
+    }
+}
+
+impl DecisionPort for GatewayTx2pcResolver<'_> {
+    fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        self.executor.decisions()?.decision(request)
     }
 }
 
