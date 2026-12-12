@@ -1,8 +1,8 @@
 use super::{append_outbox_event_in_tx, finish_audited_op};
 use crate::audit::AuditInput;
 use crate::store::{
-    HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, ILM_POLICIES_TABLE, SNAPSHOT_SCHEDULES_TABLE,
-    TENANT_QUOTAS_TABLE,
+    HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, HookRegistration, ILM_POLICIES_TABLE,
+    SNAPSHOT_SCHEDULES_TABLE, TENANT_QUOTAS_TABLE,
     apply::{
         ApplyRejection, ApplyResult,
         events::{QuotaUpdatedPayload, encode_event_data},
@@ -33,30 +33,48 @@ pub(crate) fn preserve_hook_secret(incoming: &mut HookUpsertRequest, existing: &
     }
 }
 
+fn next_hook_revision(meta: &RaftMeta) -> Result<u64, ApplyRejection> {
+    meta.domain_revisions
+        .hooks
+        .checked_add(1)
+        .ok_or_else(|| ApplyRejection::resource_exhausted("hook revision exhausted"))
+}
+
 pub(super) fn apply_upsert_hook(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut hook: HookUpsertRequest,
     audit: AuditInput,
-    allow_loopback_hooks: bool,
+    ctx: crate::store::apply::ApplyContext,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_CONFIGS_TABLE.def())?;
-    if let Some(existing) = HOOK_CONFIGS_TABLE.get_from(&tbl, hook.id.as_bytes())? {
-        preserve_hook_secret(&mut hook, &existing);
-    }
-    hook.validate_with_loopback(allow_loopback_hooks)
+    let revision = next_hook_revision(meta)?;
+    let incarnation =
+        if let Some(existing) = HOOK_CONFIGS_TABLE.get_from(&tbl, hook.id.as_bytes())? {
+            preserve_hook_secret(&mut hook, &existing.hook);
+            existing.incarnation
+        } else {
+            if ctx.hook_identity_version == 0 {
+                0
+            } else {
+                revision
+            }
+        };
+    hook.validate_with_loopback(ctx.allow_loopback_hooks)
         .map_err(ApplyRejection::invalid)?;
-    HOOK_CONFIGS_TABLE.put_into(&mut tbl, hook.id.as_bytes(), &hook)?;
+    let id = hook.id.clone();
+    let registration = HookRegistration { incarnation, hook };
+    HOOK_CONFIGS_TABLE.put_into(&mut tbl, id.as_bytes(), &registration)?;
     drop(tbl);
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
-            upsert_hooks: vec![hook],
+            hook_changes: vec![(id, Some(registration))],
             ..OpsSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
     };
-    meta.domain_revisions.hooks = meta.domain_revisions.hooks.saturating_add(1);
+    meta.domain_revisions.hooks = revision;
     finish_audited_op(tx, meta, audit, delta)
 }
 
@@ -66,18 +84,19 @@ pub(super) fn apply_delete_hook(
     hook_id: String,
     audit: AuditInput,
 ) -> ApplyResult {
+    let revision = next_hook_revision(meta)?;
     if !HOOK_CONFIGS_TABLE.delete(tx, hook_id.as_bytes())? {
         return Err(ApplyRejection::not_found("hook not found").into());
     }
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
-            delete_hooks: vec![hook_id],
+            hook_changes: vec![(hook_id, None)],
             ..OpsSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
     };
-    meta.domain_revisions.hooks = meta.domain_revisions.hooks.saturating_add(1);
+    meta.domain_revisions.hooks = revision;
     finish_audited_op(tx, meta, audit, delta)
 }
 
@@ -95,7 +114,7 @@ pub(super) fn apply_upsert_hook_dlq(
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
-            upsert_hook_dlq: vec![entry],
+            dlq_changes: vec![(entry.entry_id.clone(), Some(entry))],
             ..OpsSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -118,7 +137,7 @@ pub(super) fn apply_remove_hook_dlq(
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
-            delete_hook_dlq: vec![entry_id],
+            dlq_changes: vec![(entry_id, None)],
             ..OpsSnapshotDelta::default()
         },
         ..SnapshotDelta::default()

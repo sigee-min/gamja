@@ -24,8 +24,9 @@ use self::{
     tables::apply_tables_command,
 };
 use super::{
-    COMMAND_CODEC, COMMAND_MUTATION_TAG, StoreInner,
+    COMMAND_MUTATION_TAG, StoreInner,
     commands::{ApplyOutcome, CommandDomain, ControllerCommand, RaftMeta, RejectedKind},
+    hook_progress::LoggedCommand,
     save_raft_meta,
     snapshot::{ControllerReadSnapshot, SnapshotDelta},
 };
@@ -121,6 +122,7 @@ fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
 
 #[derive(Clone, Copy)]
 pub(super) struct ApplyContext {
+    pub(super) hook_identity_version: u8,
     pub(super) allow_loopback_hooks: bool,
     pub(super) max_dedup_entries: usize,
 }
@@ -133,10 +135,6 @@ pub(super) fn apply_locked(
     target_commit: u64,
 ) -> Result<Vec<(u64, ApplyOutcome)>> {
     let mut results = Vec::new();
-    let ctx = ApplyContext {
-        allow_loopback_hooks: guard.allow_loopback_hooks,
-        max_dedup_entries: guard.max_dedup_entries,
-    };
     if target_commit > guard.meta.committed_order {
         guard.meta.committed_order = target_commit;
     }
@@ -155,7 +153,18 @@ pub(super) fn apply_locked(
                 "unexpected mutation tag in controller catchup log".into(),
             ));
         }
-        let cmd = COMMAND_CODEC.decode(&entry.payload)?;
+        let LoggedCommand {
+            command: cmd,
+            hook_identity_version,
+        } = LoggedCommand::<ControllerCommand>::CODEC.decode(&entry.payload)?;
+        if hook_identity_version > 1 {
+            return Err(Error::Corruption("unknown hook identity version".into()));
+        }
+        let ctx = ApplyContext {
+            hook_identity_version,
+            allow_loopback_hooks: guard.allow_loopback_hooks,
+            max_dedup_entries: guard.max_dedup_entries,
+        };
 
         let tx = db.begin_write()?;
         let pre_apply_meta = guard.meta.clone();
@@ -223,9 +232,7 @@ fn apply_command_in_tx(
         CommandDomain::Pki => finish_apply(apply_pki_command(tx, meta, cmd)),
         CommandDomain::Topology => finish_apply(apply_topology_command(tx, meta, cmd)),
         CommandDomain::Tables => finish_apply(apply_tables_command(tx, meta, cmd)),
-        CommandDomain::Ops => {
-            finish_apply(apply_ops_command(tx, meta, cmd, ctx.allow_loopback_hooks))
-        }
+        CommandDomain::Ops => finish_apply(apply_ops_command(tx, meta, cmd, ctx)),
         CommandDomain::Shield => finish_apply(apply_shield_command(tx, meta, cmd)),
     }?;
     if matches!(outcome, ApplyOutcome::Rejected { .. }) {

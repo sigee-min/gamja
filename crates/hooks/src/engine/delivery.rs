@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use transport::http_client::{Bytes, HttpRequest};
 
 enum HookGateOutcome {
-    Deliver(Box<HookConfig>, Option<SecretString>),
+    Deliver(Box<HookConfig>, Option<SecretString>, u64),
     SkippedFilter,
     SuppressedDedup,
     SkippedCircuitOpen,
@@ -24,14 +24,19 @@ enum HookGateOutcome {
 struct ProbeLeaseGuard<'a> {
     engine: &'a HookEngine,
     hook_id: &'a str,
+    incarnation: u64,
     armed: bool,
 }
 
 impl Drop for ProbeLeaseGuard<'_> {
     fn drop(&mut self) {
         if self.armed
-            && let Ok(mut state) = self.engine.lock_state()
-            && let Some(hook) = state.hooks.get_mut(self.hook_id)
+            && let Some(hook) = self
+                .engine
+                .lock_state()
+                .hooks
+                .get_mut(self.hook_id)
+                .filter(|h| h.incarnation == self.incarnation)
         {
             hook.circuit.release_probe();
         }
@@ -53,25 +58,27 @@ impl HookEngine {
         hook_id: &str,
         event: &CloudEvent,
         now_ms: u64,
-        apply_filter_and_dedup: bool,
+        expected: Option<u64>,
     ) -> Result<HookDispatchReport> {
-        let (config, secret) =
-            match self.gate_hook_delivery(hook_id, event, now_ms, apply_filter_and_dedup)? {
-                HookGateOutcome::Deliver(config, secret) => (config, secret),
-                HookGateOutcome::SkippedFilter => {
-                    return Ok(HookDispatchReport::skipped_filter(hook_id));
-                }
-                HookGateOutcome::SuppressedDedup => {
-                    return Ok(HookDispatchReport::suppressed_dedup(hook_id));
-                }
-                HookGateOutcome::SkippedCircuitOpen => {
-                    return Ok(HookDispatchReport::skipped_circuit_open(hook_id));
-                }
-            };
+        let (config, secret, incarnation) = match self
+            .gate_hook_delivery(hook_id, event, now_ms, expected)?
+        {
+            HookGateOutcome::Deliver(config, secret, incarnation) => (config, secret, incarnation),
+            HookGateOutcome::SkippedFilter => {
+                return Ok(HookDispatchReport::skipped_filter(hook_id));
+            }
+            HookGateOutcome::SuppressedDedup => {
+                return Ok(HookDispatchReport::suppressed_dedup(hook_id));
+            }
+            HookGateOutcome::SkippedCircuitOpen => {
+                return Ok(HookDispatchReport::skipped_circuit_open(hook_id));
+            }
+        };
 
         let mut probe_guard = ProbeLeaseGuard {
             engine: self,
             hook_id,
+            incarnation,
             armed: true,
         };
         let payload_bytes = serialize_payload(&config, event, secret.as_ref())?;
@@ -91,18 +98,9 @@ impl HookEngine {
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let id_suffix = format!("{:x}-{seq}", self.instance_tag);
-        let mut state = self.lock_state()?;
+        let mut state = self.lock_state();
         probe_guard.armed = false;
-        Ok(
-            state.record_delivery_outcome(
-                &self.config,
-                hook_id,
-                event,
-                &id_suffix,
-                now_ms,
-                outcome,
-            ),
-        )
+        Ok(state.record_delivery_outcome(incarnation, hook_id, event, &id_suffix, now_ms, outcome))
     }
 
     fn gate_hook_delivery(
@@ -110,28 +108,26 @@ impl HookEngine {
         hook_id: &str,
         event: &CloudEvent,
         now_ms: u64,
-        apply_filter_and_dedup: bool,
+        expected: Option<u64>,
     ) -> Result<HookGateOutcome> {
-        let mut state = self.lock_state()?;
+        let mut state = self.lock_state();
         let hook = state
             .hooks
             .get(hook_id)
             .ok_or_else(|| HookError::NotFound(format!("hook {hook_id} not found")))?;
-        if apply_filter_and_dedup
-            && !matches_hook_filter(&hook.config.id, &hook.config.filter, event)
+        if expected.is_some_and(|i| i != hook.incarnation) {
+            return Err(HookError::Internal(
+                "hook registration changed during dispatch".into(),
+            ));
+        }
+        if expected.is_some()
+            && (!hook.config.enabled
+                || !matches_hook_filter(&hook.config.id, &hook.config.filter, event))
         {
             return Ok(HookGateOutcome::SkippedFilter);
         }
         let dedup_window_secs = hook.config.dedup_window_secs;
-        if apply_filter_and_dedup
-            && state.check_and_record_dedup(
-                hook_id,
-                event,
-                dedup_window_secs,
-                now_ms,
-                self.config.max_dedup_entries,
-            )
-        {
+        if expected.is_some() && state.suppressed(hook_id, event, dedup_window_secs, now_ms) {
             return Ok(HookGateOutcome::SuppressedDedup);
         }
         let hook_mut = state
@@ -144,6 +140,7 @@ impl HookEngine {
         Ok(HookGateOutcome::Deliver(
             Box::new(hook_mut.config.clone()),
             hook_mut.secret.clone(),
+            hook_mut.incarnation,
         ))
     }
 

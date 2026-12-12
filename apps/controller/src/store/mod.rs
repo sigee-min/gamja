@@ -7,6 +7,8 @@
 mod apply;
 mod commands;
 pub(crate) mod feature_gate;
+mod hook_progress;
+pub use hook_progress::{HookRegistration, HookTarget};
 mod queries;
 mod queries_ops;
 mod queries_topology;
@@ -45,7 +47,7 @@ use ::replication::CatchupLog;
 use arc_swap::ArcSwap;
 use contracts::{
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
-    events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
+    events::{HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
@@ -121,8 +123,13 @@ pub(super) const PLACEMENT_POLICIES_TABLE: TypedStoreTable<PlacementPolicyRecord
     TypedStoreTable::new("placement_policies", "corrupt placement_policies record");
 pub(super) const OUTBOX_EVENTS_TABLE: TypedStoreTable<OutboxEventRecord> =
     TypedStoreTable::new("outbox_events", "corrupt outbox_events record");
-pub(super) const HOOK_CONFIGS_TABLE: TypedStoreTable<HookUpsertRequest> =
+pub(super) const HOOK_CONFIGS_TABLE: TypedStoreTable<HookRegistration> =
     TypedStoreTable::new("hook_configs", "corrupt hook_configs record");
+pub(crate) const OUTBOX_DISPATCH_BATCH_LIMIT: usize = 64;
+const HOOK_BATCH: TypedStoreTable<OutboxEventRecord> =
+    TypedStoreTable::new("hook_batch", "corrupt hook batch record");
+const HOOK_OUTCOMES: TypedStoreTable<HookTarget> =
+    TypedStoreTable::new("hook_outcomes", "corrupt hook target");
 pub(super) const HOOK_DLQ_TABLE: TypedStoreTable<HookDlqEntry> =
     TypedStoreTable::new("hook_dlq", "corrupt hook_dlq record");
 pub(super) const TENANT_QUOTAS_TABLE: TypedStoreTable<TenantQuota> =
@@ -235,6 +242,8 @@ impl ControllerStore {
         tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
         tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
         tx.open_table(HOOK_CONFIGS_TABLE.def())?;
+        tx.open_table(HOOK_BATCH.def())?;
+        tx.open_table(HOOK_OUTCOMES.def())?;
         tx.open_table(HOOK_DLQ_TABLE.def())?;
         tx.open_table(TENANT_QUOTAS_TABLE.def())?;
         tx.open_table(ILM_POLICIES_TABLE.def())?;
