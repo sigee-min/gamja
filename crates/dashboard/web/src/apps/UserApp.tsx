@@ -1,7 +1,5 @@
 import * as React from 'react';
-import { LoginView } from '@/components/auth/LoginView';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
-import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import {
   findPage,
@@ -11,9 +9,8 @@ import {
   type UserPage,
 } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
-import { NotificationProvider } from '@/components/shared/notifications';
-import { TooltipProvider } from '@/components/ui/tooltip';
-import { useConsoleSession } from '@/hooks/useConsoleSession';
+import type { ReadySession } from '@/hooks/useConsoleSession';
+import { SessionBoundary } from './SessionBoundary';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
 import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 
@@ -42,8 +39,8 @@ const CredentialsView = lazyView(() =>
   import('@/views/user/CredentialsView').then((m) => ({ default: m.CredentialsView })),
 );
 
-function UserConsoleApp() {
-  const [activePage, setActivePage] = React.useState<UserPage>(USER_HOME_PAGE);
+function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
+  const [activePage, setActivePage] = React.useState<UserPage>(parseUserHashRoute);
   const [quickOpen, setQuickOpen] = React.useState(false);
   const [selection, setSelection] = React.useState<UserSelectionState>({
     bucket: null,
@@ -58,17 +55,12 @@ function UserConsoleApp() {
     [],
   );
 
-  const sessionState = useConsoleSession({
-    onSessionReady: () => {
-      setActivePage(parseUserHashRoute());
-    },
-    onAfterSignOut: () => {
-      setQuickOpen(false);
-    },
-  });
-
   const { phase, session } = sessionState;
-  const { inventory, inventorySetters } = useUserInventory({ phase, session });
+  const { inventory, inventorySetters } = useUserInventory({
+    phase,
+    session,
+    onSessionExpired: sessionState.handleSessionExpired,
+  });
 
   React.useEffect(() => {
     if (phase !== 'ready' || !session) return;
@@ -94,27 +86,6 @@ function UserConsoleApp() {
     setActivePage(page);
     window.location.hash = formatUserHashRoute(page);
   }, []);
-
-  if (phase === 'booting') return <BootStatusCard title="Connecting" />;
-  if (phase === 'offline') {
-    return (
-      <BootStatusCard
-        title="Connection unavailable"
-        onRetry={() => void sessionState.boot()}
-      />
-    );
-  }
-  if (phase === 'login' || !session) {
-    return (
-      <LoginView
-        authStatus={sessionState.authStatus}
-        locale={sessionState.locale}
-        onLocaleChange={sessionState.handleLocaleChange}
-        onLoginSuccess={sessionState.enterSession}
-        initialError={sessionState.loginError}
-      />
-    );
-  }
 
   return (
     <>
@@ -240,11 +211,5 @@ function UserConsoleApp() {
 }
 
 export function UserApp() {
-  return (
-    <TooltipProvider delayDuration={250}>
-      <NotificationProvider>
-        <UserConsoleApp />
-      </NotificationProvider>
-    </TooltipProvider>
-  );
+  return <SessionBoundary>{(state) => <UserConsoleApp sessionState={state} />}</SessionBoundary>;
 }

@@ -21,7 +21,12 @@ function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): Con
     case 'node_uncordon':
       return { action: 'node_uncordon', target_node_id: targetId, reason: 'operator action' };
     case 'gc_trigger':
-      return { action: 'gc_trigger', target_node_id: targetId, mark_timeout_ms: 5000, dry_run: false };
+      return {
+        action: 'gc_trigger',
+        target_node_id: targetId,
+        mark_timeout_ms: 5000,
+        dry_run: false,
+      };
     case 'scrub':
       return { action: 'repl_reconcile', target_node_id: targetId };
   }
@@ -29,11 +34,11 @@ function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): Con
 
 export function useAdminOverlays({
   session,
-  enabled,
+  signal,
   onToast,
 }: {
   session: Session | null;
-  enabled: boolean;
+  signal: AbortSignal;
   onToast: (message: string, tone?: ToastTone) => void;
 }): AdminOverlayController {
   const [quickOpen, setQuickOpen] = React.useState(false);
@@ -44,10 +49,12 @@ export function useAdminOverlays({
   const [pendingPreview, setPendingPreview] = React.useState<AdminOpPreviewReply | null>(null);
   const [guardedOpen, setGuardedOpen] = React.useState(false);
   const [pilotOpen, setPilotOpen] = React.useState(false);
-  const [attachedPilotTarget, setAttachedPilotTarget] = React.useState<AutopilotContext | null>(null);
+  const [attachedPilotTarget, setAttachedPilotTarget] = React.useState<AutopilotContext | null>(
+    null,
+  );
 
   React.useEffect(() => {
-    if (!enabled) return;
+    if (signal.aborted) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && (event.key ?? '').toLowerCase() === 'k') {
         event.preventDefault();
@@ -56,17 +63,19 @@ export function useAdminOverlays({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [enabled]);
+  }, [signal]);
 
   const triggerAdminOp = React.useCallback(
     async (op: ConsoleAdminOp) => {
-      if (!session) return;
+      if (!session || signal.aborted) return;
       try {
-        const preview = await previewAdminOp(op, session.csrf_token);
+        const preview = await previewAdminOp(op, session.csrf_token, { signal });
+        if (signal.aborted) return;
         setPendingOp(op);
         setPendingPreview(preview);
         setGuardedOpen(true);
       } catch (err) {
+        if (signal.aborted) return;
         onToast(
           err instanceof ApiError && (err.status === 401 || err.status === 403)
             ? t('admin_op.auth_required')
@@ -75,7 +84,7 @@ export function useAdminOverlays({
         );
       }
     },
-    [onToast, session],
+    [onToast, session, signal],
   );
 
   const openDetail = React.useCallback((target: DetailTarget) => {
@@ -119,10 +128,6 @@ export function useAdminOverlays({
   }, []);
 
   const clearAttachedPilotTarget = React.useCallback(() => setAttachedPilotTarget(null), []);
-  const resetPilotOverlays = React.useCallback(() => {
-    setPilotOpen(false);
-    setAttachedPilotTarget(null);
-  }, []);
 
   return {
     quickOpen,
@@ -140,7 +145,6 @@ export function useAdminOverlays({
     setPilotOpen,
     attachedPilotTarget,
     clearAttachedPilotTarget,
-    resetPilotOverlays,
     openDetail,
     triggerAdminOp,
     handleDetailNodeAction,

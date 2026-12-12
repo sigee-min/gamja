@@ -3,6 +3,7 @@ import type { ConsolePhase } from '@/hooks/useConsoleSession';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
+  classifyLoadError,
   getCatalog,
   getRegistry,
   getShares,
@@ -93,11 +94,7 @@ export function loadUserVolumesInventory(options?: RequestOptions): Promise<User
   );
 }
 
-export function reportPreloadError(
-  resource: string,
-  err: unknown,
-  signal: AbortSignal,
-): void {
+export function reportPreloadError(resource: string, err: unknown, signal: AbortSignal): void {
   if (signal.aborted || isAbortError(err)) {
     return;
   }
@@ -168,9 +165,7 @@ function useInventoryCollection<T>(resource: string) {
             controllerRef.current = null;
           }
           if (signal.aborted || isAbortError(err)) {
-            setState((prev) =>
-              prev.status === 'loading' ? { ...prev, status: 'idle' } : prev,
-            );
+            setState((prev) => (prev.status === 'loading' ? { ...prev, status: 'idle' } : prev));
             return;
           }
           reportPreloadError(resource, err, signal);
@@ -192,9 +187,11 @@ function useInventoryCollection<T>(resource: string) {
 export function useUserInventory({
   phase,
   session,
+  onSessionExpired,
 }: {
   phase: ConsolePhase;
   session: Session | null;
+  onSessionExpired?: () => void;
 }) {
   const buckets = useInventoryCollection<string>('buckets');
   const tables = useInventoryCollection<TableOverviewView>('tables');
@@ -278,6 +275,14 @@ export function useUserInventory({
     }),
     [buckets.state, tables.state, shares.state, repos.state, volumes.state],
   );
+
+  React.useEffect(() => {
+    if (
+      Object.values(inventoryState).some(({ error }) => classifyLoadError(error) === 'unauthorized')
+    ) {
+      onSessionExpired?.();
+    }
+  }, [inventoryState, onSessionExpired]);
 
   const inventorySetters: UserInventoryCallbacks = React.useMemo(
     () => ({

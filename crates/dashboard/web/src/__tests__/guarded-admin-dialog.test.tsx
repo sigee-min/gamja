@@ -1,5 +1,8 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SessionBoundary } from '@/apps/SessionBoundary';
+import { type ReadySession, useConsoleSession } from '@/hooks/useConsoleSession';
+import { useUserInventory } from '@/hooks/useUserInventory';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import {
   DEFAULT_SHIELD_POLICY,
@@ -18,12 +21,20 @@ import type {
   AdminOpPreviewReply,
   ConsoleAdminOp,
 } from '@/lib/types';
-import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT } from './fixtures';
+import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT, USER_SESSION } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
   return {
     ...actual,
+    getSession: vi.fn(),
+    getAuthStatus: vi.fn(),
+    logout: vi.fn(),
+    getCatalog: vi.fn(),
+    getUserTables: vi.fn(),
+    getShares: vi.fn(),
+    getRegistry: vi.fn(),
+    getUserVolumes: vi.fn(),
     previewAdminOp: vi.fn(),
     executeAdminOp: vi.fn(),
     getShieldStatus: vi.fn(),
@@ -220,7 +231,7 @@ function DiagnosticsHarness({
 }) {
   const overlays = useAdminOverlays({
     session: ADMIN_SESSION,
-    enabled: true,
+    signal: new AbortController().signal,
     onToast: vi.fn(),
   });
 
@@ -662,6 +673,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(api.previewAdminOp).toHaveBeenCalledExactlyOnceWith(
       SERVER_OP,
       ADMIN_SESSION.csrf_token,
+      { signal: expect.any(AbortSignal) },
     );
     expect(within(dialog).getByText(/Server-backed audited preview/i)).toBeInTheDocument();
     expect(within(dialog).getByText('Digest')).toBeInTheDocument();
@@ -684,5 +696,171 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(onOpExecuted).toHaveBeenCalledExactlyOnceWith(SERVER_EXEC_REPLY);
     expect(api.restoreShieldWorm).not.toHaveBeenCalled();
     expect(api.unquarantineShieldPrincipal).not.toHaveBeenCalled();
+  });
+});
+
+vi.mock('@/components/auth/LoginView', () => ({
+  LoginView: ({ onLoginSuccess }: { onLoginSuccess: () => void }) => (
+    <button onClick={onLoginSuccess}>Confirm new login</button>
+  ),
+}));
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+describe('Console session ownership', () => {
+  afterEach(() => {
+    cleanup();
+    vi.resetAllMocks();
+    vi.useRealTimers();
+  });
+
+  it.each(['logout', 'expiry'])('discards delayed reads and writes after %s', async (exit) => {
+    const confirmation = pending<typeof ADMIN_SESSION>();
+    const preview = pending<AdminOpPreviewReply>();
+    const signOut = pending<null>();
+    const toast = vi.fn();
+    const next = { ...ADMIN_SESSION, principal: 'juniper-482', csrf_token: 'fresh' };
+    vi.mocked(api.getSession)
+      .mockResolvedValueOnce(ADMIN_SESSION)
+      .mockReturnValueOnce(confirmation.promise);
+    vi.mocked(api.previewAdminOp).mockReturnValueOnce(preview.promise);
+    vi.mocked(api.logout).mockReturnValueOnce(signOut.promise);
+
+    function Workspace({ state }: { state: ReadySession }) {
+      const overlays = useAdminOverlays({
+        session: state.session,
+        signal: state.signal,
+        onToast: toast,
+      });
+      return (
+        <>
+          <span>{state.session.principal}</span>
+          <input aria-label="draft" />
+          <button onClick={() => overlays.setDoctorOpen(true)}>Open</button>
+          <button onClick={() => void overlays.triggerAdminOp(SERVER_OP)}>Preview</button>
+          <button onClick={exit === 'logout' ? state.handleSignOut : state.handleSessionExpired}>
+            Exit
+          </button>
+          {overlays.doctorOpen && <span>Old diagnostics</span>}
+          {overlays.guardedOpen && <span>Old preview</span>}
+        </>
+      );
+    }
+    render(<SessionBoundary>{(state) => <Workspace state={state} />}</SessionBoundary>);
+    await screen.findByText(ADMIN_SESSION.principal);
+    fireEvent.change(screen.getByLabelText('draft'), { target: { value: 'private' } });
+    fireEvent.click(screen.getByText('Open'));
+    fireEvent.click(screen.getByText('Preview'));
+    const signal = vi.mocked(api.previewAdminOp).mock.calls[0][2]?.signal;
+    fireEvent.click(screen.getByText('Exit'));
+    expect(signal?.aborted).toBe(true);
+    expect(screen.queryByText('Old diagnostics')).toBeNull();
+    expect(screen.queryByLabelText('draft')).toBeNull();
+    if (exit === 'logout') {
+      expect(api.logout).toHaveBeenCalledWith(ADMIN_SESSION.csrf_token, expect.anything());
+      await act(async () => signOut.resolve(null));
+    } else {
+      expect(api.logout).not.toHaveBeenCalled();
+    }
+    fireEvent.click(await screen.findByText('Confirm new login'));
+    expect(screen.queryByLabelText('draft')).toBeNull();
+    await act(async () => confirmation.resolve(next));
+    expect(screen.getByText(next.principal)).toBeInTheDocument();
+    await act(async () => preview.resolve(SERVER_PREVIEW));
+    expect(screen.getByLabelText('draft')).toHaveValue('');
+    expect(screen.queryByText('Old diagnostics')).toBeNull();
+    expect(screen.queryByText('Old preview')).toBeNull();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('revokes a user session on inventory 401 and ignores late catalog results', async () => {
+    const old = pending<Awaited<ReturnType<typeof api.getCatalog>>>();
+    vi.mocked(api.getSession)
+      .mockResolvedValueOnce(USER_SESSION)
+      .mockResolvedValueOnce({ ...USER_SESSION, principal: 'kestrel-928' });
+    vi.mocked(api.getCatalog)
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ buckets: ['night-bloom'], prefixes: [], objects: [] });
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [] });
+    vi.mocked(api.getShares).mockResolvedValue({ shares: [] });
+    vi.mocked(api.getRegistry).mockResolvedValue({ configured: true, items: [] });
+    vi.mocked(api.getUserVolumes)
+      .mockRejectedValueOnce(new api.ApiError(401))
+      .mockResolvedValueOnce({ volumes: [] });
+
+    function Inventory({ state }: { state: ReadySession }) {
+      const { inventory } = useUserInventory({
+        phase: state.phase,
+        session: state.session,
+        onSessionExpired: state.handleSessionExpired,
+      });
+      return <span>{inventory.buckets.join(',')}</span>;
+    }
+    render(<SessionBoundary>{(state) => <Inventory state={state} />}</SessionBoundary>);
+    fireEvent.click(await screen.findByText('Confirm new login'));
+    expect(vi.mocked(api.getCatalog).mock.calls[0][1]?.signal?.aborted).toBe(true);
+    await screen.findByText('night-bloom');
+    await act(async () => old.resolve({ buckets: ['private-old'], prefixes: [], objects: [] }));
+    expect(screen.getByText('night-bloom')).toBeInTheDocument();
+    expect(screen.queryByText('private-old')).toBeNull();
+  });
+
+  it('ignores superseded confirmation, old expiry and logout failure after replacement', async () => {
+    const delayed = pending<typeof ADMIN_SESSION>();
+    const signOut = pending<null>();
+    const next = { ...ADMIN_SESSION, principal: 'willow-73' };
+    vi.mocked(api.getSession)
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValueOnce(ADMIN_SESSION)
+      .mockResolvedValueOnce(next);
+    vi.mocked(api.logout).mockReturnValueOnce(
+      signOut.promise.then(() => {
+        throw new Error('offline');
+      }),
+    );
+    const { result, unmount } = renderHook(() => useConsoleSession());
+    await act(async () => result.current.boot());
+    const previous = result.current;
+    act(() => {
+      void previous.handleSignOut();
+    });
+    expect(result.current.session).toBeNull();
+    await act(async () => result.current.boot());
+    await act(async () => {
+      previous.handleSessionExpired();
+      delayed.resolve(ADMIN_SESSION);
+      signOut.resolve(null);
+    });
+    expect(result.current.session).toEqual(next);
+    expect(api.getAuthStatus).not.toHaveBeenCalled();
+    const signal = result.current.signal;
+    unmount();
+    expect(signal.aborted).toBe(true);
+  });
+
+  it('revokes access at the expiry boundary even when status cannot load', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_800_000_000_000);
+    vi.mocked(api.getSession).mockResolvedValueOnce({
+      ...ADMIN_SESSION,
+      expires_at: 1_800_000_001,
+    });
+    vi.mocked(api.getAuthStatus).mockRejectedValueOnce(new Error('offline'));
+    const { result } = renderHook(() => useConsoleSession());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(999);
+    });
+    expect(result.current.phase).toBe('ready');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result.current.session).toBeNull();
+    expect(result.current.phase).toBe('offline');
   });
 });
