@@ -157,11 +157,10 @@ impl AutopilotService {
     async fn sync_maintenance_for(
         &self,
         cluster: &str,
-        ts_ms: u64,
     ) -> Result<autopilot::ControllerMaintenance> {
         let backend = self.backend.clone();
         let cluster = cluster.to_owned();
-        tokio::task::spawn_blocking(move || backend.sync_maintenance_markers(&cluster, ts_ms))
+        tokio::task::spawn_blocking(move || backend.sync_maintenance_markers(&cluster))
             .await
             .map_err(|_| Error::ResourceExhausted("maintenance sync worker failed".into()))?
     }
@@ -170,9 +169,7 @@ impl AutopilotService {
         validate_alert_record(&alert).map_err(|msg| Error::InvalidArgument(msg.into()))?;
 
         // Sync live controller `in_flight_maintenance` markers without holding the engine mutex across RPCs.
-        let maintenance = self
-            .sync_maintenance_for(&alert.cluster, alert.timestamp_ms)
-            .await?;
+        let maintenance = self.sync_maintenance_for(&alert.cluster).await?;
 
         // Phase 1 (Short Lock): register maintenance markers, run Plane 1 evaluation, publish
         // snapshot so newly queued pending cards are immediately visible, then release lock.
@@ -233,9 +230,7 @@ impl AutopilotService {
     /// Run Plane 1 on-demand native decision evaluation (`POST /v1/autopilot/decide`).
     pub async fn decide(&self, req: DecideRequest) -> Result<serde_json::Value> {
         let alert = self.build_decide_alert(req).await?;
-        let maintenance = self
-            .sync_maintenance_for(&alert.cluster, alert.timestamp_ms)
-            .await?;
+        let maintenance = self.sync_maintenance_for(&alert.cluster).await?;
 
         // Phase 1 (Short Lock): evaluate Plane 1 rules, publish pending snapshot, release lock.
         let pending_review = {

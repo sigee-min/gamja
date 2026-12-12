@@ -95,7 +95,6 @@ pub(super) fn live_decision_snapshot(
 pub(super) fn sync_maintenance_markers(
     ctrl: &ControllerClient,
     cluster: &str,
-    now_ms: u64,
 ) -> model::Result<ControllerMaintenance> {
     let requested = std::time::Instant::now();
     let snap = ctrl.cluster_snapshot()?;
@@ -130,8 +129,8 @@ pub(super) fn sync_maintenance_markers(
                 cluster: cluster.to_owned(),
                 zone: None,
                 subject: Some(agent.node_id.clone()),
-                started_at_ms: now_ms.saturating_sub(1),
-                expires_at_ms: Some(now_ms.saturating_add(60_000)),
+                started_at_ms: 0,
+                expires_at_ms: None,
                 reason: format!("controller in_flight_maintenance: {detail}"),
             }
         })

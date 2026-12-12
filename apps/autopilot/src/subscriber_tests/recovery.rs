@@ -430,26 +430,68 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
     );
     a.release_lease().unwrap();
     let mut state = SubscriberState::default();
+    let alert = autopilot::AlertEvent {
+        event_id: "takeover".into(),
+        cluster: "prod".into(),
+        zone: "az".into(),
+        subject: "node-1".into(),
+        event_type: "io.gamja.cluster.node_degraded".into(),
+        severity: EventSeverity::Critical,
+        timestamp_ms: now_ms(),
+        summary: "degraded".into(),
+        details: serde_json::json!({"offline_nodes":1}),
+    };
+    use gateway_kit::http::test_support::{ClusterTestPki, h2_send};
+    let pki = ClusterTestPki::new();
+    let api = crate::start_api_server(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        standby.clone(),
+        pki.slot(PeerRole::Autopilot, "standby"),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let client = pki.slot(PeerRole::Console, "console");
+    let decide = || {
+        let request = http::Request::post(format!(
+            "https://localhost:{}/v1/autopilot/decide",
+            api.local_addr().port()
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::json!({"alert": alert}).to_string(),
+        )))
+        .unwrap();
+        h2_send(&client, api.local_addr(), request)
+    };
+    // Mode read succeeded, but the rest of the snapshot failed to load.
+    table.fail_engine_read.store(true, Ordering::Release);
+    poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
+    assert!(!state.was_leader);
+    assert_eq!(b.held_epoch(), Some(2));
+    let rejected = decide().await;
+    assert!(rejected.status().is_server_error(), "{rejected:?}");
+    assert!(
+        standby
+            .ingest_alert(alert.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("policy reload pending")
+    );
+    assert_eq!(standby.status().await.unwrap().pending_count, 0);
+    table.fail_engine_read.store(false, Ordering::Release);
     poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
     assert!(state.was_leader);
     assert_eq!(
         standby.status().await.unwrap().tier2_approval_mode,
         ManualOnly
     );
-    standby
-        .ingest_alert(autopilot::AlertEvent {
-            event_id: "takeover".into(),
-            cluster: "prod".into(),
-            zone: "az".into(),
-            subject: "node-1".into(),
-            event_type: "io.gamja.cluster.node_degraded".into(),
-            severity: EventSeverity::Critical,
-            timestamp_ms: now_ms(),
-            summary: "degraded".into(),
-            details: serde_json::json!({"offline_nodes":1}),
-        })
-        .await
-        .unwrap();
+    let accepted = decide().await;
+    assert_eq!(accepted.status(), http::StatusCode::OK);
+    let decision: serde_json::Value = serde_json::from_slice(accepted.body()).unwrap();
+    api.shutdown().await.unwrap();
+    assert_eq!(decision["tier2_approval_mode"], "manual_only");
     let status = standby.status().await.unwrap();
     assert_eq!(status.pending_count, 1);
     assert!(status.cards[0].dossier.is_some());

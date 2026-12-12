@@ -273,7 +273,10 @@ impl MockPlatformTableAgent {
         existing: Option<&contracts::table::Item>,
     ) -> bool {
         let expr = cond.expression.as_str();
-        if expr == "attribute_not_exists(lease_key)" {
+        if matches!(
+            expr,
+            "attribute_not_exists(lease_key)" | "attribute_not_exists(state_key)"
+        ) {
             return existing.is_none();
         }
         if expr
@@ -288,6 +291,16 @@ impl MockPlatformTableAgent {
             let Some(ex) = existing else { return false };
             return ex.get("holder_id") == cond.expr_attr_values.get(":me")
                 && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
+        }
+        if matches!(
+            expr,
+            "fence_epoch = :epoch" | "fence_epoch = :epoch AND mode = :previous"
+        ) {
+            return existing.is_some_and(|ex| {
+                ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch")
+                    && (expr == "fence_epoch = :epoch"
+                        || ex.get("mode") == cond.expr_attr_values.get(":previous"))
+            });
         }
         if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
             let Some(ex) = existing else { return true };

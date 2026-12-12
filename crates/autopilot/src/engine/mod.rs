@@ -227,6 +227,7 @@ pub struct AutopilotEngine {
     pub(super) next_card_seq: u64,
     pub(super) backend: Arc<dyn ClusterBackend>,
     pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
+    policy_epoch: Option<u64>,
     pub(super) tier2_approval_mode: Tier2ApprovalMode,
     pub(super) circuit_breaker: HourlyCircuitBreaker,
 }
@@ -268,6 +269,7 @@ impl AutopilotEngine {
             next_card_seq: 1,
             backend,
             durability,
+            policy_epoch: None,
             tier2_approval_mode,
             circuit_breaker: HourlyCircuitBreaker::new(hourly_cap),
         };
@@ -283,6 +285,10 @@ impl AutopilotEngine {
         self.client.is_enabled()
     }
 
+    pub fn policy_epoch(&self) -> Option<u64> {
+        self.policy_epoch
+    }
+
     pub fn tier2_approval_mode(&self) -> Tier2ApprovalMode {
         self.tier2_approval_mode
     }
@@ -292,6 +298,7 @@ impl AutopilotEngine {
         mode: Tier2ApprovalMode,
     ) -> Result<(), AutopilotError> {
         if let Some(store) = &self.durability {
+            self.require_loaded_policy()?;
             store.save_mode(mode).map_err(AutopilotError::Backend)?;
         }
         self.tier2_approval_mode = mode;
@@ -383,6 +390,7 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
     ) -> Result<PreparedTicket, AutopilotError> {
+        self.require_loaded_policy()?;
         let mut scrub_report = scrub_outbound(&alert.summary).report;
         let (_, details_report) = scrub_json_value(&alert.details);
         scrub_report.merge(&details_report);
@@ -428,7 +436,9 @@ impl AutopilotEngine {
                 mut eval,
             } => {
                 let review_now_ms = eval.prescription.created_at_ms;
-                if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
+                if let Some(review_plan) =
+                    self.prepare_tier2_reviews(&mut eval, review_now_ms).await
+                {
                     self.prune_cards();
                     let _ = self.persist_engine_state();
                     return Ok(PreparedTicket::NeedsTier2Review(Box::new(
@@ -494,6 +504,7 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
     ) -> Result<PreparedDecide, AutopilotError> {
+        self.require_loaded_policy()?;
         let incident_id = if alert.event_id.trim().is_empty() {
             format!("decide-{}", alert.timestamp_ms)
         } else {
@@ -514,7 +525,7 @@ impl AutopilotEngine {
             })
             .await
             .map_err(AutopilotError::Backend)?;
-        if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
+        if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms).await {
             self.prune_cards();
             let _ = self.persist_engine_state();
             return Ok(PreparedDecide::NeedsTier2Review(Box::new(

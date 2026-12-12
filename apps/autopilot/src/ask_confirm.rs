@@ -460,6 +460,9 @@ mod tests {
     struct Snapshot(PersistedEngineState);
 
     impl AutopilotDurabilityPort for Snapshot {
+        fn held_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
         fn load_mode(&self) -> std::result::Result<Option<autopilot::Tier2ApprovalMode>, String> {
             Ok(None)
         }
@@ -486,8 +489,8 @@ mod tests {
             Ok(())
         }
 
-        fn verify_replica_fence(&self) -> std::result::Result<(), String> {
-            Ok(())
+        fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
+            Ok(1)
         }
     }
 

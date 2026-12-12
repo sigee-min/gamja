@@ -29,12 +29,15 @@ impl AutopilotEngine {
         let Some(store) = &self.durability else {
             return Ok(());
         };
+        self.policy_epoch = None;
+        let epoch = store.held_epoch();
         let mode = store
             .load_mode()
             .map_err(AutopilotError::Backend)?
             .unwrap_or(self.config().tier2_approval_mode);
         let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
             self.tier2_approval_mode = mode;
+            self.policy_epoch = epoch;
             return Ok(());
         };
         let (restored, status) = AuditLog::from_persisted_with_status(
@@ -54,6 +57,7 @@ impl AutopilotEngine {
         self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
         self.decision.restore_history(state.prescriptions);
         self.tier2_approval_mode = mode;
+        self.policy_epoch = epoch;
         self.audit = restored;
         Ok(())
     }
@@ -62,6 +66,9 @@ impl AutopilotEngine {
         let Some(store) = &self.durability else {
             return Ok(());
         };
+        if self.policy_epoch.is_none() || self.policy_epoch != store.held_epoch() {
+            return Err("autopilot snapshot lacks a matching policy epoch".into());
+        }
         store.save_engine_state(&PersistedEngineState {
             cards: self
                 .cards
@@ -156,11 +163,7 @@ impl AutopilotEngine {
                 "controller endpoint not configured: cannot execute {action_name}"
             )));
         }
-        if let Some(store) = &self.durability {
-            store
-                .verify_replica_fence()
-                .map_err(AutopilotError::Backend)?;
-        }
+        self.verify_policy_fence().await?;
 
         let prev_card = self.cards[idx].clone();
         let prev_rx_status = self.decision.card_prescription_status(params.card_id);
@@ -459,6 +462,9 @@ mod tests {
     }
 
     impl AutopilotDurabilityPort for StubDurability {
+        fn held_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
         fn load_mode(&self) -> std::result::Result<Option<crate::Tier2ApprovalMode>, String> {
             Ok(None)
         }
@@ -474,8 +480,8 @@ mod tests {
             }
             Ok(())
         }
-        fn verify_replica_fence(&self) -> Result<(), String> {
-            Ok(())
+        fn verify_replica_fence(&self) -> Result<u64, String> {
+            Ok(1)
         }
     }
 

@@ -96,13 +96,7 @@ impl EventSubscriberHandle {
             OutboxQuery::Newest => ctrl.list_newest_outbox_events(1),
             OutboxQuery::After(since) => ctrl.list_outbox_events(since, OUTBOX_BATCH_LIMIT),
         };
-        let boot_epoch = state_store.held_epoch();
         let mut state = initialize_subscriber_state(&state_store, fetch_batch.clone()).await;
-        // A standby can acquire the lease between engine construction and startup.
-        // Force the first poll to reload that leader's durable policy before ingest.
-        if state_store.held_epoch() != boot_epoch {
-            state.was_leader = false;
-        }
 
         let mut schedule = model::JitterSchedule::new_default(poll_base_interval(poll_interval));
         let task = tokio::spawn(async move {
@@ -221,13 +215,13 @@ async fn poll_subscriber_once<F>(
 ) where
     F: Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
 {
-    let previous_epoch = state_store.held_epoch();
     let s = Arc::clone(state_store);
     let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
     let can_poll = match outcome {
         Ok(Ok(LeaseAcquireOutcome::Leader { fence_epoch })) => {
             // Another replica may have led and released between two polls.
-            if !state.was_leader || previous_epoch != Some(fence_epoch) {
+            if !state.was_leader || service.engine_lock().await.policy_epoch() != Some(fence_epoch)
+            {
                 state.was_leader = false;
                 if service.reload_state_snapshot().await.is_err() {
                     false
