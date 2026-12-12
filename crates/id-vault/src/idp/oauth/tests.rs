@@ -222,7 +222,14 @@ async fn device_assertions_require_openid() -> Result<()> {
     let idp = &h.svc.idp;
     for scope in ["openid", "lab.read"] {
         let device = idp.start_device_authorization("acme", CLIENT, scope)?;
-        idp.approve_device_code(&device.device_code, "acme", "kim", true)?;
+        assert!(matches!(
+            idp.approve_device_code(&device.device_code, "acme", "kim", true),
+            Err(Error::Unauthorized)
+        ));
+        let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
+        assert_eq!(preview.client_id, CLIENT);
+        assert_eq!(preview.scope, scope);
+        idp.approve_device_code(&preview.confirmation, "acme", "kim", true)?;
         let tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
         idp.verify_access_token(&tokens.access_token)?;
         assert_eq!(tokens.id_token.is_some(), scope == "openid");
