@@ -603,6 +603,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RespTestClient<S> {
         self.stream.flush().await.unwrap();
     }
 
+    pub async fn read_wire(&mut self, len: usize) -> Vec<u8> {
+        let mut wire = self
+            .read_buf
+            .split_to(len.min(self.read_buf.len()))
+            .to_vec();
+        let buffered = wire.len();
+        wire.resize(len, 0);
+        self.stream.read_exact(&mut wire[buffered..]).await.unwrap();
+        wire
+    }
+
     pub async fn read_frame(&mut self) -> Option<RespValue> {
         loop {
             if let Some(frame) = self.decoder.decode(&mut self.read_buf).unwrap() {

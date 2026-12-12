@@ -7,6 +7,9 @@
 //! `public_endpoint_port = 6379`; production nodes use the shared public Edge
 //! DNS/IP and port, not their own listener or pod addresses.
 
+use crate::resp_server::{
+    DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS, DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
+};
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits,
     PlaneIsolationLimitsWire, RoleClaimAuthzSettings, RuntimeLimits, default_agent_wait_secs,
@@ -32,10 +35,7 @@ const DEFAULT_API_PORT: u16 = 8088;
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const HARD_MAX_CONNECTIONS: usize = 512;
 const DEFAULT_BLOCKING_WORKERS: usize = 32;
-const DEFAULT_PREAUTH_BUDGET_BYTES: usize = 1024 * 1024;
 const MAX_PREAUTH_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_MAX_PIPELINE_COMMANDS: usize = 64;
-const DEFAULT_MAX_PIPELINE_BYTES: usize = 1024 * 1024;
 const MAX_PIPELINE_BYTES_CEILING: usize = 4 * 1024 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -64,7 +64,7 @@ const fn default_blocking_workers() -> usize {
     DEFAULT_BLOCKING_WORKERS
 }
 const fn default_preauth_budget_bytes() -> usize {
-    DEFAULT_PREAUTH_BUDGET_BYTES
+    DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES
 }
 const fn default_max_pipeline_commands() -> usize {
     DEFAULT_MAX_PIPELINE_COMMANDS
@@ -156,7 +156,9 @@ pub struct KvGatewayConfig {
     pub region: String,
     #[serde(default = "default_cluster")]
     pub cluster: String,
-    /// Optional pod identifier stamped into `_gamja.kvstore.pubsub` rows.
+    /// Case-sensitive Pub/Sub origin (GAMJA_NODE_ID), unique per live publisher.
+    /// Use 1–64 ASCII letters, digits, dots, underscores or hyphens. Omit to
+    /// generate. Stop legacy aliases and drain their full TTL before reuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_id: Option<String>,
     #[serde(default)]
@@ -194,55 +196,8 @@ pub struct KvGatewayConfig {
     /// Optional two-phase Pre-Auth / Control-Plane / Data-Plane isolation overrides.
     /// Omitted fields resolve against the effective `max_connections` (after TOML and
     /// environment overrides) via [`PlaneIsolationLimits::default_for_max_active`].
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_plane_isolation_opt"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_isolation: Option<PlaneIsolationLimitsWire>,
-}
-
-#[derive(Serialize)]
-struct PlaneBudgetWireSer {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_concurrent: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rate_limit_rps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    burst: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct PlaneIsolationWireSer {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    preauth: Option<PlaneBudgetWireSer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    control: Option<PlaneBudgetWireSer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<PlaneBudgetWireSer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    concurrency_retry_after_secs: Option<u64>,
-}
-
-fn serialize_plane_isolation_opt<S>(
-    value: &Option<PlaneIsolationLimitsWire>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let map_budget = |b: gateway_kit::PlaneBudgetLimitsWire| PlaneBudgetWireSer {
-        max_concurrent: b.max_concurrent,
-        rate_limit_rps: b.rate_limit_rps,
-        burst: b.burst,
-    };
-    let ser = value.map(|w| PlaneIsolationWireSer {
-        preauth: w.preauth.map(map_budget),
-        control: w.control.map(map_budget),
-        data: w.data.map(map_budget),
-        concurrency_retry_after_secs: w.concurrency_retry_after_secs,
-    });
-    ser.serialize(serializer)
 }
 
 impl Default for KvGatewayConfig {
@@ -302,7 +257,7 @@ impl KvGatewayConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
-            plane_isolation: None,
+            plane_isolation: Some(&mut self.plane_isolation),
         }
     }
 
@@ -318,13 +273,25 @@ impl KvGatewayConfig {
                 cfg.authz.resolve_paths(base);
                 cfg.tls.resolve_paths(base);
             },
-            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            |cfg| cfg.apply_env_with(Self::process_env()?),
             Self::validate,
         )
     }
 
     pub fn from_env() -> Result<Self> {
-        Self::from_env_with(|k| std::env::var(k).ok())
+        Self::from_env_with(Self::process_env()?)
+    }
+
+    fn process_env() -> Result<impl Fn(&str) -> Option<String>> {
+        // A non-Unicode NODE_ID is explicit and must never trigger generation.
+        let node_id = std::env::var_os(gamja_env::NODE_ID)
+            .map(|raw| raw.into_string())
+            .transpose()
+            .map_err(|_| Error::InvalidArgument("invalid Pub/Sub pod_id: expected ASCII".into()))?;
+        Ok(move |key: &str| match key {
+            gamja_env::NODE_ID => node_id.clone(),
+            _ => std::env::var(key).ok(),
+        })
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
@@ -355,7 +322,10 @@ impl KvGatewayConfig {
         )?;
         env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
         env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);
-        env.set_opt_str(gamja_env::NODE_ID, &mut self.pod_id);
+        // Preserve explicit empty and untrimmed IDs for lossless validation.
+        if let Some(raw) = env.getter()(gamja_env::NODE_ID) {
+            self.pod_id = Some(raw);
+        }
         env.set_parsed(
             "GAMJA_KVSTORE_TLS_MODE",
             &mut self.tls.mode,
@@ -402,6 +372,11 @@ impl KvGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_origin().map(|_| ())
+    }
+
+    pub(crate) fn validate_with_origin(&self) -> Result<Option<kvstore::pubsub::PubSubOrigin>> {
+        let origin = self.pod_id.as_deref().map(str::parse).transpose()?;
         self.public_endpoint()?;
         if self.region.is_empty() || self.region.len() > 64 {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
@@ -455,13 +430,82 @@ impl KvGatewayConfig {
             .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
         self.effective_plane_isolation()
             .validate(BaseSpec::KVSTORE.invalid_limits_err)?;
-        self.base().validate(&BaseSpec::KVSTORE)
+        self.base().validate(&BaseSpec::KVSTORE)?;
+        Ok(origin)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_plane_wire_round_trips_and_defaults_match_server() {
+        for src in [
+            "",
+            "[plane_isolation.data]\nburst = 23",
+            r#"
+            [plane_isolation]
+            concurrency_retry_after_secs = 5
+            preauth = { max_concurrent = 1, rate_limit_rps = 2, burst = 3 }
+            control = { max_concurrent = 4, rate_limit_rps = 5, burst = 6 }
+            data = { max_concurrent = 7, rate_limit_rps = 8, burst = 9 }
+        "#,
+        ] {
+            let cfg: KvGatewayConfig = toml::from_str(src).unwrap();
+            let encoded = toml::to_string(&cfg).unwrap();
+            let decoded: KvGatewayConfig = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.plane_isolation, cfg.plane_isolation);
+            for config in [decoded, KvGatewayConfig::default()] {
+                assert_eq!(
+                    config.preauth_memory_budget_bytes,
+                    DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES
+                );
+                assert_eq!(config.max_pipeline_commands, DEFAULT_MAX_PIPELINE_COMMANDS);
+                assert_eq!(config.max_pipeline_bytes, DEFAULT_MAX_PIPELINE_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn plane_environment_overrides_only_supplied_limits() {
+        let load = |limit: &str| {
+            KvGatewayConfig::from_env_with(|key| match key {
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => Some("127.0.0.1".into()),
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => Some("6379".into()),
+                "GAMJA_DP_MAX_CONCURRENT" => Some(limit.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            load("4")
+                .unwrap()
+                .effective_plane_isolation()
+                .data
+                .max_concurrent,
+            4
+        );
+        assert!(load("0").is_err());
+        let mut config: KvGatewayConfig = toml::from_str(
+            r#"
+            public_endpoint_host = "edge.example.test"
+            public_endpoint_port = 6379
+            [plane_isolation.control]
+            max_concurrent = 3
+            [plane_isolation.data]
+            max_concurrent = 8
+            burst = 123
+        "#,
+        )
+        .unwrap();
+        let mut expected = config.effective_plane_isolation();
+        expected.data.max_concurrent = 4;
+        config
+            .apply_env_with(|key| (key == "GAMJA_DP_MAX_CONCURRENT").then(|| "4".into()))
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.effective_plane_isolation(), expected);
+    }
 
     #[test]
     fn plane_isolation_defaults_partial_toml_and_fail_closed_validation() {
@@ -534,6 +578,24 @@ mod tests {
             ..Default::default()
         });
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn explicit_gateway_origin_is_never_trimmed_or_defaulted() {
+        let load = |id: &str| {
+            KvGatewayConfig::from_env_with(|key| match key {
+                gamja_env::NODE_ID => Some(id.into()),
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => Some("127.0.0.1".into()),
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => Some("6379".into()),
+                _ => None,
+            })
+        };
+        for raw in ["", " ", " west", "west ", "west/1", &"w".repeat(65)] {
+            assert!(
+                matches!(load(raw), Err(Error::InvalidArgument(msg)) if msg.contains("pod_id"))
+            );
+        }
+        assert!(load("West_4.a-Z").is_ok_and(|cfg| cfg.pod_id.as_deref() == Some("West_4.a-Z")));
     }
 
     #[test]

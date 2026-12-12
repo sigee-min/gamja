@@ -3,7 +3,7 @@
 use bytes::{Bytes, BytesMut};
 use kvstore::resp::{
     MAX_ARRAY_LEN, MAX_BULK_BYTES, MAX_INLINE_LINE_BYTES, MAX_NESTING_DEPTH, RespDecodeError,
-    RespValue, RespVersion, decode_frame, encode_frame, encode_to_bytes, encoded_len,
+    RespDecoder, RespValue, RespVersion, decode_frame, encode_frame, encode_to_bytes, encoded_len,
 };
 
 fn decode_all(raw: &[u8]) -> Result<Vec<RespValue>, RespDecodeError> {
@@ -294,6 +294,159 @@ fn encoded_len_matches_wire_bytes_for_every_variant_and_version() {
                 encode_to_bytes(value, version).len(),
                 "{value:?} {version:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn fragmented_limit_lines_resume_and_reset() {
+    let mut decoder = RespDecoder::new();
+    let mut buf = BytesMut::new();
+    for typed in [false, true] {
+        let body = Bytes::from(vec![b'z'; MAX_INLINE_LINE_BYTES]);
+        if typed {
+            buf.extend_from_slice(b"+");
+        }
+        for byte in &body {
+            buf.extend_from_slice(&[*byte]);
+            assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+        }
+        buf.extend_from_slice(b"\r");
+        assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+        buf.extend_from_slice(b"\n*2\r\n+a\r\n:42\r\n");
+        let expected = if typed {
+            RespValue::SimpleString(body)
+        } else {
+            RespValue::Array(vec![RespValue::BulkString(body)])
+        };
+        assert_eq!(decoder.decode(&mut buf).unwrap(), Some(expected));
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(RespValue::Array(vec![
+                RespValue::SimpleString(Bytes::from_static(b"a")),
+                RespValue::Integer(42)
+            ]))
+        );
+        assert!(buf.is_empty());
+    }
+    buf.extend_from_slice(b"+unfinished\r");
+    assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+    buf.extend_from_slice(b"x");
+    assert_eq!(decoder.decode(&mut buf), Err(RespDecodeError::InvalidCrlf));
+    buf.clear();
+    buf.extend_from_slice(b":7\r\n");
+    assert_eq!(
+        decoder.decode(&mut buf).unwrap(),
+        Some(RespValue::Integer(7))
+    );
+}
+
+#[test]
+fn repeated_large_bulks_are_borrowed_with_bounded_framing() {
+    use kvstore::resp::encoder::FrameEncoder;
+    let data = Bytes::from(vec![b'a'; 300 * 1024]);
+    for count in [1, 64] {
+        let value = if count == 1 {
+            RespValue::BulkString(data.clone())
+        } else {
+            RespValue::Array(vec![RespValue::BulkString(data.clone()); count])
+        };
+        for version in [RespVersion::Resp2, RespVersion::Resp3] {
+            let mut encoder = FrameEncoder::new(&value, version);
+            let mut scratch = BytesMut::with_capacity(32);
+            let mut total = 0;
+            let mut borrowed = 0;
+            while let Some(segment) = encoder.append(&mut scratch, 16) {
+                if !segment.is_empty() {
+                    assert_eq!(segment.as_ptr(), data.as_ptr());
+                    borrowed += 1;
+                }
+                total += scratch.len() + segment.len();
+                scratch.clear();
+            }
+            assert_eq!(borrowed, count);
+            assert_eq!(total + scratch.len(), encoded_len(&value, version));
+            assert_eq!(scratch.capacity(), 32);
+        }
+    }
+}
+
+#[test]
+fn double_lengths_and_wire_spelling_match_for_both_protocols() {
+    for (number, text) in [
+        (1.25, "1.25"),
+        (-0.0, "0"),
+        (0.0, "0"),
+        (-123.5, "-123.5"),
+        (f64::INFINITY, "inf"),
+        (f64::NEG_INFINITY, "-inf"),
+        (f64::NAN, "nan"),
+    ] {
+        for (version, expected) in [
+            (RespVersion::Resp2, format!("${}\r\n{text}\r\n", text.len())),
+            (RespVersion::Resp3, format!(",{text}\r\n")),
+        ] {
+            let value = RespValue::Double(number);
+            assert_eq!(encoded_len(&value, version), expected.len());
+            assert_eq!(encode_to_bytes(&value, version), expected);
+        }
+    }
+}
+
+#[test]
+fn all_bulk_kinds_resume_and_enforce_null_trailer_and_frame_rules() {
+    use kvstore::resp::MAX_FRAME_BYTES;
+    for (tag, expected) in [
+        ('$', RespValue::bulk("txt:x")),
+        ('!', RespValue::BulkError(Bytes::from_static(b"txt:x"))),
+        (
+            '=',
+            RespValue::VerbatimString {
+                format: *b"txt",
+                data: Bytes::from_static(b"x"),
+            },
+        ),
+    ] {
+        let mut decoder = RespDecoder::new();
+        let mut buf = BytesMut::new();
+        for byte in format!("{tag}5\r\ntxt:x\r").bytes() {
+            buf.extend_from_slice(&[byte]);
+            assert_eq!(decoder.decode(&mut buf), Ok(None));
+        }
+        buf.extend_from_slice(b"\n");
+        assert_eq!(decoder.decode(&mut buf), Ok(Some(expected)));
+        buf.extend_from_slice(format!("{tag}-1\r\n").as_bytes());
+        if tag == '$' {
+            assert_eq!(decoder.decode(&mut buf), Ok(Some(RespValue::Null)));
+        } else {
+            assert!(matches!(
+                decoder.decode(&mut buf),
+                Err(RespDecodeError::InvalidLength(_))
+            ));
+        }
+        buf.clear();
+        buf.extend_from_slice(format!("{tag}5\r\ntxt:x").as_bytes());
+        assert_eq!(decoder.decode(&mut buf), Ok(None));
+        buf.extend_from_slice(b"XX");
+        assert_eq!(decoder.decode(&mut buf), Err(RespDecodeError::InvalidCrlf));
+        buf.clear();
+        let header = format!("{tag}{MAX_BULK_BYTES}\r\n");
+        let prefix = MAX_FRAME_BYTES - MAX_BULK_BYTES - header.len() - 2;
+        for extra in [0, 1] {
+            buf.clear();
+            decoder.reset();
+            buf.extend_from_slice(b"*2\r\n+");
+            buf.resize(prefix - 2 + extra, b'x');
+            buf.extend_from_slice(b"\r\n");
+            buf.extend_from_slice(header.as_bytes());
+            let result = decoder.decode(&mut buf);
+            if extra == 0 {
+                assert_eq!(result, Ok(None));
+            } else {
+                assert!(
+                    matches!(result, Err(RespDecodeError::FrameTooLarge {len,..}) if len == MAX_FRAME_BYTES + 1)
+                );
+            }
         }
     }
 }

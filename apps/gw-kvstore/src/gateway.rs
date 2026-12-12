@@ -15,6 +15,7 @@ use gateway_kit::{
     ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
     drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
 };
+use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
 use std::{
@@ -60,7 +61,9 @@ impl KvGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent`, ensure `_gamja.kvstore.*`
     /// platform tables, and start `:6379` RESP2/RESP3 + `:9090` probes.
     pub async fn start(config: KvGatewayConfig) -> Result<Self> {
-        config.validate()?;
+        let pod_id = resolve_origin(config.validate_with_origin()?, |bytes| {
+            getrandom::fill(bytes).map_err(Error::backend)
+        })?;
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
         let (bootstrap_handle, cluster_tls) =
@@ -106,11 +109,6 @@ impl KvGatewayNode {
             clock.clone(),
             None,
         ));
-        let pod_id = config
-            .pod_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(generate_pod_id);
         let mut pubsub_cfg = PubSubConfig::new(pod_id, pubsub_table_id);
         pubsub_cfg.poll_interval = Duration::from_millis(config.pubsub_poll_interval_ms);
         let pubsub = PubSubBroker::new(pubsub_cfg, Arc::clone(&table_port), clock.clone());
@@ -422,10 +420,16 @@ async fn supervise_listeners(
     Ok(())
 }
 
-fn generate_pod_id() -> String {
+fn resolve_origin(
+    configured: Option<PubSubOrigin>,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<PubSubOrigin> {
+    if let Some(origin) = configured {
+        return Ok(origin);
+    }
     let mut rand = [0u8; 8];
-    let _ = getrandom::fill(&mut rand);
-    format!("gw-kvstore-{}", model::hex::encode(&rand))
+    fill(&mut rand)?;
+    format!("gw-kvstore-{}", model::hex::encode(&rand)).parse()
 }
 
 /// OpenMetrics counters for cross-pod Pub/Sub and CP/DP plane isolation.
@@ -474,6 +478,20 @@ fn gateway_metrics(pubsub: Arc<PubSubBroker>, plane: Arc<PlaneIsolation>) -> Ext
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_generation_requires_entropy_only_when_absent() -> Result<()> {
+        let fail = |_: &mut [u8]| Err(Error::backend_message("entropy unavailable"));
+        assert!(resolve_origin(None, fail).is_err());
+        let configured = resolve_origin(Some("Maple-6".parse()?), fail)?;
+        assert_eq!(&*configured, "Maple-6");
+        let generated = resolve_origin(None, |buf| {
+            buf.fill(0xab);
+            Ok(())
+        })?;
+        assert_eq!(&*generated, "gw-kvstore-abababababababab");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn listener_startup_failure_never_publishes_ready() {

@@ -12,6 +12,7 @@ use super::{
     preauth::{PREAUTH_MAX_FRAME_NODES, PreAuthBuffers, PreAuthDenied},
 };
 use bytes::BytesMut;
+use kvstore::resp::encoder::FrameEncoder;
 use kvstore::{RespDecoder, RespValue, SessionState, SubscriberHandle, encode_frame, encoded_len};
 use std::{collections::VecDeque, net::IpAddr, sync::Arc};
 use tokio::{
@@ -38,7 +39,7 @@ enum Wake {
 /// Replies held back until the `remaining` Pub/Sub frames queued before them are buffered.
 pub(super) struct PushBarrier {
     remaining: usize,
-    frames: Vec<RespValue>,
+    frames: VecDeque<RespValue>,
 }
 
 pub(super) struct ConnState {
@@ -54,6 +55,7 @@ pub(super) struct ConnState {
     barrier: Option<PushBarrier>,
     pub(super) pending: VecDeque<PipelineEntry>,
     pub(super) write_buf: BytesMut,
+    streaming: Vec<RespValue>,
     read_buf: BytesMut,
     decoder: RespDecoder,
 }
@@ -82,6 +84,7 @@ impl ConnState {
             sub_count: 0,
             barrier: None,
             pending: VecDeque::new(),
+            streaming: Vec::new(),
             write_buf,
             read_buf,
             decoder,
@@ -104,6 +107,7 @@ impl ConnState {
         if self.preauth_denied.is_some() {
             return;
         }
+        debug_assert!(self.write_buf.len() < self.server.limits.max_output_buffer_bytes);
         let version = self.session.resp_version;
         if let Some(pre) = self.preauth.as_mut()
             && let Err(denied) = pre.reserve_write(&mut self.write_buf, encoded_len(value, version))
@@ -114,9 +118,27 @@ impl ConnState {
         encode_frame(value, version, &mut self.write_buf);
     }
 
+    /// Keep large engine replies in their original storage until the next
+    /// flush. No pushes or later commands can pass the owned batch.
+    pub(super) fn push_replies(&mut self, replies: Vec<RespValue>) {
+        if replies
+            .iter()
+            .any(|reply| encoded_len(reply, self.session.resp_version) >= READ_CHUNK_BYTES)
+        {
+            self.streaming = replies;
+        } else {
+            for reply in replies {
+                self.push_frame(&reply);
+            }
+        }
+    }
+
     /// Move already-queued Pub/Sub frames into the outbound buffer, stopping at
     /// `max_frames`, the outbound high-water mark, or a pending [`PushBarrier`] boundary.
     pub(super) fn drain_pushes(&mut self, max_frames: usize) {
+        if !self.streaming.is_empty() {
+            return;
+        }
         let high_water = self.server.limits.max_output_buffer_bytes;
         for _ in 0..max_frames {
             if self.write_buf.len() >= high_water
@@ -138,27 +160,34 @@ impl ConnState {
         }
     }
 
-    /// Hold `frames` until every Pub/Sub frame queued right now has been buffered, so
-    /// messages delivered before an unsubscribe precede its acknowledgements.
-    pub(super) fn defer_behind_queued(&mut self, frames: Vec<RespValue>) {
-        let remaining = self
-            .sub_handle
-            .as_ref()
-            .map_or(0, SubscriberHandle::queued_frames);
-        self.barrier = Some(PushBarrier { remaining, frames });
+    /// Subscribe replies precede new pushes. Unsubscribe replies follow exactly
+    /// the pushes already queued at the boundary. Neither may be interleaved.
+    pub(super) fn queue_acks(&mut self, frames: Vec<RespValue>, after_queued: bool) {
+        let remaining = if after_queued {
+            self.sub_handle
+                .as_ref()
+                .map_or(0, SubscriberHandle::queued_frames)
+        } else {
+            0
+        };
+        self.barrier = Some(PushBarrier {
+            remaining,
+            frames: frames.into(),
+        });
     }
 
-    /// Emit deferred replies once their boundary is reached, then release an idle handle.
     async fn settle_barrier(&mut self) {
-        if !self.barrier.as_ref().is_some_and(|b| b.remaining == 0) {
-            return;
+        while !self.output_full() {
+            let Some(barrier) = self.barrier.as_mut().filter(|b| b.remaining == 0) else {
+                return;
+            };
+            let Some(frame) = barrier.frames.pop_front() else {
+                self.barrier = None;
+                self.release_idle_subscriber().await;
+                return;
+            };
+            self.push_frame(&frame);
         }
-        if let Some(barrier) = self.barrier.take() {
-            for frame in &barrier.frames {
-                self.push_frame(frame);
-            }
-        }
-        self.release_idle_subscriber().await;
     }
 
     /// Refresh the subscription count from the broker. A registration the broker already
@@ -178,7 +207,7 @@ impl ConnState {
 
     /// Drop the subscriber registration once the last subscription is gone. An eviction
     /// that raced the release stays observable: the handle is kept and the session closes.
-    pub(super) async fn release_idle_subscriber(&mut self) {
+    async fn release_idle_subscriber(&mut self) {
         if self.sub_count != 0 || self.evicted() || self.barrier.is_some() {
             return;
         }
@@ -197,7 +226,9 @@ impl ConnState {
     }
 
     fn output_full(&self) -> bool {
-        self.preauth.is_some() || self.write_buf.len() >= self.server.limits.max_output_buffer_bytes
+        self.preauth.is_some()
+            || !self.streaming.is_empty()
+            || self.write_buf.len() >= self.server.limits.max_output_buffer_bytes
     }
 
     /// Write buffered output under a deadline that applies whether or not the connection
@@ -207,10 +238,12 @@ impl ConnState {
         stream: &mut S,
         stopping: &mut watch::Receiver<bool>,
     ) -> bool {
-        if self.write_buf.is_empty() {
+        if self.write_buf.is_empty() && self.streaming.is_empty() {
             return true;
         }
         let deadline = self.write_deadline();
+        let replies = std::mem::take(&mut self.streaming);
+        let version = self.session.resp_version;
         let Self {
             write_buf,
             sub_handle,
@@ -228,7 +261,15 @@ impl ConnState {
             () = evicted => false,
             () = sleep_until(deadline) => false,
             res = async {
-                stream.write_all(&write_buf[..]).await?;
+                for reply in &replies {
+                    let mut encoder = FrameEncoder::new(reply, version);
+                    while let Some(data) = encoder.append(write_buf, READ_CHUNK_BYTES) {
+                        stream.write_all(write_buf).await?;
+                        write_buf.clear();
+                        stream.write_all(data).await?;
+                    }
+                }
+                stream.write_all(write_buf).await?;
                 stream.flush().await
             } => res.is_ok(),
         };
@@ -356,6 +397,7 @@ impl ConnState {
             sub_handle,
             sub_count: _,
             barrier,
+            streaming,
             pending,
             write_buf,
             read_buf,
@@ -364,7 +406,8 @@ impl ConnState {
         PreAuthBuffers::release_after(
             preauth,
             (
-                pending, decoder, read_buf, write_buf, barrier, sub_handle, session, server,
+                pending, decoder, read_buf, write_buf, streaming, barrier, sub_handle, session,
+                server,
             ),
         );
     }

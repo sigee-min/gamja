@@ -3,10 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
-use contracts::table::{
-    AttributeValue, KeyScalar, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey,
-    TransactWriteAction,
-};
+use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
 
 use super::schema::{
     self, ATTR_EXP_MS, ATTR_PK, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType,
@@ -20,7 +17,6 @@ mod pattern;
 
 const DEFAULT_SCAN_COUNT: usize = 10;
 const MAX_SCAN_PAGES_PER_CALL: usize = 16;
-const MAX_DEL_TX_KEYS: usize = MAX_TRANSACT_WRITE_ITEMS / 2;
 const INLINE_RECLAIM_LIMIT: usize = 256;
 
 /// `DEL key [key ...]`
@@ -43,28 +39,24 @@ pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let mut total_deleted: i64 = 0;
-    for chunk in unique.chunks(MAX_DEL_TX_KEYS) {
-        match del_chunk_atomic(engine, ks, chunk) {
-            Ok(n) => total_deleted += n,
-            Err(e) => return e,
-        }
+    match del_atomic(engine, ks, &unique) {
+        Ok(n) => RespValue::integer(n),
+        Err(e) => e,
     }
-    RespValue::integer(total_deleted)
 }
 
-fn del_chunk_atomic(
+fn del_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
-    chunk: &[(&[u8], String)],
+    operands: &[(&[u8], String)],
 ) -> Result<i64, RespValue> {
-    let meta_keys: Vec<TableKey> = chunk
+    let meta_keys: Vec<TableKey> = operands
         .iter()
         .map(|(_, pk)| schema::table_key(pk.clone(), META_SK))
         .collect();
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let items = engine.batch_get_chunked(&meta_keys)?;
+        let items = engine.batch_get_fences(&meta_keys)?;
         let now = engine.now_ms();
         let mut existing: HashMap<String, KeyMeta> = HashMap::with_capacity(items.len());
         for mut item in items {
@@ -75,16 +67,20 @@ fn del_chunk_atomic(
         }
 
         let mut deleted: i64 = 0;
-        let mut actions = Vec::with_capacity(existing.len() * 2);
+        let mut actions = Vec::with_capacity(operands.len() + existing.len());
         let mut reclaim_targets: Vec<(String, KeyMeta)> = Vec::new();
 
-        for &(raw_key, ref pk) in chunk {
-            let Some(meta) = existing.get(pk) else {
+        for &(raw_key, ref pk) in operands {
+            let observed = existing.get(pk);
+            // Even skipped operands must still be absent or tombstoned at commit.
+            let Some(meta) = observed.filter(|m| m.kind != KeyType::Deleted) else {
+                actions.push(TransactWriteAction::ConditionCheck {
+                    table_id: engine.table_id(),
+                    key: schema::table_key(pk.clone(), META_SK),
+                    condition: schema::meta_cas_condition(observed),
+                });
                 continue;
             };
-            if matches!(meta.kind, KeyType::Deleted) {
-                continue;
-            }
             if meta.is_live(now) {
                 deleted += 1;
             }
@@ -101,10 +97,6 @@ fn del_chunk_atomic(
                 condition: None,
             });
             reclaim_targets.push((pk.clone(), tombstone));
-        }
-
-        if actions.is_empty() {
-            return Ok(0);
         }
 
         match engine.transact_write_cond(actions) {
@@ -149,7 +141,7 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
         pk_by_arg.push(pk);
     }
 
-    let items = match engine.batch_get_chunked(&meta_keys) {
+    let items = match engine.batch_get_fences(&meta_keys) {
         Ok(items) => items,
         Err(e) => return e,
     };

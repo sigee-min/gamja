@@ -146,7 +146,7 @@ fn broker_with(
     clock: &Arc<MockClock>,
     tune: impl FnOnce(&mut PubSubConfig),
 ) -> Arc<PubSubBroker> {
-    let mut cfg = PubSubConfig::new("pod-a", TABLE_ID);
+    let mut cfg = PubSubConfig::new("pod-a".parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(20);
     cfg.poll_jitter_bps = 2_000;
     tune(&mut cfg);

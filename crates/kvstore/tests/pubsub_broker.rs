@@ -27,7 +27,7 @@ fn make_broker(
     max_msgs: usize,
     max_bytes: usize,
 ) -> Arc<PubSubBroker> {
-    let mut cfg = PubSubConfig::new(pod_id, PUBSUB_TABLE_ID);
+    let mut cfg = PubSubConfig::new(pod_id.parse().expect("valid test origin"), PUBSUB_TABLE_ID);
     cfg.max_subscriber_queue_msgs = max_msgs;
     cfg.max_subscriber_queue_bytes = max_bytes;
     cfg.poll_interval = Duration::from_millis(10);
@@ -413,4 +413,145 @@ async fn max_subscriptions_per_connection_cap_enforced() {
     assert!(matches!(err_pat, RespValue::SimpleError(_)));
 
     broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn overlapping_routes_evict_once_per_full_queue() {
+    for count in [32, 64] {
+        let broker = make_broker(
+            "node-z",
+            Arc::new(InMemoryTablePort::new()),
+            Arc::new(MockClock::new(1_700_000_000_000)),
+            2,
+            4096,
+        );
+        let scope = PubSubScope::new("tenant-q", "aurora");
+        let channel = Bytes::from_static(b"saffron.179");
+        let mut subscribers = Vec::new();
+        for _ in 0..=count {
+            let sub = broker.register_subscriber(scope.clone()).await.unwrap();
+            broker
+                .subscribe(sub.id(), std::slice::from_ref(&channel))
+                .await
+                .unwrap();
+            broker
+                .psubscribe(sub.id(), &[Bytes::from_static(b"saffron.*")])
+                .await
+                .unwrap();
+            subscribers.push(sub);
+        }
+        let mut healthy = subscribers.pop().unwrap();
+        assert_eq!(
+            publish_on_test_worker(&broker, &scope, &channel, b"first")
+                .await
+                .unwrap(),
+            2 * (count + 1) as i64
+        );
+        healthy.try_recv().unwrap();
+        healthy.try_recv().unwrap();
+        assert_eq!(
+            publish_on_test_worker(&broker, &scope, &channel, b"second")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(healthy.queued_frames(), 2);
+        assert!(subscribers.iter().all(|sub| sub.is_disconnected()));
+        assert_eq!(broker.counters().slow_consumer_evictions, count as u64);
+        assert_eq!(broker.subscriber_count().await, 1);
+        #[cfg(debug_assertions)]
+        assert_eq!(broker.routing_work().1, 4 * (count + 1));
+        broker.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_patterns_survive_partial_removal_and_cancelled_join_in_one_scope() {
+    let broker = make_broker(
+        "reader",
+        Arc::new(InMemoryTablePort::new()),
+        Arc::new(MockClock::new(1700000000000)),
+        32,
+        65536,
+    );
+    let scope = PubSubScope::new("tenant", "one");
+    let other = PubSubScope::new("tenant", "two");
+    let a = broker.register_subscriber(scope.clone()).await.unwrap();
+    let b = broker.register_subscriber(scope.clone()).await.unwrap();
+    let c = broker.register_subscriber(other.clone()).await.unwrap();
+    let pattern = [Bytes::from_static(b"news.*")];
+    for id in [a.id(), b.id(), c.id()] {
+        broker.psubscribe(id, &pattern).await.unwrap();
+    }
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"news.a", b"1")
+            .await
+            .unwrap(),
+        2
+    );
+    broker.punsubscribe(a.id(), &pattern).await.unwrap();
+    // Poll once to reserve the name, then cancel before the fresh pass finishes.
+    {
+        let mut pending = Box::pin(broker.psubscribe(a.id(), &pattern));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("unexpected immediate activation {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(broker.subscription_count(a.id()).await, Some(1));
+    }
+    assert_eq!(broker.subscription_count(a.id()).await, Some(0));
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"news.a", b"2")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        (a.queued_frames(), b.queued_frames(), c.queued_frames()),
+        (1, 2, 0)
+    );
+    broker.punsubscribe(b.id(), &[]).await.unwrap();
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"news.a", b"3")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        publish_on_test_worker(&broker, &other, b"news.a", b"4")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(c.queued_frames(), 1);
+    broker.punsubscribe(c.id(), &[]).await.unwrap();
+    assert_eq!(broker.active_poller_count().await, 0);
+    broker.shutdown().await;
+}
+
+#[test]
+fn scope_and_engine_share_tenant_byte_and_delimiter_checks() {
+    use kvstore::Keyspace;
+    for (value, valid) in [
+        ("", false),
+        ("x:y", false),
+        ("a/b", true),
+        ("a\n", true),
+        (&"é".repeat(64), true),
+        (&"x".repeat(129), false),
+    ] {
+        for (namespace, cluster) in [(value, "ok"), ("ok", value)] {
+            let scope = PubSubScope::new(namespace, cluster);
+            let mut keys = Keyspace {
+                namespace: namespace.into(),
+                cluster: cluster.into(),
+                db: 15,
+            };
+            assert_eq!(scope.validate().is_ok(), valid);
+            assert_eq!(keys.validate(), scope.validate());
+            keys.db = 16;
+            assert!(keys.validate().is_err());
+        }
+    }
 }

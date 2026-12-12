@@ -25,7 +25,7 @@ use tokio::time::Instant;
 
 use super::broker::PubSubBroker;
 use super::cursor::{Admission, LookbackCursor, WindowFault};
-use super::ddb_fanout::{DdbPubSubEvent, PUBSUB_QUERY_LIMIT, poll_pubsub_stripe, pubsub_pk};
+use super::ddb_fanout::{PUBSUB_PAGE_ROWS, StripePage, poll_page, pubsub_pk};
 use super::state::PubSubScope;
 use crate::resp::RespValue;
 
@@ -122,7 +122,7 @@ pub(crate) struct StripePollerSpec {
 }
 
 enum PageOutcome {
-    Page(Vec<DdbPubSubEvent>),
+    Page(StripePage),
     Backpressure,
     Failed,
     Stopped,
@@ -286,7 +286,7 @@ impl PollerRun {
             Err(fault) => return CycleOutcome::Fault(fault),
         };
         loop {
-            let events = match query_page(
+            let page = match query_page(
                 &self.spec,
                 &self.pk,
                 &after_sk,
@@ -301,20 +301,16 @@ impl PollerRun {
                 PageOutcome::Failed => return CycleOutcome::Failed,
                 PageOutcome::Stopped => return CycleOutcome::Stopped,
             };
-            let full_page = events.len() >= PUBSUB_QUERY_LIMIT;
-            if let Some(last) = events.last() {
-                after_sk.clone_from(&last.sk);
-            }
             let Some(broker) = self.spec.broker.upgrade() else {
                 return CycleOutcome::Stopped;
             };
-            for ev in events {
+            for ev in page.events {
                 let remote = ev.origin_pod != self.spec.pod_id;
                 match self.cursor.admit(&ev) {
                     Err(fault) => return CycleOutcome::Fault(fault),
                     Ok(Admission::Deliver) if remote => {
                         broker
-                            .deliver_remote(&self.spec.scope, &ev.channel, ev.payload)
+                            .deliver_local(&self.spec.scope, &ev.channel, || ev.payload)
                             .await;
                     }
                     Ok(Admission::SkewDropped) if remote => broker.record_skew_drop(),
@@ -322,10 +318,11 @@ impl PollerRun {
                 }
             }
             drop(broker);
-            if !full_page {
+            let Some(next) = page.next else {
                 self.cursor.end_cycle();
                 return CycleOutcome::Complete;
-            }
+            };
+            after_sk = next;
             tokio::task::yield_now().await;
         }
     }
@@ -366,12 +363,12 @@ async fn query_page(
             return None;
         }
         counter.fetch_add(1, Ordering::Relaxed);
-        Some(poll_pubsub_stripe(
+        Some(poll_page(
             table.as_ref(),
             table_id,
             &pk,
             &after_sk,
-            PUBSUB_QUERY_LIMIT,
+            PUBSUB_PAGE_ROWS,
         ))
     })
     .await;

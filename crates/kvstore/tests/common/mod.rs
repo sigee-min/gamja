@@ -60,16 +60,21 @@ impl Clock for MockClock {
     }
 }
 
+type PrepareHook = Box<dyn FnMut(usize, usize) -> Result<()> + Send>;
 type WriteHook = Box<dyn FnOnce() + Send>;
+type ReadObserver = Box<dyn FnMut(Option<&str>, &[Item]) + Send>;
 type QueryObserver = Box<dyn FnMut(usize, &QueryReq) + Send>;
 
 /// Faithful in-memory `TablePort` enforcing DDB key/item/frame/batch/tx/CAS limits.
 #[derive(Default)]
 pub struct InMemoryTablePort {
     rows: RwLock<BTreeMap<(String, String), Item>>,
+    pub read_observer: Mutex<Option<ReadObserver>>,
     pub before_batch_get_hook: Mutex<Option<WriteHook>>,
     pub batch_get_calls: AtomicUsize,
     pub batch_write_calls: AtomicUsize,
+    pub on_prepare: Mutex<Option<PrepareHook>>,
+    pub lose_commit_reply: AtomicBool,
     pub transact_write_calls: AtomicUsize,
     pub query_calls: AtomicUsize,
     pub put_calls: AtomicUsize,
@@ -260,6 +265,21 @@ impl InMemoryTablePort {
     }
 }
 
+// KVStore uses only simple, top-level attribute names in point and batch reads.
+fn projected(item: &Item, projection: Option<&str>) -> Item {
+    let Some(columns) = projection else {
+        return item.clone();
+    };
+    columns
+        .split(',')
+        .map(str::trim)
+        .filter_map(|name| {
+            item.get_key_value(name)
+                .map(|(k, v)| (k.clone(), v.clone()))
+        })
+        .collect()
+}
+
 impl TablePort for InMemoryTablePort {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         self.run_before_write_hook();
@@ -276,7 +296,15 @@ impl TablePort for InMemoryTablePort {
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         let key = Self::key_to_pair(&req.key)?;
-        let item = self.rows.read().get(&key).cloned();
+        let projection = req.projection_expr.as_deref();
+        let item = self
+            .rows
+            .read()
+            .get(&key)
+            .map(|row| projected(row, projection));
+        if let Some(observe) = self.read_observer.lock().as_mut() {
+            observe(projection, item.as_slice());
+        }
         Ok(GetItemResp { item })
     }
 
@@ -428,8 +456,11 @@ impl TablePort for InMemoryTablePort {
             for k in &t.keys[..split_at] {
                 let pair = Self::key_to_pair(k)?;
                 if let Some(item) = guard.get(&pair) {
-                    items.push(item.clone());
+                    items.push(projected(item, t.projection_expr.as_deref()));
                 }
+            }
+            if let Some(observe) = self.read_observer.lock().as_mut() {
+                observe(t.projection_expr.as_deref(), &items);
             }
             let unprocessed_keys = t.keys[split_at..].to_vec();
             tables.push(BatchGetTableItems {
@@ -536,6 +567,19 @@ impl TablePort for InMemoryTablePort {
                 TransactWriteAction::Update { .. } => {}
             }
         }
+        // Fault tests stage by simulated shard. No participant publishes until
+        // every participant has prepared successfully.
+        if let Some(hook) = self.on_prepare.lock().as_mut() {
+            let mut shards = [const { Vec::new() }; 4];
+            for (index, mutation) in prepared.into_iter().enumerate() {
+                let ((pk, _), _) = &mutation;
+                let shard =
+                    usize::from(kvstore::engine::schema::key_stripe(pk.as_bytes())) % shards.len();
+                hook(index, shard)?;
+                shards[shard].push(mutation);
+            }
+            prepared = shards.into_iter().flatten().collect();
+        }
         // Phase 2: Apply all mutations atomically.
         for (pair, maybe_item) in prepared {
             match maybe_item {
@@ -546,6 +590,9 @@ impl TablePort for InMemoryTablePort {
                     guard.remove(&pair);
                 }
             }
+        }
+        if self.lose_commit_reply.swap(false, Ordering::SeqCst) {
+            return Err(Error::OutcomeUnknown("lost commit reply".into()));
         }
         Ok(TransactWriteResp { committed_at_ms: 0 })
     }

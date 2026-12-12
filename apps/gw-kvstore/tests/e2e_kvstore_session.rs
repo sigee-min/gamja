@@ -186,6 +186,16 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
         RespValue::Array(vec![RespValue::bulk("pong"), RespValue::bulk("hi")])
     );
     assert!(is_error(&r2.cmd(&["GET", "x"]).await));
+    assert_eq!(
+        r2.cmd(&["HELLO", "3"]).await,
+        RespValue::error(
+            "ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context"
+        )
+    );
+    assert_eq!(
+        r2.cmd(&["PING"]).await,
+        RespValue::Array(vec![RespValue::bulk("pong"), RespValue::bulk("")])
+    );
 
     // Last unsubscribe releases the broker registration; normal mode resumes.
     let unack = r2.cmd(&["UNSUBSCRIBE"]).await;
@@ -203,6 +213,7 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
         "idle handle must be released"
     );
     assert_eq!(r2.cmd(&["PING"]).await, RespValue::pong());
+    assert!(matches!(r2.cmd(&["HELLO", "3"]).await, RespValue::Map(_)));
 
     // RESP3: ordinary commands interleave with pushes while subscribed.
     assert!(matches!(r3.cmd(&["HELLO", "3"]).await, RespValue::Map(_)));
@@ -245,6 +256,146 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
     })
     .await;
     drop(r3);
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn large_ack_groups_resume_in_order_with_and_without_a_registration() {
+    let stack = LiveKvStoreStack::start_with(|cfg| cfg.idle_timeout_seconds = 1).await;
+    let token = tenant_token(&stack, "tenant-acks", &stack.pod_a).await;
+    let mut client = stack.connect_pod_a_tls().await;
+    assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+    let names: Vec<_> = (0..600).map(|i| format!("{i:0512}")).collect();
+    let mut command = vec!["UNSUBSCRIBE"];
+    command.extend(names.iter().map(String::as_str));
+    for registered in [false, true] {
+        if registered {
+            let mut publisher = stack.connect_pod_a_tls().await;
+            assert_eq!(publisher.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+            assert!(matches!(
+                client.cmd(&["SUBSCRIBE", &names[0]]).await,
+                RespValue::Array(_)
+            ));
+            assert_eq!(
+                publisher.cmd(&["PUBLISH", &names[0], "before"]).await,
+                RespValue::integer(1)
+            );
+        }
+        client
+            .write_pipeline(&[command.clone(), vec!["PING"]])
+            .await;
+        if registered {
+            assert_eq!(
+                client.read_frame().await,
+                Some(RespValue::Array(vec![
+                    RespValue::bulk("message"),
+                    RespValue::bulk(names[0].clone()),
+                    RespValue::bulk("before")
+                ]))
+            );
+        }
+        for name in &names {
+            assert_eq!(
+                client.read_frame().await,
+                Some(RespValue::Array(vec![
+                    RespValue::bulk("unsubscribe"),
+                    RespValue::bulk(name.clone()),
+                    RespValue::integer(0)
+                ]))
+            );
+        }
+        assert_eq!(client.read_frame().await, Some(RespValue::pong()));
+    }
+    // Duplicate subscriptions produce one ack per argument but only one membership.
+    assert!(matches!(
+        client.cmd(&["SUBSCRIBE", &names[0]]).await,
+        RespValue::Array(_)
+    ));
+    let mut duplicate = vec!["SUBSCRIBE"];
+    duplicate.extend(std::iter::repeat_n(names[0].as_str(), 600));
+    let broker = stack.pod_a.pubsub();
+    tokio::select! {
+        _ = async {
+            loop { client.write_cmd(&duplicate).await; }
+        } => unreachable!(),
+        () = wait_until("stalled ack writer released", async || broker.subscriber_count().await == 0) => {}
+    }
+    drop(client);
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamed_engine_replies_match_wire_in_both_versions() {
+    use kvstore::{RespVersion, encode_frame};
+    let stack = LiveKvStoreStack::start().await;
+    let token = tenant_token(&stack, "tenant-wire", &stack.pod_a).await;
+    let a = "a".repeat(48 * 1024);
+    let b = "b".repeat(48 * 1024);
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        let mut client = stack.connect_pod_a_tls().await;
+        assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+        if version == RespVersion::Resp3 {
+            assert!(matches!(
+                client.cmd(&["HELLO", "3"]).await,
+                RespValue::Map(_)
+            ));
+        }
+        assert_eq!(
+            client.cmd(&["MSET", "a", &a, "b", &b]).await,
+            RespValue::ok()
+        );
+        client
+            .write_pipeline(&[
+                vec!["PING"],
+                vec!["GET", "b"],
+                vec!["MGET", "a", "missing", "b", "a"],
+                vec!["PING", "tail"],
+            ])
+            .await;
+        let mut expected = bytes::BytesMut::new();
+        for frame in [
+            RespValue::pong(),
+            RespValue::bulk(b.clone()),
+            RespValue::Array(vec![
+                RespValue::bulk(a.clone()),
+                RespValue::Null,
+                RespValue::bulk(b.clone()),
+                RespValue::bulk(a.clone()),
+            ]),
+            RespValue::bulk("tail"),
+        ] {
+            encode_frame(&frame, version, &mut expected);
+        }
+        assert!(client.read_wire(expected.len()).await == expected);
+    }
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn hello_and_client_names_share_byte_limits_and_preserve_state() {
+    let stack = LiveKvStoreStack::start().await;
+    let token = tenant_token(&stack, "tenant-names", &stack.pod_a).await;
+    let mut client = stack.connect_pod_a_tls().await;
+    assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+    let valid = "é".repeat(64);
+    for prefix in [&["HELLO", "3", "SETNAME"][..], &["CLIENT", "SETNAME"][..]] {
+        let mut command = prefix.to_vec();
+        command.push(&valid);
+        assert!(!is_error(&client.cmd(&command).await));
+        command.pop();
+        for bad in [&format!("{valid}a"), "bad name", "bad\n"] {
+            let mut rejected = command.clone();
+            rejected.push(bad);
+            assert!(is_error(&client.cmd(&rejected).await));
+            assert_eq!(
+                client.cmd(&["CLIENT", "GETNAME"]).await,
+                RespValue::bulk(valid.clone())
+            );
+        }
+        command.push("");
+        assert!(!is_error(&client.cmd(&command).await));
+        assert_eq!(client.cmd(&["CLIENT", "GETNAME"]).await, RespValue::Null);
+    }
     stack.shutdown().await;
 }
 

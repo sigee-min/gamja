@@ -125,6 +125,7 @@ enum OpenContainer {
 /// (`MAX_FRAME_BYTES`) and total node (`max_frame_nodes() <= MAX_FRAME_NODES`) budgets
 /// before allocation.
 pub struct RespDecoder {
+    line_offset: usize,
     pos: usize,
     nodes_reserved: usize,
     max_nodes: usize,
@@ -135,6 +136,7 @@ pub struct RespDecoder {
 impl Default for RespDecoder {
     fn default() -> Self {
         Self {
+            line_offset: 0,
             pos: 0,
             nodes_reserved: 0,
             max_nodes: MAX_FRAME_NODES,
@@ -163,6 +165,7 @@ impl RespDecoder {
 
     /// Reset all in-progress frame state (called automatically after completing a frame or on error).
     pub fn reset(&mut self) {
+        self.line_offset = 0;
         self.pos = 0;
         self.nodes_reserved = 0;
         self.pending_bulk = None;
@@ -192,7 +195,8 @@ impl RespDecoder {
             }
             if !is_resp_prefix(buf[0]) {
                 let max_args = self.max_nodes.saturating_sub(1).min(MAX_ARRAY_LEN);
-                let Some((span, consumed)) = scan_inline(buf, max_args)? else {
+                let Some((span, consumed)) = scan_inline(buf, max_args, &mut self.line_offset)?
+                else {
                     check_incomplete_frame_bound(buf.len())?;
                     return Ok(None);
                 };
@@ -224,40 +228,16 @@ impl RespDecoder {
             }
 
             let tag = buf[self.pos];
-            let Some((line_end, next_pos)) = find_crlf(buf, self.pos + 1)? else {
+            let Some((line_end, next_pos)) = find_crlf(buf, self.pos + 1, &mut self.line_offset)?
+            else {
                 check_incomplete_frame_bound(buf.len())?;
                 return Ok(None);
             };
-            if next_pos > MAX_FRAME_BYTES {
-                return Err(RespDecodeError::FrameTooLarge {
-                    len: next_pos,
-                    max: MAX_FRAME_BYTES,
-                });
-            }
             let line = &buf[self.pos + 1..line_end];
-
             let completed = match tag {
-                b'$' => match self.start_bulk(buf, line, next_pos, true, BulkKind::String)? {
-                    Some(span) => Some(span),
-                    None => {
-                        check_incomplete_frame_bound(buf.len())?;
-                        return Ok(None);
-                    }
-                },
-                b'!' => match self.start_bulk(buf, line, next_pos, false, BulkKind::Error)? {
-                    Some(span) => Some(span),
-                    None => {
-                        check_incomplete_frame_bound(buf.len())?;
-                        return Ok(None);
-                    }
-                },
-                b'=' => match self.start_bulk(buf, line, next_pos, false, BulkKind::Verbatim)? {
-                    Some(span) => Some(span),
-                    None => {
-                        check_incomplete_frame_bound(buf.len())?;
-                        return Ok(None);
-                    }
-                },
+                b'$' => self.start_bulk(line, next_pos, BulkKind::String)?,
+                b'!' => self.start_bulk(line, next_pos, BulkKind::Error)?,
+                b'=' => self.start_bulk(line, next_pos, BulkKind::Verbatim)?,
                 b'*' => self.start_aggregate(line, next_pos, true, AggregateKind::Array)?,
                 b'~' => self.start_aggregate(line, next_pos, false, AggregateKind::Set)?,
                 b'>' => self.start_aggregate(line, next_pos, false, AggregateKind::Push)?,
@@ -303,13 +283,11 @@ impl RespDecoder {
 
     fn start_bulk(
         &mut self,
-        data: &[u8],
         header: &[u8],
         body_start: usize,
-        allow_null: bool,
         kind: BulkKind,
     ) -> Result<Option<ParsedSpan>, RespDecodeError> {
-        let Some(len) = parse_len_header(header, allow_null)? else {
+        let Some(len) = parse_len_header(header, matches!(kind, BulkKind::String))? else {
             self.pos = body_start;
             return Ok(Some(ParsedSpan::Null));
         };
@@ -334,19 +312,15 @@ impl RespDecoder {
                 max: MAX_FRAME_BYTES,
             });
         }
-        let bulk = PendingBulk {
+        // Both contiguous and fragmented bodies finish in the pending-bulk
+        // branch of decode_inner, including the trailer and verbatim checks.
+        self.pos = body_start;
+        self.pending_bulk = Some(PendingBulk {
             kind,
             body_start,
             len,
-        };
-        if data.len() < end_with_crlf {
-            self.pos = body_start;
-            self.pending_bulk = Some(bulk);
-            return Ok(None);
-        }
-        let span = finish_bulk(data, bulk)?;
-        self.pos = end_with_crlf;
-        Ok(Some(span))
+        });
+        Ok(None)
     }
 
     fn start_aggregate(

@@ -23,9 +23,10 @@
 //!   last *completed* cycle (poll gap or forward clock jump beyond the skew bound), rows in
 //!   between could have become visible unseen: a [`WindowFault::Gap`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use super::ddb_fanout::{DdbPubSubEvent, fnv1a64, window_floor_sk};
+use super::ddb_fanout::{DdbPubSubEvent, window_floor_sk};
 
 /// Maximum supported cross-pod lag (ms): publisher clock behind the reader plus commit
 /// delay plus one poll interval. Also the width of the observation band below the floor.
@@ -35,22 +36,21 @@ pub const PUBSUB_MAX_CLOCK_SKEW_MS: u64 = 2_000;
 /// it fails a baseline activation or resets the stripe in steady state.
 pub const PUBSUB_MAX_WINDOW_ROWS: usize = 4_096;
 
-/// Compact unique identity of one fan-out row: `(ts_ms, seq, fnv64(origin_pod))`.
-/// A false duplicate would require two pods to share the same millisecond, sequence
-/// number, *and* 64-bit pod fingerprint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RowKey {
+/// Retain the exact suffix, including for legacy rows. A fingerprint can
+/// alias distinct publishers at the same millisecond and sequence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RowKey<'a> {
     ts_ms: u64,
     seq: u32,
-    pod_hash: u64,
+    origin: Cow<'a, str>,
 }
 
-impl RowKey {
-    fn of(event: &DdbPubSubEvent) -> Self {
+impl<'a> RowKey<'a> {
+    fn of(event: &'a DdbPubSubEvent) -> Self {
         Self {
             ts_ms: event.ts_ms,
             seq: event.seq,
-            pod_hash: fnv1a64(event.origin_pod.as_bytes()),
+            origin: Cow::Borrowed(&event.origin_pod),
         }
     }
 
@@ -58,7 +58,7 @@ impl RowKey {
         Self {
             ts_ms,
             seq: 0,
-            pod_hash: 0,
+            origin: Cow::Borrowed(""),
         }
     }
 }
@@ -88,7 +88,7 @@ pub enum WindowFault {
 pub struct LookbackCursor {
     floor_ms: u64,
     covered_floor_ms: Option<u64>,
-    seen: BTreeSet<RowKey>,
+    seen: BTreeSet<RowKey<'static>>,
 }
 
 impl Default for LookbackCursor {
@@ -131,16 +131,22 @@ impl LookbackCursor {
 
     /// Classify one row of the current cycle; each row identity is admitted at most once.
     pub fn admit(&mut self, event: &DdbPubSubEvent) -> Result<Admission, WindowFault> {
+        // Repeated window scans borrow the suffix. Allocate only on first sight.
         let key = RowKey::of(event);
-        if key.ts_ms < self.observe_floor_ms() || !self.seen.insert(key) {
+        if event.ts_ms < self.observe_floor_ms() || self.seen.contains(&key) {
             return Ok(Admission::Suppress);
         }
+        self.seen.insert(RowKey {
+            ts_ms: key.ts_ms,
+            seq: key.seq,
+            origin: Cow::Owned(key.origin.into_owned()),
+        });
         if self.seen.len() > PUBSUB_MAX_WINDOW_ROWS {
             return Err(WindowFault::Overflow);
         }
         Ok(if self.in_baseline() {
             Admission::Suppress
-        } else if key.ts_ms >= self.floor_ms {
+        } else if event.ts_ms >= self.floor_ms {
             Admission::Deliver
         } else {
             Admission::SkewDropped

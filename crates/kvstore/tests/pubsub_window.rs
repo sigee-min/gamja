@@ -14,6 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
 use contracts::table::{AttributeValue, TableId};
+use kvstore::pubsub::ddb_fanout::PUBSUB_PAGE_ROWS;
 use kvstore::pubsub::{
     Admission, DdbPubSubEvent, DisconnectReason, LookbackCursor, MAX_POLL_INTERVAL,
     PUBSUB_MAX_CLOCK_SKEW_MS, PUBSUB_MAX_WINDOW_ROWS, PUBSUB_QUERY_LIMIT, PubSubBroker,
@@ -36,7 +37,7 @@ fn broker(
     table: &Arc<InMemoryTablePort>,
     clock: &Arc<MockClock>,
 ) -> Arc<PubSubBroker> {
-    let mut cfg = PubSubConfig::new(pod_id, TABLE_ID);
+    let mut cfg = PubSubConfig::new(pod_id.parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(10);
     cfg.poll_jitter_bps = 0;
     cfg.max_subscriber_queue_msgs = 2 * PUBSUB_MAX_WINDOW_ROWS;
@@ -210,6 +211,16 @@ async fn baseline_window_overflow_fails_activation_with_an_explicit_error() {
     assert_eq!(reader.active_poller_count().await, 0);
     assert!(!sub.is_disconnected(), "the connection itself stays usable");
 
+    // A failed pattern baseline must release all stripe reservations.
+    assert!(
+        reader
+            .psubscribe(sub.id(), &[Bytes::from_static(b"rain.*")])
+            .await
+            .is_err()
+    );
+    assert_eq!(reader.subscription_count(sub.id()).await, Some(0));
+    assert_eq!(reader.active_poller_count().await, 0);
+
     // Other stripes activate normally on the same connection.
     reader
         .subscribe(sub.id(), &[Bytes::from(other)])
@@ -228,6 +239,34 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
     let (mate, other) = stripe_mates("orders");
     let mut hot = subscribe(&reader, "orders").await.unwrap();
     let mut hot_mate = subscribe(&reader, &mate).await.unwrap();
+    let names = [Bytes::from(mate)];
+    reader.subscribe(hot.id(), &names).await.unwrap();
+    reader.unsubscribe(hot.id(), &names).await.unwrap();
+    assert_eq!(reader.subscription_count(hot.id()).await, Some(1));
+    reader
+        .psubscribe(hot_mate.id(), &[Bytes::from_static(b"*")])
+        .await
+        .unwrap();
+    let mut patterns = reader.register_subscriber(scope()).await.unwrap();
+    reader
+        .psubscribe(
+            patterns.id(),
+            &[Bytes::from_static(b"o*"), Bytes::from_static(b"n*")],
+        )
+        .await
+        .unwrap();
+    reader
+        .punsubscribe(patterns.id(), &[Bytes::from_static(b"n*")])
+        .await
+        .unwrap();
+    let unrelated = reader
+        .register_subscriber(PubSubScope::new("tenant-z", "moon"))
+        .await
+        .unwrap();
+    reader
+        .subscribe(unrelated.id(), &[Bytes::from_static(b"orders")])
+        .await
+        .unwrap();
     let mut cold = subscribe(&reader, &other).await.unwrap();
 
     put_rows(
@@ -237,7 +276,7 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
         PUBSUB_MAX_WINDOW_ROWS as u32 + 1,
         "pod-x",
     );
-    for sub in [&mut hot, &mut hot_mate] {
+    for sub in [&mut hot, &mut hot_mate, &mut patterns] {
         tokio::time::timeout(Duration::from_secs(10), sub.wait_disconnected())
             .await
             .expect("stripe subscribers must be disconnected");
@@ -248,6 +287,8 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
     }
     assert_eq!(reader.counters().window_overflows, 1);
 
+    assert!(!unrelated.is_disconnected());
+    reader.disconnect(unrelated.id()).await;
     // The publisher and the other stripe are unaffected.
     assert!(!cold.is_disconnected());
     publish_on_test_worker(&writer, &scope(), b"orders", b"still-accepted")
@@ -434,7 +475,7 @@ async fn paginated_activation_suppresses_history_and_delivers_racing_rows_at_mos
 
     // Before SUBSCRIBE: two full pages of history plus a partial third page with
     // future-stamped history. Every page boundary has history behind it.
-    let limit = PUBSUB_QUERY_LIMIT as u32;
+    let limit = PUBSUB_PAGE_ROWS as u32;
     put_rows(&table, "orders", T0 - 1_000, limit, "pod-history");
     put_rows(&table, "orders", T0 - 500, limit, "pod-history");
     put_rows(&table, "orders", T0 + 500, 10, "pod-history");
@@ -527,7 +568,7 @@ async fn max_poll_interval_with_jitter_never_trips_window_gap() {
     // Configure an over-limit 5_000 ms interval with max jitter (5_000 bps = ±50%):
     // broker clamps to MAX_POLL_INTERVAL and poller uses deadline-bounded jitter, so
     // steady-state cycles stay well inside PUBSUB_MAX_CLOCK_SKEW_MS.
-    let mut cfg = PubSubConfig::new("pod-b", TABLE_ID);
+    let mut cfg = PubSubConfig::new("pod-b".parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(5_000);
     cfg.poll_jitter_bps = 5_000;
     let reader = PubSubBroker::new(cfg, Arc::clone(&table) as _, Arc::clone(&clock) as _);
@@ -590,7 +631,7 @@ async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
     let mut pattern = reader.register_subscriber(scope()).await.unwrap();
 
     // Paused time keeps this entire first page visible but unpolled.
-    let limit = PUBSUB_QUERY_LIMIT;
+    let limit = PUBSUB_PAGE_ROWS;
     put_rows(&table, channel, T0, limit as u32, "history");
     let pk = pubsub_pk(
         &scope().namespace,
@@ -673,7 +714,7 @@ async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
 async fn timeout_and_cancellation_roll_back_only_new_active_stripe_names() {
     let table = Arc::new(InMemoryTablePort::new());
     let clock = Arc::new(MockClock::new(T0));
-    let mut cfg = PubSubConfig::new("reader", TABLE_ID);
+    let mut cfg = PubSubConfig::new("reader".parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = MAX_POLL_INTERVAL;
     cfg.poll_jitter_bps = 0;
     cfg.activation_timeout = MAX_POLL_INTERVAL / 2;
@@ -702,5 +743,48 @@ async fn timeout_and_cancellation_roll_back_only_new_active_stripe_names() {
         [Bytes::from(format!("retained-{T0}-1"))]
     );
     assert_quiet(&reader, &mut original).await;
+    reader.shutdown().await;
+}
+
+#[tokio::test]
+async fn platform_wire_budget_covers_large_history_and_fresh_pages() {
+    use contracts::table::{
+        MAX_ITEM_BYTES, MAX_PLATFORM_WIRE_FRAME_BYTES, TableRpcResponse,
+        encode_platform_rpc_response,
+    };
+    use kvstore::pubsub::{poll_pubsub_stripe, pubsub_pk};
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(T0));
+    let reader = broker("reader", &table, &clock);
+    let channel = "large";
+    let pk = pubsub_pk("tenant-a", "default", channel_stripe(channel.as_bytes()));
+    let payload = vec![1; MAX_ITEM_BYTES - 256];
+    for seq in 1..=PUBSUB_PAGE_ROWS as u32 + 1 {
+        PubSubRow::build(&scope(), channel, &payload, T0, seq, "history")
+            .unwrap()
+            .put(&*table, TABLE_ID)
+            .unwrap();
+    }
+    *table.query_page.lock() = Some(Box::new(|req, page| {
+        assert!(req.limit <= PUBSUB_PAGE_ROWS);
+        let wire = encode_platform_rpc_response(&TableRpcResponse::Query(page.clone()))?;
+        assert!(wire.len() <= MAX_PLATFORM_WIRE_FRAME_BYTES);
+        Ok(())
+    }));
+    assert_eq!(
+        poll_pubsub_stripe(&*table, TABLE_ID, &pk, "", PUBSUB_QUERY_LIMIT)
+            .unwrap()
+            .len(),
+        PUBSUB_PAGE_ROWS + 1
+    );
+    let mut sub = subscribe(&reader, channel).await.unwrap();
+    let count = PUBSUB_PAGE_ROWS + 3;
+    put_rows(&table, channel, T0 + 1, count as u32, "fresh");
+    let got = collect(&mut sub, count).await;
+    let expected: Vec<_> = (1..=count)
+        .map(|seq| Bytes::from(format!("fresh-{}-{seq}", T0 + 1)))
+        .collect();
+    assert_eq!(got, expected);
+    assert_quiet(&reader, &mut sub).await;
     reader.shutdown().await;
 }

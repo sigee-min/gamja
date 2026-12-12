@@ -37,11 +37,42 @@ pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 16;
 /// Default bound on how long a `(P)SUBSCRIBE` waits for its stripes' baseline scans.
 pub const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Case-sensitive origin used verbatim for row keys and local echo suppression.
+/// Assign a unique ID to each live publisher. Before reusing an ID produced by
+/// legacy filtering or truncation, stop all aliases and wait out the row TTL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PubSubOrigin(String);
+
+impl std::str::FromStr for PubSubOrigin {
+    type Err = model::Error;
+
+    fn from_str(raw: &str) -> model::Result<Self> {
+        if !(1..=64).contains(&raw.len())
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(model::Error::InvalidArgument(
+                "invalid Pub/Sub pod_id: expected 1–64 ASCII characters from [A-Za-z0-9._-]".into(),
+            ));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+}
+
+impl std::ops::Deref for PubSubOrigin {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Configuration for [`PubSubBroker`].
 #[derive(Debug, Clone)]
 pub struct PubSubConfig {
     /// Unique pod identifier stamped into `_gamja.kvstore.pubsub` sort keys to avoid local echo.
-    pub pod_id: String,
+    pub pod_id: PubSubOrigin,
     /// Resolved `TableId` of `_gamja.kvstore.pubsub`.
     pub pubsub_table_id: TableId,
     /// Per-subscriber outbound message cap (default `256`).
@@ -65,9 +96,9 @@ pub struct PubSubConfig {
 }
 
 impl PubSubConfig {
-    pub fn new(pod_id: impl Into<String>, pubsub_table_id: TableId) -> Self {
+    pub fn new(pod_id: PubSubOrigin, pubsub_table_id: TableId) -> Self {
         Self {
-            pod_id: pod_id.into(),
+            pod_id,
             pubsub_table_id,
             max_subscriber_queue_msgs: DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS,
             max_subscriber_queue_bytes: DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES,

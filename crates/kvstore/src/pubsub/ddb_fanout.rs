@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, Item, KeyCondition, PutItemReq, QueryReq, ReturnValues, TableId, TablePort,
-    validate_item,
+    AttributeValue, Item, KeyCondition, MAX_ITEM_BYTES, MAX_PARTITION_KEY_BYTES,
+    MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_SORT_KEY_BYTES, PutItemReq, QueryReq, ReturnValues, TableId,
+    TablePort, validated_item_bytes,
 };
 
 use super::state::PubSubScope;
@@ -19,8 +20,23 @@ pub const PUBSUB_STRIPES: u8 = 16;
 /// Short TTL (seconds) for cross-pod Pub/Sub fan-out rows in `_gamja.kvstore.pubsub`.
 pub const PUBSUB_TTL_SECS: u64 = 30;
 
-/// Maximum rows returned per cross-pod Pub/Sub `QueryReq` page.
+/// Maximum logical row count requested through `poll_pubsub_stripe`.
 pub const PUBSUB_QUERY_LIMIT: usize = 256;
+
+/// Rows per physical Query RPC. Each of the five flat attributes needs two
+/// u32 lengths and a tag in addition to validated name/value bytes. Reserve
+/// both continuation scalars and 64 bytes for frame tags, counts and lengths.
+pub const PUBSUB_PAGE_ROWS: usize = {
+    let row = MAX_ITEM_BYTES + 4 + 5 * (4 + 1 + 4);
+    let page = MAX_PARTITION_KEY_BYTES + MAX_SORT_KEY_BYTES + 64;
+    let rows = (MAX_PLATFORM_WIRE_FRAME_BYTES - page) / row;
+    assert!(rows > 0);
+    if rows < PUBSUB_QUERY_LIMIT {
+        rows
+    } else {
+        PUBSUB_QUERY_LIMIT
+    }
+};
 
 /// Default base interval for active-stripe DDB polling (jittered via `JitterSchedule`).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -48,8 +64,8 @@ pub fn channel_stripe(channel: &[u8]) -> u8 {
     (fnv1a64(channel) % u64::from(PUBSUB_STRIPES)) as u8
 }
 
-/// Deterministic 64-bit FNV-1a hash shared by channel striping and origin-pod fingerprints.
-pub(crate) fn fnv1a64(data: &[u8]) -> u64 {
+/// Deterministic 64-bit FNV-1a hash for channel striping.
+fn fnv1a64(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {
         hash ^= u64::from(b);
@@ -112,7 +128,7 @@ pub struct PubSubRow {
 }
 
 impl PubSubRow {
-    /// Build and validate (`validate_item`) one short-TTL (`ts_secs + 30`) fan-out row.
+    /// Build and validate one short-TTL (`ts_secs + 30`) fan-out row.
     pub fn build(
         scope: &PubSubScope,
         channel: &str,
@@ -130,13 +146,20 @@ impl PubSubRow {
         item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
         item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk.clone()));
         item.insert(ATTR_CH.to_owned(), AttributeValue::S(channel.to_owned()));
-        item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(payload.to_vec()));
+        item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(Vec::new()));
         item.insert(
             ATTR_TTL_SECS.to_owned(),
             AttributeValue::N(ttl_secs.to_string()),
         );
-        validate_item(&item)
+        let metadata = validated_item_bytes(&item, MAX_ITEM_BYTES)
             .map_err(|e| RespValue::error(format!("ERR pubsub payload invalid: {e}")))?;
+        // Binary values are charged by length. The placeholder includes the attribute name.
+        if payload.len() > MAX_ITEM_BYTES - metadata {
+            return Err(RespValue::error(
+                "ERR pubsub payload invalid: item exceeds size bound",
+            ));
+        }
+        item.insert(ATTR_PAYLOAD.to_owned(), AttributeValue::B(payload.to_vec()));
         Ok(Self { sk, item })
     }
 
@@ -163,7 +186,33 @@ pub fn poll_pubsub_stripe(
     after_sk: &str,
     limit: usize,
 ) -> model::Result<Vec<DdbPubSubEvent>> {
-    let bounded_limit = limit.clamp(1, PUBSUB_QUERY_LIMIT);
+    let mut remaining = limit.clamp(1, PUBSUB_QUERY_LIMIT);
+    let mut after = after_sk.to_owned();
+    let mut events = Vec::new();
+    while remaining > 0 {
+        let page = poll_page(table, table_id, pk, &after, remaining)?;
+        events.extend(page.events);
+        let Some(next) = page.next else { break };
+        after = next;
+        remaining -= page.rows;
+    }
+    Ok(events)
+}
+
+pub(super) struct StripePage {
+    pub events: Vec<DdbPubSubEvent>,
+    pub next: Option<String>,
+    rows: usize,
+}
+
+pub(super) fn poll_page(
+    table: &dyn TablePort,
+    table_id: TableId,
+    pk: &str,
+    after_sk: &str,
+    limit: usize,
+) -> model::Result<StripePage> {
+    let bounded_limit = limit.min(PUBSUB_PAGE_ROWS);
     let mut expr_attr_values = BTreeMap::new();
     expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
     expr_attr_values.insert(":after".to_owned(), AttributeValue::S(after_sk.to_owned()));
@@ -185,29 +234,43 @@ pub fn poll_pubsub_stripe(
         exclusive_start_key: None,
     };
     let resp = table.query(&req)?;
-    let mut events = Vec::with_capacity(resp.items.len());
-    for item in resp.items {
-        let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) else {
+    // Count physical rows before filtering malformed events. An exact page
+    // still needs a follow-up probe when no continuation key is supplied.
+    let rows = resp.items.len();
+    if rows > bounded_limit {
+        return Err(model::Error::corruption("oversized Pub/Sub query page"));
+    }
+    let next = if rows == bounded_limit || resp.last_evaluated_key.is_some() {
+        match resp.items.last().and_then(|item| item.get(ATTR_SK)) {
+            Some(AttributeValue::S(sk)) if sk.as_str() > after_sk => Some(sk.clone()),
+            _ => return Err(model::Error::corruption("non-advancing Pub/Sub page")),
+        }
+    } else {
+        None
+    };
+    let mut events = Vec::with_capacity(rows);
+    for mut item in resp.items {
+        let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
             continue;
         };
-        let Some(key) = parse_pubsub_sk(sk) else {
+        let Some(key) = parse_pubsub_sk(&sk) else {
             continue;
         };
-        let Some(AttributeValue::S(channel)) = item.get(ATTR_CH) else {
+        let Some(AttributeValue::S(channel)) = item.remove(ATTR_CH) else {
             continue;
         };
-        let payload = match item.get(ATTR_PAYLOAD) {
-            Some(AttributeValue::B(b)) => Bytes::copy_from_slice(b),
+        let payload = match item.remove(ATTR_PAYLOAD) {
+            Some(AttributeValue::B(b)) => Bytes::from(b.into_boxed_slice()),
             _ => Bytes::new(),
         };
         events.push(DdbPubSubEvent {
             ts_ms: key.ts_ms,
             seq: key.seq,
             origin_pod: key.origin_pod.to_owned(),
-            sk: sk.clone(),
-            channel: channel.clone(),
+            sk,
+            channel,
             payload,
         });
     }
-    Ok(events)
+    Ok(StripePage { events, next, rows })
 }
