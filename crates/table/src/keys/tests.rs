@@ -1,4 +1,5 @@
 use super::*;
+use contracts::table::{MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES};
 
 const TABLE_ID: TableId = TableId(0x0102_0304_0506_0708);
 const INDEX_ID: u32 = 0x1122_332f;
@@ -362,4 +363,89 @@ fn user_table_keys_reject_the_reserved_global_table_id() {
     ] {
         assert!(matches!(key, Err(Error::InvalidArgument(_))));
     }
+}
+
+#[test]
+fn numeric_keys_round_trip_at_literal_boundaries() -> Result<()> {
+    for raw in ["-0.00", "+001.200e-3", "1030500", "-700.0300"] {
+        let bytes = KeyScalar::Number(raw.into()).encode_order_key()?;
+        let (decoded, tail) = decode_order_key(&bytes)?;
+        assert!(tail.is_empty());
+        assert_eq!(decoded.encode_order_key()?, bytes);
+    }
+    for sign in ["", "-"] {
+        for precision in 1..=MAX_NUMBER_STR_BYTES - sign.len() {
+            let digits = "7".repeat(precision);
+            for point in [0, precision / 2, precision] {
+                let mut mantissa = format!("{sign}{digits}");
+                if point < precision {
+                    mantissa.insert(sign.len() + point, '.');
+                }
+                for power in [
+                    -MAX_NUMBER_EXPONENT - point as i32,
+                    -100,
+                    -99,
+                    -10,
+                    -9,
+                    -1,
+                    0,
+                    1,
+                    9,
+                    10,
+                    99,
+                    100,
+                    MAX_NUMBER_EXPONENT - point as i32,
+                ] {
+                    let mut raw = mantissa.clone();
+                    if power != 0 {
+                        raw.push_str(&format!("e{power}"));
+                    }
+                    if raw.len() > MAX_NUMBER_STR_BYTES {
+                        continue;
+                    }
+                    let mut bytes = KeyScalar::Number(raw.clone()).encode_order_key()?;
+                    let len = bytes.len();
+                    bytes.extend_from_slice(b"/custom-739");
+                    let (decoded, tail) = decode_order_key(&bytes)
+                        .unwrap_or_else(|err| panic!("failed to decode {raw}: {err}"));
+                    assert_eq!(tail, b"/custom-739");
+                    assert_eq!(decoded.encode_order_key()?, bytes[..len], "{raw}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_numeric_keys_fail_closed() -> Result<()> {
+    for raw in ["7", "-7"] {
+        let bytes = KeyScalar::Number(raw.into()).encode_order_key()?;
+        for end in 0..bytes.len() {
+            assert!(matches!(
+                decode_order_key(&bytes[..end]),
+                Err(Error::Corruption(_))
+            ));
+        }
+        let mask = *bytes.last().unwrap();
+        for digits in ["", "07", "70", "x", &"1".repeat(MAX_NUMBER_STR_BYTES)] {
+            let mut malformed = bytes[..6].to_vec();
+            malformed.extend(digits.bytes().map(|b| b ^ mask));
+            malformed.push(mask);
+            assert!(matches!(
+                decode_order_key(&malformed),
+                Err(Error::Corruption(_))
+            ));
+        }
+        let mut bad_exp = bytes;
+        bad_exp[2..6].fill(mask);
+        assert!(matches!(
+            decode_order_key(&bad_exp),
+            Err(Error::Corruption(_))
+        ));
+    }
+    for bytes in [&b"\x20\x00"[..], b"\x20\x03\x80\0\0\x01"] {
+        assert!(matches!(decode_order_key(bytes), Err(Error::Corruption(_))));
+    }
+    Ok(())
 }
