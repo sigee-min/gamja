@@ -35,6 +35,7 @@ pub(crate) fn append(
                 owner,
                 range,
                 finalizing,
+                expires: value.expires,
             },
             staged,
             obj,
@@ -61,7 +62,7 @@ fn append_inline(
     let intent = Intent {
         key: object_key.clone(),
         bytes: byte_len,
-        id: id.into(),
+        binding: value.binding.clone(),
     };
     let intent_key = format!("intent/{:020}/{id}/{nonce}", value.expires);
     let mut next = value.clone();
@@ -79,11 +80,17 @@ fn append_inline(
     let intent_rev = match storage::put_intent(state, &intent_key, &intent, value.expires) {
         Ok(r) => r,
         Err(error) if matches!(error.status, 503 | 500) => {
-            if let Some((_, existing_rev)) = storage::load_upload_kv::<Intent>(state, &intent_key)?
+            if let Some((existing, existing_rev)) =
+                storage::load_upload_kv::<Intent>(state, &intent_key)?
             {
+                if existing.binding != intent.binding
+                    || existing.key != intent.key
+                    || existing.bytes != intent.bytes
+                {
+                    return Err(error);
+                }
                 existing_rev
             } else {
-                let _ = state.release_spool_quota(byte_len);
                 return Err(error);
             }
         }
@@ -112,6 +119,7 @@ fn append_inline(
         return Err(Error::new(500, "UNKNOWN", "uploaded part size mismatch"));
     }
     let part = Part {
+        binding: value.binding.clone(),
         key: object_key.clone(),
         bytes: byte_len,
         sha256: format!(
@@ -120,13 +128,6 @@ fn append_inline(
         ),
         object_version: model::hex::encode(&uploaded.version.0),
     };
-    let part_bytes = match encoded(&part) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
-            return Err(error);
-        }
-    };
     match storage::commit_append_part(
         state,
         &storage::AppendPartCommit {
@@ -134,19 +135,21 @@ fn append_inline(
             upload_rev: rev,
             next: &next,
             part_k: &part_key(id, value.parts),
-            part_bytes: &part_bytes,
+            part: &part,
             intent_k: &intent_key,
             intent_rev,
         },
     ) {
         Ok(()) => Ok(next),
         Err(error) => {
-            if storage::load_upload_kv::<Part>(state, &part_key(id, value.parts))?
-                .is_some_and(|(stored, _)| stored.key == object_key)
-            {
+            if storage::load_upload_kv::<Part>(state, &part_key(id, value.parts))?.is_some_and(
+                |(stored, _)| stored.binding == value.binding && stored.key == object_key,
+            ) {
                 Ok(next)
             } else {
-                let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
+                if error.status < 500 {
+                    let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
+                }
                 Err(error)
             }
         }
@@ -159,6 +162,7 @@ struct AppendStageReq<'a> {
     owner: &'a str,
     range: Option<&'a str>,
     finalizing: bool,
+    expires: u64,
 }
 
 fn advance_staged_object_checkpoint(
@@ -204,24 +208,49 @@ fn append_staged_object(
     state: &Arc<State>,
     req: &AppendStageReq<'_>,
     staged: &mut StagedBody,
-    obj: StagedObject,
+    mut obj: Box<StagedObject>,
 ) -> Result<Upload> {
     let staged_bytes = staged.bytes;
+    if obj.intent.key != obj.object_key {
+        return Err(Error::unknown());
+    }
     if let Err(err) = state.reserve_spool_quota(staged_bytes) {
         staged.restore_object(obj);
         return Err(err);
+    }
+    obj.intent.bytes = staged_bytes;
+
+    match storage::bind_reservation(
+        state,
+        &obj.intent_key,
+        &obj.intent,
+        req.expires,
+        obj.intent_rev,
+    ) {
+        Ok(rev) => obj.intent_rev = rev,
+        Err(err) => {
+            if err.status < 500 {
+                let _ = state.release_spool_quota(staged_bytes);
+                obj.intent.bytes = 0;
+                staged.restore_object(obj);
+            }
+            return Err(err);
+        }
     }
     for _ in 0..8 {
         let (value, rev) = match get(state, req.repo, req.id, req.owner) {
             Ok(loaded) => loaded,
             Err(err) => {
-                let _ = state.release_spool_quota(staged_bytes);
                 staged.restore_object(obj);
                 return Err(err);
             }
         };
-        if value.phase != "active" {
-            let _ = state.release_spool_quota(staged_bytes);
+        if value
+            .binding
+            .owns(&obj.intent.binding, &obj.object_key)
+            .is_err()
+            || value.phase != "active"
+        {
             staged.restore_object(obj);
             return Err(Error::unknown());
         }
@@ -231,12 +260,12 @@ fn append_staged_object(
             Some(staged_bytes),
             state.config.max_blob_bytes,
         ) {
-            let _ = state.release_spool_quota(staged_bytes);
             staged.restore_object(obj);
             return Err(err);
         }
 
         let part = Part {
+            binding: value.binding.clone(),
             key: obj.object_key.clone(),
             bytes: staged_bytes,
             sha256: obj.sha256.clone(),
@@ -254,14 +283,6 @@ fn append_staged_object(
         if req.finalizing {
             next.phase = "finalizing".into();
         }
-        let part_bytes = match encoded(&part) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = state.release_spool_quota(staged_bytes);
-                staged.restore_object(obj);
-                return Err(e);
-            }
-        };
         match storage::commit_append_part(
             state,
             &storage::AppendPartCommit {
@@ -269,7 +290,7 @@ fn append_staged_object(
                 upload_rev: rev,
                 next: &next,
                 part_k: &part_key(req.id, value.parts),
-                part_bytes: &part_bytes,
+                part: &part,
                 intent_k: &obj.intent_key,
                 intent_rev: obj.intent_rev,
             },
@@ -278,16 +299,20 @@ fn append_staged_object(
             Err(error) if matches!(error.status, 409) => continue,
             Err(error) => {
                 if storage::load_upload_kv::<Part>(state, &part_key(req.id, value.parts))?
-                    .is_some_and(|(stored, _)| stored.key == obj.object_key)
+                    .is_some_and(|(stored, _)| {
+                        stored.binding == value.binding && stored.key == obj.object_key
+                    })
                 {
                     return Ok(next);
                 }
-                let _ = state.release_spool_quota(staged_bytes);
+                if error.status < 500 {
+                    staged.restore_object(obj);
+                }
                 return Err(error);
             }
         }
     }
-    let _ = state.release_spool_quota(staged_bytes);
+
     staged.restore_object(obj);
     Err(Error::busy())
 }

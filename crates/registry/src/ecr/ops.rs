@@ -67,6 +67,7 @@ fn ensure_repo_exists(state: &State, repo: &str) -> Result<RepoRecord, EcrError>
 
 fn to_ecr_repo(ctx: &dyn EcrRequestContext, rec: &RepoRecord) -> EcrRepository {
     EcrRepository {
+        incarnation: rec.incarnation.clone(),
         repository_arn: ctx.repository_arn(&rec.name),
         registry_id: ctx.registry_id().to_owned(),
         repository_name: rec.name.clone(),
@@ -204,8 +205,14 @@ pub(crate) fn delete_repository(
 ) -> Result<DeleteRepositoryResp, EcrError> {
     validate_repo_name(&req.repository_name)?;
     let force = req.force.unwrap_or(false);
-    let record = storage::delete_repo(state, &req.repository_name, force)
-        .map_err(|err| map_repo_err(&req.repository_name, err))?;
+    let record = storage::delete_repo(
+        state,
+        &req.repository_name,
+        force,
+        req.expected_incarnation.as_deref(),
+        req.operation_id.as_deref(),
+    )
+    .map_err(|err| map_repo_err(&req.repository_name, err))?;
     Ok(DeleteRepositoryResp {
         repository: to_ecr_repo(ctx, &record),
     })

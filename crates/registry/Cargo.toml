@@ -27,6 +27,7 @@ futures-util.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
+replication = { path = "../replication" }
 contracts = { path = "../contracts", features = ["test-support"] }
 pool = { path = "../pool", features = ["test-raw-store"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }

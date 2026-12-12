@@ -1,6 +1,9 @@
 use super::{
-    encoded, extract_val, gc::gc_key, manifest_sk, map_table_err, referrer_prefix, referrer_sk,
-    repos::repo_marker_item_preserving, rev_cond, tag_sk,
+    encoded, extract_val,
+    gc::gc_key,
+    manifest_sk, map_table_err, referrer_prefix, referrer_sk,
+    repos::{ensure_repo, guard},
+    rev_cond, tag_sk,
 };
 use crate::{
     manifest::{Record, Tag},
@@ -369,7 +372,7 @@ pub(crate) fn put_manifest_bundle(
     orphan_key: &str,
 ) -> Result<()> {
     let manifests_id = state.tables.manifests().map_err(map_table_err)?;
-    let repos_id = state.tables.repos().map_err(map_table_err)?;
+    let marker = ensure_repo(state, repo)?;
     let gc_id = state.tables.gc().map_err(map_table_err)?;
     let rec_bytes = encoded(record)?;
     let rec_rev = ChunkId::from_bytes(&rec_bytes);
@@ -391,11 +394,7 @@ pub(crate) fn put_manifest_bundle(
             item: m_item,
             condition: None,
         },
-        TransactWriteAction::Put {
-            table_id: repos_id,
-            item: repo_marker_item_preserving(state, repo)?,
-            condition: None,
-        },
+        guard(state, repo, &marker.incarnation)?,
         TransactWriteAction::Delete {
             table_id: gc_id,
             key: gc_key(orphan_key),

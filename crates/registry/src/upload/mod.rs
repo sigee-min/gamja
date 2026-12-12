@@ -62,8 +62,8 @@ impl Sha256Checkpoint {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Upload {
-    pub id: String,
-    pub repo: String,
+    #[serde(flatten)]
+    pub binding: Binding,
     pub owner: String,
     pub bytes: u64,
     pub parts: u32,
@@ -74,12 +74,45 @@ pub(crate) struct Upload {
     #[serde(default)]
     pub sha256_state: Option<Sha256Checkpoint>,
 }
+// Missing identity fields are decoded only to quarantine ambiguous legacy rows.
+// No request can use them, even when a repository with the same name exists.
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Binding {
+    pub id: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub incarnation: String,
+    #[serde(default)]
+    pub dataset: Option<u64>,
+}
+
+impl Binding {
+    pub fn verify(&self, state: &State) -> Result<()> {
+        if self.dataset != Some(state.config.dataset.0) || !wire::valid_id(&self.incarnation) {
+            return Err(Error::unknown());
+        }
+        Ok(())
+    }
+    pub fn active(&self, state: &State) -> Result<()> {
+        self.verify(state)?;
+        storage::active_repo(state, &self.repo, &self.incarnation).map(drop)
+    }
+    pub fn owns(&self, other: &Binding, key: &str) -> Result<()> {
+        if self != other || !key.starts_with(&format!("upload-data/{}/", self.id)) {
+            return Err(Error::unknown());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-struct Part {
-    key: String,
-    bytes: u64,
-    sha256: String,
-    object_version: String,
+pub(crate) struct Part {
+    pub binding: Binding,
+    pub key: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub object_version: String,
 }
 fn key(id: &str) -> String {
     format!("upload/{id}")
@@ -91,7 +124,8 @@ fn part_key(id: &str, part: u32) -> String {
 pub(crate) struct Intent {
     pub key: String,
     pub bytes: u64,
-    pub id: String,
+    #[serde(flatten)]
+    pub binding: Binding,
 }
 
 mod append;
@@ -137,6 +171,12 @@ mod tests {
         );
 
         let enriched = Part {
+            binding: Binding {
+                id: "u1".into(),
+                repo: "nebula/echo".into(),
+                dataset: Some(1),
+                incarnation: wire::id().unwrap(),
+            },
             key: "upload-data/u1/0".into(),
             bytes: 42,
             sha256: format!("sha256:{}", "a".repeat(64)),

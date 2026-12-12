@@ -1,0 +1,139 @@
+use super::*;
+
+pub(super) fn read_marker(state: &State, repo: &str) -> Result<Option<Item>> {
+    let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
+        return Ok(None);
+    };
+    let resp = state
+        .tables
+        .client
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: tid,
+            key: repo_key(repo),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .map_err(map_table_err)?;
+    Ok(resp.item)
+}
+
+fn invalid() -> Error {
+    Error::new(
+        409,
+        "NAME_INVALID",
+        "repository identity is missing, fenced or changed",
+    )
+}
+
+// Upgrade only the exact legacy payload we observed. A concurrent creator,
+// migrator or delete wins over our proposal and we read the winner back.
+pub(super) fn resolve(state: &State, mut item: Item) -> Result<Option<(RepoRecord, ChunkId)>> {
+    for _ in 0..8 {
+        let Some(AttributeValue::S(name)) = item.get("repo") else {
+            return Err(invalid());
+        };
+        let Some(AttributeValue::B(raw)) = item.get("val") else {
+            return Err(invalid());
+        };
+        let rev = rev_from_item(&item, raw);
+        let mut json = if raw == name.as_bytes() {
+            serde_json::json!({"name": name})
+        } else {
+            decode::<serde_json::Value>(raw)?.0
+        };
+        if json["name"].as_str() != Some(name) {
+            return Err(invalid());
+        }
+        if json.get("incarnation").is_some() {
+            let record = serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?;
+            if !wire::valid_id(&record.incarnation)
+                || record.dataset != state.config.dataset.0
+                || rev != ChunkId::from_bytes(raw)
+            {
+                return Err(invalid());
+            }
+            return Ok(Some((record, rev)));
+        }
+        if json.get("dataset").is_some() || json.get("delete_operation").is_some() {
+            return Err(invalid());
+        }
+        json["incarnation"] = wire::id()?.into();
+        json["dataset"] = state.config.dataset.0.into();
+        let record = serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?;
+        let condition = ConditionExpr {
+            expression: "val = :old".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":old".into(), AttributeValue::B(raw.clone()))]),
+        };
+        match state.tables.client.tables().put_item(&PutItemReq {
+            table_id: state.tables.repos().map_err(map_table_err)?,
+            item: repo_record_item(&record)?,
+            condition: Some(condition),
+            return_values: ReturnValues::None,
+        }) {
+            Ok(_) | Err(model::Error::Conflict(_)) => (),
+            Err(e) => return Err(map_table_err(e)),
+        }
+        let Some(current) = read_marker(state, name)? else {
+            return Ok(None);
+        };
+        item = current;
+    }
+    Err(Error::busy())
+}
+
+pub(crate) fn load_repo(state: &State, repo: &str) -> Result<Option<(RepoRecord, ChunkId)>> {
+    let Some(item) = read_marker(state, repo)? else {
+        return Ok(None);
+    };
+    let result = resolve(state, item)?;
+    if result
+        .as_ref()
+        .is_some_and(|(record, _)| record.delete_operation.is_some() || record.name != repo)
+    {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+pub(crate) fn repo_exists(state: &State, repo: &str) -> Result<bool> {
+    Ok(load_repo(state, repo)?.is_some())
+}
+
+pub(crate) fn ensure_repo(state: &State, repo: &str) -> Result<RepoRecord> {
+    if let Some((record, _)) = load_repo(state, repo)? {
+        return Ok(record);
+    }
+    match create_repo(state, repo, ImageTagMutability::Mutable) {
+        Ok(record) => Ok(record),
+        Err(RepoError::AlreadyExists) => Ok(load_repo(state, repo)?.ok_or_else(invalid)?.0),
+        Err(RepoError::Storage(e)) => Err(e),
+        Err(_) => Err(invalid()),
+    }
+}
+
+pub(crate) fn mark_repo(state: &State, repo: &str) -> Result<()> {
+    ensure_repo(state, repo).map(drop)
+}
+
+pub(crate) fn active_repo(state: &State, repo: &str, incarnation: &str) -> Result<ChunkId> {
+    let (record, rev) = load_repo(state, repo)?.ok_or_else(invalid)?;
+    if record.incarnation != incarnation {
+        return Err(invalid());
+    }
+    Ok(rev)
+}
+
+pub(in crate::storage) fn guard(
+    state: &State,
+    repo: &str,
+    incarnation: &str,
+) -> Result<TransactWriteAction> {
+    Ok(TransactWriteAction::ConditionCheck {
+        table_id: state.tables.repos().map_err(map_table_err)?,
+        key: repo_key(repo),
+        condition: rev_cond(active_repo(state, repo, incarnation)?),
+    })
+}

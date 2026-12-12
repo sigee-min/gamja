@@ -7,6 +7,8 @@ pub(crate) fn cleanup_intent(
     intent: &Intent,
     intent_rev: ChunkId,
 ) -> Result<()> {
+    intent.binding.verify(state)?;
+    intent.binding.owns(&intent.binding, &intent.key)?;
     match state
         .objects
         .delete_object(state.config.dataset, &intent.key, ObjectCondition::Any)
@@ -31,12 +33,15 @@ pub(crate) fn cleanup_intent(
 pub(super) fn terminal(state: &State, value: &Upload, mut rev: ChunkId) -> Result<()> {
     let _counter = state.lock_counter();
     for _ in 0..8 {
-        match storage::terminal_upload_tx(state, &key(&value.id), rev, value) {
+        match storage::terminal_upload_tx(state, &key(&value.binding.id), rev, value) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if let Some((stored, fresh_rev)) =
-                    storage::load_upload_kv::<Upload>(state, &key(&value.id))?
+                    storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
                 {
+                    if stored.binding != value.binding {
+                        return Err(Error::unknown());
+                    }
                     if stored.phase == value.phase {
                         return Ok(());
                     }
@@ -78,9 +83,10 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
         if index < value.cleanup {
             continue;
         }
-        let pkey = part_key(&value.id, index);
+        let pkey = part_key(&value.binding.id, index);
         let Some((part, part_rev)) = storage::load_upload_kv::<Part>(state, &pkey)? else {
-            if let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &key(&value.id))?
+            if let Some((stored, _)) =
+                storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
                 && stored.cleanup > index
             {
                 *value = stored;
@@ -88,6 +94,8 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             }
             return Err(Error::new(500, "UNKNOWN", "cleanup part record missing"));
         };
+        value.binding.verify(state)?;
+        value.binding.owns(&part.binding, &part.key)?;
         match state
             .objects
             .delete_object(state.config.dataset, &part.key, ObjectCondition::Any)
@@ -96,7 +104,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             Err(error) => return Err(error.into()),
         }
         let mut cur = value.clone();
-        let mut cur_rev = storage::load_upload_kv::<Upload>(state, &key(&value.id))?
+        let mut cur_rev = storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
             .map(|(_, r)| r)
             .unwrap_or_else(|| ChunkId::from_bytes(&encoded(&cur).unwrap_or_default()));
         let mut next = cur.clone();
@@ -107,7 +115,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             let last = next.cleanup == next.parts;
             match storage::cleanup_part_tx(
                 state,
-                &key(&value.id),
+                &key(&value.binding.id),
                 cur_rev,
                 &next,
                 &pkey,
@@ -121,7 +129,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
                 }
                 Err(error) => {
                     if let Some((stored, fresh_rev)) =
-                        storage::load_upload_kv::<Upload>(state, &key(&value.id))?
+                        storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
                     {
                         if stored.cleanup >= next.cleanup {
                             next = stored;
@@ -152,7 +160,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
         *value = next;
     }
     if complete_at_entry {
-        let gc_key = format!("gc/{}", value.id);
+        let gc_key = format!("gc/{}", value.binding.id);
         let _ = storage::clear_gc_marker(state, &gc_key);
     }
     Ok(())
@@ -169,7 +177,10 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             continue;
         }
         if let Some((intent, rev)) = storage::load_upload_kv::<Intent>(state, &entry)? {
-            let Some(_guard) = state.try_lock_upload(&intent.id) else {
+            if intent.binding.verify(state).is_err() {
+                continue;
+            }
+            let Some(_guard) = state.try_lock_upload(&intent.binding.id) else {
                 continue;
             };
             cleanup_intent(state, &entry, &intent, rev)?;
@@ -182,6 +193,9 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             continue;
         };
         if let Some((mut value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? {
+            if value.binding.verify(state).is_err() {
+                continue;
+            }
             cleanup_parts(state, &mut value, 32)?;
         } else {
             storage::clear_gc_marker(state, &entry)?;
@@ -208,7 +222,18 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             storage::clear_gc_marker(state, &entry)?;
             continue;
         };
+        if value.binding.verify(state).is_err() {
+            continue;
+        }
         if matches!(value.phase.as_str(), "active" | "finalizing") {
+            // A previous incarnation's reservation remains tracked for settlement.
+            // It must not prevent expiry processing for unrelated live repositories.
+            if let Err(error) = value.binding.active(state) {
+                if error.status == 409 {
+                    continue;
+                }
+                return Err(error);
+            }
             value.phase = "canceled".into();
             terminal(state, &value, rev)?;
         }
@@ -230,16 +255,22 @@ mod tests {
         let state = Arc::new(crate::server::test_state());
         let id = "active-cleanup-upload";
         let intent_key = format!("intent/{:020}/{id}/nonce", 0u64);
+        let marker = storage::ensure_repo(&state, "shared").unwrap();
+        let binding = Binding {
+            repo: marker.name,
+            dataset: Some(marker.dataset),
+            incarnation: marker.incarnation,
+            id: id.into(),
+        };
         let intent = Intent {
             key: format!("upload-data/{id}/00000000-nonce"),
             bytes: 0,
-            id: id.into(),
+            binding: binding.clone(),
         };
-        storage::put_intent(&state, &intent_key, &intent, 0).unwrap();
 
         let upload = Upload {
-            id: id.into(),
-            repo: "shared".into(),
+            binding: binding.clone(),
+
             owner: "writer".into(),
             bytes: 0,
             parts: 0,
@@ -253,6 +284,7 @@ mod tests {
         let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(id))
             .unwrap()
             .unwrap();
+        storage::put_intent(&state, &intent_key, &intent, 0).unwrap();
         let mut completed = upload.clone();
         completed.phase = "complete".into();
         completed.parts = 1;

@@ -30,7 +30,7 @@ struct PendingStage {
 pub(crate) enum StagedPayload {
     Empty,
     Inline(Vec<u8>),
-    Object(StagedObject),
+    Object(Box<StagedObject>),
     Committed,
 }
 
@@ -44,12 +44,10 @@ pub(crate) struct StagedBody {
 impl StagedBody {
     pub async fn receive(
         gateway: &Gateway,
-        id: &str,
-        expires: u64,
+        upload: &crate::upload::Upload,
         mut body: Incoming,
         limit: u64,
         durable_bytes: u64,
-        sha256_state: Option<crate::upload::Sha256Checkpoint>,
     ) -> Result<Self> {
         let state = gateway.state.clone();
         let chunk_size = state.config.stream_buffer_bytes;
@@ -123,8 +121,7 @@ impl StagedBody {
             }
 
             if active.is_none() {
-                let stream =
-                    ActiveStream::start(gateway, id, expires, sha256_state.clone()).await?;
+                let stream = ActiveStream::start(gateway, upload).await?;
                 let buffered = Bytes::from(std::mem::take(&mut inline));
                 if !buffered.is_empty() && !stream.send_chunked(buffered, chunk_size).await {
                     return Err(stream.fail_after_early_exit(gateway).await);
@@ -142,7 +139,7 @@ impl StagedBody {
         }
 
         let payload = if let Some(stream) = active.take() {
-            StagedPayload::Object(stream.finish(gateway, bytes).await?)
+            StagedPayload::Object(Box::new(stream.finish(gateway, bytes).await?))
         } else if bytes == 0 {
             StagedPayload::Empty
         } else {
@@ -161,7 +158,7 @@ impl StagedBody {
         std::mem::replace(&mut self.payload, StagedPayload::Committed)
     }
 
-    pub fn restore_object(&mut self, object: StagedObject) {
+    pub fn restore_object(&mut self, object: Box<StagedObject>) {
         self.payload = StagedPayload::Object(object);
     }
 
@@ -322,20 +319,18 @@ struct ActiveStream {
 }
 
 impl ActiveStream {
-    async fn start(
-        gateway: &Gateway,
-        id: &str,
-        expires: u64,
-        sha256_state: Option<crate::upload::Sha256Checkpoint>,
-    ) -> Result<Self> {
+    async fn start(gateway: &Gateway, upload: &crate::upload::Upload) -> Result<Self> {
         let state = gateway.state.clone();
+        let id = &upload.binding.id;
+        let expires = upload.expires;
+        let sha256_state = upload.sha256_state.clone();
         let nonce = wire::id()?;
         let object_key = format!("upload-data/{id}/{nonce}");
         let intent_key = format!("intent/{expires:020}/{id}/{nonce}");
         let intent = crate::upload::Intent {
             key: object_key.clone(),
             bytes: 0,
-            id: id.to_owned(),
+            binding: upload.binding.clone(),
         };
         let ikey = intent_key.clone();
         let intent_c = intent.clone();
@@ -433,7 +428,7 @@ impl ActiveStream {
             drop(tx);
         }
         let put_res = self.handle.await;
-        if !matches!(put_res, Ok(Err(model::Error::OutcomeUnknown(_)))) {
+        if !matches!(put_res, Err(_) | Ok(Err(model::Error::OutcomeUnknown(_)))) {
             cleanup_pending_intent(gateway, self.pending).await;
         }
     }
@@ -452,10 +447,7 @@ impl ActiveStream {
                 cleanup_pending_intent(gateway, self.pending).await;
                 Error::new(500, "UNKNOWN", "staged upload terminated unexpectedly")
             }
-            Err(_) => {
-                cleanup_pending_intent(gateway, self.pending).await;
-                Error::new(500, "UNKNOWN", "staged upload worker failed")
-            }
+            Err(_) => Error::new(500, "UNKNOWN", "staged upload worker failed"),
         }
     }
 
@@ -489,10 +481,7 @@ impl ActiveStream {
                 }
                 Err(error.into())
             }
-            Err(_) => {
-                cleanup_pending_intent(gateway, self.pending).await;
-                Err(Error::new(500, "UNKNOWN", "staged upload worker failed"))
-            }
+            Err(_) => Err(Error::new(500, "UNKNOWN", "staged upload worker failed")),
         }
     }
 }
