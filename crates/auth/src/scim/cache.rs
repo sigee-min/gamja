@@ -26,6 +26,31 @@ pub(crate) const SCIM_DIRECTORY_CACHE_TTL: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const USE_DEFAULT_TTL: u64 = u64::MAX;
 
+struct TokenKeys(Vec<(String, String)>);
+
+impl TokenKeys {
+    fn active(slots: Vec<super::idp_store::TokenSlot>) -> Self {
+        Self(
+            slots
+                .into_iter()
+                .filter(|s| !s.record.revoked)
+                .map(|s| (s.record.hash, s.key))
+                .collect(),
+        )
+    }
+
+    #[cfg(any(feature = "scim-admin", test))]
+    fn lookup(&self, candidate_hash: &str) -> Option<String> {
+        let mut matched = None;
+        for (hash, key) in &self.0 {
+            if model::crypto::ct_eq(hash.as_bytes(), candidate_hash.as_bytes()) {
+                matched = Some(key.clone());
+            }
+        }
+        matched
+    }
+}
+
 /// Immutable point-in-time snapshot of SCIM users and active
 /// bearer token hashes for O(1) wait-free lookups on authentication hot paths.
 pub(crate) struct CachedScimDirectory {
@@ -35,7 +60,7 @@ pub(crate) struct CachedScimDirectory {
     by_external_id: HashMap<String, usize>,
     by_user_name: HashMap<String, usize>,
     by_email: HashMap<String, usize>,
-    token_keys: Vec<(String, String)>,
+    token_keys: TokenKeys,
 }
 
 impl fmt::Debug for CachedScimDirectory {
@@ -44,17 +69,13 @@ impl fmt::Debug for CachedScimDirectory {
             .field("epoch", &self.epoch)
             .field("loaded_at", &self.loaded_at)
             .field("users", &self.users.len())
-            .field("active_tokens", &self.token_keys.len())
+            .field("active_tokens", &self.token_keys.0.len())
             .finish()
     }
 }
 
 impl CachedScimDirectory {
-    pub(crate) fn build(
-        epoch: u64,
-        users: Vec<ScimUserRecord>,
-        token_keys: Vec<(String, String)>,
-    ) -> Self {
+    fn build(epoch: u64, users: Vec<ScimUserRecord>, token_keys: TokenKeys) -> Self {
         let len = users.len();
         let mut arc_users = Vec::with_capacity(len);
         let mut by_external_id = HashMap::with_capacity(len);
@@ -134,18 +155,6 @@ impl CachedScimDirectory {
             groups: Vec::new(),
             roles: Vec::new(),
         }
-    }
-
-    /// Only a locator. Authorization requires a consistent read of the current slot.
-    #[cfg(any(feature = "scim-admin", test))]
-    pub(super) fn token_key(&self, candidate_hash: &str) -> Option<String> {
-        let mut matched = None;
-        for (hash, key) in &self.token_keys {
-            if model::crypto::ct_eq(hash.as_bytes(), candidate_hash.as_bytes()) {
-                matched = Some(key.clone());
-            }
-        }
-        matched
     }
 }
 
@@ -237,6 +246,21 @@ impl ScimDirectoryCache {
 }
 
 impl Authority {
+    /// A peer may have loaded the directory after the epoch bump but before
+    /// the slot CAS. Only positive hints are usable, and the caller always
+    /// verifies the current slot with a consistent point read.
+    #[cfg(any(feature = "scim-admin", test))]
+    pub(super) async fn scim_token_key(&self, candidate: &str) -> Result<Option<String>> {
+        if let Some(key) = self.scim_directory().await?.token_keys.lookup(candidate) {
+            return Ok(Some(key));
+        }
+        let key = TokenKeys::active(self.token_slots().await?).lookup(candidate);
+        if key.is_some() {
+            self.invalidate_scim_cache();
+        }
+        Ok(key)
+    }
+
     /// Immediately drop the local cached SCIM directory snapshot so the next lookup reloads.
     pub(crate) fn invalidate_scim_cache(&self) {
         self.scim_cache.invalidate();
@@ -258,14 +282,7 @@ impl Authority {
         let expected_epoch = current_epoch;
 
         let users = self.load_all_scim_users().await?;
-        let token_keys = self
-            .token_slots()
-            .await?
-            .into_iter()
-            .filter(|s| !s.record.revoked)
-            .map(|s| (s.record.hash, s.key))
-            .collect();
-
+        let token_keys = TokenKeys::active(self.token_slots().await?);
         let snapshot = Arc::new(CachedScimDirectory::build(
             expected_epoch,
             users,
@@ -315,6 +332,7 @@ mod tests {
         reject_group_queries: AtomicBool,
         reject_epoch: AtomicBool,
         reject_token: AtomicBool,
+        before_token_put: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         token_barrier: RwLock<Option<Arc<std::sync::Barrier>>>,
     }
 
@@ -349,6 +367,9 @@ mod tests {
     impl TablePort for CountingStore {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
             if matches!(req.item.get("pk"),Some(AttributeValue::S(pk)) if pk == "SCIM_TOKEN") {
+                if let Some(hook) = self.before_token_put.lock().take() {
+                    hook();
+                }
                 if self.reject_token.load(Ordering::Acquire) {
                     return Err(model::Error::ResourceExhausted("write unavailable".into()));
                 }
@@ -493,6 +514,46 @@ mod tests {
             email: email.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn peer_refresh_between_epoch_and_put_cannot_hide_new_bearer() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let client = PlatformTableClient::from_unified(store.clone());
+        let auth = with_limit(client.clone(), 1).await;
+        let peer = with_limit(client, 1).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let mut previous: Option<(String, String)> = None;
+        for name in ["initial", "replacement"] {
+            let reader = peer.clone();
+            let expected = usize::from(previous.is_some());
+            *store.before_token_put.lock() = Some(Box::new(move || {
+                assert!(reader.sync_revocation_epoch().unwrap());
+                let dir = tokio::runtime::Handle::current()
+                    .block_on(reader.scim_directory())
+                    .unwrap();
+                assert_eq!(dir.token_keys.0.len(), expected);
+            }));
+            let issued = auth
+                .issue_or_rotate_scim_token(
+                    &admin.cookie,
+                    &admin.csrf_token,
+                    name,
+                    previous.as_ref().map(|(id, _)| id.as_str()),
+                )
+                .await?;
+            assert!(!peer.sync_revocation_epoch()?);
+            let header = format!("Bearer {}", issued.token);
+            peer.verify_scim_bearer(Some(&header)).await?;
+            if let Some((_, old)) = previous {
+                assert!(matches!(
+                    peer.verify_scim_bearer(Some(&old)).await,
+                    Err(model::Error::Unauthorized)
+                ));
+            }
+            previous = Some((issued.id, header));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1013,8 +1074,11 @@ mod tests {
             revocation_gen: 0,
             updated_at: 1,
         };
-        let dir =
-            CachedScimDirectory::build(7, vec![u1, u2], vec![("hash-a".into(), "slot".into())]);
+        let dir = CachedScimDirectory::build(
+            7,
+            vec![u1, u2],
+            TokenKeys(vec![("hash-a".into(), "slot".into())]),
+        );
         // external_id takes precedence over user_name.
         let by_ext = dir.enrichment(&identity_for("sub-ext", None)).unwrap();
         assert_eq!(by_ext.user_id, "usr_1");
@@ -1040,8 +1104,8 @@ mod tests {
                 .is_none()
         );
         // Active token hash verification + Debug redaction.
-        assert_eq!(dir.token_key("hash-a").as_deref(), Some("slot"));
-        assert!(dir.token_key("hash-b").is_none());
+        assert_eq!(dir.token_keys.lookup("hash-a").as_deref(), Some("slot"));
+        assert!(dir.token_keys.lookup("hash-b").is_none());
         assert!(!format!("{dir:?}").contains("hash-a"));
 
         // Deterministic TTL and epoch checks without sleeping.

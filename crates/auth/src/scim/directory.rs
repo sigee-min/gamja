@@ -42,8 +42,10 @@ impl Authority {
             }
         }
         let candidate = URL_SAFE_NO_PAD.encode(self.signature("scim-token", token.as_bytes()));
-        let dir = self.scim_directory().await?;
-        let key = dir.token_key(&candidate).ok_or(Error::Unauthorized)?;
+        let key = self
+            .scim_token_key(&candidate)
+            .await?
+            .ok_or(Error::Unauthorized)?;
         let store = Arc::clone(&self.idp_directory);
         self.run_state_blocking(TOKEN_WORKER, move || {
             let record = store.get_token(&key)?.ok_or(Error::Unauthorized)?;
