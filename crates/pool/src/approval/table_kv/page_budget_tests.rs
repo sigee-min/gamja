@@ -39,7 +39,7 @@ fn submit(runtime: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
 
 fn attach(
     dir: &Path,
-    replicas: &[Arc<Runtime>; 3],
+    replicas: &[Arc<Runtime>],
     primary: usize,
     term: AuthorityTerm,
 ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
@@ -132,12 +132,19 @@ struct RoutedCluster {
 
 impl RoutedCluster {
     fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_limits(dir, Limits::default())
+    }
+
+    fn open_with_limits(dir: &Path, limits: Limits) -> Result<Self> {
         const SHARDS: usize = 4;
         let open_replica = |replica| -> Result<_> {
             let path = dir.join(format!("replica-{replica}"));
             std::fs::create_dir_all(&path)?;
             let router = Arc::new(crate::MicroStoreRouter::open_with_image_capacity(
-                crate::MicroStoreConfig::default(),
+                crate::MicroStoreConfig {
+                    limits: limits.clone(),
+                    ..crate::MicroStoreConfig::default()
+                },
                 vec![crate::DiskSpec {
                     disk_id: format!("disk-{replica}"),
                     control_path: path.join("disk.img"),
@@ -477,5 +484,96 @@ fn routed_origin_survives_guard_failure_checkpoint_and_truncation() -> Result<()
         writer.pool().raw_store().get(RIGHT)?.as_deref(),
         Some(b"ok".as_slice())
     );
+    Ok(())
+}
+
+#[test]
+fn routed_cow_reserves_cursor_before_append_and_replays_at_both_limits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits {
+        max_write_operations: 8,
+        max_write_bytes: 64 << 10,
+        ..Limits::default()
+    };
+    let schema = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/schema";
+    let keys: Vec<_> = (0..6)
+        .map(|i| [b"\x82tbl/row-".as_slice(), &[i]].concat())
+        .collect();
+    let fixed = schema.len() + keys.iter().map(|key| key.len() + 1).sum::<usize>();
+    let fitting = limits.max_write_bytes - fixed - 56;
+    let value = vec![7; fitting + 1];
+    let frame = |size, extra| {
+        let mut ops = vec![TableKvOp::Put(schema, &value[..size])];
+        ops.extend(keys.iter().map(|key| TableKvOp::Put(key, b"x")));
+        if extra {
+            ops.push(TableKvOp::Put(RIGHT, b"x"));
+        }
+        encode(&ops)
+    };
+
+    // Provision the initial metadata before tightening the transaction limits.
+    drop(RoutedCluster::open(dir.path())?);
+    let cluster = RoutedCluster::open_with_limits(dir.path(), limits.clone())?;
+    // Keep one replica offline so shutdown cannot project its committed entry.
+    let (coord, followers) = attach(dir.path(), &cluster.roots[..2], 0, AuthorityTerm(1))?;
+    for router in &cluster.routers[1..] {
+        router.set_all_follower_mode();
+    }
+    cluster.writers[0].attach_quorum(coord.clone())?;
+    let primary = &cluster.writers[0];
+    let root_order = cluster.roots[0].last_order();
+    let local_order = primary.last_order();
+    // Eight small puts exhaust operations. Seven puts leave only 55 bytes.
+    for body in [frame(1, true), frame(fitting + 1, false)] {
+        let job = submit(primary, 1, body)?;
+        assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+        assert!(matches!(
+            job.blocking_wait(),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(cluster.roots[0].last_order(), root_order);
+        assert_eq!(primary.last_order(), local_order);
+        assert!(primary.pool().raw_store().get(schema)?.is_none());
+    }
+    let job = submit(primary, 1, frame(fitting, false))?;
+    assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+    job.blocking_wait()?;
+    let committed = coord.committed_order();
+    assert_eq!(committed, root_order + 1);
+    assert_eq!(primary.last_order(), local_order + 1);
+    followers[0].replicated_log().commit_through(committed)?;
+    cluster.routers[0]
+        .demote_all_to_follower()
+        .expect("primary")
+        .shutdown();
+    followers[0].promote_to_term(AuthorityTerm(2), committed)?;
+    // Deliver the durable root entry to the offline replica without projecting it.
+    let log = cluster.roots[0].read_replicated_log(root_order, None, 1, 128 << 10, true)?;
+    let entry = &log.entries[0];
+    cluster.roots[2].append_replicated_batch(&[volume::journal::approval::ReplicatedRecord {
+        order: entry.order,
+        epoch: entry.epoch,
+        term: entry.term,
+        origin_incarnation: entry.origin_incarnation,
+        origin_sequence: entry.origin_sequence,
+        mutation: &entry.mutation,
+        payload: entry.payload.as_deref().unwrap(),
+    }])?;
+    assert_eq!(cluster.roots[2].last_order(), committed);
+    assert_eq!(cluster.writers[2].last_order(), local_order);
+    drop((followers, coord, cluster));
+
+    let reopened = RoutedCluster::open_with_limits(dir.path(), limits)?;
+    for (index, writer) in reopened.writers.iter().enumerate() {
+        reopened.routers[index].project_secondary_tails()?;
+        reopened.roots[index].project_through(committed)?;
+        assert_eq!(writer.last_order(), local_order + 1);
+        let store = writer.pool().raw_store();
+        assert_eq!(store.get(schema)?.as_deref(), Some(&value[..fitting]));
+        for key in &keys {
+            assert_eq!(store.get(key)?.as_deref(), Some(b"x".as_slice()));
+        }
+        assert!(store.get(RIGHT)?.is_none());
+    }
     Ok(())
 }

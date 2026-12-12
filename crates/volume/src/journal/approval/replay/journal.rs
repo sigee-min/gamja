@@ -32,8 +32,8 @@ const LANE_BYTES: usize = CHECKPOINT_KEY_BYTES + CURSOR_VALUE_BYTES;
 const ORDER_BYTES: usize = APPROVAL_CHECKPOINT_KEY_BYTES + 2 * size_of::<u64>();
 const fn checkpoint_tail(lanes: usize, origins: usize) -> WriteCost {
     WriteCost {
-        operations: 1 + lanes + origins,
-        bytes: ORDER_BYTES + lanes * LANE_BYTES + origins * ProjectionOrigin::ENCODED_BYTES,
+        operations: 1 + lanes + origins * ProjectionOrigin::WRITE_COST.operations,
+        bytes: ORDER_BYTES + lanes * LANE_BYTES + origins * ProjectionOrigin::WRITE_COST.bytes,
     }
 }
 

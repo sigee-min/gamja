@@ -16,7 +16,7 @@ use std::{
 };
 use volume::{
     AppendedPageBudgetExceeded, KvGuard, KvOp, PAGE_BYTES, Store, Transaction,
-    budget::{MAX_WRITE_BYTES, MemoryLease},
+    budget::{MAX_WRITE_BYTES, MemoryLease, WriteCost},
     journal::{
         Record,
         approval::{Decision, Payload, ProjectionOrigin},
@@ -106,6 +106,7 @@ pub(crate) struct ValidatedTableKvBatch {
     payload: Bytes,
     op_count: usize,
     max_pages: usize,
+    transaction_bytes: usize,
 }
 
 impl ValidatedTableKvBatch {
@@ -113,18 +114,25 @@ impl ValidatedTableKvBatch {
         let decoder = tkv1_decoder(store, &payload)?;
         let op_count = decoder.operation_count();
         let mut max_pages = 0usize;
+        let mut transaction_bytes = 0usize;
         decoder.visit(is_allowed_tkv1_kv_key, |op| {
-            let edit = match op {
-                TableKvOp::Put(key, value) => Some((key.len(), Some(value.len()))),
-                TableKvOp::Delete(key) => Some((key.len(), None)),
-                TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(..) => None,
+            let (key, value) = match op {
+                TableKvOp::Put(key, value) => (key.len(), Some(value.len())),
+                TableKvOp::Delete(key) => (key.len(), None),
+                // A transaction guard charges a get, including only the key.
+                TableKvOp::AssertAbsent(key) | TableKvOp::AssertEq(key, _) => {
+                    transaction_bytes = transaction_bytes.saturating_add(key.len());
+                    return;
+                }
             };
-            max_pages = max_pages.saturating_add(max_appended_pages(edit));
+            transaction_bytes = transaction_bytes.saturating_add(key + value.unwrap_or_default());
+            max_pages = max_pages.saturating_add(max_appended_pages([(key, value)]));
         })?;
         Ok(Self {
             payload,
             op_count,
             max_pages,
+            transaction_bytes,
         })
     }
 
@@ -394,8 +402,18 @@ pub(crate) fn prepare_batch(
         payload: encoded_ops,
         op_count,
         max_pages,
+        transaction_bytes,
     } = batch;
     // Preparation runs before assigning a journal position to this survivor.
+    let cost = WriteCost {
+        operations: op_count,
+        bytes: transaction_bytes,
+    } + ProjectionOrigin::WRITE_COST;
+    if !cost.fits(store.limits().write_limit()) {
+        return Err(Error::ResourceExhausted(
+            "TKV1 batch and projection cursor exceed Store write limits".into(),
+        ));
+    }
     let max_pages = max_pages.saturating_add(ProjectionOrigin::max_pages());
     if max_pages > REPLICATED_PAGE_LIMIT {
         return Err(Error::backend(AppendedPageBudgetExceeded {

@@ -88,7 +88,11 @@ impl ProjectionOrigin {
             .unwrap_or(false))
     }
 
-    pub(super) const ENCODED_BYTES: usize = KEY_LEN + POSITION_BYTES;
+    /// Logical Store cost of persisting this cursor alongside approved edits.
+    pub const WRITE_COST: crate::budget::WriteCost = crate::budget::WriteCost {
+        operations: 1,
+        bytes: KEY_LEN + POSITION_BYTES,
+    };
 }
 
 pub(super) type ProofIndex = [[Option<ProjectionOrigin>; SLOTS as usize]; 2];
