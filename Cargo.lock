@@ -3060,6 +3060,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "streaming",
  "table",
  "tempfile",
  "tokio",

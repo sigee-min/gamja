@@ -20,8 +20,27 @@ use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, Princi
 use model::{Error, Result, time::now_secs};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use transport::http_client::{
-    HttpClient, HttpClientConfig, HttpRequest, Method, SsrfSafeResolver, TlsMode,
+    HttpClient, HttpClientConfig, HttpClientError, HttpRequest, Method, SsrfSafeResolver, TlsMode,
 };
+
+/// The directory change is committed regardless of webhook delivery.
+#[must_use]
+pub struct Suspension {
+    pub user: UserRecord,
+    pub notification: SuspensionNotification,
+}
+
+/// Safe to report without disclosing the URL, payload, response body or transport diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspensionNotification {
+    NotConfigured,
+    SetupFailed,
+    Delivered,
+    Rejected(u16),
+    /// The receiver may already have processed the event.
+    TimedOut,
+    TransportFailed,
+}
 
 /// Maximum age (seconds) for a "recent" interactive session required for sensitive account actions
 /// such as initiating or confirming email address changes.
@@ -340,7 +359,7 @@ impl OidcIdp {
         tenant: &str,
         user_id: &str,
         webhook_url: Option<&str>,
-    ) -> Result<UserRecord> {
+    ) -> Result<Suspension> {
         let user = self
             .dir
             .set_user_status(tenant, user_id, UserStatus::Suspended)?;
@@ -351,31 +370,58 @@ impl OidcIdp {
             target: user_id,
             outcome: "ok",
         })?;
-        if let Some(url) = webhook_url {
-            contracts::ssrf::validate_external_url(url, self.allow_loopback_webhooks)?;
-            let client = HttpClient::new(HttpClientConfig {
-                https_only: !self.allow_loopback_webhooks,
-                tls: TlsMode::WebPki,
-                connect_timeout: Duration::from_secs(3),
-                request_timeout: Duration::from_secs(5),
-                max_response_bytes: 64 * 1024,
-                resolver: Some(Arc::new(SsrfSafeResolver::new(
-                    self.allow_loopback_webhooks,
-                ))),
-                ..HttpClientConfig::default()
-            })?;
-            let body = serde_json::to_vec(&serde_json::json!({
-                "event": "user.suspended",
-                "tenant": tenant,
-                "user_id": user_id,
-                "active": false,
-            }))
-            .map_err(Error::backend)?;
-            let req = HttpRequest::new(Method::POST, url.to_owned())
-                .header("content-type", "application/json")?
-                .body(body);
-            let _ = client.send(req).await;
-        }
-        Ok(user)
+        let notification = match webhook_url {
+            None => SuspensionNotification::NotConfigured,
+            Some(url) => {
+                let outcome = self
+                    .send_suspension(tenant, user_id, url)
+                    .await
+                    .unwrap_or(SuspensionNotification::SetupFailed);
+                // Logging must never turn a committed suspension into a retryable failure.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "idp:SuspendUser webhook={outcome:?}");
+                outcome
+            }
+        };
+        Ok(Suspension { user, notification })
+    }
+
+    async fn send_suspension(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        url: &str,
+    ) -> Result<SuspensionNotification> {
+        contracts::ssrf::validate_external_url(url, self.allow_loopback_webhooks)?;
+        let client = HttpClient::new(HttpClientConfig {
+            https_only: !self.allow_loopback_webhooks,
+            tls: TlsMode::WebPki,
+            connect_timeout: Duration::from_secs(3),
+            request_timeout: Duration::from_secs(5),
+            max_response_bytes: 64 * 1024,
+            resolver: Some(Arc::new(SsrfSafeResolver::new(
+                self.allow_loopback_webhooks,
+            ))),
+            ..HttpClientConfig::default()
+        })?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "event": "user.suspended",
+            "tenant": tenant,
+            "user_id": user_id,
+            "active": false,
+        }))
+        .map_err(Error::backend)?;
+        let req = HttpRequest::new(Method::POST, url.to_owned())
+            .header("content-type", "application/json")?
+            .body(body);
+        Ok(match client.send(req).await {
+            Ok(resp) if resp.status.is_success() => SuspensionNotification::Delivered,
+            Ok(resp) => SuspensionNotification::Rejected(resp.status.as_u16()),
+            Err(HttpClientError::Timeout) => SuspensionNotification::TimedOut,
+            Err(_) => SuspensionNotification::TransportFailed,
+        })
     }
 }
+
+#[cfg(test)]
+mod tests;

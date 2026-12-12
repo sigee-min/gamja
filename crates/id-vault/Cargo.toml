@@ -43,6 +43,7 @@ zeroize = { workspace = true, features = ["derive"] }
 auth = { path = "../auth", features = ["scim-admin"] }
 contracts = { path = "../contracts", features = ["test-support"] }
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
+streaming = { path = "../streaming" }
 table = { path = "../table" }
 tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }
