@@ -176,6 +176,10 @@ pub struct OAuthClientRecord {
 impl OAuthClientRecord {
     pub(super) const INTERACTIVE_DEFAULT: &str = "openid profile email";
 
+    pub(super) fn interactive_scope(&self, requested: Option<&str>) -> Result<String> {
+        self.granted_scope(requested, Self::INTERACTIVE_DEFAULT, None, None)
+    }
+
     /// Explicit requests are all-or-nothing. Only omitted defaults can be
     /// trimmed to the current registration and the subject's delegation.
     pub(super) fn granted_scope(

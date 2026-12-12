@@ -187,12 +187,7 @@ impl OidcIdp {
             client_id: req.client_id.clone(),
             user_id: req.user_id.clone(),
             redirect_uri: req.redirect_uri.clone(),
-            scope: client.granted_scope(
-                req.scope.as_deref(),
-                OAuthClientRecord::INTERACTIVE_DEFAULT,
-                None,
-                None,
-            )?,
+            scope: client.interactive_scope(req.scope.as_deref())?,
             code_challenge: req.code_challenge.clone(),
             nonce: req.nonce.clone(),
             session_tags: req.session_tags.clone(),
@@ -216,14 +211,8 @@ impl OidcIdp {
         client_id: &str,
         scope: Option<&str>,
     ) -> Result<DeviceAuthReply> {
-        device::start_device_authorization(
-            &self.store,
-            &self.dir,
-            &self.issuer,
-            tenant,
-            client_id,
-            scope,
-        )
+        let client = self.scope_client(tenant, client_id)?;
+        device::start_device_authorization(&self.store, &self.issuer, &client, scope)
     }
 
     pub(crate) fn approve_device_code(
@@ -306,13 +295,12 @@ impl OidcIdp {
         client_id: &str,
     ) -> Result<TokenResponse> {
         let grant = device::consume_device_code(&self.store, device_code, client_id)?;
+        let client = self.scope_client(&grant.tenant, client_id)?;
         self.mint_user_tokens(&MintUserReq {
             tenant: &grant.tenant,
             user_id: &grant.user_id,
             client_id,
-            scope: &self
-                .scope_client(&grant.tenant, client_id)?
-                .granted_scope(None, &grant.scope, None, None)?,
+            scope: &client.granted_scope(None, &grant.scope, None, None)?,
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,

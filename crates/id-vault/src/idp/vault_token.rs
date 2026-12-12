@@ -12,7 +12,7 @@ use crate::{
         },
         oauth::OidcIdp,
         password_guard::PasswordGuard,
-        types::{TokenResponse, UserRecord, UserStatus},
+        types::{OAuthClientRecord, TokenResponse, UserRecord, UserStatus},
     },
 };
 use auth::authz::pure_eval::mint_principal;
@@ -127,7 +127,7 @@ impl OidcIdp {
         iam: &IamBridge,
         subject_token: &str,
         role_name: &str,
-        scope: &str,
+        scope: Option<&str>,
     ) -> Result<TokenResponse> {
         if role_name.is_empty() {
             return Err(Error::InvalidArgument("missing role".into()));
@@ -147,8 +147,8 @@ impl OidcIdp {
                 .user_groups_and_tags(&claims.tenant, &user.user_id, user.principal_tags)?;
         let source = self.scope_client(&claims.tenant, &claims.aud)?;
         let scope = source.granted_scope(
-            Some(scope),
-            "",
+            scope,
+            OAuthClientRecord::INTERACTIVE_DEFAULT,
             Some(claims.scope.as_deref().unwrap_or_default()),
             None,
         )?;
@@ -244,28 +244,33 @@ impl OidcIdp {
         client_secret: &str,
         scope: &str,
     ) -> Result<TokenResponse> {
-        let client = self
-            .dir
-            .get_client(tenant, client_id)?
-            .filter(|c| c.enabled && c.confidential)
-            .ok_or(Error::Unauthorized)?;
-        let hash = client
-            .client_secret_hash
-            .as_deref()
-            .ok_or(Error::Unauthorized)?;
-        if !crate::idp::crypto_auth::verify_password(hash, client_secret) {
+        let hash = self.machine_secret_hash(tenant, client_id)?;
+        if !crate::idp::crypto_auth::verify_password(&hash, client_secret) {
             return Err(Error::Unauthorized);
         }
-        self.mint_client_credentials_token(tenant, client_id, &client, scope)
+        self.mint_client_credentials_token(tenant, client_id, &hash, scope)
     }
 
-    pub(crate) fn mint_client_credentials_token(
+    fn machine_secret_hash(&self, tenant: &str, client_id: &str) -> Result<String> {
+        self.dir
+            .get_client(tenant, client_id)?
+            .filter(|client| client.enabled && client.confidential)
+            .and_then(|client| client.client_secret_hash)
+            .ok_or(Error::Unauthorized)
+    }
+
+    pub(super) fn mint_client_credentials_token(
         &self,
         tenant: &str,
         client_id: &str,
-        client: &crate::idp::types::OAuthClientRecord,
+        verified_hash: &str,
         scope: &str,
     ) -> Result<TokenResponse> {
+        // Verification may outlive a policy update or credential rotation.
+        let client = self.scope_client(tenant, client_id)?;
+        if !client.confidential || client.client_secret_hash.as_deref() != Some(verified_hash) {
+            return Err(Error::Unauthorized);
+        }
         let scope = client.granted_scope(Some(scope), "", None, None)?;
         let claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
@@ -318,23 +323,15 @@ impl OidcIdp {
         scope: &str,
         source_ip: Option<IpAddr>,
     ) -> Result<TokenResponse> {
-        let client = self
-            .dir
-            .get_client(tenant, client_id)?
-            .filter(|c| c.enabled && c.confidential)
-            .ok_or(Error::Unauthorized)?;
-        let hash = client
-            .client_secret_hash
-            .clone()
-            .ok_or(Error::Unauthorized)?;
+        let hash = self.machine_secret_hash(tenant, client_id)?;
         let key = format!("client:{tenant}:{client_id}");
         if !guard
-            .verify_password(&key, source_ip, hash, client_secret.to_owned())
+            .verify_password(&key, source_ip, hash.clone(), client_secret.to_owned())
             .await?
         {
             return Err(Error::Unauthorized);
         }
-        self.mint_client_credentials_token(tenant, client_id, &client, scope)
+        self.mint_client_credentials_token(tenant, client_id, &hash, scope)
     }
 
     /// Suspend user and dispatch outbound SCIM/revocation webhook if configured.

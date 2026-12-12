@@ -1130,7 +1130,7 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         &svc.iam,
         &oidc_tok.access_token,
         "PlatformAdmin",
-        "openid",
+        Some("openid"),
     )?;
     let mut bhdr = HeaderMap::new();
     bhdr.insert(

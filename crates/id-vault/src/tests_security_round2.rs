@@ -210,7 +210,7 @@ mod round2_tests {
             issue_interactive_token(svc, "acme", "alice", "app-aud", override_tags).await?;
         assert!(
             svc.idp
-                .mint_vault_role_token(&svc.iam, &tok_override, "AudRole", "")
+                .mint_vault_role_token(&svc.iam, &tok_override, "AudRole", Some(""))
                 .is_err(),
             "caller session_tags must never override directory tags"
         );
@@ -221,7 +221,7 @@ mod round2_tests {
             issue_interactive_token(svc, "acme", "alice", "app-aud", extra_tags).await?;
         assert!(
             svc.idp
-                .mint_vault_role_token(&svc.iam, &tok_extra, "AudRole", "")
+                .mint_vault_role_token(&svc.iam, &tok_extra, "AudRole", Some(""))
                 .is_err(),
             "session_tags without sts:TagSession permission must be denied"
         );
@@ -232,7 +232,7 @@ mod round2_tests {
             issue_interactive_token(svc, "acme", "alice", "app-aud", BTreeMap::new()).await?;
         let vault_tok = svc
             .idp
-            .mint_vault_role_token(&svc.iam, &clean_tok, "AudRole", "")?
+            .mint_vault_role_token(&svc.iam, &clean_tok, "AudRole", Some(""))?
             .access_token;
         let put = svc
             .handle_raw(

@@ -128,23 +128,22 @@ fn invalid<T>(result: Result<T>) {
 async fn scope_fixture() -> Result<crate::tests::TestVaultHandle> {
     let h = replay_fixture().await?;
     h.svc.bootstrap_auto_unseal()?;
-    h.svc
-        .dir
-        .create_user(&crate::idp::directory::CreateUserReq {
-            tenant: "acme".into(),
-            user_id: "alice".into(),
-            email: "alice@example.org".into(),
-            password: None,
-            email_verified: true,
-            principal_tags: BTreeMap::new(),
-            transitive_tag_keys: vec![],
-        })?;
+    let dir = &h.svc.idp.dir;
+    dir.create_user(&crate::idp::directory::CreateUserReq {
+        tenant: "acme".into(),
+        user_id: "kim".into(),
+        email: "kim@acme.test".into(),
+        password: None,
+        email_verified: true,
+        principal_tags: BTreeMap::from([("team".into(), "polar".into())]),
+        transitive_tag_keys: vec![],
+    })?;
     Ok(h)
 }
 
 fn authorize(idp: &OidcIdp, scope: Option<&str>) -> Result<String> {
     let mut req = serde_json::json!({
-        "tenant":"acme","user_id":"alice","client_id":"client",
+        "tenant":"acme","user_id":"kim","client_id":"client",
         "redirect_uri":"https://example.org/cb",
         "code_challenge": URL_SAFE_NO_PAD.encode(Sha256::digest(b"verifier")),
         "code_challenge_method":"S256"
@@ -160,7 +159,7 @@ fn redeem(idp: &OidcIdp, code: &str) -> Result<TokenResponse> {
 }
 
 fn approve(idp: &OidcIdp, device: &DeviceAuthReply) -> Result<()> {
-    let review = device::preview(&idp.store, &device.user_code, "acme", "alice")?;
+    let review = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
     let tokens = redeem(idp, &authorize(idp, None)?)?;
     let session = idp.verify_interactive_session_token(&tokens.access_token, None)?;
     idp.approve_device_code(&review.confirmation, &session, true)
@@ -175,7 +174,11 @@ async fn code_device_and_machine_scopes_follow_registration() -> Result<()> {
         client.confidential = true;
         let client = idp.dir.upsert_client(client, Some("MachineSecret!123"))?;
         let device = |scope| idp.start_device_authorization("acme", "client", scope);
-        let machine = |scope| idp.mint_client_credentials_token("acme", "client", &client, scope);
+        let hash = client
+            .client_secret_hash
+            .as_deref()
+            .expect("machine credential");
+        let machine = |scope| idp.mint_client_credentials_token("acme", "client", hash, scope);
         for bad in ["email orbit:map", "openid"] {
             invalid(authorize(idp, Some(bad)));
             invalid(device(Some(bad)));
@@ -210,6 +213,35 @@ async fn code_device_and_machine_scopes_follow_registration() -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn machine_mint_rechecks_registration_after_verification() -> Result<()> {
+    let h = scope_fixture().await?;
+    let idp = &h.svc.idp;
+    let mut client = registration("client", &["openid", "email"]);
+    client.confidential = true;
+    let secret = "MachineSecret!123";
+    let mut current = idp.dir.upsert_client(client, Some(secret))?;
+    let hash = current
+        .client_secret_hash
+        .clone()
+        .expect("machine credential");
+    assert!(crate::idp::crypto_auth::verify_password(&hash, secret));
+    let mint = |scope| idp.mint_client_credentials_token("acme", "client", &hash, scope);
+
+    // Change the directory after verification, before the shared mint step.
+    current.allowed_scopes = vec!["openid".into()];
+    idp.dir.upsert_client(current.clone(), None)?;
+    invalid(mint("openid email"));
+    assert_scope(idp, &mint("openid")?, "openid")?;
+    current.enabled = false;
+    idp.dir.upsert_client(current.clone(), None)?;
+    assert!(matches!(mint("openid"), Err(Error::Unauthorized)));
+    current.enabled = true;
+    idp.dir.upsert_client(current, Some("RotatedSecret!456"))?;
+    assert!(matches!(mint("openid"), Err(Error::Unauthorized)));
     Ok(())
 }
 
@@ -313,34 +345,10 @@ async fn identity_fixture() -> Result<crate::tests::TestVaultHandle> {
 }
 
 async fn fixture_with_scopes(scopes: &[&str]) -> Result<crate::tests::TestVaultHandle> {
-    let h = replay_fixture().await?;
-    h.svc.bootstrap_auto_unseal()?;
-    let dir = &h.svc.idp.dir;
-    dir.create_user(&crate::idp::directory::CreateUserReq {
-        tenant: "acme".into(),
-        user_id: "kim".into(),
-        email: "kim@acme.test".into(),
-        password: None,
-        email_verified: true,
-        principal_tags: BTreeMap::from([("team".into(), "polar".into())]),
-        transitive_tag_keys: vec![],
-    })?;
-    dir.upsert_client(
-        crate::idp::OAuthClientRecord {
-            tenant: "acme".into(),
-            client_id: CLIENT.into(),
-            client_secret_hash: None,
-            redirect_uris: vec![CALLBACK.into()],
-            allowed_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
-            confidential: false,
-            principal_tags: BTreeMap::new(),
-            transitive_tag_keys: vec![],
-            revocation_webhook_url: None,
-            enabled: true,
-            created_at_ms: model::time::now_ms(),
-        },
-        None,
-    )?;
+    let h = scope_fixture().await?;
+    let mut client = registration(CLIENT, scopes);
+    client.redirect_uris = vec![CALLBACK.into()];
+    h.svc.idp.dir.upsert_client(client, None)?;
     Ok(h)
 }
 
@@ -462,7 +470,11 @@ async fn only_initial_openid_grants_include_identity() -> Result<()> {
     let jwt = tokens.id_token.as_deref().expect("nonce is optional");
     jwks::verify_id_token(&idp.store, &idp.issuer, jwt, "acme", CLIENT, None)?;
     let exchanged = idp.token_exchange(&tokens.access_token, CLIENT, Some("openid"))?;
-    let refreshed = idp.refresh_token(tokens.refresh_token.as_deref().expect("refresh"), CLIENT, None)?;
+    let refreshed = idp.refresh_token(
+        tokens.refresh_token.as_deref().expect("refresh"),
+        CLIENT,
+        None,
+    )?;
     for response in [plain, exchanged, refreshed] {
         idp.verify_access_token(&response.access_token)?;
         assert!(
@@ -479,8 +491,10 @@ async fn only_initial_openid_grants_include_identity() -> Result<()> {
 async fn device_assertions_require_openid() -> Result<()> {
     let h = identity_fixture().await?;
     let idp = &h.svc.idp;
-    let session =
-        idp.verify_interactive_session_token(&redeem_with_nonce(idp, "openid", None)?.access_token, None)?;
+    let session = idp.verify_interactive_session_token(
+        &redeem_with_nonce(idp, "openid", None)?.access_token,
+        None,
+    )?;
     for scope in ["openid", "lab.read"] {
         let device = idp.start_device_authorization("acme", CLIENT, Some(scope))?;
         assert!(matches!(
@@ -544,7 +558,8 @@ async fn device_approval_requires_session_auth_time() -> Result<()> {
     let h = identity_fixture().await?;
     let idp = &h.svc.idp;
     let device = idp.start_device_authorization("acme", CLIENT, Some("openid"))?;
-    let mut session = idp.verify_access_token(&redeem_with_nonce(idp, "openid", None)?.access_token)?;
+    let mut session =
+        idp.verify_access_token(&redeem_with_nonce(idp, "openid", None)?.access_token)?;
     session.auth_time = None;
     let headers = session_headers(idp, &session)?;
     let path = format!("{}?user_code={}", device::VERIFY_PATH, device.user_code);
@@ -571,7 +586,8 @@ async fn delayed_device_redemption_preserves_authentication_time() -> Result<()>
     let idp = &h.svc.idp;
     let device = idp.start_device_authorization("acme", CLIENT, Some("openid"))?;
     let authenticated_at = now_secs() - 300;
-    let mut session = idp.verify_access_token(&redeem_with_nonce(idp, "openid", None)?.access_token)?;
+    let mut session =
+        idp.verify_access_token(&redeem_with_nonce(idp, "openid", None)?.access_token)?;
     session.auth_time = Some(authenticated_at);
     let mut headers = session_headers(idp, &session)?;
     let path = format!("{}?user_code={}", device::VERIFY_PATH, device.user_code);
