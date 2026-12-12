@@ -197,3 +197,19 @@ The standard plan carries process deadlines in `phase_seconds` from `ci_policy.p
 Use one directory per successful attempt with the Actions jobs API response in `jobs.json`, downloaded JUnit files and optional `compiler.jsonl` containing the JSON from each compiler measurement line. Run `python3 tools/ci/evidence.py live baseline DIR...` and repeat with `live candidate` for matching change classes. Keep synthetic inputs in separate `replay` cohorts. Percentiles use nearest rank. Queue-free wall sums allocated job durations along the longest dependency path. Peak counts overlapping runner intervals. Host traffic includes fetches. Missing cache telemetry stays unknown.
 
 Main run 48982446750 (full scope, one live baseline sample) took 2,562 seconds queue-free at both p50 and p95. Six allocations peaked at two runners and consumed 48.30 runner-minutes. Lint (1,257s), archive build (885s), shard 1 (415s) and aggregation (5s) dominated. This full run cannot establish ordinary PR latency.
+
+#### Cache replay and limits of the sample
+
+The macOS loopback unit run used sccache 0.21.0 and three temporary Rust library targets. Each row is one observation. Transfer counts cover the fixture cache payloads. They exclude HTTP overhead. These figures measure the replay harness, separate from the full main baseline above.
+
+| Scenario | Hits / requests | Payload bytes | Seconds |
+| --- | ---: | ---: | ---: |
+| Cold | 0 / 3 | 14,819 | 0.477 |
+| Unchanged | 3 / 3 | 14,819 | 0.417 |
+| Leaf | 2 / 3 | 9,388 | 0.435 |
+| Shared | 0 / 3 | 13 | 0.472 |
+| Global flags | 0 / 3 | 13 | 0.500 |
+| Corrupt response | 0 / 3 | 31 | 0.493 |
+| Service outage | 0 / 3 | 13 | 0.475 |
+
+The read-only cases checked that the service received only lookup requests. Reproduce with `mise exec -- python -m unittest tools.ci.test_pipeline.CacheReplayTests` with the pinned compiler cache on PATH. A live candidate sample is still needed to assess remote transfer time, cache hit rate, and the ordinary PR wall and runner targets.
