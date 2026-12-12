@@ -112,15 +112,7 @@ pub(super) async fn handle_subscribe(conn: &mut ConnState, args: &[Bytes], is_pa
         conn.server.pubsub.subscribe(sub_id, args).await
     };
     conn.sync_subscriptions(sub_id).await;
-    match res {
-        Ok(frames) => {
-            for frame in &frames {
-                conn.push_frame(frame);
-            }
-        }
-        Err(err) => conn.push_frame(&err),
-    }
-    conn.release_idle_subscriber().await;
+    conn.queue_acks(res.unwrap_or_else(|err| vec![err]), false);
 }
 
 pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_pattern: bool) {
@@ -130,21 +122,18 @@ pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_
         } else {
             "unsubscribe"
         };
-        if args.is_empty() {
-            conn.push_frame(&RespValue::Push(vec![
-                RespValue::bulk(kind),
-                RespValue::Null,
-                RespValue::integer(0),
-            ]));
-        } else {
-            for target in args {
-                conn.push_frame(&RespValue::Push(vec![
+        let frames = (0..args.len().max(1))
+            .map(|i| {
+                RespValue::Push(vec![
                     RespValue::bulk(kind),
-                    RespValue::BulkString(target.clone()),
+                    args.get(i)
+                        .cloned()
+                        .map_or(RespValue::Null, RespValue::BulkString),
                     RespValue::integer(0),
-                ]));
-            }
-        }
+                ])
+            })
+            .collect();
+        conn.queue_acks(frames, false);
         return;
     };
 
@@ -156,7 +145,7 @@ pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_
     conn.sync_subscriptions(sub_id).await;
     // Messages queued before the unsubscribe precede its acknowledgements on the wire; the
     // session drains exactly those under output backpressure, then releases an idle handle.
-    conn.defer_behind_queued(res.unwrap_or_else(|err| vec![err]));
+    conn.queue_acks(res.unwrap_or_else(|err| vec![err]), true);
 }
 
 pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit: PlanePermit) {

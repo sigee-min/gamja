@@ -38,7 +38,7 @@ enum Wake {
 /// Replies held back until the `remaining` Pub/Sub frames queued before them are buffered.
 pub(super) struct PushBarrier {
     remaining: usize,
-    frames: Vec<RespValue>,
+    frames: VecDeque<RespValue>,
 }
 
 pub(super) struct ConnState {
@@ -104,6 +104,7 @@ impl ConnState {
         if self.preauth_denied.is_some() {
             return;
         }
+        debug_assert!(self.write_buf.len() < self.server.limits.max_output_buffer_bytes);
         let version = self.session.resp_version;
         if let Some(pre) = self.preauth.as_mut()
             && let Err(denied) = pre.reserve_write(&mut self.write_buf, encoded_len(value, version))
@@ -138,27 +139,34 @@ impl ConnState {
         }
     }
 
-    /// Hold `frames` until every Pub/Sub frame queued right now has been buffered, so
-    /// messages delivered before an unsubscribe precede its acknowledgements.
-    pub(super) fn defer_behind_queued(&mut self, frames: Vec<RespValue>) {
-        let remaining = self
-            .sub_handle
-            .as_ref()
-            .map_or(0, SubscriberHandle::queued_frames);
-        self.barrier = Some(PushBarrier { remaining, frames });
+    /// Subscribe replies precede new pushes. Unsubscribe replies follow exactly
+    /// the pushes already queued at the boundary. Neither may be interleaved.
+    pub(super) fn queue_acks(&mut self, frames: Vec<RespValue>, after_queued: bool) {
+        let remaining = if after_queued {
+            self.sub_handle
+                .as_ref()
+                .map_or(0, SubscriberHandle::queued_frames)
+        } else {
+            0
+        };
+        self.barrier = Some(PushBarrier {
+            remaining,
+            frames: frames.into(),
+        });
     }
 
-    /// Emit deferred replies once their boundary is reached, then release an idle handle.
     async fn settle_barrier(&mut self) {
-        if !self.barrier.as_ref().is_some_and(|b| b.remaining == 0) {
-            return;
+        while !self.output_full() {
+            let Some(barrier) = self.barrier.as_mut().filter(|b| b.remaining == 0) else {
+                return;
+            };
+            let Some(frame) = barrier.frames.pop_front() else {
+                self.barrier = None;
+                self.release_idle_subscriber().await;
+                return;
+            };
+            self.push_frame(&frame);
         }
-        if let Some(barrier) = self.barrier.take() {
-            for frame in &barrier.frames {
-                self.push_frame(frame);
-            }
-        }
-        self.release_idle_subscriber().await;
     }
 
     /// Refresh the subscription count from the broker. A registration the broker already
@@ -178,7 +186,7 @@ impl ConnState {
 
     /// Drop the subscriber registration once the last subscription is gone. An eviction
     /// that raced the release stays observable: the handle is kept and the session closes.
-    pub(super) async fn release_idle_subscriber(&mut self) {
+    async fn release_idle_subscriber(&mut self) {
         if self.sub_count != 0 || self.evicted() || self.barrier.is_some() {
             return;
         }

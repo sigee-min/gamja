@@ -260,6 +260,71 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
 }
 
 #[tokio::test]
+async fn large_ack_groups_resume_in_order_with_and_without_a_registration() {
+    let stack = LiveKvStoreStack::start_with(|cfg| cfg.idle_timeout_seconds = 1).await;
+    let token = tenant_token(&stack, "tenant-acks", &stack.pod_a).await;
+    let mut client = stack.connect_pod_a_tls().await;
+    assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+    let names: Vec<_> = (0..600).map(|i| format!("{i:0512}")).collect();
+    let mut command = vec!["UNSUBSCRIBE"];
+    command.extend(names.iter().map(String::as_str));
+    for registered in [false, true] {
+        if registered {
+            let mut publisher = stack.connect_pod_a_tls().await;
+            assert_eq!(publisher.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+            assert!(matches!(
+                client.cmd(&["SUBSCRIBE", &names[0]]).await,
+                RespValue::Array(_)
+            ));
+            assert_eq!(
+                publisher.cmd(&["PUBLISH", &names[0], "before"]).await,
+                RespValue::integer(1)
+            );
+        }
+        client
+            .write_pipeline(&[command.clone(), vec!["PING"]])
+            .await;
+        if registered {
+            assert_eq!(
+                client.read_frame().await,
+                Some(RespValue::Array(vec![
+                    RespValue::bulk("message"),
+                    RespValue::bulk(names[0].clone()),
+                    RespValue::bulk("before")
+                ]))
+            );
+        }
+        for name in &names {
+            assert_eq!(
+                client.read_frame().await,
+                Some(RespValue::Array(vec![
+                    RespValue::bulk("unsubscribe"),
+                    RespValue::bulk(name.clone()),
+                    RespValue::integer(0)
+                ]))
+            );
+        }
+        assert_eq!(client.read_frame().await, Some(RespValue::pong()));
+    }
+    // Duplicate subscriptions produce one ack per argument but only one membership.
+    assert!(matches!(
+        client.cmd(&["SUBSCRIBE", &names[0]]).await,
+        RespValue::Array(_)
+    ));
+    let mut duplicate = vec!["SUBSCRIBE"];
+    duplicate.extend(std::iter::repeat_n(names[0].as_str(), 600));
+    let broker = stack.pod_a.pubsub();
+    tokio::select! {
+        _ = async {
+            loop { client.write_cmd(&duplicate).await; }
+        } => unreachable!(),
+        () = wait_until("stalled ack writer released", async || broker.subscriber_count().await == 0) => {}
+    }
+    drop(client);
+    stack.shutdown().await;
+}
+
+#[tokio::test]
 async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
     let budget_bytes = 3 * PREAUTH_MIN_CONN_CHARGE;
     let stack = LiveKvStoreStack::start_with(|cfg| {
