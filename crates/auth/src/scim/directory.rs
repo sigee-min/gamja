@@ -2,6 +2,7 @@
 use super::types::ScimGroupRecord;
 use super::{
     http::validate_scim_id,
+    idp_store::TokenSlot,
     types::{ScimEnrichment, ScimTokenIssued, ScimTokenRecord, ScimUserRecord},
 };
 use crate::{Authority, identity::Identity};
@@ -15,6 +16,11 @@ pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> b
             || user.user_name == identity.subject
             || (identity.email.is_some() && user.email == identity.email))
 }
+
+// ScimConfig caps active credentials at 64. Each slot holds one generation, including
+// a pending revocation until its epoch is published. Never admit from a truncated view.
+const TOKEN_SLOTS: usize = 64;
+const TOKEN_WORKER: &str = "SCIM token worker failed";
 
 impl Authority {
     #[cfg(any(feature = "scim-admin", test))]
@@ -37,22 +43,43 @@ impl Authority {
         }
         let candidate = URL_SAFE_NO_PAD.encode(self.signature("scim-token", token.as_bytes()));
         let dir = self.scim_directory().await?;
-        if dir.verify_token_hash(&candidate) {
-            return Ok(());
-        }
-        Err(Error::Unauthorized)
+        let key = dir.token_key(&candidate).ok_or(Error::Unauthorized)?;
+        let store = Arc::clone(&self.idp_directory);
+        self.run_state_blocking(TOKEN_WORKER, move || {
+            let record = store.get_token(&key)?.ok_or(Error::Unauthorized)?;
+            if record.revoked || !model::crypto::ct_eq(record.hash.as_bytes(), candidate.as_bytes())
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        })
+        .await
     }
 
-    pub(super) async fn load_active_scim_token_hashes(&self) -> Result<Vec<String>> {
+    pub(super) async fn token_slots(&self) -> Result<Vec<TokenSlot>> {
         let store = Arc::clone(&self.idp_directory);
-        let tokens = tokio::task::spawn_blocking(move || store.list_tokens(64))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        Ok(tokens
-            .into_iter()
-            .filter(|t| !t.revoked)
-            .map(|t| t.hash)
-            .collect())
+        self.run_state_blocking(TOKEN_WORKER, move || {
+            let slots = store.list_tokens(TOKEN_SLOTS + 1)?;
+            if slots.len() > TOKEN_SLOTS {
+                return Err(Error::ResourceExhausted(
+                    "SCIM token directory exceeds bound".into(),
+                ));
+            }
+            Ok(slots)
+        })
+        .await
+    }
+
+    // A revoked row is itself durable pending work. Retry on the next admin mutation,
+    // including after restart. One revision-guarded batch retires at most 64 rows.
+    async fn publish_token_epoch(&self, slots: Vec<TokenSlot>) -> Result<()> {
+        self.bump_revocation_epoch_async().await?;
+        if slots.iter().any(|s| s.record.revoked) {
+            let store = Arc::clone(&self.idp_directory);
+            self.run_state_blocking(TOKEN_WORKER, move || store.retire_tokens(&slots))
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn load_all_scim_users(&self) -> Result<Vec<ScimUserRecord>> {
@@ -112,6 +139,17 @@ impl Authority {
         csrf: &str,
         name: &str,
     ) -> Result<ScimTokenIssued> {
+        self.issue_or_rotate_scim_token(cookie, csrf, name, None)
+            .await
+    }
+
+    pub(crate) async fn issue_or_rotate_scim_token(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        name: &str,
+        replace_id: Option<&str>,
+    ) -> Result<ScimTokenIssued> {
         let _permit = self.enter()?;
         self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
@@ -132,13 +170,38 @@ impl Authority {
             created_at,
             revoked: false,
         };
-        let max_tokens = self.with_external_auth(|ext| ext.scim.max_tokens);
+        let slots = self.token_slots().await?;
+        let active = || slots.iter().filter(|s| !s.record.revoked);
+        let (key, expected) = if let Some(old_id) = replace_id {
+            validate_scim_id(old_id)?;
+            let old = active()
+                .find(|s| s.record.id == old_id)
+                .ok_or(Error::NotFound)?;
+            (old.key.clone(), Some(old.rev.clone()))
+        } else {
+            // All issuers compete for the first free key. Existing random keys count
+            // against capacity and can only disappear or rotate in place.
+            let max = self.with_external_auth(|ext| ext.scim.max_tokens);
+            if active().count() as u64 >= max {
+                return Err(Error::ResourceExhausted(
+                    "authority record quota reached".into(),
+                ));
+            }
+            let key = (0..max)
+                .map(|i| format!("slot_{i}"))
+                .find(|key| !active().any(|s| s.key == *key))
+                .ok_or_else(|| Error::ResourceExhausted("no free SCIM token slot".into()))?;
+            (key, None)
+        };
+        // Publish before the irreversible swap. A failed epoch or CAS must never
+        // consume a slot or strand a replacement secret that the caller didn't receive.
+        self.publish_token_epoch(slots).await?;
         let store = Arc::clone(&self.idp_directory);
-        tokio::task::spawn_blocking(move || store.create_token(&record, max_tokens))
-            .await
-            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
+        self.run_state_blocking(TOKEN_WORKER, move || {
+            store.put_token(&key, &record, expected.as_deref())
+        })
+        .await?;
         self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
         Ok(ScimTokenIssued {
             id,
             name: name.to_owned(),
@@ -153,17 +216,26 @@ impl Authority {
         self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
         validate_scim_id(id)?;
-        let id_owned = id.to_owned();
-        let store = Arc::clone(&self.idp_directory);
-        tokio::task::spawn_blocking(move || {
-            let (mut record, rev) = store.get_token(&id_owned)?.ok_or(Error::NotFound)?;
-            record.revoked = true;
-            store.update_token(&record, rev.as_deref())
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
-        self.invalidate_scim_cache();
-        self.bump_revocation_epoch_async().await?;
+        let mut slots = self.token_slots().await?;
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| s.record.id == id && !s.record.revoked)
+        {
+            slot.record.revoked = true;
+            let store = Arc::clone(&self.idp_directory);
+            let key = slot.key.clone();
+            let record = slot.record.clone();
+            let rev = slot.rev.clone();
+            self.run_state_blocking(TOKEN_WORKER, move || {
+                store.put_token(&key, &record, Some(&rev))
+            })
+            .await?;
+            self.invalidate_scim_cache();
+            slots = self.token_slots().await?;
+        }
+        if slots.iter().any(|s| s.record.revoked) {
+            self.publish_token_epoch(slots).await?;
+        }
         Ok(())
     }
 

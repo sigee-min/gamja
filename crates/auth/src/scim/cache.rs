@@ -35,7 +35,7 @@ pub(crate) struct CachedScimDirectory {
     by_external_id: HashMap<String, usize>,
     by_user_name: HashMap<String, usize>,
     by_email: HashMap<String, usize>,
-    active_token_hashes: Vec<String>,
+    token_keys: Vec<(String, String)>,
 }
 
 impl fmt::Debug for CachedScimDirectory {
@@ -44,7 +44,7 @@ impl fmt::Debug for CachedScimDirectory {
             .field("epoch", &self.epoch)
             .field("loaded_at", &self.loaded_at)
             .field("users", &self.users.len())
-            .field("active_tokens", &self.active_token_hashes.len())
+            .field("active_tokens", &self.token_keys.len())
             .finish()
     }
 }
@@ -53,7 +53,7 @@ impl CachedScimDirectory {
     pub(crate) fn build(
         epoch: u64,
         users: Vec<ScimUserRecord>,
-        active_token_hashes: Vec<String>,
+        token_keys: Vec<(String, String)>,
     ) -> Self {
         let len = users.len();
         let mut arc_users = Vec::with_capacity(len);
@@ -79,7 +79,7 @@ impl CachedScimDirectory {
             by_external_id,
             by_user_name,
             by_email,
-            active_token_hashes,
+            token_keys,
         }
     }
 
@@ -136,13 +136,13 @@ impl CachedScimDirectory {
         }
     }
 
-    /// Constant-time membership check across all non-revoked SCIM bearer token hashes.
+    /// Only a locator. Authorization requires a consistent read of the current slot.
     #[cfg(any(feature = "scim-admin", test))]
-    pub(crate) fn verify_token_hash(&self, candidate_hash: &str) -> bool {
-        let mut matched = false;
-        for hash in &self.active_token_hashes {
+    pub(super) fn token_key(&self, candidate_hash: &str) -> Option<String> {
+        let mut matched = None;
+        for (hash, key) in &self.token_keys {
             if model::crypto::ct_eq(hash.as_bytes(), candidate_hash.as_bytes()) {
-                matched = true;
+                matched = Some(key.clone());
             }
         }
         matched
@@ -258,12 +258,18 @@ impl Authority {
         let expected_epoch = current_epoch;
 
         let users = self.load_all_scim_users().await?;
-        let active_token_hashes = self.load_active_scim_token_hashes().await?;
+        let token_keys = self
+            .token_slots()
+            .await?
+            .into_iter()
+            .filter(|s| !s.record.revoked)
+            .map(|s| (s.record.hash, s.key))
+            .collect();
 
         let snapshot = Arc::new(CachedScimDirectory::build(
             expected_epoch,
             users,
-            active_token_hashes,
+            token_keys,
         ));
         self.scim_cache.store_if_current(
             Arc::clone(&snapshot),
@@ -307,6 +313,9 @@ mod tests {
         scim_load_calls: AtomicUsize,
         group_list_calls: AtomicUsize,
         reject_group_queries: AtomicBool,
+        reject_epoch: AtomicBool,
+        reject_token: AtomicBool,
+        token_barrier: RwLock<Option<Arc<std::sync::Barrier>>>,
     }
 
     impl CountingStore {
@@ -339,6 +348,14 @@ mod tests {
 
     impl TablePort for CountingStore {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            if matches!(req.item.get("pk"),Some(AttributeValue::S(pk)) if pk == "SCIM_TOKEN") {
+                if self.reject_token.load(Ordering::Acquire) {
+                    return Err(model::Error::ResourceExhausted("write unavailable".into()));
+                }
+                if let Some(barrier) = self.token_barrier.read().as_ref() {
+                    barrier.wait();
+                }
+            }
             self.inner.put_item(req)
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -381,6 +398,10 @@ mod tests {
             self.inner.batch_write(req)
         }
         fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            if self.reject_epoch.load(Ordering::Acquire) && req.items.iter().any(|action| matches!(action,
+                contracts::table::TransactWriteAction::Put { item, .. } if matches!(item.get("full_key"),Some(AttributeValue::S(key)) if key == crate::AUTH_REVOCATION_EPOCH_KEY))) {
+                return Err(model::Error::ResourceExhausted("epoch unavailable".into()));
+            }
             self.inner.transact_write(req)
         }
         fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
@@ -422,12 +443,17 @@ mod tests {
     }
 
     async fn build_authority(store: PlatformTableClient) -> Arc<Authority> {
+        with_limit(store, ScimConfig::new().max_tokens).await
+    }
+
+    async fn with_limit(store: PlatformTableClient, max_tokens: u64) -> Arc<Authority> {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
         cfg.network.allow_insecure_loopback = true;
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         cfg.providers.scim = ScimConfig {
             enabled: true,
+            max_tokens,
             static_bearer_token: None,
             ..ScimConfig::new()
         };
@@ -467,6 +493,164 @@ mod tests {
             email: email.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn rotation_at_capacity_is_atomic_and_survives_restart() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let client = PlatformTableClient::from_unified(store.clone());
+        let auth = with_limit(client.clone(), 1).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let (cookie, csrf) = (&admin.cookie, &admin.csrf_token);
+        let mut current = auth.issue_scim_token(cookie, csrf, "Juniper/東京").await?;
+        let mut retired = Vec::new();
+        for i in 0..4 {
+            let header = format!("Bearer {}", current.token);
+            assert!(matches!(
+                auth.issue_scim_token(cookie, csrf, "overflow").await,
+                Err(model::Error::ResourceExhausted(_))
+            ));
+            store.reject_token.store(true, Ordering::Release);
+            assert!(matches!(
+                auth.issue_or_rotate_scim_token(cookie, csrf, "attempt", Some(&current.id))
+                    .await,
+                Err(model::Error::ResourceExhausted(_))
+            ));
+            store.reject_token.store(false, Ordering::Release);
+            auth.verify_scim_bearer(Some(&header)).await?;
+            assert_eq!(auth.token_slots().await?.len(), 1);
+            let old_id = current.id;
+            if i % 2 == 0 {
+                auth.revoke_scim_token(cookie, csrf, &old_id).await?;
+                assert!(auth.token_slots().await?.is_empty());
+                current = auth.issue_scim_token(cookie, csrf, "renewed").await?;
+            } else {
+                current = auth
+                    .issue_or_rotate_scim_token(cookie, csrf, "replacement", Some(&old_id))
+                    .await?;
+            }
+            auth.revoke_scim_token(cookie, csrf, &old_id).await?;
+            assert!(matches!(
+                auth.verify_scim_bearer(Some(&header)).await,
+                Err(model::Error::Unauthorized)
+            ));
+            retired.push(header);
+        }
+        drop(auth);
+        let fresh = with_limit(client, 1).await;
+        fresh
+            .verify_scim_bearer(Some(&format!("Bearer {}", current.token)))
+            .await?;
+        for header in retired {
+            assert!(matches!(
+                fresh.verify_scim_bearer(Some(&header)).await,
+                Err(model::Error::Unauthorized)
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_admission_and_rotation_have_one_winner() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let auth = with_limit(PlatformTableClient::from_unified(store.clone()), 1).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let mut previous: Option<crate::scim::ScimTokenIssued> = None;
+        for _ in 0..2 {
+            let old_id = previous.as_ref().map(|t| t.id.as_str());
+            let issue = |name| {
+                auth.issue_or_rotate_scim_token(&admin.cookie, &admin.csrf_token, name, old_id)
+            };
+            *store.token_barrier.write() = Some(Arc::new(std::sync::Barrier::new(2)));
+            let pair = tokio::join!(issue("first"), issue("second"));
+            *store.token_barrier.write() = None;
+            let winner = match pair {
+                (Ok(t), Err(model::Error::Conflict(_)))
+                | (Err(model::Error::Conflict(_)), Ok(t)) => t,
+                _ => panic!("exactly one writer must win the conditional put"),
+            };
+            assert_eq!(auth.token_slots().await?.len(), 1);
+            auth.verify_scim_bearer(Some(&format!("Bearer {}", winner.token)))
+                .await?;
+            if let Some(old) = previous {
+                assert!(matches!(
+                    auth.verify_scim_bearer(Some(&format!("Bearer {}", old.token)))
+                        .await,
+                    Err(model::Error::Unauthorized)
+                ));
+            }
+            previous = Some(winner);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_epoch_rejects_stale_positive_and_retries_legacy_cleanup() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let client = PlatformTableClient::from_unified(store.clone());
+        let auth = with_limit(client.clone(), 1).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let token = auth
+            .issue_scim_token(&admin.cookie, &admin.csrf_token, "source")
+            .await?;
+        let mut legacy = auth.token_slots().await?.pop().unwrap().record;
+        legacy.id = "tok_legacy".into();
+        legacy.revoked = true;
+        auth.idp_directory.put_token(&legacy.id, &legacy, None)?;
+        let peer = with_limit(client.clone(), 1).await;
+        let header = format!("Bearer {}", token.token);
+        peer.verify_scim_bearer(Some(&header)).await?;
+        store.reject_epoch.store(true, Ordering::Release);
+        assert!(
+            auth.issue_or_rotate_scim_token(
+                &admin.cookie,
+                &admin.csrf_token,
+                "unpublished",
+                Some(&token.id)
+            )
+            .await
+            .is_err()
+        );
+        peer.verify_scim_bearer(Some(&header)).await?;
+        assert!(
+            auth.revoke_scim_token(&admin.cookie, &admin.csrf_token, &token.id)
+                .await
+                .is_err()
+        );
+        assert!(!peer.sync_revocation_epoch()?);
+        store.reset_counts();
+        assert!(matches!(
+            peer.verify_scim_bearer(Some(&header)).await,
+            Err(model::Error::Unauthorized)
+        ));
+        assert_eq!(store.scim_load_count(), 1);
+        assert_eq!(store.scim_list_count(), 0);
+        assert!(
+            auth.issue_scim_token(&admin.cookie, &admin.csrf_token, "blocked")
+                .await
+                .is_err()
+        );
+        let pending = auth.token_slots().await?;
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|s| s.record.revoked));
+        drop(auth);
+        store.reject_epoch.store(false, Ordering::Release);
+        let fresh = with_limit(client, 1).await;
+        let admin = fresh.create_session(Principal::LocalAdmin).await?;
+        let next = fresh
+            .issue_scim_token(&admin.cookie, &admin.csrf_token, "restored")
+            .await?;
+        let slots = fresh.token_slots().await?;
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].record.id, next.id);
+        assert!(matches!(
+            peer.verify_scim_bearer(Some(&header)).await,
+            Err(model::Error::Unauthorized)
+        ));
+        assert!(peer.sync_revocation_epoch()?);
+        peer.verify_scim_bearer(Some(&format!("Bearer {}", next.token)))
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -535,7 +719,7 @@ mod tests {
         assert!(gateway.sync_revocation_epoch()?);
         assert!(!gateway.sync_revocation_epoch()?);
 
-        // 1. Prove 50 consecutive scim_enrichment() + 50 verify_scim_bearer() calls issue ONE load total.
+        // 1. Prove 50 consecutive scim_enrichment() + 50 verify_scim_bearer() calls issue one snapshot refresh.
         store.reset_counts();
         for i in 0..50usize {
             let id = match i % 3 {
@@ -557,12 +741,12 @@ mod tests {
             .await?
             .unwrap();
         assert!(!bob_enriched.active);
-        // One load queries users via gsi_kind and tokens via PK, never groups or point reads.
+        // One load queries users via gsi_kind and tokens via PK, with one consistent read per bearer.
         assert_eq!(store.scim_list_count(), 2);
         assert_eq!(store.group_list_count(), 0);
-        assert_eq!(store.scim_load_count(), 0);
+        assert_eq!(store.scim_load_count(), 50);
 
-        // Warm gateway cache once and verify zero RPCs on subsequent hits.
+        // Warm gateway cache once and verify one read per bearer.
         store.reset_counts();
         for _ in 0..10 {
             let enriched = gateway
@@ -575,7 +759,7 @@ mod tests {
         }
         assert_eq!(store.scim_list_count(), 2);
         assert_eq!(store.group_list_count(), 0);
-        assert_eq!(store.scim_load_count(), 0);
+        assert_eq!(store.scim_load_count(), 10);
 
         // 2. Group update on console immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
         let (status, _) = scim_call(
@@ -729,7 +913,7 @@ mod tests {
             auth.verify_scim_bearer(Some(&bearer)).await?;
             assert_eq!(store.scim_list_count(), 0);
             assert_eq!(store.group_list_count(), 0);
-            assert_eq!(store.scim_load_count(), 0);
+            assert_eq!(store.scim_load_count(), 1);
         }
 
         // The provisioning endpoint still queries the canonical group directory and
@@ -796,10 +980,10 @@ mod tests {
         for task in tasks {
             task.await.unwrap()?;
         }
-        // All 16 concurrent callers share one two-query refresh.
+        // All callers share one refresh. Eight bearers also check durable membership.
         assert_eq!(store.scim_list_count(), 2);
         assert_eq!(store.group_list_count(), 0);
-        assert_eq!(store.scim_load_count(), 0);
+        assert_eq!(store.scim_load_count(), 8);
         Ok(())
     }
 
@@ -829,7 +1013,8 @@ mod tests {
             revocation_gen: 0,
             updated_at: 1,
         };
-        let dir = CachedScimDirectory::build(7, vec![u1, u2], vec!["hash-a".into()]);
+        let dir =
+            CachedScimDirectory::build(7, vec![u1, u2], vec![("hash-a".into(), "slot".into())]);
         // external_id takes precedence over user_name.
         let by_ext = dir.enrichment(&identity_for("sub-ext", None)).unwrap();
         assert_eq!(by_ext.user_id, "usr_1");
@@ -855,8 +1040,8 @@ mod tests {
                 .is_none()
         );
         // Active token hash verification + Debug redaction.
-        assert!(dir.verify_token_hash("hash-a"));
-        assert!(!dir.verify_token_hash("hash-b"));
+        assert_eq!(dir.token_key("hash-a").as_deref(), Some("slot"));
+        assert!(dir.token_key("hash-b").is_none());
         assert!(!format!("{dir:?}").contains("hash-a"));
 
         // Deterministic TTL and epoch checks without sleeping.
