@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shutil
+import release
 import subprocess
 from components import (
     COMPONENTS_MANIFEST,
@@ -11,7 +10,6 @@ from components import (
     MANIFEST,
     ROOT,
     parse_yaml_file,
-    run,
 )
 
 
@@ -130,20 +128,9 @@ def check_release_workflow():
     if not resolve_step:
         raise SystemExit(f"{release_path}: prepare job missing step id 'resolve'")
     resolve_run = resolve_step.get("run") or ""
-    if "tools/deploy/components.json" not in resolve_run or "components=" not in resolve_run:
-        raise SystemExit(f"{release_path}: prepare resolve step must derive components output from tools/deploy/components.json")
-
-    jq_match = re.search(r"jq\s+-c\s+'([^']+)'\s+tools/deploy/components\.json", resolve_run)
-    if not jq_match:
-        raise SystemExit(f"{release_path}: prepare resolve step must extract components via `jq -c '...' tools/deploy/components.json`")
-    if shutil.which("jq"):
-        jq_out = run(["jq", "-c", jq_match.group(1), str(COMPONENTS_MANIFEST)])
-        actual_components = json.loads(jq_out)
-        if actual_components != expected_components:
-            raise SystemExit(
-                f"{release_path}: prepare jq output disagrees with tools/deploy/components.json: "
-                f"got {actual_components}, expected {expected_components}"
-            )
+    prepared = release.prepare(dict(EVENT_NAME="push", REF_TYPE="tag", REF_NAME="v1.2.3", REPO_OWNER="fixture"))
+    if resolve_run != "python3 tools/ci/release.py prepare" or json.loads(prepared["components"]) != expected_components:
+        raise SystemExit(f"{release_path}: release matrix disagrees with component manifest")
 
     # 2. build-images must use the dynamic matrix from prepare (no hand-written component list) and matrix.component.{id,image,dockerfile}.
     build_job = jobs.get("build-images") or {}
@@ -182,7 +169,7 @@ def check_release_workflow():
     # 3. merge-manifests must iterate over needs.prepare.outputs.components (no hand-written list or gamja-${comp}).
     merge_job = jobs.get("merge-manifests") or {}
     merge_step = next(
-        (s for s in (merge_job.get("steps") or []) if "imagetools create" in str(s.get("run") or "")),
+        (s for s in (merge_job.get("steps") or []) if s.get("run") == "python3 tools/ci/release.py merge"),
         None,
     )
     if not merge_step:
@@ -193,14 +180,6 @@ def check_release_workflow():
             f"{release_path}: merge-manifests must pass COMPONENTS_JSON=${{{{ needs.prepare.outputs.components }}}}, "
             f"got {merge_env.get('COMPONENTS_JSON')!r}"
         )
-    merge_run = str(merge_step.get("run") or "")
-    if "components=(" in merge_run:
-        raise SystemExit(f"{release_path}: merge-manifests must not contain a hand-written components=() array")
-    if "gamja-${comp}" in merge_run or "gamja-${{ " in merge_run:
-        raise SystemExit(f"{release_path}: merge-manifests must use image names from COMPONENTS_JSON, not gamja-${{comp}}")
-    if 'image="ghcr.io/${OWNER}/${image_name}"' not in merge_run or "[.id, .image]" not in merge_run:
-        raise SystemExit(f"{release_path}: merge-manifests must iterate (.id, .image) from COMPONENTS_JSON")
-
     # 4. Chart packaging must receive the same registry owner and SemVer as the manifest job.
     charts_job = jobs.get("publish-charts") or {}
     pkg_step = next(

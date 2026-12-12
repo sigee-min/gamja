@@ -157,7 +157,7 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
             )
 
     lint = job_blocks(ci_yml_text).get("lint", "")
-    fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if "tools/ci/lint.py" in step]
+    fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if step.rstrip().endswith("run: python3 tools/ci/lint.py")]
     if fanouts:
         m = re.search(r"^\s+GAMJA_SMOKE_CARGO_HOME:\s*(.+?)\s*$", fanouts[0], re.MULTILINE)
         if not m:
@@ -190,9 +190,8 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     )
     tiers.budgets(nextest_toml)
     nightly = (repo_root / ".github/workflows/nightly.yml").read_text()
-    steps = ["python3 tools/ci/tiers.py discover", "--profile heavy --run-ignored only", "python3 tools/ci/tiers.py executed"]
-    if not (0 < nightly.find(steps[0]) < nightly.find(steps[1]) < nightly.find(steps[2])):
-        errors.append("nightly must prove heavy discovery and execution")
+    if not (0 < nightly.find("pipeline.py plan --nightly") < nightly.find("tools/ci/nightly.py")):
+        errors.append("Nightly must execute the scheduled plan")
     errors.extend(validate_archive_config(nextest_toml))
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     smoke_edge = (repo_root / "tools/ci/smoke_edge.sh").read_text(encoding="utf-8")

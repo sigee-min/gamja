@@ -108,9 +108,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.set_defaults(func=cmd_check_workflow)
 
     scope = sub.add_parser("ci-scope", help="Emit the execution plan and job outputs")
-    source = scope.add_mutually_exclusive_group(required=True)
-    source.add_argument("--base")
-    source.add_argument("--full", action="store_true")
     scope.set_defaults(func=emit)
 
     sub.add_parser("install-mold", help="Verify the pinned mold archive before installing it").set_defaults(
@@ -120,6 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl = sub.add_parser("plan", help="Print the LPT plan for the test jobs")
     p_pl.add_argument("--job", type=int, choices=range(1, TEST_JOBS + 1), default=None)
     p_pl.add_argument("--base")
+    p_pl.add_argument("--nightly", action="store_true")
     p_pl.add_argument("--github-output", action="store_true")
     p_pl.add_argument("--timings", default=str(TIMINGS_PATH))
     p_pl.add_argument("--plan-file", default=None, help=f"the shard plan the build shipped ({PLAN_FILE})")

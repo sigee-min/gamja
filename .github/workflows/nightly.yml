@@ -15,6 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CI_BASE_SHA: ${{ github.sha }}
+  CI_HEAD_SHA: ${{ github.sha }}
 
 jobs:
   heavy-nightly:
@@ -25,18 +27,10 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Free preinstalled runner disk space (conditional)
-        run: |
-          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
-          if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
-            sudo rm -rf /usr/local/lib/android
-          else
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (>= 16 GiB); skipping disk cleanup"
-          fi
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free preinstalled runner disk space (conditional)
+        run: python3 tools/ci/actions.py disk
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -75,18 +69,8 @@ jobs:
       - name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
-      - name: Run heavy soak & throughput stress suite
-        run: |
-          python3 tools/ci/tiers.py discover
-          rm -rf "$RUNNER_TEMP/gamja-heavy" && mkdir -p "$RUNNER_TEMP/gamja-heavy"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy" \
-            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only
-          python3 tools/ci/tiers.py executed
-          rm -rf "$RUNNER_TEMP/gamja-heavy"
+      - name: Plan scheduled workspace coverage
+        run: python3 tools/ci/pipeline.py plan --nightly > "$RUNNER_TEMP/nightly.json"
 
-      - name: Run real-disk durability soak suite
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-heavy-durability" && mkdir -p "$RUNNER_TEMP/gamja-heavy-durability"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy-durability" \
-            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability
-          rm -rf "$RUNNER_TEMP/gamja-heavy-durability"
+      - name: Run and verify scheduled coverage
+        run: python3 tools/ci/nightly.py "$RUNNER_TEMP/nightly.json"

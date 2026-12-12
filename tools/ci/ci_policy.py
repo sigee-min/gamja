@@ -12,6 +12,15 @@ TIMINGS_PATH = REPO_ROOT / "tools" / "ci" / "timings.json"
 # Upper bound including skipped checks and the expanded build plan.
 TEST_JOBS = 2
 PR_JOB_CAP = 6
+# Process ceilings in seconds. Individual nextest cases retain their shorter profile limits.
+PHASE_SECONDS = {
+    "build": 1800, "archive": 300, "deploy": 180, "metrics": 180, "discovery": 120,
+    "suite": 1200, "fetch": 300, "clippy": 1800, "console": 1800, "smoke": 1800,
+    "dag": 300, "workspace-hack": 60, "workflow": 60, "pipeline-tests": 60,
+    "affected-tests": 60, "filters": 60, "audit": 120, "deny": 300, "format": 120,
+    "web-install": 180, "web-build": 300, "web-test": 300, "web-types": 180,
+    "web-audit": 120, "sticky": 30, "dist": 30,
+}
 TEST_MATRIX = "job: ${{ fromJSON(needs.build.outputs.active_jobs) }}"
 MAX_SPREAD = 0.15
 CPU_TARGET_PCT = 85.0
@@ -95,8 +104,8 @@ MOLD_CACHE_PATH = "${{ runner.temp }}/" + MOLD_ARCHIVE
 MOLD_CACHE_KEY = f"mold-archive-v{MOLD_VERSION}-{MOLD_SHA256}-" + "${{ runner.os }}-${{ runner.arch }}"
 MOLD_INSTALL_STEP = "python3 tools/ci/pipeline.py install-mold"
 # Lint scope (#976): `pipeline.py ci-scope` picks the clippy crate set and the console audit gate.
-SCOPE_PR = 'python3 tools/ci/pipeline.py ci-scope --base "$CI_BASE_SHA"'
-SCOPE_FULL = "python3 tools/ci/pipeline.py ci-scope --full"
+SCOPE_COMMAND = "python3 tools/ci/pipeline.py ci-scope"
+
 FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=mold"', "CARGO_INCREMENTAL": '"0"'}
 FINGERPRINT_VAR_RE = re.compile(
     r"\b(RUSTFLAGS|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTUP_TOOLCHAIN"

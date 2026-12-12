@@ -25,8 +25,7 @@ from ci_policy import (
     REPORT_ARTIFACT,
     REPORT_ARTIFACT_YML,
     REPORT_RETENTION_DAYS,
-    SCOPE_FULL,
-    SCOPE_PR,
+    SCOPE_COMMAND,
     TEST_JOBS,
     TEST_MATRIX,
     shard_artifact_name,
@@ -203,14 +202,11 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
     if re.search(r"\blld\b", ci_yml_text):
         errors.append("ci.yml must use mold, never lld")
     lint = blocks.get("lint", "")
-    mode = "SCCACHE_GHA_RW_MODE: process.env.CI_CACHE_WRITE === 'true' ? 'READ_WRITE' : 'READ_ONLY'"
-    if (ci_yml_text.count(mode) != 1 or ci_yml_text.count("SCCACHE_GHA_RW_MODE") != 1
-            or ci_yml_text.count("SCCACHE_GHA_ENABLED") != 1 or "ACTIONS_CACHE_SERVICE_V2: 'true'" not in lint
+    if ("script: await require('./tools/ci/compiler_cache.cjs')(core)" not in lint
             or "with: &compiler-cache" not in lint or "with: *compiler-cache" not in blocks.get("build", "")):
         errors.append("ci.yml must use the shared read-only off-main compiler cache")
-    for credential in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RESULTS_URL"):
-        if ci_yml_text.count(credential) != 3 or lint.count(credential) != 3:
-            errors.append("runtime credentials must stay in the cache startup step")
+    if any(key in ci_yml_text for key in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RESULTS_URL", "SCCACHE_GHA_")):
+        errors.append("runtime credentials must stay in the cache startup adapter")
     for job_id in COMPILE_JOBS:
         block = blocks.get(job_id, "")
         steps = [step for _, step in workflow_steps(block)]
@@ -256,6 +252,14 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
 
 def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     errors: list[str] = validate_compiler_cache(ci_yml_text)
+    permissions = re.findall(r"(?m)^ *permissions:.*\n(?: +[a-z-]+: (?:read|write|none)\n)*", ci_yml_text)
+    if permissions != ["permissions:\n  contents: read\n",
+                       "    permissions:\n      contents: read\n      pull-requests: write\n"]:
+        errors.append("unexpected CI token permissions")
+    if ("    types: [opened, reopened, synchronize]" not in ci_yml_text
+            or any(key in ci_yml_text for key in ("pull_request_target", "ready_for_review", "ready-for-review",
+                                                 "requestReviewers", "repository_dispatch"))):
+        errors.append("review signals must stay with the external router")
     blocks = job_blocks(ci_yml_text)
     counts = expanded_job_counts(ci_yml_text)
     line_owner = _block_lines(blocks, ci_yml_text)
@@ -294,6 +298,9 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml `build` must consume the shared affected scope output")
 
     test = blocks.get("test", "")
+    if ("      pull-requests: write" not in test or "github.event.pull_request.head.repo.full_name == github.repository" not in test
+            or "script: await require('./tools/ci/sticky_comment.cjs')(github, context)" not in test):
+        errors.append("only the same-repository metrics comment may request PR write access")
     if re.search(r"^    name:", test, re.MULTILINE):
         errors.append(f"ci.yml `test` must stay unnamed so its checks read `test (1)`..`test ({TEST_JOBS})`")
     if f"        {TEST_MATRIX}" not in test.splitlines():
@@ -351,32 +358,31 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     if ("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n"
             "  cancel-in-progress: true") not in ci_yml_text:
         errors.append("ci.yml must cancel superseded PR and main heads")
-    if "git/ref/heads/main" not in ci_yml_text or '"$head" == "$GITHUB_SHA"' not in ci_yml_text:
+    if "run: python3 tools/ci/actions.py main-head" not in ci_yml_text:
         errors.append("ci.yml must verify the current main head before cache publication")
-    if "needs.lint.outputs.packed == 'false'" not in build or "local_test: ${{ steps.local-test.outcome }}" not in ci_yml_text:
+    if ("needs.lint.outputs.packed == 'false'" not in build
+            or "local_test: ${{ steps.local-test.outcome }}" not in ci_yml_text
+            or "run: python3 tools/ci/actions.py packed" not in ci_yml_text):
         errors.append("packed tests must reach the required result")
     for job in ("web", "build"):
         if f"    needs: [lint]\n    if: needs.lint.outputs.{job} == 'true'" not in blocks.get(job, ""):
             errors.append(f"ci.yml must gate {job} at job level on lint scope")
     lint = blocks.get("lint", "")
     for needle in (
-        SCOPE_PR,
-        SCOPE_FULL,
+        SCOPE_COMMAND,
         "plan: ${{ steps.scope.outputs.plan }}",
         "lint: ${{ steps.scope.outputs.lint }}",
     ):
         if needle not in lint:
             errors.append(f"ci.yml `lint` must produce shared scope: `{needle}`")
     web = blocks.get("web", "")
-    if "bash tools/ci/console_binary_audit.sh --dist crates/dashboard/ui" not in web:
-        errors.append("ci.yml `web` must run `bash tools/ci/console_binary_audit.sh --dist crates/dashboard/ui`")
-    if ci_yml_text.count("tools/ci/pipeline.py ci-scope") != 2 or "git diff" in build or "git diff" in test:
+    if "python3 tools/ci/web.py check" not in web:
+        errors.append("ci.yml `web` must run `python3 tools/ci/web.py check`")
+    if ci_yml_text.count("tools/ci/pipeline.py ci-scope") != 1 or "git diff" in build or "git diff" in test:
         errors.append("ci.yml must compute affected scope once, in lint")
-    fmt = "cargo fmt --all --check"
-    if 'cargo fmt "${packages[@]}" --check' not in lint:
-        errors.append("lint must format selected packages")
-    adapter = "run: python3 tools/ci/lint.py"
-    if not (0 <= lint.find(SCOPE_FULL) < lint.find(fmt) < lint.find(adapter)):
+    fmt = "run: python3 tools/ci/lint.py format"
+    adapter = "run: python3 tools/ci/lint.py\n"
+    if not (0 <= lint.find(SCOPE_COMMAND) < lint.find(fmt) < lint.find(adapter)):
         errors.append("ci.yml lint must format active changes before the fan-out")
     steps = [step for _, step in workflow_steps(lint) if adapter in step]
     if (len(steps) != 1 or "continue-on-error:" in steps[0]

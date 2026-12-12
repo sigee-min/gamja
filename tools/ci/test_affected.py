@@ -1017,8 +1017,8 @@ class PlanGoldenTest(unittest.TestCase):
     def test_nightly_and_global(self):
         nightly = (affected.ROOT / ".github/workflows/nightly.yml").read_text()
         self.assertNotIn("ci-scope", nightly)
-        for profile in ("heavy", "durability"):
-            self.assertIn(f"--workspace --profile {profile}", nightly)
+        self.assertIn("pipeline.py plan --nightly", nightly)
+        self.assertIn("tools/ci/nightly.py", nightly)
         for path in ("Cargo.lock", ".github/workflows/new.yml", ".config/mise.toml", "tools/ci/dag.sh",
                      "tools/chaos/scenarios.json", ".config/nextest.durability.filter"):
             plan = affected.ci_scope([path], _metadata())

@@ -1,13 +1,13 @@
 """Execute the lint units declared in the revision-bound plan."""
 import json
 import os
+import sys
 from pathlib import Path
 import shutil
-import subprocess
 
 from ci_policy import CI_CARGO_PROFILE
 from planning import validate
-from runner import run_commands
+from runner import JobRunner, run_commands
 
 
 def commands(scope):
@@ -39,10 +39,18 @@ def commands(scope):
 def main():
     plan = json.loads(os.environ["CI_PLAN"])
     validate(plan)
+    if sys.argv[1:] == ["format"]:
+        scope = plan["scope"]
+        packages = ["--all"] if scope["full"] else [
+            arg for name in scope["clippy_packages"] for arg in ("-p", name)]
+        if not packages:
+            raise SystemExit("missing format scope")
+        return JobRunner(plan["phase_seconds"]).phase("format", ["cargo", "fmt", *packages, "--check"])
     selected = commands(plan["scope"])
     if not selected:
         raise SystemExit("lint selected without any commands")
-    subprocess.run(["cargo", "fetch", "--locked"], check=True)
+    if JobRunner(plan["phase_seconds"]).phase("fetch", ["cargo", "fetch", "--locked"]):
+        return 1
     if "smoke" in selected:
         home = Path(os.environ["GAMJA_SMOKE_CARGO_HOME"])
         home.mkdir()
@@ -50,7 +58,7 @@ def main():
             source = Path.home() / ".cargo" / folder
             if source.is_dir():
                 shutil.copytree(source, home / folder)
-    return run_commands(selected)
+    return run_commands(selected, plan["phase_seconds"])
 
 
 if __name__ == "__main__":

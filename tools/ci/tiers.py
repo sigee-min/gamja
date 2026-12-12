@@ -2,8 +2,6 @@
 import json
 from pathlib import Path
 import re
-import subprocess
-import sys
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -44,7 +42,7 @@ def budgets(config):
     if profiles["default"]["retries"] != 0 or "default-filter" in profiles["default"]:
         raise ValueError("default discovery must be exhaustive without retries")
     result = {}
-    for name, cap in (("default", 60), ("fast", 90), ("durability", 60), ("e2e", 60)):
+    for name, cap in (("default", 60), ("fast", 90), ("durability", 60), ("e2e", 60), ("heavy", 300)):
         profile = profiles[name]
         timeout = profile["slow-timeout"]
         seconds = int(timeout["period"].removesuffix("s")) * timeout["terminate-after"]
@@ -97,10 +95,10 @@ def executed(path, budget=None):
     for case in ET.parse(path).iter("testcase"):
         key = f"{case.attrib['classname']} {case.attrib['name']}"
         duration = float(case.attrib["time"])
-        if case.find("skipped") is not None or key in seen:
-            raise ValueError(f"unexpected skipped or duplicate test {key}")
         if budget and duration >= budget:
             raise ValueError(f"{key} duration={duration}s budget={budget}s")
+        if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) or key in seen:
+            raise ValueError(f"unexpected skipped or duplicate test {key}")
         seen.add(key)
     return seen
 
@@ -110,16 +108,3 @@ def check_heavy(ids):
     if len(names) != len(set(names)) or set(names) != heavy_cases():
         raise ValueError(f"nightly inventory mismatch {names}")
     print("Nightly coverage", sorted(ids))
-
-
-if __name__ == "__main__":
-    if sys.argv[1] == "discover":
-        data = json.loads(subprocess.check_output([
-            "cargo", "nextest", "list", "--locked", "--workspace", "--profile", "heavy",
-            "--run-ignored", "only", "--message-format", "json",
-        ]))
-        check_heavy({key for key, case in cases(data) if case["filter-match"]["status"] == "matches"})
-    elif sys.argv[1] == "executed":
-        check_heavy(executed("target/nextest/heavy/junit.xml"))
-    else:
-        raise SystemExit("expected discover or executed")

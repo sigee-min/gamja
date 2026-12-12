@@ -1,64 +1,14 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
+import sticky from './sticky_comment.cjs';
+import startCache from './compiler_cache.cjs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ciWorkflowPath = path.resolve(__dirname, '../../.github/workflows/ci.yml');
 const MARKER = '<!-- gamja-ci-metrics -->';
 
-function extractStickyCommentScript() {
-  const lines = fs.readFileSync(ciWorkflowPath, 'utf8').split(/\r?\n/);
-  const stepIdx = lines.findIndex(
-    (line) => line.trim() === '- name: Upsert sticky CI metrics PR comment'
-  );
-  assert.notEqual(stepIdx, -1, 'Upsert sticky CI metrics PR comment step not found in ci.yml');
-  const stepIndent = lines[stepIdx].length - lines[stepIdx].trimStart().length;
-
-  let scriptIdx = -1;
-  let scriptIndent = 0;
-  for (let i = stepIdx + 1; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    const indent = lines[i].length - lines[i].trimStart().length;
-    if (trimmed.startsWith('- ') && indent <= stepIndent) {
-      break;
-    }
-    if (trimmed === 'script: |') {
-      scriptIdx = i;
-      scriptIndent = indent;
-      break;
-    }
-  }
-  assert.notEqual(scriptIdx, -1, 'script: | block not found in sticky comment step');
-
-  const bodyLines = [];
-  for (let i = scriptIdx + 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line.trim() === '') {
-      bodyLines.push('');
-      continue;
-    }
-    const indent = line.length - line.trimStart().length;
-    if (indent <= scriptIndent) {
-      break;
-    }
-    bodyLines.push(line);
-  }
-
-  const nonEmptyIndents = bodyLines
-    .filter((line) => line.trim() !== '')
-    .map((line) => line.length - line.trimStart().length);
-  const commonIndent = Math.min(...nonEmptyIndents);
-  return bodyLines.map((line) => (line.length >= commonIndent ? line.slice(commonIndent) : '')).join('\n');
-}
-
 async function runStickyScript(comments, reportBody) {
-  const scriptSrc = extractStickyCommentScript();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gamja-sticky-test-'));
   const prevRunnerTemp = process.env.RUNNER_TEMP;
   try {
@@ -90,9 +40,7 @@ async function runStickyScript(comments, reportBody) {
       issue: { number: 578 },
     };
 
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const require = createRequire(import.meta.url);
-    await new AsyncFunction('github', 'context', 'require', scriptSrc)(github, context, require);
+    await sticky(github, context);
     return calls;
   } finally {
     if (prevRunnerTemp === undefined) {
@@ -166,4 +114,26 @@ test('updates the github-actions[bot] comment starting with the exact marker lin
   assert.deepEqual(calls.created, []);
   assert.equal(calls.updated.length, 1);
   assert.equal(calls.updated[0].comment_id, 501);
+});
+
+test('only trusted pushes enable cache writes and credentials stay with the daemon', async () => {
+  const inputs = { ACTIONS_RUNTIME_TOKEN: 'token', ACTIONS_RESULTS_URL: 'endpoint' };
+  for (const mode of ['true', 'false', undefined]) {
+    const calls = [];
+    const exec = (bin, args, options) => {
+      calls.push(options.env);
+      return '/tmp/bin/sccache';
+    };
+    await startCache({ addPath() {} }, exec, {...inputs, CI_CACHE_WRITE: mode});
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].ACTIONS_RUNTIME_TOKEN, undefined);
+    assert.equal(calls[1].ACTIONS_RUNTIME_TOKEN, 'token');
+    assert.equal(calls[1].SCCACHE_GHA_RW_MODE, mode === 'true' ? 'READ_WRITE' : 'READ_ONLY');
+  }
+  for (const env of [{}, inputs]) {
+    const exports = [];
+    await startCache({ addPath() {}, info() {}, exportVariable(...args) { exports.push(args); } },
+      bin => { if (bin === 'python3') return '/tmp/bin/sccache'; throw Error('offline'); }, env);
+    assert.deepEqual(exports, [['RUSTC_WRAPPER', '']]);
+  }
 });

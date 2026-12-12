@@ -7,11 +7,13 @@ from contextlib import ExitStack
 import os
 import pathlib
 import subprocess
+import signal
 import sys
 import threading
 import time
 from ci_policy import (
     ANSI_ESCAPE_RE,
+    PHASE_SECONDS,
     ARCHIVE_COMPILE_RE,
     CPU_TARGET_PCT,
     RUSTC_GUARD_MESSAGE,
@@ -76,18 +78,33 @@ _PRINT_LOCK = threading.Lock()
 
 def _run_prefixed(
     label: str, cmd: list[str], env: dict[str, str] | None, cwd: str | None,
-    stdout_path: str | None, *, forbid_compile: bool = False,
+    stdout_path: str | None, *, budget: float, forbid_compile: bool = False,
 ) -> int:
     with ExitStack() as stack:
         proc = stack.enter_context(subprocess.Popen(
             cmd,
             env=env,
             cwd=cwd,
+            start_new_session=True,
             stdout=stack.enter_context(open(stdout_path, "w", encoding="utf-8")) if stdout_path else subprocess.PIPE,
             stderr=subprocess.STDOUT if not stdout_path else subprocess.PIPE,
             text=True,
             errors="replace",
         ))
+        started = time.monotonic()
+        expired = threading.Event()
+
+        def terminate():
+            expired.set()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        timer = threading.Timer(budget, terminate)
+        timer.start()
+        stack.callback(timer.join)
+        stack.callback(timer.cancel)
         stream = proc.stderr if stdout_path else proc.stdout
         assert stream is not None
         compiled = False
@@ -98,6 +115,10 @@ def _run_prefixed(
                 sys.stdout.write(f"[{label}] {line}")
                 sys.stdout.flush()
         rc = proc.wait()
+    elapsed = time.monotonic() - started
+    if expired.is_set() or elapsed >= budget:
+        print(f"[{label}] duration={elapsed:.3f}s budget={budget}s", file=sys.stderr)
+        return 124
     if compiled:
         print(f"[{label}] ERROR: shard archive compiled a crate; the shared CI graph must be fresh", file=sys.stderr)
         return 1
@@ -127,7 +148,8 @@ def run_parallel(tasks: list[tuple[str, Callable[[], int]]]) -> dict[str, int]:
 class JobRunner:
     """Run labelled phases, recording wall time and /proc/stat CPU and iowait for each."""
 
-    def __init__(self) -> None:
+    def __init__(self, limits=None) -> None:
+        self.limits = PHASE_SECONDS if limits is None else limits
         self.phases: list[dict[str, Any]] = []
         self._lock = threading.Lock()
 
@@ -142,7 +164,11 @@ class JobRunner:
     ) -> int:
         cpu0, t0 = read_proc_stat(), time.monotonic()
         print(f"[{name}] argv={json.dumps(cmd)}", flush=True)
-        rc = _run_prefixed(name, cmd, env, cwd, stdout_path, forbid_compile=forbid_compile)
+        prefix = name.split()[0].rstrip(":")
+        unit = {"nextest": "suite", "list": "discovery", "inventory": "discovery",
+                "proof": "discovery"}.get(prefix, prefix)
+        rc = _run_prefixed(name, cmd, env, cwd, stdout_path,
+                           budget=self.limits[unit], forbid_compile=forbid_compile)
         cpu, iowait = cpu_delta(cpu0, read_proc_stat())
         rec = {"phase": name, "secs": round(time.monotonic() - t0, 1), "cpu_pct": cpu, "iowait_pct": iowait, "exit_code": rc}
         with self._lock:
@@ -177,8 +203,8 @@ def write_job_summary(report: dict[str, Any], title: str | None = None) -> None:
             fh.write(text)
 
 
-def run_commands(commands: dict[str, list[str]]) -> int:
-    runner = JobRunner()
+def run_commands(commands: dict[str, list[str]], limits=None) -> int:
+    runner = JobRunner(limits)
     cpu0, t0 = read_proc_stat(), time.monotonic()
     tasks = [
         (label, (lambda label=label, cmd=cmd: runner.phase(label, cmd)))

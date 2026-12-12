@@ -63,27 +63,16 @@ jobs:
 
       - id: scope
         name: Compute shared affected scope (full on main pushes)
-        run: |
-          set -euo pipefail
-          unset RUSTC_WRAPPER
-          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
-            python3 tools/ci/pipeline.py ci-scope --base "$CI_BASE_SHA" >>"$GITHUB_OUTPUT"
-          else
-            python3 tools/ci/pipeline.py ci-scope --full >>"$GITHUB_OUTPUT"
-          fi
+        env:
+          RUSTC_WRAPPER: ""
+        run: python3 tools/ci/pipeline.py ci-scope >> "$GITHUB_OUTPUT"
 
       - name: Check Rust formatting
         env:
           RUSTC_WRAPPER: ""
-          FORMAT_SCOPE: ${{ steps.scope.outputs.clippy_scope }}
+          CI_PLAN: ${{ steps.scope.outputs.plan }}
         if: steps.scope.outputs.clippy_scope != ''
-        run: |
-          if [[ "$FORMAT_SCOPE" == --workspace ]]; then
-            cargo fmt --all --check
-          else
-            read -ra packages <<< "$FORMAT_SCOPE"
-            cargo fmt "${packages[@]}" --check
-          fi
+        run: python3 tools/ci/lint.py format
 
       - id: ui-cache
         if: steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true'
@@ -104,9 +93,9 @@ jobs:
 
       - name: Build & verify dashboard UI dist (on cache miss)
         if: ${{ steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
-        run: |
-          npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
-          npm --prefix crates/dashboard/web run build:verify
+        env:
+          CI_PLAN: ${{ steps.scope.outputs.plan }}
+        run: python3 tools/ci/web.py build
 
       - id: mold-cache
         if: steps.scope.outputs.lint == 'true'
@@ -149,27 +138,7 @@ jobs:
         if: steps.scope.outputs.lint == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with: &compiler-cache
-          script: |
-            const {execFileSync} = require('node:child_process')
-            const {PATH, HOME, RUNNER_TEMP, ACTIONS_RUNTIME_TOKEN, ACTIONS_RESULTS_URL} = process.env
-            const env = {PATH, HOME, RUNNER_TEMP}
-            const bin = execFileSync('python3', ['tools/ci/compiler.py', 'install'], {env, encoding: 'utf8'}).trim()
-            core.addPath(require('node:path').dirname(bin))
-            if (!ACTIONS_RUNTIME_TOKEN || !ACTIONS_RESULTS_URL) {
-              core.exportVariable('RUSTC_WRAPPER', '')
-              core.info('Remote compiler cache disabled')
-              return
-            }
-            try {
-              execFileSync(bin, ['--start-server'], {stdio: 'ignore', env: {
-                ...env, ACTIONS_RUNTIME_TOKEN, ACTIONS_RESULTS_URL, ACTIONS_CACHE_SERVICE_V2: 'true',
-                SCCACHE_GHA_ENABLED: 'on', SCCACHE_IDLE_TIMEOUT: '0',
-                SCCACHE_GHA_RW_MODE: process.env.CI_CACHE_WRITE === 'true' ? 'READ_WRITE' : 'READ_ONLY'
-              }})
-            } catch {
-              core.exportVariable('RUSTC_WRAPPER', '')
-              core.info('Remote compiler cache unavailable')
-            }
+          script: await require('./tools/ci/compiler_cache.cjs')(core)
 
       # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
       # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
@@ -199,21 +168,16 @@ jobs:
         if: steps.scope.outputs.packed == 'true'
         env:
           ACTIVE: ${{ steps.local-build.outputs.active_jobs }}
-        run: |
-          test "$ACTIVE" = '[1]'
-          cp -R target/ci-shards/test-1/. .
-          unset RUSTC_WRAPPER
-          python3 tools/ci/pipeline.py run-job --job 1 --workspace "$GITHUB_WORKSPACE" \
-            --temp-dir "$RUNNER_TEMP/gamja-ci" --report-out "$RUNNER_TEMP/gamja-ci/job-report.json"
+          CI_PLAN: ${{ steps.scope.outputs.plan }}
+          RUSTC_WRAPPER: ""
+        run: python3 tools/ci/actions.py packed
 
       - &main-head
         id: main-head
         if: success() && env.CI_CACHE_WRITE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [[ "$head" == "$GITHUB_SHA" ]]; then echo "current=true" >> "$GITHUB_OUTPUT"; fi
+        run: python3 tools/ci/actions.py main-head
 
       - name: Save ui cache
         if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
@@ -247,36 +211,10 @@ jobs:
           node-version: "22"
           package-manager-cache: false
 
-      - id: install-web-deps
-        name: Install dashboard web dependencies
-        run: npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
-
-      - name: Run Console Web checks (typecheck, build:verify, test, sticky-comment, audit)
-        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          npm --prefix crates/dashboard/web run typecheck &
-          pid_tc=$!
-          npm --prefix crates/dashboard/web run build:verify &
-          pid_build=$!
-          node --test tools/ci/test_sticky_comment.mjs &
-          pid_sticky=$!
-          npm --prefix crates/dashboard/web audit --audit-level=high &
-          pid_audit=$!
-
-          fail=0
-          wait "$pid_build" || fail=1
-          if [[ "$fail" -eq 0 ]]; then
-            npm --prefix crates/dashboard/web run test || fail=1
-          fi
-          wait "$pid_tc" || fail=1
-          wait "$pid_sticky" || fail=1
-          wait "$pid_audit" || fail=1
-          exit "$fail"
-
-      - name: Scan Console Web dist for cross-surface leaks
-        run: bash tools/ci/console_binary_audit.sh --dist crates/dashboard/ui
-
+      - name: Verify dashboard and CI scripts
+        env:
+          CI_PLAN: ${{ needs.lint.outputs.plan }}
+        run: python3 tools/ci/web.py check
 
   build:
     name: Build test archive (nextest)
@@ -290,16 +228,10 @@ jobs:
       active_jobs: ${{ steps.build-archive.outputs.active_jobs }}
       metrics: ${{ needs.lint.outputs.metrics }}
     steps:
-      - name: Free preinstalled runner disk space (conditional)
-        run: |
-          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
-          if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
-            sudo rm -rf /usr/local/lib/android
-          fi
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free preinstalled runner disk space (conditional)
+        run: python3 tools/ci/actions.py disk
 
       - id: ui-cache
         if: needs.lint.outputs.ui == 'true'
@@ -320,9 +252,9 @@ jobs:
 
       - name: Build & verify dashboard UI dist (on cache miss)
         if: ${{ needs.lint.outputs.ui == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
-        run: |
-          npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
-          npm --prefix crates/dashboard/web run build:verify
+        env:
+          CI_PLAN: ${{ needs.lint.outputs.plan }}
+        run: python3 tools/ci/web.py build
 
       - id: mold-cache
         name: Cache pinned mold v3.0.0 release archive
@@ -436,16 +368,10 @@ jobs:
       matrix:
         job: ${{ fromJSON(needs.build.outputs.active_jobs) }}
     steps:
-      - name: Free preinstalled runner disk space (conditional)
-        run: |
-          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
-          if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
-            sudo rm -rf /usr/local/lib/android
-          fi
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free preinstalled runner disk space (conditional)
+        run: python3 tools/ci/actions.py disk
 
       - name: Download this job's shard archive, plan and runtime files
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -518,10 +444,7 @@ jobs:
       - id: metrics-ready
         name: Detect collected CI metrics (metrics unit)
         if: ${{ !cancelled() && steps.plan.outputs.has_metrics == 'true' }}
-        run: |
-          if [[ -f "$RUNNER_TEMP/gamja-ci/metrics-current.json" ]]; then
-            echo "ready=true" >>"$GITHUB_OUTPUT"
-          fi
+        run: python3 tools/ci/actions.py ready
 
       # One artifact per attempt and job (`ci_policy.py REPORT_ARTIFACT_YML`): JUnit, per-phase
       # wall/CPU/iowait and nextest lists that `pipeline.py measure` reads back per attempt.
@@ -551,10 +474,7 @@ jobs:
       - id: stage-metrics-baseline
         name: Stage main CI metrics baseline
         if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/metrics-baseline"
-          cp "$RUNNER_TEMP/gamja-ci/metrics-current.json" "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"
+        run: python3 tools/ci/actions.py stage
 
       - name: Save main CI metrics baseline to cache
         if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.stage-metrics-baseline.outcome == 'success' }}
@@ -576,17 +496,7 @@ jobs:
       - id: compare-ci-metrics
         name: Compare CI metrics against main baseline
         if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && github.event_name == 'pull_request' }}
-        run: |
-          set -euo pipefail
-          compare_args=(
-            --current "$RUNNER_TEMP/gamja-ci/metrics-current.json"
-            --markdown-out "$RUNNER_TEMP/metrics-report.md"
-          )
-          if [[ -f "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json" ]]; then
-            compare_args+=(--baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json")
-          fi
-          python3 tools/ci/metrics.py compare "${compare_args[@]}"
-          cat "$RUNNER_TEMP/metrics-report.md" >> "$GITHUB_STEP_SUMMARY"
+        run: python3 tools/ci/actions.py compare
 
       - id: metrics-out-of-scope
         name: Record CI metrics not in scope
@@ -599,56 +509,7 @@ jobs:
         continue-on-error: true
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-            const marker = '<!-- gamja-ci-metrics -->';
-            const reportPath = path.join(process.env.RUNNER_TEMP, 'metrics-report.md');
-            const body = fs.readFileSync(reportPath, 'utf8');
-            const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
-
-            const isStickyMetricsComment = (c) => {
-              if (
-                !c ||
-                !c.user ||
-                c.user.type !== 'Bot' ||
-                c.user.login !== 'github-actions[bot]'
-              ) {
-                return false;
-              }
-              if (typeof c.body !== 'string') {
-                return false;
-              }
-              return (
-                c.body === marker ||
-                c.body.startsWith(`${marker}\n`) ||
-                c.body.startsWith(`${marker}\r\n`)
-              );
-            };
-
-            const comments = await github.paginate(
-              github.rest.issues.listComments,
-              { owner, repo, issue_number, per_page: 100 }
-            );
-            const existing = comments.find(isStickyMetricsComment);
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner,
-                repo,
-                comment_id: existing.id,
-                body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number,
-                body,
-              });
-            }
-
+          script: await require('./tools/ci/sticky_comment.cjs')(github, context)
 
   test-and-deploy:
     name: Test & Deploy

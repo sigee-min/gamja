@@ -109,7 +109,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     cfg = args.config_file
     budgets = plan["budgets"]
     cpus = runner_cpus()
-    runner = JobRunner()
+    runner = JobRunner(plan["phase_seconds"])
     print(
         f"test ({args.job}): units={units} planned_load={plan['loads_secs'][args.job - 1]}s "
         f"runner_cpus={cpus}"

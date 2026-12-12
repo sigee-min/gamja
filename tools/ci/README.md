@@ -66,7 +66,7 @@ The `<component|crate>` argument in `build`, `test`, and `check` accepts both co
 
 ## Component-Based Development Loop (`tools/ci/affected.py`)
 
-`tools/ci/affected.py` (pure Python 3.11+ standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`, plus `ci-scope`, which prints the shared CI scope as `$GITHUB_OUTPUT` lines from the committed diff only. The required lint job computes it once. All other jobs consume this plan.
+`tools/ci/affected.py` (pure Python 3.11+ standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`. The `pipeline.py ci-scope` adapter prints the shared CI scope as `$GITHUB_OUTPUT` lines from the committed diff only. The required lint job computes it once. All other jobs consume this plan.
 
 ```sh
 # Inspect affected crates
@@ -165,7 +165,7 @@ Run `mise run check:deny` for the same dependency policy used by Security.
 
 ### Execution plan ownership
 
-Run `python3 tools/ci/pipeline.py plan` to inspect the full standard plan. For a committed diff, set `CI_HEAD_SHA` to the head commit and pass `--base` with the base SHA. The CI adapter serializes the same plan through `ci-scope`.
+Run `python3 tools/ci/pipeline.py plan --nightly` to inspect scheduled assignments or `python3 tools/ci/pipeline.py plan` to inspect the full standard plan. For a committed diff, set `CI_HEAD_SHA` to the head commit and pass `--base` with the base SHA. The CI adapter serializes the same plan through `ci-scope`.
 
 | Owner | Inputs and consumers |
 | --- | --- |
@@ -178,6 +178,19 @@ Run `python3 tools/ci/pipeline.py plan` to inspect the full standard plan. For a
 | components.py | Component queries for run.sh, deploy renderers, metrics and Helm tests |
 | deploy_compose.py, deploy_helm.py and deploy_release.py | Deployment checks reached through deploy.py, including release workflow validation |
 | measurements.py and metrics_report.py | Collection and comparison used by metrics.py |
+
+### Entrypoint audit
+
+The predecessor pipeline mixed plan, measurement, delivery and subprocess policy. The table above maps those functions to current owners. The CLI dispatch in `pipeline.py` binds each command to its owner. The old standalone affected CI command, inline scope and web fan-out, duplicated release matrix extraction, cache archive switches, and separate tier discovery commands are gone. There are no repository composite actions.
+
+| Entrypoint | Reachable behavior |
+| --- | --- |
+| CI | `actions.py` checks current main, disk space, packed execution and metrics handoff. `web.py` runs build and verification commands. `compiler_cache.cjs` receives runtime tokens only during cache startup. `sticky_comment.cjs` uses the PR write permission in the same-repository comment step. The Node tests import both directly. Review signals remain external. |
+| Scheduled | `nightly.py` validates the scheduled plan, then compares nextest lists to fresh JUnit IDs for heavy and durability. `tiers.py` owns inventory and deadline validation. Security uses cargo audit, the pinned deny action and npm audit. |
+| Release | `release.py` validates versions, emits the manifest matrix and validates both digest files before constructing Docker commands. `deploy_release.py` verifies workflow wiring. The release and Helm tests both call `package-helm.sh`. |
+| Local | Mise dispatches through `run.sh`. Manifest queries use `components.py`. The deployment smoke sources shell functions, and the Python suite dynamically imports the Helm test script. `workspace_hack.py` uses the host feature graph. `evidence.py` reads archived attempts offline. |
+
+The standard plan carries process deadlines in `phase_seconds` from `ci_policy.py`. The runner kills the process group on expiry and records exit 124 with the unit, elapsed time and limit. Build and large lint phases allow 1,800 seconds based on the full baseline below. Discovery allows 120 seconds, archive phases 300, deploy and metrics phases 180 each, and a complete nextest invocation 1,200. Individual cases still use the shorter nextest deadlines. Smaller process limits are policy ceilings pending more live measurements.
 
 ### Offline performance evidence
 

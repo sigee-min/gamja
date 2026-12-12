@@ -61,6 +61,33 @@ def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
 
 
 class DeploySelectionTests(unittest.TestCase):
+    def test_release_matrix_and_dry_run_manifests(self):
+        import release
+        import deploy_release
+
+        deploy_release.check_release_workflow()
+        for tag in ["v1.2.3", "v1.2.3-rc1"]:
+            values = release.prepare(dict(EVENT_NAME="workflow_dispatch", INPUT_TAG=tag, REPO_OWNER="Orchard"))
+            env = {k.upper(): v for k, v in values.items()}
+            env["COMPONENTS_JSON"] = values["components"]
+            rows = json.loads(values["components"])
+            with tempfile.TemporaryDirectory() as tmp:
+                for row in rows:
+                    for arch in ("amd64", "arm64"):
+                        release.main("record", dict(RUNNER_TEMP=tmp, COMPONENT=row["id"], ARCH=arch,
+                                                    DIGEST="sha256:" + "a" * 64))
+                folder = pathlib.Path(tmp) / "digests"
+                commands = release.manifest_commands(env, folder)
+                self.assertEqual(len(commands), 2 * len(rows))
+                for row, cmd in zip(rows, commands[::2], strict=True):
+                    image = "ghcr.io/orchard/" + row["image"]
+                    self.assertIn(image + ":" + tag, cmd)
+                    self.assertEqual(image + ":latest" in cmd, "-" not in tag)
+                next(folder.iterdir()).write_text("broken")
+                with self.assertRaises(ValueError):
+                    release.manifest_commands(env, folder)
+
+
     def test_new_component_uses_declared_build_inputs(self):
         fixture = dict(id="orchard", package="custom-package", dockerfile="tools/deploy/docker/custom/Containerfile",
                        image="orchard-image", envVar="ORCHARD_IMAGE", binary="orchard")
@@ -639,10 +666,33 @@ class WorkflowTests(unittest.TestCase):
         for group in ("github.event.pull_request.number", "github.ref", "cancel-in-progress: true"):
             self.assertIn("cancel superseded", self._errors(CI_YML.replace(group, "false", 1)))
         for token in ("if: always()", "needs: [lint, build, web, test]", "if: needs.lint.outputs.web",
-                      "cargo fmt --all --check", "fail-fast: false", "run: python3 tools/ci/planning.py"):
+                      "python3 tools/ci/lint.py format", "fail-fast: false", "run: python3 tools/ci/planning.py"):
             self.assertTrue(self._errors(CI_YML.replace(token, "bad", 1)), token)
+        for needle in ("contents: read", "pull-requests: write", "types: [opened, reopened, synchronize]",
+                       "github.event.pull_request.head.repo.full_name == github.repository", "sticky_comment.cjs"):
+            self.assertTrue(self._errors(CI_YML.replace(needle, "bad", 1)), needle)
         self.assertNotIn("ready-for-review", CI_YML)
         self.assertNotIn("contents: write", CI_YML)
+
+    def test_cache_publish_checks_main_head(self):
+        import actions
+
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY="example/project", GITHUB_SHA="abc"), \
+                mock.patch.object(actions, "publish") as publish, \
+                mock.patch.object(actions.subprocess, "check_output", side_effect=["def", "abc\n"]):
+            actions.main_head()
+            publish.assert_not_called()
+            actions.main_head()
+            publish.assert_called_once_with("current")
+
+    def test_web_fails_when_selected_commands_fail(self):
+        import web
+
+        scope = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], ci_workspace.workspace_metadata())
+        plan = planning.create_plan(scope)
+        for unit in ["web-install", "web-build", "web-test", "web-audit", "web-types", "sticky", "dist"]:
+            with mock.patch.object(runner.JobRunner, "phase", side_effect=lambda key, cmd: int(key == unit)):
+                self.assertEqual(web.execute(plan, "check"), 1, unit)
 
     def test_unseen_workspace_member_is_selected_without_a_manifest_edit(self) -> None:
         name = "orchard-observer"
@@ -863,7 +913,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("gamja-gw-s3", "\n".join(ci_workspace.validate_staged_binary_targets(metadata)))
 
     def test_rejects_retries_and_reusable_nesting(self) -> None:
-        bad = CI_YML.replace("cargo fmt --all --check", "cargo fmt --all --check --retries 2")
+        bad = CI_YML.replace("python3 tools/ci/lint.py format", "python3 tools/ci/lint.py format --retries 2")
         self.assertTrue(any("--retries" in e for e in workflow_checks.validate_workflow_ssot(bad)))
         nested = CI_YML.replace(
             "  lint:\n    name: Lint (DAG + clippy)\n",
@@ -874,7 +924,7 @@ class WorkflowTests(unittest.TestCase):
     def test_required_names_and_stale_head_guard_are_pinned(self) -> None:
         renamed = CI_YML.replace("name: Lint (DAG + clippy)", "name: Lint")
         self.assertTrue(any("Lint (DAG + clippy)" in e for e in workflow_checks.validate_workflow_ssot(renamed)))
-        unguarded = CI_YML.replace("$GITHUB_SHA", "HEAD")
+        unguarded = CI_YML.replace("actions.py main-head", "true")
         self.assertTrue(any("current main head" in e for e in workflow_checks.validate_workflow_ssot(unguarded)))
 
     def test_report_artifact_is_attempt_scoped_with_one_producer(self) -> None:
@@ -895,12 +945,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_pr_event_cannot_save_a_compiler_cache(self) -> None:
         for original, replacement in [
-            ("'READ_ONLY'", "'READ_WRITE'"),
+            ("compiler_cache.cjs", "unknown.cjs"),
             ("with: *compiler-cache", "with: {}"),
             ("python3 tools/ci/compiler.py report", "true"),
             ("RUSTC_WRAPPER: sccache", "SCCACHE_DIR: local"),
             ("env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'", "true"),
-            ("unset RUSTC_WRAPPER", "echo $ACTIONS_RUNTIME_TOKEN"),
+            ("actions.py packed", "echo $ACTIONS_RUNTIME_TOKEN"),
         ]:
             self.assertTrue(self._errors(CI_YML.replace(original, replacement, 1)), original)
         widened = CI_YML.replace(ci_policy.CACHE_WRITE_EXPR, "${{ true }}")
@@ -948,7 +998,7 @@ class WorkflowTests(unittest.TestCase):
     def test_lint_clippy_and_console_follow_the_affected_scope(self) -> None:
         # #976: clippy and the console audit are gated by `pipeline.py ci-scope`.
         self.assertEqual(self._errors(CI_YML), "")
-        for needle in (ci_policy.SCOPE_PR, ci_policy.SCOPE_FULL):
+        for needle in (ci_policy.SCOPE_COMMAND,):
             self.assertIn(needle, self._errors(CI_YML.replace(needle, "true", 1)), needle)
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], ci_workspace.workspace_metadata())
         commands = lint.commands(scope)
@@ -961,8 +1011,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("must compile only via build-archive", self._errors(extra_build))
         extra = CI_YML.replace("      - id: local-build", "      - run: cargo clippy --workspace\n      - id: local-build")
         self.assertIn("exclusively in the lint adapter", self._errors(extra))
-        no_dist_scan = CI_YML.replace("bash tools/ci/console_binary_audit.sh --dist crates/dashboard/ui", "true", 1)
-        self.assertIn("console_binary_audit.sh --dist crates/dashboard/ui", self._errors(no_dist_scan))
+        no_dist_scan = CI_YML.replace("python3 tools/ci/web.py check", "true", 1)
+        self.assertIn("tools/ci/web.py check", self._errors(no_dist_scan))
         active_lint = CI_YML.replace("steps.scope.outputs.lint == 'true'", "steps.scope.outputs.active == 'true'", 1)
         self.assertIn("must gate on steps.scope.outputs.lint", self._errors(active_lint))
 
@@ -1164,6 +1214,47 @@ class TierTests(unittest.TestCase):
                 download.assert_called_once()
                 self.assertFalse((root / "compiler").exists())
 
+    def test_scheduled_custom_workspace(self):
+        from contextlib import chdir
+        import nightly
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            root = pathlib.Path.cwd()
+            crate = root / "apps/orchard"
+            (crate / "src").mkdir(parents=True)
+            (crate / "tests").mkdir()
+            (root / "Cargo.toml").write_text('[workspace]\nmembers=["apps/*"]\nresolver="3"\n')
+            (crate / "Cargo.toml").write_text('[package]\nname="orchard"\nversion="0.1.0"\nedition="2024"\n')
+            (crate / "src/main.rs").write_text('fn main() { println!("fruit"); }')
+            (crate / "tests/fruit.txt").write_text("fruit")
+            (crate / "tests/harvest.rs").write_text(
+                'fn check() { let p = std::process::Command::new(env!("CARGO_BIN_EXE_orchard")).output().unwrap();'
+                'assert_eq!(String::from_utf8(p.stdout).unwrap().trim(),include_str!("fruit.txt")); }'
+                '#[test] fn restart() { check(); } #[test] #[ignore] fn soak() { check(); }')
+            config = root / "nextest.toml"
+            config.write_text(tiers.CONFIG.read_text().split("[profile.fast]")[0].split("[[profile.default")[0]
+                              + '[profile.fast]\nslow-timeout={period="1s",terminate-after=2}\n'
+                              + '[profile.e2e]\nslow-timeout={period="1s",terminate-after=2}\n'
+                              + ''.join(f'[profile.{profile}]\nslow-timeout={{period="1s",terminate-after=2}}\n'
+                                        f'junit.path="junit.xml"\ndefault-filter="test(={case})"\n'
+                                        for profile, case in (("heavy", "soak"), ("durability", "restart"))))
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("SCCACHE_", "RUSTC_", "CARGO_TARGET_"))}
+            with mock.patch.dict(os.environ, dict(env, CARGO_NET_OFFLINE="true"), clear=True), mock.patch.object(
+                    tiers, "CONFIG", config):
+                subprocess.run(["cargo", "generate-lockfile"], check=True)
+                metadata = ci_workspace.workspace_metadata(root)
+                for path in ("apps/orchard/src/main.rs", "apps/orchard/tests/fruit.txt"):
+                    scope = affected.ci_scope([path], metadata)
+                    self.assertFalse(scope["full"])
+                    plan = planning.create_plan(scope)
+                    self.assertEqual(sum(plan["assignments"], []), ["orchard"])
+                scope = affected.ci_scope([], metadata, full=True)
+                plan = planning.create_plan(scope, tier="nightly")
+                self.assertEqual(plan, planning.create_plan(scope, tier="nightly"))
+                with self.assertRaises(SystemExit):
+                    nightly.run(dict(plan, assignments=[["heavy"]]))
+                nightly.run(plan)
+
     def test_scheduled_and_pr_witnesses(self):
         import xml.etree.ElementTree as ET
 
@@ -1228,6 +1319,18 @@ class TierTests(unittest.TestCase):
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_deadline_kills_child_holding_pipe(self):
+        import io
+        from contextlib import redirect_stderr
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = runner.JobRunner({"deploy": .2}).phase(
+                "deploy: fixture", ["bash", "-c", "sleep 5 & wait"])
+        self.assertEqual(rc, 124)
+        self.assertRegex(stderr.getvalue(), r"deploy: fixture.*duration=.*budget=0.2s")
+
+
     def test_nonfinite_timings_and_excess_history_are_rejected(self):
         for bad in (float("nan"), -1, float("inf"), True):
             with self.assertRaises(ValueError):
@@ -1242,7 +1345,7 @@ class ExecutionTests(unittest.TestCase):
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], ci_workspace.workspace_metadata())
         plan = planning.create_plan(scope)
         self.assertEqual(plan, planning.create_plan(scope))
-        for field, value in (("budgets", {}), ("cache_inputs", {}), ("version", 2),
+        for field, value in (("phase_seconds", {}), ("budgets", {}), ("cache_inputs", {}), ("version", 2),
                              ("active_jobs", []), ("assignments", [[], []]), ("tier", "heavy")):
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 planning.validate(plan | {field: value})
@@ -1288,8 +1391,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(results, {"ok": 0, "bad": 3, "boom": 1})
 
     def test_parallel_cli_fails_when_any_command_fails(self) -> None:
-        self.assertEqual(runner.run_commands({"a": ["true"], "b": ["true"]}), 0)
-        self.assertEqual(runner.run_commands({"a": ["true"], "b": ["false"]}), 1)
+        self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["true"]}), 0)
+        self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["false"]}), 1)
 
     def test_partition_errors_prove_exactly_once(self) -> None:
         full = {"b t1", "b t2", "b t3"}

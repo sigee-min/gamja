@@ -91,10 +91,10 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     workspace = pathlib.Path(args.workspace).resolve()
     cpus = runner_cpus()
     env = {**os.environ, "CARGO_BUILD_JOBS": str(cpus), "CARGO_TERM_COLOR": "never"}
-    runner = JobRunner()
     cpu0, t0 = read_proc_stat(), time.monotonic()
     plan = json.loads(args.plan)
     validate(plan)
+    runner = JobRunner(plan["phase_seconds"])
     scope = plan["scope"]
     packages = set(scope["test_packages"])
     build_packages = set(scope["build_packages"])

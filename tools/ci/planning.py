@@ -7,6 +7,7 @@ import os
 import pathlib
 from ci_policy import (
     DEPLOY_UNIT,
+    PHASE_SECONDS,
     METRICS_UNIT,
     TEST_JOBS,
 )
@@ -36,6 +37,7 @@ def expected(scope, plan):
         "expected": {"lint": True, "web": scope["web"], "build": bool(active) and not packed,
                      "test": bool(active) and not packed},
         "tier": "standard",
+        "phase_seconds": PHASE_SECONDS.copy(),
         "budgets": tiers.budgets(tiers.CONFIG.read_text()),
         "cache_inputs": {"profile": CI_CARGO_PROFILE, "mold": MOLD_SHA256, "compiler": compiler.SHA256,
                          "rustflags": os.getenv("RUSTFLAGS", ""), "incremental": os.getenv("CARGO_INCREMENTAL", "")},
@@ -43,7 +45,25 @@ def expected(scope, plan):
     }
 
 
-def create_plan(scope, path=TIMINGS_PATH):
+def scheduled(scope):
+    if not scope["full"]:
+        raise SystemExit("Nightly requires full workspace scope")
+    return {
+        "scope": scope, "tier": "nightly", "version": 1,
+        "active_jobs": [1], "expected": {"heavy-nightly": True},
+        "assignments": [["heavy", "durability"]],
+        "budgets": tiers.budgets(tiers.CONFIG.read_text()),
+        "cache_inputs": {"profile": "dev", "rustflags": os.getenv("RUSTFLAGS", ""),
+                         "incremental": os.getenv("CARGO_INCREMENTAL", "")},
+        "heavy_cases": sorted(tiers.heavy_cases()),
+    }
+
+
+def create_plan(scope, path=TIMINGS_PATH, *, tier="standard"):
+    if tier == "nightly":
+        return scheduled(scope)
+    if tier != "standard":
+        raise SystemExit(f"Unknown tier {tier}")
     timings = scoped_timings(load_timings(path), scope)
     plan = plan_test_jobs(timings)
     plan.update(scope=scope, **expected(scope, plan))
@@ -51,8 +71,13 @@ def create_plan(scope, path=TIMINGS_PATH):
     return plan
 
 
-def validate(plan, timings=None):
+def validate(plan, timings=None, *, tier="standard"):
     scope = plan["scope"]
+    if tier == "nightly":
+        verify_revision(scope)
+        if plan != scheduled(scope):
+            raise SystemExit("invalid Nightly plan")
+        return
     if timings is None:
         verify_revision(scope)
         timings = scoped_timings(load_timings(), scope)
@@ -91,11 +116,10 @@ def job_outputs(plan):
     ]
 
 
-def emit(args):
+def emit(_args):
     layout.check()
-    if args.base and args.base != os.getenv("CI_BASE_SHA", args.base):
-        raise SystemExit("scope base does not match the event")
-    scope = affected.committed_scope(args.base, os.getenv("CI_HEAD_SHA"), full=args.full)
+    pr = os.getenv("GITHUB_EVENT_NAME") == "pull_request"
+    scope = affected.committed_scope(os.getenv("CI_BASE_SHA"), os.getenv("CI_HEAD_SHA"), full=not pr)
     for line in format_ci_scope(scope):
         print(line)
     return 0
@@ -118,6 +142,8 @@ def load_shard_plan(path: pathlib.Path, job: int) -> dict[str, Any]:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    if args.nightly and (args.job or args.plan_file or args.base):
+        raise SystemExit("Nightly runs all scheduled units together")
     if args.plan_file:
         if args.job is None:
             raise SystemExit("--plan-file needs --job")
@@ -125,7 +151,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     else:
         scope = (affected.committed_scope(args.base, os.getenv("CI_HEAD_SHA"), full=False)
                  if args.base else affected.ci_scope([], workspace_metadata(), full=True))
-        plan = create_plan(scope, pathlib.Path(args.timings))
+        plan = create_plan(scope, pathlib.Path(args.timings), tier="nightly" if args.nightly else "standard")
     if args.job is None:
         print(json.dumps(plan, indent=2))
         return 0
