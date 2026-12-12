@@ -1160,6 +1160,7 @@ POST /v1/autopilot/mode | 200 | {"mode":"manual_only"} | {"tier2_approval_mode":
     st.reset_active();
     let n3 = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-3", 2)).await?;
     run_cases(&st.console_http, n3.http_addr(), r#"
+GET /v1/autopilot/status | 200 | - | {"tier2_approval_mode":"manual_only"}
 POST /v1/autopilot/mode | 200 | {"mode":"auto_approve"} | {"tier2_approval_mode":"auto_approve"}
 POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb1"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-02","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb2"} | {"prescription":{"status":"approved"}}
