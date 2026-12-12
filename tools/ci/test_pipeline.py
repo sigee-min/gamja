@@ -61,6 +61,26 @@ def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
 
 
 class DeploySelectionTests(unittest.TestCase):
+    def test_chart_manifest_and_link_payloads(self):
+        import layout
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for chart, name in [("helm", "gamja"), ("controller", "gamja-controller")]:
+                source = ci_policy.REPO_ROOT / "tools/deploy" / chart
+                paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=source).decode().split("\0")[:-1]
+                archive = pathlib.Path(tmp) / "fixture.tgz"
+                for skip in [None, "Chart.yaml"]:
+                    with tarfile.open(archive, "w:gz", dereference=True) as package:
+                        for path in paths:
+                            if path != skip:
+                                package.add(source / path, arcname=f"{name}/{path}")
+                    if skip:
+                        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+                            layout.verify_chart(archive, source, name)
+                    else:
+                        layout.verify_chart(archive, source, name)
+
     def test_release_matrix_and_dry_run_manifests(self):
         import release
         import deploy_release

@@ -24,6 +24,9 @@ import timing
 class LayoutTests(unittest.TestCase):
     def test_tracked_inventory_and_release_inputs(self):
         layout.check()
+        tracked = set(subprocess.check_output(["git", "ls-files"], cwd=layout.ROOT).decode().splitlines())
+        with self.assertRaisesRegex(ValueError, "case collision"):
+            layout.verify(tracked | {"tools/Deploy/new.txt"})
 
     def test_root_rejects_an_extra_tree(self):
         with self.assertRaisesRegex(ValueError, "root inventory"):

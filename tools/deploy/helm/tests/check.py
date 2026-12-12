@@ -14,6 +14,7 @@ import tomllib
 
 DEPLOY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(DEPLOY.parent / "ci"))
+from layout import verify_chart  # noqa: E402
 from components import REQUIRED_BINARIES, parse_binaries  # noqa: E402
 HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
@@ -1160,6 +1161,9 @@ def check_app_version_image_tags():
         helm_tgz = Path(pkg_dir) / f"gamja-{release_ver}.tgz"
         ctrl_tgz = Path(pkg_dir) / f"gamja-controller-{release_ver}.tgz"
         assert helm_tgz.is_file() and ctrl_tgz.is_file(), list(Path(pkg_dir).iterdir())
+
+        verify_chart(helm_tgz, HELM_CHART, "gamja")
+        verify_chart(ctrl_tgz, CTRL_CHART, "gamja-controller")
 
         pkg_values = {
             "csi": {"enabled": True, **csi_base},
