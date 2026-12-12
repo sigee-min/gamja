@@ -188,10 +188,28 @@ pub fn decode_spfresh_table_key(bytes: &[u8]) -> Result<TableKey> {
     keys::decode_composite_table_key(bytes)
 }
 
+/// Source identity and progress of the single in-flight target stream.
+/// A nonzero source owner proves this page came from the acquired source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SplitImport {
+    pub source_owner: u64,
+    pub source_epoch: u64,
+    pub digest: [u8; 32],
+    pub progress: ImportProgress,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportProgress {
+    Applying,
+    Next([u8; 32]),
+    Finished,
+}
+
 /// Partition split epoch, conditional owner token, retired-operation watermark, and active
 /// key-range fence persisted per table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitFenceState {
+    pub(crate) import: Option<SplitImport>,
     /// Active ownership or last retirement, for exact retries after takeover.
     pub role: SplitSealRole,
     pub epoch: u64,
@@ -209,6 +227,7 @@ impl Default for SplitFenceState {
     fn default() -> Self {
         Self {
             role: SplitSealRole::Local,
+            import: None,
             source_end_pk: None,
             epoch: 1,
             owner_token: 0,
@@ -257,6 +276,23 @@ impl SplitFenceState {
                 write_end(&mut out, end)?;
             }
         }
+        if self.role == SplitSealRole::TargetComplete && self.owner_token != 0 {
+            let page = self
+                .import
+                .as_ref()
+                .ok_or_else(|| Error::corruption("missing split import"))?;
+            out.extend_from_slice(&page.source_owner.to_be_bytes());
+            out.extend_from_slice(&page.source_epoch.to_be_bytes());
+            out.extend_from_slice(&page.digest);
+            match page.progress {
+                ImportProgress::Applying => out.push(0),
+                ImportProgress::Next(cursor) => {
+                    out.push(1);
+                    out.extend_from_slice(&cursor);
+                }
+                ImportProgress::Finished => out.push(2),
+            }
+        }
         Ok(out)
     }
 
@@ -286,8 +322,36 @@ impl SplitFenceState {
         } else {
             None
         };
+        let import = if role == SplitSealRole::TargetComplete && owner_token != 0 {
+            let source_owner = cur.read_u64_be()?;
+            let source_epoch = cur.read_u64_be()?;
+            if (source_owner != 0 && source_owner != owner_token) || source_epoch == 0 {
+                return Err(Error::corruption("invalid split import source"));
+            }
+            let mut digest = [0; 32];
+            digest.copy_from_slice(cur.read_slice(32)?);
+            let progress = match cur.read_u8()? {
+                0 => ImportProgress::Applying,
+                1 => {
+                    let mut cursor = [0; 32];
+                    cursor.copy_from_slice(cur.read_slice(32)?);
+                    ImportProgress::Next(cursor)
+                }
+                2 => ImportProgress::Finished,
+                _ => return Err(Error::corruption("invalid split page progress")),
+            };
+            Some(SplitImport {
+                source_owner,
+                source_epoch,
+                digest,
+                progress,
+            })
+        } else {
+            None
+        };
         cur.finish()?;
         Ok(Self {
+            import,
             role,
             source_end_pk,
             epoch,

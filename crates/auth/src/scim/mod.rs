@@ -6,6 +6,8 @@ mod directory;
 mod groups;
 mod http;
 mod idp_store;
+#[cfg(any(feature = "scim-admin", test))]
+mod list;
 mod types;
 #[cfg(any(feature = "scim-admin", test))]
 mod users;

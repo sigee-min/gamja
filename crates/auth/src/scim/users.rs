@@ -1,9 +1,6 @@
 use super::{
-    SCIM_SCHEMA_LIST, SCIM_SCHEMA_PATCH, SCIM_SCHEMA_USER,
-    http::{
-        ScimError, parse_scim_eq_filter, scim_empty, scim_json, validate_scim_id,
-        validate_scim_text,
-    },
+    SCIM_SCHEMA_PATCH, SCIM_SCHEMA_USER,
+    http::{ScimError, scim_empty, scim_json, validate_scim_id, validate_scim_text},
     types::{ScimGroupRecord, ScimPatchRequest, ScimUserInput, ScimUserRecord},
 };
 use crate::Authority;
@@ -17,29 +14,24 @@ use std::sync::Arc;
 
 impl Authority {
     pub(super) async fn scim_list_users(&self, query: &str) -> Result<Response<Full<Bytes>>> {
-        let mut users = self.load_all_scim_users().await?;
-        let params = crate::http::form(query.as_bytes())?;
-        if let Some(filter) = params.get("filter")
-            && let Some((field, val)) = parse_scim_eq_filter(filter)
-        {
-            users.retain(|u| match field {
-                "userName" => u.user_name == val,
-                "externalId" => u.external_id.as_deref() == Some(val),
-                _ => false,
-            });
-        }
-        let groups = self.load_all_scim_groups().await?;
-        let resources = users_to_scim(&users, &groups);
-        scim_json(
-            200,
-            &serde_json::json!({
-                "schemas": [SCIM_SCHEMA_LIST],
-                "totalResults": resources.len(),
-                "startIndex": 1,
-                "itemsPerPage": resources.len(),
-                "Resources": resources,
-            }),
-        )
+        self.scim_list(query, |store, page| {
+            store.visit_users(usize::MAX, |batch| {
+                page.extend(batch, |u, field, val| match field {
+                    "userName" => u.user_name == val,
+                    "externalId" => u.external_id.as_deref() == Some(val),
+                    _ => false,
+                })
+            })?;
+            let users = page.records();
+            let mut memberships = direct_memberships(users);
+            if !users.is_empty() {
+                store.visit_groups(usize::MAX, |groups| {
+                    append_memberships(users, &groups, &mut memberships)
+                })?;
+            }
+            Ok(project_users(users, memberships))
+        })
+        .await
     }
 
     pub(super) async fn scim_get_user(&self, id: &str) -> Result<Response<Full<Bytes>>> {
@@ -326,30 +318,54 @@ fn project_group_memberships<'a>(
 }
 
 fn users_to_scim(users: &[ScimUserRecord], groups: &[ScimGroupRecord]) -> Vec<Value> {
-    let memberships = project_group_memberships(users, groups);
+    let mut memberships = direct_memberships(users);
+    append_memberships(users, groups, &mut memberships);
+    project_users(users, memberships)
+}
+
+fn direct_memberships(users: &[ScimUserRecord]) -> Vec<Vec<Value>> {
     users
         .iter()
-        .zip(memberships)
-        .map(|(user, groups)| user_to_scim(user, &groups))
+        .map(|user| {
+            user.groups
+                .iter()
+                .map(|g| serde_json::json!({"display": g, "value": g}))
+                .collect()
+        })
         .collect()
 }
 
-fn single_user_to_scim(user: &ScimUserRecord, groups: &[ScimGroupRecord]) -> Value {
-    let memberships = project_group_memberships(std::slice::from_ref(user), groups);
-    user_to_scim(user, &memberships[0])
-}
-
-fn user_to_scim(user: &ScimUserRecord, groups: &[&ScimGroupRecord]) -> Value {
-    let mut member_of: Vec<_> = user
-        .groups
+fn append_memberships(
+    users: &[ScimUserRecord],
+    groups: &[ScimGroupRecord],
+    memberships: &mut [Vec<Value>],
+) {
+    for ((user, member_of), matched) in users
         .iter()
-        .map(|g| serde_json::json!({"display": g, "value": g}))
-        .collect();
-    for g in groups {
-        if !user.groups.contains(&g.display_name) {
-            member_of.push(serde_json::json!({"value": g.id, "display": g.display_name}));
+        .zip(memberships)
+        .zip(project_group_memberships(users, groups))
+    {
+        for g in matched {
+            if !user.groups.contains(&g.display_name) {
+                member_of.push(serde_json::json!({"value": g.id, "display": g.display_name}));
+            }
         }
     }
+}
+
+fn single_user_to_scim(user: &ScimUserRecord, groups: &[ScimGroupRecord]) -> Value {
+    users_to_scim(std::slice::from_ref(user), groups).remove(0)
+}
+
+fn project_users(users: &[ScimUserRecord], memberships: Vec<Vec<Value>>) -> Vec<Value> {
+    users
+        .iter()
+        .zip(memberships)
+        .map(|(user, member_of)| user_to_scim(user, member_of))
+        .collect()
+}
+
+fn user_to_scim(user: &ScimUserRecord, member_of: Vec<Value>) -> Value {
     serde_json::json!({
         "schemas": [SCIM_SCHEMA_USER],
         "id": user.id,

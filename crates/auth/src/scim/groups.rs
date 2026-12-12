@@ -1,9 +1,6 @@
 use super::{
-    SCIM_SCHEMA_GROUP, SCIM_SCHEMA_LIST, SCIM_SCHEMA_PATCH,
-    http::{
-        ScimError, parse_scim_eq_filter, scim_empty, scim_json, validate_scim_id,
-        validate_scim_text,
-    },
+    SCIM_SCHEMA_GROUP, SCIM_SCHEMA_PATCH,
+    http::{ScimError, scim_empty, scim_json, validate_scim_id, validate_scim_text},
     types::{ScimGroupInput, ScimGroupMember, ScimGroupRecord, ScimPatchRequest},
 };
 use crate::Authority;
@@ -15,28 +12,18 @@ use std::sync::Arc;
 
 impl Authority {
     pub(super) async fn scim_list_groups(&self, query: &str) -> Result<Response<Full<Bytes>>> {
-        let mut groups = self.load_all_scim_groups().await?;
-        let params = crate::http::form(query.as_bytes())?;
-        if let Some(filter) = params.get("filter")
-            && let Some((field, val)) = parse_scim_eq_filter(filter)
-        {
-            groups.retain(|g| match field {
-                "displayName" => g.display_name == val,
-                "externalId" => g.external_id.as_deref() == Some(val),
-                _ => false,
-            });
-        }
-        let resources: Vec<_> = groups.iter().map(group_to_scim).collect();
-        scim_json(
-            200,
-            &serde_json::json!({
-                "schemas": [SCIM_SCHEMA_LIST],
-                "totalResults": resources.len(),
-                "startIndex": 1,
-                "itemsPerPage": resources.len(),
-                "Resources": resources,
-            }),
-        )
+        self.scim_list(query, |store, page| {
+            store.visit_groups(usize::MAX, |batch| {
+                page.extend(batch, |g, field, val| match field {
+                    "displayName" => g.display_name == val,
+                    "externalId" => g.external_id.as_deref() == Some(val),
+                    _ => false,
+                })
+            })?;
+            let groups = page.records();
+            Ok(groups.iter().map(group_to_scim).collect())
+        })
+        .await
     }
 
     pub(super) async fn scim_get_group(&self, id: &str) -> Result<Response<Full<Bytes>>> {

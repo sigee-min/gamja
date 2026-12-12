@@ -123,7 +123,23 @@ impl IdpDirectoryStore {
 
     #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn list_groups(&self, max_items: usize) -> Result<Vec<ScimGroupRecord>> {
-        self.list_kind(KIND_GROUP, max_items, IdpGroupRow::into_scim)
+        let mut groups = Vec::new();
+        self.visit_groups(max_items, |page| groups.extend(page))?;
+        Ok(groups)
+    }
+
+    #[cfg(any(feature = "scim-admin", test))]
+    pub(in crate::scim) fn visit_groups(
+        &self,
+        limit: usize,
+        visit: impl FnMut(Vec<ScimGroupRecord>),
+    ) -> Result<()> {
+        self.visit_kind(
+            KIND_GROUP,
+            limit,
+            |r: IdpGroupRow| (r.tenant == SCIM_TENANT).then(|| r.into_scim()),
+            visit,
+        )
     }
 
     #[cfg(any(feature = "scim-admin", test))]
@@ -325,18 +341,21 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
-    fn list_kind<R: serde::de::DeserializeOwned, T>(
+    // gsi_kind orders each tenant by entity_sk = tenant#resource-id.
+    // Advance by the storage cursor even when a page has no visible records.
+    fn visit_kind<R: serde::de::DeserializeOwned, T>(
         &self,
         kind: &str,
         max_items: usize,
-        into_record: impl Fn(R) -> T,
-    ) -> Result<Vec<T>> {
+        into_record: impl Fn(R) -> Option<T>,
+        mut visit: impl FnMut(Vec<T>),
+    ) -> Result<()> {
         let Some(tid) = self.resolve_table_id_for_read()? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        let mut out = Vec::new();
+        let mut remaining = max_items;
         let mut cursor = None;
-        loop {
+        while remaining > 0 {
             let resp = self.tables.tables().query(&QueryReq {
                 table_id: tid,
                 index_name: Some(GSI_KIND.to_owned()),
@@ -356,20 +375,27 @@ impl IdpDirectoryStore {
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: false,
                 scan_index_forward: true,
-                limit: max_items.saturating_sub(out.len()).clamp(1, 256),
+                limit: remaining.min(256),
                 exclusive_start_key: cursor,
             })?;
+            remaining = remaining.saturating_sub(resp.items.len());
+            let mut page = Vec::with_capacity(resp.items.len());
             for item in resp.items {
-                out.push(into_record(decode_payload(&item)?));
+                if let Some(record) = into_record(decode_payload(&item)?) {
+                    page.push(record);
+                }
             }
-            if resp.last_evaluated_key.is_none() || out.len() >= max_items {
+            visit(page);
+            if resp.last_evaluated_key.is_none() {
                 break;
             }
             cursor = resp.last_evaluated_key;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
+#[cfg(test)]
+mod pagination;
 #[cfg(test)]
 mod tests;

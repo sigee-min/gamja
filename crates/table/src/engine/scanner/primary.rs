@@ -16,6 +16,9 @@ use contracts::table::{
 use model::{Error, Result};
 use volume::Snapshot;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) fn primary_query_start_after(
     table_id: TableId,
     key_schema: &KeySchema,
@@ -66,6 +69,8 @@ pub(super) fn execute_primary_query(
             }
             let key = keys::decode_row_key(req.table_id, k)?;
             let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+            #[cfg(test)]
+            tests::record_decode(v);
             page.accept(key, item)?;
             Ok(true)
         },

@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 mod matchers;
 
 use matchers::{
-    CONTROL_ONLY_EXCEPTIONS, CONTROL_ONLY_PATHS, host_matches, is_admin_console_path,
-    is_console_static_asset, is_control_only_path, is_data_only_host, is_data_only_path,
-    is_id_vault_control_path, is_id_vault_data_path, is_rdb_data_path, is_s3_host, is_unsigned,
-    is_user_console_path, path_is_or_under, query_has_cache_cluster_action, route_amz_target,
-    route_data_by_host, service_upstream,
+    CONTROL_ONLY_EXCEPTIONS, CONTROL_ONLY_PATHS, RoutingSignals, host_matches,
+    is_admin_console_path, is_console_static_asset, is_control_only_path, is_data_only_host,
+    is_data_only_path, is_id_vault_control_path, is_id_vault_data_path, is_rdb_data_path,
+    is_s3_host, is_user_console_path, path_is_or_under, query_has_cache_cluster_action,
+    route_amz_target, route_data_by_host, service_upstream,
 };
 pub use matchers::{PathRule, extract_sigv4_service, strip_host_port};
 
@@ -102,7 +102,7 @@ pub enum RouteTarget {
 }
 
 /// Hostname and optional-service configuration for the pure router.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RouterConfig {
     /// Dedicated hostname for Admin Console (`--role control`).
@@ -127,11 +127,29 @@ pub struct RouterConfig {
     pub unified_root_redirect: bool,
 }
 
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self::unified_default()
+    }
+}
+
 impl RouterConfig {
     pub fn unified_default() -> Self {
         Self {
             unified_root_redirect: true,
-            ..Self::default()
+            admin_console_host: None,
+            kvstore_host: None,
+            kvstore_enabled: false,
+            rdb_mgmt_enabled: false,
+            console_host: None,
+            s3_host: None,
+            registry_host: None,
+            webdav_host: None,
+            table_host: None,
+            sqs_host: None,
+            function_host: None,
+            rdb_data_host: None,
+            id_vault_host: None,
         }
     }
 }
@@ -177,23 +195,35 @@ pub fn render_control_paths() -> String {
         .collect()
 }
 
-/// Returns true for Console SSE event stream requests (`GET /console/api/events/stream`).
-pub fn is_sse_request(method: &str, path: &str) -> bool {
-    method.eq_ignore_ascii_case("GET") && path == "/console/api/events/stream"
+/// Only the selected Console's event endpoint may bypass the peer read deadline.
+pub fn is_sse_request(service: UpstreamService, method: &str, path: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        && matches!(
+            (service, path),
+            (UpstreamService::ConsoleAdmin, "/console/api/events/stream")
+                | (
+                    UpstreamService::ConsoleUser,
+                    "/console/api/user/events/stream"
+                )
+        )
 }
 
 /// Pure, deterministic, role-partitioned route evaluation.
 pub fn route(role: EdgeRole, cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
+    let signals = RoutingSignals::new(req.authorization, req.query);
     match role {
-        EdgeRole::Control => route_control(cfg, req),
-        EdgeRole::Data => route_data(cfg, req),
+        EdgeRole::Control => route_control(cfg, req, &signals),
+        EdgeRole::Data => route_data(cfg, req, &signals),
     }
 }
 
-fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
+fn route_control(
+    cfg: &RouterConfig,
+    req: &RequestMeta<'_>,
+    signals: &RoutingSignals<'_>,
+) -> RouteTarget {
     let host = req.host.map(strip_host_port);
-    let sigv4 = extract_sigv4_service(req.authorization, req.query);
-    let sigv4_svc = sigv4.as_deref();
+    let sigv4_svc = signals.service.as_deref();
 
     // 0. Fail-closed deny for any data-plane path, X-Amz-Target, or dedicated data host
     //    BEFORE accepting any management SigV4 scope (prevents cross-role dispatch to shared IdVault).
@@ -301,7 +331,7 @@ fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     }
 
     // 5. Unsigned `/` -> 302 /console/.
-    if req.path == "/" && is_unsigned(req) {
+    if req.path == "/" && signals.unsigned {
         return RouteTarget::Redirect {
             status: 302,
             location: "/console/",
@@ -324,10 +354,13 @@ fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     }
 }
 
-fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
+fn route_data(
+    cfg: &RouterConfig,
+    req: &RequestMeta<'_>,
+    signals: &RoutingSignals<'_>,
+) -> RouteTarget {
     let host = req.host.map(strip_host_port);
-    let sigv4 = extract_sigv4_service(req.authorization, req.query);
-    let sigv4_svc = sigv4.as_deref();
+    let sigv4_svc = signals.service.as_deref();
 
     // 0. Fail-closed deny for any control-plane-only SigV4 service, path, or host. An S3
     //    request (dedicated S3 host, or `s3` SigV4 header/presigned scope) is resolved first:
@@ -355,7 +388,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         };
     }
 
-    let host_target = route_data_by_host(cfg, host, req);
+    let host_target = route_data_by_host(cfg, host, req, signals);
     let host_svc = match host_target {
         Some(RouteTarget::Proxy(s)) => Some(s),
         _ => None,
@@ -453,7 +486,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     }
 
     // 6. Unsigned `/` -> 302 /console/ (unified single-host mode).
-    if req.path == "/" && is_unsigned(req) && cfg.unified_root_redirect {
+    if req.path == "/" && signals.unsigned && cfg.unified_root_redirect {
         return RouteTarget::Redirect {
             status: 302,
             location: "/console/",
