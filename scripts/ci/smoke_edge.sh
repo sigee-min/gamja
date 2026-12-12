@@ -24,9 +24,6 @@
 #      to every Edge-fronted listener is rejected.
 #
 # Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized `ci-smoke` build),
-#      GAMJA_SMOKE_SCCACHE_DIR (sccache local-disk dir; when set, the container compiles through
-#      the host's static `sccache` binary at fixed in-container paths so cache keys match across
-#      runs; CI persists it under the lint job's sccache key),
 #      GAMJA_SMOKE_CARGO_HOME (isolated CARGO_HOME for the container; must not point inside
 #      $HOME/.cargo, defaults to a per-run temp dir),
 #      GAMJA_SMOKE_SKIP_BUILD=1 (reuse existing gamja-*:local images), GAMJA_SMOKE_KEEP=1.
@@ -158,22 +155,11 @@ build_images() {
     "${HOME%/}/.cargo"|"${HOME%/}/.cargo/"*)
       fail "GAMJA_SMOKE_CARGO_HOME must not resolve inside ${HOME}/.cargo (would race with host cargo)" ;;
   esac
-  local cache=()
-  if [[ -n "${GAMJA_SMOKE_SCCACHE_DIR:-}" ]]; then
-    local sccache_bin
-    sccache_bin="$(command -v sccache)" || fail "GAMJA_SMOKE_SCCACHE_DIR is set but no sccache binary is on PATH"
-    mkdir -p "${GAMJA_SMOKE_SCCACHE_DIR}"
-    cache=(-v "${sccache_bin}:/usr/local/bin/sccache:ro" -v "${GAMJA_SMOKE_SCCACHE_DIR}:/sccache"
-      -e RUSTC_WRAPPER=sccache -e SCCACHE_DIR=/sccache -e "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-3G}")
-  fi
-  # `ci-smoke` (Cargo.toml): release semantics without LTO/opt-level 3. The in-container sccache
-  # server is stopped before exit so its pending cache writes land on disk.
   docker run --rm --user "$(id -u):$(id -g)" \
     -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
-    -v "${CARGO_HOME_DIR}:/cargo-home" ${cache[@]+"${cache[@]}"} \
+    -v "${CARGO_HOME_DIR}:/cargo-home" \
     -e CARGO_HOME=/cargo-home -e HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
     -w /source "${toolchain}" bash -c 'rc=0; cargo build --locked --profile ci-smoke "$@" || rc=$?
-      if [[ -n "${RUSTC_WRAPPER:-}" ]]; then sccache --show-stats; sccache --stop-server >/dev/null; fi
       exit "${rc}"' smoke-build "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
     IFS=: read -r comp pkg bin image <<<"${entry}"

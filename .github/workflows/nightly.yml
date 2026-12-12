@@ -23,8 +23,6 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Free preinstalled runner disk space (conditional)
@@ -69,9 +67,6 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
-      - name: Configure sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-
       - name: Build dashboard web dist
         run: |
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
@@ -82,9 +77,11 @@ jobs:
 
       - name: Run heavy soak & throughput stress suite
         run: |
+          python3 scripts/ci/tiers.py discover
           rm -rf "$RUNNER_TEMP/gamja-heavy" && mkdir -p "$RUNNER_TEMP/gamja-heavy"
           GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy" \
             cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only
+          python3 scripts/ci/tiers.py executed
           rm -rf "$RUNNER_TEMP/gamja-heavy"
 
       - name: Run real-disk durability soak suite
@@ -93,10 +90,3 @@ jobs:
           GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy-durability" \
             cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability
           rm -rf "$RUNNER_TEMP/gamja-heavy-durability"
-
-      - name: Show sccache statistics
-        if: always()
-        run: |
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats
-          fi

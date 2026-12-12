@@ -39,6 +39,8 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     ".github/workflows/ci.yml",
     "scripts/ci/affected.py",
     "scripts/ci/pipeline.py",
+    "scripts/ci/compiler.py",
+    "scripts/ci/tiers.py",
     "scripts/ci/workspace_hack.py",
     "scripts/ci/workspace_hack_host.py",
     "scripts/ci/timings.json",

@@ -397,8 +397,17 @@ fn encode_five_million_row(schema_version: u64, id: i64, body: &[u8]) -> Vec<u8>
 }
 
 #[tokio::test]
+async fn data_api_max_rows_and_max_bytes_cap() {
+    result_cap::<100_000>().await;
+}
+
+#[tokio::test]
+#[ignore = "heavy: five million rows"]
 async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
-    const TOTAL_ROWS: usize = 5_000_000;
+    result_cap::<5_000_000>().await;
+}
+
+async fn result_cap<const TOTAL_ROWS: usize>() {
     const SQL: &str = "SELECT * FROM five_million_table ORDER BY id";
     const RDB_ROW_PREFIX: &[u8] = b"\x83rdb/r";
     const ROW_BODY: &[u8] = b"fixture";
@@ -436,7 +445,7 @@ async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
     .await
     .unwrap();
     // Seed row 1 through the real COPY path so the engine creates the exact key prefix and tuple
-    // encoding, then bulk-load rows 2..=5_000_000 into the owning shard's Store via commit_kv_ops.
+    // encoding, then bulk-load rows 2..=TOTAL_ROWS into the owning shard's Store via commit_kv_ops.
     let first = rpc
         .copy_in(
             &session,
@@ -585,9 +594,10 @@ async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
         addr,
         &ak,
         &sk,
-        &execute_body(
-            "SELECT id, body FROM five_million_table WHERE id > 4999990 ORDER BY id ASC LIMIT 10",
-        ),
+        &execute_body(&format!(
+            "SELECT id, body FROM five_million_table WHERE id > {} ORDER BY id ASC LIMIT 10",
+            TOTAL_ROWS - 10
+        )),
         &[(headers::RDB_RESULT_MAX_ROWS, "10")],
     )
     .await;
@@ -600,8 +610,8 @@ async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
     let parsed: Value = serde_json::from_slice(&body).unwrap();
     let records = parsed["records"].as_array().unwrap();
     assert_eq!(records.len(), 10);
-    assert_eq!(records[0][0]["longValue"], 4_999_991);
-    assert_eq!(records[9][0]["longValue"], 5_000_000);
+    assert_eq!(records[0][0]["longValue"], TOTAL_ROWS - 9);
+    assert_eq!(records[9][0]["longValue"], TOTAL_ROWS);
 
     stack.shutdown().await;
 }

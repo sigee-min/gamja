@@ -1321,14 +1321,23 @@ fn delta_overlay_concurrent_group_commit_zero_copy_and_soft_watermark_lease_accu
 }
 
 #[test]
+fn delta_overlay_bg_flush_drop_join_and_rpo0_recovery() {
+    sustained_flush_recovery(1_200, 16 * 1024);
+}
+
+#[test]
+#[ignore = "heavy: real-fsync WAL soak"]
 fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
+    sustained_flush_recovery(20_000, 256 * 1024);
+}
+
+fn sustained_flush_recovery(total_ops: u32, threshold: usize) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("overlay-sustained-20k.img");
     let limits = Limits::for_memory_budget(8 * 1024 * 1024).unwrap();
-    let total_ops = 20_000u32;
     {
         let store = create_store(&path, 2048 * 1024 * 1024, limits.clone());
-        store.set_overlay_flush_threshold_bytes(256 * 1024).unwrap();
+        store.set_overlay_flush_threshold_bytes(threshold).unwrap();
         let gen_start = store.generation().unwrap();
         for i in 0..total_ops {
             let key = format!("s20k/{i:05}").into_bytes();
@@ -1341,20 +1350,30 @@ fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
         }
         assert!(
             store.generation().unwrap() > gen_start,
-            "20k ops must trigger background/hard CoW flushes"
+            "writes must trigger background/hard CoW flushes"
         );
         assert_eq!(
             store.get(b"s20k/00000").unwrap().unwrap().as_slice(),
             b"val/00000"
         );
         assert_eq!(
-            store.get(b"s20k/19999").unwrap().unwrap().as_slice(),
-            b"val/19999"
+            store
+                .get(format!("s20k/{:05}", total_ops - 1).as_bytes())
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            format!("val/{:05}", total_ops - 1).as_bytes()
         );
         // Drop without drain while background flusher may be active; BgFlushOwner::drop joins cleanly.
     }
     let reopened = open_store(&path, limits);
-    for idx in [0u32, 123, 4096, 12_345, 19_999] {
+    for idx in [
+        0u32,
+        123,
+        4096.min(total_ops / 2),
+        12_345.min(total_ops - 2),
+        total_ops - 1,
+    ] {
         let key = format!("s20k/{idx:05}").into_bytes();
         let val = format!("val/{idx:05}").into_bytes();
         assert_eq!(

@@ -576,7 +576,7 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(paths=paths, main=main):
                 scope = affected.ci_scope(paths, metadata, full=main)
                 outputs = dict(line.split("=", 1) for line in affected.format_ci_scope(scope))
-                outputs["compiler_cache_fingerprint"] = "f" * 64
+                outputs.update(packed="false", local_test="skipped")
                 self.assertEqual(outputs["web"], str(has_web).lower())
                 self.assertEqual(outputs["build"], str(has_build).lower())
                 if paths == [web]:
@@ -604,9 +604,15 @@ class WorkflowTests(unittest.TestCase):
                     with self.assertRaises(KeyError):
                         verify(results | {"lint": {"result": "success", "outputs":
                                {k: v for k, v in outputs.items() if k != field}}})
-                with self.assertRaises(SystemExit):
-                    verify(results | {"lint": {"result": "success", "outputs":
-                           outputs | {"compiler_cache_fingerprint": ""}}})
+                if has_build and not main and not scope["fixed_units"]:
+                    packed = {**results, "build": {"result": "skipped"}, "test": {"result": "skipped"}}
+                    for outcome in ("success", "failure", "skipped", "cancelled"):
+                        packed["lint"] = {"result": "success", "outputs": outputs | dict(packed="true", local_test=outcome)}
+                        if outcome == "success":
+                            verify(packed)
+                        else:
+                            with self.assertRaises(SystemExit):
+                                verify(packed)
                 if main:
                     for source, job in (("format", "lint"), ("clippy", "lint"), ("archive", "build"),
                                         ("web", "web"), ("test (1)", "test"), ("test (2)", "test")):
@@ -822,22 +828,6 @@ class WorkflowTests(unittest.TestCase):
                 run.assert_not_called()
                 self.assertFalse(github_path.exists())
 
-    def test_compiler_cache_summary_guard(self) -> None:
-        exact = pipeline.format_compiler_cache_summary("k-exact", "k-exact", "true")
-        self.assertIn("exact", exact)
-        self.assertIn("k-exact", exact)
-        fallback = pipeline.format_compiler_cache_summary("k-exact", "k-older", "")
-        self.assertIn("fallback", fallback)
-        self.assertIn("k-older", fallback)
-        self.assertIn("k-exact", fallback)
-        miss = pipeline.format_compiler_cache_summary("k-exact", "", "")
-        self.assertIn("miss", miss)
-        self.assertIn("k-exact", miss)
-
-        self.assertIn(
-            "summary",
-            self._errors(CI_YML.replace(pipeline.CACHE_SUMMARY_STEP, "true", 1)),
-        )
     def test_workspace_hack_regression_tests_are_in_required_lint_fanout(self) -> None:
         command = f"            {pipeline.LINT_WORKSPACE_HACK_CMD}\n"
         fetch = "          cargo fetch --locked\n"
@@ -904,31 +894,15 @@ class WorkflowTests(unittest.TestCase):
         return "\n".join(pipeline.validate_workflow_ssot(text))
 
     def test_pr_event_cannot_save_a_compiler_cache(self) -> None:
-        # (a) #976: only a `main` push writes compiler caches (sccache, incl. the smoke build's).
-        guard = f"&& {pipeline.CACHE_WRITE_GUARD} && steps.sccache-cache"
-        self.assertEqual(CI_YML.count(guard), 2)
-        ungated = CI_YML.replace(guard, "&& steps.sccache-cache", 1)
-        self.assertIn("actions/cache/save must be gated", self._errors(ungated))
-        combined = CI_YML.replace(
-            "        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
-            "        with:\n          path: ${{ env.SCCACHE_DIR }}",
-            "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n"
-            "        with:\n          path: ${{ env.SCCACHE_DIR }}",
-            1,
-        )
-        self.assertNotEqual(combined, CI_YML)
-        self.assertIn("not a combined actions/cache step", self._errors(combined))
-        # #976 hard cut: compiler output is shared only through sccache, never a cached target dir.
-        self.assertNotIn("smoke-bookworm", CI_YML)
-        smoke_dirs = "            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}\n          key: "
-        for mutated in (
-            CI_YML.replace(smoke_dirs, "            target/smoke-bookworm\n          key: ", 1),
-            CI_YML.replace(smoke_dirs, smoke_dirs.replace("\n", "\n            target/console-audit\n", 1), 1),
-        ):
-            self.assertNotEqual(mutated, CI_YML)
-            self.assertIn("a cargo `target/` dir must not be cached", self._errors(mutated))
-        gha = CI_YML.replace("      RUSTC_WRAPPER: sccache\n", '      RUSTC_WRAPPER: sccache\n      SCCACHE_GHA_ENABLED: "true"\n', 1)
-        self.assertIn("SCCACHE_GHA_ENABLED", self._errors(gha))
+        for original, replacement in [
+            ("'READ_ONLY'", "'READ_WRITE'"),
+            ("with: *compiler-cache", "with: {}"),
+            ("python3 scripts/ci/compiler.py report", "true"),
+            ("RUSTC_WRAPPER: sccache", "SCCACHE_DIR: local"),
+            ("env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'", "true"),
+            ("unset RUSTC_WRAPPER", "echo $ACTIONS_RUNTIME_TOKEN"),
+        ]:
+            self.assertTrue(self._errors(CI_YML.replace(original, replacement, 1)), original)
         widened = CI_YML.replace(pipeline.CACHE_WRITE_EXPR, "${{ true }}")
         self.assertIn(f"must define `{pipeline.CACHE_WRITE_ENV}", self._errors(widened))
         rederived = CI_YML.replace(
@@ -937,64 +911,6 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(rederived, CI_YML)
         self.assertIn("instead of redefining it", self._errors(rederived))
-
-    def test_main_rolling_key_is_the_pr_exact_restore_key(self) -> None:
-        old_sha, main_sha, merge_sha = "1" * 40, "2" * 40, "3" * 40
-        fingerprint = "a" * 64
-        for job in pipeline.COMPILE_JOBS:
-            params = (job, "Linux", "X64", fingerprint)
-            old_key, old_prefix = pipeline.compiler_cache_keys(*params, old_sha)
-            main_key, main_prefix = pipeline.compiler_cache_keys(*params, main_sha)
-            pr_key, pr_prefix = pipeline.compiler_cache_keys(*params, merge_sha, main_sha)
-            expected_prefix = f"sccache-{job}-Linux-X64-{fingerprint}-"
-            self.assertEqual(main_prefix, expected_prefix)
-            self.assertEqual(old_prefix, main_prefix)
-            self.assertEqual(main_key, expected_prefix + main_sha)
-            self.assertNotEqual(main_key, old_key)  # a main push can refresh an immutable entry
-            self.assertEqual((pr_key, pr_prefix), (main_key, main_prefix))
-            self.assertTrue(old_key.startswith(pr_prefix))  # same-fingerprint fallback
-            other_key, _ = pipeline.compiler_cache_keys(job, "Linux", "X64", "b" * 64, main_sha)
-            self.assertFalse(other_key.startswith(pr_prefix))
-            # Exercise the actual workflow command for both event contexts. The workflow
-            # guard (tested above) is the sole write authority; the PR command emits exactly
-            # the restore key that the main action saves, never a PR merge-ref key.
-            for sha, base, write in ((main_sha, "", "true"), (merge_sha, main_sha, "false")):
-                with tempfile.TemporaryDirectory() as tmp:
-                    output = pathlib.Path(tmp) / "output"
-                    env = {
-                        "GITHUB_JOB": job,
-                        "RUNNER_OS": "Linux",
-                        "RUNNER_ARCH": "X64",
-                        "CI_CACHE_FINGERPRINT": fingerprint,
-                        "GITHUB_SHA": sha,
-                        "CI_CACHE_BASE_SHA": base,
-                        "CI_CACHE_WRITE": write,
-                        "GITHUB_OUTPUT": str(output),
-                    }
-                    with mock.patch.dict(pipeline.os.environ, env, clear=True), mock.patch("builtins.print") as log:
-                        self.assertEqual(pipeline.main(["compiler-cache-key"]), 0)
-                    self.assertEqual(output.read_text(), f"key={main_key}\nrestore_prefix={main_prefix}\n")
-                    log.assert_called_once_with(f"Compiler cache restore order: exact={main_key}, prefix={main_prefix}")
-        with self.assertRaises(ValueError):
-            pipeline.compiler_cache_keys("build", "Linux", "X64", "", main_sha)
-
-    def test_compiler_cache_rejects_incompatible_restore_and_stale_save_keys(self) -> None:
-        for mutation, message in (
-            (CI_YML.replace("restore-keys: " + pipeline.CACHE_PREFIX_OUTPUT, "restore-keys: sccache-", 1),
-             "must restore only its exact key and fingerprint prefix"),
-            (CI_YML.replace("key: " + pipeline.CACHE_KEY_OUTPUT, "key: sccache-Linux-static", 1),
-             "must restore only its exact key and fingerprint prefix"),
-            (CI_YML.replace("key: ${{ steps.sccache-cache.outputs.cache-primary-key }}", "key: sccache-Linux-static", 1),
-             "must save rolling main snapshots only on success"),
-            (CI_YML.replace("success() && " + pipeline.CACHE_WRITE_GUARD,
-                            "!cancelled() && " + pipeline.CACHE_WRITE_GUARD),
-             "must save rolling main snapshots only on success"),
-            (CI_YML.replace("CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
-                            "CI_CACHE_BASE_SHA: ${{ github.sha }}", 1),
-             "must derive and log its main compiler cache keys"),
-        ):
-            self.assertNotEqual(mutation, CI_YML)
-            self.assertIn(message, self._errors(mutation))
 
     def test_compiling_jobs_share_one_compile_fingerprint(self) -> None:
         # (b) #976: lint and build must hash identically in sccache.
@@ -1094,6 +1010,208 @@ class WorkflowTests(unittest.TestCase):
             f'filter = "{pipeline.METRICS_TEST_FILTER}"', "package(bench) & binary(ci_metrics)"
         )
         self.assertEqual(len(errors), 2)
+
+
+class CacheReplayTests(unittest.TestCase):
+    """Exercise the pinned compiler against the GHA v2 protocol over loopback."""
+
+    def test_cache_and_compiler_inputs(self):
+        import http.server
+        import compiler
+
+        cache, calls, sizes = {}, [], []
+
+        class Backend(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def reply(self, data=b"", code=200):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Type", "application/protobuf")
+                self.send_header("ETag", '"fixture"')
+                self.send_header("Last-Modified", "Sat, 12 Dec 2026 00:00:00 GMT")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                # CacheService uses field 2 for the short key and signed URL.
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                key = data[2:2 + data[1]].decode().split("/")[-1]
+                method = self.path.split("/")[-1]
+                calls.append(method)
+                if method == "GetCacheEntryDownloadURL":
+                    if scenario == "outage" and key != ".sccache_check":
+                        return self.reply(code=503)
+                    if key not in cache:
+                        return self.reply()
+                if method == "FinalizeCacheEntryUpload":
+                    return self.reply(b"\x08\x01\x10\x01")
+                signed = (url + "bucket/" + key + "?sig=test").encode()
+                self.reply(b"\x08\x01\x12" + bytes([len(signed)]) + signed)
+
+            def do_GET(self):
+                data = cache[self.path.removeprefix("/bucket/").split("?")[0]]
+                if scenario == "corrupt" and len(data) > 13:
+                    data = b"broken"
+                sizes.append(len(data))
+                self.reply(data)
+
+            def do_PUT(self):
+                calls.append("PUT")
+                key = self.path.removeprefix("/bucket/").split("?")[0]
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                cache[key] = data
+                sizes.append(len(data))
+                self.reply(code=201)
+
+        with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Backend) as server:
+            url = f"http://127.0.0.1:{server.server_port}/"
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            root = pathlib.Path(tmp)
+            env = {key: os.environ[key] for key in ("HOME", "PATH")}
+
+            def run(*args, **extra):
+                return subprocess.run(["sccache", *args], env=env | extra, cwd=tmp, timeout=15,
+                                      capture_output=True, check=True).stdout
+
+            try:
+                self.assertIn(compiler.VERSION, run("--version").decode())
+                for scenario, hits in (("cold", 0), ("warm", 3), ("leaf", 2), ("shared", 0),
+                                       ("global", 0), ("corrupt", 0), ("outage", 0)):
+                    calls.clear()
+                    sizes.clear()
+                    env["SCCACHE_SERVER_UDS"] = str(root / scenario)
+                    run("--start-server", SCCACHE_GHA_ENABLED="on", ACTIONS_CACHE_SERVICE_V2="true",
+                        SCCACHE_GHA_RW_MODE="READ_WRITE" if scenario == "cold" else "READ_ONLY",
+                        ACTIONS_RUNTIME_TOKEN="fixture", ACTIONS_RESULTS_URL=url)
+                    try:
+                        start = time.monotonic()
+                        for name, expr in (("base", "2" if scenario == "shared" else "1"),
+                                           ("leaf", "base::value()+2" if scenario == "leaf" else "base::value()+1"),
+                                           ("peer", "base::value()")):
+                            (root / f"{name}.rs").write_text("pub fn value()->u32{" + expr + "}")
+                            args = [] if name == "base" else ["--extern", f"base={root}/libbase.rlib"]
+                            if scenario == "global":
+                                args.extend(["-C", "opt-level=1"])
+                            out = root / f"lib{name}.rlib"
+                            out.unlink(missing_ok=True)
+                            run("rustc", "--crate-name", name, "--crate-type", "rlib", "--emit=dep-info,link",
+                                "--out-dir", tmp, *args, name + ".rs")
+                            self.assertGreater(out.stat().st_size, 0)
+                        stats = json.loads(run("--show-stats", "--stats-format=json"))["stats"]
+                    finally:
+                        run("--stop-server")
+                    self.assertEqual(sum(stats["cache_hits"]["counts"].values()), hits, scenario)
+                    self.assertEqual(sum(stats["cache_misses"]["counts"].values()), 3 - hits, scenario)
+                    if scenario != "cold":
+                        self.assertEqual(set(calls), {"GetCacheEntryDownloadURL"})
+                    print(f"loopback {scenario} hits={hits}/3 bytes={sum(sizes)} wall={time.monotonic()-start:.3f}s")
+            finally:
+                server.shutdown()
+
+
+class TierTests(unittest.TestCase):
+    def test_profile_and_inventory_fail_closed(self):
+        config = pipeline.tiers.CONFIG.read_text()
+        for mutation in ('terminate-after = 10', 'grace-period = "0s"'):
+            with self.assertRaises((ValueError, KeyError)):
+                pipeline.tiers.budgets(config.replace('terminate-after = 9', mutation))
+        with self.assertRaises(ValueError):
+            pipeline.tiers.budgets(config.replace("\nthreads-required = 2", "\nretries = 1", 1))
+        cases = {"new": {"ignored": False, "filter-match": {"status": "matches"}}}
+        data = {"rust-suites": {"custom": {"testcases": cases}}}
+        fast = {"custom new"}
+        pipeline.tiers.validate_inventory(data, [fast, set()])
+        for invalid in ([set(), set()], [fast, fast]):
+            with self.assertRaises(ValueError):
+                pipeline.tiers.validate_inventory(data, invalid)
+        cases["new"]["ignored"] = True
+        with self.assertRaisesRegex(ValueError, "unclassified"):
+            pipeline.tiers.validate_inventory(data, [set()])
+        nightly = {"bin " + name for name in pipeline.tiers.heavy_cases()}
+        self.assertEqual(len(nightly), 5)
+        pipeline.tiers.check_heavy(nightly)
+        nightly.pop()
+        with self.assertRaises(ValueError):
+            pipeline.tiers.check_heavy(nightly)
+
+    def test_cache_isolation_and_bad_download(self):
+        import compiler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            env = pipeline.rustc_guard_env({"ACTIONS_RESULTS_URL": "fixture", "ACTIONS_RUNTIME_TOKEN": "fixture"}, root)
+            self.assertTrue({"ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN"}.isdisjoint(env))
+            with mock.patch.object(compiler.subprocess, "run") as download:
+                download.side_effect = lambda args, **kwargs: pathlib.Path(args[-1]).write_bytes(b"bad archive")
+                with self.assertRaisesRegex(SystemExit, "checksum mismatch"):
+                    compiler.install(root)
+                download.assert_called_once()
+                self.assertFalse((root / "compiler").exists())
+
+    def test_scheduled_and_pr_witnesses(self):
+        import xml.etree.ElementTree as ET
+
+        golden = ET.Element("testsuite")
+        for case in pipeline.tiers.heavy_cases():
+            ET.SubElement(golden, "testcase", classname="fixture", name=case, time="1")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "junit.xml"
+            ET.ElementTree(golden).write(path)
+            pipeline.tiers.check_heavy(pipeline.tiers.executed(path))
+        for binary, (full, small, index) in pipeline.tiers.WITNESSES.items():
+            cases = {name: {"ignored": name == full, "filter-match": {"status": "matches"}}
+                     for name in (full, small)}
+            discovery = {"rust-suites": {binary: {"testcases": cases, "status": "listed"}}}
+            groups = [set(), set()]
+            groups[index].add(f"{binary} {small}")
+            pipeline.tiers.validate_inventory(discovery, groups)
+            del cases[small]
+            with self.assertRaisesRegex(ValueError, "witness"):
+                pipeline.tiers.validate_inventory(discovery, [set(), set()])
+
+    def test_golden_placement(self):
+        metadata = pipeline.workspace_metadata()
+        for path, count, packed in (
+            ("crates/kv/tests/integration.rs", 1, True),
+            ("crates/auth/tests/identity_flow.rs", 1, True),
+            ("apps/csi/src/main.rs", 1, False),
+            ("README.md", 0, False),
+        ):
+            scope = pipeline.affected.ci_scope([path], metadata)
+            self.assertEqual((len(scope["test_packages"]), pipeline.pack_locally(scope)), (count, packed))
+        for path in ("Cargo.toml", "unknown/path"):
+            scope = pipeline.affected.ci_scope([path], metadata)
+            self.assertTrue(scope["full"])
+            self.assertFalse(pipeline.pack_locally(scope))
+
+    @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
+    def test_timeout_reaches_required_gate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="custom"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="fixture.rs"\n')
+            (root / "fixture.rs").write_text(
+                '#[test] fn deliberate_stall() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n')
+            config = root / "nextest.toml"
+            config.write_text('[profile.fast]\nslow-timeout={period="1s",terminate-after=1}\njunit.path="junit.xml"\n')
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("SCCACHE_", "RUSTC_", "CARGO_TARGET_"))}
+            result = subprocess.run(
+                ["cargo", "nextest", "run", "--offline", "--config-file", str(config), "--profile", "fast"],
+                env=env, cwd=root, timeout=20, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("TIMEOUT", result.stderr.upper(), result.stderr)
+            with self.assertRaisesRegex(ValueError, r"custom deliberate_stall duration=.* budget=1s"):
+                pipeline.tiers.executed(root / "target/nextest/fast/junit.xml", 1)
+        scope = pipeline.affected.ci_scope(["crates/kv/tests/integration.rs"], pipeline.workspace_metadata())
+        outputs = dict(line.split("=", 1) for line in pipeline.affected.format_ci_scope(scope))
+        outputs.update(packed="true", local_test="failure" if result.returncode else "success")
+        results = {"lint": {"outputs": outputs, "result": "failure"}}
+        gate = pipeline.job_blocks(CI_YML)["test-and-deploy"]
+        with mock.patch.dict(os.environ, RESULTS=json.dumps(results)), self.assertRaisesRegex(SystemExit, "packed"):
+            exec(textwrap.dedent(gate.split("        run: |\n")[1]), {})
 
 
 class ExecutionTests(unittest.TestCase):
@@ -1260,6 +1378,12 @@ class ExecutionTests(unittest.TestCase):
                 overlaps.extend((name, other) for other in active)
                 active.add(name)
                 calls.append((name, list(cmd), dict(env or {})))
+            if stdout_path:
+                pathlib.Path(stdout_path).write_text('{"rust-suites":{}}')
+            if cmd[:2] == ["cargo-nextest", "nextest"] and "run" in cmd:
+                junit = pathlib.Path(tmp) / "target/nextest" / cmd[cmd.index("--profile") + 1] / "junit.xml"
+                junit.parent.mkdir(parents=True, exist_ok=True)
+                junit.write_text("<testsuites/>")
             time.sleep(0.01)
             with lock:
                 active.discard(name)
@@ -1279,6 +1403,8 @@ class ExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(pipeline, "plan_test_jobs", side_effect=AssertionError("test jobs run the shipped plan")), \
                 mock.patch.object(pipeline, "runner_cpus", return_value=4), \
+                mock.patch.object(pipeline.tiers, "validate_inventory"), \
+                mock.patch.object(pipeline.tiers, "executed", return_value={"selected"}), \
                 mock.patch.object(pipeline, "partition_errors", return_value=[]), \
                 mock.patch.object(pipeline, "listed_test_ids", return_value={"selected"}), \
                 mock.patch.object(pipeline.JobRunner, "phase", fake_phase), \
@@ -1289,7 +1415,7 @@ class ExecutionTests(unittest.TestCase):
             plan_file.write_text(json.dumps(plan), encoding="utf-8")
             args = argparse.Namespace(
                 job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
-                config_file="unused", report_out=str(report_out), metrics_baseline="/baseline.json",
+                config_file=".config/nextest.toml", report_out=str(report_out), metrics_baseline="/baseline.json",
             )
             rc = pipeline.cmd_run_job(args)
             report = json.loads(report_out.read_text(encoding="utf-8"))

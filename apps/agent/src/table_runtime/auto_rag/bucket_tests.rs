@@ -340,13 +340,42 @@ fn plain_table_schema(id: TableId, name: &str) -> TableSchema {
     s
 }
 
+const PR_OBJECTS: usize = 289;
+const NIGHTLY_OBJECTS: usize = 10_000;
+
 #[test]
+fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
+    backfill_restart(32, 4, PR_OBJECTS)
+}
+
+#[test]
+#[ignore = "heavy: full bucket backfill"]
 fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<()> {
+    backfill_restart(500, 8, NIGHTLY_OBJECTS)
+}
+
+fn assert_exact_embeddings(objects: usize, calls: usize) {
+    assert_eq!(
+        calls, objects,
+        "backfill embedded a document more than once"
+    );
+}
+
+#[test]
+fn backfill_rejects_reembedding_at_both_scales() {
+    for objects in [PR_OBJECTS, NIGHTLY_OBJECTS] {
+        assert!(
+            std::panic::catch_unwind(|| assert_exact_embeddings(objects, objects + 1)).is_err()
+        );
+    }
+}
+
+fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
+    let interrupted = page * steps;
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("ac1.img");
     let reader = Arc::new(InMemBucketReader::new());
-    const TOTAL: usize = 10_000;
-    for i in 0..TOTAL {
+    for i in 0..total {
         let key = format!("doc-{i:05}.txt");
         let etag = format!("etag-{i:05}");
         let body = format!("gamja document number {i} content alpha beta").into_bytes();
@@ -358,7 +387,7 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     req.provider_id = Some("local-4d".into());
     req.sparse_bm25 = Some(false);
 
-    // Phase 1: create store, enable toggle, backfill partway (4,000 objects), then simulate crash/restart.
+    // Phase 1: create store, enable toggle, backfill partway, then simulate crash/restart.
     let target_table_name;
     {
         // 16 GiB sparse image gives a 2 GiB B+Tree window (capacity/8 = 32 segments) while using
@@ -376,9 +405,9 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
         assert_eq!(st.state, BucketAutoIndexPhase::Backfilling);
         target_table_name = st.target_table.clone();
 
-        // Advance 4,000 objects (8 pages x 500 = 4,000), running checkpoint + GC periodically.
-        for step in 0..8 {
-            rt.step_bucket_jobs(500)?;
+        // Advance several pages, running checkpoint + GC periodically.
+        for step in 0..steps {
+            rt.step_bucket_jobs(page)?;
             if step % 2 == 1 {
                 fx.run_gc()?;
             }
@@ -391,12 +420,12 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
             rt.list_dlq(Some("bucket.docs"), 1, None)?.entries.first()
         );
         assert_eq!(mid.state, BucketAutoIndexPhase::Backfilling);
-        assert_eq!(mid.indexed, 4_000);
-        assert_eq!(embed_calls.load(Ordering::Relaxed), 4_000);
+        assert_eq!(mid.indexed, interrupted as u64);
+        assert_eq!(embed_calls.load(Ordering::Relaxed), interrupted);
         // Drop runtime + fixture (simulated crash/restart).
     }
 
-    // Phase 2: reopen from disk and resume to 10,000 with ZERO re-embeds of the first 4,000 docs!
+    // Phase 2: reopen from disk and resume without re-embedding the checkpointed prefix.
     let fx = SingleNodeFixture::open(&img)?;
     let engine = fx.tr.engine().clone();
     let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
@@ -407,7 +436,7 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     rt.set_reconcile_interval_ms(0);
 
     let mut post_steps = 0usize;
-    while rt.step_bucket_jobs(500)? > 0 {
+    while rt.step_bucket_jobs(page)? > 0 {
         post_steps += 1;
         if post_steps.is_multiple_of(2) {
             fx.run_gc()?;
@@ -415,24 +444,20 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     }
     let done = rt.get_bucket_auto_index("docs")?;
     assert_eq!(done.state, BucketAutoIndexPhase::Ready);
-    assert_eq!(done.indexed, TOTAL as u64);
+    assert_eq!(done.indexed, total as u64);
     assert_eq!(done.failed, 0);
     assert_eq!(done.pending, 0);
 
-    // Exact zero re-embeds: 10,000 total single-chunk objects -> exactly 10,000 embed calls!
-    assert_eq!(embed_calls.load(Ordering::Relaxed), TOTAL);
+    // Exact zero re-embeds: one call per single-chunk object.
+    assert_exact_embeddings(total, embed_calls.load(Ordering::Relaxed));
 
     // Spot-check first, mid (around restart boundary), and last documents exist in the RAG table.
     let tid = engine
         .get_table_schema_by_name(&TableName::parse(&target_table_name)?)?
         .id;
-    for k in [
-        "doc-00000.txt",
-        "doc-03999.txt",
-        "doc-04000.txt",
-        "doc-09999.txt",
-    ] {
-        assert_eq!(query_doc_chunks(&engine, tid, "docs", k)?, 1);
+    for index in [0, interrupted - 1, interrupted, total - 1] {
+        let key = format!("doc-{index:05}.txt");
+        assert_eq!(query_doc_chunks(&engine, tid, "docs", &key)?, 1);
     }
     Ok(())
 }

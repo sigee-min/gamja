@@ -18,7 +18,6 @@ Subcommands:
   measure          Rewrite the manifest from CI run-job reports, JUnit and raw job logs, taking the
                    per-unit maximum over every attempt given.
   seed-timings     Add a zero seed for workspace packages missing from the manifest.
-  compiler-cache-key  Resolve and log the main-only rolling compiler-cache restore keys.
   install-mold     Verify the pinned linker archive (cached or downloaded) before installation.
 """
 from __future__ import annotations
@@ -40,6 +39,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable
 
 import affected
+import tiers
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 TIMINGS_PATH = REPO_ROOT / "scripts" / "ci" / "timings.json"
@@ -117,16 +117,11 @@ CACHE_WRITE_ENV = "CI_CACHE_WRITE"
 CACHE_WRITE_EXPR = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
 CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'"
 COMPILER_CACHE_MARKERS = ("target", "sccache")
-BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
+BANNED_CACHE_WRITERS = ("SCCACHE_DIR", "Swatinem/rust-cache", "mozilla-actions/sccache-action")
 COMPILE_JOBS = ("lint", "build")
 # Fingerprint once in lint from the profile, dependency lock, workspace-hack manifest, pinned
 # toolchain/linker workflow and Cargo config; the exact revision suffix makes immutable main
 # snapshots refresh on pushes.
-CACHE_FINGERPRINT_EXPR = "${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/workspace-hack/Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}"
-CACHE_KEY_STEP = "python3 scripts/ci/pipeline.py compiler-cache-key"
-CACHE_SUMMARY_STEP = "python3 scripts/ci/pipeline.py compiler-cache-summary"
-CACHE_KEY_OUTPUT = "${{ steps.compiler-cache-key.outputs.key }}"
-CACHE_PREFIX_OUTPUT = "${{ steps.compiler-cache-key.outputs.restore_prefix }}"
 MOLD_VERSION = "3.0.0"
 MOLD_SHA256 = "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
 MOLD_RELEASE = f"mold-{MOLD_VERSION}-x86_64-linux"
@@ -265,7 +260,9 @@ def rustc_guard_env(base: dict[str, str], guard_dir: pathlib.Path) -> dict[str, 
         encoding="utf-8",
     )
     guard.chmod(0o755)
-    env = {k: v for k, v in base.items() if k not in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
+    forbidden = {"RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                 "ACTIONS_RUNTIME_TOKEN", "ACTIONS_RESULTS_URL"}
+    env = {k: v for k, v in base.items() if k not in forbidden}
     env.update({"RUSTC": str(guard), "CARGO_BUILD_RUSTC": str(guard)})
     return env
 
@@ -872,59 +869,20 @@ def workflow_steps(ci_yml_text: str) -> list[tuple[int, str]]:
     return [(n, "\n".join(body)) for n, body in steps]
 
 
-def compiler_cache_keys(
-    job: str, runner_os: str, runner_arch: str, fingerprint: str, sha: str, base_sha: str = "",
-) -> tuple[str, str]:
-    """Exact main revision first, then only snapshots with the same compile fingerprint.
-
-    A PR's exact key names its main base, not the synthetic merge commit. Only the workflow's
-    CI_CACHE_WRITE authority can save a snapshot; this helper never grants write permission.
-    """
-    if job not in COMPILE_JOBS or not all(re.fullmatch(r"[A-Za-z0-9]+", v) for v in (runner_os, runner_arch)):
-        raise ValueError("invalid compiler cache runner or job")
-    revision = base_sha or sha
-    if not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or not re.fullmatch(r"[a-f0-9]{40}", revision):
-        raise ValueError("compiler cache requires a fingerprint and full commit SHA")
-    prefix = f"sccache-{job}-{runner_os}-{runner_arch}-{fingerprint}-"
-    return prefix + revision, prefix
+def pack_locally(scope: dict[str, Any]) -> bool:
+    """Keep a short single shard on its compiler VM. Fixed units need the dedicated job."""
+    if (scope["full"] or scope["web"] or scope["smoke"] or scope["console"]
+            or not scope["lint"] or not scope["test_packages"] or scope["fixed_units"]):
+        return False
+    timings = scoped_timings(load_timings(), scope)
+    plan = plan_test_jobs(timings)
+    return not plan["assignments"][1] and plan["loads_secs"][0] <= 90
 
 
-def format_compiler_cache_summary(
-    primary_key: str, matched_key: str, cache_hit: str
-) -> str:
-    """Summarize which compiler cache key was restored and whether it was exact, fallback, or miss."""
-    if cache_hit.strip().lower() == "true" and matched_key:
-        return f"Compiler cache restore: **exact** (`{matched_key}`)"
-    if matched_key:
-        return (
-            f"Compiler cache restore: **fallback** (`{matched_key}`; "
-            f"exact key `{primary_key}` not yet cached)"
-        )
-    return f"Compiler cache restore: **miss** (no snapshot for `{primary_key}`)"
-
-
-def cmd_compiler_cache_summary(_args: argparse.Namespace) -> int:
-    line = format_compiler_cache_summary(
-        os.environ.get("CI_CACHE_PRIMARY_KEY", ""),
-        os.environ.get("CI_CACHE_MATCHED_KEY", ""),
-        os.environ.get("CI_CACHE_HIT", ""),
-    )
-    print(line)
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as out:
-            out.write(line + "\n\n")
-    return 0
-
-
-def cmd_compiler_cache_key(_args: argparse.Namespace) -> int:
-    key, prefix = compiler_cache_keys(
-        os.environ["GITHUB_JOB"], os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"],
-        os.environ["CI_CACHE_FINGERPRINT"], os.environ["GITHUB_SHA"], os.environ.get("CI_CACHE_BASE_SHA", ""),
-    )
-    print(f"Compiler cache restore order: exact={key}, prefix={prefix}")
+def cmd_placement(_args: argparse.Namespace) -> int:
+    packed = pack_locally(json.loads(os.environ["CI_SCOPE"]))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        out.write(f"key={key}\nrestore_prefix={prefix}\n")
+        print(f"packed={str(packed).lower()}", file=out)
     return 0
 
 
@@ -955,6 +913,15 @@ def cmd_install_mold(_args: argparse.Namespace) -> int:
         f"{MOLD_RELEASE}/bin",
     ], check=True)
     subprocess.run([str(mold_dir / "bin/mold"), "--version"], check=True)
+    # Time real links without changing compiler flags or the verified binary.
+    bin_dir = mold_dir / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    linker = bin_dir / "ld.mold"
+    linker.unlink(missing_ok=True)
+    linker.write_text("""#!/bin/bash
+exec /usr/bin/time -a -o "$RUNNER_TEMP/link-seconds" -f '%e' "$(dirname "$0")/mold" "$@"
+""")
+    linker.chmod(0o755)
     with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as out:
         out.write(f"{mold_dir / 'bin'}\n")
     return 0
@@ -979,12 +946,11 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             guard = re.search(r"^\s+if:\s*(.*)$", step, re.MULTILINE)
             if not guard or CACHE_WRITE_GUARD not in guard.group(1):
                 errors.append(f"ci.yml line {line}: actions/cache/save must be gated on `{CACHE_WRITE_GUARD}`")
-        elif re.search(r"uses:\s*actions/cache@", step):
+        if re.search(r"uses:\s*actions/cache(?:/save|/restore)?@", step):
             body = step.split("with:", 1)[-1]
             if any(marker in body.lower() for marker in COMPILER_CACHE_MARKERS):
                 errors.append(
-                    f"ci.yml line {line}: compiler output must be cached via actions/cache/restore plus a "
-                    f"`{CACHE_WRITE_GUARD}`-gated actions/cache/save, not a combined actions/cache step"
+                    f"ci.yml line {line}: compiler output must never use directory archives"
                 )
 
     for var, value in FINGERPRINT_ENV.items():
@@ -999,32 +965,17 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
     if re.search(r"\blld\b", ci_yml_text):
         errors.append("ci.yml must use mold, never lld")
     lint = blocks.get("lint", "")
-    if (f"COMPILER_CACHE_FINGERPRINT: {CACHE_FINGERPRINT_EXPR}" not in lint
-            or "compiler_cache_fingerprint: ${{ steps.scope.outputs.compiler_cache_fingerprint }}" not in lint
-            or "compiler_cache_fingerprint=%s" not in lint):
-        errors.append("ci.yml lint must compute and export the shared compiler cache fingerprint")
+    mode = "SCCACHE_GHA_RW_MODE: process.env.CI_CACHE_WRITE === 'true' ? 'READ_WRITE' : 'READ_ONLY'"
+    if (ci_yml_text.count(mode) != 1 or ci_yml_text.count("SCCACHE_GHA_RW_MODE") != 1
+            or ci_yml_text.count("SCCACHE_GHA_ENABLED") != 1 or "ACTIONS_CACHE_SERVICE_V2: 'true'" not in lint
+            or "with: &compiler-cache" not in lint or "with: *compiler-cache" not in blocks.get("build", "")):
+        errors.append("ci.yml must use the shared read-only off-main compiler cache")
+    for credential in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RESULTS_URL"):
+        if ci_yml_text.count(credential) != 3 or lint.count(credential) != 3:
+            errors.append("runtime credentials must stay in the cache startup step")
     for job_id in COMPILE_JOBS:
         block = blocks.get(job_id, "")
         steps = [step for _, step in workflow_steps(block)]
-        source = "steps.scope" if job_id == "lint" else "needs.lint"
-        keys = [step for step in steps if "id: compiler-cache-key" in step]
-        if len(keys) != 1 or not all(token in keys[0] for token in (
-            CACHE_KEY_STEP, "CI_CACHE_FINGERPRINT: ${{ " + source + ".outputs.compiler_cache_fingerprint }}",
-            "CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
-        )):
-            errors.append(f"ci.yml compiling job `{job_id}` must derive and log its main compiler cache keys")
-        restores = [step for step in steps if "id: sccache-cache" in step]
-        if len(restores) != 1 or "actions/cache/restore@" not in restores[0] or not all(
-            re.search(rf"^\s+{re.escape(name)}: {re.escape(value)}\s*$", restores[0], re.MULTILINE)
-            for name, value in (("key", CACHE_KEY_OUTPUT), ("restore-keys", CACHE_PREFIX_OUTPUT))
-        ):
-            errors.append(f"ci.yml compiling job `{job_id}` must restore only its exact key and fingerprint prefix")
-        saves = [step for step in steps if "actions/cache/save@" in step and "SCCACHE_DIR" in step]
-        if len(saves) != 1 or not all(token in saves[0] for token in (
-            "success()", CACHE_WRITE_GUARD, "steps.sccache-cache.outputs.cache-hit != 'true'",
-            "key: ${{ steps.sccache-cache.outputs.cache-primary-key }}",
-        )):
-            errors.append(f"ci.yml compiling job `{job_id}` must save rolling main snapshots only on success")
         if any("apt-get" in step and "mold" in step for step in steps):
             errors.append(
                 f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned archive, not apt-get"
@@ -1053,16 +1004,8 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             errors.append(
                 f"ci.yml compiling job `{job_id}` must verify and install mold after cache restore on hits and misses"
             )
-        if not any(
-            CACHE_SUMMARY_STEP in step
-            and "CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}" in step
-            and "CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}" in step
-            and "CI_CACHE_HIT: ${{ steps.sccache-cache.outputs.cache-hit }}" in step
-            for step in steps
-        ):
-            errors.append(
-                f"ci.yml compiling job `{job_id}` must report the restored compiler cache key in its summary"
-            )
+        if not any("python3 scripts/ci/compiler.py report" in step for step in steps):
+            errors.append(f"{job_id} must report compiler statistics")
         if not re.search(r"^      RUSTC_WRAPPER:\s*sccache\s*$", blocks.get(job_id, ""), re.MULTILINE):
             errors.append(f"ci.yml compiling job `{job_id}` must set `RUSTC_WRAPPER: sccache`")
     toolchains = set(re.findall(r"uses:\s*dtolnay/rust-toolchain@(\S+)", ci_yml_text))
@@ -1171,6 +1114,8 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml must cancel superseded PR and main heads")
     if "git/ref/heads/main" not in ci_yml_text or '"$head" == "$GITHUB_SHA"' not in ci_yml_text:
         errors.append("ci.yml must verify the current main head before cache publication")
+    if "needs.lint.outputs.packed == 'false'" not in build or 'outputs["local_test"] != "success"' not in agg:
+        errors.append("packed tests must reach the required result")
     for job in ("web", "build"):
         if f"    needs: [lint]\n    if: needs.lint.outputs.{job} == 'true'" not in blocks.get(job, ""):
             errors.append(f"ci.yml must gate {job} at job level on lint scope")
@@ -1450,6 +1395,11 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
             (repo_root / ".config/nextest.durability.filter").read_text(encoding="utf-8"),
         )
     )
+    tiers.budgets(nextest_toml)
+    nightly = (repo_root / ".github/workflows/nightly.yml").read_text()
+    steps = ["python3 scripts/ci/tiers.py discover", "--profile heavy --run-ignored only", "python3 scripts/ci/tiers.py executed"]
+    if not (0 < nightly.find(steps[0]) < nightly.find(steps[1]) < nightly.find(steps[2])):
+        errors.append("nightly must prove heavy discovery and execution")
     errors.extend(validate_archive_config(nextest_toml))
     ci_yml = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     smoke_edge = (repo_root / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
@@ -1873,6 +1823,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     temp.mkdir(parents=True, exist_ok=True)
     bin_dir = workspace / CI_BINS_DIR
     cfg = args.config_file
+    budgets = tiers.budgets(pathlib.Path(cfg).read_text())
     cpus = runner_cpus()
     runner = JobRunner()
     print(
@@ -1898,11 +1849,13 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         invocations.append((shard, [str(unit_package(shard))], unit_partition(shard)))
 
     def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
+        extra = ["--run-ignored", "all"] if profile == "default" else []
+        expr = profile_expr("fast" if profile == "default" else profile, pkgs)
         part = ["--partition", partition] if partition else []
         return runner.phase(
             label,
             ["cargo-nextest", "nextest", "list", "--config-file", cfg, "--profile", profile, *reuse,
-             "--message-format", "json", "-E", profile_expr(profile, pkgs), *part],
+             "--message-format", "json", "-E", expr, *extra, *part],
             env=base_env,
             cwd=str(workspace),
             stdout_path=str(out),
@@ -1913,12 +1866,14 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         proofs: dict[str, dict[str, Any]] = {}
         for name, pkgs, partition in invocations:
             tag = _unit_tag(name)
+            selected = []
             for profile in PROFILES:
                 out = temp / f"nextest-list-{profile}-{tag}.json"
                 if nextest_list(profile, f"list {profile} {name}", pkgs, partition, out) != 0:
                     return 1
                 listing[f"{profile} {name}"] = count_listed_tests(out)
                 if partition is None:
+                    selected.append(listed_test_ids(out))
                     continue
                 # Exactly-once proof on the archived list: every `count:k/N` of this package.
                 n = int(partition.rsplit("/", 1)[1])
@@ -1932,6 +1887,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
                         return 1
                     parts.append(listed_test_ids(k_out))
                 full = listed_test_ids(full_out)
+                selected.append(full)
                 errs = partition_errors(full, parts)
                 if listed_test_ids(out) != parts[int(partition.split(":")[1].split("/")[0]) - 1]:
                     errs.append("own shard list differs from its proof list")
@@ -1940,6 +1896,10 @@ def cmd_run_job(args: argparse.Namespace) -> int:
                     for e in errs:
                         print(f"[{name}] PARTITION PROOF FAILED ({profile}): {e}", file=sys.stderr)
                     return 1
+            inventory = temp / f"inventory-{tag}.json"
+            if nextest_list("default", f"inventory {name}", pkgs, None, inventory):
+                return 1
+            tiers.validate_inventory(json.loads(inventory.read_text()), selected)
         report["listed_tests"] = listing
         report["partition_proofs"] = proofs
         rc_all = 0
@@ -1955,7 +1915,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
                 rc = runner.phase(
                     f"nextest {profile} {name}",
                     ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *reuse,
-                     "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=warn",
+                     "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=fail",
                      "-E", profile_expr(profile, pkgs), *part],
                     env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
                     cwd=str(workspace),
@@ -1965,7 +1925,12 @@ def cmd_run_job(args: argparse.Namespace) -> int:
                 junit = workspace / "target" / "nextest" / profile / "junit.xml"
                 if junit.is_file():
                     shutil.copy2(junit, temp / f"junit-{profile}-{tag}.xml")
+                    if tiers.executed(junit, budgets[profile]) != listed_test_ids(temp / f"nextest-list-{profile}-{tag}.json"):
+                        print(f"execution mismatch: {profile} {name}", file=sys.stderr)
+                        rc = 1
                     junit.unlink()
+                else:
+                    rc = 1
                 rc_all = rc_all or rc
         return rc_all
 
@@ -2026,6 +1991,10 @@ def cmd_run_job(args: argparse.Namespace) -> int:
                 junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
                 if junit.is_file():
                     shutil.copy2(junit, temp / "junit-metrics.xml")
+                    if not tiers.executed(junit, budgets["fast"]):
+                        rc = 1
+                else:
+                    rc = 1
         if rc == 0:
             rc = runner.phase("metrics: collect", collect_args, env=base_env)
         if rc != 0:
@@ -2339,13 +2308,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--repo-root", default=str(REPO_ROOT))
     p_cw.set_defaults(func=cmd_check_workflow)
 
-    sub.add_parser("compiler-cache-key", help="Resolve and log rolling compiler cache keys").set_defaults(
-        func=cmd_compiler_cache_key,
-    )
-
-    sub.add_parser("compiler-cache-summary", help="Write restored compiler cache key summary").set_defaults(
-        func=cmd_compiler_cache_summary,
-    )
+    sub.add_parser("placement", help="Place a short shard on lint").set_defaults(func=cmd_placement)
 
     sub.add_parser("install-mold", help="Verify the pinned mold archive before installing it").set_defaults(
         func=cmd_install_mold,

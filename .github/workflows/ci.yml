@@ -30,10 +30,6 @@ env:
   # CARGO_PROFILE_* (`pipeline.py check-workflow`).
   RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
   CARGO_INCREMENTAL: "0"
-  # sccache local-disk backend persisted by actions/cache: restored on every event, saved only
-  # under CI_CACHE_WRITE. The sccache GHA backend writes from every event and is banned.
-  SCCACHE_DIR: /home/runner/.cache/sccache
-  SCCACHE_CACHE_SIZE: 3G
 
 # Lint owns scope and format. Build publishes one plan and one overlay per active shard.
 jobs:
@@ -43,10 +39,6 @@ jobs:
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
-      # The containerized Compose smoke build's own sccache local-disk dir (#976). It shares this
-      # job's single sccache key but not the live host SCCACHE_DIR, so the host and container
-      # sccache servers never trim one LRU directory concurrently.
-      GAMJA_SMOKE_SCCACHE_DIR: /home/runner/.cache/sccache-smoke
     outputs:
       build_ui: ${{ steps.scope.outputs.build_ui }}
       scope: ${{ steps.scope.outputs.scope }}
@@ -58,7 +50,8 @@ jobs:
       console: ${{ steps.scope.outputs.console }}
       web: ${{ steps.scope.outputs.web }}
       smoke: ${{ steps.scope.outputs.smoke }}
-      compiler_cache_fingerprint: ${{ steps.scope.outputs.compiler_cache_fingerprint }}
+      packed: ${{ steps.placement.outputs.packed }}
+      local_test: ${{ steps.local-test.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,12 +63,9 @@ jobs:
 
       - id: scope
         name: Compute shared affected scope (full on main pushes)
-        env:
-          COMPILER_CACHE_FINGERPRINT: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/workspace-hack/Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}
         run: |
           set -euo pipefail
           unset RUSTC_WRAPPER
-          printf 'compiler_cache_fingerprint=%s\n' "$COMPILER_CACHE_FINGERPRINT" >>"$GITHUB_OUTPUT"
           if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
             python3 scripts/ci/affected.py ci-scope --base "$CI_BASE_SHA" >>"$GITHUB_OUTPUT"
           else
@@ -148,7 +138,7 @@ jobs:
         run: python3 scripts/ci/pipeline.py install-mold
 
       - name: Install cargo-audit and cargo-deny
-        if: steps.scope.outputs.lint == 'true'
+        if: steps.scope.outputs.full == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit,cargo-deny
@@ -166,30 +156,42 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
-      # Main writes an immutable snapshot per successful revision. PRs prefer their base
-      # revision and may restore only older snapshots with the identical compile fingerprint.
-      - id: compiler-cache-key
-        if: steps.scope.outputs.lint == 'true'
-        name: Resolve and log compiler cache restore keys
+      - id: placement
         env:
-          CI_CACHE_FINGERPRINT: ${{ steps.scope.outputs.compiler_cache_fingerprint }}
-          CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/pipeline.py compiler-cache-key
+          CI_SCOPE: ${{ steps.scope.outputs.scope }}
+        run: python3 scripts/ci/pipeline.py placement
 
-      - id: sccache-cache
-        if: steps.scope.outputs.lint == 'true'
-        name: Restore sccache (main scope, read-only off main)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Install nextest for a local shard or harness self-test
+        if: steps.placement.outputs.packed == 'true' || steps.scope.outputs.pipeline_tests == 'true'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          path: |
-            ${{ env.SCCACHE_DIR }}
-            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
-          key: ${{ steps.compiler-cache-key.outputs.key }}
-          restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
+          tool: cargo-nextest@0.9.152
 
-      - name: Configure sccache
+      - name: Start verified compiler cache
         if: steps.scope.outputs.lint == 'true'
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with: &compiler-cache
+          script: |
+            const {execFileSync} = require('node:child_process')
+            const {PATH, HOME, RUNNER_TEMP, ACTIONS_RUNTIME_TOKEN, ACTIONS_RESULTS_URL} = process.env
+            const env = {PATH, HOME, RUNNER_TEMP}
+            const bin = execFileSync('python3', ['scripts/ci/compiler.py', 'install'], {env, encoding: 'utf8'}).trim()
+            core.addPath(require('node:path').dirname(bin))
+            if (!ACTIONS_RUNTIME_TOKEN || !ACTIONS_RESULTS_URL) {
+              core.exportVariable('RUSTC_WRAPPER', '')
+              core.info('Remote compiler cache disabled')
+              return
+            }
+            try {
+              execFileSync(bin, ['--start-server'], {stdio: 'ignore', env: {
+                ...env, ACTIONS_RUNTIME_TOKEN, ACTIONS_RESULTS_URL, ACTIONS_CACHE_SERVICE_V2: 'true',
+                SCCACHE_GHA_ENABLED: 'on', SCCACHE_IDLE_TIMEOUT: '0',
+                SCCACHE_GHA_RW_MODE: process.env.CI_CACHE_WRITE === 'true' ? 'READ_WRITE' : 'READ_ONLY'
+              }})
+            } catch {
+              core.exportVariable('RUSTC_WRAPPER', '')
+              core.info('Remote compiler cache unavailable')
+            }
 
       # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
       # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
@@ -253,18 +255,30 @@ jobs:
           fi
           python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
 
+      - id: local-build
+        if: steps.placement.outputs.packed == 'true'
+        env:
+          CI_SCOPE: ${{ steps.scope.outputs.scope }}
+        run: |
+          sudo apt-get update
+          bash scripts/ci/setup-function-sandbox.sh
+          python3 scripts/ci/pipeline.py build-archive --workspace "$GITHUB_WORKSPACE" \
+            --scope "$CI_SCOPE" --report-out "$RUNNER_TEMP/gamja-ci/build-report.json"
+
       - name: Show sccache statistics
         if: ${{ steps.scope.outputs.lint == 'true' && (always()) }}
+        run: python3 scripts/ci/compiler.py report
+
+      - id: local-test
+        if: steps.placement.outputs.packed == 'true'
         env:
-          CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-          CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
-          CI_CACHE_HIT: ${{ steps.sccache-cache.outputs.cache-hit }}
+          ACTIVE: ${{ steps.local-build.outputs.active_jobs }}
         run: |
-          python3 scripts/ci/pipeline.py compiler-cache-summary
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
-            sccache --stop-server >/dev/null 2>&1 || true
-          fi
+          test "$ACTIVE" = '[1]'
+          cp -R target/ci-shards/test-1/. .
+          unset RUSTC_WRAPPER
+          python3 scripts/ci/pipeline.py run-job --job 1 --workspace "$GITHUB_WORKSPACE" \
+            --temp-dir "$RUNNER_TEMP/gamja-ci" --report-out "$RUNNER_TEMP/gamja-ci/job-report.json"
 
       - &main-head
         id: main-head
@@ -290,15 +304,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
           key: ${{ steps.mold-cache.outputs.cache-primary-key }}
-
-      - name: Save sccache (main push only)
-        if: ${{ steps.scope.outputs.lint == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.SCCACHE_DIR }}
-            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
-          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   web:
     name: Console Web (typecheck, build, test)
@@ -350,7 +355,7 @@ jobs:
   build:
     name: Build test archive (nextest)
     needs: [lint]
-    if: needs.lint.outputs.build == 'true'
+    if: needs.lint.outputs.build == 'true' && needs.lint.outputs.packed == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -409,25 +414,9 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
-      # Main writes an immutable snapshot per successful revision. PRs prefer their base
-      # revision and may restore only older snapshots with the identical compile fingerprint.
-      - id: compiler-cache-key
-        name: Resolve and log compiler cache restore keys
-        env:
-          CI_CACHE_FINGERPRINT: ${{ needs.lint.outputs.compiler_cache_fingerprint }}
-          CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/pipeline.py compiler-cache-key
-
-      - id: sccache-cache
-        name: Restore sccache (main scope, read-only off main)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: ${{ steps.compiler-cache-key.outputs.key }}
-          restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
-
-      - name: Configure sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Start verified compiler cache
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with: *compiler-cache
 
       - id: build-archive
         name: Compile affected CI graph once (per-shard nextest archives)
@@ -475,16 +464,7 @@ jobs:
 
       - name: Show sccache statistics
         if: ${{ always() }}
-        env:
-          CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-          CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
-          CI_CACHE_HIT: ${{ steps.sccache-cache.outputs.cache-hit }}
-        run: |
-          python3 scripts/ci/pipeline.py compiler-cache-summary
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
-            sccache --stop-server >/dev/null 2>&1 || true
-          fi
+        run: python3 scripts/ci/compiler.py report
 
       - *main-head
 
@@ -503,13 +483,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
           key: ${{ steps.mold-cache.outputs.cache-primary-key }}
-
-      - name: Save sccache (main push only)
-        if: ${{ success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.sccache-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   test:
     needs: [build]
@@ -759,8 +732,6 @@ jobs:
           for key, env in (("base_sha", "CI_BASE_SHA"), ("head_sha", "CI_HEAD_SHA"), ("revision", "GITHUB_SHA")):
               if scope[key] != os.environ[env]:
                   raise SystemExit(f"Stale plan for {key}")
-          if not outputs.get("compiler_cache_fingerprint"):
-              raise SystemExit("Missing compiler fingerprint")
           for key in ("full", "web", "lint", "console", "smoke"):
               if type(scope[key]) is not bool:
                   raise SystemExit(f"Invalid flag for {key}")
@@ -783,6 +754,12 @@ jobs:
                   raise SystemExit("Unverified empty plan")
           if scope["clippy_packages"] and not outputs.get("clippy_scope"):
               raise SystemExit("Missing clippy selection")
+          if outputs["packed"] not in ("true", "false"):
+              raise SystemExit("Missing placement")
+          if outputs["packed"] == "true":
+              if not build or scope["full"] or scope["fixed_units"] or outputs["local_test"] != "success":
+                  raise SystemExit("Missing packed test result")
+              build = False
           if build:
               shards = jobs["build"]["outputs"]["active_jobs"]
               if shards not in ("[1]", "[2]", "[1,2]") or (scope["full"] and shards != "[1,2]"):
