@@ -188,12 +188,8 @@ pub(crate) fn handle_device_approve(
             headers,
             &device_csrf(token, &decision.confirmation),
         )?;
-        svc.idp.approve_device_code(
-            &decision.confirmation,
-            &claims.tenant,
-            &claims.sub,
-            decision.approve,
-        )?;
+        svc.idp
+            .approve_device_code(&decision.confirmation, &claims, decision.approve)?;
         Ok(decision.approve)
     });
     match result {

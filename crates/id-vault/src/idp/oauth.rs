@@ -91,6 +91,14 @@ fn default_scope() -> String {
     "openid profile email".to_owned()
 }
 
+pub(super) fn granted_scope(requested: &str, allowed: &[String]) -> String {
+    requested
+        .split(' ')
+        .filter(|scope| !scope.is_empty() && allowed.iter().any(|entry| entry == scope))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 struct MintUserReq<'a> {
     tenant: &'a str,
     user_id: &'a str,
@@ -193,7 +201,7 @@ impl OidcIdp {
             client_id: req.client_id.clone(),
             user_id: req.user_id.clone(),
             redirect_uri: req.redirect_uri.clone(),
-            scope: req.scope.clone(),
+            scope: granted_scope(&req.scope, &client.allowed_scopes),
             code_challenge: req.code_challenge.clone(),
             nonce: req.nonce.clone(),
             session_tags: req.session_tags.clone(),
@@ -227,14 +235,20 @@ impl OidcIdp {
         )
     }
 
-    pub fn approve_device_code(
+    pub(crate) fn approve_device_code(
         &self,
-        device_code: &str,
-        tenant: &str,
-        user_id: &str,
+        confirmation: &str,
+        session: &OidcClaims,
         approve: bool,
     ) -> Result<()> {
-        device::approve_device_code(&self.store, device_code, tenant, user_id, approve)
+        device::approve_device_code(
+            &self.store,
+            confirmation,
+            &session.tenant,
+            &session.sub,
+            approve,
+            session.auth_time.ok_or(Error::Unauthorized)?,
+        )
     }
 
     pub fn exchange_auth_code(
@@ -288,7 +302,7 @@ impl OidcIdp {
             nonce: rec.nonce,
             session_tags: &rec.session_tags,
             existing_family: None,
-            auth_time: rec.auth_time.or_else(|| Some(now_secs())),
+            auth_time: rec.auth_time,
             token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
     }
@@ -298,17 +312,16 @@ impl OidcIdp {
         device_code: &str,
         client_id: &str,
     ) -> Result<TokenResponse> {
-        let (tenant, user_id, scope) =
-            device::consume_device_code(&self.store, device_code, client_id)?;
+        let grant = device::consume_device_code(&self.store, device_code, client_id)?;
         self.mint_user_tokens(&MintUserReq {
-            tenant: &tenant,
-            user_id: &user_id,
+            tenant: &grant.tenant,
+            user_id: &grant.user_id,
             client_id,
-            scope: &scope,
+            scope: &grant.scope,
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,
-            auth_time: Some(now_secs()),
+            auth_time: Some(grant.auth_time),
             token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
     }
@@ -484,7 +497,7 @@ impl OidcIdp {
         for (k, v) in &user.principal_tags {
             tags.insert(k.clone(), v.clone());
         }
-        let claims = build_claims_struct(&ClaimsInput {
+        let access = ClaimsInput {
             issuer: &self.issuer,
             tenant: req.tenant,
             sub: &user.user_id,
@@ -498,12 +511,37 @@ impl OidcIdp {
             email_verified: Some(user.email_verified),
             groups,
             scope: Some(req.scope.to_owned()),
-            nonce: req.nonce.clone(),
+            nonce: None,
             tags: &tags,
             session_tags: req.session_tags,
             transitive_tag_keys: &user.transitive_tag_keys,
-        })?;
-        let access_token = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
+        };
+        let sign = jwks::jwt_signer(&self.store, &self.keys)?;
+        let access_token = sign(&build_claims_struct(&access)?)?;
+        // Only an initial user authentication can assert identity. A refresh
+        // family may originate from token exchange and carries no request nonce.
+        let id_token = if req.existing_family.is_none()
+            && req.token_purpose == TOKEN_PURPOSE_INTERACTIVE
+            && req.scope.split(' ').any(|scope| scope == "openid")
+        {
+            let empty = BTreeMap::new();
+            let identity = ClaimsInput {
+                token_use: jwks::TOKEN_USE_ID,
+                auth_time: Some(req.auth_time.ok_or(Error::Unauthorized)?),
+                nonce: req.nonce.clone(),
+                scope: None,
+                groups: Vec::new(),
+                tags: &empty,
+                session_tags: &empty,
+                transitive_tag_keys: &[],
+                email: None,
+                email_verified: None,
+                ..access
+            };
+            Some(sign(&build_claims_struct(&identity)?)?)
+        } else {
+            None
+        };
 
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
@@ -545,10 +583,10 @@ impl OidcIdp {
         })?;
 
         Ok(TokenResponse {
-            access_token: access_token.clone(),
+            access_token,
             token_type: "Bearer".to_owned(),
             expires_in: DEFAULT_TOKEN_TTL_SECS,
-            id_token: Some(access_token),
+            id_token,
             refresh_token: Some(refresh),
             scope: Some(req.scope.to_owned()),
             issued_token_type: None,
