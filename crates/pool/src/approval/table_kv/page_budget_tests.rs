@@ -237,10 +237,22 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
 
     let committed_order = coord.committed_order();
     assert_eq!(cluster.roots[0].last_order(), start_order + 2);
+    assert_eq!(committed_order, start_order + 2);
+    // Quorum only requires one follower. Let the primary's handoff queue
+    // the commit fence behind each follower's append before promotion.
+    cluster.routers[0]
+        .demote_all_to_follower()
+        .expect("primary")
+        .shutdown();
     for follower in &followers {
-        follower.replicated_log().commit_through(committed_order)?;
+        assert_eq!(follower.last_log().order, committed_order);
+        assert_eq!(
+            follower.replicated_log().committed_floor()?,
+            committed_order
+        );
     }
     for (root, writer) in cluster.roots.iter().zip(&cluster.writers) {
+        assert_eq!(root.projected_order(), committed_order);
         assert_eq!(
             root.read_replicated_log(start_order, None, 8, 32 << 10, true)?
                 .entries
@@ -250,10 +262,6 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
         assert_replica_contents(writer, &rejected_keys)?;
     }
 
-    cluster.routers[0]
-        .demote_all_to_follower()
-        .expect("primary")
-        .shutdown();
     followers[0].promote_to_term(AuthorityTerm(2), committed_order)?;
     drop((coord, followers));
     let (coord, followers) = cluster.attach(dir, 1, AuthorityTerm(2))?;
@@ -283,7 +291,9 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
             || {},
         );
         reopened.routers[index].project_secondary_tails()?;
+        assert_eq!(root.last_order(), committed_order);
         root.project_through(committed_order)?;
+        assert_eq!(root.projected_order(), committed_order);
         assert_eq!(observed.load(Ordering::Relaxed), 0);
         assert_replica_contents(writer, &rejected_keys)?;
         additional_applications[index] = writer.last_order() - before_replay[index];
