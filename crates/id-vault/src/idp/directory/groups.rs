@@ -35,15 +35,20 @@ impl DirectoryService {
         };
         let pk = format!("{PK_GROUP_PREFIX}{tenant}#{group_name}");
         let entity_sk = format!("{tenant}#{group_name}");
-        self.store
-            .put_json(self.store.ids.idp_directory, &pk, SK_META, &rec, |item| {
+        self.store.put_json_if_absent(
+            self.store.ids.idp_directory,
+            &pk,
+            SK_META,
+            &rec,
+            |item| {
                 item.insert("entity_kind".to_owned(), AttributeValue::S("GROUP".into()));
                 item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
                 item.insert(
                     "gsi_tenant_group_pk".to_owned(),
                     AttributeValue::S(format!("{tenant}#{group_name}")),
                 );
-            })?;
+            },
+        )?;
         Ok(rec)
     }
 
@@ -143,3 +148,6 @@ impl DirectoryService {
         Ok((groups, tags))
     }
 }
+
+#[cfg(test)]
+mod tests;
