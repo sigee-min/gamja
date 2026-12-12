@@ -1,7 +1,10 @@
 use super::*;
 use crate::router::user::UserHttpAuth;
-use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
-use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
+use auth::authz::{
+    ActorAuthority, UpsertNamespaceInput, UpsertRoleInput, pure_eval::mint_principal,
+};
+use contracts::authz::{Arn, AuthMethod, AuthenticatedPrincipalSpec, PrincipalKind};
+use contracts::{branch_stack::stack_arn, iam_actions::branch};
 use std::collections::BTreeMap;
 
 pub(super) fn setup_roles(
@@ -38,25 +41,22 @@ pub(super) fn setup_roles(
         )?;
         Ok(())
     };
-    make_role(
-        "tenant-a",
-        "dev-a",
-        r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-a:stack/*"},
-                {"Effect":"Allow","Action":"branch:GetBranch","Resource":"arn:gamja:branch:*:projection:*"},
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-        false,
-    )?;
-    make_role(
-        "tenant-b",
-        "dev-b",
-        r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-        false,
-    )?;
+    for (ns, role) in [("tenant-a", "dev-a"), ("tenant-b", "dev-b")] {
+        let mut statements = vec![
+            serde_json::json!({"Effect":"Allow", "Action":"branch:*", "Resource":stack_arn("*", ns, "*")}),
+            serde_json::json!({"Effect":"Allow", "Action":"s3:*", "Resource":[
+                Arn::s3_bucket("shared-bucket").to_gamja_arn(),
+                Arn::s3_object("shared-bucket", "*").to_gamja_arn()
+            ]}),
+        ];
+        if ns == "tenant-a" {
+            statements.push(serde_json::json!({
+                "Effect":"Allow", "Action":branch::GET_BRANCH, "Resource":stack_arn("*", "projection", "*")
+            }));
+        }
+        let policy = serde_json::json!({"Version":"2012-10-17", "Statement":statements});
+        make_role(ns, role, &policy.to_string(), false)?;
+    }
     make_role(
         "root",
         "ops-admin",
@@ -67,9 +67,9 @@ pub(super) fn setup_roles(
     )?;
 
     let mk_auth = |ns: &str, role: &str, user: &str| -> Result<UserHttpAuth> {
-        let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        let principal = mint_principal(AuthenticatedPrincipalSpec {
             kind: PrincipalKind::RoleSession,
-            arn: format!("arn:gamja:iam::{ns}:role/{role}"),
+            arn: Arn::iam_role(ns, role).to_gamja_arn(),
             namespace: ns.into(),
             userid: user.into(),
             role_name: Some(role.into()),
