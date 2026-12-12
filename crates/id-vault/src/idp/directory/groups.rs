@@ -97,28 +97,36 @@ impl DirectoryService {
         user_id: &str,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
-        let items = self
-            .store
-            .query_pk(self.store.ids.idp_directory, &pk, None, true, 256)?;
+        let table = self.store.ids.idp_directory;
         let now = now_secs();
         let mut groups = Vec::new();
         let mut tags = BTreeMap::new();
-        for item in items {
-            let mem: GroupMembership = decode_payload(&item)?;
+        self.store.visit_pk_after(table, &pk, None, None, |item| {
+            let mem: GroupMembership = decode_payload(item)?;
             if mem.expires_at_sec.is_some_and(|exp| exp <= now) {
-                continue;
+                return Ok(());
+            }
+            if groups.len() == contracts::authz::MAX_CLAIM_VALUES_PER_KEY {
+                return Err(Error::InvalidArgument(
+                    "too many active group claims".into(),
+                ));
+            }
+            // Match the per-value byte and character bounds of auth::Identity::validate.
+            if mem.group_name.is_empty()
+                || mem.group_name.len() > 1024
+                || mem.group_name.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidArgument("invalid group claim value".into()));
             }
             let gpk = format!("{PK_GROUP_PREFIX}{tenant}#{}", mem.group_name);
-            if let Some(grp) =
-                self.store
-                    .get_json::<GroupRecord>(self.store.ids.idp_directory, &gpk, SK_META)?
-            {
-                for (k, v) in grp.principal_tags {
-                    tags.insert(k, v);
-                }
+            if let Some(grp) = self.store.get_json::<GroupRecord>(table, &gpk, SK_META)? {
+                // Forward membership order makes later groups win on duplicate keys.
+                tags.extend(grp.principal_tags);
+                validate_principal_tags(&tags)?;
             }
             groups.push(mem.group_name);
-        }
+            Ok(())
+        })?;
         Ok((groups, tags))
     }
 }

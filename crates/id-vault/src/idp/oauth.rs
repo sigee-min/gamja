@@ -497,6 +497,7 @@ impl OidcIdp {
         for (k, v) in &user.principal_tags {
             tags.insert(k.clone(), v.clone());
         }
+        crate::idp::types::validate_principal_tags(&tags)?;
         let access = ClaimsInput {
             issuer: &self.issuer,
             tenant: req.tenant,

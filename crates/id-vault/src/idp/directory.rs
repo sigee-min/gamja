@@ -553,6 +553,8 @@ fn validated_user_put(
 }
 
 #[cfg(test)]
+mod membership_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
