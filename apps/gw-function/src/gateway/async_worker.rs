@@ -16,7 +16,7 @@ use function::{
         ResolvedAsyncTarget, TraceFailure,
     },
 };
-use model::time::now_ms;
+mod admission;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 const COMPONENT: &str = "gamja-gw-function";
 const SAFETY_NET_DLQ_DRAIN_INTERVAL: Duration = Duration::from_secs(5);
 const SAFETY_NET_DLQ_DRAIN_BATCH: usize = 100;
+const VISIBILITY_MARGIN_SECS: u32 = 30;
 
 /// Tuning knobs for [`AsyncWorkerPool`] (configurable for fast integration tests).
 #[derive(Clone, Debug)]
@@ -44,12 +45,12 @@ pub struct AsyncWorkerConfig {
 impl AsyncWorkerConfig {
     pub fn from_gateway(worker_count: usize, max_timeout_seconds: u64) -> Self {
         let visibility = max_timeout_seconds
-            .saturating_add(30)
+            .saturating_add(u64::from(VISIBILITY_MARGIN_SECS))
             .min(u64::from(MAX_VISIBILITY_TIMEOUT_SECS)) as u32;
         Self {
             worker_count: worker_count.max(1),
             poll_wait_secs: 2,
-            visibility_timeout_secs: visibility.max(30),
+            visibility_timeout_secs: visibility.max(VISIBILITY_MARGIN_SECS),
             base_backoff_secs: 60,
             error_backoff: Duration::from_secs(1),
         }
@@ -174,93 +175,18 @@ async fn process_delivery<M, C>(
     M: FunctionMetadataStore,
     C: CodeBundleStore,
 {
+    let Some((effective, admission)) = admission::admit(service, cfg, &delivery).await else {
+        return;
+    };
+    let queue = service.async_queue();
     let AsyncInvocationDelivery {
         receipt_handle,
-        envelope,
+        mut envelope,
+        ..
     } = delivery;
-    let queue = service.async_queue();
-
-    let effective = match service
-        .effective_event_invoke_config(
-            &envelope.namespace,
-            &envelope.function_name,
-            envelope.qualifier.as_deref(),
-        )
-        .await
-    {
-        Ok(effective) => effective,
-        Err(err) => {
-            model::log::warn(
-                COMPONENT,
-                "failed to load event invoke config for async delivery",
-                &[
-                    model::log::Field::str("request_id", &envelope.request_id),
-                    model::log::Field::str("error", err.detail()),
-                ],
-            );
-            let _ = queue
-                .nack_with_delay(&receipt_handle, cfg.base_backoff_secs)
-                .await;
-            return;
-        }
-    };
-
-    let age_ms = now_ms().saturating_sub(envelope.enqueued_at_ms);
-    let max_age_ms = u64::from(effective.maximum_event_age_in_seconds) * 1_000;
-    if age_ms > max_age_ms {
-        let now = now_ms();
-        let failure = DeadLetterFailure {
-            attempts: envelope.attempt,
-            last_error_type: "EventAgeExceeded".to_owned(),
-            last_error_message: format!(
-                "Event age ({age_ms}ms) exceeded MaximumEventAgeInSeconds ({})",
-                effective.maximum_event_age_in_seconds
-            ),
-            first_attempt_ms: envelope.first_attempt_ms.unwrap_or(envelope.enqueued_at_ms),
-            last_attempt_ms: now,
-            source: FailureSource::Async,
-        };
-        let on_failure = effective
-            .destination_config
-            .on_failure
-            .as_ref()
-            .map(|dest| {
-                let dest_arn = dest.destination.clone();
-                let env_ref = &envelope;
-                move || async move {
-                    let Ok(target) = service.resolve_async_target(env_ref).await else {
-                        return false;
-                    };
-                    let record = build_destination_record(
-                        env_ref,
-                        &target,
-                        "EventAgeExceeded",
-                        env_ref.attempt,
-                        None,
-                        Value::Null,
-                    );
-                    dispatch_sqs_destination(service, env_ref, &target, &dest_arn, record).await
-                }
-            });
-        let instance_id = resolve_instance_id(service, &envelope, None).await;
-        route_terminal_failure(
-            service,
-            &receipt_handle,
-            &envelope,
-            instance_id.as_deref(),
-            TerminalFailure {
-                trace_failure: TraceFailure::EventAgeExceeded,
-                failure,
-                started_ms: now,
-                duration_ms: 0,
-            },
-            on_failure,
-        )
-        .await;
-        return;
-    }
-
-    let started_ms = now_ms();
+    envelope.attempt = admission.ordinal;
+    envelope.first_attempt_ms = Some(admission.first_ms);
+    let started_ms = admission.last_ms;
     let started_at = Instant::now();
     service.publish_async_started(&envelope, started_ms);
     let result = service.execute_async_envelope(&envelope).await;
@@ -276,7 +202,7 @@ async fn process_delivery<M, C>(
                 started_ms,
                 duration_ms,
                 status: InvocationStatus::Succeeded,
-                attempts: envelope.attempt + 1,
+                attempts: envelope.attempt,
                 source: InvocationSource::Async,
                 error_type: None,
                 payload: envelope.payload.as_bytes(),
@@ -288,7 +214,7 @@ async fn process_delivery<M, C>(
                     &envelope,
                     &exec.target,
                     "Success",
-                    envelope.attempt + 1,
+                    envelope.attempt,
                     None,
                     response_payload,
                 );
@@ -334,11 +260,11 @@ async fn process_delivery<M, C>(
         }
         Err(err @ FunctionError::ResourceNotFound(_)) => {
             let failure = DeadLetterFailure {
-                attempts: envelope.attempt + 1,
+                attempts: envelope.attempt,
                 last_error_type: err.code().to_owned(),
                 last_error_message: err.public_message().to_owned(),
-                first_attempt_ms: first_attempt_timestamp(&envelope, started_ms),
-                last_attempt_ms: now_ms(),
+                first_attempt_ms: envelope.first_attempt_ms.unwrap_or(started_ms),
+                last_attempt_ms: started_ms,
                 source: FailureSource::Async,
             };
             let instance_id = resolve_instance_id(service, &envelope, None).await;
@@ -397,14 +323,6 @@ struct TerminalFailure {
     failure: DeadLetterFailure,
     started_ms: u64,
     duration_ms: u64,
-}
-
-fn first_attempt_timestamp(envelope: &AsyncInvocationEnvelope, started_ms: u64) -> u64 {
-    match (envelope.first_attempt_ms, envelope.attempt) {
-        (Some(first), _) => first,
-        (None, 0) => started_ms,
-        (None, _) => envelope.enqueued_at_ms,
-    }
 }
 
 async fn resolve_instance_id<M, C>(
@@ -514,7 +432,7 @@ async fn handle_failure<M, C>(
     let (error_type, error_message) =
         error_type_and_message(&failure.response_payload, failure.function_error);
     let instance_id = resolve_instance_id(service, envelope, failure.target.as_ref()).await;
-    if envelope.attempt < effective.maximum_retry_attempts {
+    if envelope.attempt <= effective.maximum_retry_attempts {
         service.publish_async_retrying(
             envelope,
             failure.started_ms,
@@ -530,13 +448,13 @@ async fn handle_failure<M, C>(
                 started_ms: failure.started_ms,
                 duration_ms: failure.duration_ms,
                 status: InvocationStatus::Retrying,
-                attempts: envelope.attempt + 1,
+                attempts: envelope.attempt,
                 source: InvocationSource::Async,
                 error_type: Some(error_type),
                 payload: envelope.payload.as_bytes(),
             });
         }
-        let shift = envelope.attempt.min(10);
+        let shift = envelope.attempt.saturating_sub(1).min(10);
         let delay = cfg
             .base_backoff_secs
             .saturating_mul(1u32 << shift)
@@ -555,11 +473,11 @@ async fn handle_failure<M, C>(
     }
 
     let dlq_failure = DeadLetterFailure {
-        attempts: envelope.attempt + 1,
+        attempts: envelope.attempt,
         last_error_type: error_type,
         last_error_message: error_message,
-        first_attempt_ms: first_attempt_timestamp(envelope, failure.started_ms),
-        last_attempt_ms: now_ms(),
+        first_attempt_ms: envelope.first_attempt_ms.unwrap_or(failure.started_ms),
+        last_attempt_ms: failure.started_ms,
         source: FailureSource::Async,
     };
     let on_failure = effective
@@ -579,7 +497,7 @@ async fn handle_failure<M, C>(
                     envelope,
                     &target,
                     "RetriesExhausted",
-                    envelope.attempt + 1,
+                    envelope.attempt,
                     Some(function_error),
                     response_payload,
                 );

@@ -205,6 +205,8 @@ pub struct ReceiveMessageReq {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqsMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionAdmission>,
     pub message_id: String,
     pub receipt_handle: String,
     pub md5_of_body: String,
@@ -252,7 +254,46 @@ pub struct DeleteMessageBatchResp {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionCondition {
+    pub message_id: String,
+    pub expires_at_ms: u64,
+    pub max_attempts: u32,
+}
+
+/// Durable ordinal and receipt fence for the current message lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionAdmission {
+    pub ordinal: u32,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub receipt_gen: u64,
+}
+
+impl ExecutionCondition {
+    pub fn admit(
+        &self,
+        previous: Option<ExecutionAdmission>,
+        receipt_gen: u64,
+        now: u64,
+    ) -> Option<ExecutionAdmission> {
+        if now >= self.expires_at_ms || previous.is_some_and(|p| p.receipt_gen >= receipt_gen) {
+            return None;
+        }
+        let ordinal = previous.map_or(0, |p| p.ordinal).checked_add(1)?;
+        (ordinal <= self.max_attempts).then_some(ExecutionAdmission {
+            ordinal,
+            first_ms: previous.map_or(now, |p| p.first_ms),
+            last_ms: previous.map_or(now, |p| now.max(p.last_ms)),
+            receipt_gen,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeMessageVisibilityReq {
+    /// Internal RPC only. Public SQS parsers always leave this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionCondition>,
     pub queue_url: String,
     pub receipt_handle: String,
     pub visibility_timeout: u32,
@@ -412,29 +453,29 @@ pub struct PeekMessagesResp {
     pub next_cursor: Option<String>,
 }
 
-/// Original source receive metadata copied only by the automatic DLQ transfer.
-const DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP: &str = "GamjaDlqSourceFirstReceiveTimestamp";
-const DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP: &str = "GamjaDlqSourceLastReceiveTimestamp";
-const DLQ_SOURCE_RECEIVE_COUNT: &str = "GamjaDlqSourceReceiveCount";
+/// Original source execution metadata copied only by the automatic DLQ transfer.
+const DLQ_SOURCE_FIRST_ADMISSION_TIMESTAMP: &str = "GamjaDlqSourceFirstAdmissionTimestamp";
+const DLQ_SOURCE_LAST_ADMISSION_TIMESTAMP: &str = "GamjaDlqSourceLastAdmissionTimestamp";
+const DLQ_SOURCE_ADMISSION_COUNT: &str = "GamjaDlqSourceAdmissionCount";
 const DLQ_SOURCE_SENT_TIMESTAMP: &str = "GamjaDlqSourceSentTimestamp";
 
 /// Original attempt metadata on an automatic, internal queue-to-DLQ transfer.
 /// The destination's ordinary receive counters/timestamps describe a new lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DlqSourceReceiveMetadata {
+pub struct DlqSourceExecutionMetadata {
     pub sent_ms: u64,
     pub attempts: u32,
     pub first_ms: Option<u64>,
     pub last_ms: Option<u64>,
 }
 
-impl DlqSourceReceiveMetadata {
+impl DlqSourceExecutionMetadata {
     pub fn attribute_names() -> Vec<String> {
         [
             DLQ_SOURCE_SENT_TIMESTAMP,
-            DLQ_SOURCE_RECEIVE_COUNT,
-            DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP,
-            DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP,
+            DLQ_SOURCE_ADMISSION_COUNT,
+            DLQ_SOURCE_FIRST_ADMISSION_TIMESTAMP,
+            DLQ_SOURCE_LAST_ADMISSION_TIMESTAMP,
         ]
         .into_iter()
         .map(str::to_owned)
@@ -445,18 +486,18 @@ impl DlqSourceReceiveMetadata {
         let timestamp = |name| attrs.get(name).and_then(|v| v.parse::<u64>().ok());
         Some(Self {
             sent_ms: timestamp(DLQ_SOURCE_SENT_TIMESTAMP)?,
-            attempts: attrs.get(DLQ_SOURCE_RECEIVE_COUNT)?.parse().ok()?,
-            first_ms: timestamp(DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP),
-            last_ms: timestamp(DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP),
+            attempts: attrs.get(DLQ_SOURCE_ADMISSION_COUNT)?.parse().ok()?,
+            first_ms: timestamp(DLQ_SOURCE_FIRST_ADMISSION_TIMESTAMP),
+            last_ms: timestamp(DLQ_SOURCE_LAST_ADMISSION_TIMESTAMP),
         })
     }
 
     pub fn insert_system_attributes(self, attrs: &mut BTreeMap<String, SqsMessageAttributeValue>) {
         for (name, value) in [
             (DLQ_SOURCE_SENT_TIMESTAMP, Some(self.sent_ms)),
-            (DLQ_SOURCE_RECEIVE_COUNT, Some(u64::from(self.attempts))),
-            (DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP, self.first_ms),
-            (DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP, self.last_ms),
+            (DLQ_SOURCE_ADMISSION_COUNT, Some(u64::from(self.attempts))),
+            (DLQ_SOURCE_FIRST_ADMISSION_TIMESTAMP, self.first_ms),
+            (DLQ_SOURCE_LAST_ADMISSION_TIMESTAMP, self.last_ms),
         ] {
             if let Some(value) = value {
                 attrs.insert(

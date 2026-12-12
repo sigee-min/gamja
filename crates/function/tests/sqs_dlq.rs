@@ -3,7 +3,7 @@
 //! - Finding 3: draining shared safety-net `_gamja.function.dlq` into isolated per-account DLQs
 //! - Finding 4: non-destructive cursor-paginated `list_dead_letters` & filtered `redrive_dead_letters`
 //!   beyond 1,000 noise messages without calling `receive_message` / `change_message_visibility`
-//! - Finding 7: preserving `ApproximateFirstReceiveTimestamp` across retries and resetting on redrive
+//! - Finding 7: keeping receive times independent from execution admission
 #![forbid(unsafe_code)]
 
 use std::{
@@ -554,7 +554,7 @@ async fn safety_net_dlq_demuxes_into_isolated_account_dlqs_with_failure_metadata
         .as_ref()
         .expect("synthesized failure metadata must be populated");
     assert_eq!(a_failure.last_error_type, "MaxReceiveCountExceeded");
-    assert_eq!(a_failure.attempts, 100);
+    assert_eq!(a_failure.attempts, 0);
 
     let b_list = queue
         .list_dead_letters("acct-b", None, None, 50)
@@ -663,7 +663,7 @@ async fn filtered_list_and_redrive_beyond_1000_messages_never_truncate_or_mutate
 }
 
 #[tokio::test]
-async fn poll_preserves_approximate_first_receive_timestamp_across_retries_and_resets_on_redrive() {
+async fn unclaimed_receives_and_fresh_redrive_have_no_execution_timestamp() {
     let sqs = MockSqs::new(5_000_000);
     let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
         .await
@@ -678,7 +678,7 @@ async fn poll_preserves_approximate_first_receive_timestamp_across_retries_and_r
     let first = queue.poll(1, 0, 30).await.unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].envelope.attempt, 0);
-    assert_eq!(first[0].envelope.first_attempt_ms, Some(5_030_000));
+    assert_eq!(first[0].envelope.first_attempt_ms, None);
 
     // Nack and retry 15s later: ApproximateFirstReceiveTimestamp MUST remain 5_030_000.
     queue
@@ -688,15 +688,11 @@ async fn poll_preserves_approximate_first_receive_timestamp_across_retries_and_r
     sqs.advance_ms(15_000); // now = 5_045_000 (second receive)
     let second = queue.poll(1, 0, 30).await.unwrap();
     assert_eq!(second.len(), 1);
-    assert_eq!(second[0].envelope.attempt, 1);
-    assert_eq!(
-        second[0].envelope.first_attempt_ms,
-        Some(5_030_000),
-        "retry poll must preserve first attempt timestamp from ApproximateFirstReceiveTimestamp"
-    );
+    assert_eq!(second[0].envelope.attempt, 0);
+    assert_eq!(second[0].envelope.first_attempt_ms, None);
     queue.ack(&second[0].receipt_handle).await.unwrap();
 
-    // Dead-letter and redrive 60s later: first_attempt_ms must reset to the new lifecycle's first receive.
+    // Dead-letter and redrive 60s later: first_attempt_ms must reset until the next admission.
     let mut dlq_env = second[0].envelope.clone();
     dlq_env.failure = Some(DeadLetterFailure {
         attempts: 2,
@@ -716,11 +712,7 @@ async fn poll_preserves_approximate_first_receive_timestamp_across_retries_and_r
     let redriven = queue.poll(1, 0, 30).await.unwrap();
     assert_eq!(redriven.len(), 1);
     assert_eq!(redriven[0].envelope.attempt, 0);
-    assert_eq!(
-        redriven[0].envelope.first_attempt_ms,
-        Some(5_110_000),
-        "redriven message must reset first_attempt_ms to the new lifecycle"
-    );
+    assert_eq!(redriven[0].envelope.first_attempt_ms, None);
 }
 
 mod real_storage {
@@ -795,6 +787,7 @@ mod real_storage {
         next: Mutex<Option<Gate>>,
         after_next: Mutex<Option<Gate>>,
         reject_once: AtomicBool,
+        lose_reply: AtomicBool,
     }
     impl WriteGate {
         fn hold_next(&self) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
@@ -825,6 +818,9 @@ mod real_storage {
             Ok(())
         }
         fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            if self.lose_reply.swap(false, Ordering::SeqCst) {
+                return Err(model::Error::Conflict("lost commit reply".into()));
+            }
             let gate = self.after_next.lock().take();
             if let Some((entered, release)) = gate {
                 entered.send(()).unwrap();
@@ -1305,6 +1301,113 @@ mod real_storage {
     }
 
     #[tokio::test]
+    async fn execution_claim_survives_unknown_commit_restart_and_receipt_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock(AtomicU64::new(4_000_000)));
+        let stale;
+        {
+            let (engine, router) = open(dir.path(), clock.clone());
+            let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
+                .await
+                .unwrap();
+            queue
+                .enqueue(sample_env("acct", "target", "claim"))
+                .await
+                .unwrap();
+            let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
+            assert!(
+                queue
+                    .claim_execution(&delivery, clock.now_ms(), 2, 4)
+                    .await
+                    .is_err()
+            );
+            let mut wrong = delivery.clone();
+            wrong.message_id.push('x');
+            assert!(queue.claim_execution(&wrong, u64::MAX, 2, 4).await.is_err());
+            router
+                .destination_gate
+                .reject_once
+                .store(true, Ordering::SeqCst);
+            assert!(
+                queue
+                    .claim_execution(&delivery, u64::MAX, 2, 4)
+                    .await
+                    .is_err()
+            );
+            queue
+                .nack_with_delay(&delivery.receipt_handle, 0)
+                .await
+                .unwrap();
+            stale = queue.poll(1, 0, 1).await.unwrap().remove(0);
+            assert_eq!(stale.envelope.attempt, 0);
+            assert_eq!(stale.envelope.first_attempt_ms, None);
+            clock.advance(100);
+            router
+                .destination_gate
+                .lose_reply
+                .store(true, Ordering::SeqCst);
+            assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
+            assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
+            clock.advance(1500);
+            engine.drive_wheel_once();
+            assert!(queue.poll(1, 0, 1).await.unwrap().is_empty());
+            engine.shutdown().await;
+        }
+        let (engine, router) = open(dir.path(), clock.clone());
+        let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
+            .await
+            .unwrap();
+        clock.advance(500);
+        assert!(queue.poll(1, 0, 1).await.unwrap().is_empty());
+        clock.advance(3000);
+        engine.drive_wheel_once();
+        let current = queue.poll(1, 0, 1).await.unwrap().remove(0);
+        assert_eq!(current.envelope.attempt, 1);
+        assert_eq!(current.envelope.first_attempt_ms, Some(4_000_100));
+        assert_eq!(current.last_attempt_ms, Some(4_000_100));
+        assert!(queue.claim_execution(&stale, u64::MAX, 2, 4).await.is_err());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let racers = [0, 1].map(|_| {
+            let (queue, current, barrier) = (queue.clone(), current.clone(), barrier.clone());
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                handle.block_on(queue.claim_execution(&current, u64::MAX, 2, 1))
+            })
+        });
+        let mut wins = Vec::new();
+        for racer in racers {
+            if let Ok(a) = racer.await.unwrap() {
+                wins.push(a);
+            }
+        }
+        assert_eq!(wins.len(), 1);
+        assert_eq!(
+            (wins[0].ordinal, wins[0].first_ms, wins[0].last_ms),
+            (2, 4_000_100, clock.now_ms())
+        );
+        clock.advance(2000);
+        assert!(
+            queue
+                .claim_execution(&current, u64::MAX, 3, 1)
+                .await
+                .is_err()
+        );
+        engine.drive_wheel_once();
+        let exhausted = queue.poll(1, 0, 1).await.unwrap().remove(0);
+        assert_eq!(exhausted.envelope.attempt, 2);
+        assert!(
+            queue
+                .claim_execution(&exhausted, u64::MAX, 2, 1)
+                .await
+                .is_err()
+        );
+        queue.ack(&exhausted.receipt_handle).await.unwrap();
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn automatic_sqs_transfer_preserves_exact_attempts_after_restart_and_delayed_drain() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock(AtomicU64::new(4_000_000)));
@@ -1323,11 +1426,27 @@ mod real_storage {
                 .unwrap();
             clock.advance(1_000);
             first_attempt = clock.now_ms();
-            assert_eq!(queue.poll(1, 0, 1).await.unwrap().len(), 1);
+            let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
+            assert_eq!(
+                queue
+                    .claim_execution(&delivery, u64::MAX, 2, 1)
+                    .await
+                    .unwrap()
+                    .ordinal,
+                1
+            );
             clock.advance(2_000);
             engine.drive_wheel_once();
             last_attempt = clock.now_ms();
-            assert_eq!(queue.poll(1, 0, 1).await.unwrap().len(), 1);
+            let delivery = queue.poll(1, 0, 1).await.unwrap().remove(0);
+            assert_eq!(
+                queue
+                    .claim_execution(&delivery, u64::MAX, 2, 1)
+                    .await
+                    .unwrap()
+                    .ordinal,
+                2
+            );
             engine.shutdown().await;
         }
         let (engine, router) = open(dir.path(), clock.clone());
@@ -1506,11 +1625,27 @@ mod real_storage {
             .unwrap();
         clock.advance(1_000);
         let first_ms = clock.now_ms();
-        assert_eq!(before.poll(1, 0, 1).await.unwrap().len(), 1);
+        let delivery = before.poll(1, 0, 1).await.unwrap().remove(0);
+        assert_eq!(
+            before
+                .claim_execution(&delivery, u64::MAX, 2, 1)
+                .await
+                .unwrap()
+                .ordinal,
+            1
+        );
         clock.advance(2_000);
         primary.drive_wheel_once();
         let last_ms = clock.now_ms();
-        assert_eq!(before.poll(1, 0, 1).await.unwrap().len(), 1);
+        let delivery = before.poll(1, 0, 1).await.unwrap().remove(0);
+        assert_eq!(
+            before
+                .claim_execution(&delivery, u64::MAX, 2, 1)
+                .await
+                .unwrap()
+                .ordinal,
+            2
+        );
         primary.shutdown().await;
         active.store(1, Ordering::SeqCst);
         assert!(
@@ -1561,6 +1696,17 @@ mod real_storage {
         let deliveries = after.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "failover");
+        assert_eq!(deliveries[0].envelope.attempt, 0);
+        assert_eq!(deliveries[0].envelope.first_attempt_ms, None);
+        assert_eq!(deliveries[0].last_attempt_ms, None);
+        let fresh = after
+            .claim_execution(&deliveries[0], u64::MAX, 1, 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            (fresh.ordinal, fresh.first_ms, fresh.last_ms),
+            (1, clock.now_ms(), clock.now_ms())
+        );
         after.ack(&deliveries[0].receipt_handle).await.unwrap();
         for replica in 0..2 {
             let router = MirroredRouter {
@@ -2539,6 +2685,7 @@ mod real_storage {
         clock.advance(15_000);
         promoted
             .change_message_visibility(&ChangeMessageVisibilityReq {
+                execution: None,
                 queue_url: dlq_url.clone(),
                 receipt_handle: claimed_receipt.clone(),
                 visibility_timeout: 30,

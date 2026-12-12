@@ -112,6 +112,7 @@ pub struct Fixture {
     gateway: Server,
     _s3: Server,
     _sqs: Server,
+    pub queue_stub: Arc<InMemorySqsPort>,
     /// Mock `gamja-id` that mints and revokes every execution-role session over cluster mTLS.
     pub id_vault: MockIdVault,
     workers: Option<AsyncWorkerPool>,
@@ -303,9 +304,9 @@ impl Fixture {
         });
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
-        let stub_sqs: Arc<dyn SqsPort> = Arc::new(InMemorySqsPort::default());
+        let stub_sqs = Arc::new(InMemorySqsPort::default());
         let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
-            SqsAsyncInvocationQueue::ensure(stub_sqs, REGION)
+            SqsAsyncInvocationQueue::ensure(stub_sqs.clone(), REGION)
                 .await
                 .unwrap(),
         );
@@ -364,6 +365,7 @@ impl Fixture {
             gateway: Server { addr, stop, task },
             _s3: s3,
             _sqs: sqs_srv,
+            queue_stub: stub_sqs,
             id_vault,
             workers: Some(workers),
             s3_gate,
@@ -1057,6 +1059,7 @@ struct StoredMsg {
     id: String,
     receipt_handle: String,
     body: String,
+    execution: Option<contracts::sqs::ExecutionAdmission>,
     receive_count: u32,
     first_receive_ms: Option<u64>,
     sent_ts_ms: u64,
@@ -1064,7 +1067,11 @@ struct StoredMsg {
 }
 
 #[derive(Default)]
-struct InMemorySqsPort {
+pub struct InMemorySqsPort {
+    pub nacks: std::sync::atomic::AtomicUsize,
+    pub lose_claim: std::sync::atomic::AtomicBool,
+    pub lose_ack: std::sync::atomic::AtomicBool,
+    pub attempts: parking_lot::Mutex<Vec<u32>>,
     seq: std::sync::atomic::AtomicU64,
     queues: parking_lot::Mutex<std::collections::BTreeMap<String, Vec<StoredMsg>>>,
     notify: tokio::sync::Notify,
@@ -1100,6 +1107,7 @@ impl SqsPort for InMemorySqsPort {
                     id: format!("msg-{id}"),
                     receipt_handle: format!("rh-{id}"),
                     body: req.message_body.clone(),
+                    execution: None,
                     receive_count: 0,
                     first_receive_ms: None,
                     sent_ts_ms: model::time::now_ms(),
@@ -1142,6 +1150,7 @@ impl SqsPort for InMemorySqsPort {
                         }
                         if msg.visible_at <= now {
                             msg.receive_count += 1;
+                            msg.receipt_handle = format!("rh-{}-{}", msg.seq, msg.receive_count);
                             let now_wall = model::time::now_ms();
                             let first = *msg.first_receive_ms.get_or_insert(now_wall);
                             msg.visible_at = now + vis;
@@ -1156,6 +1165,7 @@ impl SqsPort for InMemorySqsPort {
                                 first.to_string(),
                             );
                             out.push(SqsMessage {
+                                execution: msg.execution,
                                 message_id: msg.id.clone(),
                                 receipt_handle: msg.receipt_handle.clone(),
                                 body: msg.body.clone(),
@@ -1184,12 +1194,61 @@ impl SqsPort for InMemorySqsPort {
     fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
         Box::pin(async move {
             if let Some(msgs) = self.queues.lock().get_mut(&req.queue_url) {
+                if self
+                    .lose_ack
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let msg = msgs
+                        .iter_mut()
+                        .find(|m| m.receipt_handle == req.receipt_handle)
+                        .unwrap();
+                    msg.visible_at = tokio::time::Instant::now();
+                    return Err(SqsError::internal("ack lost"));
+                }
                 msgs.retain(|m| m.receipt_handle != req.receipt_handle);
             }
             Ok(())
         })
     }
 
+    fn claim_execution<'a>(
+        &'a self,
+        req: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, contracts::sqs::ExecutionAdmission> {
+        Box::pin(async move {
+            let mut queues = self.queues.lock();
+            let condition = req.execution.as_ref().unwrap();
+            let now = tokio::time::Instant::now();
+            let msg = queues
+                .get_mut(&req.queue_url)
+                .and_then(|msgs| {
+                    msgs.iter_mut().find(|m| {
+                        m.id == condition.message_id
+                            && m.receipt_handle == req.receipt_handle
+                            && m.visible_at > now
+                    })
+                })
+                .ok_or_else(|| SqsError::internal("stale"))?;
+            let admission = condition
+                .admit(
+                    msg.execution,
+                    u64::from(msg.receive_count),
+                    model::time::now_ms(),
+                )
+                .ok_or_else(|| SqsError::internal("rejected"))?;
+            msg.execution = Some(admission);
+            self.attempts.lock().push(admission.ordinal);
+            if self
+                .lose_claim
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                msg.visible_at = now;
+                return Err(SqsError::internal("claim reply lost"));
+            }
+            msg.visible_at = now + Duration::from_secs(u64::from(req.visibility_timeout));
+            Ok(admission)
+        })
+    }
     fn change_message_visibility<'a>(
         &'a self,
         req: &'a ChangeMessageVisibilityReq,
@@ -1200,6 +1259,7 @@ impl SqsPort for InMemorySqsPort {
                     .iter_mut()
                     .find(|m| m.receipt_handle == req.receipt_handle)
             {
+                self.nacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 msg.visible_at = tokio::time::Instant::now()
                     + Duration::from_secs(u64::from(req.visibility_timeout));
                 self.notify.notify_waiters();
@@ -1309,6 +1369,7 @@ impl SqsPort for InMemorySqsPort {
                 msg.id = format!("msg-{id}");
                 msg.receipt_handle = format!("rh-{id}");
                 msg.receive_count = 0;
+                msg.execution = None;
                 msg.first_receive_ms = None;
                 msg.sent_ts_ms = model::time::now_ms();
                 msg.visible_at = tokio::time::Instant::now();
