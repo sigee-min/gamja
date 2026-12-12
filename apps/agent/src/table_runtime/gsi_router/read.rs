@@ -121,6 +121,7 @@ fn fetch_owner(
         slots.push(ordinal);
     }
     let request = BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: schema.id,
             keys,
