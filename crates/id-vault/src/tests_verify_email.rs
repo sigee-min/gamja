@@ -31,6 +31,7 @@ use std::{
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
 };
 
@@ -47,6 +48,7 @@ struct BarrierTablePort {
     inner: Arc<dyn TablePort>,
     target_table: TableId,
     get_barrier: Mutex<Option<GetBarrier>>,
+    before_write: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     put_conflicts: AtomicUsize,
 }
 
@@ -56,6 +58,7 @@ impl BarrierTablePort {
             inner,
             target_table,
             get_barrier: Mutex::new(None),
+            before_write: Mutex::new(None),
             put_conflicts: AtomicUsize::new(0),
         }
     }
@@ -80,6 +83,14 @@ impl BarrierTablePort {
         (read_done, release)
     }
 
+    fn pause_before_write(&self) {
+        let pause = self.before_write.lock().take();
+        if let Some((ready, resume)) = pause {
+            ready.send(()).expect("signal paused send");
+            resume.recv().expect("resume send");
+        }
+    }
+
     fn put_conflicts(&self) -> usize {
         self.put_conflicts.load(Ordering::SeqCst)
     }
@@ -87,6 +98,9 @@ impl BarrierTablePort {
 
 impl TablePort for BarrierTablePort {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        if req.table_id == self.target_table {
+            self.pause_before_write();
+        }
         let res = self.inner.put_item(req);
         if req.table_id == self.target_table && matches!(res, Err(Error::Conflict(_))) {
             self.put_conflicts.fetch_add(1, Ordering::SeqCst);
@@ -141,6 +155,13 @@ impl TablePort for BarrierTablePort {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        if req
+            .items
+            .iter()
+            .any(|action| action.table_id() == self.target_table)
+        {
+            self.pause_before_write();
+        }
         self.inner.transact_write(req)
     }
 
@@ -582,6 +603,69 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
     let u = h.svc.dir.get_user("acme", "carol")?.expect("user");
     assert!(u.email_verified);
     assert_eq!(u.email, "new-carol@acme.test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_send_cannot_overwrite_a_newer_challenge() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x47; 32]))).await?;
+    h.svc.bootstrap_auto_unseal()?;
+    h.svc.dir.create_user(&CreateUserReq {
+        tenant: "root".into(),
+        user_id: "alice".into(),
+        email: "alice@acme.test".into(),
+        password: None,
+        email_verified: false,
+        principal_tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+    })?;
+
+    // Intercept both standalone and transactional token writes from A only.
+    let port = Arc::new(BarrierTablePort::new(
+        h.engine.clone(),
+        h.svc.store.ids.idp_tokens,
+    ));
+    let (ready, paused) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    *port.before_write.lock() = Some((ready, release));
+    let store = VaultStore::new(port, h.svc.store.ids);
+    let mut dir = h.svc.dir.clone();
+    dir.store = store.clone();
+    let verifier = EmailVerifier::new(
+        store,
+        dir,
+        Arc::clone(&h.svc.audit),
+        "https://id.gamja.test".into(),
+        Some(h.mail.clone()),
+    );
+    let keys = Arc::clone(&h.svc.keys);
+    let first = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(verifier.send_verification(
+            &keys,
+            &SendVerificationReq {
+                tenant: "root".into(),
+                user_id: "alice".into(),
+                email: Some("first@acme.test".into()),
+                client_ip: None,
+            },
+        ))
+    });
+    paused
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("A reached token write");
+    let second = issue_email(&h, Some("second@acme.test")).await;
+    resume.send(()).expect("release A");
+    assert!(matches!(
+        first.await.expect("join A"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        h.mail.sent.lock().is_empty(),
+        "A must not deliver a stale code"
+    );
+    let verified = h.svc.email_verifier.verify_code(&second?)?;
+    assert!(verified.verified);
+    assert_eq!(verified.email, "second@acme.test");
     Ok(())
 }
 

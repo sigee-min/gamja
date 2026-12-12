@@ -7,7 +7,7 @@ use crate::{
         domain::{canonicalize_email, is_email_allowed},
         mail::{MailMessage, MailSender, load_email_settings, send_with_settings},
     },
-    tables::{VaultStore, set_ttl},
+    tables::{VaultStore, encode_json_item, set_ttl},
 };
 use model::{
     Error, Result,
@@ -146,16 +146,6 @@ impl EmailVerifier {
         getrandom::fill(&mut rand_bytes).map_err(|_| Error::backend_message("CSPRNG failure"))?;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&rand_bytes[..16]);
-        self.dir
-            .update_email(&req.tenant, &req.user_id, |mut email| {
-                if *email.address != user.email || *email.challenge != user.email_challenge {
-                    return Err(Error::Conflict(
-                        "email changed during verification request".into(),
-                    ));
-                }
-                email.issue(&target_email, salt);
-                Ok(())
-            })?;
         let otp_num = u32::from_be_bytes([
             rand_bytes[16],
             rand_bytes[17],
@@ -178,13 +168,22 @@ impl EmailVerifier {
             consumed: false,
         };
         let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
-        self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-                set_ttl(item, Some(exp));
-                item.insert(
-                    "consumed".to_owned(),
-                    contracts::table::AttributeValue::Bool(false),
-                );
+        self.dir
+            .update_email(&req.tenant, &req.user_id, |mut email| {
+                if *email.address != user.email || *email.challenge != user.email_challenge {
+                    return Err(Error::Conflict(
+                        "email changed during verification request".into(),
+                    ));
+                }
+                email.issue(&target_email, salt);
+                encode_json_item(&pk, SK_META, &rec, |item| {
+                    set_ttl(item, Some(exp));
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(false),
+                    );
+                })
+                .map(Some)
             })?;
 
         let settings = load_email_settings(&self.store, &req.tenant)?;
@@ -297,7 +296,8 @@ impl EmailVerifier {
         let updated = self
             .dir
             .update_email(&req.tenant, &req.user_id, |mut email| {
-                email.confirm(&rec.target_email, rec.salt, verified_at)
+                email.confirm(&rec.target_email, rec.salt, verified_at)?;
+                Ok(None)
             })?;
 
         self.audit.record(AuditInput {
