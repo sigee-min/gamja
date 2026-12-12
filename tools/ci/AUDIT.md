@@ -121,3 +121,9 @@ The CI workflow unit test resolves YAML anchors, compares the expanded assignmen
 | nightly.yml | CARGO_INCREMENTAL, CARGO_TERM_COLOR, CI_BASE_SHA, CI_HEAD_SHA, RUSTFLAGS |
 | release.yml | ARCH, COMPONENT, COMPONENTS_JSON, DIGEST, EVENT_NAME, HELM_REGISTRY_TOKEN, INPUT_TAG, IS_LATEST, OWNER, REF_NAME, REF_TYPE, REPO_OWNER, SEMVER, VERSION_TAG, build, components, digest, is_latest, owner, resolve, semver, version_tag |
 | security.yml | checkout, install-cargo-audit, setup-node |
+
+## Rebase verification
+
+On macOS arm64 with the workspace tool versions and base fc8e15c94, the workflow contract test selected 51 packages in two shards. The model estimated 240.1 seconds per shard including setup and delivery. These are placement estimates. Hosted measurements remain outstanding.
+
+The metrics regression independently enumerates the default inventory including ignored tests, checks the fast selection, omits the second of two JUnit cases, and requires both the shard and aggregate to fail. A separate gate replay drops each selected shard in turn. Native packaging checks both Helm archives and seccomp link payloads. The custom component test builds and runs the fixture executable from a nested directory and records the Docker command without building or publishing an image.
