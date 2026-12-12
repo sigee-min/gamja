@@ -1111,16 +1111,8 @@ mod tests {
         assert!(replace_fut.await.unwrap().is_err());
         assert_all_permits_reclaimed(&auth);
 
-        // Role-lookup success + error paths.
+        // Exercise a cold rebuild so the query gate runs inside the state worker.
         let id = sample_external_identity();
-        assert!(
-            auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_all_permits_reclaimed(&auth);
-
         let (entered, release) = table.arm_query();
         let role_fut = tokio::spawn({
             let auth = Arc::clone(&auth);
@@ -1139,6 +1131,16 @@ mod tests {
             .send(Err(Error::backend_message("injected role lookup failure")))
             .unwrap();
         assert!(role_fut.await.unwrap().is_err());
+        assert_all_permits_reclaimed(&auth);
+        assert!(
+            auth.resolve_role_for_external_identity(
+                &id,
+                contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         assert_all_permits_reclaimed(&auth);
 
         // Exhaustion path: holding all state_slots rejects all three operations without spawning.
@@ -1263,14 +1265,6 @@ mod tests {
             .await
             .unwrap();
         let id = sample_external_identity();
-        // Warm SCIM directory cache so the armed query gate intercepts the role-lookup worker.
-        assert!(
-            auth.resolve_role_for_external_identity(&id, "sts:AssumeRoleWithWebIdentity")
-                .await
-                .unwrap()
-                .is_none()
-        );
-
         let (entered, release) = table.arm_query();
         let task = tokio::spawn({
             let auth = Arc::clone(&auth);
