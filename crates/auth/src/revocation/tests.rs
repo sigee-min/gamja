@@ -876,8 +876,8 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
 
     // LiveControlPlane capabilities batch bypasses EffectiveSetCache (never mistaking a
     // cached-mode entry for a live generation) and resolves the authz epoch pair once per batch:
-    // 2 get_item calls for epoch + 3 live role lookups + 1 S3 bucket policy lookup = 6
-    // (instead of 3 * 2 = 6 epoch reads + 4 = 10).
+    // 2 epoch reads + 1 durable workload issuer revision check per batch
+    // + 3 live role lookups + 1 S3 bucket policy lookup = 7.
     store.reset_read_counts();
     let live_caps = auth.authorizer().capabilities_with_freshness(
         &principal,
@@ -887,9 +887,15 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
     assert_eq!(live_caps.len(), 3);
     assert_eq!(
         store.get_calls(),
-        6,
-        "LiveControlPlane capabilities_with_freshness must read authz epoch once per batch and bypass EffectiveSetCache"
+        7,
+        "live capabilities must read epochs and issuer revision once per batch and bypass EffectiveSetCache"
     );
+
+    // A peer can commit a pending revision and crash before bumping the epoch.
+    // The next security sync must fence even a previously warm issuer.
+    crate::oidc::IdpOidcStore::new(client, true).replace_all(&[], false)?;
+    assert!(!auth.sync_revocation_epoch()?);
+    assert!(!auth.authorizer().authorize(&principal, &req)?.is_allow());
     Ok(())
 }
 

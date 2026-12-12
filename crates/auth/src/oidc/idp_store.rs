@@ -201,10 +201,37 @@ impl IdpOidcStore {
         self.revision(id)
     }
 
+    /// A writer can crash after committing a pending revision but before the
+    /// epoch bump. Fence warm data-plane snapshots on every security sync.
+    pub(crate) fn sync_cached_revision(&self) -> Result<()> {
+        let cached = self.cache.load_full();
+        let Some(snapshot) = cached.as_ref() else {
+            return Ok(());
+        };
+        let current = self.current();
+        if current.as_ref().ok() != Some(&snapshot.revision) {
+            self.cache.compare_and_swap(&cached, Arc::new(None));
+        }
+        current.map(|_| ())
+    }
+
+    pub(crate) fn for_authorization(
+        &self,
+        freshness: crate::VerificationFreshness,
+    ) -> Result<Arc<Snapshot>> {
+        if freshness == crate::VerificationFreshness::CachedDataPlane
+            && let Some(snapshot) = self.cache.load().as_ref()
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        self.cached_or_load()
+    }
+
     pub(crate) fn cached_or_load(&self) -> Result<Arc<Snapshot>> {
         let cached = self.cache.load_full();
         let revision = self.current()?;
         if revision.as_ref().is_some_and(|r| r.pending) {
+            self.invalidate();
             return Err(changed());
         }
         if let Some(snapshot) = cached.as_ref()
@@ -213,8 +240,8 @@ impl IdpOidcStore {
             return Ok(Arc::clone(snapshot));
         }
         let snapshot = Arc::new(self.load(self.client.ensure_table(&self.spec)?, revision)?);
-        // A late loader cannot overwrite a newer published snapshot. Every
-        // consumer fences even cache hits against the durable control row.
+        // A late loader cannot overwrite a newer published snapshot. Live
+        // reads fence even cache hits against the durable control row.
         let previous = self
             .cache
             .compare_and_swap(&cached, Arc::new(Some(Arc::clone(&snapshot))));
@@ -227,6 +254,7 @@ impl IdpOidcStore {
     pub(crate) fn load_from_table(&self) -> Result<Vec<WorkloadOidcIssuerConfig>> {
         let revision = self.current()?;
         if revision.as_ref().is_some_and(|r| r.pending) {
+            self.invalidate();
             return Err(changed());
         }
         Ok(self

@@ -154,7 +154,7 @@ impl Authority {
                 local_revocation_epoch.clone(),
             )
             .with_authz_epochs(local_authz_epochs.clone())
-            .with_issuer_check(Arc::new(move |issuer| {
+            .with_fresh_issuer_check(Arc::new(move |issuer, freshness| {
                 let norm = issuer.trim_end_matches('/');
                 if matches!(norm, "" | "local" | "scim://directory" | "sts") {
                     return true;
@@ -163,7 +163,7 @@ impl Authority {
                     return true;
                 }
                 let ext = issuer_ext.load();
-                let Ok(registry) = issuer_idp_oidc.cached_or_load() else {
+                let Ok(registry) = issuer_idp_oidc.for_authorization(freshness) else {
                     return false;
                 };
                 let workload_issuers = &registry.issuers;
