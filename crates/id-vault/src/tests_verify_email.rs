@@ -646,8 +646,8 @@ async fn paused_send_cannot_overwrite_a_newer_challenge() -> Result<()> {
                 tenant: "root".into(),
                 user_id: "alice".into(),
                 email: Some("first@acme.test".into()),
-                client_ip: None,
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         ))
     });
     paused
@@ -681,8 +681,8 @@ async fn issue_email(
                 tenant: "root".into(),
                 user_id: "alice".into(),
                 email: target.map(str::to_owned),
-                client_ip: None,
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         )
         .await?;
     let mail = h.mail.sent.lock().pop().expect("sent challenge");
