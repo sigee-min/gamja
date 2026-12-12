@@ -11,6 +11,7 @@ use crate::{
     policy::{ActionTier, HumanApprovalCard},
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Lifecycle status of a [`DecisionPrescription`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +118,7 @@ pub struct CoalescedDecisionContext<'a> {
     pub maintenance: &'a MaintenanceConflictGuard,
     pub backend: &'a dyn ClusterBackend,
     pub audit: &'a mut AuditLog,
-    pub cards: &'a mut Vec<HumanApprovalCard>,
+    pub cards: &'a mut Vec<Arc<HumanApprovalCard>>,
     pub next_card_seq: &'a mut u64,
 }
 
@@ -129,7 +130,7 @@ pub struct EvaluateAlertContext<'a> {
     pub maintenance: &'a MaintenanceConflictGuard,
     pub backend: &'a dyn ClusterBackend,
     pub audit: &'a mut AuditLog,
-    pub cards: &'a mut Vec<HumanApprovalCard>,
+    pub cards: &'a mut Vec<Arc<HumanApprovalCard>>,
     pub next_card_seq: &'a mut u64,
 }
 
@@ -147,7 +148,7 @@ pub(super) struct RuleEvalContext<'a> {
     pub audit: &'a mut AuditLog,
     pub actor: &'a str,
     pub now_ms: u64,
-    pub cards: &'a mut Vec<HumanApprovalCard>,
+    pub cards: &'a mut Vec<Arc<HumanApprovalCard>>,
     pub next_card_seq: &'a mut u64,
 }
 

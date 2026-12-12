@@ -261,7 +261,7 @@ pub struct DecideRequest {
 /// Response returned by `GET /v1/autopilot/prescriptions`.
 #[derive(Clone, Debug, Serialize)]
 pub struct PrescriptionsReply {
-    pub prescriptions: Vec<DecisionPrescription>,
+    pub prescriptions: Arc<[Arc<DecisionPrescription>]>,
     pub total: usize,
 }
 
@@ -279,17 +279,6 @@ pub struct SetModeReply {
     pub circuit_breaker: CircuitBreakerStatus,
 }
 
-fn serialize_arc_slice<S, T>(
-    entries: &Arc<[T]>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-    T: Serialize,
-{
-    entries.as_ref().serialize(serializer)
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct AutopilotStatusReply {
     pub configured: bool,
@@ -303,12 +292,11 @@ pub struct AutopilotStatusReply {
     pub fast_model: String,
     pub deep_model: String,
     pub coalesce_window_secs: u64,
-    pub incidents: Vec<CoalescedIncident>,
-    pub cards: Vec<HumanApprovalCard>,
-    pub prescriptions: Vec<DecisionPrescription>,
+    pub incidents: Arc<[Arc<CoalescedIncident>]>,
+    pub cards: Arc<[Arc<HumanApprovalCard>]>,
+    pub prescriptions: Arc<[Arc<DecisionPrescription>]>,
     pub prescriptions_count: usize,
     pub pending_count: usize,
-    #[serde(serialize_with = "serialize_arc_slice")]
     pub audit_entries: Arc<[AuditEntry]>,
     pub audit_summary: AuditChainSummary,
     pub audit_head_hash: String,

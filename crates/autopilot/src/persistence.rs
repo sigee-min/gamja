@@ -1,7 +1,10 @@
 //! Durable `_gamja.autopilot.*` platform-table state persistence, outbox cursor tracking,
 //! and CAS-fenced multi-replica active-passive leader election for Autopilot.
 
+mod policy_fence;
+
 use crate::{
+    Tier2ApprovalMode,
     audit::{AuditCheckpoint, AuditEntry},
     decision::DecisionPrescription,
     policy::HumanApprovalCard,
@@ -29,6 +32,7 @@ const LEASE_PK_ATTR: &str = "lease_key";
 const ACTIVE_LEASE_KEY: &str = "active-leader";
 const STATE_PK_ATTR: &str = "state_key";
 const CURSOR_STATE_KEY: &str = "outbox-cursor";
+const MODE_STATE_KEY: &str = "tier2-approval-mode";
 const ENGINE_STATE_KEY: &str = "engine-state";
 const AUDIT_PK_ATTR: &str = "stream_key";
 const AUDIT_SK_ATTR: &str = "seq";
@@ -64,9 +68,12 @@ struct ReplicaLeaseRecord {
 
 /// Hexagonal durability and fencing port consumed by [`crate::AutopilotEngine`].
 pub trait AutopilotDurabilityPort: Send + Sync {
+    fn held_epoch(&self) -> Option<u64>;
+    fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String>;
+    fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String>;
     fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String>;
     fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String>;
-    fn verify_replica_fence(&self) -> std::result::Result<(), String>;
+    fn verify_replica_fence(&self) -> std::result::Result<u64, String>;
 }
 
 /// Process-local audit mirror progress, independent of snapshot durability.
@@ -227,7 +234,9 @@ impl PlatformTableAutopilotStore {
                 let epoch = if same_active {
                     rec.fence_epoch
                 } else {
-                    rec.fence_epoch.saturating_add(1).max(1)
+                    rec.fence_epoch
+                        .checked_add(1)
+                        .ok_or("lease epoch exhausted")?
                 };
                 let acq = if same_active {
                     rec.acquired_at_ms
@@ -265,6 +274,10 @@ impl PlatformTableAutopilotStore {
             expires_at_ms: at_ms.saturating_add(self.lease_ttl_ms),
         };
         if self.put_lease_cas(&next, condition)? {
+            if my_epoch != Some(next_epoch) {
+                self.held_epoch.store(0, Ordering::Release);
+                self.advance_policy_epoch(next_epoch)?;
+            }
             self.held_epoch.store(next_epoch, Ordering::Release);
             return Ok(LeaseAcquireOutcome::Leader {
                 fence_epoch: next_epoch,
@@ -354,65 +367,88 @@ impl PlatformTableAutopilotStore {
 
     /// Load the last durably persisted outbox sequence cursor from `_gamja.autopilot.state`.
     pub fn load_outbox_cursor(&self) -> std::result::Result<Option<u64>, String> {
+        self.read_state(CURSOR_STATE_KEY)?
+            .map(|item| parse_u64_attr(&item, "last_seq"))
+            .transpose()
+    }
+
+    fn read_state(&self, key: &str) -> std::result::Result<Option<Item>, String> {
         let resp = self
             .client
             .tables()
             .get_item(&GetItemReq {
                 table_id: self.state_table,
                 key: TableKey {
-                    pk: KeyScalar::String(CURSOR_STATE_KEY.to_owned()),
+                    pk: KeyScalar::String(key.to_owned()),
                     sk: None,
                 },
                 consistent_read: true,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
             })
-            .map_err(|e| format!("failed to read autopilot outbox cursor: {e}"))?;
-        let Some(item) = resp.item else {
-            return Ok(None);
-        };
-        parse_u64_attr(&item, "last_seq").map(Some)
+            .map_err(|e| format!("failed to read autopilot {key}: {e}"))?;
+        Ok(resp.item)
     }
 
     /// Durably persist `last_seq` in `_gamja.autopilot.state` only while holding the active CAS fence.
     pub fn save_outbox_cursor(&self, last_seq: u64, at_ms: u64) -> std::result::Result<(), String> {
+        self.write_fenced_state(
+            CURSOR_STATE_KEY,
+            "last_seq",
+            AttributeValue::N(last_seq.to_string()),
+            at_ms,
+        )
+    }
+
+    fn write_fenced_state(
+        &self,
+        key: &str,
+        field: &str,
+        value: AttributeValue,
+        at_ms: u64,
+    ) -> std::result::Result<(), String> {
         let fence_epoch = self.verify_lease_at(at_ms)?;
+        self.put_state(key, field, value, at_ms, Some(fence_epoch))
+    }
+
+    fn put_state(
+        &self,
+        key: &str,
+        field: &str,
+        value: AttributeValue,
+        at_ms: u64,
+        epoch: Option<u64>,
+    ) -> std::result::Result<(), String> {
         let item = BTreeMap::from([
-            (
-                STATE_PK_ATTR.to_owned(),
-                AttributeValue::S(CURSOR_STATE_KEY.to_owned()),
-            ),
-            (
-                "last_seq".to_owned(),
-                AttributeValue::N(last_seq.to_string()),
-            ),
+            (STATE_PK_ATTR.to_owned(), AttributeValue::S(key.to_owned())),
+            (field.to_owned(), value),
             (
                 "fence_epoch".to_owned(),
-                AttributeValue::N(fence_epoch.to_string()),
+                AttributeValue::N(epoch.unwrap_or_default().to_string()),
             ),
             (
                 "updated_at_ms".to_owned(),
                 AttributeValue::N(at_ms.to_string()),
             ),
         ]);
-        let cond = ConditionExpr {
+        let condition = epoch.map(|fence_epoch| ConditionExpr {
             expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
             expr_attr_names: BTreeMap::new(),
             expr_attr_values: BTreeMap::from([(
                 ":epoch".to_owned(),
                 AttributeValue::N(fence_epoch.to_string()),
             )]),
-        };
+        });
         self.client
             .tables()
             .put_item(&PutItemReq {
                 table_id: self.state_table,
                 item,
-                condition: Some(cond),
+                condition,
                 return_values: ReturnValues::None,
             })
             .map(|_| ())
-            .map_err(|e| format!("failed to persist autopilot outbox cursor: {e}"))
+            .map_err(|e| format!("failed to persist autopilot {key}: {e}"))
     }
 
     pub fn audit_mirror_diagnostics(&self) -> AuditMirrorDiagnostics {
@@ -481,22 +517,20 @@ impl PlatformTableAutopilotStore {
 }
 
 impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
+    fn held_epoch(&self) -> Option<u64> {
+        self.held_epoch()
+    }
+
+    fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
+        self.read_policy()
+    }
+
+    fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
+        self.save_policy(mode)
+    }
+
     fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
-        let resp = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: self.state_table,
-                key: TableKey {
-                    pk: KeyScalar::String(ENGINE_STATE_KEY.to_owned()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(|e| format!("failed to read autopilot engine state: {e}"))?;
-        let Some(item) = resp.item else {
+        let Some(item) = self.read_state(ENGINE_STATE_KEY)? else {
             return Ok(None);
         };
         let Some(AttributeValue::B(bytes)) = item.get("payload") else {
@@ -510,45 +544,19 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
     fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String> {
         let bytes = serde_json::to_vec(state)
             .map_err(|e| format!("failed to encode autopilot engine state: {e}"))?;
-        let epoch = self.held_epoch().unwrap_or(0);
-        let item = BTreeMap::from([
-            (
-                STATE_PK_ATTR.to_owned(),
-                AttributeValue::S(ENGINE_STATE_KEY.to_owned()),
-            ),
-            ("payload".to_owned(), AttributeValue::B(bytes)),
-            (
-                "fence_epoch".to_owned(),
-                AttributeValue::N(epoch.to_string()),
-            ),
-            (
-                "updated_at_ms".to_owned(),
-                AttributeValue::N(now_ms().to_string()),
-            ),
-        ]);
-        let condition = (epoch > 0).then(|| ConditionExpr {
-            expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":epoch".to_owned(),
-                AttributeValue::N(epoch.to_string()),
-            )]),
-        });
-        self.client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: self.state_table,
-                item,
-                condition,
-                return_values: ReturnValues::None,
-            })
-            .map_err(|e| format!("failed to persist autopilot engine state: {e}"))?;
+        self.put_state(
+            ENGINE_STATE_KEY,
+            "payload",
+            AttributeValue::B(bytes),
+            now_ms(),
+            self.held_epoch(),
+        )?;
         self.sync_audit_entries(&state.audit_entries);
         Ok(())
     }
 
-    fn verify_replica_fence(&self) -> std::result::Result<(), String> {
-        self.verify_lease_at(now_ms()).map(|_| ())
+    fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
+        self.verify_lease_at(now_ms())
     }
 }
 
@@ -600,7 +608,6 @@ fn parse_u64_attr(item: &Item, attr: &str) -> std::result::Result<u64, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::{
@@ -628,6 +635,7 @@ mod tests {
         tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
         fail_audit_once: AtomicU64,
+        before_policy_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         items: Mutex<BTreeMap<(TableId, String), Item>>,
     }
 
@@ -638,6 +646,7 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 items: Mutex::new(BTreeMap::new()),
                 fail_audit_once: AtomicU64::default(),
+                before_policy_put: Mutex::default(),
             })
         }
 
@@ -662,7 +671,10 @@ mod tests {
 
         fn eval_condition(cond: &ConditionExpr, existing: Option<&Item>) -> bool {
             let expr = cond.expression.as_str();
-            if expr == "attribute_not_exists(lease_key)" {
+            if matches!(
+                expr,
+                "attribute_not_exists(lease_key)" | "attribute_not_exists(state_key)"
+            ) {
                 return existing.is_none();
             }
             if expr
@@ -677,6 +689,16 @@ mod tests {
                 let Some(ex) = existing else { return false };
                 return ex.get("holder_id") == cond.expr_attr_values.get(":me")
                     && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
+            }
+            if matches!(
+                expr,
+                "fence_epoch = :epoch" | "fence_epoch = :epoch AND mode = :previous"
+            ) {
+                return existing.is_some_and(|ex| {
+                    ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch")
+                        && (expr == "fence_epoch = :epoch"
+                            || ex.get("mode") == cond.expr_attr_values.get(":previous"))
+                });
             }
             if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
                 let Some(ex) = existing else { return true };
@@ -719,6 +741,12 @@ mod tests {
 
     impl TablePort for MockCasPlatformTable {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            if req.item.contains_key("mode") {
+                let pause = self.before_policy_put.lock().take();
+                if let Some(pause) = pause {
+                    pause();
+                }
+            }
             if let Ok(seq) = parse_u64_attr(&req.item, AUDIT_SK_ATTR)
                 && self
                     .fail_audit_once
@@ -787,6 +815,54 @@ mod tests {
             audit_checkpoint: log.checkpoint(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn takeover_fences_verified_policy_write_before_put() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
+        let b = Arc::new(PlatformTableAutopilotStore::open(table.client(), "b", 1000).unwrap());
+        a.try_become_leader(now_ms()).unwrap();
+        a.save_mode(AutoApprove).unwrap();
+        let successor = b.clone();
+        *table.before_policy_put.lock() = Some(Box::new(move || {
+            assert_eq!(
+                successor.try_become_leader(now_ms() + 2000).unwrap(),
+                LeaseAcquireOutcome::Leader { fence_epoch: 2 }
+            );
+            assert_eq!(successor.load_mode().unwrap(), Some(AutoApprove));
+        }));
+        assert!(a.save_mode(ManualOnly).is_err());
+        assert_eq!(b.load_mode().unwrap(), Some(AutoApprove));
+        b.save_mode(ManualOnly).unwrap();
+        assert_eq!(b.load_mode().unwrap(), Some(ManualOnly));
+    }
+
+    #[test]
+    fn takeover_cannot_restore_selection_over_a_concurrent_acknowledged_write() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
+        let b = Arc::new(PlatformTableAutopilotStore::open(table.client(), "b", 1000).unwrap());
+        a.try_become_leader(now_ms()).unwrap();
+        a.save_mode(AutoApprove).unwrap();
+        // The verified writer lands between B's read and CAS. Simulate the
+        // already verified put at the table boundary without scheduling sleeps.
+        let verified = a.verify_lease_at(now_ms()).unwrap();
+        let mock = table.clone();
+        *table.before_policy_put.lock() = Some(Box::new(move || {
+            let mut rows = mock.items.lock();
+            let row = rows
+                .get_mut(&(a.state_table, MODE_STATE_KEY.into()))
+                .unwrap();
+            assert_eq!(parse_u64_attr(row, "fence_epoch").unwrap(), verified);
+            row.insert("mode".into(), AttributeValue::S(ManualOnly.to_string()));
+        }));
+        assert!(b.try_become_leader(now_ms() + 2000).is_err());
+        assert_eq!(b.held_epoch(), None);
+        b.try_become_leader(now_ms() + 2001).unwrap();
+        assert_eq!(b.load_mode().unwrap(), Some(ManualOnly));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use autopilot::{
 use model::{Error, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub(crate) const CONVERSATIONAL_CONFIRM_WINDOW_MS: u64 = 60_000;
 
@@ -75,7 +76,7 @@ pub(crate) fn parse_conversational_directive(question: &str) -> Option<Conversat
 }
 
 pub(crate) fn find_matching_pending_card<'a>(
-    cards: &'a [HumanApprovalCard],
+    cards: &'a [Arc<HumanApprovalCard>],
     target_id: &str,
 ) -> Option<&'a HumanApprovalCard> {
     if let Some(exact) = cards
@@ -85,7 +86,7 @@ pub(crate) fn find_matching_pending_card<'a>(
     {
         return Some(exact);
     }
-    cards.iter().rev().find(|c| {
+    cards.iter().rev().map(Arc::as_ref).find(|c| {
         c.status == ApprovalCardStatus::Pending && tier2_target_matches(&c.action, target_id)
     })
 }
@@ -109,7 +110,7 @@ pub(crate) fn verify_tier2_policy_gate(
 
 pub(crate) fn build_suggested_prompts(
     pending_cards: &[&HumanApprovalCard],
-    prescriptions: &VecDeque<DecisionPrescription>,
+    prescriptions: &VecDeque<Arc<DecisionPrescription>>,
     llm_enabled: bool,
 ) -> Vec<String> {
     let mut prompts = Vec::new();
@@ -133,7 +134,7 @@ pub(crate) fn build_suggested_prompts(
 }
 
 pub(crate) fn collect_referenced_prescriptions(
-    prescriptions: &VecDeque<DecisionPrescription>,
+    prescriptions: &VecDeque<Arc<DecisionPrescription>>,
     question: &str,
     answer: &str,
 ) -> Vec<String> {
@@ -154,7 +155,7 @@ pub(crate) fn collect_referenced_prescriptions(
 }
 
 fn card_prescriptions(
-    prescriptions: &VecDeque<DecisionPrescription>,
+    prescriptions: &VecDeque<Arc<DecisionPrescription>>,
     card_id: &str,
 ) -> Vec<String> {
     prescriptions
@@ -443,7 +444,7 @@ mod tests {
         );
         let json = serde_json::to_vec(&engine.list_prescriptions()).unwrap();
         let saved: Vec<DecisionPrescription> = serde_json::from_slice(&json).unwrap();
-        assert!(saved.iter().eq(history));
+        assert!(saved.iter().eq(history.iter().map(Arc::as_ref)));
         let answer = engine
             .ask_operator("status", "", 2000)
             .await
@@ -459,6 +460,15 @@ mod tests {
     struct Snapshot(PersistedEngineState);
 
     impl AutopilotDurabilityPort for Snapshot {
+        fn held_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn load_mode(&self) -> std::result::Result<Option<autopilot::Tier2ApprovalMode>, String> {
+            Ok(None)
+        }
+        fn save_mode(&self, _: autopilot::Tier2ApprovalMode) -> std::result::Result<(), String> {
+            Err("injected mode failure".into())
+        }
         fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
             Ok(Some(self.0.clone()))
         }
@@ -479,8 +489,8 @@ mod tests {
             Ok(())
         }
 
-        fn verify_replica_fence(&self) -> std::result::Result<(), String> {
-            Ok(())
+        fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
+            Ok(1)
         }
     }
 

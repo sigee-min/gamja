@@ -1,6 +1,7 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision Engine (`0` background LLM calls).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use super::{
     features::ClusterFeatureVector,
@@ -74,7 +75,7 @@ impl DecisionEngine {
         Ok(self.rules().rules.len())
     }
 
-    pub fn prescriptions(&self) -> &VecDeque<DecisionPrescription> {
+    pub fn prescriptions(&self) -> &VecDeque<Arc<DecisionPrescription>> {
         self.history.entries()
     }
 

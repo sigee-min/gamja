@@ -5,11 +5,12 @@ use crate::{
     decision::{DecisionPrescription, PrescriptionStatus},
     policy::{ApprovalCardStatus, HumanApprovalCard},
 };
+use std::sync::Arc;
 use std::{collections::VecDeque, fmt::Write as _};
 
 pub(in crate::engine) fn build_grounded_native_context(
-    prescriptions: &VecDeque<DecisionPrescription>,
-    cards: &[HumanApprovalCard],
+    prescriptions: &VecDeque<Arc<DecisionPrescription>>,
+    cards: &[Arc<HumanApprovalCard>],
     audit: &AuditLog,
 ) -> String {
     let mut out = String::new();
@@ -32,6 +33,7 @@ pub(in crate::engine) fn build_grounded_native_context(
 
     let pending: Vec<&HumanApprovalCard> = cards
         .iter()
+        .map(Arc::as_ref)
         .filter(|c| c.status == ApprovalCardStatus::Pending)
         .collect();
     let _ = writeln!(out, "Pending HumanApprovalCards ({}):", pending.len());
@@ -56,7 +58,7 @@ pub(in crate::engine) fn build_grounded_native_context(
 
 pub(in crate::engine) fn build_native_fallback_answer(
     question: &str,
-    prescriptions: &VecDeque<DecisionPrescription>,
+    prescriptions: &VecDeque<Arc<DecisionPrescription>>,
     pending_cards: &[&HumanApprovalCard],
     audit: &AuditLog,
 ) -> String {

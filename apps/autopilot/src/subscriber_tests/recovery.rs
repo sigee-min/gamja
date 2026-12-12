@@ -3,6 +3,7 @@ use super::{
     FaultInjectingBackend, FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record,
 };
 use crate::backend::ControllerBackend;
+use gateway_kit::http::{ClusterHttpClient, ClusterTlsReloader};
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
@@ -180,7 +181,7 @@ async fn failed_initial_cursor_save_retains_cutoff_and_ingests_intervening_event
     )
     .unwrap();
 
-    // First-start scan finds tail=10, but persisting the initial cursor fails.
+    // First-start lookup finds tail=10, but persisting the initial cursor fails.
     table.fail_cursor_write.store(true, Ordering::Release);
     let mut state =
         initialize_subscriber_state(&store, fetch_from_vec(Arc::clone(&initial_outbox))).await;
@@ -229,7 +230,7 @@ async fn failed_initial_cursor_save_respects_durable_cursor_from_another_leader(
     )
     .unwrap();
 
-    // Replica A scans tail=10, but its initial cursor save fails.
+    // Replica A reads tail=10, but its initial cursor save fails.
     table.fail_cursor_write.store(true, Ordering::Release);
     let mut state =
         initialize_subscriber_state(&store_a, fetch_from_vec(Arc::clone(&initial_outbox))).await;
@@ -261,26 +262,32 @@ async fn failed_initial_cursor_save_respects_durable_cursor_from_another_leader(
     assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 2);
 }
 
+fn sign_leaf(
+    ca: &CaAuthority,
+    serial: u64,
+    role: PeerRole,
+    node_id: &str,
+) -> (String, zeroize::Zeroizing<String>) {
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let spec = LeafCertSpec {
+        serial,
+        role,
+        node_id,
+        dns_names: &["localhost".into()],
+        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        pubkey_sec1: &kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now_secs(),
+    };
+    (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
+}
+
 #[tokio::test]
 async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succeeds() {
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("test-autopilot-snapshot", now).unwrap();
-    let sign = |serial: u64, role: PeerRole, node_id: &str| {
-        let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
-        let spec = LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        };
-        (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
-    };
-    let (ctrl_cert, ctrl_key) = sign(2, PeerRole::Controller, "ctrl-1");
-    let (ap_cert, ap_key) = sign(3, PeerRole::Autopilot, "autopilot-1");
+    let (ctrl_cert, ctrl_key) = sign_leaf(&ca, 2, PeerRole::Controller, "ctrl-1");
+    let (ap_cert, ap_key) = sign_leaf(&ca, 3, PeerRole::Autopilot, "autopilot-1");
     let fail_snapshot = Arc::new(AtomicBool::new(true));
     let fail_flag = Arc::clone(&fail_snapshot);
 
@@ -380,4 +387,145 @@ async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succee
     assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
 
     srv.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
+    use autopilot::Tier2ApprovalMode::{AutoApprove, ManualOnly};
+    let table = FaultInjectingPlatformTable::new();
+    let open =
+        |id: &str| Arc::new(PlatformTableAutopilotStore::open(table.client(), id, 15_000).unwrap());
+    let service = |store| {
+        Arc::new(
+            AutopilotService::new_with_durability_for_test(
+                autopilot::AutopilotConfig {
+                    tier2_approval_mode: AutoApprove,
+                    ..Default::default()
+                },
+                Arc::new(crate::backend::MockDisconnectedBackend),
+                store,
+            )
+            .unwrap(),
+        )
+    };
+    let a = open("leader");
+    let b = open("standby");
+    a.try_become_leader(now_ms()).unwrap();
+    let leader = service(a.clone());
+    let standby = service(b.clone());
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
+    let select = |mode: autopilot::Tier2ApprovalMode| crate::SetModeRequest {
+        mode: mode.to_string(),
+    };
+    assert!(standby.set_mode(select(ManualOnly)).await.is_err());
+    leader.set_mode(select(ManualOnly)).await.unwrap();
+    table.fail_mode_write.store(true, Ordering::Release);
+    assert!(leader.set_mode(select(AutoApprove)).await.is_err());
+    assert_eq!(
+        leader.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    table.fail_mode_write.store(false, Ordering::Release);
+    drop(leader);
+    let restarted = service(open("restart"));
+    assert_eq!(
+        restarted.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    a.release_lease().unwrap();
+    let mut state = SubscriberState::default();
+    let alert = autopilot::AlertEvent {
+        event_id: "takeover".into(),
+        cluster: "prod".into(),
+        zone: "az".into(),
+        subject: "node-1".into(),
+        event_type: "io.gamja.cluster.node_degraded".into(),
+        severity: EventSeverity::Critical,
+        timestamp_ms: now_ms(),
+        summary: "degraded".into(),
+        details: serde_json::json!({"offline_nodes":1}),
+    };
+    let (_, ca) = CaAuthority::generate("test-autopilot-takeover", now_secs()).unwrap();
+    let slot = |serial, role, node_id: &str| {
+        let (cert, key) = sign_leaf(&ca, serial, role, node_id);
+        ClusterTlsReloader::new()
+            .install_material(cert.as_bytes(), key.as_bytes(), ca.cert_pem().as_bytes())
+            .unwrap()
+    };
+    let api = crate::start_api_server(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        standby.clone(),
+        slot(2, PeerRole::Autopilot, "standby"),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let client = ClusterHttpClient::new(
+        Some(slot(3, PeerRole::Console, "console")),
+        Default::default(),
+    );
+    let decide = async || {
+        let request = http::Request::post(format!(
+            "https://localhost:{}/v1/autopilot/decide",
+            api.local_addr().port()
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::json!({"alert": alert}).to_string(),
+        )))
+        .unwrap();
+        let response = client.send(request).await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        response
+    };
+    // Mode read succeeded, but the rest of the snapshot failed to load.
+    table.fail_engine_read.store(true, Ordering::Release);
+    poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
+    assert!(!state.was_leader);
+    assert_eq!(b.held_epoch(), Some(2));
+    let rejected = decide().await;
+    assert!(rejected.status().is_server_error(), "{rejected:?}");
+    assert!(
+        standby
+            .ingest_alert(alert.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("policy reload pending")
+    );
+    assert_eq!(standby.status().await.unwrap().pending_count, 0);
+    table.fail_engine_read.store(false, Ordering::Release);
+    poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
+    assert!(state.was_leader);
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    let accepted = decide().await;
+    assert_eq!(accepted.status(), http::StatusCode::OK);
+    let decision: serde_json::Value = serde_json::from_slice(accepted.body()).unwrap();
+    api.shutdown().await.unwrap();
+    assert_eq!(decision["tier2_approval_mode"], "manual_only");
+    let status = standby.status().await.unwrap();
+    assert_eq!(status.pending_count, 1);
+    assert!(status.cards[0].dossier.is_some());
+    assert!(status.cards[0].ai_review.is_none());
+
+    // The next poll sees Leader again even though a different replica led in between.
+    let other = open("intervening");
+    other.try_become_leader(now_ms() + 30_000).unwrap();
+    service(other.clone())
+        .set_mode(select(AutoApprove))
+        .await
+        .unwrap();
+    other.release_lease().unwrap();
+    poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
+    assert!(state.was_leader);
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
 }

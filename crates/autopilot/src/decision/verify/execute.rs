@@ -60,7 +60,7 @@ pub(in crate::decision) async fn issue_tier2_card(
                 dossier: Some(dossier.clone()),
                 ai_review: None,
             };
-            ctx.cards.push(card.clone());
+            ctx.cards.push(card.clone().into());
             let audit_seq = ctx.append_audit(
                 ActionTier::Tier2HumanApprovalRequired,
                 action_name,
