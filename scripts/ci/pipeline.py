@@ -2310,9 +2310,30 @@ def cmd_seed_timings(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_ui_dist(args: argparse.Namespace) -> int:
+    """Probe restored bundles or require complete output after the host build."""
+    missing = [
+        path for directory in UI_DIST_DIRS
+        for asset in ("index.html", "assets/console.js", "assets/console.css")
+        if not (path := pathlib.Path(directory) / asset).is_file() or not path.stat().st_size
+    ]
+    if args.probe:
+        ready = os.environ.get("CACHE_HIT") == "true" and not missing
+        print(f"ready={str(ready).lower()}")
+        return 0
+    if missing:
+        print("Missing or empty dashboard assets:", *missing, file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Gamja six-job CI pipeline helper")
     sub = p.add_subparsers(dest="command", required=True)
+
+    ui = sub.add_parser("check-ui-dist", help="Validate both dashboard bundles before Cargo runs")
+    ui.add_argument("--probe", action="store_true", help="Report cache readiness for GitHub Actions")
+    ui.set_defaults(func=cmd_check_ui_dist)
 
     p_cw = sub.add_parser("check-workflow", help="Verify workspace coverage, LPT plan, partitions, ci.yml topology")
     p_cw.add_argument("--repo-root", default=str(REPO_ROOT))
