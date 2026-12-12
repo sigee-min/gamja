@@ -16,9 +16,10 @@ import { WormLocksTableCard } from './shield/WormLocksTableCard';
 
 export interface ShieldSectionProps {
   csrfToken: string;
+  signal: AbortSignal;
 }
 
-export function ShieldSection({ csrfToken }: ShieldSectionProps) {
+export function ShieldSection({ csrfToken, signal }: ShieldSectionProps) {
   const {
     status,
     policyConflict,
@@ -39,7 +40,7 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     reconcileGuardedAction,
     executeGuardedAction,
     onGuardedActionAcknowledged,
-  } = useShieldState(csrfToken);
+  } = useShieldState(csrfToken, signal);
 
   const [pending, setPending] = React.useState<{
     action: GuardedShieldAction;

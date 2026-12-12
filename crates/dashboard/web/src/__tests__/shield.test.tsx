@@ -135,6 +135,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
+            signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
             csrfToken="csrf-admin"
@@ -179,6 +180,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
           }),
         },
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
 
@@ -214,7 +216,8 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
   });
 
   function mountPolicy() {
-    return renderHook(() => useShieldState('csrf'), {
+    const signal = new AbortController().signal;
+    return renderHook(() => useShieldState('csrf', signal), {
       wrapper: ({ children }) => <NotificationProvider>{children}</NotificationProvider>,
     }).result;
   }

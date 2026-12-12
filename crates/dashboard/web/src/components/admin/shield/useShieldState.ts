@@ -22,7 +22,7 @@ import {
 type ShieldTarget = Pick<ShieldLocalAcknowledgement, 'action' | 'target'>;
 export type UnreconciledShieldTarget = ShieldTarget & { outcome: 'acknowledged' | 'uncertain' };
 
-export function useShieldState(csrfToken: string) {
+export function useShieldState(csrfToken: string, signal: AbortSignal) {
   const { toast } = useToast();
   const [status, setStatus] = React.useState<ShieldStatusReply | null>(null);
   const [draftBase, setDraftBase] = React.useState<number | null>(null);
@@ -36,6 +36,7 @@ export function useShieldState(csrfToken: string) {
   const [statusUpdatedAt, setStatusUpdatedAt] = React.useState<number | null>(null);
   const [refreshingStatus, setRefreshingStatus] = React.useState(false);
   const statusReq = useLatestRequest();
+  const saveReq = useLatestRequest();
   const draftRevision = React.useRef({ version: 0, dirty: false });
 
   const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
@@ -46,11 +47,12 @@ export function useShieldState(csrfToken: string) {
   }, []);
 
   const refreshStatus = React.useCallback(async (discard = false) => {
+    if (signal.aborted) return;
     const requestedDraftVersion = draftRevision.current.version;
     setRefreshingStatus(true);
     await statusReq.run(
       async () => {
-        const next = await getShieldStatus();
+        const next = await getShieldStatus({ signal });
         if (!hasConfirmedPolicy(next) || !Array.isArray(next.active_worm_locks)
           || !Array.isArray(next.quarantined_principals) || !Number.isSafeInteger(next.suspected_alerts_total)) {
           throw new Error(t('state.load_failed_generic'));
@@ -58,6 +60,7 @@ export function useShieldState(csrfToken: string) {
         return next;
       },
       (next) => {
+        if (signal.aborted) return;
         const normalizedPolicy = normalizeShieldPolicy(next.policy);
         // A refresh started before a commit may still reconcile guarded targets.
         setStatus((prev) => prev && prev.policy_revision > next.policy_revision
@@ -75,10 +78,10 @@ export function useShieldState(csrfToken: string) {
         // Only a successful, current read can reconcile guarded targets.
         setUnreconciledTargets([]);
       },
-      (err) => setStatusError(toError(err)),
-      () => setRefreshingStatus(false),
+      (err) => { if (!signal.aborted) setStatusError(toError(err)); },
+      () => { if (!signal.aborted) setRefreshingStatus(false); },
     );
-  }, [statusReq, syncPolicyDraft]);
+  }, [signal, statusReq, syncPolicyDraft]);
 
   React.useEffect(() => {
     void refreshStatus();
@@ -119,7 +122,9 @@ export function useShieldState(csrfToken: string) {
   }, [markDraftEdited]);
 
   const savePolicy = React.useCallback(async () => {
-    if (!canEditPolicy || !policyDraft || draftBase === null || savingPolicy) return;
+    if (signal.aborted || !canEditPolicy || !policyDraft || draftBase === null || savingPolicy) return;
+    const request = saveReq.begin();
+    const current = () => !signal.aborted && saveReq.isCurrent(request);
     const submittedDraftVersion = draftRevision.current.version;
     setSavingPolicy(true);
     try {
@@ -131,7 +136,8 @@ export function useShieldState(csrfToken: string) {
       const reply = await updateShieldPolicy({
         expected_policy_revision: draftBase,
         policy: nextPolicy,
-      }, csrfToken);
+      }, csrfToken, { signal });
+      if (!current()) return;
       if (!hasConfirmedPolicy(reply) || reply.policy_revision <= draftBase) {
         setRejected(true);
         throw new Error(t('shield.toast_save_failed'));
@@ -149,6 +155,7 @@ export function useShieldState(csrfToken: string) {
         : prev);
       toast(t('shield.toast_saved'), 'success');
     } catch (err) {
+      if (!current()) return;
       if (err instanceof ApiError && err.status === 409) setRejected(true);
       toast(
         err instanceof ApiError
@@ -157,9 +164,9 @@ export function useShieldState(csrfToken: string) {
         'error',
       );
     } finally {
-      setSavingPolicy(false);
+      if (current()) setSavingPolicy(false);
     }
-  }, [canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, toast]);
+  }, [signal, saveReq, canEditPolicy, savingPolicy, draftBase, policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, toast]);
 
   const executeGuardedAction = React.useCallback(
     async (action: GuardedShieldAction, signal?: AbortSignal) => {

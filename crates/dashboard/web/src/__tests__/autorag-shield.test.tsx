@@ -1323,7 +1323,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
       .mockRejectedValueOnce(new api.ApiError(500))
       .mockImplementationOnce(async ({ policy }) => ({ policy_revision: 8, policy }));
 
-    wrap(<ShieldSection csrfToken="csrf-admin" />);
+    wrap(<ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />);
 
     // A failed initial read cannot produce an editable or writable policy.
     const retry = await screen.findByRole('button', { name: t('state.try_again') });
@@ -1354,6 +1354,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
           }),
         },
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
     expect(await screen.findByText('Saved Ransomware Shield policy')).toBeInTheDocument();
@@ -1382,7 +1383,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
       suspected_alerts_total: 1,
     });
 
-    wrap(<ShieldSection csrfToken="csrf-admin" />);
+    wrap(<ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />);
 
     await user.click(await screen.findByRole('button', { name: 'Restore' }));
     const alertDlg = await screen.findByRole('alertdialog');

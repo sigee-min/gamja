@@ -42,7 +42,7 @@ const SecurityView = lazyView(() =>
 
 const ADMIN_VIEWS: Record<
   AdminPage,
-  React.LazyExoticComponent<React.ComponentType<AdminViewsSharedProps>>
+  React.LazyExoticComponent<React.ComponentType<AdminViewsSharedProps & Pick<ReadySession, 'signal'>>>
 > = {
   overview: OverviewView,
   topology: TopologyView,
@@ -144,6 +144,7 @@ function AdminConsoleApp({
                 snapshot={polling.clusterSnapshot}
                 telemetry={polling.telemetry}
                 telemetrySync={polling.telemetrySync}
+                signal={sessionState.signal}
                 csrfToken={session.csrf_token}
                 onOpenDetail={overlays.openDetail}
                 onTriggerAdminOp={(op) => void overlays.triggerAdminOp(op)}

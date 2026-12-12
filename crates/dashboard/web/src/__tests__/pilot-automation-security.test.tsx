@@ -553,6 +553,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
+            signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
             csrfToken="csrf-admin"
@@ -653,6 +654,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
+            signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
             csrfToken="csrf-admin"

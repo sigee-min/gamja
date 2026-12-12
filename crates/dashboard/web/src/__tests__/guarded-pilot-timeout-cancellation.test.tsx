@@ -818,7 +818,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     render(
       <TooltipProvider>
         <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" />
+          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
         </NotificationProvider>
       </TooltipProvider>,
     );
@@ -847,6 +847,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       expect(api.updateShieldPolicy).toHaveBeenCalledExactlyOnceWith(
         { expected_policy_revision: 7, policy: { ...serverPolicy, auto_worm_freeze: true } },
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
   });
@@ -862,7 +863,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     render(
       <TooltipProvider>
         <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" />
+          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
         </NotificationProvider>
       </TooltipProvider>,
     );
@@ -904,7 +905,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     render(
       <TooltipProvider>
         <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" />
+          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
         </NotificationProvider>
       </TooltipProvider>,
     );
@@ -976,7 +977,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     render(
       <TooltipProvider>
         <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" />
+          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
         </NotificationProvider>
       </TooltipProvider>,
     );
@@ -1059,7 +1060,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     render(
       <TooltipProvider>
         <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" />
+          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
         </NotificationProvider>
       </TooltipProvider>,
     );

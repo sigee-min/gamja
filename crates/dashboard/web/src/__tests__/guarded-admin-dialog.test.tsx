@@ -14,6 +14,7 @@ import {
   GuardedAdminDialog,
   type GuardedAdminDialogProps,
 } from '@/components/shared/GuardedAdminDialog';
+import * as notifications from '@/components/shared/notifications';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -21,6 +22,7 @@ import type {
   AdminOpExecuteReply,
   AdminOpPreviewReply,
   ConsoleAdminOp,
+  ShieldPolicyReply,
 } from '@/lib/types';
 import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT, USER_SESSION } from './fixtures';
 
@@ -39,6 +41,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     previewAdminOp: vi.fn(),
     executeAdminOp: vi.fn(),
     getShieldStatus: vi.fn(),
+    updateShieldPolicy: vi.fn(),
     restoreShieldWorm: vi.fn(),
     unquarantineShieldPrincipal: vi.fn(),
   };
@@ -609,7 +612,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     render(
       <TooltipProvider>
         <NotificationProvider>
-          <ShieldSection csrfToken="csrf-admin" />
+          <ShieldSection csrfToken="csrf-admin" signal={new AbortController().signal} />
         </NotificationProvider>
       </TooltipProvider>,
     );
@@ -713,6 +716,51 @@ describe('Console session ownership', () => {
     cleanup();
     vi.resetAllMocks();
     vi.useRealTimers();
+  });
+
+  it.each(['success', 'failure'])('ignores delayed Shield save %s after logout and another login', async (outcome) => {
+    const pending = createDeferred<ShieldPolicyReply>();
+    const toast = vi.fn();
+    // Observe calls even to the previous, unmounted provider.
+    const spy = vi.spyOn(notifications, 'useToast').mockReturnValue({
+      toast, notify: vi.fn(), dismiss: vi.fn(), dismissAll: vi.fn(),
+    });
+    const next = { ...ADMIN_SESSION, principal: 'juniper-482', csrf_token: 'fresh' };
+    vi.mocked(api.getSession).mockResolvedValueOnce(ADMIN_SESSION).mockResolvedValueOnce(next);
+    vi.mocked(api.logout).mockResolvedValue(null);
+    vi.mocked(api.getShieldStatus).mockResolvedValue({
+      policy: DEFAULT_SHIELD_POLICY, policy_revision: 7,
+      active_worm_locks: [], quarantined_principals: [], suspected_alerts_total: 0,
+    });
+    vi.mocked(api.updateShieldPolicy).mockReturnValueOnce(pending.promise);
+
+    render(
+      <SessionBoundary>
+        {(state) => (
+          <>
+            <span>{state.session.principal}</span>
+            <button onClick={state.handleSignOut}>Exit</button>
+            <ShieldSection csrfToken={state.session.csrf_token} signal={state.signal} />
+          </>
+        )}
+      </SessionBoundary>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Shield Policy' }));
+    const signal = vi.mocked(api.updateShieldPolicy).mock.calls[0][2]?.signal;
+    expect(signal?.aborted).toBe(false);
+    expect(vi.mocked(api.getShieldStatus).mock.calls[0][0]?.signal).toBe(signal);
+    fireEvent.click(screen.getByText('Exit'));
+    expect(signal?.aborted).toBe(true);
+    fireEvent.click(await screen.findByText('Confirm new login'));
+    await screen.findByText(next.principal);
+    expect(vi.mocked(api.getShieldStatus).mock.calls[1][0]?.signal?.aborted).toBe(false);
+    await act(async () => {
+      if (outcome === 'success') pending.resolve({ policy: DEFAULT_SHIELD_POLICY, policy_revision: 8 });
+      else pending.reject(new api.ApiError(409));
+    });
+    expect(toast).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Save Shield Policy' })).toBeEnabled();
+    spy.mockRestore();
   });
 
   it.each(['logout', 'expiry'])('discards delayed reads and writes after %s', async (exit) => {
