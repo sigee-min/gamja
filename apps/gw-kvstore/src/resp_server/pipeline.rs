@@ -229,6 +229,21 @@ async fn dispatch_command(
     let args = cmd.get(1..).unwrap_or(&[]);
     match classify_command(cmd) {
         None => conn.push_frame(&RespValue::error("ERR empty or invalid command")),
+        Some(kind)
+            if resp2_subscribed(conn)
+                && !matches!(
+                    kind,
+                    CommandKind::Auth
+                        | CommandKind::Ping
+                        | CommandKind::Quit
+                        | CommandKind::Subscribe
+                        | CommandKind::Psubscribe
+                        | CommandKind::Unsubscribe
+                        | CommandKind::Punsubscribe
+                ) =>
+        {
+            conn.push_frame(&RespValue::error(ERR_SUBSCRIBED_CONTEXT));
+        }
         Some(CommandKind::Quit) => {
             if !args.is_empty() {
                 conn.push_frame(&RespValue::error(
@@ -253,9 +268,6 @@ async fn dispatch_command(
         Some(CommandKind::Psubscribe) => handle_subscribe(conn, args, true).await,
         Some(CommandKind::Unsubscribe) => handle_unsubscribe(conn, args, false).await,
         Some(CommandKind::Punsubscribe) => handle_unsubscribe(conn, args, true).await,
-        Some(_) if resp2_subscribed(conn) => {
-            conn.push_frame(&RespValue::error(ERR_SUBSCRIBED_CONTEXT));
-        }
         Some(CommandKind::Publish) if let Some(permit) = permit => {
             handle_publish(conn, args, permit).await;
         }

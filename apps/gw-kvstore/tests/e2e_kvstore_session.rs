@@ -186,6 +186,16 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
         RespValue::Array(vec![RespValue::bulk("pong"), RespValue::bulk("hi")])
     );
     assert!(is_error(&r2.cmd(&["GET", "x"]).await));
+    assert_eq!(
+        r2.cmd(&["HELLO", "3"]).await,
+        RespValue::error(
+            "ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context"
+        )
+    );
+    assert_eq!(
+        r2.cmd(&["PING"]).await,
+        RespValue::Array(vec![RespValue::bulk("pong"), RespValue::bulk("")])
+    );
 
     // Last unsubscribe releases the broker registration; normal mode resumes.
     let unack = r2.cmd(&["UNSUBSCRIBE"]).await;
@@ -203,6 +213,7 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
         "idle handle must be released"
     );
     assert_eq!(r2.cmd(&["PING"]).await, RespValue::pong());
+    assert!(matches!(r2.cmd(&["HELLO", "3"]).await, RespValue::Map(_)));
 
     // RESP3: ordinary commands interleave with pushes while subscribed.
     assert!(matches!(r3.cmd(&["HELLO", "3"]).await, RespValue::Map(_)));
