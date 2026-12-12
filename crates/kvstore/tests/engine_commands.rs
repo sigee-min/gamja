@@ -793,7 +793,12 @@ fn collection_args(cmd: &str, count: usize) -> Vec<String> {
         if cmd == "ZADD" {
             args.push(i.to_string());
         }
-        args.push(format!("part-{i}"));
+        // Distinct parent prefixes keep the worst-case one ZM action per member.
+        if matches!(cmd, "ZADD" | "ZREM") {
+            args.push(format!("part-{i}."));
+        } else {
+            args.push(format!("part-{i}"));
+        }
         if cmd == "HSET" {
             args.push(format!("v-{i}"));
         }
@@ -1044,4 +1049,88 @@ fn client_name_validation_is_atomic_for_hello_and_client_setname() {
         let _ = engine.execute(&mut session, &cmd);
         assert_eq!(session.client_name, None);
     }
+}
+
+#[test]
+fn packed_zadd_admits_exactly_one_full_transaction_and_rejects_one_extra_action() {
+    let (engine, table, _) = make_engine(1000, None);
+    let mut session = SessionState::new(1, "ns", "cl", false);
+    // 48 member nodes + 50 ordered entries + root and key index = 100.
+    let nodes = (MAX_TRANSACT_WRITE_ITEMS - 4) / 2;
+    let mut args = collection_args("ZADD", nodes);
+    args.extend(["50".into(), "part-0a".into(), "51".into(), "part-0b".into()]);
+    let mut over = args.clone();
+    over.extend(["52".into(), "part-0c".into()]);
+    assert!(matches!(
+        run_args(&engine, &mut session, &over),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.transact_write_calls.load(SeqCst), 0);
+    assert_eq!(table.row_count(), 0);
+    let pk = data_pk(&session.keyspace(), args[1].as_bytes()).unwrap();
+    assert_prepare_abort(&engine, &table, &mut session, &args, &pk);
+    let before = table.transact_write_calls.load(SeqCst);
+    assert_eq!(
+        run_args(&engine, &mut session, &args),
+        RespValue::integer(50)
+    );
+    assert_eq!(table.transact_write_calls.load(SeqCst), before + 1);
+    assert_eq!(table.row_count(), MAX_TRANSACT_WRITE_ITEMS);
+    assert_eq!(
+        exec(&engine, &mut session, &["ZSCORE", &args[1], "part-0a"]),
+        RespValue::Double(50.0)
+    );
+    let mut erase = collection_args("ZREM", nodes);
+    erase.extend(["part-0a".into(), "part-0b".into()]);
+    assert_prepare_abort(&engine, &table, &mut session, &erase, &pk);
+    assert_eq!(
+        run_args(&engine, &mut session, &erase),
+        RespValue::integer(50)
+    );
+    assert_eq!(table.row_count(), 0);
+}
+
+#[test]
+fn zset_replans_shared_node_after_sibling_update_and_preserves_prefix_score() {
+    let (engine, table, clock) = make_engine(1000, None);
+    let mut session = SessionState::new(1, "ns", "cl", false);
+    assert_eq!(
+        exec(&engine, &mut session, &["ZADD", "z", "1", "p"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(
+        exec(&engine, &mut session, &["ZADD", "z", "2", "pa", "3", "pb"]),
+        RespValue::integer(2)
+    );
+    let concurrent = KvEngine::new(TableId(7), table.clone(), clock, None);
+    table.set_before_write_hook(Box::new(move || {
+        let mut other = SessionState::new(2, "ns", "cl", false);
+        assert_eq!(
+            exec(&concurrent, &mut other, &["ZADD", "z", "-1", "pb"]),
+            RespValue::integer(0)
+        );
+    }));
+    assert_eq!(
+        exec(&engine, &mut session, &["ZREM", "z", "pa"]),
+        RespValue::integer(1)
+    );
+    for (member, expected) in [
+        ("p", RespValue::Double(1.0)),
+        ("pa", RespValue::Null),
+        ("pb", RespValue::Double(-1.0)),
+    ] {
+        assert_eq!(
+            exec(&engine, &mut session, &["ZSCORE", "z", member]),
+            expected
+        );
+    }
+    assert_eq!(
+        exec(&engine, &mut session, &["ZRANGE", "z", "0", "-1"]),
+        RespValue::Array(vec![RespValue::bulk("pb"), RespValue::bulk("p")])
+    );
+    assert_eq!(
+        exec(&engine, &mut session, &["ZREM", "z", "p", "pb"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(table.row_count(), 0);
 }

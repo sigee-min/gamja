@@ -398,19 +398,6 @@ pub fn attr_not_exists_condition() -> ConditionExpr {
     }
 }
 
-/// Build a condition guarding a ZSet member row's exact score bytes.
-pub fn zset_member_score_condition(expected_score: f64) -> ConditionExpr {
-    let values = BTreeMap::from([(
-        ":expected_sc".to_owned(),
-        AttributeValue::B(expected_score.to_be_bytes().to_vec()),
-    )]);
-    ConditionExpr {
-        expression: format!("{ATTR_SCORE} = :expected_sc"),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values,
-    }
-}
-
 /// Hash fields and list elements share a binary row with a type-specific sort key.
 pub(super) fn binary_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
     Item::from([
