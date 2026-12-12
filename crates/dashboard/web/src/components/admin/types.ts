@@ -7,6 +7,7 @@ import type {
   ClusterTelemetrySummary,
   ConsoleAdminOp,
   ErasureStatus,
+  ExternalAuthConfig,
   MicroStoreCell,
   OidcDiscoveryTestResp,
   OidcPreset,
@@ -44,31 +45,10 @@ export interface AdminViewsSharedProps {
 
 export type ExtendedTelemetrySummary = ClusterTelemetrySummary & Partial<OverviewTelemetryBands>;
 
-export interface NormalizedExternalAuthState {
-  revision: number | null;
-  oidc: {
-    enabled: boolean;
-    preset: OidcPreset;
-    issuer_url: string;
-    client_id: string;
-    client_secret_masked: string | null;
-    admin_claim: string;
-    admin_value: string;
-  };
-  saml: {
-    enabled: boolean;
-    idp_metadata_url: string;
-    idp_metadata_xml: string;
-    sp_entity_id: string;
-    acs_url: string;
-  };
-  scim: {
-    enabled: boolean;
-    token_masked: string | null;
-    scim_endpoint: string;
-  };
-  updated_at_ms: number;
-}
+export type NormalizedExternalAuthState = Pick<ExternalAuthConfig, 'revision' | 'oidc' | 'updated_at_ms'> & {
+  saml: { [K in keyof ExternalAuthConfig['saml']]: NonNullable<ExternalAuthConfig['saml'][K]> };
+  scim: ExternalAuthConfig['scim'] & { scim_endpoint: string };
+};
 
 export interface TenantQuota {
   tenant_id: string;

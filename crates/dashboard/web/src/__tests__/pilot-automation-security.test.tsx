@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
@@ -548,15 +548,22 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     });
   });
 
-  function renderSecurityView() {
-    render(
+  function pendingConfig() {
+    type Config = Awaited<ReturnType<typeof api.getAdminExternalAuth>>;
+    let resolve!: (value: Config) => void;
+    const promise = new Promise<Config>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+
+  function securityView(csrfToken = 'csrf-admin') {
+    return (
       <TooltipProvider>
         <NotificationProvider>
           <SecurityView
             signal={new AbortController().signal}
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
-            csrfToken="csrf-admin"
+            csrfToken={csrfToken}
             onOpenDetail={vi.fn()}
             onTriggerAdminOp={vi.fn()}
             onRefresh={vi.fn()}
@@ -564,8 +571,12 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
             onNavigate={vi.fn()}
           />
         </NotificationProvider>
-      </TooltipProvider>,
+      </TooltipProvider>
     );
+  }
+
+  function renderSecurityView() {
+    return render(securityView());
   }
 
   it('withholds editing when the issuer projection is missing', async () => {
@@ -573,9 +584,107 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     Reflect.deleteProperty(incomplete, 'workload_oidc_issuers');
     vi.mocked(api.getAdminExternalAuth).mockResolvedValueOnce(incomplete);
     renderSecurityView();
-    expect(await screen.findByText('Incomplete external authentication configuration')).toBeInTheDocument();
+    expect(await screen.findByText('Could not load Identity providers')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Edit OIDC identity provider' })).not.toBeInTheDocument();
     expect(api.saveAdminExternalAuth).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes an incomplete issuer from a validated disabled provider at revision zero', async () => {
+    const user = userEvent.setup();
+    const cfg = await api.getAdminExternalAuth();
+    const incomplete = structuredClone(cfg);
+    Reflect.deleteProperty(incomplete.workload_oidc_issuers[0], 'audiences');
+    vi.mocked(api.getAdminExternalAuth)
+      .mockResolvedValueOnce(incomplete)
+      .mockResolvedValueOnce({ ...cfg, revision: 0, workload_oidc_issuers: [] });
+    renderSecurityView();
+    await user.click(await screen.findByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('No workload issuers configured')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit SAML 2.0 service provider' }));
+    const toggle = screen.getByRole('switch', { name: 'Enable SAML 2.0' });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(api.saveAdminExternalAuth).toHaveBeenCalledWith({
+      settings: {
+        expected_revision: 0,
+        change: { saml: {
+          enabled: true, idp_metadata_url: null, idp_metadata_xml: null, sp_entity_id: null,
+        } },
+      },
+    }, 'csrf-admin');
+  });
+
+  it('keeps the draft across issuer refreshes and ignores superseded reads', async () => {
+    const user = userEvent.setup();
+    const cfg = await api.getAdminExternalAuth();
+    const late = pendingConfig();
+    renderSecurityView();
+    expect(await screen.findByText('alpine-tenant')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit OIDC identity provider' }));
+    const input = screen.getByDisplayValue('gamja-console');
+    await user.type(input, '-draft');
+    vi.mocked(api.getAdminExternalAuth)
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce({ ...cfg, workload_oidc_issuers: [] });
+    const refresh = screen.getByRole('button', { name: 'Refresh settings and issuers' });
+    await user.click(refresh);
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    await user.click(refresh);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+    await act(async () => late.resolve({ ...cfg, revision: 45 }));
+    expect(input).toHaveValue('gamja-console-draft');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+    expect(screen.getByText('No workload issuers configured')).toBeInTheDocument();
+    expect(api.saveAdminExternalAuth).not.toHaveBeenCalled();
+  });
+
+  it('requires a successful reload and explicit reconciliation after a conflicting save', async () => {
+    const user = userEvent.setup();
+    const cfg = await api.getAdminExternalAuth();
+    renderSecurityView();
+    await user.click(await screen.findByRole('button', { name: 'Edit OIDC identity provider' }));
+    await user.type(screen.getByDisplayValue('gamja-console'), '-draft');
+    vi.mocked(api.saveAdminExternalAuth)
+      .mockRejectedValueOnce(new api.ApiError(409))
+      .mockResolvedValueOnce({ ...cfg, revision: 21 });
+    vi.mocked(api.getAdminExternalAuth)
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce({ ...cfg, revision: 20, oidc: { ...cfg.oidc, client_id: 'changed' } });
+    const save = screen.getByRole('button', { name: 'Save' });
+    await user.click(save);
+    expect(await screen.findByText('Offline')).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    expect(screen.queryByText('Keep my draft')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Refresh settings and issuers' }));
+    const keep = await screen.findByRole('button', { name: 'Keep my draft' });
+    expect(save).toBeDisabled();
+    expect(screen.getByDisplayValue('gamja-console-draft')).toBeInTheDocument();
+    expect(api.saveAdminExternalAuth).toHaveBeenCalledTimes(1);
+    await user.click(keep);
+    await user.click(save);
+    expect(api.saveAdminExternalAuth).toHaveBeenLastCalledWith({
+      settings: {
+        expected_revision: 20,
+        change: { oidc: expect.objectContaining({ client_id: 'gamja-console-draft' }) },
+      },
+    }, 'csrf-admin');
+  });
+
+  it('ignores a late save from a previous session while editing the next one', async () => {
+    const user = userEvent.setup();
+    const cfg = await api.getAdminExternalAuth();
+    const late = pendingConfig();
+    vi.mocked(api.saveAdminExternalAuth).mockReturnValueOnce(late.promise);
+    const view = renderSecurityView();
+    await user.click(await screen.findByRole('button', { name: 'Edit OIDC identity provider' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    view.rerender(securityView('next-session'));
+    await user.click(await screen.findByRole('button', { name: 'Edit SAML 2.0 service provider' }));
+    await act(async () => late.resolve({ ...cfg, revision: 23, workload_oidc_issuers: [] }));
+    expect(screen.getByRole('switch', { name: 'Enable SAML 2.0' })).not.toBeChecked();
+    expect(screen.getByText('alpine-tenant')).toBeInTheDocument();
+    expect(api.saveAdminExternalAuth).toHaveBeenCalledTimes(1);
   });
 
   it('saves PUT /console/api/admin/auth/config, tests OIDC discovery, and rotates SCIM token', async () => {
@@ -631,6 +740,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     await waitFor(() => expect(api.rotateAdminScimToken).toHaveBeenCalledWith('csrf-admin'));
     expect(await screen.findByText('scim_new_one_time_secret_token')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Copy Token' })).toBeEnabled();
   });
 
   it('renders BLAKE3 Audit tab cleanly when audit entries omit outcome, detail, and entry_hash', async () => {
