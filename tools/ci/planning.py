@@ -15,15 +15,15 @@ import affected
 import compiler
 import layout
 import tiers
-from ci_workspace import workspace_metadata
 from ci_policy import CI_CARGO_PROFILE, MOLD_SHA256, TIMINGS_PATH
-from costs import verify_partitions
+from costs import placement, verify_partitions
 from costs import (
     plan_test_jobs,
 )
 from timing import (
     load_timings,
     scoped_timings,
+    profile_costs,
 )
 
 
@@ -48,14 +48,17 @@ def expected(scope, plan):
 def scheduled(scope):
     if not scope["full"]:
         raise SystemExit("Nightly requires full workspace scope")
+    budgets = tiers.budgets(tiers.CONFIG.read_text())
+    heavy = sorted(tiers.heavy_cases())
+    costs = profile_costs(scoped_timings(load_timings(), scope), budgets, len(heavy))
     return {
         "scope": scope, "tier": "nightly", "version": 1,
         "active_jobs": [1], "expected": {"heavy-nightly": True},
         "assignments": [["heavy", "durability"]],
-        "budgets": tiers.budgets(tiers.CONFIG.read_text()),
+        "budgets": budgets,
         "cache_inputs": {"profile": "dev", "rustflags": os.getenv("RUSTFLAGS", ""),
                          "incremental": os.getenv("CARGO_INCREMENTAL", "")},
-        "heavy_cases": sorted(tiers.heavy_cases()),
+        "heavy_cases": heavy, "serial_seconds": costs,
     }
 
 
@@ -83,6 +86,10 @@ def validate(plan, timings=None, *, tier="standard"):
         timings = scoped_timings(load_timings(), scope)
     errors = verify_partitions(plan, set(scope["test_packages"]), timings, max_spread=1.0,
                                fixed_units=set(scope["fixed_units"]))
+    if not errors:
+        for field, value in placement(plan["assignments"], timings).items():
+            if plan.get(field) != value:
+                errors.append(f"inconsistent {field}")
     for field, value in expected(scope, plan).items():
         if plan.get(field) != value:
             errors.append(f"inconsistent {field}")
@@ -101,17 +108,15 @@ def job_outputs(plan):
     scope = plan["scope"]
     clippy_packages = scope["clippy_packages"]
     clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
-    active = bool(scope["lint"] or scope["build_packages"] or scope["fixed_units"] or scope["web"])
     return [
         f"packed={str(plan['packed']).lower()}",
         f"plan={json.dumps(plan, separators=(',', ':'))}",
         f"clippy_scope={clippy}",
-        f"active={str(active).lower()}",
         f"lint={str(scope['lint']).lower()}",
         f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
         *(f"{key}={str(scope[key]).lower()}" for key in (
-            "console", "web", "smoke", "ui", "dag", "full", "workflow", "pipeline_tests", "affected_tests",
+            "web", "ui", "full", "pipeline_tests",
         )),
     ]
 
@@ -150,19 +155,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
         plan = load_shard_plan(pathlib.Path(args.plan_file), args.job)
     else:
         scope = (affected.committed_scope(args.base, os.getenv("CI_HEAD_SHA"), full=False)
-                 if args.base else affected.ci_scope([], workspace_metadata(), full=True))
+                 if args.base else affected.ci_scope([], affected.load_workspace_metadata(), full=True))
         plan = create_plan(scope, pathlib.Path(args.timings), tier="nightly" if args.nightly else "standard")
     if args.job is None:
         print(json.dumps(plan, indent=2))
         return 0
     units = plan["assignments"][args.job - 1]
     out = {
-        "units": " ".join(units),
         "has_deploy": str(DEPLOY_UNIT in units).lower(),
         "has_helm": str(DEPLOY_UNIT in units and
                         "helm" in plan["scope"]["deploy_checks"]).lower(),
         "has_metrics": str(METRICS_UNIT in units).lower(),
-        "load_secs": str(plan["loads_secs"][args.job - 1]),
     }
     gh_out = os.environ.get("GITHUB_OUTPUT")
     if args.github_output and gh_out:
@@ -190,10 +193,10 @@ def verify_results(jobs):
         raise SystemExit("Unverified empty scope")
     for line in job_outputs(plan):
         key, value = line.split("=", 1)
-        if key in ("build", "web", "active", "lint", "console", "smoke", "metrics", "packed", "clippy_scope"):
+        if key in ("build", "web", "ui", "lint", "metrics", "packed", "clippy_scope"):
             if outputs[key] != value:
                 raise SystemExit(f"Inconsistent selection for {key}")
-    if plan["packed"] and outputs["local_test"] != "success":
+    if outputs["local_test"] != ("success" if plan["packed"] else "skipped"):
         raise SystemExit("Missing packed test result")
     if plan["expected"]["build"]:
         if jobs["build"]["outputs"]["active_jobs"] != json.dumps(plan["active_jobs"], separators=(",", ":")):

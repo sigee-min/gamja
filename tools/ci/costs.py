@@ -181,10 +181,15 @@ def plan_test_jobs(timings: dict[str, Any]) -> dict[str, Any]:
             break
         assignments = best_cand
 
+    return placement(assignments, timings)
+
+
+def placement(assignments, timings):
+    """Verify ordering, loads and spread without repeating LPT."""
     assignments = sorted((sorted(a) for a in assignments), key=lambda a: (-job_load(a, timings), a))
     loads = [round(job_load(a, timings), 1) for a in assignments]
     return {
-        "jobs": jobs,
+        "jobs": TEST_JOBS,
         "assignments": assignments,
         "loads_secs": loads,
         "spread": round(_spread(loads), 4),

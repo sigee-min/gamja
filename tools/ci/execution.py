@@ -106,7 +106,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     temp = pathlib.Path(args.temp_dir).resolve()
     temp.mkdir(parents=True, exist_ok=True)
     bin_dir = workspace / CI_BINS_DIR
-    cfg = args.config_file
+    cfg = str(tiers.CONFIG)
     budgets = plan["budgets"]
     cpus = runner_cpus()
     runner = JobRunner(plan["phase_seconds"])
@@ -265,17 +265,26 @@ def cmd_run_job(args: argparse.Namespace) -> int:
             collect_args += ["--hotpath", str(hotpath)]
             rc = runner.phase("metrics: hotpath", [str(bin_dir / HOTPATH_BINARY), "--json-out", str(hotpath)], env=base_env)
             if rc == 0:
+                inventory = temp / "metrics-list.json"
                 rc = runner.phase(
+                    "list metrics", ["cargo-nextest", "nextest", "list", "--config-file", cfg,
+                                     "--profile", "fast", *reuse, "--message-format", "json",
+                                     "-E", metrics_filter_expr()],
+                    env=base_env, cwd=str(workspace), stdout_path=str(inventory),
+                )
+                junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
+                junit.unlink(missing_ok=True)
+                rc = rc or runner.phase(
                     "metrics: ci_metrics tests",
                     ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", "fast", *reuse,
                      "--test-threads", str(cpus), "--no-fail-fast", "-E", metrics_filter_expr()],
                     env=base_env,
                     cwd=str(workspace),
                 )
-                junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
                 if junit.is_file():
                     shutil.copy2(junit, temp / "junit-metrics.xml")
-                    if not tiers.executed(junit, budgets["fast"]):
+                    selected = listed_test_ids(inventory)
+                    if not selected or tiers.executed(junit, budgets["fast"]) != selected:
                         rc = 1
                 else:
                     rc = 1

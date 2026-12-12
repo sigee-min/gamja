@@ -127,7 +127,7 @@ Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run tes
 
 CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `mold`, Rust `1.99.1`, `cargo-nextest` `0.9.152`, Helm `4.3.1`, Docker Compose, Ruby, and Node `22`.
 
-1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`) cancels superseded heads per PR number or push ref. A full head runs six jobs with at most three simultaneous runners (web overlapping both shards). Only `Lint (DAG + clippy)` and `Test & Deploy` are required. `python3 tools/ci/pipeline.py check-workflow` fails the Lint job if the expanded upper bound differs from six, a required name changes, the test archives are not one `build` -> `test (N)` shard per job, or a `test (N)` job contains a Rust compile step (`cargo build`, `cargo test`, `cargo nextest archive`, `cargo clippy`, `sccache`, `RUSTC_WRAPPER`):
+1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`) cancels superseded heads per PR number or push ref. A full head runs six jobs with at most three simultaneous runners (web overlapping both shards). Only `Lint (DAG + clippy)` and `Test & Deploy (fast, durability, helm, compose)` are required. `python3 tools/ci/pipeline.py check-workflow` fails the Lint job if the expanded upper bound differs from six, a required name changes, the test archives are not one `build` -> `test (N)` shard per job, or a `test (N)` job contains a Rust compile step (`cargo build`, `cargo test`, `cargo nextest archive`, `cargo clippy`, `sccache`, `RUSTC_WRAPPER`):
    - `lint` — computes the revision-bound plan and checks formatting for the selected Rust packages, or the workspace on full runs
    - `web` — only allocated for the dashboard closure, dist audit or full scope, `crates/dashboard/web` `npm ci` + concurrent `typecheck`, `build:verify`, Vitest, sticky-comment tests and `npm audit`, followed by `tools/ci/console_binary_audit.sh --dist crates/dashboard/ui` to scan `dist-user` and `dist-admin` for cross-surface leaks using the single forbidden-string lists
    - The planner sets `lint_ui` for smoke and existing Lint dashboard consumers independently of `web` and downstream `build_ui`. Both compiling jobs validate both restored bundles and run Node 22 `build:verify` on cold or incomplete restores. Missing or empty required files stop the job before compilation or Docker.
@@ -137,7 +137,7 @@ CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `mold`, Rust `1.99.1`
    - `test-and-deploy` — always checks scope and the results of lint, web, build and the matrix using a sparse read-only checkout. Only explicitly excluded work may skip. The external router handles review readiness.
    - **Compiler cache**. Both host jobs use the same verified mold release, Rust toolchain, CI profile and flags. Only a main push can start sccache in write mode. The pinned v0.21.0 daemon receives the Actions v2 endpoint and token directly at startup. Other runs use READ_ONLY. Missing credentials or a failed daemon start disables the wrapper. Compose and scheduled tests have no remote compiler cache. Compiler input hashes separate toolchains, targets, flags, features and profile outputs. The summary counts hits, misses, uncacheable work, cache read and write time, aggregate link time and host traffic during the build (including dependency fetches). No target directories, compiler cache snapshots or passing verdicts are uploaded.
    - **Small PRs**. A single active shard estimated at up to 90 seconds including setup can stay on lint when no web, console, Compose or fixed unit is selected. It consumes the same archive and run-job commands locally after stopping sccache. The aggregate requires its explicit success. Other plans keep separate jobs.
-2. **`nightly`** (`schedule` / `workflow_dispatch`, `.github/workflows/nightly.yml`): builds the workspace and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`. It never runs on pull requests.
+2. **`nightly`** (`schedule` / `workflow_dispatch`, `.github/workflows/nightly.yml`): builds the workspace and runs the planned heavy profile (`--run-ignored only`) and durability profile with `GAMJA_TEST_FAST_SYNC=0`. It never runs on pull requests.
 
 #### Test deadlines and coverage
 
@@ -180,6 +180,8 @@ Run `python3 tools/ci/pipeline.py plan --nightly` to inspect scheduled assignmen
 | measurements.py and metrics_report.py | Collection and comparison used by metrics.py |
 
 ### Entrypoint audit
+
+See the [helper and input inventory](AUDIT.md) for individual consumers, removed outputs and local commands.
 
 The predecessor pipeline mixed plan, measurement, delivery and subprocess policy. The table above maps those functions to current owners. The CLI dispatch in `pipeline.py` binds each command to its owner. The old standalone affected CI command, inline scope and web fan-out, duplicated release matrix extraction, cache archive switches, and separate tier discovery commands are gone. There are no repository composite actions.
 

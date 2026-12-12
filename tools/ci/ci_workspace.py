@@ -2,9 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 import affected
-import json
 import pathlib
-import subprocess
 from ci_policy import (
     HOTPATH_BINARY,
     METRICS_PACKAGE,
@@ -13,16 +11,9 @@ from ci_policy import (
 )
 
 
-def workspace_metadata(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
-    out = subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=repo_root, text=True
-    )
-    return json.loads(out)
-
-
 def workspace_packages(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
     return {
-        pkg["name"] for pkg in workspace_metadata(repo_root)["packages"]
+        pkg["name"] for pkg in affected.load_workspace_metadata(repo_root)["packages"]
     } - {affected.WORKSPACE_HACK_PACKAGE}
 
 
@@ -51,6 +42,3 @@ def validate_staged_binary_targets(metadata: dict[str, Any]) -> list[str]:
             if binary not in affected.BINARY_PACKAGES:
                 errors.append(f"spawn binary {binary} missing from deployment manifest")
     return errors
-
-
-# --------------------------------------------------------------------------- LPT plan

@@ -1,5 +1,5 @@
 """Check nextest discovery, execution and deadlines against the checked-in profiles."""
-import json
+import math
 from pathlib import Path
 import re
 import tomllib
@@ -95,7 +95,7 @@ def executed(path, budget=None):
     for case in ET.parse(path).iter("testcase"):
         key = f"{case.attrib['classname']} {case.attrib['name']}"
         duration = float(case.attrib["time"])
-        if budget and duration >= budget:
+        if not math.isfinite(duration) or duration < 0 or (budget and duration >= budget):
             raise ValueError(f"{key} duration={duration}s budget={budget}s")
         if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) or key in seen:
             raise ValueError(f"unexpected skipped or duplicate test {key}")

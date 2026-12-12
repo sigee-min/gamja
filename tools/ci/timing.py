@@ -56,7 +56,29 @@ def validate_timings(data):
         for sample in history:
             for value in sample.values():
                 checked_seconds(value)
+    if "profile_sample" in data:
+        sample = data["profile_sample"]
+        for value in [sample[p] for p in PROFILES] + sample["moved_seconds"]:
+            if not checked_seconds(value):
+                raise ValueError("empty profile measurement")
     return data
+
+
+def profile_costs(timings, budgets, heavy_count):
+    """Check finite caps against measured maxima and price serial Nightly work."""
+    sample = timings["profile_sample"]
+    for profile in PROFILES:
+        if sample[profile] >= budgets[profile]:
+            raise ValueError(f"{profile} maximum from {sample['run']} exceeds deadline")
+    moved = sample["moved_seconds"]
+    if max(moved) >= budgets["heavy"]:
+        raise ValueError("scheduled case exceeds deadline")
+    # Charge unmeasured soaks at the profile ceiling. No archive transfer on this runner.
+    heavy = sum(moved) + (heavy_count - len(moved)) * budgets["heavy"]
+    if heavy_count < len(moved):
+        raise ValueError("scheduled inventory lost measured cases")
+    durability = sum(row["durability"] for row in timings["units"].values())
+    return {"heavy": round(heavy, 3), "durability": round(durability, 3)}
 
 
 def load_timings(path: pathlib.Path = TIMINGS_PATH) -> dict[str, Any]:

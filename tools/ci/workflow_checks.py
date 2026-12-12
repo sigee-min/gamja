@@ -273,6 +273,22 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
                 block.partition("    strategy:")[2].partition("    steps:")[0].strip() !=
                 f"fail-fast: false\n      matrix:\n        {TEST_MATRIX}"):
             errors.append(f"ci.yml unexpected matrix strategy in {job}")
+    guards = {
+        "lint": [],
+        "web": ["needs.lint.outputs.web == 'true'"],
+        "build": ["needs.lint.outputs.build == 'true' && needs.lint.outputs.packed == 'false'"],
+        "test": ["needs.build.result == 'success'"],
+        "test-and-deploy": ["always()"],
+    }
+    for job, conditions in guards.items():
+        block = blocks.get(job, "")
+        if re.findall(r"(?m)^    if: (.*)$", block) != conditions:
+            errors.append(f"{job} selection must match plan")
+        if re.search(r"(?m)^    continue-on-error:", block):
+            errors.append(f"{job} cannot ignore failures")
+        for _, step in workflow_steps(block):
+            if "continue-on-error:" in step and "sticky_comment.cjs" not in step:
+                errors.append(f"{job} cannot ignore required step failure")
     nested = sorted(j for j, n in counts.items() if n < 0)
     if nested:
         errors.append(f"ci.yml jobs must not call reusable workflows (nested checks): {', '.join(nested)}")

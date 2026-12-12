@@ -145,7 +145,6 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["metrics_binaries"], [], path)
             self.assertFalse(scope["metrics_hotpath"], path)
             outputs = planning.format_ci_scope(scope)
-            self.assertIn("active=true", outputs, path)
             self.assertIn("build=true", outputs, path)
 
     def test_unknown_path_selects_full_scope(self) -> None:
@@ -179,7 +178,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertFalse(scope["web"], path)
             outputs = planning.format_ci_scope(scope)
             metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
-            for output in ("active=true", f"lint={str(smoke).lower()}", "clippy_scope=", "build=true", metrics_flag, f"smoke={str(smoke).lower()}"):
+            for output in (f"lint={str(smoke).lower()}", "clippy_scope=", "build=true", metrics_flag):
                 self.assertIn(output, outputs, path)
 
     def test_helm_and_rust_change_keep_metrics_scoped_to_rust(self) -> None:
@@ -201,7 +200,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertFalse(scope["console"])
         self.assertFalse(scope["web"])
         outputs = planning.format_ci_scope(scope)
-        for output in ("active=true", "lint=true", "clippy_scope=", "build=true", "metrics=false", "smoke=true"):
+        for output in ("lint=true", "clippy_scope=", "build=true", "metrics=false"):
             self.assertIn(output, outputs)
 
     def test_missing_runtime_test_owner_fails_closed(self) -> None:
@@ -269,7 +268,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["packages"], [], path)
             self.assertEqual(scope["build_packages"], [], path)
             self.assertEqual(scope["fixed_units"], [], path)
-            self.assertIn("active=false", planning.format_ci_scope(scope), path)
+            self.assertTrue(scope["empty_reason"], path)
         self.assertTrue(self.scope("apps/website-other/app/page.tsx")["full"])
         self.assertTrue(self.scope("examples-other/rag/demo.py")["full"])
 
@@ -290,8 +289,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["build_packages"], [])
         self.assertEqual(scope["fixed_units"], [])
         outputs = planning.format_ci_scope(scope)
-        for line in ("clippy_scope=", "active=false", "lint=false", "build=false", "web=false", "metrics=false",
-                     "console=false", "smoke=false"):
+        for line in ("clippy_scope=", "lint=false", "build=false", "web=false", "metrics=false"):
             self.assertIn(line, outputs)
 
     def test_console_audit_script_change_runs_the_audit(self) -> None:
@@ -299,7 +297,6 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["packages"], [])
         self.assertTrue(scope["console"])
         self.assertTrue(scope["lint"])
-        self.assertIn("active=true", planning.format_ci_scope(scope))
         self.assertIn("lint=true", planning.format_ci_scope(scope))
         mapped = self.scope("docs/openapi/gamja-console.yaml")
         self.assertIn("gamja-console", mapped["packages"])
@@ -318,13 +315,10 @@ class CiScopeTest(unittest.TestCase):
         outputs = planning.format_ci_scope(scope)
         for line in (
             "clippy_scope=",
-            "active=true",
             "lint=false",
             "build=true",
             "metrics=false",
-            "console=false",
             "web=true",
-            "smoke=false",
         ):
             self.assertIn(line, outputs)
 

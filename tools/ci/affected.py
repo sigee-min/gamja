@@ -121,7 +121,7 @@ NON_RUST_PACKAGE_INPUTS = {
     "docs/examples/": InputOwner(),
     **dict.fromkeys((
         "README.md", "AGENTS.md", ".github/SECURITY.md", "LICENSE", "LICENSE.md", "CONTRIBUTING.md",
-        "CHANGELOG.md", "tools/ci/README.md", ".github/pull_request_template.md",
+        "CHANGELOG.md", "tools/ci/README.md", "tools/ci/AUDIT.md", ".github/pull_request_template.md",
     ), InputOwner()),
 }
 
@@ -207,8 +207,10 @@ def collect_changed_files(base_ref: str | None) -> list[str]:
     return sorted({path for cmd in commands for path in run_capture(cmd).stdout.split("\0") if path})
 
 
-def load_workspace_metadata() -> dict:
-    return json.loads(run_capture(["cargo", "metadata", "--format-version=1", "--no-deps"]).stdout)
+def load_workspace_metadata(repo_root: Path = ROOT) -> dict:
+    return json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=repo_root, text=True
+    ))
 
 
 def workspace_packages(metadata: dict) -> list[dict]:

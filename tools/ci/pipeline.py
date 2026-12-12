@@ -127,7 +127,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ba.add_argument("--workspace", required=True)
     p_ba.add_argument("--plan", required=True, help="Versioned execution plan")
     p_ba.add_argument("--report-out", required=True)
-    p_ba.add_argument("--config-file", default=".config/nextest.toml")
     p_ba.set_defaults(func=cmd_build_archive)
 
     p_rj = sub.add_parser("run-job", help="Run one test job's units from its shard archive")
@@ -136,7 +135,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rj.add_argument("--temp-dir", required=True)
     p_rj.add_argument("--report-out", required=True)
     p_rj.add_argument("--metrics-baseline", help="Restored main metrics snapshot (missing is allowed)")
-    p_rj.add_argument("--config-file", default=".config/nextest.toml")
     p_rj.set_defaults(func=cmd_run_job)
 
     p_me = sub.add_parser("measure", help="Rewrite the manifest from run-job reports, JUnit and raw logs")

@@ -190,7 +190,7 @@ class DeploySelectionTests(unittest.TestCase):
 
 
 def _workspace_with_member(name: str) -> dict:
-    meta = ci_workspace.workspace_metadata(ci_policy.REPO_ROOT)
+    meta = affected.load_workspace_metadata(ci_policy.REPO_ROOT)
     meta["workspace_members"].append(name)
     meta["packages"].append(
         {
@@ -516,7 +516,7 @@ class ShardArchiveTests(unittest.TestCase):
         plan = costs.plan_test_jobs(_workspace_timings())
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "plan.json"
-            path.write_text(json.dumps({"job": 2, **planning.create_plan(affected.ci_scope([], ci_workspace.workspace_metadata(), full=True))}), encoding="utf-8")
+            path.write_text(json.dumps({"job": 2, **planning.create_plan(affected.ci_scope([], affected.load_workspace_metadata(), full=True))}), encoding="utf-8")
             self.assertEqual(planning.load_shard_plan(path, 2)["assignments"], plan["assignments"])
             with self.assertRaises(SystemExit):
                 planning.load_shard_plan(path, 3)
@@ -529,8 +529,40 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(counts["test"], ci_policy.TEST_JOBS)
         self.assertEqual(sum(counts.values()), ci_policy.PR_JOB_CAP)
 
+    def test_yaml_graph_matches_plan_and_consumers(self):
+        # Parse anchors and aliases as Actions does, independently of the line validators.
+        workflow = json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"],
+            input=CI_YML, text=True))
+        jobs = workflow["jobs"]
+        self.assertEqual(set(jobs), set(ci_policy.PR_JOBS))
+        self.assertEqual(jobs["test-and-deploy"]["needs"], ["lint", "build", "web", "test"])
+        for job in jobs.values():
+            for step in job["steps"]:
+                if "id" in step:
+                    self.assertIn("steps." + step["id"] + ".", json.dumps(job))
+        scope = affected.ci_scope([], affected.load_workspace_metadata(), full=True)
+        plan = planning.create_plan(scope)
+        self.assertEqual(set(plan["expected"]), set(jobs["test-and-deploy"]["needs"]))
+        outputs = dict(line.split("=", 1) for line in planning.job_outputs(plan))
+        for key in outputs:
+            self.assertIn("steps.scope.outputs." + key, CI_YML)
+        for key, value in jobs["lint"]["outputs"].items():
+            if key != "local_test":
+                self.assertEqual(value, "$"+"{{ steps.scope.outputs." + key + " }}")
+                self.assertIn(key, outputs)
+        for shard in plan["active_jobs"]:
+            steps = [step for step in jobs["build"]["steps"]
+                     if step.get("with", {}).get("name") == ci_policy.shard_artifact_name(shard)]
+            self.assertEqual([step["if"] for step in steps],
+                             [f"contains(fromJSON(steps.build-archive.outputs.active_jobs), {shard})"])
+        for before, after in (("if: needs.build.result == 'success'", "if: always()"),
+                              ("if: always()", "if: success()"),
+                              ("run: python3 tools/ci/planning.py", "continue-on-error: true")):
+            self.assertTrue(workflow_checks.validate_workflow_ssot(CI_YML.replace(before, after)))
+
     def test_single_input_lint_guards_fail_the_required_fanout(self) -> None:
-        metadata = ci_workspace.workspace_metadata()
+        metadata = affected.load_workspace_metadata()
         validator = "python3 tools/ci/pipeline.py check-workflow"
         for path, guard in (
             ("tools/ci/smoke_edge.sh", validator),
@@ -616,7 +648,7 @@ class WorkflowTests(unittest.TestCase):
 
     @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
     def test_scope_graph_and_gate(self) -> None:
-        metadata = ci_workspace.workspace_metadata(ci_policy.REPO_ROOT)
+        metadata = affected.load_workspace_metadata(ci_policy.REPO_ROOT)
         backend = "crates/vector/src/lib.rs"
         web = "crates/dashboard/web/package-lock.json"
         verify = planning.verify_results
@@ -636,7 +668,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(outputs["web"], str(has_web).lower())
                 self.assertEqual(outputs["build"], str(has_build).lower())
                 if paths == [web]:
-                    self.assertEqual((outputs["active"], outputs["clippy_scope"]), ("true", ""))
+                    self.assertEqual(outputs["clippy_scope"], "")
                 plan = costs.plan_test_jobs(timing.scoped_timings(timing.load_timings(), scope))
                 active = [i for i, a in enumerate(plan["assignments"], 1) if a]
                 self.assertEqual(bool(active), has_build)
@@ -657,7 +689,7 @@ class WorkflowTests(unittest.TestCase):
                         if status != results[job]["result"]:
                             with self.assertRaises(SystemExit):
                                 verify(results | {job: results[job] | {"result": status}})
-                for field in ("web", "build", "plan", "lint", "active"):
+                for field in ("web", "build", "plan", "lint", "ui"):
                     with self.assertRaises(KeyError):
                         verify(results | {"lint": {"result": "success", "outputs":
                                {k: v for k, v in outputs.items() if k != field}}})
@@ -682,7 +714,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_check_names_cancellation_and_failure_propagation(self) -> None:
         self.assertEqual([ci_policy.PR_JOBS[j] for j in ci_policy.REQUIRED_GATES],
-                         ["Lint (DAG + clippy)", "Test & Deploy"])
+                         ["Lint (DAG + clippy)", "Test & Deploy (fast, durability, helm, compose)"])
         for group in ("github.event.pull_request.number", "github.ref", "cancel-in-progress: true"):
             self.assertIn("cancel superseded", self._errors(CI_YML.replace(group, "false", 1)))
         for token in ("if: always()", "needs: [lint, build, web, test]", "if: needs.lint.outputs.web",
@@ -708,7 +740,7 @@ class WorkflowTests(unittest.TestCase):
     def test_web_fails_when_selected_commands_fail(self):
         import web
 
-        scope = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], affected.load_workspace_metadata())
         plan = planning.create_plan(scope)
         for unit in ["web-install", "web-build", "web-test", "web-audit", "web-types", "sticky", "dist"]:
             with mock.patch.object(runner.JobRunner, "phase", side_effect=lambda key, cmd: int(key == unit)):
@@ -908,7 +940,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(github_path.exists())
 
     def test_workspace_hack_regression_tests_are_in_required_lint_fanout(self) -> None:
-        scope = affected.ci_scope([], ci_workspace.workspace_metadata(), full=True)
+        scope = affected.ci_scope([], affected.load_workspace_metadata(), full=True)
         commands = lint.commands(scope)
         self.assertEqual(commands["workspace-hack"], ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"])
         self.assertEqual(set(commands), {"workspace-hack", "dag", "workflow", "pipeline-tests", "affected-tests",
@@ -917,7 +949,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_workflow_restores_metrics_baseline_before_run_job(self) -> None:
         self.assertEqual(workflow_checks.validate_workflow_ssot(CI_YML), [])
-        restore = CI_YML.index("      - id: restore-metrics-baseline")
+        restore = CI_YML.index("      - name: Restore main CI metrics baseline")
         run = CI_YML.index("      - name: Run test (${{ matrix.job }}) units from the archive")
         compare = CI_YML.index("      - id: compare-ci-metrics")
         late = CI_YML[:restore] + CI_YML[run:compare] + CI_YML[restore:run] + CI_YML[compare:]
@@ -926,7 +958,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("receive the restored metrics baseline path", self._errors(missing))
 
     def test_staged_binary_packages_have_integration_tests(self) -> None:
-        metadata = ci_workspace.workspace_metadata()
+        metadata = affected.load_workspace_metadata()
         self.assertEqual(ci_workspace.validate_staged_binary_targets(metadata), [])
         owner = next(p for p in metadata["packages"] if p["name"] == "gamja-gw-s3")
         owner["targets"] = [t for t in owner["targets"] if "test" not in t["kind"]]
@@ -1020,7 +1052,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self._errors(CI_YML), "")
         for needle in (ci_policy.SCOPE_COMMAND,):
             self.assertIn(needle, self._errors(CI_YML.replace(needle, "true", 1)), needle)
-        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], affected.load_workspace_metadata())
         commands = lint.commands(scope)
         self.assertNotIn("console", commands)
         self.assertNotIn("--workspace", commands["clippy"])
@@ -1260,9 +1292,11 @@ class TierTests(unittest.TestCase):
                                         for profile, case in (("heavy", "soak"), ("durability", "restart"))))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("SCCACHE_", "RUSTC_", "CARGO_TARGET_"))}
             with mock.patch.dict(os.environ, dict(env, CARGO_NET_OFFLINE="true"), clear=True), mock.patch.object(
-                    tiers, "CONFIG", config):
+                    tiers, "CONFIG", config), mock.patch.object(
+                    planning, "load_timings", return_value=dict(timing.load_timings(), profile_sample={
+                        "fast": .1, "durability": .1, "moved_seconds": [.2]})):
                 subprocess.run(["cargo", "generate-lockfile"], check=True)
-                metadata = ci_workspace.workspace_metadata(root)
+                metadata = affected.load_workspace_metadata(root)
                 for path in ("apps/orchard/src/main.rs", "apps/orchard/tests/fruit.txt"):
                     scope = affected.ci_scope([path], metadata)
                     self.assertFalse(scope["full"])
@@ -1274,6 +1308,17 @@ class TierTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     nightly.run(dict(plan, assignments=[["heavy"]]))
                 nightly.run(plan)
+
+    def test_measured_caps_and_scheduled_costs(self):
+        sample = timing.load_timings()
+        limits = tiers.budgets(tiers.CONFIG.read_text())
+        heavy = len(tiers.heavy_cases())
+        costs = timing.profile_costs(sample, limits, heavy)
+        self.assertAlmostEqual(costs["heavy"], 818.909)
+        self.assertGreater(costs["durability"], 0)
+        for profile in ("fast", "durability", "heavy"):
+            with self.assertRaises(ValueError):
+                timing.profile_costs(sample, limits | {profile: 1}, heavy)
 
     def test_scheduled_and_pr_witnesses(self):
         import xml.etree.ElementTree as ET
@@ -1297,7 +1342,7 @@ class TierTests(unittest.TestCase):
                 tiers.validate_inventory(discovery, [set(), set()])
 
     def test_golden_placement(self):
-        metadata = ci_workspace.workspace_metadata()
+        metadata = affected.load_workspace_metadata()
         for path, count, packed in (
             ("crates/kv/tests/integration.rs", 1, True),
             ("crates/auth/tests/identity_flow.rs", 1, True),
@@ -1330,7 +1375,7 @@ class TierTests(unittest.TestCase):
             self.assertIn("TIMEOUT", result.stderr.upper(), result.stderr)
             with self.assertRaisesRegex(ValueError, r"custom deliberate_stall duration=.* budget=1s"):
                 tiers.executed(root / "target/nextest/fast/junit.xml", 1)
-        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], affected.load_workspace_metadata())
         outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
         outputs.update(packed="true", local_test="failure" if result.returncode else "success")
         results = {"lint": {"outputs": outputs, "result": "failure"}}
@@ -1362,10 +1407,11 @@ class ExecutionTests(unittest.TestCase):
         sample = _timings({"one": (12, 10), "two": (4, 0)})
         timing.seed_packages(sample, {"new"})
         self.assertEqual(sample["units"]["new"], {"fast": 8, "durability": 10})
-        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["crates/kv/tests/integration.rs"], affected.load_workspace_metadata())
         plan = planning.create_plan(scope)
         self.assertEqual(plan, planning.create_plan(scope))
         for field, value in (("phase_seconds", {}), ("budgets", {}), ("cache_inputs", {}), ("version", 2),
+                             ("jobs", 9), ("loads_secs", [0, 0]), ("spread", -1),
                              ("active_jobs", []), ("assignments", [[], []]), ("tier", "heavy")):
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 planning.validate(plan | {field: value})
@@ -1548,7 +1594,7 @@ class ExecutionTests(unittest.TestCase):
             return 3 if name == fail_phase else 0
 
         scope = {
-            **affected.ci_scope([], ci_workspace.workspace_metadata(), full=True),
+            **affected.ci_scope([], affected.load_workspace_metadata(), full=True),
             "build_packages": [] if fixed_only else ["pool", "big"] + (["bench"] if hotpath else []),
             "deploy_binaries": [] if fixed_only else ["gamja-gw-sqs"],
             "metrics_binaries": [] if fixed_only else ["gamja-gw-sqs"],
@@ -1558,7 +1604,8 @@ class ExecutionTests(unittest.TestCase):
         if not fixed_only:
             units = ["pool", "big:1/2", *units]
         scope["test_packages"] = [] if fixed_only else ["pool", "big"]
-        plan = {"spread": 0, "job": 1, "scope": scope, "assignments": [units, ["big:2/2"] if not fixed_only else []], "loads_secs": [1.0] * 2}
+        sample = timing.scoped_timings(timing.load_timings(), scope)
+        plan = dict(job=1, scope=scope, **costs.placement([units, ["big:2/2"] if not fixed_only else []], sample))
         plan.update(planning.expected(scope, plan))
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(costs, "plan_test_jobs", side_effect=AssertionError("test jobs run the shipped plan")), \
@@ -1575,7 +1622,7 @@ class ExecutionTests(unittest.TestCase):
             plan_file.write_text(json.dumps(plan), encoding="utf-8")
             args = argparse.Namespace(
                 job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
-                config_file=".config/nextest.toml", report_out=str(report_out), metrics_baseline="/baseline.json",
+                report_out=str(report_out), metrics_baseline="/baseline.json",
             )
             rc = execution.cmd_run_job(args)
             report = json.loads(report_out.read_text(encoding="utf-8"))
@@ -1636,7 +1683,7 @@ class ExecutionTests(unittest.TestCase):
         lock = threading.Lock()
         timings = timing.load_timings()
         if scope is None:
-            scope = affected.ci_scope([], ci_workspace.workspace_metadata(), full=True)
+            scope = affected.ci_scope([], affected.load_workspace_metadata(), full=True)
         plan = costs.plan_test_jobs(timing.scoped_timings(timings, scope))
         built = _built_for(plan, hotpath=scope["metrics_hotpath"])
         for pkg in set(scope["build_packages"]) - set(scope["test_packages"]):
@@ -1680,7 +1727,7 @@ class ExecutionTests(unittest.TestCase):
             (root / rel).mkdir(parents=True)
             (root / rel / "index.html").write_text("ui", encoding="utf-8")
         report_out = root / "build-report.json"
-        args = argparse.Namespace(workspace=str(root), config_file=".config/nextest.toml",
+        args = argparse.Namespace(workspace=str(root),
                                   report_out=str(report_out), plan=json.dumps(planning.create_plan(scope)))
         archives = [str(root / ci_policy.shard_stage_dir(j) / ci_policy.ARCHIVE_FILE) for j in range(1, ci_policy.TEST_JOBS + 1)]
         with mock.patch.object(runner.JobRunner, "phase", fake_phase), \
@@ -1696,7 +1743,7 @@ class ExecutionTests(unittest.TestCase):
         name = "orchard-observer"
         meta = _workspace_with_member(name)
         self.assertNotIn(name, timing.load_timings()["units"])
-        with mock.patch.object(ci_workspace, "workspace_metadata", return_value=meta):
+        with mock.patch.object(affected, "load_workspace_metadata", return_value=meta):
             packages = ci_workspace.workspace_packages()
             self.assertIn(name, packages)
             timings = _workspace_timings()
@@ -1739,7 +1786,7 @@ class ExecutionTests(unittest.TestCase):
         for job in range(1, ci_policy.TEST_JOBS + 1):
             overlay = root / ci_policy.shard_stage_dir(job)
             shipped = json.loads((overlay / ci_policy.PLAN_FILE).read_text(encoding="utf-8"))
-            self.assertEqual(shipped, {"job": job, **planning.create_plan(affected.ci_scope([], ci_workspace.workspace_metadata(), full=True))})
+            self.assertEqual(shipped, {"job": job, **planning.create_plan(affected.ci_scope([], affected.load_workspace_metadata(), full=True))})
             self.assertEqual(planning.load_shard_plan(overlay / ci_policy.PLAN_FILE, job)["assignments"], plan["assignments"])
             wants_ui = "dashboard" in plan["assignments"][job - 1]
             for rel in ci_policy.UI_DIST_DIRS:
@@ -1762,7 +1809,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertTrue(report["archive_partition_errors"])
 
     def test_build_archive_only_plans_in_scope_units(self) -> None:
-        scope = affected.ci_scope(["crates/model/src/lib.rs"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["crates/model/src/lib.rs"], affected.load_workspace_metadata())
         scope.update(packages=["model"], test_packages=["model"], build_packages=["model"], fixed_units=[], deploy_binaries=[], metrics_binaries=[], metrics_hotpath=False)
         rc, calls, report, _, _ = self._build_archive(scope=scope)
         self.assertEqual(rc, 0, report)
@@ -1778,7 +1825,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(report["shard_assignments"], [[]] * ci_policy.TEST_JOBS)
 
     def test_msa_scope_compiles_spawn_inputs_without_running_their_tests(self) -> None:
-        scope = affected.ci_scope(["apps/agent/src/main.rs"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["apps/agent/src/main.rs"], affected.load_workspace_metadata())
         self.assertFalse(scope["full"])
         self.assertGreater(len(scope["build_packages"]), len(scope["packages"]))
         rc, calls, report, _, _ = self._build_archive(scope=scope)
@@ -1792,7 +1839,7 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(actual, scope["build_packages"])
 
     def test_leaf_build_stages_only_selected_binary_and_no_hotpath_tests(self) -> None:
-        scope = affected.ci_scope(["apps/gw-sqs/src/main.rs"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["apps/gw-sqs/src/main.rs"], affected.load_workspace_metadata())
         rc, calls, report, root, _ = self._build_archive(scope=scope)
         self.assertEqual(rc, 0, report)
         expected_build = ["gamja-gw-sqs", affected.WORKSPACE_HACK_PACKAGE]
@@ -1805,7 +1852,7 @@ class ExecutionTests(unittest.TestCase):
                 self.assertNotIn(f"(({ci_policy.METRICS_TEST_FILTER}))", cmd[cmd.index("-E") + 1])
 
     def test_fixed_only_build_ships_a_plan_without_cargo_or_archive(self) -> None:
-        scope = affected.ci_scope(["tools/ci/metrics.py"], ci_workspace.workspace_metadata())
+        scope = affected.ci_scope(["tools/ci/metrics.py"], affected.load_workspace_metadata())
         rc, calls, report, root, files = self._build_archive(scope=scope)
         self.assertEqual(rc, 0, report)
         self.assertEqual(calls, [])

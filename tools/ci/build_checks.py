@@ -14,7 +14,6 @@ from ci_policy import (
 )
 from ci_workspace import (
     validate_staged_binary_targets,
-    workspace_metadata,
 )
 from costs import (
     plan_test_jobs,
@@ -173,7 +172,7 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
 
 def cmd_check_workflow(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo_root).resolve()
-    metadata = workspace_metadata(repo_root)
+    metadata = affected.load_workspace_metadata(repo_root)
     packages = {pkg["name"] for pkg in metadata["packages"]} - {affected.WORKSPACE_HACK_PACKAGE}
     timings = load_timings(repo_root / "tools" / "ci" / "timings.json")
     seed_packages(timings, packages)
@@ -188,7 +187,8 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
             (repo_root / ".config/nextest.durability.filter").read_text(encoding="utf-8"),
         )
     )
-    tiers.budgets(nextest_toml)
+    from timing import profile_costs
+    profile_costs(timings, tiers.budgets(nextest_toml), len(tiers.heavy_cases()))
     nightly = (repo_root / ".github/workflows/nightly.yml").read_text()
     if not (0 < nightly.find("pipeline.py plan --nightly") < nightly.find("tools/ci/nightly.py")):
         errors.append("Nightly must execute the scheduled plan")

@@ -1,5 +1,6 @@
 {
  "_doc": "CI run 48624864865 at f06b30e7, attempts 1 and 2 on four-vCPU ubuntu-24.04. Shard wall seconds: attempt 1 [107,119,110,94,141], attempt 2 [107,188,82,102,111], the latter includes a registry timeout. GitHub removed attempt-1 JUnit/build artifacts on rerun (artifact API 404); attempt-2 JUnit serial sums and maxima are scaled by the maximum matching phase wall across both retained logs, with fixed-unit maxima and attempt-2 archive bytes. Reproduce with pipeline.py measure --reports \"test-report-2-*/job-report.json\" --build-reports \"build-report-2/build-report.json\" --log a1.log --log a2.log.",
+ "profile_sample": {"run": 48982446750, "cases": 4855, "under_10s": 4829, "fast": 65.105, "durability": 30.741, "moved_seconds": [95.422, 76.103, 47.384]},
  "job_setup_secs": 28.8,
  "runner_cpus": 4,
  "fixed_units": {"deploy": 37.8, "metrics": 1.0},

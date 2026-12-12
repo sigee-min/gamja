@@ -3,6 +3,7 @@ from __future__ import annotations
 import affected
 import argparse
 import json
+import tiers
 import os
 import pathlib
 import shutil
@@ -127,7 +128,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     pkg_flags = ["--workspace"] if scope["full"] else [
         flag for pkg in sorted(build_packages) for flag in ("-p", pkg)
     ]
-    graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *pkg_flags, "--config-file", args.config_file]
+    graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *pkg_flags, "--config-file", str(tiers.CONFIG)]
 
     def archive_shard(job: int) -> int:
         spec, archive = specs[job - 1], archives[job - 1]

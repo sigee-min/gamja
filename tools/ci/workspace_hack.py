@@ -26,7 +26,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workspace_hack_host import (  # noqa: E402
     LINUX_TARGET,
     MACOS_TARGET,
-    eval_cfg,
     resolve_host_features,
 )
 

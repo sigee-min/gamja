@@ -29,7 +29,7 @@ PR_JOBS: dict[str, str | None] = {
     "lint": "Lint (DAG + clippy)",
     "build": "Build test archive (nextest)",
     "test": None,  # matrix job: GitHub names the checks `test (1)` .. `test (2)`
-    "test-and-deploy": "Test & Deploy",
+    "test-and-deploy": "Test & Deploy (fast, durability, helm, compose)",
 }
 REQUIRED_GATES = ("lint", "test-and-deploy")
 

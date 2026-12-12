@@ -43,13 +43,10 @@ jobs:
       ui: ${{ steps.scope.outputs.ui }}
       plan: ${{ steps.scope.outputs.plan }}
       clippy_scope: ${{ steps.scope.outputs.clippy_scope }}
-      active: ${{ steps.scope.outputs.active }}
       lint: ${{ steps.scope.outputs.lint }}
       build: ${{ steps.scope.outputs.build }}
       metrics: ${{ steps.scope.outputs.metrics }}
-      console: ${{ steps.scope.outputs.console }}
       web: ${{ steps.scope.outputs.web }}
-      smoke: ${{ steps.scope.outputs.smoke }}
       packed: ${{ steps.scope.outputs.packed }}
       local_test: ${{ steps.local-test.outcome }}
     steps:
@@ -115,8 +112,7 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
 
-      - id: cargo-cache
-        if: steps.scope.outputs.lint == 'true'
+      - if: steps.scope.outputs.lint == 'true'
         name: Restore Cargo registry and git dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -202,11 +198,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - id: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - id: setup-node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           package-manager-cache: false
@@ -273,8 +267,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      - id: cargo-cache
-        name: Restore Cargo registry and git dependencies
+      - name: Restore Cargo registry and git dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -410,18 +403,9 @@ jobs:
 
       - name: Install Helm v4.3.1 (deploy unit, on cache miss)
         if: ${{ steps.plan.outputs.has_helm == 'true' && steps.helm-cache.outputs.cache-hit != 'true' }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
-          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
-          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
-          tar -xzf "${helm_tar}" --strip-components=1 -C "$HOME/.local/bin" linux-amd64/helm
-          rm -f "${helm_tar}"
-          chmod 0755 "$HOME/.local/bin/helm"
+        run: bash tools/ci/install-helm.sh
 
-      - id: restore-metrics-baseline
-        name: Restore main CI metrics baseline from cache
+      - name: Restore main CI metrics baseline from cache
         if: ${{ steps.plan.outputs.has_metrics == 'true' && github.event_name == 'pull_request' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -512,7 +496,7 @@ jobs:
           script: await require('./tools/ci/sticky_comment.cjs')(github, context)
 
   test-and-deploy:
-    name: Test & Deploy
+    name: Test & Deploy (fast, durability, helm, compose)
     needs: [lint, build, web, test]
     if: always()
     runs-on: ubuntu-24.04
