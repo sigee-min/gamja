@@ -270,55 +270,74 @@ pub fn parse_runtime(raw: &str) -> FunctionResult<SupportedRuntime> {
 }
 
 pub fn validate_environment(variables: &BTreeMap<String, String>) -> FunctionResult<()> {
-    let mut total = 0usize;
+    let mut total = 0;
     for (key, value) in variables {
-        if RESERVED_ENVIRONMENT_KEYS.contains(&key.as_str()) {
-            return Err(FunctionError::invalid(format!(
-                "Lambda was unable to configure your environment variables because the environment variables you have provided contains reserved keys that are currently not supported for modification. Reserved keys used in this request: {key}"
-            )));
-        }
-        let bytes = key.as_bytes();
-        if bytes.len() < 2
-            || !bytes[0].is_ascii_alphabetic()
-            || !bytes
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            return Err(FunctionError::invalid(
-                "Value at 'environment.variables' failed to satisfy constraint: Map keys must satisfy regular expression pattern: [a-zA-Z]([a-zA-Z0-9_])+",
-            ));
-        }
-        if value.contains('\0') {
-            return Err(FunctionError::invalid(
-                "Environment variable values cannot contain NUL",
-            ));
-        }
-        total = total.saturating_add(key.len() + value.len());
+        total = validate_variable(total, key, value)?;
     }
+    Ok(())
+}
+
+pub(super) fn validate_variable(total: usize, key: &str, value: &str) -> FunctionResult<usize> {
+    let total = total.saturating_add(key.len()).saturating_add(value.len());
     if total > MAX_ENVIRONMENT_BYTES {
         return Err(FunctionError::invalid(format!(
             "Lambda was unable to configure your environment variables because the environment variables you have provided exceeded the {MAX_ENVIRONMENT_BYTES} byte limit"
         )));
     }
+    if RESERVED_ENVIRONMENT_KEYS.contains(&key) {
+        return Err(FunctionError::invalid(format!(
+            "Lambda was unable to configure your environment variables because the environment variables you have provided contains reserved keys that are currently not supported for modification. Reserved keys used in this request: {key}"
+        )));
+    }
+    let bytes = key.as_bytes();
+    if bytes.len() < 2
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(FunctionError::invalid(
+            "Value at 'environment.variables' failed to satisfy constraint: Map keys must satisfy regular expression pattern: [a-zA-Z]([a-zA-Z0-9_])+",
+        ));
+    }
+    if value.contains('\0') {
+        return Err(FunctionError::invalid(
+            "Environment variable values cannot contain NUL",
+        ));
+    }
+    Ok(total)
+}
+
+pub(crate) fn validate_tag_count(count: usize) -> FunctionResult<()> {
+    if count > MAX_TAGS {
+        return Err(FunctionError::invalid(format!(
+            "A function can have at most {MAX_TAGS} tags"
+        )));
+    }
     Ok(())
 }
 
-/// Validate tag keys and values. The per-function count is enforced when tags are merged.
 pub fn validate_tags(tags: &BTreeMap<String, String>) -> FunctionResult<()> {
+    validate_tag_count(tags.len())?;
     for (key, value) in tags {
-        let key_chars = key.chars().count();
-        if key_chars == 0
-            || key_chars > 128
-            || value.chars().count() > 256
-            || key.chars().chain(value.chars()).any(char::is_control)
-            || key
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:"))
-        {
-            return Err(FunctionError::invalid(
-                "Tag keys must be 1-128 characters without the reserved 'aws:' prefix, and tag values at most 256 characters",
-            ));
-        }
+        validate_tag(key, value)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_tag(key: &str, value: &str) -> FunctionResult<()> {
+    let key_chars = key.chars().count();
+    if key_chars == 0
+        || key_chars > 128
+        || value.chars().count() > 256
+        || key.chars().chain(value.chars()).any(char::is_control)
+        || key
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:"))
+    {
+        return Err(FunctionError::invalid(
+            "Tag keys must be 1-128 characters without the reserved 'aws:' prefix, and tag values at most 256 characters",
+        ));
     }
     Ok(())
 }

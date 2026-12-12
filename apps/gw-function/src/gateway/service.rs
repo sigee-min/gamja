@@ -78,22 +78,12 @@ pub fn build_service_with_events(
             ..ClusterHttpClientConfig::default()
         },
     );
+    endpoints.validate(Some(cluster_client.is_mtls()))?;
     let cluster: Arc<dyn InternalGatewayTransport> =
-        Arc::new(ClusterGatewayTransport(cluster_client.clone()));
-    // Fail closed at startup: `https://` with cluster mTLS, loopback `http://` only without it.
-    let mtls_endpoint = |url: &Option<String>| -> Result<Option<InternalGatewayEndpoint>> {
+        Arc::new(ClusterGatewayTransport(cluster_client));
+    let mtls_endpoint = |url: &Option<String>| {
         url.as_ref()
-            .map(|url| {
-                let uri: http::Uri = url
-                    .parse()
-                    .map_err(|_| Error::InvalidArgument("invalid internal gateway URL".into()))?;
-                cluster_client.check_endpoint(&uri)?;
-                Ok(InternalGatewayEndpoint::new(
-                    url.clone(),
-                    Arc::clone(&cluster),
-                ))
-            })
-            .transpose()
+            .map(|url| InternalGatewayEndpoint::new(url.clone(), Arc::clone(&cluster)))
     };
     let bridge = HttpInternalPlatformBridge::new(
         config.region.clone(),
@@ -101,8 +91,8 @@ pub fn build_service_with_events(
             .s3_endpoint
             .clone()
             .map(|url| InternalGatewayEndpoint::new(url, s3)),
-        mtls_endpoint(&endpoints.sqs_endpoint)?,
-        mtls_endpoint(&endpoints.table_endpoint)?,
+        mtls_endpoint(&endpoints.sqs_endpoint),
+        mtls_endpoint(&endpoints.table_endpoint),
         config.max_payload_bytes,
     )
     .map_err(startup_error)?;

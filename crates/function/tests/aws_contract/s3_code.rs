@@ -354,3 +354,77 @@ async fn s3_code_create_update_publish_and_error_handling() {
     assert_error(&resp, 404, "ResourceNotFoundException", "missing fn");
     assert_eq!(s3.call_count(), calls_before);
 }
+
+fn tagged_create(count: usize, bytes: usize) -> Value {
+    let mut body = create_s3_body("fn", json!({"S3Bucket":"code-bucket","S3Key":"v1.zip"}));
+    body["Tags"] = Value::Object(
+        (0..count)
+            .map(|i| (format!("tag{i}"), json!("ok")))
+            .collect(),
+    );
+    body["Environment"] = json!({"Variables":{"AA":"é","BB":"x".repeat(bytes-6)}});
+    body
+}
+
+#[test]
+fn create_metadata_is_bounded_during_classification() {
+    for (field, oversized) in [
+        ("Tags", tagged_create(51, 4096)["Tags"].take()),
+        ("Environment", tagged_create(50, 4097)["Environment"].take()),
+        ("Architectures", json!(vec!["arm64"; 1024])),
+        ("Tags", tagged_create(4096, 4096)["Tags"].take()),
+        ("Tags", json!({"key":"x".repeat(257)})),
+    ] {
+        let mut body = tagged_create(50, 4096);
+        body[field] = oversized;
+        let req = request(Method::POST, FUNCTIONS, body);
+        assert!(classify_request(&req, REGION, NS).is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn create_metadata_limits_precede_s3_fetch() {
+    let h = Harness::new();
+    let s3 = Arc::new(MemS3Fetcher::default());
+    s3.put(
+        "code-bucket",
+        "v1.zip",
+        Ok(Bytes::from_static(b"PK\x03\x04v1")),
+    );
+    for (count, bytes) in [(51, 4096), (50, 4097), (50, 4096)] {
+        let req = request(Method::POST, FUNCTIONS, tagged_create(count, bytes));
+        let response = dispatch(&h.service, &req, NS, Some(s3.clone()), |_| async { Ok(()) }).await;
+        if count == 50 && bytes == 4096 {
+            assert_eq!(response.status, 201);
+            assert_eq!(s3.call_count(), 1);
+        } else {
+            assert_error(&response, 400, "InvalidParameterValueException", FUNCTIONS);
+            assert_eq!(s3.call_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn metadata_limits_stop_parsing_before_invalid_tail() {
+    // A full-map deserializer would report the malformed tail instead of the limit.
+    let tags = tagged_create(50, 4096)["Tags"].to_string();
+    let prefix = tags.strip_suffix('}').unwrap();
+    for (body, expected) in [
+        (format!(r#"{{"Tags":{prefix},"extra":!"#), "at most 50 tags"),
+        (
+            format!(
+                r#"{{"Environment":{{"Variables":{{"AA":"{}","next":!"#,
+                "x".repeat(4095)
+            ),
+            "4096 byte limit",
+        ),
+        (
+            r#"{"Tags":{"a":"ok","a":!"#.to_owned(),
+            "duplicate metadata key",
+        ),
+    ] {
+        let req = raw_request(Method::POST, FUNCTIONS, body);
+        let error = classify_request(&req, REGION, NS).err().unwrap();
+        assert!(error.detail().contains(expected), "{error}");
+    }
+}

@@ -6,7 +6,7 @@
 use crate::aws::{
     error::{FunctionError, FunctionResult},
     types::{Architecture, SupportedRuntime},
-    validation::MAX_TAGS,
+    validation::validate_tag_count,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
@@ -422,11 +422,7 @@ impl FunctionRecord {
     /// Merge `tags` over the existing ones, leaving the record unchanged on failure.
     pub fn apply_tags(&mut self, tags: BTreeMap<String, String>) -> FunctionResult<()> {
         let added = tags.keys().filter(|k| !self.tags.contains_key(*k)).count();
-        if self.tags.len() + added > MAX_TAGS {
-            return Err(FunctionError::invalid(format!(
-                "A function can have at most {MAX_TAGS} tags"
-            )));
-        }
+        validate_tag_count(self.tags.len() + added)?;
         self.tags.extend(tags);
         Ok(())
     }
