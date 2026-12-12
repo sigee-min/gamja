@@ -247,6 +247,125 @@ mod round2_tests {
         Ok(())
     }
 
+    mod token_exchange {
+        use super::{issue_interactive_token, open_vault, seed_user_and_client};
+        use crate::idp::types::UserStatus;
+        use contracts::table::*;
+        use model::{Error, Result};
+        use std::{
+            collections::BTreeMap,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        struct UserReads {
+            inner: Arc<dyn TablePort>,
+            directory: TableId,
+            reads: AtomicUsize,
+        }
+
+        impl TablePort for UserReads {
+            fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+                if req.table_id == self.directory
+                    && matches!(&req.key.pk, KeyScalar::String(pk) if pk.starts_with("USER#"))
+                {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.get_item(req)
+            }
+            fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+                self.inner.put_item(req)
+            }
+            fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+                self.inner.query(req)
+            }
+            fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+                self.inner.delete_item(req)
+            }
+            fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+                self.inner.update_item(req)
+            }
+            fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+                self.inner.batch_get(req)
+            }
+            fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+                self.inner.batch_write(req)
+            }
+            fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+                self.inner.transact_write(req)
+            }
+            fn prepare_transact_item(
+                &self,
+                req: &PrepareTransactReq,
+            ) -> Result<PrepareTransactResp> {
+                self.inner.prepare_transact_item(req)
+            }
+            fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+                self.inner.commit_transact(req)
+            }
+            fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+                self.inner.abort_transact(req)
+            }
+            fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
+                self.inner.table_metrics(id)
+            }
+        }
+
+        #[tokio::test]
+        async fn one_read_requires_an_active_matching_subject() -> Result<()> {
+            let h = open_vault(None).await?;
+            let svc = &h.svc;
+            seed_user_and_client(
+                svc,
+                "acme",
+                "alice",
+                "alice@acme.test",
+                false,
+                "web-app",
+                BTreeMap::new(),
+            )?;
+            let (token, _) =
+                issue_interactive_token(svc, "acme", "alice", "web-app", BTreeMap::new()).await?;
+            let mut idp = (*svc.idp).clone();
+            let store = &svc.dir.store;
+            let directory = store.ids.idp_directory;
+            let counter = Arc::new(UserReads {
+                inner: store.table.clone(),
+                directory,
+                reads: AtomicUsize::new(0),
+            });
+            idp.dir.store.table = counter.clone();
+            let exchange = || {
+                let result = idp.token_exchange(&token, "web-app", "openid");
+                assert_eq!(counter.reads.swap(0, Ordering::Relaxed), 1);
+                result
+            };
+            let issued = exchange()?;
+            let claims = idp.verify_access_token(&issued.access_token)?;
+            assert_eq!(claims.sub, "alice");
+            assert_eq!(claims.tenant, "acme");
+
+            // Keep the lookup key fixed while varying the record returned for it.
+            let mut user = svc.dir.get_user("acme", "alice")?.expect("seeded user");
+            for (tenant, subject, status) in [
+                ("acme", "alice", UserStatus::Suspended),
+                ("other", "alice", UserStatus::Active),
+                ("acme", "bob", UserStatus::Active),
+            ] {
+                user.tenant = tenant.into();
+                user.user_id = subject.into();
+                user.status = status;
+                store.put_json(directory, "USER#acme#alice", "META", &user, |_| {})?;
+                assert!(matches!(exchange(), Err(Error::Unauthorized)));
+            }
+            store.delete_item(directory, "USER#acme#alice", "META")?;
+            assert!(matches!(exchange(), Err(Error::Unauthorized)));
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn r3_session_boundary_auth_time_preserved_across_refresh_and_exchange() -> Result<()> {
         let h = open_vault(None).await?;
