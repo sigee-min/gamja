@@ -133,6 +133,11 @@ impl TableEngine {
         }
         let encoded = wtx.encode_tkv1()?;
         let barrier = self.publication_barrier();
+        if wtx.migration.is_some() && ctx.kind != WriteOpKind::MigrateTable {
+            return Err(Error::Corruption(
+                "migration permit outside migration commit".into(),
+            ));
+        }
         let exclusive = matches!(
             ctx.kind,
             WriteOpKind::DeleteTable

@@ -9,6 +9,11 @@ pub(in crate::engine) fn dropping_key(id: TableId) -> Result<Vec<u8>> {
 }
 
 pub(in crate::engine) fn check_visible(snap: &Snapshot, id: TableId) -> Result<()> {
+    check_drop(snap, id)?;
+    crate::engine::platform_migration::check_migration(snap, id, false)
+}
+
+pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> {
     let key = dropping_key(id)?;
     if snap.may_contain_key(&key) && snap.get_with(&key, |_| Ok(()))?.is_some() {
         return Err(Error::NotFound);
@@ -179,6 +184,7 @@ impl TableEngine {
         let before = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         if ctx.kind == WriteOpKind::DeleteTable {
             let now = self.store.snapshot()?;
+            crate::engine::platform_migration::check_migration(&now, ctx.table_id, true)?;
             let marker = dropping_key(ctx.table_id)?;
             unchanged(before, &now, &marker)?;
             let key = keys::meta_key(ctx.table_id, b"schema")?;
@@ -265,6 +271,7 @@ impl TableEngine {
                 }
             }
         }
+        let migration = tx.migration.take();
         tx.drop_snapshot();
         let now = self.store.snapshot()?;
         if let Some((key, expected)) = fence
@@ -275,7 +282,13 @@ impl TableEngine {
             ));
         }
         for (id, key, expected) in primary.into_iter().chain(secondary) {
-            check_visible(&now, id)?;
+            if let Some(permit) = &migration {
+                check_drop(&now, id)?;
+                permit.validate(self, &now, id)?;
+            } else {
+                check_drop(&now, id)?;
+                crate::engine::platform_migration::check_migration(&now, id, true)?;
+            }
             if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
                 return Err(Error::Conflict(
                     "table lifecycle changed before commit".into(),
