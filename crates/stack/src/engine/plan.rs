@@ -15,8 +15,8 @@ use crate::engine::state::{
     DeploymentRecord, InventoryItem, JournalEntry, StackStatePort, StackTarget,
 };
 use crate::engine::types::{
-    Change, ChangeAction, Digest, DriftReport, FieldDiff, Live, PLAN_FORMAT_V1, PhysicalId, Plan,
-    PlanOptions, ResourceAddr,
+    Change, ChangeAction, Digest, DriftReport, Live, PLAN_FORMAT_V1, PhysicalId, Plan, PlanOptions,
+    ResourceAddr,
 };
 use classify::{classify, validate_unique_ownership};
 use cleanup::{cleanup_waves, validate_detach};
@@ -29,7 +29,6 @@ pub(crate) struct EvaluatedPlan {
     pub(crate) record: DeploymentRecord,
     pub(crate) recovery: Vec<JournalEntry>,
     pub(crate) existing: BTreeMap<ResourceAddr, InventoryItem>,
-    pub(crate) diffs: BTreeMap<ResourceAddr, FieldDiff>,
     pub(crate) detach: Vec<Vec<Cleanup>>,
     pub(crate) cleanup: Vec<Vec<Cleanup>>,
 }
@@ -98,7 +97,7 @@ pub(crate) async fn plan_with_record(
     let mut observed = observe_initial(graph, &record, drivers, concurrency, &mut errors).await?;
 
     validate_unique_ownership(graph, &record, &observed.existing, &mut errors);
-    let (mut changes, diffs) = classify(
+    let mut changes = classify(
         graph,
         &record,
         &observed.existing,
@@ -107,7 +106,7 @@ pub(crate) async fn plan_with_record(
         &mut errors,
     )?;
 
-    let verify_retained = !record.retiring.is_empty()
+    let verify_retained = !record.retiring().is_empty()
         || changes
             .values()
             .any(|change| change.action == ChangeAction::Replace);
@@ -115,8 +114,11 @@ pub(crate) async fn plan_with_record(
         verify_retained_bindings(graph, &record, drivers, concurrency, &mut observed).await?;
     }
 
-    let old_edges =
-        old_dependency_edges(&observed.existing, &record.retiring, &observed.observations);
+    let old_edges = old_dependency_edges(
+        &observed.existing,
+        record.retiring().values(),
+        &observed.observations,
+    );
     let detach_waves = validate_detach(
         graph,
         &record,
@@ -172,7 +174,7 @@ pub(crate) async fn plan_with_record(
         changes,
         errors,
         detach,
-        retire: record.retiring.clone(),
+        retire: record.retiring().values().cloned().collect(),
         recovery_entries: recovery.entries.len(),
     };
     Ok(EvaluatedPlan {
@@ -180,7 +182,6 @@ pub(crate) async fn plan_with_record(
         record,
         recovery: recovery.entries,
         existing: observed.existing,
-        diffs,
         detach: detach_waves,
         cleanup,
     })

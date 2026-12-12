@@ -185,9 +185,39 @@ impl fmt::Display for PhysicalName {
 }
 
 /// Live server-assigned or name-derived physical identifier returned by a driver.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PhysicalId(pub String);
+
+// Count comparisons at the key itself so even a scan that bypasses the
+// ownership index is visible to the journal regression test.
+impl PartialEq for PhysicalId {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(debug_assertions)]
+        super::work::count(|counts| counts.comparisons += 1);
+        self.0 == other.0
+    }
+}
+
+impl std::hash::Hash for PhysicalId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialOrd for PhysicalId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PhysicalId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        #[cfg(debug_assertions)]
+        super::work::count(|counts| counts.comparisons += 1);
+        self.0.cmp(&other.0)
+    }
+}
 
 impl PhysicalId {
     pub fn as_str(&self) -> &str {
@@ -409,7 +439,7 @@ pub struct Change {
     pub addr: ResourceAddr,
     pub physical: PhysicalName,
     pub action: ChangeAction,
-    pub fields: Vec<FieldChange>,
+    pub fields: std::sync::Arc<Vec<FieldChange>>,
     pub reason: ChangeReason,
 }
 

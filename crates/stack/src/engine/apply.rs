@@ -9,7 +9,7 @@ use crate::engine::graph::ResourceGraph;
 use crate::engine::plan::{Cleanup, EvaluatedPlan, plan_with_record};
 use crate::engine::state::{StackStatePort, StackTarget};
 use crate::engine::types::{
-    AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange,
+    AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange, FieldDiff,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
@@ -71,7 +71,6 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         record,
         recovery,
         existing,
-        mut diffs,
         detach,
         cleanup,
     } = plan_with_record(graph, &original, ctx.drivers, concurrency).await?;
@@ -120,10 +119,10 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
 
     // Phase 1: reconcile desired levels. Bind each dependent to the identities
     // produced by its successfully completed predecessors, including recovered replacements.
-    let actions: BTreeMap<_, _> = plan
+    let mut actions: BTreeMap<_, _> = plan
         .changes
         .into_iter()
-        .map(|c| (c.addr, c.action))
+        .map(|c| (c.addr, (c.action, c.fields)))
         .collect();
     let mut bound = BTreeMap::new();
     let mut metadata_synced = false;
@@ -147,13 +146,18 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let (action, fields) = actions
+                .remove(addr)
+                .ok_or_else(|| StateError::Storage(format!("missing planned action for {addr}")))?;
             inputs.push(NodeExecInput {
                 ctx,
                 node,
-                action: actions[addr],
+                action,
                 existing: existing.get(addr).cloned(),
-                inventory: record.inventory.get(addr).cloned(),
-                diff: diffs.remove(addr).unwrap_or_default(),
+                inventory: record.inventory().get(addr).cloned(),
+                diff: FieldDiff {
+                    changes: std::sync::Arc::unwrap_or_clone(fields),
+                },
                 bindings,
                 detached: detached.contains(addr),
             });

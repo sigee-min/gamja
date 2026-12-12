@@ -13,13 +13,14 @@ model = { path = "../model" }
 parking_lot.workspace = true
 regex.workspace = true
 schemars.workspace = true
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]

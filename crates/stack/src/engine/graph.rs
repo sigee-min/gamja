@@ -156,7 +156,10 @@ impl ResourceGraph {
 
     /// Returns all nodes that transitively depend on `addr`.
     pub fn transitive_dependents(&self, addr: &ResourceAddr) -> BTreeSet<ResourceAddr> {
-        dependent_closure(addr, |curr| self.dependents(curr))
+        reachable([addr], |curr| self.dependents(curr))
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// Returns the topological level index of `addr`, if present in the graph.
@@ -221,9 +224,9 @@ pub(crate) fn reverse_waves<K: Clone + Ord>(
 /// retiring physical identities. Observed bindings are keyed directly by `(kind, id)`,
 /// while recorded inventory `deps` map to the current non-absent physical identity at that
 /// logical address (never to future desired edges of an unowned adoption candidate).
-pub(crate) fn old_dependency_edges(
+pub(crate) fn old_dependency_edges<'a>(
     existing: &BTreeMap<ResourceAddr, InventoryItem>,
-    retiring: &[Retirement],
+    retiring: impl Iterator<Item = &'a Retirement>,
     observations: &BTreeMap<ResourceAddr, Live>,
 ) -> BTreeMap<PhysicalKey, BTreeSet<PhysicalKey>> {
     let live_keys: BTreeMap<&ResourceAddr, PhysicalKey> = existing
@@ -271,20 +274,24 @@ pub(crate) fn reverse_edges<K: Clone + Ord>(
     reverse
 }
 
-pub(crate) fn dependent_closure<'a, K: Clone + Ord + 'a, I: IntoIterator<Item = &'a K>>(
-    root: &K,
+/// Non-empty paths from any root. A root is itself reachable only if
+/// another root leads to it or it participates in a cycle.
+pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
+    roots: impl IntoIterator<Item = &'a K>,
     adjacent: impl Fn(&K) -> I,
-) -> BTreeSet<K> {
+) -> BTreeSet<&'a K> {
     let mut found = BTreeSet::new();
-    let mut todo: Vec<_> = adjacent(root).into_iter().cloned().collect();
-    while let Some(addr) = todo.pop() {
-        if found.insert(addr.clone()) {
-            todo.extend(
-                adjacent(&addr)
-                    .into_iter()
-                    .filter(|&next| !found.contains(next))
-                    .cloned(),
-            );
+    let mut expanded = BTreeSet::new();
+    let mut todo: Vec<_> = roots.into_iter().collect();
+    while let Some(key) = todo.pop() {
+        if expanded.insert(key) {
+            for next in adjacent(key) {
+                #[cfg(debug_assertions)]
+                super::work::count(|counts| counts.edges += 1);
+                if found.insert(next) {
+                    todo.push(next);
+                }
+            }
         }
     }
     found
@@ -345,4 +352,26 @@ fn extract_cycle(
     }
 
     remaining.iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reachable;
+    use std::cell::Cell;
+
+    #[test]
+    fn overlapping_roots_expand_each_chain_edge_once() {
+        for count in [250, 500] {
+            let nodes: Vec<usize> = (0..count).collect();
+            let visits = Cell::new(0);
+            let found = reachable(&nodes, |i| {
+                nodes
+                    .get(i + 1)
+                    .into_iter()
+                    .inspect(|_| visits.set(visits.get() + 1))
+            });
+            assert_eq!(visits.get(), count - 1);
+            assert_eq!(found.into_iter().copied().collect::<Vec<_>>(), nodes[1..]);
+        }
+    }
 }

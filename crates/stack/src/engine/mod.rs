@@ -32,3 +32,31 @@ pub use types::{
     PLAN_FORMAT_V1, PhysicalId, PhysicalName, Plan, PlanOptions, ReplaceStrategy, ResourceAddr,
     ResourceKind, ResourceNode,
 };
+
+// Integration tests link the library without cfg(test). Count work on the
+// calling thread only, and compile the entire hook out of release builds.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod work {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default)]
+    pub struct Counts {
+        pub edges: usize,
+        pub comparisons: usize,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { edges: 0, comparisons: 0 }) };
+    }
+
+    pub fn take() -> Counts {
+        COUNTS.take()
+    }
+
+    pub(super) fn count(increment: impl FnOnce(&mut Counts)) {
+        let mut counts = COUNTS.get();
+        increment(&mut counts);
+        COUNTS.set(counts);
+    }
+}

@@ -87,6 +87,9 @@ struct ClusterState {
 
 /// Shared in-memory live cloud backend backing a set of [`FakeDriver`] instances.
 pub struct FakeCluster {
+    pub described_nodes: Mutex<Option<Vec<usize>>>,
+    pub diff_buffer: AtomicUsize,
+    pub update_buffer: AtomicUsize,
     next_id: AtomicU64,
     total_mutations: AtomicUsize,
     in_flight_describes: AtomicUsize,
@@ -103,6 +106,9 @@ impl Default for FakeCluster {
 impl FakeCluster {
     pub fn new() -> Self {
         Self {
+            described_nodes: Mutex::new(None),
+            diff_buffer: AtomicUsize::default(),
+            update_buffer: AtomicUsize::default(),
             next_id: AtomicU64::new(1),
             total_mutations: AtomicUsize::new(0),
             in_flight_describes: AtomicUsize::new(0),
@@ -396,6 +402,9 @@ impl Driver for FakeDriver {
         node: &ResourceNode,
         id: Option<&PhysicalId>,
     ) -> Result<Live, DriverError> {
+        if let Some(nodes) = self.cluster.described_nodes.lock().as_mut() {
+            nodes.push(std::ptr::from_ref(node).addr());
+        }
         let current = self
             .cluster
             .in_flight_describes
@@ -513,6 +522,9 @@ impl Driver for FakeDriver {
                 });
             }
         }
+        self.cluster
+            .diff_buffer
+            .store(changes.as_ptr().addr(), Ordering::Relaxed);
         FieldDiff::from_changes(changes)
     }
 
@@ -580,10 +592,13 @@ impl Driver for FakeDriver {
         &self,
         node: &ResourceNode,
         id: &PhysicalId,
-        _diff: &FieldDiff,
+        diff: &FieldDiff,
         bindings: &[DependencyBinding],
         fence: &dyn MutationFence,
     ) -> Result<(), DriverError> {
+        self.cluster
+            .update_buffer
+            .store(diff.changes.as_ptr().addr(), Ordering::Relaxed);
         let node = node.clone();
         let id = id.clone();
         let bindings = bindings.to_vec();

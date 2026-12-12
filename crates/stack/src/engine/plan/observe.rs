@@ -6,6 +6,7 @@ use crate::engine::graph::ResourceGraph;
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{DeletionPolicy, Digest, Live, ResourceAddr, ResourceNode};
 use futures_util::stream::{self, StreamExt};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Observed live resource state reconciled against prior deployment inventory.
@@ -26,39 +27,24 @@ pub(super) async fn observe_initial(
     errors: &mut Vec<PlanError>,
 ) -> Result<ObservedState, EngineError> {
     let mut observations = BTreeMap::new();
-    let mut existing = record.inventory.clone();
-
-    let mut probes: Vec<(ResourceNode, Option<InventoryItem>, bool)> = graph
-        .nodes()
-        .values()
-        .map(|node| {
-            (
-                node.clone(),
-                record.inventory.get(&node.addr).cloned(),
-                true,
-            )
+    // Keep unobserved retained candidates. Desired entries are
+    // materialized once, only when the driver confirms their presence.
+    let mut existing: BTreeMap<_, _> = record
+        .inventory()
+        .iter()
+        .filter(|(addr, item)| {
+            item.deletion == DeletionPolicy::Retain && !graph.nodes().contains_key(*addr)
         })
+        .map(|(addr, item)| (addr.clone(), item.clone()))
         .collect();
-    for (addr, item) in &record.inventory {
-        if !graph.nodes().contains_key(addr) && item.deletion == DeletionPolicy::Delete {
-            probes.push((item.probe(addr.clone()), Some(item.clone()), false));
-        }
-    }
 
-    let described = stream::iter(probes)
-        .map(|(node, item, desired)| async move {
-            let live = observe(&node, item.as_ref(), desired, drivers).await?;
-            Ok::<_, EngineError>((node, item, live, desired))
-        })
-        .buffer_unordered(concurrency.max(1))
-        .collect::<Vec<_>>()
-        .await;
+    let mut described = probes(graph, record, drivers, concurrency, DeletionPolicy::Delete);
 
-    for result in described {
+    while let Some(result) = described.next().await {
         let (node, item, mut live, desired) = result?;
         live.normalize_bindings();
         if let Live::Present { id, bindings, .. } = &mut live {
-            let owned = item.as_ref().filter(|i| i.id == *id);
+            let owned = item.filter(|i| i.id == *id);
             let mut metadata = owned.cloned().unwrap_or_else(|| InventoryItem {
                 id: id.clone(),
                 digest: Digest::default(),
@@ -98,10 +84,11 @@ pub(super) async fn observe_initial(
                     existing_id: other,
                 });
             }
-        } else if desired {
-            existing.remove(&node.addr);
+        } else if !desired && let Some(item) = item {
+            // An absent prune still needs an inventory removal.
+            existing.insert(node.addr.clone(), item.clone());
         }
-        observations.insert(node.addr, live);
+        observations.insert(node.addr.clone(), live);
     }
 
     Ok(ObservedState {
@@ -122,24 +109,11 @@ pub(super) async fn verify_retained_bindings(
     concurrency: usize,
     observed: &mut ObservedState,
 ) -> Result<(), EngineError> {
-    let retained_probes: Vec<_> = record
-        .inventory
-        .iter()
-        .filter(|(addr, item)| {
-            !graph.nodes().contains_key(*addr) && item.deletion == DeletionPolicy::Retain
-        })
-        .map(|(addr, item)| (item.probe(addr.clone()), item.clone()))
-        .collect();
-    let retained_described = stream::iter(retained_probes)
-        .map(|(node, item)| async move {
-            let live = observe(&node, Some(&item), false, drivers).await?;
-            Ok::<_, EngineError>((node.addr, live))
-        })
-        .buffer_unordered(concurrency.max(1))
-        .collect::<Vec<_>>()
-        .await;
-    for result in retained_described {
-        let (addr, mut live) = result?;
+    let mut retained_described =
+        probes(graph, record, drivers, concurrency, DeletionPolicy::Retain);
+    while let Some(result) = retained_described.next().await {
+        let (node, _, mut live, _) = result?;
+        let addr = node.into_owned().addr;
         live.normalize_bindings();
         match &live {
             Live::Present { bindings, .. } => {
@@ -156,6 +130,44 @@ pub(super) async fn verify_retained_bindings(
         observed.observations.insert(addr, live);
     }
     Ok(())
+}
+
+type Observation<'a> = (Cow<'a, ResourceNode>, Option<&'a InventoryItem>, Live, bool);
+
+fn probes<'a>(
+    graph: &'a ResourceGraph,
+    record: &'a DeploymentRecord,
+    drivers: &'a DriverRegistry,
+    concurrency: usize,
+    policy: DeletionPolicy,
+) -> impl futures_util::Stream<Item = Result<Observation<'a>, EngineError>> + Send + Unpin + 'a {
+    // Desired nodes participate only in initial observation. The second
+    // pass verifies retained inventory that may block physical cleanup.
+    let desired = (policy == DeletionPolicy::Delete)
+        .then(|| graph.nodes().values())
+        .into_iter()
+        .flatten()
+        .map(move |node| {
+            (
+                Cow::Borrowed(node),
+                record.inventory().get(&node.addr),
+                true,
+            )
+        });
+    let pruned = record
+        .inventory()
+        .iter()
+        .filter(move |(addr, item)| !graph.nodes().contains_key(*addr) && item.deletion == policy)
+        .map(|(addr, item)| (Cow::Owned(item.probe(addr.clone())), Some(item), false));
+    stream::iter(
+        desired
+            .chain(pruned)
+            .map(move |(node, item, desired)| async move {
+                let live = observe(&node, item, desired, drivers).await?;
+                Ok((node, item, live, desired))
+            }),
+    )
+    .buffer_unordered(concurrency.max(1))
 }
 
 async fn observe(

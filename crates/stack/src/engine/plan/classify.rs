@@ -11,7 +11,6 @@ use crate::engine::types::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Changes = BTreeMap<ResourceAddr, Change>;
-pub(super) type Diffs = BTreeMap<ResourceAddr, FieldDiff>;
 
 /// Ensures no two distinct logical addresses claim the same `(kind, physical_id)` or
 /// `(kind, physical_name)` across inventory, observed live items, retiring items, and desired nodes.
@@ -41,10 +40,10 @@ pub(super) fn validate_unique_ownership(
     let mut ids = BTreeMap::new();
     let mut names = BTreeMap::new();
     for (addr, item) in record
-        .inventory
+        .inventory()
         .iter()
         .chain(existing)
-        .chain(record.retiring.iter().map(|r| (&r.addr, &r.old)))
+        .chain(record.retiring().values().map(|r| (&r.addr, &r.old)))
     {
         claim(&mut ids, (addr.kind, item.id.clone()), addr, errors);
         claim(&mut names, (addr.kind, item.physical.clone()), addr, errors);
@@ -60,7 +59,7 @@ pub(super) fn validate_unique_ownership(
 }
 
 /// Classifies all desired graph nodes in topological order and removed inventory items
-/// into [`Change`] entries and per-node [`FieldDiff`]s.
+/// into [`Change`] entries.
 pub(super) fn classify(
     graph: &ResourceGraph,
     record: &DeploymentRecord,
@@ -68,15 +67,15 @@ pub(super) fn classify(
     observations: &BTreeMap<ResourceAddr, Live>,
     drivers: &DriverRegistry,
     errors: &mut Vec<PlanError>,
-) -> Result<(Changes, Diffs), EngineError> {
+) -> Result<Changes, EngineError> {
     let mut changes = Changes::new();
-    let mut diffs = Diffs::new();
+
     let mut changing_ids = BTreeSet::new();
     for level in graph.levels() {
         for addr in level {
             let node = &graph.nodes()[addr];
             let driver = drivers.get(addr.kind)?;
-            let inv = record.inventory.get(addr);
+            let inv = record.inventory().get(addr);
             let (action, reason, diff) = match &observations[addr] {
                 Live::Absent => (
                     ChangeAction::Create,
@@ -150,14 +149,13 @@ pub(super) fn classify(
                     physical: node.physical.clone(),
                     action,
                     reason,
-                    fields: diff.changes.clone(),
+                    fields: diff.changes.into(),
                 },
             );
-            diffs.insert(addr.clone(), diff);
         }
     }
 
-    for (addr, item) in &record.inventory {
+    for (addr, item) in record.inventory() {
         if !graph.nodes().contains_key(addr) {
             let (action, reason) = match item.deletion {
                 DeletionPolicy::Delete => (ChangeAction::Delete, ChangeReason::Pruned),
@@ -170,11 +168,11 @@ pub(super) fn classify(
                     physical: item.physical.clone(),
                     action,
                     reason,
-                    fields: Vec::new(),
+                    fields: Default::default(),
                 },
             );
         }
     }
 
-    Ok((changes, diffs))
+    Ok(changes)
 }

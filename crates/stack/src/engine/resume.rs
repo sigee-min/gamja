@@ -28,28 +28,23 @@ pub(crate) async fn project_pending(
         record: record.clone(),
         entries: Vec::new(),
     };
-    for pending in &record.pending {
+    for pending in record.pending().values() {
         let entry = resolve_one(pending, record, drivers).await?;
         projected.project(entry)?;
     }
-    for retirement in projected.record.retiring.clone() {
-        let probe = retirement.old.probe(retirement.addr.clone());
-        match describe(&probe, &retirement.old.id, drivers).await? {
-            Live::Absent => projected.project(JournalEntry::Retired {
-                addr: retirement.addr,
-                id: retirement.old.id,
-            })?,
-            Live::Present { bindings, .. } => {
-                if let Some(old) = projected
-                    .record
-                    .retiring
-                    .iter_mut()
-                    .find(|r| r.addr == retirement.addr && r.old.id == retirement.old.id)
-                {
-                    old.old.bindings = bindings;
-                }
-            }
+    // Defer removals until the ordered pass releases its mutable borrow.
+    let start = projected.entries.len();
+    for (probe, id, recorded) in projected.record.retirement_probes() {
+        match describe(&probe, id, drivers).await? {
+            Live::Absent => projected.entries.push(JournalEntry::Retired {
+                addr: probe.addr,
+                id: id.clone(),
+            }),
+            Live::Present { bindings, .. } => *recorded = bindings,
         }
+    }
+    for entry in &projected.entries[start..] {
+        projected.record.apply_journal(entry.clone())?;
     }
     Ok(projected)
 }
@@ -126,7 +121,7 @@ async fn resolve_one(
                     let mut item = pending.item(id);
                     if !driver.diff(&probe, &observed).is_empty() || bindings != pending.bindings {
                         item.digest = record
-                            .inventory
+                            .inventory()
                             .get(&pending.addr)
                             .map(|i| i.digest.clone())
                             .unwrap_or_default();
@@ -140,7 +135,7 @@ async fn resolve_one(
         PendingOp::Delete { id } => match describe(&probe, id, drivers).await? {
             Live::Absent => Ok(removed()),
             Live::Present { .. } => Ok(record
-                .inventory
+                .inventory()
                 .get(&pending.addr)
                 .cloned()
                 .unwrap_or_else(|| pending.item(id.clone()))
