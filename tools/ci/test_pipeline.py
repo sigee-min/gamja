@@ -1108,6 +1108,24 @@ class CacheReplayTests(unittest.TestCase):
 
 
 class TierTests(unittest.TestCase):
+    def test_queue_free_critical_path_and_peak(self):
+        import evidence
+
+        def job(name, start, end):
+            return dict(name=name, conclusion="success", started_at=f"2026-12-12T00:00:{start:02d}Z",
+                        completed_at=f"2026-12-12T00:00:{end:02d}Z")
+
+        names = ci_policy.PR_JOBS
+        jobs = [job(names["lint"], 1, 5), job(names["web"], 10, 25), job(names["build"], 10, 16),
+                job("test (1)", 16, 20), job("test (2)", 16, 30), job(names["test-and-deploy"], 40, 42)]
+        row = evidence.attempt(jobs)
+        self.assertEqual((row["allocations"], row["peak"], row["wall_secs"]), (6, 3, 26))
+        self.assertEqual(row["critical_path"][2], "test (2)")
+        self.assertEqual(row["runner_minutes"], .75)
+        summary = evidence.summarize([row, dict(wall_secs=42)])
+        self.assertEqual((summary["n"], summary["p50_secs"], summary["p95_secs"]), (2, 26, 42))
+
+
     def test_profile_and_inventory_fail_closed(self):
         config = tiers.CONFIG.read_text()
         for mutation in ('terminate-after = 10', 'grace-period = "0s"'):

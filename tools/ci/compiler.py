@@ -52,7 +52,7 @@ def report(root):
             values[key] = int(data[key])
         for key in ("cache_read_hit_duration", "cache_write_duration"):
             values[key] = int(data[key]["secs"]) + int(data[key]["nanos"]) / 1e9
-    print(values)
+    print("Compiler measurements", json.dumps(values))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print("Compiler measurements", json.dumps(values), file=out)
     if os.getenv("CI_CACHE_WRITE") != "true" and values.get("cache_writes"):

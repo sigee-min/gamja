@@ -354,20 +354,8 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     backfill_restart(500, 8, NIGHTLY_OBJECTS)
 }
 
-fn assert_exact_embeddings(objects: usize, calls: usize) {
-    assert_eq!(
-        calls, objects,
-        "backfill embedded a document more than once"
-    );
-}
-
-#[test]
-fn backfill_rejects_reembedding_at_both_scales() {
-    for objects in [PR_OBJECTS, NIGHTLY_OBJECTS] {
-        assert!(
-            std::panic::catch_unwind(|| assert_exact_embeddings(objects, objects + 1)).is_err()
-        );
-    }
+fn check_embeddings(objects: usize, calls: usize) -> std::result::Result<(), usize> {
+    if objects == calls { Ok(()) } else { Err(calls) }
 }
 
 fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
@@ -449,7 +437,8 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     assert_eq!(done.pending, 0);
 
     // Exact zero re-embeds: one call per single-chunk object.
-    assert_exact_embeddings(total, embed_calls.load(Ordering::Relaxed));
+    let check = || check_embeddings(total, embed_calls.load(Ordering::Relaxed));
+    assert_eq!(check(), Ok(()), "unexpected backfill embedding count");
 
     // Spot-check first, mid (around restart boundary), and last documents exist in the RAG table.
     let tid = engine
@@ -459,6 +448,14 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
         let key = format!("doc-{index:05}.txt");
         assert_eq!(query_doc_chunks(&engine, tid, "docs", &key)?, 1);
     }
+    // Seed a replay of a checkpointed document through the same counting embedder.
+    // Both scales must reject this extra request even though the table is intact.
+    CountingDimEmbedder {
+        dims: 4,
+        calls: Arc::clone(&embed_calls),
+    }
+    .embed_batch(&["gamja document number 0 content alpha beta"])?;
+    assert_eq!(check(), Err(total + 1));
     Ok(())
 }
 

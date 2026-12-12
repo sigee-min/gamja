@@ -178,3 +178,9 @@ Run `python3 tools/ci/pipeline.py plan` to inspect the full standard plan. For a
 | components.py | Component queries for run.sh, deploy renderers, metrics and Helm tests |
 | deploy_compose.py, deploy_helm.py and deploy_release.py | Deployment checks reached through deploy.py, including release workflow validation |
 | measurements.py and metrics_report.py | Collection and comparison used by metrics.py |
+
+### Offline performance evidence
+
+Use one directory per successful attempt with the Actions jobs API response in `jobs.json`, downloaded JUnit files and optional `compiler.jsonl` containing the JSON from each compiler measurement line. Run `python3 tools/ci/evidence.py live baseline DIR...` and repeat with `live candidate` for matching change classes. Keep synthetic inputs in separate `replay` cohorts. Percentiles use nearest rank. Queue-free wall sums allocated job durations along the longest dependency path. Peak counts overlapping runner intervals. Host traffic includes fetches. Missing cache telemetry stays unknown.
+
+Main run 48982446750 (full scope, one live baseline sample) took 2,562 seconds queue-free at both p50 and p95. Six allocations peaked at two runners and consumed 48.30 runner-minutes. Lint (1,257s), archive build (885s), shard 1 (415s) and aggregation (5s) dominated. This full run cannot establish ordinary PR latency.
