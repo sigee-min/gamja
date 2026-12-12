@@ -140,6 +140,13 @@ impl TableEngine {
                 | WriteOpKind::MigrateTable
                 | WriteOpKind::UpdateTableSchema
         );
+        // Serialize fence changes against peer imports while keeping row
+        // batches on the shared side of the publication barrier.
+        let exclusive = exclusive
+            || (matches!(ctx.kind, WriteOpKind::SplitImport | WriteOpKind::SplitSeal)
+                && wtx
+                    .staged
+                    .contains_key(&crate::keys::meta_key(table_id, b"split_state")?));
         let writer = exclusive.then(|| barrier.write());
         let reader = (!exclusive).then(|| barrier.read());
         self.validate_and_release_snapshot(ctx, &mut wtx)?;

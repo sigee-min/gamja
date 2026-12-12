@@ -237,6 +237,22 @@ impl TableEngine {
         let primary = (ctx.table_id.get() != 0)
             .then(|| capture(ctx.table_id))
             .transpose()?;
+        // A peer engine can retire or replace the operation after admission.
+        // Compare its exact fence under the publication barrier, including
+        // when the split is also creating or revising the schema.
+        let fence = if matches!(
+            ctx.kind,
+            WriteOpKind::SplitImport
+                | WriteOpKind::SplitSeal
+                | WriteOpKind::CreateTable
+                | WriteOpKind::UpdateTableSchema
+        ) {
+            let key = keys::meta_key(ctx.table_id, b"split_state")?;
+            let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
+            Some((key, digest))
+        } else {
+            None
+        };
         let mut secondary = Vec::new();
         // Include secondary tables in multi-table batches, skipping global metadata.
         let mut last = ctx.table_id;
@@ -251,6 +267,13 @@ impl TableEngine {
         }
         tx.drop_snapshot();
         let now = self.store.snapshot()?;
+        if let Some((key, expected)) = fence
+            && now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected
+        {
+            return Err(Error::Conflict(
+                "split ownership changed before commit".into(),
+            ));
+        }
         for (id, key, expected) in primary.into_iter().chain(secondary) {
             check_visible(&now, id)?;
             if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {

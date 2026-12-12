@@ -177,3 +177,180 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
     }
     Ok(())
 }
+
+struct LostAck {
+    replica: std::sync::Arc<crate::test_support::ReplicatedTableKvBridge>,
+    events: parking_lot::Mutex<Vec<&'static str>>,
+}
+
+impl contracts::storage::KvDurabilityPort for LostAck {
+    fn before_write(&self, id: u64) -> Result<()> {
+        self.replica.before_write(id)?;
+        self.events.lock().push("approved");
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, id: u64, ops: &[u8]) -> Result<bool> {
+        self.replica.commit_kv_ops(id, ops)?;
+        self.events.lock().push("replicated");
+        Err(Error::OutcomeUnknown("lost binding acknowledgment".into()))
+    }
+}
+
+#[test]
+fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Result<()> {
+    use crate::engine::{
+        TableEngine, split::SplitSnapshotHeader, stream_gen::load_stored_stream_gens_snap,
+    };
+    use contracts::table::{SplitSealReq, StreamSpecification, StreamViewType};
+    use std::sync::Arc;
+
+    let mut cluster = K4TableCluster::new("split-schema-retire")?;
+    assert!(cluster.shard_count() >= 4);
+    let id = TableId(1682);
+    let mut base = simple_schema(id, "juniper-ledger-957", "pk", true);
+    base.incarnation = 35;
+    let mut revised = base.clone();
+    revised.schema_version = 1;
+    revised.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewAndOldImages),
+        label_ms: 71,
+    });
+    let seed = page(&base, "a", "z", None, true, &[("b", 1)])?;
+    let upgrade = page(&revised, "a", "z", None, true, &[("c", 1)])?;
+    let seal = SplitSealReq::target_seal(
+        id,
+        tkey("a", None).encode_partition_key()?,
+        Some(tkey("z", None).encode_partition_key()?),
+        7,
+    );
+
+    for s in 0..cluster.shard_count() {
+        let primary = &cluster.primary_engines[s];
+        let follower = &cluster.follower_engines[s];
+        let stores = [&cluster.primary_stores[s], &cluster.follower_stores[s]];
+        let generations =
+            || -> Result<_> { Ok((stores[0].generation()?, stores[1].generation()?)) };
+        let mut retired = None;
+        // Pause the real import at route acquisition. Another request creates,
+        // finishes and retires this target before the suspended page can bind.
+        if s % 2 == 0 {
+            primary.create_table(&base)?;
+        }
+        let err = primary
+            .import_routed_snapshot(SplitSnapshotHeader::read(&upgrade)?, 7, || {
+                primary.import_range_snapshot_for_op(&seed, 7)?;
+                primary.seal_split_range(&seal)?;
+                retired = Some(generations()?);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        assert_eq!(retired, Some(generations()?));
+        let mut unrelated = revised.clone();
+        unrelated.incarnation += 1;
+        let wrong = page(&unrelated, "a", "z", None, true, &[])?;
+        for (bytes, op) in [(&upgrade, 7), (&wrong, 8)] {
+            assert!(matches!(
+                primary.import_routed_snapshot(SplitSnapshotHeader::read(bytes)?, op, || panic!(
+                    "invalid import acquired a pin"
+                )),
+                Err(Error::Conflict(_))
+            ));
+        }
+        assert_eq!(retired, Some(generations()?));
+        for (engine, store) in [primary, follower].into_iter().zip(stores) {
+            assert_eq!(*engine.get_table_schema(id)?, base);
+            assert_eq!(engine.split_state(id)?.retired_op_watermark, 7);
+            assert!(load_stored_stream_gens_snap(&store.snapshot()?, id)?.is_empty());
+            assert!(get(engine, id, tkey("b", Some(1)), true)?.is_some());
+            assert!(get(engine, id, tkey("c", Some(1)), true)?.is_none());
+        }
+        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+    }
+
+    // Reopen both roles before exercising the retired page again. The
+    // promoted follower must reject it before even asking for a route.
+    cluster.restart();
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    for s in 0..cluster.shard_count() {
+        let primary = &cluster.primary_engines[s];
+        let stores = [&cluster.primary_stores[s], &cluster.follower_stores[s]];
+        let before = (stores[0].generation()?, stores[1].generation()?);
+        assert!(matches!(
+            primary.import_routed_snapshot(SplitSnapshotHeader::read(&upgrade)?, 7, || panic!(
+                "retired import acquired a pin after promotion"
+            )),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(before, (stores[0].generation()?, stores[1].generation()?));
+        assert_eq!(*primary.get_table_schema(id)?, base);
+        assert!(load_stored_stream_gens_snap(&stores[0].snapshot()?, id)?.is_empty());
+
+        // Lose the very first replication response. Both the descriptor and
+        // applying fence must already be present, including on first creation.
+        if s % 2 != 0 {
+            primary.delete_table(id)?;
+        }
+        let trace = Arc::new(LostAck {
+            replica: crate::test_support::ReplicatedTableKvBridge::primary(
+                stores[0].clone(),
+                stores[1].clone(),
+            ),
+            events: Default::default(),
+        });
+        let uncertain =
+            TableEngine::with_bridge(stores[0].clone(), trace.clone(), cluster.slab.clone());
+        assert!(matches!(
+            uncertain.import_range_snapshot_for_op(&upgrade, 8),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(*trace.events.lock(), ["approved", "replicated"]);
+    }
+
+    cluster.restart();
+    for round in 0..2 {
+        for s in 0..cluster.shard_count() {
+            let primary = &cluster.primary_engines[s];
+            for (engine, store) in [
+                (primary, &cluster.primary_stores[s]),
+                (&cluster.follower_engines[s], &cluster.follower_stores[s]),
+            ] {
+                assert_eq!(*engine.get_table_schema(id)?, revised);
+                assert_eq!(engine.split_state(id)?.owner_token, 8);
+                assert_eq!(
+                    load_stored_stream_gens_snap(&store.snapshot()?, id)?.len(),
+                    1
+                );
+                assert_eq!(
+                    get(engine, id, tkey("c", Some(1)), true)?.is_some(),
+                    round == 1
+                );
+            }
+            assert!(matches!(
+                primary.import_routed_snapshot(SplitSnapshotHeader::read(&seed)?, 9, || panic!(
+                    "stale revision acquired a pin"
+                )),
+                Err(Error::Conflict(_))
+            ));
+        }
+        if round == 0 {
+            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            cluster.restart();
+            for primary in &cluster.primary_engines {
+                assert_eq!(primary.import_range_snapshot_for_op(&upgrade, 8)?, 1);
+                assert_eq!(primary.import_range_snapshot_for_op(&upgrade, 8)?, 1);
+            }
+            cluster.restart();
+        }
+    }
+    for primary in &cluster.primary_engines {
+        primary.delete_table(id)?;
+    }
+    for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+        assert_zero_residual_storage(stores, &[id], &cluster.slab)?;
+    }
+    Ok(())
+}

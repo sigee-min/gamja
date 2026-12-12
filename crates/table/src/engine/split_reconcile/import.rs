@@ -30,17 +30,43 @@ impl SplitReconcileWindow<'_> {
             && fence.end_pk == self.page.end_pk
     }
 
+    pub(in crate::engine) fn target_schema(
+        &self,
+        tx: &TableWriteTx,
+    ) -> Result<Option<contracts::table::TableSchema>> {
+        use crate::engine::{ddl::lifecycle::check_visible, projection::load_schema_tx};
+        use contracts::table::TableConflict;
+        let schema = &self.page.schema;
+        if schema.incarnation == 0 {
+            return Err(TableConflict::ImportSchemaMismatch.into());
+        }
+        check_visible(
+            tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?,
+            self.table_id,
+        )?;
+        match load_schema_tx(tx, self.table_id) {
+            Ok(current) => {
+                current.validate_schema_revision(schema)?;
+                Ok(Some(current))
+            }
+            Err(Error::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// True only for a completed retry. A partially applied page may resume
     /// from its first batch, but cannot be replaced by different bytes.
     pub(in crate::engine) fn bind(&self, tx: &mut TableWriteTx) -> Result<bool> {
         let Some(fence) = self.admit(tx)? else {
             return Ok(true);
         };
-        if self.op_id != 0 || fence.epoch > load_split_state_tx(tx, self.table_id)?.epoch {
-            tx.put(
-                &keys::meta_key(self.table_id, b"split_state")?,
-                &fence.encode()?,
-            )?;
+        let key = keys::meta_key(self.table_id, b"split_state")?;
+        if self.op_id != 0
+            || tx
+                .with_value(&key, SplitFenceState::decode)?
+                .is_none_or(|current| current.epoch < fence.epoch)
+        {
+            tx.put(&key, &fence.encode()?)?;
         }
         Ok(false)
     }
@@ -120,6 +146,9 @@ impl SplitReconcileWindow<'_> {
 
     pub(in crate::engine) fn check(&self, tx: &TableWriteTx) -> Result<SplitFenceState> {
         let fence = load_split_state_tx(tx, self.table_id)?;
+        if crate::engine::projection::load_schema_tx(tx, self.table_id)? != self.page.schema {
+            return Err(conflict());
+        }
         if self.op_id == 0 && fence.owner_token == 0 {
             return Ok(fence);
         }
