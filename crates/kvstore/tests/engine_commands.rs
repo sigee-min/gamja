@@ -191,7 +191,7 @@ fn deterministic_expiry_ttl_secs_and_versioned_recreation() {
         Ok(pk) => pk,
         Err(e) => panic!("unexpected pk error: {e:?}"),
     };
-    let meta_row = table.get_raw_row(&pk, "M");
+    let meta_row = table.get_raw_row(&pk, kvstore::engine::schema::META_SK);
     let Some(row) = meta_row else {
         panic!("expected metadata row");
     };
@@ -334,13 +334,13 @@ fn string_commands_and_batch_chunking() {
         RespValue::SimpleError(_)
     ));
 
-    // Atomic MSET in batches of 40 keys (= 120 keys total; >50 keys fails closed)
+    // Atomic MSET in batches of 30 keys (= 120 keys total; >33 keys fails closed)
     // + MGET 120 keys (exceeds MAX_BATCH_GET_ITEMS=100) + DEL 120 keys.
     let mut mget_args: Vec<String> = vec!["MGET".to_owned()];
     let mut del_args: Vec<String> = vec!["DEL".to_owned()];
-    for chunk_start in (0..120).step_by(40) {
+    for chunk_start in (0..120).step_by(30) {
         let mut mset_args: Vec<String> = vec!["MSET".to_owned()];
-        for i in chunk_start..(chunk_start + 40) {
+        for i in chunk_start..(chunk_start + 30) {
             let k = format!("bk:{i:03}");
             let v = format!("bv:{i:03}");
             mset_args.push(k.clone());
@@ -482,7 +482,7 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
         exec(&engine, &mut sess, &["HDEL", "h1", "f1", "f2"]),
         RespValue::integer(2)
     );
-    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.row_count(), 1);
 
     // --- LIST (head/tail crossing 0 with ordered_i64 + negative indices) ---
     assert_eq!(
@@ -522,7 +522,7 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
         exec(&engine, &mut sess, &["LPOP", "l1", "5"]),
         RespValue::Array(vec![RespValue::bulk("a"), RespValue::bulk("b")])
     );
-    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.row_count(), 2);
 
     // --- SET ---
     assert_eq!(
@@ -549,7 +549,7 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
         exec(&engine, &mut sess, &["SREM", "s1", "m1", "m2"]),
         RespValue::integer(2)
     );
-    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.row_count(), 3);
 
     // --- ZSET (negative floats, NaN rejection, tie-breaking, score update via TransactWrite) ---
     assert!(matches!(
@@ -604,7 +604,7 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
         exec(&engine, &mut sess, &["ZREM", "z1", "b", "neg", "zero", "a"]),
         RespValue::integer(4)
     );
-    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.row_count(), 4);
 }
 
 #[test]
@@ -829,7 +829,7 @@ fn collection_mutations_admit_actual_actions_including_root_and_index() {
     ] {
         let (engine, table, _) = make_engine(1000, None);
         let mut session = SessionState::new(1, "ns", "cl", false);
-        let limit = (MAX_TRANSACT_WRITE_ITEMS - 2) / cost;
+        let limit = (MAX_TRANSACT_WRITE_ITEMS - 3) / cost;
         let mut create = collection_args(add, limit);
         let Ok(pk) = data_pk(&session.keyspace(), create[1].as_bytes()) else {
             panic!("test key")
@@ -843,7 +843,14 @@ fn collection_mutations_admit_actual_actions_including_root_and_index() {
         assert_eq!(table.transact_write_calls.load(SeqCst), 0);
         let width = if add == "SADD" { 1 } else { 2 };
         create.extend_from_within(2..2 + width);
-        assert_prepare_abort(&engine, &table, &mut session, &create, &pk);
+        assert_prepare_abort(
+            &engine,
+            &table,
+            &mut session,
+            &create,
+            &pk,
+            limit * cost + 3,
+        );
         let writes = table.transact_write_calls.load(SeqCst);
         assert_eq!(
             run_args(&engine, &mut session, &create),
@@ -864,12 +871,12 @@ fn collection_mutations_admit_actual_actions_including_root_and_index() {
         let mut erase = collection_args(remove, limit);
         erase.extend_from_within(2..3);
         erase.push("absent".into());
-        assert_prepare_abort(&engine, &table, &mut session, &erase, &pk);
+        assert_prepare_abort(&engine, &table, &mut session, &erase, &pk, limit * cost + 2);
         assert_eq!(
             run_args(&engine, &mut session, &erase),
             RespValue::integer(limit as i64)
         );
-        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.row_count(), 1);
         assert_eq!(
             run_args(&engine, &mut session, &create),
             RespValue::integer(limit as i64)
@@ -880,9 +887,16 @@ fn collection_mutations_admit_actual_actions_including_root_and_index() {
             run_args(&engine, &mut session, &extra),
             RespValue::integer(1)
         );
+        let more = collection_args(add, limit + 2);
+        let mut last = more[..2].to_vec();
+        last.extend_from_slice(&more[more.len() - width..]);
+        assert_eq!(
+            run_args(&engine, &mut session, &last),
+            RespValue::integer(1)
+        );
         let before = table.rows_for_pk(&pk);
         let writes = table.transact_write_calls.load(SeqCst);
-        let erase = collection_args(remove, limit + 1);
+        let erase = collection_args(remove, limit + 2);
         assert!(matches!(
             run_args(&engine, &mut session, &erase),
             RespValue::SimpleError(_)
@@ -926,10 +940,10 @@ fn hash_rejects_invalid_values_and_oversized_frames_before_publication() {
 fn zadd_aborts_after_former_chunk_then_preserves_unknown_commit_on_restart() {
     let (engine, table, clock) = make_engine(1000, None);
     let mut session = SessionState::new(1, "ns", "cl", false);
-    let count = (MAX_TRANSACT_WRITE_ITEMS - 2) / 2;
+    let count = (MAX_TRANSACT_WRITE_ITEMS - 3) / 2;
     let args = collection_args("ZADD", count);
     *table.on_prepare.lock() = Some(Box::new(|i, _| {
-        if i == MAX_TRANSACT_WRITE_ITEMS - 1 {
+        if i == MAX_TRANSACT_WRITE_ITEMS - 2 {
             return Err(model::Error::InvalidArgument("last prepare".into()));
         }
         Ok(())
@@ -965,14 +979,11 @@ fn assert_prepare_abort(
     session: &mut SessionState,
     args: &[String],
     pk: &str,
+    count: usize,
 ) {
     let before = table.rows_for_pk(pk);
     let rows = table.row_count();
-    for fail_at in [
-        0,
-        MAX_TRANSACT_WRITE_ITEMS / 2,
-        MAX_TRANSACT_WRITE_ITEMS - 1,
-    ] {
+    for fail_at in [0, count / 2, count - 1] {
         *table.on_prepare.lock() = Some(Box::new(move |index, _| {
             if index == fail_at {
                 return Err(model::Error::InvalidArgument("prepare aborted".into()));
@@ -1061,12 +1072,19 @@ fn client_name_validation_is_atomic_for_hello_and_client_setname() {
 fn packed_zadd_admits_exactly_one_full_transaction_and_rejects_one_extra_action() {
     let (engine, table, _) = make_engine(1000, None);
     let mut session = SessionState::new(1, "ns", "cl", false);
-    // 48 member nodes + 50 ordered entries + root and key index = 100.
-    let nodes = (MAX_TRANSACT_WRITE_ITEMS - 4) / 2;
+    // 47 member nodes + 50 ordered entries + root, watermark and key index.
+    let nodes = (MAX_TRANSACT_WRITE_ITEMS - 6) / 2;
     let mut args = collection_args("ZADD", nodes);
-    args.extend(["50".into(), "part-0a".into(), "51".into(), "part-0b".into()]);
+    args.extend([
+        "50".into(),
+        "part-0a".into(),
+        "51".into(),
+        "part-0b".into(),
+        "52".into(),
+        "part-0c".into(),
+    ]);
     let mut over = args.clone();
-    over.extend(["52".into(), "part-0c".into()]);
+    over.extend(["52".into(), "part-0d".into()]);
     assert!(matches!(
         run_args(&engine, &mut session, &over),
         RespValue::SimpleError(_)
@@ -1074,7 +1092,14 @@ fn packed_zadd_admits_exactly_one_full_transaction_and_rejects_one_extra_action(
     assert_eq!(table.transact_write_calls.load(SeqCst), 0);
     assert_eq!(table.row_count(), 0);
     let pk = data_pk(&session.keyspace(), args[1].as_bytes()).unwrap();
-    assert_prepare_abort(&engine, &table, &mut session, &args, &pk);
+    assert_prepare_abort(
+        &engine,
+        &table,
+        &mut session,
+        &args,
+        &pk,
+        MAX_TRANSACT_WRITE_ITEMS,
+    );
     let before = table.transact_write_calls.load(SeqCst);
     assert_eq!(
         run_args(&engine, &mut session, &args),
@@ -1087,13 +1112,20 @@ fn packed_zadd_admits_exactly_one_full_transaction_and_rejects_one_extra_action(
         RespValue::Double(50.0)
     );
     let mut erase = collection_args("ZREM", nodes);
-    erase.extend(["part-0a".into(), "part-0b".into()]);
-    assert_prepare_abort(&engine, &table, &mut session, &erase, &pk);
+    erase.extend(["part-0a".into(), "part-0b".into(), "part-0c".into()]);
+    assert_prepare_abort(
+        &engine,
+        &table,
+        &mut session,
+        &erase,
+        &pk,
+        MAX_TRANSACT_WRITE_ITEMS - 1,
+    );
     assert_eq!(
         run_args(&engine, &mut session, &erase),
         RespValue::integer(50)
     );
-    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.row_count(), 1);
 }
 
 #[test]
@@ -1138,7 +1170,7 @@ fn zset_replans_shared_node_after_sibling_update_and_preserves_prefix_score() {
         exec(&engine, &mut session, &["ZREM", "z", "p", "pb"]),
         RespValue::integer(2)
     );
-    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.row_count(), 1);
 }
 
 #[test]
@@ -1185,7 +1217,7 @@ fn del_replans_after_creation_or_resurrection_before_commit() {
         } else {
             race();
         }
-        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.row_count(), 2);
     }
 }
 
@@ -1224,7 +1256,7 @@ fn collection_noops_replan_when_membership_moves_between_batches() {
         } else {
             (remove, add, &members[last..])
         };
-        for chunk in initial.chunks((MAX_TRANSACT_WRITE_ITEMS - 2) / 2) {
+        for chunk in initial.chunks((MAX_TRANSACT_WRITE_ITEMS - 3) / 2) {
             assert_eq!(
                 run_args(&engine, &mut session, &membership_args(add, chunk)),
                 RespValue::integer(chunk.len() as i64)
@@ -1262,6 +1294,6 @@ fn collection_noops_replan_when_membership_moves_between_batches() {
                 RespValue::integer(1)
             );
         }
-        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.row_count(), 1);
     }
 }

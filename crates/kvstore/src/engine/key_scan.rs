@@ -73,7 +73,7 @@ fn del_atomic(
         for &(raw_key, ref pk) in operands {
             let observed = existing.get(pk);
             // Even skipped operands must still be absent or tombstoned at commit.
-            let Some(meta) = observed.filter(|m| m.kind != KeyType::Deleted) else {
+            let Some(meta) = observed.filter(|m| m.adopting || m.kind != KeyType::Deleted) else {
                 actions.push(TransactWriteAction::ConditionCheck {
                     table_id: engine.table_id(),
                     key: schema::table_key(pk.clone(), META_SK),
@@ -85,11 +85,8 @@ fn del_atomic(
                 deleted += 1;
             }
             let mut tombstone = meta.tombstone();
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut tombstone),
-                condition: Some(schema::meta_cas_condition(Some(meta))),
-            });
+            let publication = engine.publication(pk, Some(meta), false)?;
+            publication.publish(engine, pk, &mut tombstone, &mut actions);
             let idx_key = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
@@ -195,24 +192,22 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             return RespValue::integer(0);
         };
 
+        let publication = match engine.publication(&pk, Some(&prev), false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         if ttl_val <= 0 {
             let idx_key = match schema::key_index_key(ks, &args[0]) {
                 Ok(k) => k,
                 Err(e) => return e,
             };
             let mut tombstone = prev.tombstone();
-            let actions = vec![
-                TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item: schema::meta_item(pk.clone(), &mut tombstone),
-                    condition: Some(schema::meta_cas_condition(Some(&prev))),
-                },
-                TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: idx_key,
-                    condition: None,
-                },
-            ];
+            let mut actions = vec![TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: idx_key,
+                condition: None,
+            }];
+            publication.publish(engine, &pk, &mut tombstone, &mut actions);
             match engine.transact_write_cond(actions) {
                 Ok(()) => {
                     if !matches!(prev.kind, KeyType::String) {
@@ -234,7 +229,6 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             return RespValue::error("ERR invalid expire time");
         };
 
-        let condition = schema::meta_cas_condition(Some(&prev));
         let mut next = prev;
         next.exp_ms = Some(exp_ms);
         next.rev = KeyMeta::next_rev(Some(&next));
@@ -242,18 +236,12 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             Ok(i) => i,
             Err(e) => return e,
         };
-        let actions = vec![
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut next),
-                condition: Some(condition),
-            },
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: idx_item,
-                condition: None,
-            },
-        ];
+        let mut actions = vec![TransactWriteAction::Put {
+            table_id: engine.table_id(),
+            item: idx_item,
+            condition: None,
+        }];
+        publication.publish(engine, &pk, &mut next, &mut actions);
         match engine.transact_write_cond(actions) {
             Ok(()) => return RespValue::integer(1),
             Err(WriteErr::Conflict) => continue,

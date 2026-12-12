@@ -87,10 +87,10 @@ fn durable_key_generations_across_del_immediate_expiry_and_root_reaping() {
     );
     clock.advance_ms(6_000);
     let reaped = table.reap_expired_ttl_secs(clock.now_ms() / 1_000);
-    assert!(reaped >= 1, "root M and/or scan index should be reaped");
+    assert!(reaped >= 1, "root R and/or scan index should be reaped");
     let pk2 = schema::data_pk(&ks, b"h2").unwrap();
     // Child row from gen 1 is still retained in TablePort!
-    assert_eq!(table.rows_for_pk(&pk2).len(), 1);
+    assert_eq!(table.rows_for_pk(&pk2).len(), 2);
 
     // Recreate h2: must bump to gen 2 and NOT expose gen-1 "stale" field.
     assert_eq!(
@@ -109,8 +109,8 @@ fn durable_key_generations_across_del_immediate_expiry_and_root_reaping() {
     // Reclaim retired gen-1 row explicitly.
     let reclaimed = engine.reclaim_retired_rows(&ks, b"h2", 100).unwrap();
     assert_eq!(reclaimed, 1);
-    // Only live M + live gen-2 field remain under pk2.
-    assert_eq!(table.rows_for_pk(&pk2).len(), 2);
+    // Only M + live R + live gen-2 field remain under pk2.
+    assert_eq!(table.rows_for_pk(&pk2).len(), 3);
 }
 
 /// Finding #2: Single authoritative expiry for live collection rows across TTL extension.
@@ -302,7 +302,7 @@ fn pushes_budget_the_index_only_on_creation_and_leave_no_rejected_rows() {
         let key = "cobalt:queue/47";
         let pk = schema::data_pk(&sess.keyspace(), key.as_bytes()).unwrap();
         let mut len = 0;
-        for limit in [MAX_TRANSACT_WRITE_ITEMS - 2, MAX_TRANSACT_WRITE_ITEMS - 1] {
+        for limit in [MAX_TRANSACT_WRITE_ITEMS - 3, MAX_TRANSACT_WRITE_ITEMS - 1] {
             let before = table.rows_for_pk(&pk);
             let writes = table.transact_write_calls.load(Ordering::SeqCst);
             let mut push = vec![cmd, key];
@@ -315,7 +315,7 @@ fn pushes_budget_the_index_only_on_creation_and_leave_no_rejected_rows() {
             assert_eq!(table.rows_for_pk(&pk), before);
             assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
             assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(table.row_count(), if len == 0 { 0 } else { len + 2 });
+            assert_eq!(table.row_count(), if len == 0 { 0 } else { len + 3 });
             push.pop();
             len += limit;
             assert_eq!(
@@ -332,7 +332,7 @@ fn pushes_budget_the_index_only_on_creation_and_leave_no_rejected_rows() {
             exec(&reopened, &mut sess, &["DEL", key]),
             RespValue::integer(1)
         );
-        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.row_count(), 1);
     }
 }
 
@@ -372,7 +372,7 @@ fn full_live_push_replans_after_competing_writer_without_overwriting_slots() {
         assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
         drop(engine);
         let reopened = KvEngine::new(TableId(99), table.clone(), clock, None);
-        assert_eq!(table.row_count(), expected.len() + 2);
+        assert_eq!(table.row_count(), expected.len() + 3);
         assert_eq!(
             exec(&reopened, &mut sess, &["LRANGE", key, "0", "-1"]),
             RespValue::Array(expected)
@@ -381,7 +381,7 @@ fn full_live_push_replans_after_competing_writer_without_overwriting_slots() {
             exec(&reopened, &mut sess, &["DEL", key]),
             RespValue::integer(1)
         );
-        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.row_count(), 1);
     }
 }
 
@@ -434,7 +434,8 @@ fn push_frame_includes_metadata_condition_and_key_index() {
         .map(|(sk, item)| TransactWriteAction::Put {
             table_id: TableId(99),
             item,
-            condition: (sk == schema::META_SK).then(|| schema::meta_cas_condition(None)),
+            condition: (sk == schema::META_SK || sk == schema::WATERMARK_SK)
+                .then(|| schema::meta_cas_condition(None)),
         })
         .collect();
     items.push(TransactWriteAction::Put {
@@ -489,7 +490,7 @@ fn draining_recreated_list_reclaims_orphaned_slots() {
             exec(&engine, &mut sess, &[command, key]),
             RespValue::bulk("live")
         );
-        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.row_count(), 1);
     }
 }
 

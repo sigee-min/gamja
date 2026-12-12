@@ -7,6 +7,7 @@ const NEAR_LIMIT: usize = MAX_ITEM_BYTES - 1024;
 
 fn string_meta(val: Option<Vec<u8>>) -> KeyMeta {
     KeyMeta {
+        adopting: false,
         kind: KeyType::String,
         version: 7,
         rev: 11,

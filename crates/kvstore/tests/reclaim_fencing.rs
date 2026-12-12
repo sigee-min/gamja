@@ -90,7 +90,7 @@ fn del_cleanup_paused_after_tombstone_preserves_concurrent_recreation() {
     let pk = schema::data_pk(&ks, b"h").unwrap();
     let reclaimed = engine.reclaim_retired_rows(&ks, b"h", 100).unwrap();
     assert_eq!(reclaimed, 1);
-    assert_eq!(table.rows_for_pk(&pk).len(), 3); // M + 2 live gen-2 fields
+    assert_eq!(table.rows_for_pk(&pk).len(), 4); // M + R + 2 live gen-2 fields
     assert_eq!(
         exec(&engine, &mut sess1, &["HGET", "h", "fresh1"]),
         RespValue::bulk("v1")
@@ -103,8 +103,8 @@ fn del_cleanup_paused_after_tombstone_preserves_concurrent_recreation() {
 
 /// Generation-reuse ABA: `DEL` publishes tombstone `(v=1, r=2, t=D)` and pauses before cleanup;
 /// another cleanup physically deletes the tombstone; Session 2 recreates the collection from
-/// scratch reusing generation `v=1` and advancing to `r=2` (`t=H`). Resumed cleanup must be
-/// fenced and leave the recreated generation-1 collection completely intact.
+/// scratch advancing to generation `v=2` and advancing to `r=2` (`t=H`). Resumed cleanup must be
+/// fenced and leave the recreated generation-2 collection completely intact.
 #[test]
 fn del_cleanup_fenced_against_generation_reuse_aba() {
     let (engine, table, _clock) = make_engine(10_000);
@@ -124,12 +124,12 @@ fn del_cleanup_fenced_against_generation_reuse_aba() {
     let ks_cb = ks.clone();
     let pk_cb = pk.clone();
     table.set_before_query_hook(Box::new(move || {
-        // Another cleaner finishes reclaiming gen-1 + deletes tombstone M, leaving 0 rows.
+        // Another cleaner finishes reclaiming gen-1 + deletes the tombstone, leaving only the watermark.
         let reclaimed = engine_cb.reclaim_retired_rows(&ks_cb, b"h", 100).unwrap();
         assert_eq!(reclaimed, 1);
-        assert!(table_cb.rows_for_pk(&pk_cb).is_empty());
+        assert_eq!(table_cb.rows_for_pk(&pk_cb).len(), 1);
 
-        // Session 2 recreates `h` from empty partition -> reuses v=1, then bumps r=2!
+        // Session 2 recreates `h` at v=2, then bumps r=2!
         let mut sess2 = SessionState::new(2, "ns", "cl", false);
         assert_eq!(
             exec(&engine_cb, &mut sess2, &["HSET", "h", "reuse1", "v1"]),
@@ -148,8 +148,8 @@ fn del_cleanup_fenced_against_generation_reuse_aba() {
     );
     assert!(interleaved.load(Ordering::SeqCst));
 
-    // Recreated gen-1 hash must survive completely intact despite matching v=1 and r=2.
-    assert_eq!(table.rows_for_pk(&pk).len(), 3); // M + 2 live gen-1 fields
+    // Recreated gen-2 hash must survive despite matching r=2.
+    assert_eq!(table.rows_for_pk(&pk).len(), 4); // M + R + 2 live gen-2 fields
     assert_eq!(
         exec(&engine, &mut sess1, &["HGETALL", "h"]),
         RespValue::Map(vec![
@@ -186,7 +186,7 @@ fn root_reaped_reclaim_fenced_against_concurrent_recreation() {
     );
     clock.advance_ms(6_000);
     assert!(table.reap_expired_ttl_secs(clock.now_ms() / 1_000) >= 1);
-    assert_eq!(table.rows_for_pk(&pk).len(), 1); // Only orphan gen-1 sub-row remains
+    assert_eq!(table.rows_for_pk(&pk).len(), 2); // Watermark and orphan gen-1 sub-row remains
 
     // Pause reclaim right before its fenced TransactWrite and let Session 2 recreate the hash.
     let interleaved = Arc::new(AtomicBool::new(false));
@@ -217,12 +217,12 @@ fn root_reaped_reclaim_fenced_against_concurrent_recreation() {
         RespValue::Null
     );
 
-    // Next reclaim sees live M at gen 2 and cleans up only the gen-1 orphan.
+    // Next reclaim sees live R at gen 2 and cleans up only the gen-1 orphan.
     assert_eq!(
         engine.reclaim_retired_rows(&ks, b"h_reaped", 100).unwrap(),
         1
     );
-    assert_eq!(table.rows_for_pk(&pk).len(), 2);
+    assert_eq!(table.rows_for_pk(&pk).len(), 3);
 }
 
 /// Multi-chunk fenced reclamation (> 99 sub-rows) atomically deletes all retired sub-rows
@@ -242,7 +242,7 @@ fn multi_chunk_fenced_reclaim_leaves_zero_orphans() {
             RespValue::integer(1)
         );
     }
-    assert_eq!(table.rows_for_pk(&pk).len(), 121);
+    assert_eq!(table.rows_for_pk(&pk).len(), 122);
 
     assert_eq!(
         exec(&engine, &mut sess, &["DEL", "big_hash"]),
@@ -250,15 +250,15 @@ fn multi_chunk_fenced_reclaim_leaves_zero_orphans() {
     );
     assert_eq!(
         table.rows_for_pk(&pk).len(),
-        0,
-        "all 120 retired sub-rows and tombstone M must be reclaimed with zero orphans"
+        1,
+        "all 120 retired sub-rows and tombstone R must be reclaimed with zero orphans"
     );
 }
 
 /// Two-session ABA regression spanning tombstone removal and same-type recreation without TTL:
 /// Session 1 reads a live hash (`v=1, r=1, t=H, exp_ms=None`) and pauses before its conditional
-/// write. Session 2 deletes the hash (tombstone + cleanup removes `M`, leaving 0 rows) and
-/// recreates a hash without TTL (restarting `v=1, r=1, t=H, exp_ms=None`, but with a fresh
+/// write. Session 2 deletes the hash (tombstone + cleanup removes `R`, preserving `M`) and
+/// recreates a hash without TTL (advancing to `v=2, r=1, t=H, exp_ms=None`, but with a fresh
 /// lifetime identifier `inc`). Session 1's stale mutation must fail the CAS fence, retry against
 /// the recreated hash, and never publish metadata computed from the old hash's fields.
 #[test]
@@ -296,8 +296,8 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
             RespValue::integer(1)
         );
         assert!(
-            table_cb.rows_for_pk(&pk1_cb).is_empty(),
-            "DEL cleanup must remove tombstone M so recreation restarts v=1, r=1"
+            table_cb.rows_for_pk(&pk1_cb).len() == 1,
+            "DEL cleanup must remove root R so recreation advances to v=2, r=1"
         );
         assert_eq!(
             exec(
@@ -334,7 +334,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
     )
     .unwrap();
     assert_eq!(old_meta.version, 1);
-    assert_eq!(new_meta.version, 1);
+    assert_eq!(new_meta.version, 2);
     assert_eq!(
         new_meta.len, 2,
         "recreated hash metadata len must reflect both fields rather than stale len=1"
@@ -344,7 +344,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
         "recreated key lifetime must allocate a distinct incarnation identifier"
     );
 
-    // Case 2: Stale `HDEL` of the sole field in lifetime 1 (planning to tombstone `M`) must not
+    // Case 2: Stale `HDEL` of the sole field in lifetime 1 (planning to tombstone `R`) must not
     // pass the fence and tombstone Session 2's recreated hash.
     let pk2 = schema::data_pk(&ks, b"h_aba_del").unwrap();
     assert_eq!(
@@ -366,7 +366,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
             exec(&engine_cb2, &mut sess2, &["DEL", "h_aba_del"]),
             RespValue::integer(1)
         );
-        assert!(table_cb2.rows_for_pk(&pk2_cb).is_empty());
+        assert_eq!(table_cb2.rows_for_pk(&pk2_cb).len(), 1);
         assert_eq!(
             exec(
                 &engine_cb2,
@@ -491,6 +491,7 @@ fn reaped_hash_bootstrap_bounds_candidate_reads_before_projection() {
         );
         clock.advance_ms(6000);
         assert!(table.reap_expired_ttl_secs(clock.now_ms() / 1000) >= 1);
+        assert!(table.delete_raw_row(&pk, schema::WATERMARK_SK)); // Pre-cutover fixture
         assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
         let expected = oracle(&table, &pk);
         // Model decode-before-projection using real encoded attribute maps.
@@ -578,4 +579,336 @@ fn inconclusive_or_exhausted_recovery_never_publishes() {
         ));
         assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
     }
+}
+
+fn watermark(table: &InMemoryTablePort, pk: &str) -> u64 {
+    let Some(row) = table.get_raw_row(pk, schema::WATERMARK_SK) else {
+        panic!("missing watermark")
+    };
+    assert!(!row.contains_key(schema::ATTR_TTL_SECS));
+    assert!(schema::parse_meta(row.clone()).is_err());
+    let Ok(Some(high)) = schema::get_u64_attr(&row, "high") else {
+        panic!("invalid watermark")
+    };
+    high
+}
+
+fn put(table: &InMemoryTablePort, item: Item) {
+    assert!(
+        table
+            .put_item(&PutItemReq {
+                table_id: TableId(99),
+                item,
+                condition: None,
+                return_values: ReturnValues::None
+            })
+            .is_ok()
+    );
+}
+
+#[test]
+fn adoption_compares_old_root_and_every_family_and_permanently_blocks_old_writers() {
+    for child in [3, 41] {
+        let (engine, table, _) = make_engine(1000);
+        let mut client = SessionState::new(1, "ns", "cl", false);
+        let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
+        let mut old = Item::from([
+            ("pk".into(), AttributeValue::S(pk.clone())),
+            ("sk".into(), AttributeValue::S("M".into())),
+            ("t".into(), AttributeValue::S("S".into())),
+            ("v".into(), AttributeValue::N("20".into())),
+            ("r".into(), AttributeValue::N("1".into())),
+            ("inc".into(), AttributeValue::S(format!("{:032x}", 17))),
+            ("val".into(), AttributeValue::B(b"legacy".to_vec())),
+        ]);
+        put(&table, old.clone());
+        let observed = schema::parse_meta(old.clone()).unwrap();
+        seed(&table, &pk, schema::list_sk(child, 0));
+        assert_eq!(
+            exec(&engine, &mut client, &["GET", "key"]),
+            RespValue::bulk("legacy")
+        );
+        assert_eq!(
+            exec(&engine, &mut client, &["SET", "key", "next"]),
+            RespValue::ok()
+        );
+        let high = child.max(20) + 1;
+        assert_eq!(watermark(&table, &pk), high);
+        assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            exec(&engine, &mut client, &["DEL", "key"]),
+            RespValue::integer(1)
+        );
+        assert_eq!(table.row_count(), 1);
+        old.insert("v".into(), AttributeValue::N("21".into()));
+        for expected in [None, Some(&observed)] {
+            let err = table
+                .put_item(&PutItemReq {
+                    table_id: TableId(99),
+                    item: old.clone(),
+                    condition: Some(schema::meta_cas_condition(expected)),
+                    return_values: ReturnValues::None,
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), model::ErrorKind::Conflict);
+        }
+        assert_eq!(watermark(&table, &pk), high);
+    }
+}
+
+#[test]
+fn expired_binary_key_replans_after_promotion_and_complete_cleanup() {
+    use bytes::Bytes;
+    let (primary, table, clock) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let key = Bytes::from([0, 255, b':', b'M'].repeat(schema::MAX_KEY_BYTES / 4));
+    let pk = schema::data_pk(&client.keyspace(), &key).unwrap();
+    let write = ["HSET".into(), key.clone(), "old".into(), "secret".into()];
+    // Replay committed actions into an independent four-shard TablePort fixture.
+    let follower = Arc::new(InMemoryTablePort::new());
+    *follower.on_prepare.lock() = Some(Box::new(|_, shard| {
+        assert!(shard < 4);
+        Ok(())
+    }));
+    for cmd in [&write[..], &["PEXPIRE".into(), key.clone(), "1000".into()]] {
+        table.lose_commit_reply.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            primary.execute(&mut client, cmd),
+            RespValue::SimpleError(_)
+        ));
+        let committed = table.ambiguous_request.lock().take().unwrap();
+        follower.transact_write(&committed).unwrap();
+    }
+    assert_eq!(table.rows_for_pk(&pk), follower.rows_for_pk(&pk));
+    drop(primary);
+    drop(table);
+    clock.advance_ms(2000);
+    assert_eq!(follower.reap_expired_ttl_secs(3), 2);
+    let promoted = KvEngine::new(TableId(99), follower.clone(), clock.clone(), None);
+    let winner = KvEngine::new(TableId(99), follower.clone(), clock.clone(), None);
+    let mut peer = client.clone();
+    let other = key.clone();
+    let rows = follower.clone();
+    let partition = pk.clone();
+    follower.set_before_write_hook(Box::new(move || {
+        assert_eq!(
+            winner.execute(&mut peer, &["RPUSH".into(), other.clone(), "x".into()]),
+            RespValue::integer(1)
+        );
+        assert_eq!(
+            winner.execute(&mut peer, &["DEL".into(), other]),
+            RespValue::integer(1)
+        );
+        assert_eq!(rows.row_count(), 1);
+        assert_eq!(watermark(&rows, &partition), 2);
+    }));
+    assert_eq!(
+        promoted.execute(
+            &mut client,
+            &["HSET".into(), key.clone(), "new".into(), "ok".into()]
+        ),
+        RespValue::integer(1)
+    );
+    assert_eq!(watermark(&follower, &pk), 3);
+    assert_eq!(follower.query_calls.load(Ordering::SeqCst), 1); // DEL cleanup alone
+    drop(promoted);
+    let reopened = KvEngine::new(TableId(99), follower.clone(), clock, None);
+    assert_eq!(
+        reopened.execute(&mut client, &["HGET".into(), key.clone(), "old".into()]),
+        RespValue::Null
+    );
+    assert_eq!(
+        reopened.execute(&mut client, &["HGET".into(), key, "new".into()]),
+        RespValue::bulk("ok")
+    );
+    assert_eq!(follower.row_count(), 4);
+}
+
+#[test]
+fn full_publications_reject_one_extra_action_and_replayed_commits() {
+    use contracts::table::MAX_TRANSACT_WRITE_ITEMS as LIMIT;
+    for cmd in ["HSET", "SADD", "ZADD", "LPUSH", "RPUSH"] {
+        let (engine, table, clock) = make_engine(1000);
+        let mut client = SessionState::new(1, "ns", "cl", false);
+        let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
+        let mut args = vec![cmd.to_string(), "key".to_string()];
+        let mut add = |name: String| {
+            if cmd == "ZADD" {
+                args.push("1".into());
+            }
+            args.push(name);
+            if cmd == "HSET" {
+                args.push("value".into());
+            }
+        };
+        if cmd == "ZADD" {
+            // 47 distinct parents and 50 score entries. The last sibling adds only a score.
+            for i in 0..47 {
+                add(format!("m{i}."));
+            }
+            for suffix in ["a", "b", "c", "d"] {
+                add(format!("m0{suffix}"));
+            }
+        } else {
+            for i in 0..LIMIT - 2 {
+                add(format!("m{i}"));
+            }
+        }
+        let mut request: Vec<_> = args.iter().map(String::as_str).collect();
+        assert!(matches!(
+            exec(&engine, &mut client, &request),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.row_count(), 0);
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 0);
+        request.truncate(request.len() - 1 - usize::from(matches!(cmd, "HSET" | "ZADD")));
+        table.lose_commit_reply.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            exec(&engine, &mut client, &request),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 1);
+        let committed = table.ambiguous_request.lock().take().unwrap();
+        assert_eq!(committed.items.len(), LIMIT);
+        let before = table.rows_for_pk(&pk);
+        assert_eq!(table.row_count(), LIMIT);
+        drop(engine);
+        let reopened = KvEngine::new(TableId(99), table.clone(), clock, None);
+        assert_eq!(
+            table.transact_write(&committed).unwrap_err().kind(),
+            model::ErrorKind::Conflict
+        );
+        assert_eq!(table.rows_for_pk(&pk), before);
+        assert_eq!(watermark(&table, &pk), 1);
+        assert_eq!(
+            exec(&reopened, &mut client, &["DEL", "key"]),
+            RespValue::integer(1)
+        );
+        assert_eq!(table.row_count(), 1);
+        assert!(table.transact_write(&committed).is_err());
+        assert_eq!(watermark(&table, &pk), 1);
+        assert_eq!(table.row_count(), 1);
+    }
+}
+
+#[test]
+fn allocation_reads_are_constant_and_unrelated_keys_do_not_conflict() {
+    use std::sync::atomic::AtomicUsize;
+    let (engine, table, _) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let pk = schema::data_pk(&client.keyspace(), b"g").unwrap();
+    for i in 1..=256 {
+        seed(&table, &pk, schema::list_sk(i, 0));
+    }
+    assert_eq!(
+        exec(&engine, &mut client, &["SET", "g", "first"]),
+        RespValue::ok()
+    );
+    assert_eq!(watermark(&table, &pk), 257);
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    *table.read_observer.lock() = Some(Box::new(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    for n in 258..=265 {
+        assert_eq!(
+            exec(&engine, &mut client, &["SET", "g", "next"]),
+            RespValue::ok()
+        );
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
+        assert_eq!(watermark(&table, &pk), n);
+    }
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+    *table.read_observer.lock() = None;
+    let mut peer = client.clone();
+    let writer = engine.clone();
+    let attempts = table.transact_write_calls.load(Ordering::SeqCst);
+    table.set_before_write_hook(Box::new(move || {
+        assert_eq!(
+            exec(&writer, &mut peer, &["INCR", "g:other"]),
+            RespValue::integer(1)
+        );
+    }));
+    assert_eq!(
+        exec(&engine, &mut client, &["SET", "g", "last"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        table.transact_write_calls.load(Ordering::SeqCst),
+        attempts + 2
+    );
+    assert_eq!(watermark(&table, &pk), 266);
+    assert_eq!(
+        watermark(
+            &table,
+            &schema::data_pk(&client.keyspace(), b"g:other").unwrap()
+        ),
+        1
+    );
+}
+
+#[test]
+fn mset_checks_all_marks_before_publishing_and_replans_the_whole_batch() {
+    use kvstore::engine::string::MAX_MSET_KEYS;
+    let (engine, table, _) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let mut args = vec!["MSET".to_string()];
+    for i in 0..=MAX_MSET_KEYS {
+        args.extend([format!("k{i}"), "ok".into()]);
+    }
+    let mut request: Vec<_> = args.iter().map(String::as_str).collect();
+    assert!(matches!(
+        exec(&engine, &mut client, &request),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 0);
+    request.truncate(request.len() - 2);
+    let writer = engine.clone();
+    let mut peer = client.clone();
+    table.set_before_write_hook(Box::new(move || {
+        assert_eq!(
+            exec(&writer, &mut peer, &["HINCRBY", "k0", "field", "1"]),
+            RespValue::integer(1)
+        );
+        assert_eq!(
+            exec(&writer, &mut peer, &["DEL", "k0"]),
+            RespValue::integer(1)
+        );
+    }));
+    assert_eq!(exec(&engine, &mut client, &request), RespValue::ok());
+    assert_eq!(table.row_count(), 3 * MAX_MSET_KEYS);
+    for i in 0..MAX_MSET_KEYS {
+        let pk = schema::data_pk(&client.keyspace(), format!("k{i}").as_bytes()).unwrap();
+        assert_eq!(watermark(&table, &pk), 1 + u64::from(i == 0));
+    }
+    let calls = table.query_calls.load(Ordering::SeqCst);
+    assert_eq!(exec(&engine, &mut client, &request), RespValue::ok());
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), calls);
+}
+
+#[test]
+fn cleanup_before_first_publication_keeps_the_orphan_high_water_mark() {
+    let (engine, table, clock) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let pk = schema::data_pk(&client.keyspace(), b"retired").unwrap();
+    seed(&table, &pk, schema::list_sk(85, 0));
+    assert_eq!(
+        engine
+            .reclaim_retired_rows(&client.keyspace(), b"retired", 10)
+            .unwrap(),
+        1
+    );
+    assert_eq!(table.row_count(), 1);
+    assert_eq!(watermark(&table, &pk), 85);
+    drop(engine);
+    let reopened = KvEngine::new(TableId(99), table.clone(), clock, None);
+    let calls = table.query_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        exec(&reopened, &mut client, &["INCR", "retired"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(watermark(&table, &pk), 86);
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), calls);
 }
