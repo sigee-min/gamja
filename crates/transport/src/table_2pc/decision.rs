@@ -8,6 +8,7 @@ pub(crate) fn unknown(_: Error) -> Error {
 }
 
 pub struct DecisionStore<'a> {
+    pub clock: &'a dyn model::time::Clock,
     pub table: &'a dyn TablePort,
     pub directory: &'a dyn PartitionDirectoryPort,
     pub ensure: &'a dyn PlatformTableEnsurePort,
@@ -54,38 +55,21 @@ impl DecisionStore<'_> {
                 .get(*id)?
                 .map_or(DecisionReply::Absent, DecisionReply::Record)),
             DecisionRequest::Reserve(r) => {
-                let record = DecisionRecord {
-                    reservation: r.clone(),
-                    revision: 1,
-                    decision: None,
-                    acknowledged: Vec::new(),
-                };
-                if rows.put(&record, None)? {
+                let record = DecisionRecord::reserved(r.clone(), self.clock.now_ms());
+                if r.attempt == 1 && rows.put(&record, None)? {
                     return Ok(DecisionReply::Record(record));
                 }
                 let existing = rows.required(r.id)?;
-                // A settled abort is the only safe point to start a new attempt.
-                // CAS the entire previous row. Old action IDs cannot vote or settle again.
-                if existing.decision == Some(Outcome::Abort)
-                    && existing.settled()
-                    && existing.reservation.digest == r.digest
-                    && existing.reservation.attempt.checked_add(1) == Some(r.attempt)
-                    && r.participants.iter().all(|p| {
-                        existing
-                            .reservation
-                            .participants
-                            .iter()
-                            .all(|old| p.action != old.action)
-                    })
-                    && rows.put(&record, Some(existing.encode()?))?
-                {
-                    return Ok(DecisionReply::Record(record));
+                // Only the authority clock permits rollover. CAS the complete settled
+                // generation so concurrent coordinators converge on the same successor.
+                let now = self.clock.now_ms();
+                if existing.can_advance(r, now) {
+                    if rows.put(&record, Some(existing.encode()?))? {
+                        return Ok(DecisionReply::Record(record));
+                    }
+                    return Ok(rows.required(r.id)?.reserve_reply(r, self.clock.now_ms()));
                 }
-                if existing.reservation == *r {
-                    Ok(DecisionReply::Record(existing))
-                } else {
-                    Ok(DecisionReply::Rejected)
-                }
+                Ok(existing.reserve_reply(r, now))
             }
             DecisionRequest::Decide {
                 reservation,
@@ -126,12 +110,10 @@ impl DecisionStore<'_> {
                     if &record.reservation != reservation || record.decision != Some(*outcome) {
                         return Ok(DecisionReply::Rejected);
                     }
-                    let Err(index) = record.acknowledged.binary_search(participant) else {
-                        return Ok(DecisionReply::Record(record));
-                    };
                     let expected = record.encode()?;
-                    record.acknowledged.insert(index, *participant);
-                    record.revision += 1;
+                    if !record.record_ack(*participant, self.clock.now_ms())? {
+                        return Ok(DecisionReply::Record(record));
+                    }
                     if rows.put(&record, Some(expected))? {
                         return Ok(DecisionReply::Record(record));
                     }

@@ -1,4 +1,4 @@
-//! Resolve outside shard guards. The authority can share a store and write shard
+//! Resolve mutations outside shard guards. The authority can share a store and write shard
 //! with this participant. Terminal decisions are immutable for each action ID.
 use super::*;
 use contracts::table::decision::*;
@@ -86,6 +86,20 @@ impl TableEngine {
                 return prepared_response(self.settle(&rec)?);
             }
         }
+        self.check_admission(req)
+    }
+
+    // Lookup is a consistent point read. It never provisions or mutates the
+    // authority, even when the decision table shares this write shard.
+    pub(super) fn check_admission(
+        &self,
+        req: &PrepareTransactReq,
+    ) -> Result<Option<PrepareTransactResp>> {
+        let p = Participant {
+            table: req.action.table_id(),
+            partition: req.partition_id,
+            action: req.tx_id,
+        };
         let r = self.lookup(req.decision_id, p)?;
         if let Some(outcome) = r.decision {
             return prepared_response(outcome);
@@ -193,8 +207,10 @@ impl TableEngine {
             r = winner;
         }
         let outcome = r.decision.ok_or_else(unavailable)?;
-        self.apply_outcome(rec.decision_id, p, outcome)?;
-        r.acknowledge(port.as_ref(), p)?;
+        if r.acknowledged.binary_search(&p).is_err() {
+            self.apply_outcome(rec.decision_id, p, outcome)?;
+            r.acknowledge(port.as_ref(), p)?;
+        }
         Ok(outcome)
     }
 }

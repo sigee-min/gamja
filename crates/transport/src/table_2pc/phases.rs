@@ -27,27 +27,51 @@ fn uncertain() -> Tx2pcError {
     Tx2pcError::OutcomeUnknown("2PC decision or delivery could not be confirmed".into())
 }
 
-fn entries(base: TransactId, attempt: u64, resolved: &[ResolvedTxAction]) -> Vec<PreparedEntry> {
-    let root = if attempt == 1 {
-        base
-    } else {
-        TransactId::from_token_and_digest(
-            "retry",
-            model::ChunkId::from_bytes(&[base.0.as_slice(), &attempt.to_be_bytes()].concat()).0,
-        )
-    };
+fn entries(id: DecisionId, attempt: u64, resolved: &[ResolvedTxAction]) -> Vec<PreparedEntry> {
     resolved
         .iter()
         .map(|meta| PreparedEntry {
-            decision_id: DecisionId::table(base),
+            decision_id: id,
             participant: Participant {
                 table: meta.table_id,
                 partition: meta.partition_id,
-                action: root.derive_sub_tx_id(meta.index),
+                action: id.action(attempt, meta.index),
             },
             port: meta.port.clone(),
         })
         .collect()
+}
+
+// A directory refresh may change the participant set. Discover the durable
+// generation, then replay its exact Reserve so the authority checks retention.
+// Only a settled outcome can be reused across routes.
+fn reserve(
+    authority: &dyn DecisionPort,
+    requested: &Reservation,
+) -> Result<(DecisionRecord, bool), Tx2pcError> {
+    let send = |request| authority.decision(&request).map_err(|_| uncertain());
+    let mut expected = requested.clone();
+    let mut reply = send(DecisionRequest::Reserve(expected.clone()))?;
+    if reply == DecisionReply::Rejected && requested.attempt == 1 {
+        let DecisionReply::Record(current) = send(DecisionRequest::Lookup(requested.id))? else {
+            return Err(uncertain());
+        };
+        if current.reservation.id != requested.id || current.reservation.digest != requested.digest
+        {
+            return Err(uncertain());
+        }
+        expected = current.reservation;
+        reply = send(DecisionRequest::Reserve(expected.clone()))?;
+    }
+    match reply {
+        DecisionReply::Record(r) if r.reservation == expected => Ok((r, false)),
+        DecisionReply::Expired(r)
+            if r.reservation == expected && r.settled() && r.decision == Some(Outcome::Commit) =>
+        {
+            Ok((r, true))
+        }
+        _ => Err(uncertain()),
+    }
 }
 
 pub(super) fn coordinate(
@@ -59,8 +83,9 @@ pub(super) fn coordinate(
 ) -> Result<(), Tx2pcError> {
     let id = DecisionId::table(base);
     let mut attempt = 1;
+    let mut advanced = false;
     let (jobs, mut record) = loop {
-        let jobs = entries(base, attempt, resolved);
+        let jobs = entries(id, attempt, resolved);
         let mut participants: Vec<_> = jobs.iter().map(|j| j.participant).collect();
         participants.sort_unstable();
         let reservation = Reservation {
@@ -69,41 +94,26 @@ pub(super) fn coordinate(
             attempt,
             participants,
         };
-        let reply = authority
-            .decision(&DecisionRequest::Reserve(reservation.clone()))
-            .map_err(|_| uncertain())?;
-        let existing = match reply {
-            DecisionReply::Record(r) => r,
-            DecisionReply::Rejected if attempt == 1 => {
-                let DecisionReply::Record(r) = authority
-                    .decision(&DecisionRequest::Lookup(id))
-                    .map_err(|_| uncertain())?
-                else {
-                    return Err(uncertain());
-                };
-                r
+        let (existing, expired) = reserve(authority, &reservation)?;
+        if existing.settled() {
+            if existing.decision == Some(Outcome::Commit) && !expired {
+                return Ok(());
             }
-            _ => return Err(uncertain()),
-        };
-        if existing.reservation.id != id || existing.reservation.digest != digest {
-            return Err(uncertain());
-        }
-        if existing.settled() && existing.decision == Some(Outcome::Commit) {
-            return Ok(());
-        }
-        if attempt == 1 && existing.settled() && existing.decision == Some(Outcome::Abort) {
-            attempt = existing
-                .reservation
-                .attempt
-                .checked_add(1)
-                .ok_or_else(uncertain)?;
-            continue;
+            if !advanced {
+                attempt = existing
+                    .reservation
+                    .attempt
+                    .checked_add(1)
+                    .ok_or_else(uncertain)?;
+                advanced = true;
+                continue;
+            }
         }
         if attempt == 1 && existing.reservation.attempt > 1 {
             attempt = existing.reservation.attempt;
             continue;
         }
-        if existing.reservation != reservation {
+        if existing.reservation != reservation || expired {
             return Err(uncertain());
         }
         break (jobs, existing);

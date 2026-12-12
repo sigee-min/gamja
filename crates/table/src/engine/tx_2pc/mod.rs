@@ -245,6 +245,13 @@ impl TableEngine {
                 return Err(TableConflict::TxIdPreparedWithDifferentAction.into());
             }
 
+            // GC and phase two serialize on this shard. Once we see an
+            // undecided action here, no delivery can acknowledge it until
+            // this write publishes. A reclaimed marker alone proves nothing.
+            if let Some(resp) = self.check_admission(req)? {
+                return Ok(resp);
+            }
+
             let schema = self.get_table_schema_for_write(tx, table_id)?;
             let key = extract_action_key(&req.action, &schema)?;
             enforce_split_range_tx(tx, table_id, &key.pk)?;

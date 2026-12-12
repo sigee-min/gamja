@@ -14,11 +14,10 @@ use contracts::table::decision::*;
 use contracts::table::{PartitionId, TableId, TransactId};
 use model::{Error, Result};
 
-/// DynamoDB `ClientRequestToken` idempotency window (10 minutes).
-pub const TX_TOKEN_TTL_MS: u64 = 600_000;
+pub use contracts::table::decision::TX_TOKEN_TTL_MS;
 
 /// Retention window for `2pc_done/` commit/abort decision markers (10 minutes, matching `TX_TOKEN_TTL_MS`).
-pub const TX_DONE_TTL_MS: u64 = 600_000;
+pub const TX_DONE_TTL_MS: u64 = TX_TOKEN_TTL_MS;
 
 const DONE_MARKER_BYTES: usize = 9;
 const TOKEN_RECORD_BYTES: usize = 40;

@@ -1056,6 +1056,7 @@ mod secondary_keys {
             // The first shard hosts the shared decision table for this fixture.
             let engine = &self.0[0].engine;
             transport::table_2pc::decision::DecisionStore {
+                clock: &model::time::SystemClock,
                 table: engine,
                 directory: engine,
                 ensure: engine,
@@ -1406,4 +1407,138 @@ mod secondary_keys {
         }
         Ok(())
     }
+}
+
+#[test]
+fn paused_duplicate_cannot_reinstall_after_marker_gc_or_attempt_change() -> Result<()> {
+    use contracts::table::decision::*;
+    use std::sync::{Barrier, atomic::AtomicBool};
+
+    struct PausedLookup {
+        rows: TestDecisions,
+        pause: AtomicBool,
+        gate: Barrier,
+    }
+    impl DecisionPort for PausedLookup {
+        fn decision(&self, req: &DecisionRequest) -> Result<DecisionReply> {
+            let reply = self.rows.decision(req)?;
+            if matches!(req, DecisionRequest::Lookup(_)) && self.pause.swap(false, Ordering::SeqCst)
+            {
+                self.gate.wait();
+                self.gate.wait();
+            }
+            Ok(reply)
+        }
+    }
+    let cluster = crate::test_support::K4TableCluster::new("prepare-gc")?;
+    for (i, base) in cluster.primary_engines.iter().enumerate() {
+        let abort = i % 2 == 1;
+        let table = TableId(85);
+        let partition = PartitionId(i as u64 + 1);
+        let id = DecisionId::table(TransactId([i as u8 + 1; 16]));
+        let clock = Arc::new(AtomicU64::new(1000));
+        let read = clock.clone();
+        let engine = base
+            .clone()
+            .with_clock(Arc::new(move || read.load(Ordering::SeqCst)));
+        engine.create_table(&simple_schema(table, "paused", "pk", false))?;
+        let authority = Arc::new(PausedLookup {
+            rows: TestDecisions::default(),
+            pause: AtomicBool::new(false),
+            gate: Barrier::new(2),
+        });
+        engine.attach_decisions(authority.clone())?;
+        let prepare = |attempt| -> Result<_> {
+            let action = id.action(attempt, 0);
+            let reservation = Reservation {
+                id,
+                digest: [7; 32],
+                attempt,
+                participants: vec![Participant {
+                    table,
+                    partition,
+                    action,
+                }],
+            };
+            assert!(matches!(
+                authority.decision(&DecisionRequest::Reserve(reservation))?,
+                DecisionReply::Record(_)
+            ));
+            let req = PrepareTransactReq {
+                decision_id: id,
+                tx_id: action,
+                partition_id: partition,
+                action: TransactWriteAction::Update {
+                    table_id: table,
+                    key: tkey("k", None),
+                    condition: None,
+                    update: UpdateExpr {
+                        expression: "ADD n :one".into(),
+                        expr_attr_names: Default::default(),
+                        expr_attr_values: [(":one".into(), AttributeValue::N("1".into()))].into(),
+                    },
+                },
+            };
+            engine.prepare_transact_item(&req)?;
+            Ok(req)
+        };
+        let original = prepare(1)?;
+        authority.pause.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| -> Result<()> {
+            let pending = scope.spawn(|| engine.prepare_transact_item(&original));
+            authority.gate.wait();
+            let finish = |req: &PrepareTransactReq, outcome| -> Result<()> {
+                authority.rows.finish(id.transaction, outcome);
+                match outcome {
+                    Outcome::Commit => engine.commit_transact(&CommitTransactReq {
+                        decision_id: id,
+                        tx_id: req.tx_id,
+                        table_id: table,
+                        partition_id: partition,
+                    })?,
+                    Outcome::Abort => engine.abort_transact(&AbortTransactReq {
+                        decision_id: id,
+                        tx_id: req.tx_id,
+                        table_id: table,
+                        partition_id: partition,
+                    })?,
+                }
+                clock.fetch_add(TX_DONE_TTL_MS, Ordering::SeqCst);
+                assert_eq!(engine.sweep_expired_2pc_state_once(8)?, 1);
+                Ok(())
+            };
+            let result = (|| -> Result<()> {
+                if abort {
+                    finish(&original, Outcome::Abort)?;
+                    finish(&prepare(2)?, Outcome::Commit)?;
+                } else {
+                    finish(&original, Outcome::Commit)?;
+                }
+                Ok(())
+            })();
+            authority.gate.wait();
+            result?;
+            let late = pending.join().unwrap();
+            if abort {
+                assert!(late.is_err());
+            } else {
+                assert!(late?.prepared);
+            }
+            Ok(())
+        })?;
+        clock.fetch_add(TX_DONE_TTL_MS, Ordering::SeqCst);
+        assert_eq!(engine.sweep_expired_2pc_state_once(8)?, 0);
+        for replica in [&engine, &cluster.follower_engines[i]] {
+            assert_eq!(
+                get(replica, table, tkey("k", None), true)?
+                    .unwrap()
+                    .get("n"),
+                Some(&AttributeValue::N("1".into()))
+            );
+            for prefix in [b"2pc/".as_slice(), b"2pc_lock/", b"2pc_gc/", b"2pc_done/"] {
+                assert_eq!(count_global_prefix(replica, prefix)?, 0);
+            }
+        }
+    }
+    Ok(())
 }

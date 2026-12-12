@@ -48,6 +48,7 @@ pub(super) struct MicroStoreTx2pcResolver<'a>(pub(super) &'a MicroStoreTableRout
 impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
         transport::table_2pc::decision::DecisionStore {
+            clock: self.0.decision_clock.as_ref(),
             table: self.0,
             directory: self.0,
             ensure: self.0,
@@ -213,7 +214,7 @@ impl MicroStoreTableRouter {
     }
 
     /// Continue even across empty buckets and revisit failed deliveries on the
-    /// next pass. An undecided attempt needs an expired participant to fence it.
+    /// next pass. A reservation can expire before any participant prepares.
     pub(super) fn recover_decisions(&self, cursor: &mut DecisionCursor) -> Result<usize> {
         let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
         match self.get_table_schema_by_name(&name) {
@@ -233,7 +234,24 @@ impl MicroStoreTableRouter {
         };
         *cursor = next.unwrap_or_default();
         let mut count = 0;
-        for r in records {
+        for mut r in records {
+            if r.decision.is_none() && self.decision_clock.now_ms() >= r.deadline_ms {
+                // Publish the abort before delivering anything. A concurrent
+                // commit or generation change defeats this exact reservation CAS.
+                let reply = authority.decision(&DecisionRequest::Decide {
+                    reservation: r.reservation.clone(),
+                    revision: r.revision,
+                    outcome: Outcome::Abort,
+                    votes: Vec::new(),
+                })?;
+                let DecisionReply::Record(winner) = reply else {
+                    continue;
+                };
+                if winner.reservation != r.reservation {
+                    continue;
+                }
+                r = winner;
+            }
             let Some(outcome) = r.decision else { continue };
             for p in &r.reservation.participants {
                 if r.acknowledged.binary_search(p).is_ok() {

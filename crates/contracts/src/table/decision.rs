@@ -3,6 +3,11 @@ use super::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// ClientRequestToken replay protection begins when the last participant settles.
+pub const TX_TOKEN_TTL_MS: u64 = 600_000;
+/// Bound orphaned reservations even when no participant installed a lock.
+pub const RESERVATION_TTL_MS: u64 = 300_000;
+
 pub const MAX_DECISION_PAGE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +23,20 @@ impl DecisionId {
             scope: model::ChunkId::from_bytes(b"gamja/table/2pc/v1").0,
             transaction,
         }
+    }
+
+    /// Attempts have disjoint action namespaces, including after token reuse.
+    pub fn action(self, attempt: u64, index: usize) -> TransactId {
+        let base = self.transaction;
+        let root = if attempt == 1 {
+            base
+        } else {
+            TransactId::from_token_and_digest(
+                "retry",
+                model::ChunkId::from_bytes(&[base.0.as_slice(), &attempt.to_be_bytes()].concat()).0,
+            )
+        };
+        root.derive_sub_tx_id(index)
     }
 
     pub fn key(self) -> Vec<u8> {
@@ -48,12 +67,26 @@ pub struct Reservation {
 impl Reservation {
     pub fn validate(&self) -> Result<()> {
         self.id.transaction.validate()?;
-        if !(1..=MAX_TRANSACT_WRITE_ITEMS).contains(&self.participants.len())
+        if self.attempt == 0
+            || !(1..=MAX_TRANSACT_WRITE_ITEMS).contains(&self.participants.len())
             || !self.participants.windows(2).all(|p| p[0] < p[1])
         {
             return Err(Error::InvalidArgument(
                 "invalid decision participants".into(),
             ));
+        }
+        if self.attempt > 1 {
+            let mut expected: Vec<_> = (0..self.participants.len())
+                .map(|i| self.id.action(self.attempt, i))
+                .collect();
+            let mut actual: Vec<_> = self.participants.iter().map(|p| p.action).collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            if actual != expected {
+                return Err(Error::InvalidArgument(
+                    "invalid retry action identities".into(),
+                ));
+            }
         }
         for p in &self.participants {
             p.table.validate()?;
@@ -73,12 +106,78 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionRecord {
     pub reservation: Reservation,
+    /// Authority time. Reservation deadline while undecided, replay deadline
+    /// after final commit acknowledgment. Ignored during delivery and on abort.
+    pub deadline_ms: u64,
     pub revision: u64,
     pub decision: Option<Outcome>,
     pub acknowledged: Vec<Participant>,
 }
 
 impl DecisionRecord {
+    pub fn reserved(reservation: Reservation, now_ms: u64) -> Self {
+        Self {
+            reservation,
+            deadline_ms: now_ms.saturating_add(RESERVATION_TTL_MS),
+            revision: 1,
+            decision: None,
+            acknowledged: Vec::new(),
+        }
+    }
+
+    fn commit_expired(&self, now_ms: u64) -> bool {
+        self.decision == Some(Outcome::Commit) && self.settled() && now_ms >= self.deadline_ms
+    }
+
+    pub fn can_advance(&self, next: &Reservation, now_ms: u64) -> bool {
+        self.reservation.id == next.id
+            && self.reservation.digest == next.digest
+            && self.reservation.attempt.checked_add(1) == Some(next.attempt)
+            && self.settled()
+            && (self.decision == Some(Outcome::Abort) || self.commit_expired(now_ms))
+            && next.participants.iter().all(|p| {
+                self.reservation
+                    .participants
+                    .iter()
+                    .all(|old| p.action != old.action)
+            })
+    }
+
+    pub fn reserve_reply(self, requested: &Reservation, now_ms: u64) -> DecisionReply {
+        if self.reservation != *requested {
+            DecisionReply::Rejected
+        } else if self.commit_expired(now_ms) {
+            DecisionReply::Expired(self)
+        } else {
+            DecisionReply::Record(self)
+        }
+    }
+
+    /// Stage the final acknowledgment and replay deadline in the same CAS.
+    pub fn record_ack(&mut self, participant: Participant, now_ms: u64) -> Result<bool> {
+        if self.decision.is_none()
+            || self
+                .reservation
+                .participants
+                .binary_search(&participant)
+                .is_err()
+        {
+            return Err(Error::invalid_input(
+                "participant",
+                "invalid decision acknowledgment",
+            ));
+        }
+        let Err(index) = self.acknowledged.binary_search(&participant) else {
+            return Ok(false);
+        };
+        self.acknowledged.insert(index, participant);
+        self.revision += 1;
+        if self.settled() && self.decision == Some(Outcome::Commit) {
+            self.deadline_ms = now_ms.saturating_add(TX_TOKEN_TTL_MS);
+        }
+        Ok(true)
+    }
+
     pub fn acknowledge(&self, port: &dyn DecisionPort, participant: Participant) -> Result<()> {
         let outcome = self
             .decision
@@ -116,7 +215,7 @@ pub struct DecisionCursor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionRequest {
     /// Must succeed before prepare. Identical reservations replay the existing state.
-    /// A fresh set of action IDs may advance a fully acknowledged abort by one attempt.
+    /// A fresh set of action IDs may advance a settled abort or expired settled commit.
     Reserve(Reservation),
     Lookup(DecisionId),
     /// Commit requires exactly the canonical participant votes. Abort carries none.
@@ -175,6 +274,8 @@ impl DecisionRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionReply {
     Record(DecisionRecord),
+    /// Exact Reserve replay after commit retention. Advancing still requires CAS.
+    Expired(DecisionRecord),
     Absent,
     /// Definite identity, vote, outcome or revision mismatch.
     Rejected,
@@ -206,29 +307,24 @@ impl DecisionPort for TestDecisions {
             DecisionRequest::Unresolved { .. } => panic!("unexpected test scan"),
         };
         let row = rows.iter_mut().find(|r| r.reservation.id == id);
-        let fresh = |r: &Reservation| DecisionRecord {
-            reservation: r.clone(),
-            revision: 1,
-            decision: None,
-            acknowledged: vec![],
-        };
+        let now = model::time::now_ms();
         let Some(row) = row else {
-            if let DecisionRequest::Reserve(r) = request {
-                rows.push(fresh(r));
-                return Ok(DecisionReply::Record(fresh(r)));
+            if let DecisionRequest::Reserve(r) = request
+                && r.attempt == 1
+            {
+                let fresh = DecisionRecord::reserved(r.clone(), now);
+                rows.push(fresh.clone());
+                return Ok(DecisionReply::Record(fresh));
             }
             return Ok(DecisionReply::Absent);
         };
         match request {
             DecisionRequest::Lookup(_) => (),
-            DecisionRequest::Reserve(r) if *r == row.reservation => (),
-            DecisionRequest::Reserve(r)
-                if row.settled()
-                    && row.decision == Some(Outcome::Abort)
-                    && row.reservation.attempt + 1 == r.attempt
-                    && row.reservation.digest == r.digest =>
-            {
-                *row = fresh(r)
+            DecisionRequest::Reserve(r) => {
+                if row.can_advance(r, now) {
+                    *row = DecisionRecord::reserved(r.clone(), now);
+                }
+                return Ok(row.clone().reserve_reply(r, now));
             }
             DecisionRequest::Decide {
                 reservation,
@@ -247,10 +343,7 @@ impl DecisionPort for TestDecisions {
                 outcome,
                 participant,
             } if *reservation == row.reservation && row.decision == Some(*outcome) => {
-                if let Err(i) = row.acknowledged.binary_search(participant) {
-                    row.acknowledged.insert(i, *participant);
-                    row.revision += 1;
-                }
+                row.record_ack(*participant, now)?;
             }
             _ => return Ok(DecisionReply::Rejected),
         }

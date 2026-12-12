@@ -519,6 +519,7 @@ pub(super) fn exec_rpc_request(
                 return Err(Error::Unauthorized);
             }
             let store = crate::table_2pc::decision::DecisionStore {
+                clock: &model::time::SystemClock,
                 table: services.table.as_ref(),
                 directory: require_directory(services)?,
                 ensure: super::require_platform_ensure(services)?,

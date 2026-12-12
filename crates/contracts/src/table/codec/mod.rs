@@ -75,7 +75,8 @@ enum FrameKind {
     EnsurePlatformReply = 9,
     TableSchemaV2 = 10,
     TableSchemaV3 = 11,
-    Decision = 12,
+    // Tag 12 lacked the durable authority deadline. Reject it on read.
+    Decision = 13,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

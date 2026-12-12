@@ -645,3 +645,5 @@ fn expire(tables: &MicroStoreTableRouter, r: &Reservation, index: usize) -> Resu
         .clone()
         .with_clock(Arc::new(|| u64::MAX - 1_000_000)))
 }
+
+mod expiry;
