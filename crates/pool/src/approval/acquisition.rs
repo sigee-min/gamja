@@ -137,7 +137,10 @@ fn conflict() -> Error {
 }
 
 impl Runtime {
-    fn fence_acquisition(&self, term: AuthorityTerm) -> Result<&SlabFabric> {
+    fn fence_acquisition(&self, term: AuthorityTerm, id: Acquisition) -> Result<&SlabFabric> {
+        if id.owner_shard() != self.shard_id() {
+            return Err(conflict());
+        }
         self.require_writable()?;
         let quorum = self.quorum().ok_or_else(conflict)?;
         if term != quorum.term() || quorum.quorum_size() < 2 {
@@ -156,7 +159,7 @@ impl Runtime {
 
     /// An absent receipt never authorizes reclaim or publication.
     pub fn acquisition_state(&self, term: AuthorityTerm, id: Acquisition) -> Result<Option<State>> {
-        let fabric = self.fence_acquisition(term)?;
+        let fabric = self.fence_acquisition(term, id)?;
         let k = key(id);
         let Some(Receipt(bound, state)) = load(&self.pool().store, &k)? else {
             if fabric.acquisition_marker(&id.token()).is_some() {
@@ -179,7 +182,7 @@ impl Runtime {
         to: State,
         ops: &[Op<'_>],
     ) -> Result<State> {
-        self.fence_acquisition(term)?;
+        self.fence_acquisition(term, id)?;
         let k = key(id);
         let before = from.map(|s| Receipt(id, s).encode()).transpose()?;
         let after = Receipt(id, to).encode()?;
@@ -215,7 +218,7 @@ impl Runtime {
         if ContentId::from_bytes(raw) != id.content {
             return Err(conflict());
         }
-        let fabric = self.fence_acquisition(term)?;
+        let fabric = self.fence_acquisition(term, id)?;
         let mut state = self.prepare_acquisition(term, id)?;
         if state == State::Prepared {
             state = fabric.stage_acquisition(raw, |ptr| {

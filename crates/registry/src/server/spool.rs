@@ -328,6 +328,7 @@ impl ActiveStream {
         let object_key = format!("upload-data/{id}/{nonce}");
         let intent_key = format!("intent/{expires:020}/{id}/{nonce}");
         let intent = crate::upload::Intent {
+            claimed: false,
             key: object_key.clone(),
             bytes: 0,
             binding: upload.binding.clone(),

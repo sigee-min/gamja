@@ -60,6 +60,7 @@ fn append_inline(
     let nonce = wire::id()?;
     let object_key = format!("upload-data/{id}/{:08}-{nonce}", value.parts);
     let intent = Intent {
+        claimed: false,
         key: object_key.clone(),
         bytes: byte_len,
         binding: value.binding.clone(),
@@ -83,7 +84,8 @@ fn append_inline(
             if let Some((existing, existing_rev)) =
                 storage::load_upload_kv::<Intent>(state, &intent_key)?
             {
-                if existing.binding != intent.binding
+                if existing.claimed
+                    || existing.binding != intent.binding
                     || existing.key != intent.key
                     || existing.bytes != intent.bytes
                 {

@@ -138,6 +138,13 @@ pub(crate) fn reclaim(
         {
             return storage::delete_manifest_gc(state, entry, rev);
         }
+        // Expiry cannot prove the single Missing PUT has finished. Keep
+        // the evidence until its unique object has actually appeared.
+        match state.objects.head_object(state.config.dataset, &orphan.key) {
+            Ok(_) => (),
+            Err(model::Error::NotFound) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
         orphan.claimed = true;
         rev = storage::put_manifest_gc(state, entry, &storage::encoded(&orphan)?, Some(rev))?;
     }
@@ -162,7 +169,8 @@ mod tests {
 
     #[test]
     fn background_manifest_cleanup_skips_locked_repo_without_blocking_worker() {
-        let state = crate::server::test_state();
+        let mut state = crate::server::test_state();
+        state.objects = std::sync::Arc::new(contracts::test_support::MemObjects::new());
         let entry = format!("manifest-gc/{:020}/orphan-1", 0u64);
         let orphan = Orphan {
             repo: "shared".into(),
@@ -170,6 +178,16 @@ mod tests {
             digest: format!("sha256:{}", "a".repeat(64)),
             key: "r/shared/manifests/orphan".into(),
         };
+        state
+            .objects
+            .put_object_bytes(
+                state.config.dataset,
+                &orphan.key,
+                b"staged",
+                model::ObjectCondition::Missing,
+                &[],
+            )
+            .unwrap();
         storage::put_manifest_gc(&state, &entry, &storage::encoded(&orphan).unwrap(), None)
             .unwrap();
 

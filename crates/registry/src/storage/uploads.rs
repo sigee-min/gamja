@@ -119,6 +119,14 @@ pub(crate) fn bind_reservation(
     ttl_secs: u64,
     rev: ChunkId,
 ) -> Result<ChunkId> {
+    let original = Intent {
+        claimed: false,
+        bytes: 0,
+        ..intent.clone()
+    };
+    if ChunkId::from_bytes(&encoded(&original)?) != rev {
+        return Err(Error::unknown());
+    }
     save_intent(state, key, intent, ttl_secs, rev_cond(rev))
 }
 
@@ -136,7 +144,7 @@ fn save_intent(
     let (upload, upload_rev) =
         load_upload_kv::<Upload>(state, &upload_k)?.ok_or_else(Error::unknown)?;
     upload.binding.owns(&intent.binding, &intent.key)?;
-    if upload.phase != "active" || upload.expires != ttl_secs {
+    if intent.claimed || upload.phase != "active" || upload.expires != ttl_secs {
         return Err(Error::unknown());
     }
     state
@@ -156,6 +164,36 @@ fn save_intent(
         ])
         .map_err(map_table_err)?;
     Ok(rev)
+}
+
+/// Win the reservation revision against registration before touching bytes.
+/// Claimed rows have no TTL and remain retryable across unknown outcomes.
+pub(crate) fn claim_intent(
+    state: &State,
+    key: &str,
+    intent: &Intent,
+    rev: ChunkId,
+) -> Result<ChunkId> {
+    if ChunkId::from_bytes(&encoded(intent)?) != rev {
+        return Err(Error::unknown());
+    }
+    if intent.claimed {
+        return Ok(rev);
+    }
+    let claimed = Intent {
+        claimed: true,
+        ..intent.clone()
+    };
+    let bytes = encoded(&claimed)?;
+    state
+        .tables
+        .transact_upload(vec![TransactWriteAction::Put {
+            table_id: state.tables.uploads().map_err(map_table_err)?,
+            item: upload_item(key, &bytes, None)?,
+            condition: Some(rev_cond(rev)),
+        }])
+        .map_err(map_table_err)?;
+    Ok(ChunkId::from_bytes(&bytes))
 }
 
 pub(crate) fn delete_intent(state: &State, key: &str, rev: ChunkId) -> Result<()> {
@@ -213,6 +251,7 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
     let part = commit.part;
     commit.next.binding.owns(&part.binding, &part.key)?;
     let intent = Intent {
+        claimed: false,
         key: part.key.clone(),
         bytes: part.bytes,
         binding: part.binding.clone(),
@@ -390,62 +429,71 @@ pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &st
     Ok(())
 }
 
-/// `O(log N + K)` composite-key `QueryReq` listing all rows under `record_kind` (and optional
-/// `item_key` prefix). Zero `ScanReq`s.
-pub(crate) fn list_uploads_prefix(
+#[derive(Clone, Copy)]
+pub(crate) enum CleanupQueue {
+    Intent,
+    Gc,
+    Expiry,
+}
+
+/// A deleted boundary is still a valid lower bound. Advance before processing
+/// so quarantined rows and transient failures cannot monopolize the worker.
+pub(crate) fn cleanup_page(
     state: &State,
-    prefix: &str,
+    queue: CleanupQueue,
     limit: usize,
 ) -> Result<Vec<String>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let tid = state.tables.uploads().map_err(map_table_err)?;
-    let (kind, sk_prefix) = split_kind_key(prefix);
-    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
-    let expression = if sk_prefix.is_empty() {
-        "record_kind = :k".to_owned()
-    } else {
-        vals.insert(":p".to_owned(), AttributeValue::S(sk_prefix.to_owned()));
-        "record_kind = :k AND begins_with(item_key, :p)".to_owned()
+    let kind = match queue {
+        CleanupQueue::Intent => "intent",
+        CleanupQueue::Gc => "gc",
+        CleanupQueue::Expiry => "expiry",
     };
-    let mut keys = Vec::new();
-    let mut cursor = None;
-    loop {
-        let remaining = limit - keys.len();
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: expression.clone(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: vals.clone(),
-                },
-                filter: None,
-                projection_expr: None,
+    let cursor = &state.tables.upload_after[queue as usize];
+    let after = cursor.lock().clone();
+    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
+    let expression = if let Some(sk) = after {
+        vals.insert(":a".into(), AttributeValue::S(sk));
+        "record_kind = :k AND item_key > :a"
+    } else {
+        "record_kind = :k"
+    };
+    let resp = state
+        .tables
+        .client
+        .tables()
+        .query(&QueryReq {
+            table_id: state.tables.uploads().map_err(map_table_err)?,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: expression.into(),
                 expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: remaining.clamp(1, MAX_QUERY_LIMIT),
-                exclusive_start_key: cursor,
-            })
-            .map_err(map_table_err)?;
-        for item in &resp.items {
-            if let Some(AttributeValue::S(sk)) = item.get("item_key") {
-                keys.push(format!("{kind}/{sk}"));
-                if keys.len() >= limit {
-                    return Ok(keys);
-                }
-            }
-        }
-        if resp.last_evaluated_key.is_none() {
-            break;
-        }
-        cursor = resp.last_evaluated_key;
-    }
-    Ok(keys)
+                expr_attr_values: vals,
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: limit.min(MAX_QUERY_LIMIT),
+            exclusive_start_key: None,
+        })
+        .map_err(map_table_err)?;
+    *cursor.lock() = match resp.last_evaluated_key {
+        Some(TableKey {
+            sk: Some(KeyScalar::String(sk)),
+            ..
+        }) => Some(sk),
+        Some(_) => return Err(Error::unknown()),
+        None => None,
+    };
+    resp.items
+        .into_iter()
+        .map(|item| match item.get("item_key") {
+            Some(AttributeValue::S(sk)) => Ok(format!("{kind}/{sk}")),
+            _ => Err(Error::unknown()),
+        })
+        .collect()
 }

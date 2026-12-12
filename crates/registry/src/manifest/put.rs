@@ -249,6 +249,10 @@ fn stage_and_publish(
         key: record.key.clone(),
     };
     let rev = storage::put_manifest_gc(state, &orphan_key, &encoded(&orphan)?, None)?;
+    #[cfg(test)]
+    if let Some(hook) = state.tables.before_stage.lock().take() {
+        hook();
+    }
     state.objects.put_object(
         state.config.dataset,
         &record.key,

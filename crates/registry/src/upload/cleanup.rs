@@ -9,6 +9,7 @@ pub(crate) fn cleanup_intent(
 ) -> Result<()> {
     intent.binding.verify(state)?;
     intent.binding.owns(&intent.binding, &intent.key)?;
+    let intent_rev = storage::claim_intent(state, intent_key, intent, intent_rev)?;
     match state
         .objects
         .delete_object(state.config.dataset, &intent.key, ObjectCondition::Any)
@@ -167,7 +168,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
 }
 
 pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
-    for entry in storage::list_uploads_prefix(state, "intent/", limit)? {
+    for entry in storage::cleanup_page(state, storage::CleanupQueue::Intent, limit)? {
         let expiry = entry
             .split('/')
             .nth(1)
@@ -187,7 +188,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         }
     }
 
-    for entry in storage::list_uploads_prefix(state, "gc/", limit)? {
+    for entry in storage::cleanup_page(state, storage::CleanupQueue::Gc, limit)? {
         let id = entry.strip_prefix("gc/").ok_or_else(Error::unknown)?;
         let Some(_guard) = state.try_lock_upload(id) else {
             continue;
@@ -202,7 +203,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         }
     }
     state.flush_spool_lease()?;
-    for entry in storage::list_uploads_prefix(state, "expiry/", limit)? {
+    for entry in storage::cleanup_page(state, storage::CleanupQueue::Expiry, limit)? {
         let Some((_, tail)) = entry.split_once('/') else {
             continue;
         };
@@ -263,6 +264,7 @@ mod tests {
             id: id.into(),
         };
         let intent = Intent {
+            claimed: false,
             key: format!("upload-data/{id}/00000000-nonce"),
             bytes: 0,
             binding: binding.clone(),
@@ -301,34 +303,234 @@ mod tests {
         let guard = state.lock_upload(id);
         cleanup(&state, 16).unwrap();
         assert_eq!(
-            storage::list_uploads_prefix(&state, "intent/", 16).unwrap(),
+            storage::cleanup_page(&state, storage::CleanupQueue::Intent, 16).unwrap(),
             vec![intent_key.clone()]
         );
         assert_eq!(
-            storage::list_uploads_prefix(&state, "gc/", 16).unwrap(),
+            storage::cleanup_page(&state, storage::CleanupQueue::Gc, 16).unwrap(),
             vec![format!("gc/{id}")]
         );
         assert_eq!(
-            storage::list_uploads_prefix(&state, "expiry/", 16).unwrap(),
+            storage::cleanup_page(&state, storage::CleanupQueue::Expiry, 16).unwrap(),
             vec![format!("expiry/{:020}/{id}", 0u64)]
         );
 
         drop(guard);
         cleanup(&state, 16).unwrap();
         assert!(
-            storage::list_uploads_prefix(&state, "intent/", 16)
+            storage::cleanup_page(&state, storage::CleanupQueue::Intent, 16)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            storage::list_uploads_prefix(&state, "gc/", 16)
+            storage::cleanup_page(&state, storage::CleanupQueue::Gc, 16)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            storage::list_uploads_prefix(&state, "expiry/", 16)
+            storage::cleanup_page(&state, storage::CleanupQueue::Expiry, 16)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn registration_and_cleanup_have_one_winner() {
+        for registration_wins in [true, false] {
+            let mut state = crate::server::test_state();
+            state.objects = Arc::new(contracts::test_support::MemObjects::new());
+            let mut other = crate::server::test_state();
+            other.objects = state.objects.clone();
+            other.tables = state.tables.clone();
+            let mut value = create(&state, "race/app", "writer").unwrap();
+            let id = value.binding.id.clone();
+            let (_, rev) = get(&state, "race/app", &id, "writer").unwrap();
+            let ik = format!("intent/{:020}/{id}/nonce", value.expires);
+            let intent = Intent {
+                claimed: false,
+                binding: value.binding.clone(),
+                key: format!("upload-data/{id}/nonce"),
+                bytes: 3,
+            };
+            state.reserve_spool_quota(3).unwrap();
+            let ir = storage::put_intent(&state, &ik, &intent, value.expires).unwrap();
+            state
+                .objects
+                .put_object_bytes(
+                    state.config.dataset,
+                    &intent.key,
+                    b"abc",
+                    ObjectCondition::Missing,
+                    &[],
+                )
+                .unwrap();
+            value.parts = 1;
+            value.bytes = 3;
+            let part = Part {
+                binding: value.binding.clone(),
+                key: intent.key.clone(),
+                bytes: 3,
+                sha256: String::new(),
+                object_version: String::new(),
+            };
+            let register = || {
+                storage::commit_append_part(
+                    &state,
+                    &storage::AppendPartCommit {
+                        upload_k: &key(&id),
+                        upload_rev: rev,
+                        next: &value,
+                        part_k: &part_key(&id, 0),
+                        part: &part,
+                        intent_k: &ik,
+                        intent_rev: ir,
+                    },
+                )
+            };
+            if registration_wins {
+                register().unwrap();
+                assert!(cleanup_intent(&other, &ik, &intent, ir).is_err());
+            } else {
+                storage::claim_intent(&other, &ik, &intent, ir).unwrap();
+                assert!(register().is_err());
+                let (claimed, cr) = storage::load_upload_kv::<Intent>(&state, &ik)
+                    .unwrap()
+                    .unwrap();
+                assert!(claimed.claimed);
+                assert!(
+                    storage::bind_reservation(&state, &ik, &intent, value.expires, cr).is_err()
+                );
+                cleanup_intent(&state, &ik, &claimed, cr).unwrap();
+            }
+            assert!(
+                storage::load_upload_kv::<Intent>(&state, &ik)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                storage::load_upload_kv::<Part>(&state, &part_key(&id, 0))
+                    .unwrap()
+                    .is_some(),
+                registration_wins
+            );
+            assert_eq!(
+                state
+                    .objects
+                    .head_object(state.config.dataset, &intent.key)
+                    .is_ok(),
+                registration_wins
+            );
+        }
+    }
+
+    fn expired(state: &State, name: &str, id: &str) -> Upload {
+        let marker = storage::ensure_repo(state, name).unwrap();
+        let value = Upload {
+            binding: Binding {
+                id: id.into(),
+                repo: name.into(),
+                incarnation: marker.incarnation,
+                dataset: Some(marker.dataset),
+            },
+            owner: "writer".into(),
+            bytes: 0,
+            parts: 0,
+            phase: "active".into(),
+            expires: 0,
+            digest: None,
+            cleanup: 0,
+            sha256_state: None,
+        };
+        storage::create_upload_tx(state, &key(id), &value, state.config.max_uploads).unwrap();
+        value
+    }
+
+    #[test]
+    fn retained_page_does_not_starve_unrelated_upload() {
+        let state = Arc::new(crate::server::test_state());
+        let mut guards = Vec::new();
+        for i in 0..17 {
+            let id = format!("{i:032}");
+            let name = if i < 16 { "retained" } else { "live" };
+            let mut value = expired(&state, name, &id);
+            let intent = Intent {
+                claimed: false,
+                key: format!("upload-data/{id}/nonce"),
+                bytes: 0,
+                binding: value.binding.clone(),
+            };
+            storage::put_intent(&state, &format!("intent/{:020}/{id}/nonce", 0), &intent, 0)
+                .unwrap();
+            if i < 16 {
+                let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(&id))
+                    .unwrap()
+                    .unwrap();
+                value.phase = "complete".into();
+                value.parts = 1;
+                storage::terminal_upload_tx(&state, &key(&id), rev, &value).unwrap();
+                guards.push(state.lock_upload(&id));
+            }
+        }
+        // A GC row beyond the locked page whose upload has already gone.
+        let garbage = "gc/zzzz";
+        let orphan_id = "zzzz";
+        let mut orphan = expired(&state, "live", orphan_id);
+        let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(orphan_id))
+            .unwrap()
+            .unwrap();
+        orphan.phase = "complete".into();
+        orphan.parts = 1;
+        storage::terminal_upload_tx(&state, &key(orphan_id), rev, &orphan).unwrap();
+        storage::remove_upload_expired(
+            &state,
+            &key(orphan_id),
+            &format!("expiry/{:020}/{orphan_id}", 0),
+        )
+        .unwrap();
+        cleanup(&state, 16).unwrap();
+        assert_eq!(storage::counters(&state).unwrap().uploads, 1);
+        cleanup(&state, 16).unwrap();
+        assert_eq!(storage::counters(&state).unwrap().uploads, 0);
+        let gc = storage::cleanup_page(&state, storage::CleanupQueue::Gc, 32).unwrap();
+        assert_eq!(gc.len(), 16);
+        assert!(!gc.iter().any(|entry| entry == garbage));
+        let last = format!("{:032}", 16);
+        assert!(
+            storage::load_upload_kv::<Upload>(&state, &key(&last))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage::load_upload_kv::<Intent>(&state, &format!("intent/{:020}/{last}/nonce", 0))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            storage::cleanup_page(&state, storage::CleanupQueue::Expiry, 16)
+                .unwrap()
+                .len(),
+            16
+        );
+    }
+
+    #[test]
+    fn stale_expiry_page_does_not_block_quota_release() {
+        let state = Arc::new(crate::server::test_state());
+        for i in 0..17 {
+            let id = format!("{i:032}");
+            let name = if i < 16 { "stale" } else { "live" };
+            expired(&state, name, &id);
+        }
+        storage::delete_repo(&state, "stale", true, None, None).unwrap();
+        storage::ensure_repo(&state, "stale").unwrap();
+        cleanup(&state, 16).unwrap();
+        assert_eq!(storage::counters(&state).unwrap().uploads, 17);
+        cleanup(&state, 16).unwrap();
+        assert_eq!(storage::counters(&state).unwrap().uploads, 16);
+        assert!(
+            storage::load_upload_kv::<Upload>(&state, &key(&format!("{:032}", 16)))
+                .unwrap()
+                .is_none()
         );
     }
 }

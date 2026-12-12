@@ -26,7 +26,8 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
     let key = b"\x82rdb/slab-test";
     let raw = b"identical content before any KV publication";
     let cid = ContentId::from_bytes(raw);
-    let pending = Acquisition::new([7; 32], 0, key, raw);
+    let operation = Acquisition::operation_id(2, [7; 28]);
+    let pending = Acquisition::new(operation, 0, key, raw);
     let prepared = Acquisition {
         ordinal: 1,
         ..pending
@@ -35,11 +36,11 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
         ordinal: 2,
         ..pending
     };
-    let first = pair.primary().slab_acquisition_runtime(2)?;
+    let first = pair.primary().slab_acquisition_runtime(pending)?;
     let old = first.quorum().unwrap().term();
     assert!(
         pair.follower()
-            .slab_acquisition_runtime(2)?
+            .slab_acquisition_runtime(pending)?
             .prepare_acquisition(old, pending)
             .is_err()
     );
@@ -52,6 +53,27 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
     let seed = pair.primary().slab_fabric().put(raw)?;
     assert_eq!(first.last_order(), before);
     assert_eq!(first.prepare_acquisition(old, prepared)?, State::Prepared);
+    let reject_other_lane = |pair: &K4ReplicatedAgentPair| -> Result<()> {
+        let other = pair.primary().slab_acquisition_runtime(Acquisition {
+            operation: Acquisition::operation_id(3, [7; 28]),
+            ..prepared
+        })?;
+        let term = other.quorum().unwrap().term();
+        let before = other.last_order();
+        for id in [
+            pending,
+            prepared,
+            Acquisition::new(prepared.operation, 1, b"different", b"different"),
+        ] {
+            assert!(matches!(
+                other.prepare_acquisition(term, id),
+                Err(model::Error::Conflict(_))
+            ));
+        }
+        assert_eq!(other.last_order(), before);
+        Ok(())
+    };
+    reject_other_lane(&pair)?;
     // Drop the acquisition replies before publishing anything. Two
     // concurrent deliveries must have the same one durable effect.
     std::thread::scope(|scope| {
@@ -64,14 +86,14 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
         first
             .acquire_slab(
                 old,
-                Acquisition::new([7; 32], 0, key, b"conflict"),
+                Acquisition::new(operation, 0, key, b"conflict"),
                 b"conflict"
             )
             .is_err()
     );
     assert!(
         first
-            .prepare_acquisition(old, Acquisition::new([7; 32], 0, b"wrong", raw))
+            .prepare_acquisition(old, Acquisition::new(operation, 0, b"wrong", raw))
             .is_err()
     );
     assert_eq!(first.acquire_slab(old, committed, raw)?, seed);
@@ -91,7 +113,8 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
     counts(&pair, cid, 3, 2);
 
     pair.restart(true)?;
-    let promoted = pair.primary().slab_acquisition_runtime(2)?;
+    reject_other_lane(&pair)?;
+    let promoted = pair.primary().slab_acquisition_runtime(pending)?;
     let term = promoted.quorum().unwrap().term();
     assert!(promoted.abandon_acquisition(old, pending).is_err());
     assert_eq!(
@@ -123,7 +146,7 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
     assert!(promoted.acquire_slab(term, prepared, raw).is_err());
     drop(promoted);
     pair.restart(true)?;
-    let runtime = pair.primary().slab_acquisition_runtime(2)?;
+    let runtime = pair.primary().slab_acquisition_runtime(pending)?;
     let term = runtime.quorum().unwrap().term();
     runtime.abandon_acquisition(term, pending)?;
     counts(&pair, cid, 2, 1);
@@ -150,14 +173,14 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
 fn fresh_data_is_durable_before_acquisition_and_lost_abort_reply() -> Result<()> {
     let mut pair = K4ReplicatedAgentPair::start("slab-new", 84)?;
     let raw = b"first physical stripe";
-    let id = Acquisition::new([2; 32], 0, b"owner", raw);
-    let primary = pair.primary().slab_acquisition_runtime(0)?;
+    let id = Acquisition::new(Acquisition::operation_id(0, [2; 28]), 0, b"owner", raw);
+    let primary = pair.primary().slab_acquisition_runtime(id)?;
     let term = primary.quorum().unwrap().term();
     assert!(primary.abandon_acquisition(term, id).is_err());
     let ptr = primary.acquire_slab(term, id, raw)?;
     drop(primary);
     pair.restart(true)?;
-    let promoted = pair.primary().slab_acquisition_runtime(0)?;
+    let promoted = pair.primary().slab_acquisition_runtime(id)?;
     let term = promoted.quorum().unwrap().term();
     assert_eq!(promoted.acquire_slab(term, id, raw)?, ptr);
     assert_eq!(
@@ -171,7 +194,7 @@ fn fresh_data_is_durable_before_acquisition_and_lost_abort_reply() -> Result<()>
     promoted.abandon_acquisition(term, id)?;
     drop(promoted);
     pair.restart(true)?;
-    let primary = pair.primary().slab_acquisition_runtime(0)?;
+    let primary = pair.primary().slab_acquisition_runtime(id)?;
     primary.abandon_acquisition(primary.quorum().unwrap().term(), id)?;
     drop(primary);
     counts(&pair, id.content, 0, 0);
@@ -184,10 +207,10 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
     const LOST_REPLY: i32 = 73;
     let raw = b"one stripe, four independent references";
     let key = b"\x82rdb/crash";
-    let id = |ordinal| Acquisition::new([9; 32], ordinal, key, raw);
+    let id = |ordinal| Acquisition::new(Acquisition::operation_id(1, [9; 28]), ordinal, key, raw);
     if let Some(root) = std::env::var_os(CHILD) {
         let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "crash", 85, 1, false)?;
-        let lane = pair.primary().slab_acquisition_runtime(1)?;
+        let lane = pair.primary().slab_acquisition_runtime(id(0))?;
         let term = lane.quorum().unwrap().term();
         let ptr = lane.acquire_slab(term, id(0), raw)?;
         lane.publish_acquisition(term, id(0), &[Op::Put(key, &ptr.encode()?)])?;
@@ -211,7 +234,7 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
         .status()?;
     assert_eq!(status.code(), Some(LOST_REPLY));
     let pair = K4ReplicatedAgentPair::start_in(root.path(), "crash", 85, 2, true)?;
-    let lane = pair.primary().slab_acquisition_runtime(1)?;
+    let lane = pair.primary().slab_acquisition_runtime(id(0))?;
     let term = lane.quorum().unwrap().term();
     let Some(State::Committed(ptr, _)) = lane.acquisition_state(term, id(0))? else {
         panic!("lost owner commit");

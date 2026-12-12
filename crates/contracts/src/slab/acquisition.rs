@@ -11,6 +11,15 @@ pub struct Acquisition {
 }
 
 impl Acquisition {
+    /// Form the stable operation id once, using the lane that owns the KV
+    /// mutation. Persist all 32 bytes for retries and every ordinal.
+    pub fn operation_id(owner_shard: u32, nonce: [u8; 28]) -> [u8; 32] {
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&owner_shard.to_be_bytes());
+        id[4..].copy_from_slice(&nonce);
+        id
+    }
+
     pub fn new(operation: [u8; 32], ordinal: u32, owner_key: &[u8], raw: &[u8]) -> Self {
         Self {
             operation,
@@ -18,6 +27,13 @@ impl Acquisition {
             owner: ChunkId::from_bytes(owner_key),
             content: ContentId::from_bytes(raw),
         }
+    }
+
+    /// Persist the owner lane in the operation id itself. The prefix is
+    /// independent of the supplied owner and survives topology changes.
+    pub fn owner_shard(&self) -> u32 {
+        let [a, b, c, d, ..] = self.operation;
+        u32::from_be_bytes([a, b, c, d])
     }
 
     /// Content and owner are deliberately excluded so conflicting reuse

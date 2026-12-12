@@ -188,7 +188,7 @@ pub(crate) fn list_repo_records(
         return Ok((Vec::new(), false));
     };
     let req_limit = limit.saturating_add(1).min(MAX_QUERY_LIMIT);
-    let req = QueryReq {
+    let mut req = QueryReq {
         table_id: tid,
         index_name: None,
         key_condition: KeyCondition {
@@ -204,28 +204,30 @@ pub(crate) fn list_repo_records(
         limit: req_limit,
         exclusive_start_key: None,
     };
-    let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
-        .map_err(map_table_err)?;
-    let mut out = Vec::with_capacity(resp.items.len().min(limit));
-    let mut more = resp.last_evaluated_key.is_some();
-    for item in resp.items {
-        let Some((record, _)) = resolve(state, item)? else {
-            continue;
-        };
-        if record.delete_operation.is_some() {
-            continue;
+    let mut out = Vec::new();
+    loop {
+        let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
+            .map_err(map_table_err)?;
+        for item in resp.items {
+            let Some((record, _)) = resolve(state, item)? else {
+                continue;
+            };
+            if !record.name.starts_with(prefix) {
+                return Ok((out, false));
+            }
+            if record.delete_operation.is_some() {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, true));
+            }
+            out.push(record);
         }
-        if !prefix.is_empty() && !record.name.starts_with(prefix) {
-            more = false;
-            break;
+        if resp.last_evaluated_key.is_none() || !out.is_empty() {
+            return Ok((out, resp.last_evaluated_key.is_some()));
         }
-        if out.len() == limit {
-            more = true;
-            break;
-        }
-        out.push(record);
+        req.exclusive_start_key = resp.last_evaluated_key;
     }
-    Ok((out, more))
 }
 
 pub(crate) fn list_repos(
@@ -357,7 +359,9 @@ fn delete_repo_gc_markers(state: &State, repo: &str) -> Result<()> {
         let page = super::list_manifest_gc::<Orphan>(state, 100, after.as_deref())?;
         let full = page.len() == 100;
         for (key, task, rev) in page {
-            if task.repo == repo {
+            // A staging writer can still issue its PUT after the fence.
+            // Only drain tasks already owned by deletion.
+            if task.repo == repo && task.claimed {
                 crate::manifest::reclaim(state, &key, task, rev)?;
             }
             after = Some(key);
@@ -394,34 +398,56 @@ pub(crate) fn delete_repo(
         return Err(Error::new(409, "NAME_INVALID", "repository delete identity mismatch").into());
     }
     let tid = state.tables.repos().map_err(map_table_err)?;
+    // Only the winner of the durable fence may start destructive work.
+    // An ambiguous result must never restart a sweep by repository name.
+    record.delete_operation = Some(match operation {
+        Some(id) => id.to_owned(),
+        None => wire::id().map_err(Error::from)?,
+    });
+    let item = repo_record_item(&record)?;
+    state
+        .tables
+        .client
+        .tables()
+        .put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition: Some(rev_cond(rev)),
+            return_values: ReturnValues::None,
+        })
+        .map_err(map_table_err)?;
+    rev = ChunkId::from_bytes(&encoded(&record)?);
     if !force {
-        let tags_tid = state.tables.tags_opt().map_err(map_table_err)?;
-        let manifests_tid = state.tables.manifests_opt().map_err(map_table_err)?;
-        if has_any_repo_rows(state, tags_tid, repo)?
-            || has_any_repo_rows(state, manifests_tid, repo)?
-        {
-            return Err(RepoError::NotEmpty);
+        let empty = || -> Result<bool> {
+            let tags = state.tables.tags_opt().map_err(map_table_err)?;
+            let manifests = state.tables.manifests_opt().map_err(map_table_err)?;
+            Ok(!has_any_repo_rows(state, tags, repo)?
+                && !has_any_repo_rows(state, manifests, repo)?)
+        };
+        match empty() {
+            Ok(true) => (),
+            result => {
+                record.delete_operation = None;
+                state
+                    .tables
+                    .client
+                    .tables()
+                    .put_item(&PutItemReq {
+                        table_id: tid,
+                        item: repo_record_item(&record)?,
+                        condition: Some(rev_cond(rev)),
+                        return_values: ReturnValues::None,
+                    })
+                    .map_err(map_table_err)?;
+                result?;
+                return Err(RepoError::NotEmpty);
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = state.tables.before_delete.lock().take() {
+            hook();
         }
     } else {
-        // Only the winner of the durable fence may start destructive work.
-        // An ambiguous result must never restart a sweep by repository name.
-        record.delete_operation = Some(match operation {
-            Some(id) => id.to_owned(),
-            None => wire::id().map_err(Error::from)?,
-        });
-        let item = repo_record_item(&record)?;
-        state
-            .tables
-            .client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition: Some(rev_cond(rev)),
-                return_values: ReturnValues::None,
-            })
-            .map_err(map_table_err)?;
-        rev = ChunkId::from_bytes(&encoded(&record)?);
         delete_all_repo_tags(state, repo)?;
         delete_all_repo_manifests(state, &record, rev)?;
         delete_repo_gc_markers(state, repo)?;

@@ -302,7 +302,8 @@ pub(crate) fn batch_delete_image(
                 image_tag: Some(tag.to_owned()),
             });
         } else if let Some(digest) = id.image_digest.as_deref() {
-            let Ok(rec) = manifest::by_digest(state, &req.repository_name, digest) else {
+            let marker_rev = storage::active_repo(state, &repo.name, &repo.incarnation)?;
+            let Some((rec, rev)) = storage::load_manifest(state, &repo.name, digest)? else {
                 failures.push(image_failure(
                     id,
                     "ImageNotFound",
@@ -332,7 +333,11 @@ pub(crate) fn batch_delete_image(
                     break;
                 }
             }
-            manifest::remove(state, &req.repository_name, digest, None)?;
+            #[cfg(test)]
+            if let Some(hook) = state.tables.before_retire.lock().take() {
+                hook();
+            }
+            manifest::retire(state, (&repo, marker_rev), &rec, rev)?;
             deleted.push(ImageIdentifier {
                 image_digest: Some(rec.digest),
                 image_tag: None,
@@ -435,4 +440,43 @@ pub(crate) fn put_image(
             image_manifest_media_type: Some(record.media),
         },
     })
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn repush_after_enumeration_keeps_replacement() {
+        let mut state = crate::server::test_state();
+        state.objects = Arc::new(contracts::test_support::MemObjects::new());
+        let mut other = crate::server::test_state();
+        other.tables = state.tables.clone();
+        other.objects = state.objects.clone();
+        let name = "race/app";
+        let bytes = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+        let push = move |s: &State| {
+            manifest::commit_manifest(s, name, "latest".into(), bytes, None)
+                .map_err(manifest::CommitError::into_wire)
+                .unwrap()
+        };
+        let old = push(&state);
+        *state.tables.before_retire.lock() = Some(Box::new(move || {
+            assert!(storage::load_tag(&other, name, "latest").unwrap().is_none());
+            manifest::remove(&other, name, &wire::sha(bytes), None).unwrap();
+            push(&other);
+        }));
+        let req = BatchDeleteImageReq {
+            repository_name: name.into(),
+            image_ids: vec![ImageIdentifier {
+                image_digest: Some(old.digest.clone()),
+                image_tag: None,
+            }],
+        };
+        assert!(batch_delete_image(&state, req).is_err());
+        let live = manifest::resolve(&state, name, "latest").unwrap();
+        assert_ne!(old.key, live.key);
+        assert_eq!(manifest::read_bytes(&state, &live).unwrap(), bytes);
+    }
 }

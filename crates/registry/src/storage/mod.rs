@@ -30,14 +30,24 @@ pub(crate) use repos::{
     list_repo_records, list_repos, load_repo, mark_repo, repo_exists,
 };
 pub(crate) use uploads::{
-    AppendPartCommit, bind_reservation, cleanup_part_tx, clear_gc_marker, commit_append_part,
-    create_upload_tx, delete_intent, list_uploads_prefix, load_upload_kv, put_intent,
-    put_upload_kv_rev, remove_upload_expired, terminal_upload_tx,
+    AppendPartCommit, CleanupQueue, bind_reservation, claim_intent, cleanup_page, cleanup_part_tx,
+    clear_gc_marker, commit_append_part, create_upload_tx, delete_intent, load_upload_kv,
+    put_intent, put_upload_kv_rev, remove_upload_expired, terminal_upload_tx,
 };
+
+#[cfg(test)]
+type Hook = std::sync::Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 #[derive(Clone)]
 pub(crate) struct RegistryTables {
+    #[cfg(test)]
+    pub before_retire: Hook,
+    #[cfg(test)]
+    pub before_delete: Hook,
+    #[cfg(test)]
+    pub before_stage: Hook,
     pub client: PlatformTableClient,
+    upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 3]>,
     pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -56,7 +66,14 @@ impl RegistryTables {
     pub fn lazy(client: PlatformTableClient) -> Self {
         Self {
             client,
+            upload_after: Default::default(),
             gc_after: Default::default(),
+            #[cfg(test)]
+            before_retire: Default::default(),
+            #[cfg(test)]
+            before_delete: Default::default(),
+            #[cfg(test)]
+            before_stage: Default::default(),
         }
     }
 

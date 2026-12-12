@@ -84,6 +84,7 @@ fn fence_and_reuse_reject_old_admission_intent_and_registration() {
     let upload_key = format!("upload/{id}");
     let (_, rev) = upload::get(&state, repo, id, "u").unwrap();
     let intent = Intent {
+        claimed: false,
         binding: value.binding.clone(),
         key: format!("upload-data/{id}/private"),
         bytes: 3,
@@ -273,6 +274,7 @@ fn interrupted_staging_retains_private_ownership_and_blocks_legacy_rows() {
     let value = upload::create(&state, repo, "writer").unwrap();
     let id = &value.binding.id;
     let intent = Intent {
+        claimed: false,
         binding: value.binding.clone(),
         key: format!("upload-data/{id}/interrupted"),
         bytes: 0,
@@ -372,6 +374,7 @@ fn registered_part_tracks_its_owner_and_a_prepared_guard_cannot_cross_recreation
     put(&state, repo_record_item(&record).unwrap());
     let (_, rev) = upload::get(&state, name, &id, "api").unwrap();
     let intent = Intent {
+        claimed: false,
         key: format!("upload-data/{id}/segment"),
         bytes: 9,
         binding: upload.binding.clone(),
@@ -513,3 +516,23 @@ impl Node {
 }
 
 mod retirement;
+
+#[test]
+fn listing_advances_over_consecutive_fenced_names() {
+    let state = test_state();
+    for name in ["aaa", "bbb", "ccc", "ddd"] {
+        let mut marker = ensure_repo(&state, name).unwrap();
+        if name < "ccc" {
+            marker.delete_operation = Some(wire::id().unwrap());
+            put(&state, repo_record_item(&marker).unwrap());
+        }
+    }
+    assert_eq!(
+        list_repos(&state, "", None, 1).unwrap(),
+        (vec!["ccc".into()], true)
+    );
+    assert_eq!(
+        list_repos(&state, "", Some("ccc"), 1).unwrap(),
+        (vec!["ddd".into()], false)
+    );
+}

@@ -122,6 +122,8 @@ fn part_key(id: &str, part: u32) -> String {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Intent {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claimed: bool,
     pub key: String,
     pub bytes: u64,
     #[serde(flatten)]

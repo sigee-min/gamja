@@ -220,14 +220,17 @@ impl AgentNode {
 
     /// Use the owner shard’s existing fenced replication lane. The local
     /// stripe RPC backend has no authority over acquisition decisions.
-    pub fn slab_acquisition_runtime(&self, shard_id: u32) -> Result<Arc<pool::approval::Runtime>> {
+    pub fn slab_acquisition_runtime(
+        &self,
+        id: contracts::slab::acquisition::Acquisition,
+    ) -> Result<Arc<pool::approval::Runtime>> {
         if self.runtime.shut_down {
             return Err(Error::Conflict("agent stopped".into()));
         }
         let shard = self
             .data
             .microstore
-            .shard_by_id(shard_id)
+            .shard_by_id(id.owner_shard())
             .ok_or(Error::NotFound)?;
         let runtime = shard.runtime();
         if !runtime
