@@ -1,4 +1,4 @@
-use super::k4_harness::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
 use contracts::table::{
     EnsurePlatformTablesRequest, GetItemReq, PlatformTableEnsurePort, TableId, TableKey, TablePort,
     platform_specs::kvstore_data_spec,

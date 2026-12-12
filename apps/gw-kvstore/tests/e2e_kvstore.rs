@@ -2,6 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "e2e_kvstore/kvstore_generation.rs"]
+mod kvstore_generation;
+#[path = "../../agent/tests/integration/replicated_pair.rs"]
+pub mod replicated_pair;
 
 use common::{
     LiveKvStoreStack, PresignTokenParams, RespTestClient, create_oidc_role_in_ns,
