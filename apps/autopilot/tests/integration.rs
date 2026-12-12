@@ -1160,13 +1160,16 @@ POST /v1/autopilot/mode | 200 | {"mode":"manual_only"} | {"tier2_approval_mode":
     st.reset_active();
     let n3 = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-3", 2)).await?;
     run_cases(&st.console_http, n3.http_addr(), r#"
+POST /v1/autopilot/mode | 200 | {"mode":"auto_approve"} | {"tier2_approval_mode":"auto_approve"}
 POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb1"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-02","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb2"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb3"} | {"circuit_breaker":{"tripped":true},"blocked_cards":[{"ai_review":{"fallback_reason":"circuit_breaker_tripped:2/2"}}]}
 "#).await;
     n3.shutdown().await?;
+    ctrl_srv.shutdown()?;
 
-    st.reset_active();
+    // The first decision promoted node-02. Start the RPC cases with both targets as followers.
+    let (_, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(false);
     let be = ControllerBackend::new(ctrl_cli);
     let exec_ctx = autopilot::ExecutionContext::new(
         "decision-ai:openrouter:anthropic/claude-sonnet-4",
