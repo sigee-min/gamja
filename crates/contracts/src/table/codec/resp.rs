@@ -50,6 +50,7 @@ enum RespTag {
     TableSchemaV3 = 23,
     TableListV3 = 24,
     PollCdcV4 = 25,
+    Decision = 26,
 }
 
 impl RespTag {
@@ -64,6 +65,7 @@ impl RespTag {
             TableRpcResponse::BatchGet(_) => Self::BatchGet,
             TableRpcResponse::BatchWrite(_) => Self::BatchWrite,
             TableRpcResponse::TransactWrite(_) => Self::TransactWrite,
+            TableRpcResponse::Decision(_) => Self::Decision,
             TableRpcResponse::PrepareTransact(_) => Self::PrepareTransact,
             TableRpcResponse::Ack => Self::Ack,
             TableRpcResponse::VectorQuery(_) => Self::VectorQuery,
@@ -118,6 +120,7 @@ impl RespTag {
             23 => Ok(Self::TableSchemaV3),
             24 => Ok(Self::TableListV3),
             25 => Ok(Self::PollCdcV4),
+            26 => Ok(Self::Decision),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -184,6 +187,10 @@ impl Writer<'_> {
             TableRpcResponse::BatchGet(r) => self.write_batch_get_resp(r),
             TableRpcResponse::BatchWrite(r) => self.write_batch_write_resp(r),
             TableRpcResponse::TransactWrite(r) => self.write_transact_write_resp(r),
+            TableRpcResponse::Decision(r) => {
+                self.u8(tag as u8);
+                self.write_decision_reply(r)
+            }
             TableRpcResponse::PrepareTransact(r) => self.write_prepare_transact_resp(r),
             TableRpcResponse::Ack => {
                 self.u8(tag as u8);
@@ -400,6 +407,7 @@ impl<'a> Reader<'a> {
             RespTag::PrepareTransact => Ok(TableRpcResponse::PrepareTransact(
                 self.read_prepare_transact_resp()?,
             )),
+            RespTag::Decision => self.read_decision_reply().map(TableRpcResponse::Decision),
             RespTag::Ack => Ok(TableRpcResponse::Ack),
             RespTag::VectorQuery => Ok(TableRpcResponse::VectorQuery(
                 self.read_vector_query_resp()?,
@@ -971,12 +979,15 @@ mod tests {
                 }),
             ),
             (24, TableRpcResponse::TableList(vec![v3_schema.clone()])),
+            (
+                26,
+                TableRpcResponse::Decision(crate::table::decision::DecisionReply::Absent),
+            ),
         ];
 
-        assert_eq!(cases.len(), 21);
         let mut seen_tags = BTreeSet::new();
         for (expected_tag, resp) in cases {
-            seen_tags.insert(expected_tag);
+            assert!(seen_tags.insert(expected_tag));
             let encoded = encode_rpc_response(&resp).unwrap();
             assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
             assert_eq!(encoded[6], RPC_RESP_FRAME_KIND);
@@ -1071,12 +1082,13 @@ mod tests {
             .filter(|&tag| RespTag::decode(tag).is_ok())
             .collect();
         assert_eq!(seen_tags, valid_tags);
-        assert_eq!(seen_tags.len(), 26);
     }
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
         assert!(decode_rpc_response(&frame(26, &[])).is_err());
+        assert!(decode_rpc_response(&frame(26, &[4])).is_err());
+        assert!(decode_rpc_response(&frame(27, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());

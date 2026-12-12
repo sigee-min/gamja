@@ -7,6 +7,7 @@
 pub mod branch_rpc;
 pub mod codec;
 pub mod conflict;
+pub mod decision;
 pub mod denial;
 mod dto;
 mod dto_gsi;

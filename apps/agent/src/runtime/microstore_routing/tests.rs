@@ -30,6 +30,7 @@ use std::{
 use tempfile::TempDir;
 use transport::TableSplitPort;
 
+mod decision;
 mod page_budget;
 
 struct MultiDiskFixture {

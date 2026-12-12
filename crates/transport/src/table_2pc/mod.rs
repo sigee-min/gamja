@@ -7,6 +7,7 @@
 //! - Bounded `model::exec::global_fanout_pool()` parallel Phase-1 prepare, parallel abort,
 //!   and bounded-retry parallel Phase-2 commit.
 
+pub mod decision;
 mod phases;
 #[cfg(test)]
 mod tests;
@@ -118,7 +119,7 @@ impl Tx2pcError {
 }
 
 /// Resolves each [`TransactWriteAction`] to its owning participant [`TablePort`].
-pub trait Tx2pcResolver: Send + Sync {
+pub trait Tx2pcResolver: contracts::table::decision::DecisionPort {
     fn resolve_actions(
         &self,
         req: &TransactWriteReq,

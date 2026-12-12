@@ -421,6 +421,7 @@
         "console",
         "function",
         "kvstore",
+        "table",
         "system"
       ],
       "type": "string"

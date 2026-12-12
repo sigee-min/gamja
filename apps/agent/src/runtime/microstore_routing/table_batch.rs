@@ -7,6 +7,7 @@
 
 use super::table::MicroStoreTableRouter;
 use crate::table_runtime::TableRuntime;
+use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::*;
 use model::{Error, Result};
 use std::{
@@ -20,7 +21,17 @@ use transport::table_2pc::{
 type ShardGetGroup = (Arc<TableRuntime>, Vec<(usize, BatchGetTableKeys)>);
 type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
 
-struct MicroStoreTx2pcResolver<'a>(&'a MicroStoreTableRouter);
+pub(super) struct MicroStoreTx2pcResolver<'a>(pub(super) &'a MicroStoreTableRouter);
+impl DecisionPort for MicroStoreTx2pcResolver<'_> {
+    fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        transport::table_2pc::decision::DecisionStore {
+            table: self.0,
+            directory: self.0,
+            ensure: self.0,
+        }
+        .decision(request)
+    }
+}
 
 impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
     fn resolve_actions(

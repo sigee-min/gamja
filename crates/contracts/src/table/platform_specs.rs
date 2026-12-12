@@ -605,3 +605,16 @@ pub fn console_owners_spec() -> EnsurePlatformTableSpec {
         None,
     )
 }
+
+/// Durable transaction evidence. Expiry requires settlement and the replay horizon.
+pub const TX_DECISIONS_TABLE: &str = "_gamja.table.tx_decisions";
+pub fn tx_decisions_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Table,
+        TX_DECISIONS_TABLE,
+        ("bucket", AttributeType::Binary),
+        Some(("logical_id", AttributeType::Binary)),
+        Vec::new(),
+        None,
+    )
+}

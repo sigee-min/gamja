@@ -19,30 +19,12 @@ use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::{sync::Arc, time::Instant};
 
-pub(super) fn negotiate_table_wire_version(headers: &hyper::HeaderMap) -> Result<TableWireVersion> {
-    let mut values = headers
-        .get_all(contracts::headers::TABLE_WIRE_VERSION)
-        .iter();
-    let Some(first) = values.next() else {
-        return Ok(TableWireVersion::V1);
-    };
-    if values.next().is_some() {
-        return Err(Error::InvalidArgument(
-            "duplicate x-gamja-table-wire-version header".into(),
-        ));
-    }
-    let raw = first
-        .to_str()
-        .map_err(|_| Error::InvalidArgument("invalid x-gamja-table-wire-version header".into()))?;
-    TableWireVersion::from_header_value(Some(raw))
-}
-
 pub(in crate::server) async fn op(
     request: RpcRequest,
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let wire_version = negotiate_table_wire_version(request.headers());
+    let wire_version = super::negotiate_table_wire_version(request.headers());
     let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
         state,
@@ -408,7 +390,7 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::Scan(r) => vec![(r.table_id, false)],
         TableRpcRequest::GetMetrics(id) => vec![(*id, false)],
         TableRpcRequest::GetTableSchema(id) => vec![(*id, false)],
-        TableRpcRequest::GetTableSchemaByName(_) => Vec::new(),
+        TableRpcRequest::Decision(_) | TableRpcRequest::GetTableSchemaByName(_) => Vec::new(),
         TableRpcRequest::GetDirectory(id) => vec![(*id, false)],
         TableRpcRequest::RouteKey { table_id, .. } => vec![(*table_id, false)],
         TableRpcRequest::PutItem(r) => vec![(r.table_id, true)],
@@ -531,6 +513,18 @@ pub(super) fn exec_rpc_request(
     };
 
     match req {
+        TableRpcRequest::Decision(request) => {
+            use contracts::table::decision::DecisionPort;
+            if allow_platform || !matches!(role, Some(PeerRole::GatewayTable | PeerRole::Agent)) {
+                return Err(Error::Unauthorized);
+            }
+            let store = crate::table_2pc::decision::DecisionStore {
+                table: services.table.as_ref(),
+                directory: require_directory(services)?,
+                ensure: super::require_platform_ensure(services)?,
+            };
+            encode_resp(&TableRpcResponse::Decision(store.decision(&request)?))
+        }
         TableRpcRequest::GetItem(r) => ctx.crud(CrudOp::GetItem(r)),
         TableRpcRequest::Query(r) => ctx.crud(CrudOp::Query(r)),
         TableRpcRequest::Scan(r) => ctx.crud(CrudOp::Scan(r)),

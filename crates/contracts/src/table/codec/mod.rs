@@ -1,6 +1,7 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
 
 mod cdc;
+mod decision;
 mod hybrid;
 mod input;
 use input::FrameInput;
@@ -66,10 +67,12 @@ enum FrameKind {
     EnsurePlatformReply = 9,
     TableSchemaV2 = 10,
     TableSchemaV3 = 11,
+    Decision = 12,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TableRpcRequest {
+    Decision(super::decision::DecisionRequest),
     PutItem(PutItemReq),
     GetItem(GetItemReq),
     UpdateItem(UpdateItemReq),
@@ -129,6 +132,7 @@ impl TableRpcRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TableRpcResponse {
+    Decision(super::decision::DecisionReply),
     PutItem(PutItemResp),
     GetItem(GetItemResp),
     UpdateItem(UpdateItemResp),

@@ -3,6 +3,7 @@
 
 use super::{ClientConfig, Connection};
 use crate::{server::TableSplitPort, wire::table as table_wire};
+use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::{
     AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -139,6 +140,18 @@ impl TableClient {
             .connection
             .raw_binary(table_wire::PATH_SPLIT, payload, limit)?;
         table_wire::decode_split_response(&raw)
+    }
+}
+
+impl DecisionPort for TableClient {
+    fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        if !request.is_valid() {
+            return Ok(DecisionReply::Rejected);
+        }
+        match self.call_op(&TableRpcRequest::Decision(request.clone())) {
+            Ok(TableRpcResponse::Decision(reply)) => Ok(reply),
+            _ => Err(Error::OutcomeUnknown("decision RPC failed".into())),
+        }
     }
 }
 

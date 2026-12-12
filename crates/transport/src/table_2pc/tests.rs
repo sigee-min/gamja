@@ -1,4 +1,5 @@
 use super::{ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver};
+use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::{
     AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PartitionId,
@@ -158,6 +159,11 @@ impl StaticResolver {
     }
 }
 
+impl DecisionPort for StaticResolver {
+    fn decision(&self, _: &DecisionRequest) -> model::Result<DecisionReply> {
+        panic!("coordinator must not access decisions before adoption")
+    }
+}
 impl Tx2pcResolver for StaticResolver {
     fn resolve_actions(
         &self,

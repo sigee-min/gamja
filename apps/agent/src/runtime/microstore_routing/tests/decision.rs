@@ -1,0 +1,494 @@
+use super::super::{platform_id_tests::Node, table_batch::MicroStoreTx2pcResolver};
+use super::*;
+use contracts::table::decision::*;
+use transport::table_2pc::Tx2pcResolver;
+
+#[test]
+fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Result<()> {
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+    use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
+    use std::time::Duration;
+    let primary = MultiDiskFixture::open(4)?;
+    let follower = MultiDiskFixture::open(4)?;
+    let dir = TempDir::new()?;
+    let group = ReplicaGroupId([57; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let follower_id = ReplicaId([2; 16]);
+    let make_replica = |fixture: &MultiDiskFixture, tag: &str, id| -> Result<_> {
+        fixture.router.install_shard_replication_router();
+        let shard = fixture.router.primary_shard();
+        Ok(Arc::new(ReplicaApplier::new(
+            group,
+            id,
+            shard.runtime().clone(),
+            Arc::new(shard.repl_state()),
+            Arc::new(shard.open_catchup_log(dir.path().join(tag), 1 << 20)?),
+        )?))
+    };
+    let p = make_replica(&primary, "primary-log", primary_id)?;
+    let f = make_replica(&follower, "follower-log", follower_id)?;
+    follower.router.set_all_follower_mode();
+    let term = AuthorityTerm(1);
+    let coordinator = QuorumCoordinator::new(
+        QuorumConfig::new(group, primary_id, term),
+        vec![QuorumPeer {
+            replica: follower_id,
+            node: "follower".into(),
+            client: f.clone(),
+        }],
+        Arc::clone(p.repl_state()),
+        p.replicated_log().clone(),
+    )?;
+    p.attach_coordinator(&coordinator);
+    primary.router.attach_quorum_all(&coordinator)?;
+    let tables = |fixture: &MultiDiskFixture| {
+        MicroStoreTableRouter::new(
+            fixture.router.clone(),
+            TableRuntimeConfig::default(),
+            fixture.slab.clone(),
+            None,
+        )
+    };
+    let before = tables(&primary);
+    let resolver = MicroStoreTx2pcResolver(&before);
+    let r = reservation("comet-nettle");
+    let lookup = DecisionRequest::Lookup(r.id);
+    resolver.decision(&DecisionRequest::Reserve(r.clone()))?;
+    let winner = record(resolver.decision(&decide(&r, Outcome::Commit))?);
+    let (_, order) = coordinator.planned_step_down(term, Duration::from_secs(5))?;
+    primary.router.demote_all_shards_to_follower();
+    coordinator.shutdown();
+    for req in [
+        lookup.clone(),
+        decide(&r, Outcome::Abort),
+        DecisionRequest::Unresolved {
+            cursor: DecisionCursor::default(),
+            limit: 1,
+        },
+    ] {
+        assert!(matches!(
+            resolver.decision(&req),
+            Err(Error::OutcomeUnknown(_))
+        ));
+    }
+    let term = AuthorityTerm(2);
+    f.promote_to_term(term, order)?;
+    let next = f.assume_leadership(
+        QuorumConfig::new(group, follower_id, term),
+        vec![QuorumPeer {
+            replica: primary_id,
+            node: "old-primary".into(),
+            client: p,
+        }],
+    )?;
+    follower.router.replace_quorum_all(&next);
+    let after = tables(&follower);
+    let promoted = MicroStoreTx2pcResolver(&after);
+    assert_eq!(record(promoted.decision(&lookup)?), winner);
+    assert_eq!(
+        promoted.decision(&decide(&r, Outcome::Abort))?,
+        DecisionReply::Rejected
+    );
+    let ack = DecisionRequest::Ack {
+        reservation: r.clone(),
+        outcome: Outcome::Commit,
+        participant: r.participants[0],
+    };
+    assert_eq!(record(promoted.decision(&ack)?).revision, 3);
+    next.shutdown();
+    Ok(())
+}
+
+fn reservation(name: &str) -> Reservation {
+    let digest = model::ChunkId::from_bytes(name.as_bytes()).0;
+    let transaction = TransactId::from_token_and_digest(name, digest);
+    Reservation {
+        id: DecisionId {
+            scope: model::ChunkId::from_bytes(b"tenant-ochre").0,
+            transaction,
+        },
+        digest,
+        attempt: 1,
+        participants: (0..2)
+            .map(|i| Participant {
+                table: TableId(100 + i),
+                partition: PartitionId(1),
+                action: transaction.derive_sub_tx_id(i as usize),
+            })
+            .collect(),
+    }
+}
+
+fn decide(r: &Reservation, outcome: Outcome) -> DecisionRequest {
+    DecisionRequest::Decide {
+        reservation: r.clone(),
+        revision: 1,
+        outcome,
+        votes: if outcome == Outcome::Commit {
+            r.participants.clone()
+        } else {
+            vec![]
+        },
+    }
+}
+
+fn record(reply: DecisionReply) -> DecisionRecord {
+    let DecisionReply::Record(r) = reply else {
+        panic!("expected decision, got {reply:?}")
+    };
+    r
+}
+
+fn race(
+    tables: &Arc<MicroStoreTableRouter>,
+    left: DecisionRequest,
+    right: DecisionRequest,
+) -> Result<DecisionRecord> {
+    let other = Arc::clone(tables);
+    let (a, b) = model::exec::global_fanout_pool().join(
+        || MicroStoreTx2pcResolver(tables).decision(&left),
+        move || MicroStoreTx2pcResolver(&other).decision(&right),
+    )?;
+    match (a?, b?) {
+        (DecisionReply::Record(w), DecisionReply::Rejected)
+        | (DecisionReply::Rejected, DecisionReply::Record(w)) => Ok(w),
+        results => panic!("expected one winner: {results:?}"),
+    }
+}
+
+#[test]
+fn race_replay_identity_and_settlement() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let tables = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let resolver = &MicroStoreTx2pcResolver(&tables) as &dyn Tx2pcResolver;
+    let original = reservation("monsoon-copper-37");
+    let mut rival = original.clone();
+    rival.digest[0] ^= 1;
+    let reserved = race(
+        &tables,
+        DecisionRequest::Reserve(original),
+        DecisionRequest::Reserve(rival),
+    )?;
+    assert_eq!(reserved.revision, 1);
+    assert_eq!(reserved.decision, None);
+    let r = reserved.reservation.clone();
+    for n in 0..4 {
+        let mut bad = r.clone();
+        match n {
+            0 => bad.attempt -= 1,
+            1 => bad.digest[0] ^= 1,
+            2 => {
+                bad.participants.pop();
+            }
+            _ => bad.participants.reverse(),
+        }
+        for req in [
+            DecisionRequest::Reserve(bad.clone()),
+            decide(&bad, Outcome::Abort),
+        ] {
+            assert_eq!(resolver.decision(&req)?, DecisionReply::Rejected);
+        }
+    }
+    let mut incomplete = decide(&r, Outcome::Commit);
+    if let DecisionRequest::Decide { votes, .. } = &mut incomplete {
+        votes.pop();
+    }
+    let mut stale = decide(&r, Outcome::Abort);
+    if let DecisionRequest::Decide { revision, .. } = &mut stale {
+        *revision = 0;
+    }
+    for req in [incomplete, stale] {
+        assert_eq!(resolver.decision(&req)?, DecisionReply::Rejected);
+    }
+    let winner = race(
+        &tables,
+        decide(&r, Outcome::Abort),
+        decide(&r, Outcome::Commit),
+    )?;
+    assert_eq!(winner.revision, 2);
+    let outcome = winner.decision.unwrap();
+    let other = if outcome == Outcome::Commit {
+        Outcome::Abort
+    } else {
+        Outcome::Commit
+    };
+    for (claimed, participant) in [
+        (other, r.participants[0]),
+        (
+            outcome,
+            Participant {
+                table: TableId(999),
+                ..r.participants[0]
+            },
+        ),
+    ] {
+        assert_eq!(
+            resolver.decision(&DecisionRequest::Ack {
+                reservation: r.clone(),
+                outcome: claimed,
+                participant
+            })?,
+            DecisionReply::Rejected
+        );
+    }
+    assert_eq!(record(resolver.decision(&decide(&r, outcome))?), winner);
+    for (i, p) in r.participants.iter().enumerate() {
+        let req = DecisionRequest::Ack {
+            reservation: r.clone(),
+            outcome,
+            participant: *p,
+        };
+        let result = record(resolver.decision(&req)?);
+        assert_eq!(result.revision, 3 + i as u64);
+        assert_eq!(record(resolver.decision(&req)?), result);
+    }
+    let settled = record(resolver.decision(&DecisionRequest::Reserve(r.clone()))?);
+    assert!(settled.settled());
+    let cursor = DecisionCursor {
+        bucket: r.id.bucket(),
+        after: None,
+    };
+    let DecisionReply::Page { records, .. } =
+        resolver.decision(&DecisionRequest::Unresolved { cursor, limit: 1 })?
+    else {
+        panic!()
+    };
+    assert!(records.is_empty());
+    model::binary::assert_unchecksummed_codec_contract(
+        &settled,
+        model::binary::Magic::TableWire,
+        DecisionRecord::encode,
+        DecisionRecord::decode,
+    );
+    model::binary::assert_rejects_legacy_json(DecisionRecord::decode);
+    Ok(())
+}
+
+#[test]
+fn abort_remains_recoverable_until_every_ack_and_replayable_afterwards() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let resolver = MicroStoreTx2pcResolver(&tables);
+    let r = reservation("kestrel-orchard");
+    let request = decide(&r, Outcome::Abort);
+    let page = DecisionRequest::Unresolved {
+        cursor: DecisionCursor {
+            bucket: r.id.bucket(),
+            after: None,
+        },
+        limit: 1,
+    };
+    let pending = || -> Result<Vec<DecisionRecord>> {
+        let DecisionReply::Page { records, .. } = resolver.decision(&page)? else {
+            panic!()
+        };
+        Ok(records)
+    };
+    let reserved = record(resolver.decision(&DecisionRequest::Reserve(r.clone()))?);
+    assert_eq!(pending()?, [reserved]);
+    let ack = |participant| DecisionRequest::Ack {
+        reservation: r.clone(),
+        outcome: Outcome::Abort,
+        participant,
+    };
+    assert_eq!(
+        resolver.decision(&ack(r.participants[0]))?,
+        DecisionReply::Rejected
+    );
+    let aborted = record(resolver.decision(&request)?);
+    assert_eq!(aborted.decision, Some(Outcome::Abort));
+    assert_eq!(pending()?, [aborted]);
+    let partial = record(resolver.decision(&ack(r.participants[1]))?);
+    assert_eq!(pending()?, [partial]);
+    let final_record = record(resolver.decision(&ack(r.participants[0]))?);
+    assert!(final_record.settled());
+    assert!(pending()?.is_empty());
+    assert_eq!(record(resolver.decision(&request)?), final_record);
+    assert_eq!(
+        resolver.decision(&decide(&r, Outcome::Commit))?,
+        DecisionReply::Rejected
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_bucket_pages_and_scope_isolation() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let resolver = MicroStoreTx2pcResolver(&tables);
+    let first = reservation("tundra-river");
+    let bucket = first.id.bucket();
+    let mut cursor = DecisionCursor {
+        bucket,
+        after: None,
+    };
+    for limit in [0, MAX_DECISION_PAGE + 1] {
+        assert_eq!(
+            resolver.decision(&DecisionRequest::Unresolved { cursor, limit })?,
+            DecisionReply::Rejected
+        );
+    }
+    let mut ids = vec![];
+    for i in 0..4096 {
+        let mut r = first.clone();
+        r.id.scope = model::ChunkId::from_bytes(&i32::to_be_bytes(i)).0;
+        if r.id.bucket() == bucket {
+            ids.push(r.id);
+            record(resolver.decision(&DecisionRequest::Reserve(r))?);
+            if ids.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(ids.len(), 3);
+    ids.sort_by_key(|id| id.key());
+    let mut observed = vec![];
+    for _ in 0..4 {
+        let DecisionReply::Page { records, next } =
+            resolver.decision(&DecisionRequest::Unresolved { cursor, limit: 1 })?
+        else {
+            panic!()
+        };
+        assert!(records.len() <= 1);
+        observed.extend(records.into_iter().map(|r| r.reservation.id));
+        let Some(next) = next else { break };
+        if next.bucket != bucket {
+            break;
+        }
+        cursor = next;
+    }
+    assert_eq!(observed, ids);
+    assert_eq!(
+        resolver.decision(&DecisionRequest::Lookup(first.id))?,
+        DecisionReply::Absent
+    );
+    Ok(())
+}
+
+#[test]
+fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Result<()> {
+    use pki::{
+        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use transport::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
+        start_multiplex_tls,
+    };
+    let dir = TempDir::new()?;
+    let r = reservation("winter-juniper-892");
+    {
+        let node = Node::open(dir.path())?;
+        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let resolver = MicroStoreTx2pcResolver(&t);
+        assert!(matches!(
+            resolver.decision(&DecisionRequest::Lookup(r.id)),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        // Discard the reply as if the connection broke after the durable put.
+        resolver.decision(&DecisionRequest::Reserve(r.clone()))?;
+    }
+    let node = Node::open(dir.path())?;
+    let tables = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let local = MicroStoreTx2pcResolver(&tables);
+    let lookup = DecisionRequest::Lookup(r.id);
+    let saved = record(local.decision(&lookup)?);
+    assert_eq!(saved.reservation, r);
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("decision-test", now)?;
+    let leaf = |serial, role, node_id| -> Result<_> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let cert = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        Ok((cert.cert_pem, kp.key_pem))
+    };
+    let (cert, key) = leaf(1, PeerRole::Agent, "decision-agent")?;
+    let (client, secret) = leaf(2, PeerRole::GatewayTable, "decision-gateway")?;
+    let start = || {
+        start_multiplex_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            MultiplexServices::default().with_table(
+                TableServices::new(tables.clone())
+                    .with_directory(tables.clone())
+                    .with_platform_ensure(tables.clone()),
+            ),
+            cert.as_bytes(),
+            key.as_bytes(),
+            ca.cert_pem().as_bytes(),
+        )
+    };
+    let server = start()?;
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(server.address()),
+        AgentPoolConfig::mtls(
+            ca.cert_pem().as_bytes(),
+            client.as_bytes(),
+            secret.as_bytes(),
+        )?,
+    )?;
+    let pooled = pool.pooled_table();
+    let gateway = &pooled as &dyn Tx2pcResolver;
+    assert_eq!(record(gateway.decision(&lookup)?), saved);
+    let schema =
+        tables.get_table_schema_by_name(&TableName::parse(platform_specs::TX_DECISIONS_TABLE)?)?;
+    let get = GetItemReq {
+        table_id: schema.id,
+        key: TableKey {
+            pk: KeyScalar::Binary(vec![r.id.bucket()]),
+            sk: Some(KeyScalar::Binary(r.id.key())),
+        },
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+    };
+    assert!(matches!(
+        pool.table_client()?.get_item(&get),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        pool.platform_table_client()?.get_item(&get),
+        Err(Error::Unauthorized)
+    ));
+    gateway.decision(&decide(&r, Outcome::Commit))?;
+    let second = start()?;
+    pool.replace_endpoints(2, vec![AgentEndpoint::direct(second.address())])?;
+    drop(server);
+    let committed = record(gateway.decision(&decide(&r, Outcome::Commit))?);
+    assert_eq!(committed.decision, Some(Outcome::Commit));
+    assert_eq!(record(local.decision(&lookup)?), committed);
+    assert_eq!(
+        gateway.decision(&decide(&r, Outcome::Abort))?,
+        DecisionReply::Rejected
+    );
+    let participant = r.participants[0];
+    let ack = DecisionRequest::Ack {
+        reservation: r.clone(),
+        outcome: Outcome::Commit,
+        participant,
+    };
+    assert_eq!(
+        record(gateway.decision(&ack)?),
+        record(local.decision(&ack)?)
+    );
+    let page = DecisionRequest::Unresolved {
+        cursor: DecisionCursor {
+            bucket: r.id.bucket(),
+            after: None,
+        },
+        limit: 1,
+    };
+    assert_eq!(gateway.decision(&page)?, local.decision(&page)?);
+    assert_eq!(tables.list_tables()?.len(), 1);
+    Ok(())
+}

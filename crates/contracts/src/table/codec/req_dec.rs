@@ -163,6 +163,7 @@ impl<'a> Reader<'a> {
             tag @ (14..=17 | 20 | 24..=25 | 29..=31) => self.read_directory_metrics_req(tag),
             tag @ (18 | 26) => self.read_cdc_req(tag),
             27 => self.read_fenced_req(),
+            32 => self.read_decision_request().map(TableRpcRequest::Decision),
             _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }

@@ -89,6 +89,7 @@ wire_enum!(PlatformService {
     Console,
     Function,
     Kvstore,
+    Table,
     System,
 });
 
@@ -393,5 +394,22 @@ impl From<contract::TableSpec> for TableSpec {
             created_at_ms: spec.created_at_ms,
             incarnation: spec.incarnation,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlatformService, contract};
+
+    #[test]
+    fn platform_service_round_trips_canonical_names() {
+        for &service in contract::PlatformService::ALL {
+            let wire = PlatformService::from(service);
+            let name = serde_json::to_value(wire).unwrap();
+            assert_eq!(name, service.as_str());
+            let decoded = serde_json::from_value::<PlatformService>(name).unwrap();
+            assert_eq!(contract::PlatformService::from(decoded), service);
+        }
+        assert!(serde_json::from_str::<PlatformService>(r#""unknown""#).is_err());
     }
 }

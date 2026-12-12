@@ -212,6 +212,10 @@ impl Writer<'_> {
         version: TableWireVersion,
     ) -> Result<()> {
         match req {
+            TableRpcRequest::Decision(r) => {
+                self.u8(32);
+                self.write_decision_request(r)
+            }
             TableRpcRequest::PutItem(r) => self.write_put_item(r),
             TableRpcRequest::GetItem(r) => self.write_get_item(r),
             TableRpcRequest::UpdateItem(r) => self.write_update_item(r),
