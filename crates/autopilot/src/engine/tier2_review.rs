@@ -228,7 +228,7 @@ impl AutopilotEngine {
             // Re-validate card is still Pending (human operator may have decided it while LLM was in-flight).
             if !self.is_card_still_pending(&item.card_id) {
                 if let Some(stored) = self.cards.iter().find(|c| c.card_id == item.card_id) {
-                    *card = stored.clone();
+                    *card = stored.as_ref().clone();
                 }
                 self.sync_prescription_from_history(&mut eval.prescription);
                 continue;
@@ -291,7 +291,7 @@ impl AutopilotEngine {
     fn sync_eval_from_stored_state(&self, eval: &mut DecisionEvalResult) {
         for card in &mut eval.blocked_cards {
             if let Some(stored) = self.cards.iter().find(|c| c.card_id == card.card_id) {
-                *card = stored.clone();
+                *card = stored.as_ref().clone();
             }
         }
         self.sync_prescription_from_history(&mut eval.prescription);
@@ -405,7 +405,7 @@ impl AutopilotEngine {
                             detail,
                         );
                         if let Some(stored) = self.cards.iter().find(|c| c.card_id == card_id) {
-                            *card = stored.clone();
+                            *card = stored.as_ref().clone();
                         }
                         self.sync_prescription_from_history(prescription);
                     }
@@ -454,7 +454,7 @@ impl AutopilotEngine {
 
     fn store_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
         if let Some(stored) = self.cards.iter_mut().find(|c| c.card_id == card_id) {
-            stored.ai_review = Some(review.clone());
+            Arc::make_mut(stored).ai_review = Some(review.clone());
         }
         self.decision.attach_card_review(card_id, review);
     }

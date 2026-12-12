@@ -1,6 +1,7 @@
 //! Bounded in-memory prescription history and approval-card synchronization.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use super::{
     features::ClusterFeatureVector,
@@ -40,7 +41,7 @@ pub(super) struct DefaultAdvisoryArgs<'a> {
 
 /// Bounded ring buffer of recent [`DecisionPrescription`] records.
 pub(super) struct PrescriptionHistory {
-    prescriptions: VecDeque<DecisionPrescription>,
+    prescriptions: VecDeque<Arc<DecisionPrescription>>,
     last_prescription_seq: u64,
 }
 
@@ -52,12 +53,15 @@ impl PrescriptionHistory {
         }
     }
 
-    pub(super) fn entries(&self) -> &VecDeque<DecisionPrescription> {
+    pub(super) fn entries(&self) -> &VecDeque<Arc<DecisionPrescription>> {
         &self.prescriptions
     }
 
     pub(super) fn clone_list(&self) -> Vec<DecisionPrescription> {
-        self.prescriptions.iter().cloned().collect()
+        self.prescriptions
+            .iter()
+            .map(|rx| rx.as_ref().clone())
+            .collect()
     }
 
     pub(super) fn next_sequence(&self) -> Result<u64, String> {
@@ -75,7 +79,7 @@ impl PrescriptionHistory {
         if self.prescriptions.len() == MAX_RETAINED_PRESCRIPTIONS {
             self.prescriptions.pop_front();
         }
-        self.prescriptions.push_back(prescription);
+        self.prescriptions.push_back(Arc::new(prescription));
     }
 
     pub(super) fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
@@ -95,7 +99,7 @@ impl PrescriptionHistory {
     ) {
         for rx in &mut self.prescriptions {
             if rx.approval_card_id.as_deref() == Some(card_id) {
-                rx.status = new_status;
+                Arc::make_mut(rx).status = new_status;
             }
         }
     }
@@ -121,13 +125,13 @@ impl PrescriptionHistory {
             .saturating_sub(MAX_RETAINED_PRESCRIPTIONS);
         self.prescriptions.clear();
         self.prescriptions
-            .extend(prescriptions.into_iter().skip(skip));
+            .extend(prescriptions.into_iter().skip(skip).map(Arc::new));
     }
 
     pub(super) fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
         for rx in &mut self.prescriptions {
             if rx.approval_card_id.as_deref() == Some(card_id) {
-                rx.ai_review = Some(review.clone());
+                Arc::make_mut(rx).ai_review = Some(review.clone());
             }
         }
     }

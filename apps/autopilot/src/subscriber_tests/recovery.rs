@@ -180,7 +180,7 @@ async fn failed_initial_cursor_save_retains_cutoff_and_ingests_intervening_event
     )
     .unwrap();
 
-    // First-start scan finds tail=10, but persisting the initial cursor fails.
+    // First-start lookup finds tail=10, but persisting the initial cursor fails.
     table.fail_cursor_write.store(true, Ordering::Release);
     let mut state =
         initialize_subscriber_state(&store, fetch_from_vec(Arc::clone(&initial_outbox))).await;
@@ -229,7 +229,7 @@ async fn failed_initial_cursor_save_respects_durable_cursor_from_another_leader(
     )
     .unwrap();
 
-    // Replica A scans tail=10, but its initial cursor save fails.
+    // Replica A reads tail=10, but its initial cursor save fails.
     table.fail_cursor_write.store(true, Ordering::Release);
     let mut state =
         initialize_subscriber_state(&store_a, fetch_from_vec(Arc::clone(&initial_outbox))).await;
@@ -380,4 +380,93 @@ async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succee
     assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
 
     srv.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
+    use autopilot::Tier2ApprovalMode::{AutoApprove, ManualOnly};
+    let table = FaultInjectingPlatformTable::new();
+    let open =
+        |id: &str| Arc::new(PlatformTableAutopilotStore::open(table.client(), id, 15_000).unwrap());
+    let service = |store| {
+        Arc::new(
+            AutopilotService::new_with_durability_for_test(
+                autopilot::AutopilotConfig {
+                    tier2_approval_mode: AutoApprove,
+                    ..Default::default()
+                },
+                Arc::new(crate::backend::MockDisconnectedBackend),
+                store,
+            )
+            .unwrap(),
+        )
+    };
+    let a = open("leader");
+    let b = open("standby");
+    a.try_become_leader(now_ms()).unwrap();
+    let leader = service(a.clone());
+    let standby = service(b.clone());
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
+    let select = |mode: autopilot::Tier2ApprovalMode| crate::SetModeRequest {
+        mode: mode.to_string(),
+    };
+    assert!(standby.set_mode(select(ManualOnly)).await.is_err());
+    leader.set_mode(select(ManualOnly)).await.unwrap();
+    table.fail_mode_write.store(true, Ordering::Release);
+    assert!(leader.set_mode(select(AutoApprove)).await.is_err());
+    assert_eq!(
+        leader.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    table.fail_mode_write.store(false, Ordering::Release);
+    drop(leader);
+    let restarted = service(open("restart"));
+    assert_eq!(
+        restarted.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    a.release_lease().unwrap();
+    let mut state = SubscriberState::default();
+    poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
+    assert!(state.was_leader);
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    standby
+        .ingest_alert(autopilot::AlertEvent {
+            event_id: "takeover".into(),
+            cluster: "prod".into(),
+            zone: "az".into(),
+            subject: "node-1".into(),
+            event_type: "io.gamja.cluster.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: now_ms(),
+            summary: "degraded".into(),
+            details: serde_json::json!({"offline_nodes":1}),
+        })
+        .await
+        .unwrap();
+    let status = standby.status().await.unwrap();
+    assert_eq!(status.pending_count, 1);
+    assert!(status.cards[0].dossier.is_some());
+    assert!(status.cards[0].ai_review.is_none());
+
+    // The next poll sees Leader again even though a different replica led in between.
+    let other = open("intervening");
+    other.try_become_leader(now_ms() + 30_000).unwrap();
+    service(other.clone())
+        .set_mode(select(AutoApprove))
+        .await
+        .unwrap();
+    other.release_lease().unwrap();
+    poll_subscriber_once(&mut state, &standby, &b, fetch_from_vec(Arc::new(vec![]))).await;
+    assert!(state.was_leader);
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
 }

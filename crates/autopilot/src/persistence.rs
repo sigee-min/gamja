@@ -2,6 +2,7 @@
 //! and CAS-fenced multi-replica active-passive leader election for Autopilot.
 
 use crate::{
+    Tier2ApprovalMode,
     audit::{AuditCheckpoint, AuditEntry},
     decision::DecisionPrescription,
     policy::HumanApprovalCard,
@@ -29,6 +30,7 @@ const LEASE_PK_ATTR: &str = "lease_key";
 const ACTIVE_LEASE_KEY: &str = "active-leader";
 const STATE_PK_ATTR: &str = "state_key";
 const CURSOR_STATE_KEY: &str = "outbox-cursor";
+const MODE_STATE_KEY: &str = "tier2-approval-mode";
 const ENGINE_STATE_KEY: &str = "engine-state";
 const AUDIT_PK_ATTR: &str = "stream_key";
 const AUDIT_SK_ATTR: &str = "seq";
@@ -64,6 +66,8 @@ struct ReplicaLeaseRecord {
 
 /// Hexagonal durability and fencing port consumed by [`crate::AutopilotEngine`].
 pub trait AutopilotDurabilityPort: Send + Sync {
+    fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String>;
+    fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String>;
     fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String>;
     fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String>;
     fn verify_replica_fence(&self) -> std::result::Result<(), String>;
@@ -354,65 +358,88 @@ impl PlatformTableAutopilotStore {
 
     /// Load the last durably persisted outbox sequence cursor from `_gamja.autopilot.state`.
     pub fn load_outbox_cursor(&self) -> std::result::Result<Option<u64>, String> {
+        self.read_state(CURSOR_STATE_KEY)?
+            .map(|item| parse_u64_attr(&item, "last_seq"))
+            .transpose()
+    }
+
+    fn read_state(&self, key: &str) -> std::result::Result<Option<Item>, String> {
         let resp = self
             .client
             .tables()
             .get_item(&GetItemReq {
                 table_id: self.state_table,
                 key: TableKey {
-                    pk: KeyScalar::String(CURSOR_STATE_KEY.to_owned()),
+                    pk: KeyScalar::String(key.to_owned()),
                     sk: None,
                 },
                 consistent_read: true,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
             })
-            .map_err(|e| format!("failed to read autopilot outbox cursor: {e}"))?;
-        let Some(item) = resp.item else {
-            return Ok(None);
-        };
-        parse_u64_attr(&item, "last_seq").map(Some)
+            .map_err(|e| format!("failed to read autopilot {key}: {e}"))?;
+        Ok(resp.item)
     }
 
     /// Durably persist `last_seq` in `_gamja.autopilot.state` only while holding the active CAS fence.
     pub fn save_outbox_cursor(&self, last_seq: u64, at_ms: u64) -> std::result::Result<(), String> {
+        self.write_fenced_state(
+            CURSOR_STATE_KEY,
+            "last_seq",
+            AttributeValue::N(last_seq.to_string()),
+            at_ms,
+        )
+    }
+
+    fn write_fenced_state(
+        &self,
+        key: &str,
+        field: &str,
+        value: AttributeValue,
+        at_ms: u64,
+    ) -> std::result::Result<(), String> {
         let fence_epoch = self.verify_lease_at(at_ms)?;
+        self.put_state(key, field, value, at_ms, Some(fence_epoch))
+    }
+
+    fn put_state(
+        &self,
+        key: &str,
+        field: &str,
+        value: AttributeValue,
+        at_ms: u64,
+        epoch: Option<u64>,
+    ) -> std::result::Result<(), String> {
         let item = BTreeMap::from([
-            (
-                STATE_PK_ATTR.to_owned(),
-                AttributeValue::S(CURSOR_STATE_KEY.to_owned()),
-            ),
-            (
-                "last_seq".to_owned(),
-                AttributeValue::N(last_seq.to_string()),
-            ),
+            (STATE_PK_ATTR.to_owned(), AttributeValue::S(key.to_owned())),
+            (field.to_owned(), value),
             (
                 "fence_epoch".to_owned(),
-                AttributeValue::N(fence_epoch.to_string()),
+                AttributeValue::N(epoch.unwrap_or_default().to_string()),
             ),
             (
                 "updated_at_ms".to_owned(),
                 AttributeValue::N(at_ms.to_string()),
             ),
         ]);
-        let cond = ConditionExpr {
+        let condition = epoch.map(|fence_epoch| ConditionExpr {
             expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
             expr_attr_names: BTreeMap::new(),
             expr_attr_values: BTreeMap::from([(
                 ":epoch".to_owned(),
                 AttributeValue::N(fence_epoch.to_string()),
             )]),
-        };
+        });
         self.client
             .tables()
             .put_item(&PutItemReq {
                 table_id: self.state_table,
                 item,
-                condition: Some(cond),
+                condition,
                 return_values: ReturnValues::None,
             })
             .map(|_| ())
-            .map_err(|e| format!("failed to persist autopilot outbox cursor: {e}"))
+            .map_err(|e| format!("failed to persist autopilot {key}: {e}"))
     }
 
     pub fn audit_mirror_diagnostics(&self) -> AuditMirrorDiagnostics {
@@ -481,22 +508,31 @@ impl PlatformTableAutopilotStore {
 }
 
 impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
+    fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
+        let Some(item) = self.read_state(MODE_STATE_KEY)? else {
+            return Ok(None);
+        };
+        match item.get("mode") {
+            Some(AttributeValue::S(value)) => Tier2ApprovalMode::parse(value),
+            _ => None,
+        }
+        .map(Some)
+        .ok_or_else(|| "corrupt autopilot Tier-2 approval mode".to_owned())
+    }
+
+    // Only an explicit operator selection writes this row. Background engine saves
+    // cannot replace a selection with a standby replica's boot default.
+    fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
+        self.write_fenced_state(
+            MODE_STATE_KEY,
+            "mode",
+            AttributeValue::S(mode.to_string()),
+            now_ms(),
+        )
+    }
+
     fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
-        let resp = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: self.state_table,
-                key: TableKey {
-                    pk: KeyScalar::String(ENGINE_STATE_KEY.to_owned()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(|e| format!("failed to read autopilot engine state: {e}"))?;
-        let Some(item) = resp.item else {
+        let Some(item) = self.read_state(ENGINE_STATE_KEY)? else {
             return Ok(None);
         };
         let Some(AttributeValue::B(bytes)) = item.get("payload") else {
@@ -510,39 +546,13 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
     fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String> {
         let bytes = serde_json::to_vec(state)
             .map_err(|e| format!("failed to encode autopilot engine state: {e}"))?;
-        let epoch = self.held_epoch().unwrap_or(0);
-        let item = BTreeMap::from([
-            (
-                STATE_PK_ATTR.to_owned(),
-                AttributeValue::S(ENGINE_STATE_KEY.to_owned()),
-            ),
-            ("payload".to_owned(), AttributeValue::B(bytes)),
-            (
-                "fence_epoch".to_owned(),
-                AttributeValue::N(epoch.to_string()),
-            ),
-            (
-                "updated_at_ms".to_owned(),
-                AttributeValue::N(now_ms().to_string()),
-            ),
-        ]);
-        let condition = (epoch > 0).then(|| ConditionExpr {
-            expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":epoch".to_owned(),
-                AttributeValue::N(epoch.to_string()),
-            )]),
-        });
-        self.client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: self.state_table,
-                item,
-                condition,
-                return_values: ReturnValues::None,
-            })
-            .map_err(|e| format!("failed to persist autopilot engine state: {e}"))?;
+        self.put_state(
+            ENGINE_STATE_KEY,
+            "payload",
+            AttributeValue::B(bytes),
+            now_ms(),
+            self.held_epoch(),
+        )?;
         self.sync_audit_entries(&state.audit_entries);
         Ok(())
     }
@@ -600,7 +610,6 @@ fn parse_u64_attr(item: &Item, attr: &str) -> std::result::Result<u64, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::{

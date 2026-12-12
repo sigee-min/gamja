@@ -87,7 +87,7 @@ pub enum CoalesceDecision {
 #[derive(Clone, Debug)]
 struct ActiveIncident {
     seq: u64,
-    incident: CoalescedIncident,
+    incident: Arc<CoalescedIncident>,
 }
 
 /// Groups correlated/flapping alerts on `(cluster, zone, subject)` inside a `window_ms` window.
@@ -118,15 +118,21 @@ impl IncidentCoalescer {
         self.window_ms
     }
 
-    pub fn active_incidents(&self) -> Vec<&CoalescedIncident> {
+    pub fn active_incidents(&self) -> Vec<Arc<CoalescedIncident>> {
         self.expiry_order
             .values()
-            .filter_map(|id| self.incidents.get(id).map(|entry| &entry.incident))
+            .filter_map(|id| {
+                self.incidents
+                    .get(id)
+                    .map(|entry| Arc::clone(&entry.incident))
+            })
             .collect()
     }
 
     pub fn get(&self, incident_id: &str) -> Option<&CoalescedIncident> {
-        self.incidents.get(incident_id).map(|entry| &entry.incident)
+        self.incidents
+            .get(incident_id)
+            .map(|entry| entry.incident.as_ref())
     }
 
     /// Ingest an alert, opening a root ticket or suppressing a duplicate within the window.
@@ -150,6 +156,7 @@ impl IncidentCoalescer {
             let within_window = alert.timestamp_ms >= existing.first_seen_ms
                 && alert.timestamp_ms.saturating_sub(existing.first_seen_ms) <= self.window_ms;
             if within_window {
+                let existing = Arc::make_mut(existing);
                 existing.last_seen_ms = existing.last_seen_ms.max(alert.timestamp_ms);
                 existing.alert_count += 1;
                 existing.suppressed_duplicates += 1;
@@ -199,7 +206,7 @@ impl IncidentCoalescer {
             id,
             ActiveIncident {
                 seq,
-                incident: incident.clone(),
+                incident: Arc::new(incident.clone()),
             },
         );
         CoalesceDecision::NewRoot(incident)
@@ -303,10 +310,46 @@ impl MaintenanceMarker {
     }
 }
 
+/// Built off-lock from one controller response. Request order breaks ties
+/// when concurrent refreshes observe the same committed controller state.
+#[derive(Clone, Debug)]
+pub struct ControllerMaintenance {
+    version: (u64, u64, u64, std::time::Instant),
+    markers: Vec<MaintenanceMarker>,
+}
+
+impl ControllerMaintenance {
+    pub fn new(
+        term: u64,
+        revision: u64,
+        applied_order: u64,
+        requested: std::time::Instant,
+        markers: impl IntoIterator<Item = MaintenanceMarker>,
+    ) -> Self {
+        let mut positions = HashMap::new();
+        let mut batch = Vec::new();
+        for marker in markers {
+            let pos = *positions
+                .entry(marker.marker_id.clone())
+                .or_insert(batch.len());
+            if pos == batch.len() {
+                batch.push(marker);
+            } else {
+                batch[pos] = marker;
+            }
+        }
+        Self {
+            version: (term, revision, applied_order, requested),
+            markers: batch,
+        }
+    }
+}
+
 /// Guards against autonomous remediation/failover during active planned maintenance.
 #[derive(Clone, Debug, Default)]
 pub struct MaintenanceConflictGuard {
-    in_flight_maintenance: Vec<MaintenanceMarker>,
+    local: Vec<MaintenanceMarker>,
+    controller: Option<ControllerMaintenance>,
     #[cfg(test)]
     lookups: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -317,25 +360,38 @@ impl MaintenanceConflictGuard {
     }
 
     pub fn register_marker(&mut self, marker: MaintenanceMarker) {
-        self.in_flight_maintenance
-            .retain(|m| m.marker_id != marker.marker_id);
-        self.in_flight_maintenance.push(marker);
+        self.local.retain(|m| m.marker_id != marker.marker_id);
+        self.local.push(marker);
     }
 
     pub fn clear_marker(&mut self, marker_id: &str) -> bool {
-        let before = self.in_flight_maintenance.len();
-        self.in_flight_maintenance
-            .retain(|m| m.marker_id != marker_id);
-        self.in_flight_maintenance.len() != before
+        let before = self.local.len();
+        self.local.retain(|m| m.marker_id != marker_id);
+        self.local.len() != before
     }
 
     pub fn prune_expired(&mut self, now_ms: u64) {
-        self.in_flight_maintenance
-            .retain(|m| m.expires_at_ms.is_none_or(|exp| now_ms <= exp));
+        let keep = |m: &MaintenanceMarker| m.expires_at_ms.is_none_or(|exp| now_ms <= exp);
+        self.local.retain(keep);
+        if let Some(snapshot) = &mut self.controller {
+            snapshot.markers.retain(keep);
+        }
     }
 
-    pub fn in_flight_markers(&self) -> &[MaintenanceMarker] {
-        &self.in_flight_maintenance
+    pub fn replace_controller(&mut self, snapshot: ControllerMaintenance) {
+        if self
+            .controller
+            .as_ref()
+            .is_none_or(|old| old.version < snapshot.version)
+        {
+            self.controller = Some(snapshot);
+        }
+    }
+
+    pub fn in_flight_markers(&self) -> impl Iterator<Item = &MaintenanceMarker> {
+        self.local
+            .iter()
+            .chain(self.controller.iter().flat_map(|s| &s.markers))
     }
 
     pub(crate) fn active_for_alert(&self, alert: &AlertEvent) -> Option<&MaintenanceMarker> {
@@ -358,8 +414,7 @@ impl MaintenanceConflictGuard {
         #[cfg(test)]
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.in_flight_maintenance
-            .iter()
+        self.in_flight_markers()
             .find(|m| m.is_active_at(now_ms) && m.matches_scope(cluster, zone, subject))
     }
 
@@ -372,15 +427,12 @@ impl MaintenanceConflictGuard {
     ) -> bool {
         match scope {
             crate::policy::MaintenanceScopeKind::None => false,
-            crate::policy::MaintenanceScopeKind::ClusterWide => self
-                .in_flight_maintenance
-                .iter()
-                .any(|m| m.is_active_at(now_ms)),
-            crate::policy::MaintenanceScopeKind::TargetNode => {
-                self.in_flight_maintenance.iter().any(|m| {
-                    m.is_active_at(now_ms) && m.subject.as_deref().is_none_or(|s| Some(s) == target)
-                })
+            crate::policy::MaintenanceScopeKind::ClusterWide => {
+                self.in_flight_markers().any(|m| m.is_active_at(now_ms))
             }
+            crate::policy::MaintenanceScopeKind::TargetNode => self.in_flight_markers().any(|m| {
+                m.is_active_at(now_ms) && m.subject.as_deref().is_none_or(|s| Some(s) == target)
+            }),
         }
     }
 }
@@ -651,5 +703,71 @@ mod tests {
             ),
             (10_000, 9_999, MAX_CORRELATED_EVENT_IDS, MAX_EVENT_TYPES)
         );
+    }
+
+    #[test]
+    fn maintenance_batch_is_atomic_ordered_and_preserves_local_ownership() {
+        let make = |node: &str| MaintenanceMarker {
+            marker_id: "shared".into(),
+            kind: MaintenanceKind::Drain,
+            cluster: "prod".into(),
+            zone: None,
+            subject: Some(node.into()),
+            started_at_ms: 1,
+            expires_at_ms: Some(60000),
+            reason: String::new(),
+        };
+        let mut guard = MaintenanceConflictGuard::new();
+        guard.register_marker(make("local"));
+        let start = std::time::Instant::now();
+        guard.replace_controller(ControllerMaintenance::new(
+            1,
+            1,
+            1,
+            start,
+            [make("controller")],
+        ));
+        let active = |guard: &MaintenanceConflictGuard, node: &str| {
+            guard.active_conflict("prod", None, Some(node), 2).is_some()
+        };
+        assert!(active(&guard, "controller"));
+        let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.replace_controller(ControllerMaintenance::new(
+                1,
+                2,
+                2,
+                start,
+                (0..2).map(|i| {
+                    assert_eq!(i, 0, "simulated crash before second marker");
+                    make("partial")
+                }),
+            ));
+        }));
+        assert!(aborted.is_err());
+        assert!(active(&guard, "controller"));
+        assert!(!active(&guard, "partial"));
+        guard.replace_controller(ControllerMaintenance::new(1, 3, 3, start, []));
+        guard.replace_controller(ControllerMaintenance::new(1, 2, 2, start, [make("stale")]));
+        assert!(active(&guard, "local"));
+        assert!(!active(&guard, "controller"));
+        assert!(!active(&guard, "stale"));
+        for n in [512, 1024] {
+            let mut visits = 0;
+            let batch = ControllerMaintenance::new(
+                2,
+                n,
+                n,
+                start,
+                (0..n).map(|i| {
+                    visits += 1;
+                    MaintenanceMarker {
+                        marker_id: i.to_string(),
+                        ..make("node")
+                    }
+                }),
+            );
+            assert_eq!(visits, n);
+            assert_eq!(batch.markers.len(), n as usize);
+        }
     }
 }

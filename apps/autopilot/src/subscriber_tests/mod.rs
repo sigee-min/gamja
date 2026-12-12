@@ -11,6 +11,7 @@ pub(super) struct FaultInjectingPlatformTable {
     next_id: AtomicU64,
     items:
         parking_lot::Mutex<BTreeMap<(contracts::table::TableId, String), contracts::table::Item>>,
+    pub(super) fail_mode_write: AtomicBool,
     pub(super) fail_cursor_read: AtomicBool,
     pub(super) fail_cursor_write: AtomicBool,
 }
@@ -21,6 +22,7 @@ impl FaultInjectingPlatformTable {
             tables: parking_lot::Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
             items: parking_lot::Mutex::new(BTreeMap::new()),
+            fail_mode_write: AtomicBool::default(),
             fail_cursor_read: AtomicBool::new(false),
             fail_cursor_write: AtomicBool::new(false),
         })
@@ -114,6 +116,9 @@ impl contracts::table::TablePort for FaultInjectingPlatformTable {
         req: &contracts::table::PutItemReq,
     ) -> model::Result<contracts::table::PutItemResp> {
         let key_str = Self::item_key_str(&req.item);
+        if req.item.contains_key("mode") && self.fail_mode_write.load(Ordering::Acquire) {
+            return Err(model::Error::backend_message("injected mode write failure"));
+        }
         if key_str == "outbox-cursor" && self.fail_cursor_write.load(Ordering::Acquire) {
             return Err(model::Error::backend_message(
                 "injected cursor write failure",
@@ -228,10 +233,9 @@ impl crate::backend::AutopilotRuntimeBackend for FaultInjectingBackend {
 
     fn sync_maintenance_markers(
         &self,
-        guard: &mut autopilot::MaintenanceConflictGuard,
         cluster: &str,
         ts_ms: u64,
-    ) -> model::Result<()> {
+    ) -> model::Result<autopilot::ControllerMaintenance> {
         if self.fail_sync_invalid_arg.load(Ordering::Acquire) {
             return Err(model::Error::InvalidArgument(
                 "injected downstream invalid argument".into(),
@@ -242,7 +246,7 @@ impl crate::backend::AutopilotRuntimeBackend for FaultInjectingBackend {
                 "injected maintenance sync failure",
             ));
         }
-        self.inner.sync_maintenance_markers(guard, cluster, ts_ms)
+        self.inner.sync_maintenance_markers(cluster, ts_ms)
     }
 }
 
@@ -321,12 +325,15 @@ pub(super) fn mk_ransomware_record(seq: u64) -> OutboxEventRecord {
 
 pub(super) fn fetch_from_vec(
     outbox: Arc<Vec<OutboxEventRecord>>,
-) -> impl Fn(u64, usize) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static {
-    move |since: u64, limit: usize| {
+) -> impl Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static {
+    move |query| {
+        let OutboxQuery::After(since) = query else {
+            return Ok(outbox.last().cloned().into_iter().collect());
+        };
         Ok(outbox
             .iter()
             .filter(|r| r.seq > since)
-            .take(limit)
+            .take(OUTBOX_BATCH_LIMIT)
             .cloned()
             .collect())
     }

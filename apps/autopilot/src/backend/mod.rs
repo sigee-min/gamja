@@ -12,7 +12,7 @@ use self::{
     },
 };
 use autopilot::{
-    BoxFuture, ClusterBackend, ExecutionContext, MaintenanceConflictGuard, Tier0Tool, Tier1Action,
+    BoxFuture, ClusterBackend, ControllerMaintenance, ExecutionContext, Tier0Tool, Tier1Action,
     Tier2Action,
 };
 use transport::ControllerClient;
@@ -24,10 +24,9 @@ pub(crate) trait AutopilotRuntimeBackend: ClusterBackend {
     fn live_decision_snapshot(&self) -> model::Result<(String, serde_json::Value)>;
     fn sync_maintenance_markers(
         &self,
-        guard: &mut MaintenanceConflictGuard,
         cluster: &str,
         now_ms: u64,
-    ) -> model::Result<()>;
+    ) -> model::Result<ControllerMaintenance>;
 }
 
 /// Narrow metadata-only + gated operational backend adapter over a live [`ControllerClient`].
@@ -61,14 +60,13 @@ impl ControllerBackend {
     }
 
     /// Synchronize live `in_flight_maintenance` flags from controller snapshot into
-    /// `MaintenanceConflictGuard` so planned maintenance suppresses autonomous remediation.
+    /// `ControllerMaintenance` so planned maintenance suppresses autonomous remediation.
     pub fn sync_maintenance_markers(
         &self,
-        guard: &mut MaintenanceConflictGuard,
         cluster: &str,
         now_ms: u64,
-    ) -> model::Result<()> {
-        snapshot::sync_maintenance_markers(&self.controller, guard, cluster, now_ms)
+    ) -> model::Result<ControllerMaintenance> {
+        snapshot::sync_maintenance_markers(&self.controller, cluster, now_ms)
     }
 
     fn run_blocking<'a, F>(
@@ -99,11 +97,10 @@ impl AutopilotRuntimeBackend for ControllerBackend {
 
     fn sync_maintenance_markers(
         &self,
-        guard: &mut MaintenanceConflictGuard,
         cluster: &str,
         now_ms: u64,
-    ) -> model::Result<()> {
-        ControllerBackend::sync_maintenance_markers(self, guard, cluster, now_ms)
+    ) -> model::Result<ControllerMaintenance> {
+        ControllerBackend::sync_maintenance_markers(self, cluster, now_ms)
     }
 }
 
@@ -198,13 +195,14 @@ impl AutopilotRuntimeBackend for MockDisconnectedBackend {
         Ok(("default".to_owned(), serde_json::Value::Null))
     }
 
-    fn sync_maintenance_markers(
-        &self,
-        _: &mut MaintenanceConflictGuard,
-        _: &str,
-        _: u64,
-    ) -> model::Result<()> {
-        Ok(())
+    fn sync_maintenance_markers(&self, _: &str, _: u64) -> model::Result<ControllerMaintenance> {
+        Ok(ControllerMaintenance::new(
+            0,
+            0,
+            0,
+            std::time::Instant::now(),
+            [],
+        ))
     }
 }
 

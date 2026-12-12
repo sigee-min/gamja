@@ -517,7 +517,7 @@ impl AutopilotEngine {
             dossier: None,
             ai_review: None,
         };
-        self.cards.push(card.clone());
+        self.cards.push(card.clone().into());
         self.prune_cards();
         card
     }

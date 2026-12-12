@@ -11,7 +11,12 @@ use tokio::{sync::watch, task::JoinHandle};
 use transport::ControllerClient;
 
 const OUTBOX_BATCH_LIMIT: usize = 128;
-const MAX_TAIL_INIT_PAGES: usize = 64;
+
+enum OutboxQuery {
+    Newest,
+    After(u64),
+}
+
 /// Lower bound on the nominal outbox poll interval before `±20%` jitter is applied.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -87,8 +92,17 @@ impl EventSubscriberHandle {
         state_store: Arc<PlatformTableAutopilotStore>,
     ) -> Self {
         let (stop, mut stopping) = watch::channel(false);
-        let fetch_batch = move |since: u64, limit: usize| ctrl.list_outbox_events(since, limit);
+        let fetch_batch = move |query| match query {
+            OutboxQuery::Newest => ctrl.list_newest_outbox_events(1),
+            OutboxQuery::After(since) => ctrl.list_outbox_events(since, OUTBOX_BATCH_LIMIT),
+        };
+        let boot_epoch = state_store.held_epoch();
         let mut state = initialize_subscriber_state(&state_store, fetch_batch.clone()).await;
+        // A standby can acquire the lease between engine construction and startup.
+        // Force the first poll to reload that leader's durable policy before ingest.
+        if state_store.held_epoch() != boot_epoch {
+            state.was_leader = false;
+        }
 
         let mut schedule = model::JitterSchedule::new_default(poll_base_interval(poll_interval));
         let task = tokio::spawn(async move {
@@ -124,7 +138,7 @@ async fn initialize_subscriber_state<F>(
     fetch_batch: F,
 ) -> SubscriberState
 where
-    F: FnMut(u64, usize) -> model::Result<Vec<OutboxEventRecord>> + Send + 'static,
+    F: FnOnce(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + 'static,
 {
     let mut state = SubscriberState::default();
     let s = Arc::clone(state_store);
@@ -146,7 +160,7 @@ async fn sync_cursor_for_leader<F>(
     fetch_batch: F,
 ) -> bool
 where
-    F: FnMut(u64, usize) -> model::Result<Vec<OutboxEventRecord>> + Send + 'static,
+    F: FnOnce(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + 'static,
 {
     let s = Arc::clone(state_store);
     let cursor_res = tokio::task::spawn_blocking(move || s.load_outbox_cursor()).await;
@@ -167,7 +181,8 @@ where
                 Some(cutoff) => cutoff,
                 None => {
                     let tail_res = tokio::task::spawn_blocking(move || {
-                        advance_to_outbox_tail(fetch_batch, MAX_TAIL_INIT_PAGES)
+                        fetch_batch(OutboxQuery::Newest)
+                            .map(|events| events.first().map_or(0, |event| event.seq))
                     })
                     .await;
                     let Ok(Ok(tail)) = tail_res else {
@@ -204,13 +219,16 @@ async fn poll_subscriber_once<F>(
     state_store: &Arc<PlatformTableAutopilotStore>,
     fetch_batch: F,
 ) where
-    F: Fn(u64, usize) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
+    F: Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
 {
+    let previous_epoch = state_store.held_epoch();
     let s = Arc::clone(state_store);
     let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
     let can_poll = match outcome {
-        Ok(Ok(LeaseAcquireOutcome::Leader { .. })) => {
-            if !state.was_leader {
+        Ok(Ok(LeaseAcquireOutcome::Leader { fence_epoch })) => {
+            // Another replica may have led and released between two polls.
+            if !state.was_leader || previous_epoch != Some(fence_epoch) {
+                state.was_leader = false;
                 if service.reload_state_snapshot().await.is_err() {
                     false
                 } else {
@@ -232,36 +250,13 @@ async fn poll_subscriber_once<F>(
 
     let since = state.last_seq;
     let batch_res =
-        tokio::task::spawn_blocking(move || fetch_batch(since, OUTBOX_BATCH_LIMIT)).await;
+        tokio::task::spawn_blocking(move || fetch_batch(OutboxQuery::After(since))).await;
     if let Ok(Ok(records)) = batch_res {
         let ok = process_outbox_batch(&records, &mut state.last_seq, service, state_store).await;
         if !ok {
             state.was_leader = false;
         }
     }
-}
-
-/// Advance `last_seq` to the current controller outbox tail without calling `ingest_alert`.
-/// Bounded by `max_pages` so startup terminates cleanly even under continuous event load.
-fn advance_to_outbox_tail<F>(mut fetch_batch: F, max_pages: usize) -> model::Result<u64>
-where
-    F: FnMut(u64, usize) -> model::Result<Vec<OutboxEventRecord>>,
-{
-    let mut last_seq: u64 = 0;
-    for _ in 0..max_pages {
-        let records = fetch_batch(last_seq, OUTBOX_BATCH_LIMIT)?;
-        let Some(page_max) = records.iter().map(|r| r.seq).max() else {
-            break;
-        };
-        if page_max <= last_seq {
-            break;
-        }
-        last_seq = page_max;
-        if records.len() < OUTBOX_BATCH_LIMIT {
-            break;
-        }
-    }
-    Ok(last_seq)
 }
 
 async fn process_outbox_batch(

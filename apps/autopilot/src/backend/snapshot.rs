@@ -1,8 +1,6 @@
 //! Cluster metadata snapshot & maintenance marker synchronization for `ControllerBackend`.
 
-use autopilot::{
-    MaintenanceConflictGuard, MaintenanceKind as AutopilotMaintKind, MaintenanceMarker,
-};
+use autopilot::{ControllerMaintenance, MaintenanceKind as AutopilotMaintKind, MaintenanceMarker};
 use contracts::{
     agent::{MaintenanceKind, NodeState},
     controller::ClusterSnapshot,
@@ -96,27 +94,16 @@ pub(super) fn live_decision_snapshot(
 
 pub(super) fn sync_maintenance_markers(
     ctrl: &ControllerClient,
-    guard: &mut MaintenanceConflictGuard,
     cluster: &str,
     now_ms: u64,
-) -> model::Result<()> {
+) -> model::Result<ControllerMaintenance> {
+    let requested = std::time::Instant::now();
     let snap = ctrl.cluster_snapshot()?;
-
-    let existing_ids: Vec<String> = guard
-        .in_flight_markers()
-        .iter()
-        .filter(|m| m.marker_id.starts_with(CTRL_MAINT_PREFIX))
-        .map(|m| m.marker_id.clone())
-        .collect();
-    for id in existing_ids {
-        guard.clear_marker(&id);
-    }
-
-    for agent in &snap.agents {
-        let active_kinds: Vec<MaintenanceKind> = agent
+    let markers = snap.agents.iter().filter_map(|agent| {
+        let active_kinds = agent
             .last_status
             .as_ref()
-            .map(|s| s.in_flight_maintenance.clone())
+            .map(|s| s.in_flight_maintenance.as_slice())
             .unwrap_or_default();
         let mapped_kind = if let Some(first) = active_kinds.first() {
             Some(map_maintenance_kind(*first))
@@ -127,7 +114,7 @@ pub(super) fn sync_maintenance_markers(
                 _ => None,
             }
         };
-        if let Some(kind) = mapped_kind {
+        mapped_kind.map(|kind| {
             let detail = if active_kinds.is_empty() {
                 format!("node_state={}", agent.node_state)
             } else {
@@ -137,7 +124,7 @@ pub(super) fn sync_maintenance_markers(
                     .collect::<Vec<_>>()
                     .join(",")
             };
-            guard.register_marker(MaintenanceMarker {
+            MaintenanceMarker {
                 marker_id: format!("{CTRL_MAINT_PREFIX}{}", agent.node_id),
                 kind,
                 cluster: cluster.to_owned(),
@@ -146,10 +133,16 @@ pub(super) fn sync_maintenance_markers(
                 started_at_ms: now_ms.saturating_sub(1),
                 expires_at_ms: Some(now_ms.saturating_add(60_000)),
                 reason: format!("controller in_flight_maintenance: {detail}"),
-            });
-        }
-    }
-    Ok(())
+            }
+        })
+    });
+    Ok(ControllerMaintenance::new(
+        snap.term.0,
+        snap.revision,
+        snap.applied_order,
+        requested,
+        markers,
+    ))
 }
 
 pub(super) fn collect_in_flight_maintenance(snap: &ClusterSnapshot) -> Vec<serde_json::Value> {
@@ -159,7 +152,7 @@ pub(super) fn collect_in_flight_maintenance(snap: &ClusterSnapshot) -> Vec<serde
             let kinds = a
                 .last_status
                 .as_ref()
-                .map(|s| s.in_flight_maintenance.clone())
+                .map(|s| s.in_flight_maintenance.as_slice())
                 .unwrap_or_default();
             if kinds.is_empty()
                 && !matches!(a.node_state, NodeState::Draining | NodeState::Maintenance)

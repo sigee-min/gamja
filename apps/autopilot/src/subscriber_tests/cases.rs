@@ -57,55 +57,37 @@ async fn tail_init_skips_historical_anomalies_and_ingests_only_new_events() {
         ),
     };
 
-    // Pre-existing historical anomalies committed before autopilot startup (multi-page).
-    let total_historical = (OUTBOX_BATCH_LIMIT + 5) as u64;
-    let mut outbox: Vec<OutboxEventRecord> = (1..=total_historical)
-        .map(|seq| mk_anomaly(seq, "node-hist"))
-        .collect();
-
+    let table = FaultInjectingPlatformTable::new();
+    let store =
+        Arc::new(PlatformTableAutopilotStore::open(table.client(), "cold", 15_000).unwrap());
     let service = AutopilotService::new_in_memory_for_test(
         autopilot::AutopilotConfig::default(),
         Arc::new(crate::backend::MockDisconnectedBackend),
     )
     .unwrap();
-
-    let mut last_seq = advance_to_outbox_tail(
-        |since, limit| {
-            Ok(outbox
-                .iter()
-                .filter(|r| r.seq > since)
-                .take(limit)
-                .cloned()
-                .collect())
-        },
-        MAX_TAIL_INIT_PAGES,
+    let mut outbox: Vec<_> = (1..=8193)
+        .map(|n| mk_anomaly(n * 7, "historical"))
+        .collect();
+    let newest = outbox.last().unwrap().clone();
+    let called = Arc::new(AtomicBool::new(false));
+    let seen = called.clone();
+    let mut state = initialize_subscriber_state(&store, move |query| {
+        assert!(matches!(query, OutboxQuery::Newest));
+        assert!(!seen.swap(true, Ordering::Relaxed));
+        Ok(vec![newest])
+    })
+    .await;
+    assert!(called.load(Ordering::Relaxed));
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(8193 * 7));
+    outbox.push(mk_anomaly(60000, "fresh"));
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::new(outbox)),
     )
-    .unwrap();
-    assert_eq!(last_seq, total_historical);
-    assert_eq!(
-        service
-            .metrics()
-            .subscriber_events_total
-            .load(Ordering::Relaxed),
-        0
-    );
-    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 0);
-
-    // Even if a poll returns overlapping historical records, only seq > initial_tail_seq ingests.
-    let new_seq = total_historical + 1;
-    outbox.push(mk_anomaly(new_seq, "node-fresh"));
-    let overlapping_batch = vec![
-        outbox[(total_historical - 1) as usize].clone(),
-        outbox[total_historical as usize].clone(),
-    ];
-    for rec in &overlapping_batch {
-        if rec.seq > last_seq {
-            ingest_outbox_record(rec, &service).await.unwrap();
-            last_seq = rec.seq;
-        }
-    }
-
-    assert_eq!(last_seq, new_seq);
+    .await;
+    assert_eq!(state.last_seq, 60000);
     assert_eq!(
         service
             .metrics()
@@ -113,19 +95,29 @@ async fn tail_init_skips_historical_anomalies_and_ingests_only_new_events() {
             .load(Ordering::Relaxed),
         1
     );
-    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        service.status().await.unwrap().incidents[0].subject,
+        "fresh"
+    );
+}
 
-    // Verify page cap bounds tail-init when a stream produces unbounded pages.
-    let capped = advance_to_outbox_tail(
-        |since, limit| {
-            Ok(((since + 1)..=(since + limit as u64))
-                .map(|seq| mk_anomaly(seq, "node-stream"))
-                .collect())
-        },
-        3,
-    )
-    .unwrap();
-    assert_eq!(capped, (OUTBOX_BATCH_LIMIT * 3) as u64);
+#[tokio::test]
+async fn failed_newest_lookup_retries_and_empty_history_saves_zero() {
+    let table = FaultInjectingPlatformTable::new();
+    let store =
+        Arc::new(PlatformTableAutopilotStore::open(table.client(), "empty", 15_000).unwrap());
+    let mut state = initialize_subscriber_state(&store, |_| {
+        Err(model::Error::backend_message("lookup failed"))
+    })
+    .await;
+    assert!(!state.initialized_cursor);
+    assert_eq!(store.load_outbox_cursor().unwrap(), None);
+    assert!(sync_cursor_for_leader(&mut state, &store, |_| Ok(vec![])).await);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(0));
+    let resumed =
+        initialize_subscriber_state(&store, |_| panic!("saved cursor must skip lookup")).await;
+    assert!(resumed.initialized_cursor);
+    assert_eq!(resumed.last_seq, 0);
 }
 
 #[tokio::test]

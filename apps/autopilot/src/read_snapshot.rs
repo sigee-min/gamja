@@ -1,10 +1,7 @@
 //! Wait-free `ArcSwap` read snapshot for `/v1/autopilot/status` and `/v1/autopilot/prescriptions`.
 
 use crate::dto::{AutopilotStatusReply, PrescriptionsReply};
-use autopilot::{
-    ApprovalCardStatus, AuditEntry, AutopilotEngine, CoalescedIncident, DecisionPrescription,
-    HourlyCircuitBreaker, now_ms,
-};
+use autopilot::{ApprovalCardStatus, AuditEntry, AutopilotEngine, HourlyCircuitBreaker, now_ms};
 use std::sync::Arc;
 
 /// Maximum number of most-recent audit entries included in `/v1/autopilot/status` snapshots.
@@ -26,20 +23,14 @@ impl AutopilotReadSnapshot {
     pub(crate) fn from_engine(engine: &AutopilotEngine) -> Self {
         let cfg = engine.config();
         let llm_enabled = engine.is_llm_enabled();
-        let mut incidents: Vec<CoalescedIncident> = engine
-            .coalescer()
-            .active_incidents()
-            .into_iter()
-            .cloned()
-            .collect();
+        let mut incidents = engine.coalescer().active_incidents();
         incidents.sort_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
-        let cards = engine.approval_cards().to_vec();
+        let cards = engine.approval_cards();
         let pending_count = cards
             .iter()
             .filter(|c| c.status == ApprovalCardStatus::Pending)
             .count();
-        let prescriptions: Vec<DecisionPrescription> =
-            engine.prescriptions().iter().rev().cloned().collect();
+        let prescriptions: Arc<[_]> = engine.prescriptions().iter().rev().cloned().collect();
         let prescriptions_count = prescriptions.len();
         let audit = engine.audit_log();
         let audit_summary = audit.summary();
@@ -65,8 +56,8 @@ impl AutopilotReadSnapshot {
             fast_model: cfg.fast_model.clone(),
             deep_model: cfg.deep_model.clone(),
             coalesce_window_secs: cfg.coalesce_window_secs,
-            incidents,
-            cards,
+            incidents: incidents.into(),
+            cards: cards.into(),
             prescriptions,
             prescriptions_count,
             pending_count,
@@ -202,7 +193,7 @@ mod tests {
 
         for i in 1..=publications {
             let _ = engine
-                .decide_now(AlertEvent {
+                .handle_ticket(AlertEvent {
                     event_id: format!("ev-scale-{i}"),
                     cluster: "prod".into(),
                     zone: "az-a".into(),
@@ -222,6 +213,34 @@ mod tests {
             let reply1 = snap.status_reply();
             let reply2 = snap.status_reply();
             let (h_after_reply, c_after_reply) = autopilot::audit::audit_work_counters();
+
+            // Check every retained record against its engine allocation as the
+            // window grows. Incident and prescription order is newest first.
+            let active = engine.coalescer().active_incidents();
+            assert_eq!(reply1.incidents.len(), i as usize);
+            assert_eq!(reply1.cards.len(), i as usize);
+            assert_eq!(reply1.prescriptions.len(), i as usize);
+            assert!(
+                reply1
+                    .incidents
+                    .iter()
+                    .zip(active.iter().rev())
+                    .all(|(x, y)| Arc::ptr_eq(x, y))
+            );
+            assert!(
+                reply1
+                    .cards
+                    .iter()
+                    .zip(engine.approval_cards())
+                    .all(|(x, y)| Arc::ptr_eq(x, y))
+            );
+            assert!(
+                reply1
+                    .prescriptions
+                    .iter()
+                    .zip(engine.prescriptions().iter().rev())
+                    .all(|(x, y)| Arc::ptr_eq(x, y))
+            );
 
             // Snapshot publication must never rehash the retained audit window.
             assert_eq!(h_after_snap - h_before, 0);
@@ -252,5 +271,66 @@ mod tests {
         assert_eq!(clones_end - clones_start, cumulative_snap_clones);
         assert!(cumulative_snap_clones <= publications * MAX_STATUS_AUDIT_ENTRIES as u64);
         assert!(engine.audit_log().verify_chain().is_ok());
+    }
+
+    #[tokio::test]
+    async fn duplicate_shares_unchanged_records_with_concurrent_readers() {
+        let mut engine =
+            AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
+        let alert = |node: &str, ts| AlertEvent {
+            event_id: format!("ev-{ts}"),
+            cluster: "prod".into(),
+            zone: "az".into(),
+            subject: node.into(),
+            event_type: "io.gamja.cluster.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: ts,
+            summary: "degraded".into(),
+            details: serde_json::json!({"offline_nodes":1}),
+        };
+        engine.handle_ticket(alert("first", 100)).await.unwrap();
+        engine.handle_ticket(alert("second", 101)).await.unwrap();
+        let old = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
+        let read = old.clone();
+        let reader = tokio::task::spawn_blocking(move || read.status_reply());
+        engine.handle_ticket(alert("first", 102)).await.unwrap();
+        let new = AutopilotReadSnapshot::from_engine(&engine);
+        let before = reader.await.unwrap();
+        let after = new.status_reply();
+        assert_eq!(before.incidents[1].alert_count, 1);
+        assert_eq!(after.incidents[0].alert_count, 2);
+        assert!(Arc::ptr_eq(&before.incidents[0], &after.incidents[1]));
+        assert_eq!(after.cards.len(), 2);
+        assert_eq!(after.prescriptions.len(), 2);
+        for i in 0..2 {
+            assert!(Arc::ptr_eq(&before.cards[i], &after.cards[i]));
+            assert!(Arc::ptr_eq(
+                &before.prescriptions[i],
+                &after.prescriptions[i]
+            ));
+        }
+        assert!(Arc::ptr_eq(
+            &after.prescriptions,
+            &new.prescriptions_reply().prescriptions
+        ));
+        assert!(Arc::ptr_eq(&after.cards, &new.status_reply().cards));
+        assert!(Arc::ptr_eq(&after.incidents, &new.status_reply().incidents));
+        engine
+            .reject_card(&after.cards[0].card_id, "operator", "test", 103)
+            .unwrap();
+        let updated = AutopilotReadSnapshot::from_engine(&engine).status_reply();
+        assert_eq!(after.cards[0].status, ApprovalCardStatus::Pending);
+        assert_eq!(updated.cards[0].status, ApprovalCardStatus::Rejected);
+        assert!(Arc::ptr_eq(&after.cards[1], &updated.cards[1]));
+        assert!(Arc::ptr_eq(
+            &after.prescriptions[0],
+            &updated.prescriptions[0]
+        ));
+        assert!(!Arc::ptr_eq(
+            &after.prescriptions[1],
+            &updated.prescriptions[1]
+        ));
+        let json = serde_json::to_value(after).unwrap();
+        assert_eq!(json["incidents"][0]["subject"], "first");
     }
 }

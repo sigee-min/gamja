@@ -223,7 +223,7 @@ pub struct AutopilotEngine {
     maintenance: MaintenanceConflictGuard,
     pub(super) decision: DecisionEngine,
     pub(super) audit: AuditLog,
-    pub(super) cards: Vec<HumanApprovalCard>,
+    pub(super) cards: Vec<Arc<HumanApprovalCard>>,
     pub(super) next_card_seq: u64,
     pub(super) backend: Arc<dyn ClusterBackend>,
     pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
@@ -287,8 +287,15 @@ impl AutopilotEngine {
         self.tier2_approval_mode
     }
 
-    pub fn set_tier2_approval_mode(&mut self, mode: Tier2ApprovalMode) {
+    pub fn set_tier2_approval_mode(
+        &mut self,
+        mode: Tier2ApprovalMode,
+    ) -> Result<(), AutopilotError> {
+        if let Some(store) = &self.durability {
+            store.save_mode(mode).map_err(AutopilotError::Backend)?;
+        }
         self.tier2_approval_mode = mode;
+        Ok(())
     }
 
     pub fn circuit_breaker(&self) -> &HourlyCircuitBreaker {
@@ -319,7 +326,7 @@ impl AutopilotEngine {
         &mut self.maintenance
     }
 
-    pub fn prescriptions(&self) -> &VecDeque<DecisionPrescription> {
+    pub fn prescriptions(&self) -> &VecDeque<Arc<DecisionPrescription>> {
         self.decision.prescriptions()
     }
 
@@ -333,13 +340,14 @@ impl AutopilotEngine {
             .map_err(AutopilotError::InvalidConfig)
     }
 
-    pub fn approval_cards(&self) -> &[HumanApprovalCard] {
+    pub fn approval_cards(&self) -> &[Arc<HumanApprovalCard>] {
         &self.cards
     }
 
     pub fn pending_cards(&self) -> Vec<&HumanApprovalCard> {
         self.cards
             .iter()
+            .map(Arc::as_ref)
             .filter(|c| c.status == ApprovalCardStatus::Pending)
             .collect()
     }
@@ -674,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn discarded_maximum_exhausts_prescription_ids_without_mutation() {
         let (mut engine, event) = advisory_engine().await;
-        let template = engine.prescriptions()[0].clone();
+        let template = engine.prescriptions()[0].as_ref().clone();
         let restored = std::iter::once(u64::MAX)
             .chain(1..=512)
             .map(|id| DecisionPrescription {
@@ -747,7 +755,10 @@ mod tests {
             card("c-2-rejected", S::Rejected, 3),
             card("c-3-pending", S::Pending, 4),
             card("c-4-approved", S::Approved, 5),
-        ];
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
         eng.prune_cards_with_limit(3);
         let ids: Vec<_> = eng
             .approval_cards()
@@ -770,8 +781,9 @@ mod tests {
                     i as u64,
                 )
             })
+            .map(Arc::new)
             .collect();
-        eng.cards.push(card("card-extra", S::Pending, 9_999));
+        eng.cards.push(card("card-extra", S::Pending, 9_999).into());
         eng.reject_card("card-extra", "alice", "superseded", 10_000)
             .unwrap();
         assert_eq!(eng.approval_cards().len(), MAX_RETAINED_CARDS);

@@ -849,7 +849,9 @@ async fn decision_ai_tier2_approve_reject_fallbacks_circuit_breaker_and_modes() 
         Some("circuit_breaker_tripped:2/2")
     );
 
-    cb_eng.set_tier2_approval_mode(Tier2ApprovalMode::Advisory);
+    cb_eng
+        .set_tier2_approval_mode(Tier2ApprovalMode::Advisory)
+        .unwrap();
     let adv = cb_eng
         .decide_now(quorum_ev("adv", 1_700_000_005_000))
         .await
@@ -864,7 +866,9 @@ async fn decision_ai_tier2_approve_reject_fallbacks_circuit_breaker_and_modes() 
             .reasoning
             .contains("leaked-in-llm")
     );
-    cb_eng.set_tier2_approval_mode(Tier2ApprovalMode::ManualOnly);
+    cb_eng
+        .set_tier2_approval_mode(Tier2ApprovalMode::ManualOnly)
+        .unwrap();
     let man = cb_eng
         .decide_now(quorum_ev("man", 1_700_000_010_000))
         .await

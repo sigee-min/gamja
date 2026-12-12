@@ -152,7 +152,6 @@ pub(super) fn build_maintenance_status(
 ) -> MaintenanceStatus {
     let mut in_flight: Vec<String> = guard
         .in_flight_markers()
-        .iter()
         .map(|m| {
             let subj = m.subject.as_deref().unwrap_or("*");
             format!("{}:{:?}:{subj}", m.marker_id, m.kind)

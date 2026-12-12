@@ -10,6 +10,7 @@ use crate::{
     playbooks::ExecutionContext,
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, check_maintenance_gate},
 };
+use std::sync::Arc;
 
 struct CardDecisionParams<'a> {
     card_id: &'a str,
@@ -22,12 +23,18 @@ struct CardDecisionParams<'a> {
 }
 
 impl AutopilotEngine {
-    /// Reload persisted cards, prescriptions, and audit chain from `durability`, if configured.
+    /// Restore policy, cards, prescriptions and audit together. Installations without
+    /// an operator selection use the configured mode until the first successful save.
     pub fn reload_from_durability(&mut self) -> Result<(), AutopilotError> {
         let Some(store) = &self.durability else {
             return Ok(());
         };
+        let mode = store
+            .load_mode()
+            .map_err(AutopilotError::Backend)?
+            .unwrap_or(self.config().tier2_approval_mode);
         let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
+            self.tier2_approval_mode = mode;
             return Ok(());
         };
         let (restored, status) = AuditLog::from_persisted_with_status(
@@ -43,9 +50,10 @@ impl AutopilotEngine {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        self.cards = state.cards;
+        self.cards = state.cards.into_iter().map(Arc::new).collect();
         self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
         self.decision.restore_history(state.prescriptions);
+        self.tier2_approval_mode = mode;
         self.audit = restored;
         Ok(())
     }
@@ -55,7 +63,11 @@ impl AutopilotEngine {
             return Ok(());
         };
         store.save_engine_state(&PersistedEngineState {
-            cards: self.cards.clone(),
+            cards: self
+                .cards
+                .iter()
+                .map(|card| card.as_ref().clone())
+                .collect(),
             next_card_seq: self.next_card_seq,
             prescriptions: self.decision.list_prescriptions(),
             audit_entries: self.audit.entries().iter().cloned().collect(),
@@ -160,7 +172,7 @@ impl AutopilotEngine {
         );
 
         {
-            let card = &mut self.cards[idx];
+            let card = Arc::make_mut(&mut self.cards[idx]);
             card.status = ApprovalCardStatus::InFlight;
             card.decided_at_ms = Some(params.now_ms);
             card.decided_by = Some(params.decided_by.to_owned());
@@ -211,7 +223,7 @@ impl AutopilotEngine {
             }
         };
 
-        self.cards[idx].status = ApprovalCardStatus::Approved;
+        Arc::make_mut(&mut self.cards[idx]).status = ApprovalCardStatus::Approved;
         self.decision
             .sync_card_status(params.card_id, ApprovalCardStatus::Approved);
 
@@ -223,7 +235,7 @@ impl AutopilotEngine {
             in_flight_detail,
         );
 
-        let decided_card = self.cards[idx].clone();
+        let decided_card = self.cards[idx].as_ref().clone();
         self.prune_cards();
         let _ = self.persist_engine_state();
 
@@ -284,7 +296,7 @@ impl AutopilotEngine {
         params: CardDecisionParams<'_>,
     ) -> Result<HumanApprovalCard, AutopilotError> {
         let idx = self.find_pending_card(params.card_id)?;
-        let card = &mut self.cards[idx];
+        let card = Arc::make_mut(&mut self.cards[idx]);
         card.status = ApprovalCardStatus::Rejected;
         card.decided_at_ms = Some(params.now_ms);
         card.decided_by = Some(params.decided_by.to_owned());
@@ -301,7 +313,7 @@ impl AutopilotEngine {
             params.audit_detail,
         );
 
-        let decided_card = self.cards[idx].clone();
+        let decided_card = self.cards[idx].as_ref().clone();
         self.prune_cards();
         let _ = self.persist_engine_state();
 
@@ -447,6 +459,12 @@ mod tests {
     }
 
     impl AutopilotDurabilityPort for StubDurability {
+        fn load_mode(&self) -> std::result::Result<Option<crate::Tier2ApprovalMode>, String> {
+            Ok(None)
+        }
+        fn save_mode(&self, _: crate::Tier2ApprovalMode) -> std::result::Result<(), String> {
+            Err("injected mode failure".into())
+        }
         fn load_engine_state(&self) -> Result<Option<PersistedEngineState>, String> {
             Ok(self.state.clone())
         }
@@ -567,7 +585,7 @@ mod tests {
                 action,
                 ..sample_pending_card("card-1")
             };
-            engine.cards.push(card.clone());
+            engine.cards.push(card.clone().into());
             let now = card.created_at_ms + 1;
             let expected = format!(
                 "Tier2Action::{} is not supported for automated controller execution",
@@ -578,7 +596,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(err, AutopilotError::Backend(msg) if msg == expected));
-            assert_eq!(engine.cards[0], card);
+            assert_eq!(*engine.cards[0], card);
             assert!(engine.audit_log().entries().is_empty());
             let ctx = ExecutionContext::new("alice", "alice", "approved");
             assert_eq!(
@@ -600,7 +618,7 @@ mod tests {
     async fn transport_failure_after_dispatch_keeps_card_in_flight() {
         let backend = Arc::new(RecordingBackend::default());
         let mut engine = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
-        engine.cards.push(sample_pending_card("card-1"));
+        engine.cards.push(sample_pending_card("card-1").into());
         let now = 1_700_000_010_000;
         let err = engine
             .approve_card("card-1", "alice", now)

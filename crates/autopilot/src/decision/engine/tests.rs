@@ -139,7 +139,7 @@ async fn nested_match_retains_metadata_and_partial_failure_after_reload() {
         rx.approval_card_id.as_ref(),
         Some(&result.blocked_cards[0].card_id)
     );
-    assert_eq!(engine.prescriptions(), &[rx]);
+    assert_eq!(engine.list_prescriptions(), &[rx]);
 }
 
 #[tokio::test]
@@ -151,7 +151,7 @@ async fn unmatched_alert_after_reload_records_only_default_advisory() {
     assert_eq!(result.prescription.status, PrescriptionStatus::Advisory);
     assert!(result.executed_tier1.is_empty());
     assert!(result.blocked_cards.is_empty());
-    assert_eq!(engine.prescriptions(), &[result.prescription]);
+    assert_eq!(engine.list_prescriptions(), &[result.prescription]);
 }
 
 #[tokio::test]
