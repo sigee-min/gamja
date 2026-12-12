@@ -73,7 +73,7 @@ async fn trusted_ingress_client_cidr_and_per_client_rate_limit() {
     cfg.control_rate_limit_burst = 2.0;
     cfg.upstreams = loopback_upstreams(upstream_addr);
 
-    let edge = RunningEdge::start(cfg, None, EdgeMetrics::new(true, 0)).await;
+    let edge = RunningEdge::start(cfg, None, EdgeMetrics::new(true, None)).await;
 
     let make_req = |xff: &str| {
         Request::builder()
@@ -262,7 +262,7 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
     conflict_cfg.upstream_tls = false;
     conflict_cfg.upstreams = loopback_upstreams(dummy_upstream);
 
-    let conflict_metrics = EdgeMetrics::new(false, 0);
+    let conflict_metrics = EdgeMetrics::new(false, None);
     assert!(
         build_proxy_server(&conflict_cfg, None, Arc::clone(&conflict_metrics)).is_err(),
         "build_proxy_server must fail when an unrelated listener holds cfg.bind"

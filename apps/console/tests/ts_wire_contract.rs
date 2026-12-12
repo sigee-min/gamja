@@ -846,6 +846,7 @@ fn sample_auth_and_hooks() -> Result<(
     OutboxEventRecord,
 )> {
     let auth = ExternalAuthConfig {
+        revision: 7,
         oidc: OidcExternalAuthConfig {
             enabled: true,
             preset: OidcPreset::Okta,

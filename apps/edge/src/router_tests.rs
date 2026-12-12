@@ -951,3 +951,93 @@ fn kvstore_control_routing_host_sigv4_disabled_and_conflicts() {
         );
     }
 }
+
+#[test]
+fn decode_once_for_root_and_denial_and_skip_for_header_scope() {
+    use matchers::DECODED_PAIRS;
+    let cfg = RouterConfig::default();
+    let query = (0..1000)
+        .map(|i| format!("prefix=key%2F{i}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let check = |meta: RequestMeta<'_>, expected, count| {
+        DECODED_PAIRS.set(0);
+        assert_eq!(route(EdgeRole::Data, &cfg, &meta), expected);
+        assert_eq!(DECODED_PAIRS.get(), count);
+    };
+    let root = RequestMeta {
+        host: Some("localhost"),
+        query: Some(&query),
+        ..req("GET", "/")
+    };
+    let redirect = RouteTarget::Redirect {
+        status: 302,
+        location: "/console/",
+    };
+    check(root, redirect, 1000);
+    let denial = RequestMeta {
+        path: "/auth/v1/denials",
+        console_session_present: true,
+        ..root
+    };
+    check(
+        denial,
+        RouteTarget::Proxy(UpstreamService::ConsoleUser),
+        1000,
+    );
+    let s3 = RouteTarget::Proxy(UpstreamService::GwS3);
+    for marker in ["%58-Amz-Credential=bad", "X-Amz-%53ignature="] {
+        check(
+            RequestMeta {
+                query: Some(marker),
+                ..denial
+            },
+            s3,
+            1,
+        );
+        check(
+            RequestMeta {
+                query: Some(marker),
+                ..root
+            },
+            redirect,
+            1,
+        );
+    }
+    let signed = "%58-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-%43redential=a/d/r/iam/aws4_request";
+    let header = sigv4_header("s3");
+    check(
+        RequestMeta {
+            authorization: Some(&header),
+            query: Some(signed),
+            ..root
+        },
+        s3,
+        0,
+    );
+    let last_invalid = format!("{signed}&X-Amz-Credential=bad");
+    check(
+        RequestMeta {
+            query: Some(&last_invalid),
+            ..root
+        },
+        redirect,
+        3,
+    );
+}
+
+#[test]
+fn only_selected_console_gets_stream_deadline() {
+    for (service, path) in [
+        (UpstreamService::ConsoleAdmin, "/console/api/events/stream"),
+        (
+            UpstreamService::ConsoleUser,
+            "/console/api/user/events/stream",
+        ),
+    ] {
+        assert!(is_sse_request(service, "GET", path));
+        assert!(!is_sse_request(service, "POST", path));
+        assert!(!is_sse_request(UpstreamService::GwS3, "GET", path));
+        assert!(!is_sse_request(service, "GET", &format!("{path}/extra")));
+    }
+}

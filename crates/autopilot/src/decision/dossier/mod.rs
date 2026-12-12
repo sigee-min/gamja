@@ -1,6 +1,7 @@
 //! Ultra-detailed, scrubbed, BLAKE3-hashed Tier-2 evidence dossier for Decision AI review.
 
 mod collector;
+pub(crate) use collector::DossierFields;
 mod digest;
 mod summarizer;
 
@@ -296,8 +297,10 @@ mod tests {
         };
         let evidence = EvidenceBundle {
             playbook: PlaybookKind::QuorumDegraded,
+            features: Default::default(),
             items: vec![EvidenceItem {
                 tool: "explain_placement".into(),
+                dossier: None,
                 summary: "dsn=https://admin:hunter2@db.internal/gamja".into(),
             }],
             truncated: false,

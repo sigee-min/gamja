@@ -2,7 +2,7 @@
 //! Edge security controls: control-plane IP CIDR allowlist, bounded per-IP token-bucket
 //! rate limiter, `X-Forwarded-*` spoofing sanitizer, and canonical `Host` preservation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -79,6 +79,57 @@ struct Bucket {
     last_refill: Instant,
 }
 
+#[derive(Default)]
+struct RateShard {
+    buckets: HashMap<IpAddr, Bucket>,
+    // Exactly one entry per bucket, including after a denied request.
+    by_refill: BTreeSet<(Instant, IpAddr)>,
+    #[cfg(test)]
+    index_ops: usize,
+}
+
+impl RateShard {
+    fn check_at(&mut self, ip: IpAddr, now: Instant, cap: usize, cfg: RateLimitConfig) -> bool {
+        if let Some(bucket) = self.buckets.get(&ip) {
+            self.by_refill.remove(&(bucket.last_refill, ip));
+            #[cfg(test)]
+            {
+                self.index_ops += 1;
+            }
+        } else if self.buckets.len() >= cap
+            && let Some((_, victim)) = self.by_refill.pop_first()
+        {
+            self.buckets.remove(&victim);
+            #[cfg(test)]
+            {
+                self.index_ops += 1;
+            }
+        }
+        self.by_refill.insert((now, ip));
+        #[cfg(test)]
+        {
+            self.index_ops += 1;
+        }
+        let bucket = self.buckets.entry(ip).or_insert(Bucket {
+            tokens: cfg.burst,
+            last_refill: now,
+        });
+
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * cfg.requests_per_sec).min(cfg.burst);
+        bucket.last_refill = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Sharded, memory-bounded per-IP token-bucket rate limiter.
 ///
 /// Uses up to 64 independent shards to avoid global lock contention across cores and
@@ -86,7 +137,7 @@ struct Bucket {
 /// `cfg.max_tracked_ips`.
 pub struct IpRateLimiter {
     cfg: RateLimitConfig,
-    shards: Vec<(Mutex<HashMap<IpAddr, Bucket>>, usize)>,
+    shards: Vec<(Mutex<RateShard>, usize)>,
 }
 
 const RATE_LIMITER_SHARDS: usize = 64;
@@ -99,7 +150,7 @@ impl IpRateLimiter {
         let shards = (0..num_shards)
             .map(|i| {
                 let cap = base + usize::from(i < rem);
-                (Mutex::new(HashMap::new()), cap)
+                (Mutex::new(RateShard::default()), cap)
             })
             .collect();
         Self { cfg, shards }
@@ -111,7 +162,10 @@ impl IpRateLimiter {
 
     /// Current number of tracked client IPs across all shards.
     pub fn tracked_ip_count(&self) -> usize {
-        self.shards.iter().map(|(m, _)| m.lock().len()).sum()
+        self.shards
+            .iter()
+            .map(|(m, _)| m.lock().buckets.len())
+            .sum()
     }
 
     /// Consume 1 token for `ip` at `now`. Returns `true` if allowed, `false` if rate-limited.
@@ -125,29 +179,7 @@ impl IpRateLimiter {
         if *cap == 0 {
             return false;
         }
-        let mut map = mutex.lock();
-
-        if !map.contains_key(&ip) && map.len() >= *cap {
-            evict_oldest(&mut map);
-        }
-
-        let bucket = map.entry(ip).or_insert(Bucket {
-            tokens: self.cfg.burst,
-            last_refill: now,
-        });
-
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.cfg.requests_per_sec).min(self.cfg.burst);
-        bucket.last_refill = now;
-
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        mutex.lock().check_at(ip, now, *cap, self.cfg)
     }
 
     pub fn check(&self, ip: IpAddr) -> bool {
@@ -210,12 +242,6 @@ pub fn resolve_effective_client_ip(
         }
     }
     leftmost_trusted.or(Some(peer))
-}
-
-fn evict_oldest(map: &mut HashMap<IpAddr, Bucket>) {
-    if let Some((&oldest_ip, _)) = map.iter().min_by_key(|(_, b)| b.last_refill) {
-        map.remove(&oldest_ip);
-    }
 }
 
 /// Sanitized forwarding header outputs to apply to the upstream request.
@@ -290,6 +316,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oldest_refill_matches_reference_under_churn() {
+        let cfg = RateLimitConfig {
+            burst: 1.,
+            requests_per_sec: 2.,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        for cap in [1, 8, 256] {
+            let mut shard = RateShard::default();
+            let mut reference = HashMap::<IpAddr, Bucket>::new();
+            for i in 0..(cap * 8) {
+                let ip = IpAddr::V4(Ipv4Addr::from(((i / 2) % (cap + 1)) as u32));
+                // Include ties, denied refreshes and timestamps arriving out of order.
+                let now = start + Duration::from_millis(((i * 37) % 101 * 10) as u64);
+                if reference.len() == cap && !reference.contains_key(&ip) {
+                    let victim = reference
+                        .iter()
+                        .map(|(&addr, b)| (b.last_refill, addr))
+                        .min()
+                        .expect("full")
+                        .1;
+                    reference.remove(&victim);
+                }
+                let b = reference.entry(ip).or_insert(Bucket {
+                    tokens: cfg.burst,
+                    last_refill: now,
+                });
+                b.tokens = (b.tokens
+                    + now.saturating_duration_since(b.last_refill).as_secs_f64()
+                        * cfg.requests_per_sec)
+                    .min(cfg.burst);
+                b.last_refill = now;
+                let allowed = b.tokens >= 1.;
+                if allowed {
+                    b.tokens -= 1.;
+                }
+                let before = shard.index_ops;
+                assert_eq!(shard.check_at(ip, now, cap, cfg), allowed);
+                assert!(shard.index_ops - before <= 2);
+                assert_eq!(shard.buckets.len(), reference.len());
+                assert_eq!(shard.by_refill.len(), reference.len());
+                for (addr, bucket) in &reference {
+                    assert_eq!(shard.buckets[addr].tokens, bucket.tokens);
+                    assert!(shard.by_refill.contains(&(bucket.last_refill, *addr)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn restricted_entry_point_admits_nobody_when_empty() {
         let inside = Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 7)));
         let outside = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
@@ -329,6 +405,33 @@ mod tests {
         // After 500ms at 2 req/s, 1 token has refilled
         assert!(limiter.check_at(ip, t0 + Duration::from_millis(500)));
         assert!(!limiter.check_at(ip, t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn rate_limiter_shares_mapped_addresses_and_respects_zero_capacity() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let now = Instant::now();
+        let cfg = RateLimitConfig {
+            burst: 1.,
+            max_tracked_ips: 0,
+            ..Default::default()
+        };
+        let empty = IpRateLimiter::new(cfg);
+        assert!(!empty.check_at(ip.into(), now));
+        assert_eq!(empty.tracked_ip_count(), 0);
+        let disabled = IpRateLimiter::new(RateLimitConfig {
+            requests_per_sec: 0.,
+            ..cfg
+        });
+        assert!(disabled.check_at(ip.into(), now));
+        assert_eq!(disabled.tracked_ip_count(), 0);
+        let one = IpRateLimiter::new(RateLimitConfig {
+            max_tracked_ips: 1,
+            ..cfg
+        });
+        assert!(one.check_at(ip.into(), now));
+        assert!(!one.check_at(ip.to_ipv6_mapped().into(), now));
+        assert_eq!(one.tracked_ip_count(), 1);
     }
 
     #[test]

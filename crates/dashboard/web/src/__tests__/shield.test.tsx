@@ -24,6 +24,8 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.getAdminExternalAuth).mockResolvedValue({
+      revision: 0,
+      workload_oidc_issuers: [],
       oidc: {
         enabled: false,
         preset: 'custom',

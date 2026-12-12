@@ -1,96 +1,43 @@
 //! Exact base-10 decimal arithmetic for DynamoDB `UpdateExpression` `+` / `-` operations.
 
-use contracts::table::{MAX_NUMBER_STR_BYTES, encode_canonical_number};
+use contracts::table::item::CanonicalNumber;
 use model::{Error, Result};
 use std::cmp::Ordering;
 
-#[derive(Clone)]
-struct ParsedDecimal {
-    negative: bool,
-    // Value is (-1)^negative * int_digits * 10^scale
-    digits: Vec<u8>,
-    scale: i32,
-}
-
-fn parse_decimal(raw: &str) -> Result<ParsedDecimal> {
-    let mut check = Vec::new();
-    encode_canonical_number(raw, &mut check)?;
-    let bytes = raw.as_bytes();
-    let (negative, rest) = match bytes[0] {
-        b'-' => (true, &raw[1..]),
-        b'+' => (false, &raw[1..]),
-        _ => (false, raw),
-    };
-    let (mantissa, exp_str) = match rest.find(['e', 'E']) {
-        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
-        None => (rest, None),
-    };
-    let exp: i32 = match exp_str {
-        Some(s) => s
-            .parse::<i32>()
-            .map_err(|_| Error::InvalidArgument("invalid decimal exponent".into()))?,
-        None => 0,
-    };
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(pos) => (&mantissa[..pos], Some(&mantissa[pos + 1..])),
-        None => (mantissa, None),
-    };
-    let frac_len = frac_part.map_or(0, str::len) as i32;
-    let mut digits = Vec::with_capacity(int_part.len() + frac_part.map_or(0, str::len));
-    for b in int_part
-        .bytes()
-        .chain(frac_part.into_iter().flat_map(|f| f.bytes()))
-    {
-        digits.push(b - b'0');
-    }
-    Ok(ParsedDecimal {
-        negative,
-        digits,
-        scale: exp - frac_len,
-    })
-}
+/// Bound alignment before either coefficient grows beyond 128 + 256 digits.
+const MAX_SCALE_SPREAD: u32 = 256;
 
 /// Exact base-10 decimal addition (`a + b` or `a - b`).
 pub fn decimal_add(a_raw: &str, b_raw: &str, subtract: bool) -> Result<String> {
-    let a = parse_decimal(a_raw)?;
-    let mut b = parse_decimal(b_raw)?;
-    if subtract {
-        b.negative = !b.negative;
+    let (a_neg, mut da, a_scale) = CanonicalNumber::parse(a_raw)?.into_scaled_digits();
+    let (b_neg, mut db, b_scale) = CanonicalNumber::parse(b_raw)?.into_scaled_digits();
+    let b_neg = b_neg ^ subtract;
+    // Zero has no significant place to align. Both operands must still parse.
+    if da.is_empty() {
+        return CanonicalNumber::from_scaled_digits(b_neg, db, b_scale)?.render();
     }
-    let min_scale = a.scale.min(b.scale);
-    let shift_a = (a.scale - min_scale) as usize;
-    let shift_b = (b.scale - min_scale) as usize;
-    if shift_a > 256 || shift_b > 256 {
+    if db.is_empty() {
+        return CanonicalNumber::from_scaled_digits(a_neg, da, a_scale)?.render();
+    }
+    if a_scale.abs_diff(b_scale) > MAX_SCALE_SPREAD {
         return Err(Error::InvalidArgument(
-            "decimal arithmetic exponent spread exceeds 256 digits".into(),
+            format!("decimal arithmetic exponent spread exceeds {MAX_SCALE_SPREAD} digits").into(),
         ));
     }
-    let da = scale_digits(&a.digits, shift_a);
-    let db = scale_digits(&b.digits, shift_b);
+    let min_scale = a_scale.min(b_scale);
+    da.resize(da.len() + a_scale.abs_diff(min_scale) as usize, 0);
+    db.resize(db.len() + b_scale.abs_diff(min_scale) as usize, 0);
 
-    let (res_neg, res_digits) = if a.negative == b.negative {
-        (a.negative, add_unsigned(&da, &db))
+    let (res_neg, res_digits) = if a_neg == b_neg {
+        (a_neg, add_unsigned(&da, &db))
     } else {
         match cmp_unsigned(&da, &db) {
             Ordering::Equal => return Ok("0".to_owned()),
-            Ordering::Greater => (a.negative, sub_unsigned(&da, &db)),
-            Ordering::Less => (b.negative, sub_unsigned(&db, &da)),
+            Ordering::Greater => (a_neg, sub_unsigned(&da, &db)),
+            Ordering::Less => (b_neg, sub_unsigned(&db, &da)),
         }
     };
-    format_scaled_decimal(res_neg, &res_digits, min_scale)
-}
-
-fn scale_digits(digits: &[u8], trailing_zeros: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(digits.len() + trailing_zeros);
-    out.extend_from_slice(digits);
-    out.resize(digits.len() + trailing_zeros, 0);
-    strip_leading_zeros(out)
-}
-
-fn strip_leading_zeros(mut digits: Vec<u8>) -> Vec<u8> {
-    let first = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
-    digits.drain(..first);
-    digits
+    CanonicalNumber::from_scaled_digits(res_neg, res_digits, min_scale)?.render()
 }
 
 fn cmp_unsigned(a: &[u8], b: &[u8]) -> Ordering {
@@ -112,7 +59,7 @@ fn add_unsigned(a: &[u8], b: &[u8]) -> Vec<u8> {
         out.push(carry);
     }
     out.reverse();
-    strip_leading_zeros(out)
+    out
 }
 
 fn sub_unsigned(a: &[u8], b: &[u8]) -> Vec<u8> {
@@ -135,42 +82,118 @@ fn sub_unsigned(a: &[u8], b: &[u8]) -> Vec<u8> {
         out.push(diff as u8);
     }
     out.reverse();
-    strip_leading_zeros(out)
+    out
 }
 
-fn format_scaled_decimal(negative: bool, digits: &[u8], mut scale: i32) -> Result<String> {
-    if digits.is_empty() {
-        return Ok("0".to_owned());
-    }
-    let mut end = digits.len();
-    while end > 0 && digits[end - 1] == 0 {
-        end -= 1;
-        scale += 1;
-    }
-    let trimmed = &digits[..end];
-    let ascii: String = trimmed.iter().map(|&d| (b'0' + d) as char).collect();
-    let sign = if negative { "-" } else { "" };
-
-    let out = if scale == 0 {
-        format!("{sign}{ascii}")
-    } else if scale > 0 && (scale as usize) <= 16 {
-        format!("{sign}{ascii}{}", "0".repeat(scale as usize))
-    } else if scale < 0 && ((-scale) as usize) < ascii.len() {
-        let split = ascii.len() - ((-scale) as usize);
-        format!("{sign}{}.{}", &ascii[..split], &ascii[split..])
-    } else if scale < 0 && ((-scale) as usize) <= 32 {
-        let zeros = "0".repeat((-scale) as usize - ascii.len());
-        format!("{sign}0.{zeros}{ascii}")
-    } else {
-        format!("{sign}{ascii}e{scale}")
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        expr::CompiledUpdate,
+        test_support::{simple_schema, tkey},
     };
+    use contracts::table::{
+        AttributeValue, ReturnValues, TableId, UpdateExpr, encode_canonical_number,
+    };
+    use std::collections::BTreeMap;
 
-    if out.len() > MAX_NUMBER_STR_BYTES {
-        return Err(Error::InvalidArgument(
-            "arithmetic result exceeds max number string length".into(),
-        ));
+    #[test]
+    fn equivalent_spellings_preserve_results_and_zero_identities() {
+        for scale in [-100001, -300, -33, -1, 0, 16, 257, 99999] {
+            for sign in ["", "-"] {
+                let short = format!("{sign}3e{scale}");
+                let padded = format!("{sign}0030.00E{}", scale - 1);
+                for zero in ["0", "-0.00e-2147483648", "+.0E2147483647"] {
+                    for subtract in [false, true] {
+                        let result = decimal_add(&short, "0", subtract).unwrap();
+                        assert_eq!(decimal_add(&padded, zero, subtract).unwrap(), result);
+                        assert_eq!(
+                            CanonicalNumber::parse(&result).unwrap(),
+                            CanonicalNumber::parse(&short).unwrap()
+                        );
+                        assert_eq!(
+                            decimal_add(zero, &padded, subtract).unwrap(),
+                            decimal_add("0", &short, subtract).unwrap()
+                        );
+                    }
+                }
+                assert_eq!(decimal_add(&short, &padded, true).unwrap(), "0");
+                for gap in [0, 1, 126, 127, 128, 256, 257] {
+                    let rhs = format!("1e{}", scale + gap);
+                    for subtract in [false, true] {
+                        let evaluate =
+                            |n| decimal_add(n, &rhs, subtract).map_err(|e| e.to_string());
+                        assert_eq!(evaluate(&short), evaluate(&padded));
+                    }
+                }
+            }
+        }
     }
-    let mut check = Vec::new();
-    encode_canonical_number(&out, &mut check)?;
-    Ok(out)
+
+    #[test]
+    fn rejects_invalid_operands_and_unrepresentable_results() {
+        for bad in [
+            "",
+            ".",
+            "1e",
+            "0e2147483648",
+            "1e100000",
+            "1e-100002",
+            "1e2147483647",
+        ] {
+            assert!(decimal_add("0", bad, false).is_err());
+        }
+        assert!(decimal_add("9e99999", "1e99999", false).is_err());
+        assert!(decimal_add("1e128", "1", false).is_err());
+        assert!(
+            decimal_add("1e257", "1", false)
+                .unwrap_err()
+                .to_string()
+                .contains("spread")
+        );
+        for value in [
+            format!("{}e16", "3".repeat(125)),
+            format!(".{}", "4".repeat(127)),
+            "7".repeat(128),
+        ] {
+            assert_eq!(decimal_add(&value, "0", false).unwrap(), value);
+        }
+        assert!(CanonicalNumber::from_scaled_digits(false, vec![10], 0).is_err());
+    }
+
+    #[test]
+    fn persisted_order_bytes_are_stable() {
+        for (literal, bytes) in [
+            ("-12.30", &[1, 127, 255, 255, 253, 206, 205, 204, 255][..]),
+            ("-0e999", &[2]),
+            ("+123e-1", &[3, 128, 0, 0, 2, 49, 50, 51, 0]),
+        ] {
+            let mut key = Vec::new();
+            encode_canonical_number(literal, &mut key).unwrap();
+            assert_eq!(key, bytes);
+        }
+    }
+
+    #[test]
+    fn custom_update_uses_the_same_decimal_contract() {
+        let expr = UpdateExpr {
+            expression: "SET #n = :z - :v".into(),
+            expr_attr_names: BTreeMap::from([("#n".into(), "lunar_offset_73".into())]),
+            expr_attr_values: BTreeMap::from([
+                (":z".into(), AttributeValue::N("-0e999".into())),
+                (":v".into(), AttributeValue::N("2500e-3".into())),
+            ]),
+        };
+        let update = CompiledUpdate::compile(&expr).unwrap();
+        let schema = simple_schema(TableId(1), "orbits", "pk", false);
+        let (item, _) = update
+            .apply(
+                None,
+                &tkey("io", None),
+                &schema.key_schema,
+                ReturnValues::None,
+            )
+            .unwrap();
+        assert_eq!(item["lunar_offset_73"], AttributeValue::N("-2.5".into()));
+    }
 }

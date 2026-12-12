@@ -290,6 +290,52 @@ mod round2_tests {
                 .is_err()
         );
 
+        let source = svc.idp.verify_access_token(&tok)?;
+        assert!(source.auth_time.is_some());
+        let mut rt = rt;
+        let mut downstream = exchanged.refresh_token.expect("exchange refresh");
+        for _ in 0..2 {
+            // Recreate the service over the same tables before each rotation.
+            let restarted = IdVaultService::new(
+                svc.store.clone(),
+                Arc::clone(&svc.authority),
+                Arc::new(StaticAutoUnseal::from_bytes([0x5a; 32])),
+                crate::IdVaultConfig {
+                    issuer: source.iss.clone(),
+                    ..Default::default()
+                },
+                None,
+            );
+            restarted.bootstrap_auto_unseal()?;
+            for (grant, client, purpose) in [
+                (
+                    &mut downstream,
+                    "downstream-svc",
+                    crate::idp::jwks::TOKEN_PURPOSE_EXCHANGED,
+                ),
+                (
+                    &mut rt,
+                    "web-app",
+                    crate::idp::jwks::TOKEN_PURPOSE_INTERACTIVE,
+                ),
+            ] {
+                let rotated = restarted.idp.refresh_token(grant, client)?;
+                let claims = restarted.idp.verify_access_token(&rotated.access_token)?;
+                assert_eq!(claims.auth_time, source.auth_time);
+                assert_eq!(claims.token_purpose.as_deref(), Some(purpose));
+                let session = restarted.idp.verify_interactive_session_token(
+                    &rotated.access_token,
+                    Some(RECENT_SESSION_MAX_AGE_SECS),
+                );
+                if purpose == crate::idp::jwks::TOKEN_PURPOSE_INTERACTIVE {
+                    session?;
+                } else {
+                    assert!(matches!(session, Err(Error::Unauthorized)));
+                }
+                *grant = rotated.refresh_token.expect("rotated refresh");
+            }
+        }
+
         // Backdate `auth_time` on stored refresh token so it is stale (> 900s), then refresh:
         // refreshed token gets a fresh `iat`, but MUST retain the stale `auth_time` and be rejected!
         let rpk = format!("OIDC#REFRESH#{rt}");
@@ -324,6 +370,49 @@ mod round2_tests {
                 .is_err(),
             "stale auth_time must be rejected even after refresh mints a new iat"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refresh_requires_a_known_durable_user_purpose() -> Result<()> {
+        let h = open_vault(None).await?;
+        let svc = &h.svc;
+        let client = "custom-maple-729";
+        seed_user_and_client(
+            svc,
+            "acme",
+            "alice",
+            "alice@acme.test",
+            false,
+            client,
+            BTreeMap::new(),
+        )?;
+        for purpose in [
+            None,
+            Some("unknown-purpose"),
+            Some(crate::idp::jwks::TOKEN_PURPOSE_CLIENT),
+        ] {
+            let (_, rt) =
+                issue_interactive_token(svc, "acme", "alice", client, BTreeMap::new()).await?;
+            let pk = format!("OIDC#REFRESH#{rt}");
+            let table = svc.store.ids.idp_tokens;
+            let mut record: Value = svc.store.get_json(table, &pk, "META")?.expect("refresh");
+            if let Some(value) = purpose {
+                record["token_purpose"] = json!(value);
+            } else {
+                record
+                    .as_object_mut()
+                    .expect("record")
+                    .remove("token_purpose");
+            }
+            svc.store.put_json(table, &pk, "META", &record, |item| {
+                item.insert("used".into(), AttributeValue::Bool(false));
+            })?;
+            assert!(matches!(
+                svc.idp.refresh_token(&rt, client),
+                Err(Error::Unauthorized)
+            ));
+        }
         Ok(())
     }
 
@@ -658,8 +747,8 @@ mod round2_tests {
                     tenant: "acme".into(),
                     user_id: "alice".into(),
                     email: Some("new@acme.test".into()),
-                    client_ip: None,
                 },
+                std::net::Ipv4Addr::LOCALHOST.into(),
             )
             .await?;
         let body = h.mail.sent.lock().last().expect("mail").text_body.clone();

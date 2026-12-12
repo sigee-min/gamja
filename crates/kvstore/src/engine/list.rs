@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, BatchWriteOp, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
-    TransactWriteAction,
+    AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
 };
 
 use super::schema::{
@@ -67,7 +66,13 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             }
         };
 
-        let mut items = Vec::with_capacity(elements.len());
+        // A new list also publishes its key index. Never stage shared slots
+        // outside the transaction fenced by this incarnation and revision.
+        let action_count = elements.len() + 1 + usize::from(is_new);
+        if action_count > MAX_TRANSACT_WRITE_ITEMS {
+            return RespValue::error("ERR list push exceeds atomic transaction limit");
+        }
+        let mut actions = Vec::with_capacity(action_count);
         for elem in elements {
             let seq = if left {
                 let Some(next_head) = meta.head.checked_sub(1) else {
@@ -85,63 +90,30 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             };
             meta.len = meta.len.saturating_add(1);
             let sk = schema::list_sk(meta.version, seq);
-            items.push(schema::binary_item(&pk, sk, elem.to_vec()));
-        }
-
-        let cond = schema::meta_cas_condition(raw_meta.as_ref());
-        let idx_item = if is_new {
-            match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
-                Ok(idx) => Some(idx),
-                Err(e) => return e,
-            }
-        } else {
-            None
-        };
-
-        let tx_res = if items.len() + 2 <= MAX_TRANSACT_WRITE_ITEMS {
-            let mut actions = Vec::with_capacity(items.len() + 2);
-            for item in items {
-                actions.push(TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item,
-                    condition: None,
-                });
-            }
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut meta),
-                condition: Some(cond),
+                item: schema::binary_item(&pk, sk, elem.to_vec()),
+                condition: None,
             });
-            if let Some(idx) = idx_item {
-                actions.push(TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item: idx,
-                    condition: None,
-                });
-            }
-            engine.transact_write_cond(actions)
-        } else {
-            // Stage unreferenced sub-rows first (invisible until `M` advances head/tail).
-            let ops = items.into_iter().map(BatchWriteOp::Put).collect();
-            if let Err(e) = engine.batch_write_chunked(ops) {
-                return e;
-            }
-            let mut actions = vec![TransactWriteAction::Put {
+        }
+        actions.push(TransactWriteAction::Put {
+            table_id: engine.table_id(),
+            item: schema::meta_item(pk.clone(), &mut meta),
+            condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
+        });
+        if is_new {
+            let item = match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
+                Ok(item) => item,
+                Err(e) => return e,
+            };
+            actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut meta),
-                condition: Some(cond),
-            }];
-            if let Some(idx) = idx_item {
-                actions.push(TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item: idx,
-                    condition: None,
-                });
-            }
-            engine.transact_write_cond(actions)
-        };
+                item,
+                condition: None,
+            });
+        }
 
-        match tx_res {
+        match engine.transact_write_cond(actions) {
             Ok(()) => return RespValue::integer(meta.len as i64),
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return e,

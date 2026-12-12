@@ -15,6 +15,38 @@ use base64::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::{cell::Cell, io::Write};
+
+/// Outbound AuthnRequest binding. Responses still use HTTP-POST at the ACS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SamlRequestBinding {
+    #[default]
+    #[serde(rename = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect")]
+    HttpRedirect,
+}
+
+impl SamlRequestBinding {
+    pub(crate) fn from_metadata(uri: &str) -> Option<Self> {
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(uri))
+            .ok()
+    }
+
+    fn encode(self, mut endpoint: url::Url, xml: &str, state: &str) -> Result<String> {
+        match self {
+            Self::HttpRedirect => {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(xml.as_bytes())?;
+                let request = STANDARD.encode(encoder.finish()?);
+                endpoint
+                    .query_pairs_mut()
+                    .append_pair("SAMLRequest", &request)
+                    .append_pair("RelayState", state);
+                Ok(endpoint.into())
+            }
+        }
+    }
+}
 
 /// Shared SAML 2.0 IdP endpoint, attribute-mapping, and display metadata composed by both
 /// [`SamlConfig`] and [`crate::SamlFileSettings`].
@@ -23,6 +55,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub struct SamlCore {
     pub entity_id: String,
     pub sso_url: String,
+    #[serde(default)]
+    pub request_binding: SamlRequestBinding,
     #[serde(default)]
     pub sp_entity_id: Option<String>,
     #[serde(default = "default_groups_attr", deserialize_with = "de_groups_attr")]
@@ -40,9 +74,22 @@ pub struct SamlCore {
 impl SamlCore {
     /// Construct a [`SamlCore`] with canonical default attribute names.
     pub fn new(entity_id: impl Into<String>, sso_url: impl Into<String>) -> Self {
+        Self::with_binding(
+            entity_id.into(),
+            sso_url.into(),
+            SamlRequestBinding::default(),
+        )
+    }
+
+    pub(crate) fn with_binding(
+        entity_id: String,
+        sso_url: String,
+        request_binding: SamlRequestBinding,
+    ) -> Self {
         Self {
-            entity_id: entity_id.into(),
-            sso_url: sso_url.into(),
+            entity_id,
+            request_binding,
+            sso_url,
             sp_entity_id: None,
             groups_attribute: default_groups_attr(),
             roles_attribute: default_roles_attr(),
@@ -120,8 +167,30 @@ const fn default_skew() -> u64 {
 
 impl SamlConfig {
     pub fn validate(&self, allow_http: bool) -> Result<()> {
-        let sso = url::Url::parse(&self.core.sso_url)
+        // URL parsing otherwise repairs malformed locations such as https:host.
+        let malformed = Cell::new(false);
+        let sso = url::Url::options()
+            .syntax_violation_callback(Some(&|_| malformed.set(true)))
+            .parse(&self.core.sso_url)
             .map_err(|e| Error::invalid_input("invalid SAML sso_url", e))?;
+        if malformed.get()
+            || sso.fragment().is_some()
+            || sso.query_pairs().any(|(key, _)| {
+                matches!(
+                    key.as_ref(),
+                    "SAMLRequest"
+                        | "SAMLResponse"
+                        | "RelayState"
+                        | "SigAlg"
+                        | "Signature"
+                        | "SAMLEncoding"
+                )
+            })
+        {
+            return Err(Error::InvalidArgument(
+                "invalid SAML sso_url or reserved binding parameter".into(),
+            ));
+        }
         if self.core.entity_id.is_empty()
             || self.core.entity_id.len() > 2048
             || self.core.sso_url.len() > 2048
@@ -197,18 +266,6 @@ impl Authority {
         let request_id = format!("_{state}");
         let browser = crate::random(32)?;
         let binding = URL_SAFE_NO_PAD.encode(self.signature("saml-browser", browser.as_bytes()));
-        self.create_counted(
-            Kind::Flow,
-            format!("{FLOWS}{state}"),
-            &Flow {
-                nonce: request_id.clone(),
-                verifier: String::new(),
-                binding,
-                expires: crate::now()? + 300,
-            },
-            self.config.limits.max_flows,
-        )
-        .await?;
         let issue_instant = crate::http::iso8601(crate::now()?);
         let sp_id = config.resolved_sp_entity_id(&self.config.network.public_origin);
         let acs = self.saml_acs_url()?;
@@ -226,15 +283,26 @@ AssertionConsumerServiceURL=\"{}\">\
             xml::escape_xml_attr(acs.as_str()),
             xml::escape_xml_text(&sp_id),
         );
-        let encoded_req = STANDARD.encode(authn_request.as_bytes());
-        let mut redirect =
-            url::Url::parse(&config.core.sso_url).map_err(|_| Error::Unauthorized)?;
-        redirect
-            .query_pairs_mut()
-            .append_pair("SAMLRequest", &encoded_req)
-            .append_pair("RelayState", &state);
+        let endpoint = url::Url::parse(&config.core.sso_url).map_err(|_| Error::Unauthorized)?;
+        let authorization_url =
+            config
+                .core
+                .request_binding
+                .encode(endpoint, &authn_request, &state)?;
+        self.create_counted(
+            Kind::Flow,
+            format!("{FLOWS}{state}"),
+            &Flow {
+                nonce: request_id.clone(),
+                verifier: String::new(),
+                binding,
+                expires: crate::now()? + 300,
+            },
+            self.config.limits.max_flows,
+        )
+        .await?;
         Ok(LoginStart {
-            authorization_url: redirect.into(),
+            authorization_url,
             pending_cookie: browser,
         })
     }

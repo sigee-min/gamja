@@ -45,6 +45,7 @@ export interface AdminViewsSharedProps {
 export type ExtendedTelemetrySummary = ClusterTelemetrySummary & Partial<OverviewTelemetryBands>;
 
 export interface NormalizedExternalAuthState {
+  revision: number | null;
   oidc: {
     enabled: boolean;
     preset: OidcPreset;

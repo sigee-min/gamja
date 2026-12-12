@@ -6,7 +6,78 @@ use crate::{
     policy::{Tier0Tool, Tier2Action},
     scrubber::{scrub_json_value, scrub_outbound},
 };
+use serde_json::Value;
 use std::collections::HashSet;
+
+/// Only scrubbed fields consumed by the dossier summarizers. Never serialized
+/// with the display bundle or used as input to the rule engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DossierFields(Value);
+
+impl DossierFields {
+    pub(crate) fn project(tool: &Tier0Tool, mut value: Value) -> Option<Self> {
+        let obj = value.as_object_mut()?;
+        let (array, fields): (&str, &[&str]) = match tool {
+            Tier0Tool::GetClusterHealth => ("in_flight_maintenance", &["node_id", "node_state"]),
+            Tier0Tool::GetNodeMetrics { .. } => (
+                "nodes",
+                &["node_id", "state", "node_state", "lag_orders", "repl_lag"],
+            ),
+            Tier0Tool::GetScrubStatus { .. } => ("scrub", &["scrub_lag_pct"]),
+            Tier0Tool::ListLogMetadata { .. } => (
+                "events",
+                &[
+                    "type",
+                    "event_type",
+                    "subject",
+                    "time_ms",
+                    "severity",
+                    "summary",
+                ],
+            ),
+            Tier0Tool::ExplainPlacement { .. } => return None,
+        };
+        obj.retain(|key, val| {
+            if key == array {
+                let Some(entries) = val.as_array_mut() else {
+                    return false;
+                };
+                for entry in entries {
+                    if let Some(row) = entry.as_object_mut() {
+                        row.retain(|k, v| {
+                            if array == "in_flight_maintenance" && k == "kinds" {
+                                return v
+                                    .as_array()
+                                    .is_some_and(|kinds| kinds.iter().all(Value::is_string));
+                            }
+                            fields.contains(&k.as_str()) && (v.is_string() || v.is_u64())
+                        });
+                    } else if array != "in_flight_maintenance" || !entry.is_string() {
+                        *entry = Value::Null;
+                    }
+                }
+                return true;
+            }
+            matches!(tool, Tier0Tool::GetClusterHealth)
+                && match key.as_str() {
+                    "cluster_id" => val.is_string(),
+                    "term"
+                    | "revision"
+                    | "quorum_size"
+                    | "degraded_nodes"
+                    | "offline_nodes"
+                    | "agents_count"
+                    | "total_nodes"
+                    | "replica_groups_count"
+                    | "sub_quorum_groups" => val.is_u64(),
+                    _ => false,
+                }
+        });
+        let mut budget = [0; crate::playbooks::MAX_EVIDENCE_VALUE_BYTES];
+        (!obj.is_empty() && serde_json::to_writer(&mut budget[..], &value).is_ok())
+            .then_some(Self(value))
+    }
+}
 
 pub(super) const MAX_PREFLIGHT_ITEMS_IN_DOSSIER: usize = 16;
 pub(super) const MAX_DOSSIER_TEXT_BYTES: usize = 1024;
@@ -43,23 +114,13 @@ impl EvidenceAccumulator {
 
     fn ingest_preflight_item(&mut self, item: &EvidenceItem) {
         self.seen_tools.insert(item.tool.clone());
-        let clean = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&item.summary) {
-            let (scrubbed_val, _) = scrub_json_value(&parsed);
-            let bounded = model::text::truncate_utf8_with_suffix(
-                &scrubbed_val.to_string(),
-                MAX_DOSSIER_TEXT_BYTES,
-                "...[truncated]",
-            )
-            .0;
-            if let Some(slot) = self.slot_mut(item.tool.as_str())
-                && slot.is_none()
-            {
-                *slot = Some(scrubbed_val);
-            }
-            bounded
-        } else {
-            scrub_text_bounded(&item.summary, MAX_DOSSIER_TEXT_BYTES)
-        };
+        if let Some(fields) = &item.dossier
+            && let Some(slot) = self.slot_mut(&item.tool)
+            && slot.is_none()
+        {
+            *slot = Some(fields.0.clone());
+        }
+        let clean = scrub_text_bounded(&item.summary, MAX_DOSSIER_TEXT_BYTES);
         if self.preflight_results.len() < MAX_PREFLIGHT_ITEMS_IN_DOSSIER {
             self.preflight_results
                 .push(format!("{}: {clean}", item.tool));

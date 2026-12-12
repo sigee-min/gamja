@@ -20,8 +20,7 @@ use crate::{
         },
         split_reconcile::{
             ScopedSlabPin, SplitReconcileWindow, SplitWriteBudget, apply_split_seal_transition,
-            bind_split_import_fence, can_forward_slab_row_zero_copy, check_split_import_fence,
-            check_split_purge_fence, collect_split_purge_batch,
+            can_forward_slab_row_zero_copy, check_split_purge_fence, collect_split_purge_batch,
         },
         store_io::scan_snapshot_range,
     },
@@ -123,6 +122,14 @@ impl TableEngine {
         let (range_start, range_end) = row_pk_bounds(table_id, start_pk, end_pk)?;
         let (mut out, is_final_pos, row_count_pos) =
             begin_split_snapshot(&schema, fence.epoch, start_pk, end_pk, after_row_key)?;
+        if fence.role == contracts::table::SplitSealRole::SourceAcquire
+            && fence.end_pk.as_deref() == Some(start_pk)
+            && fence.source_end_pk.as_deref() == end_pk
+        {
+            let owner_pos = row_count_pos + size_of::<u32>();
+            out[owner_pos..owner_pos + size_of::<u64>()]
+                .copy_from_slice(&fence.owner_token.to_be_bytes());
+        }
         let mut row_count = 0u32;
         let mut last_key: Option<Vec<u8>> = None;
         let mut next_cursor: Option<Vec<u8>> = None;
@@ -230,6 +237,11 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
+        if op_id != 0
+            && self.execute_write_tx(table_id, &ctx, |tx| Ok(window.admit(tx)?.is_none()))?
+        {
+            return Ok(parsed.rows.len());
+        }
         let mut pinned = self.prepare_pinned_rows(&parsed)?.into_iter();
         match self.get_table_schema(table_id) {
             Ok(existing) if existing.schema_version < parsed.schema.schema_version => {
@@ -241,33 +253,15 @@ impl TableEngine {
             Err(err) => return Err(err),
         }
 
-        let target_epoch = parsed.epoch.max(1);
-        let split_key = keys::meta_key(table_id, b"split_state")?;
-        self.execute_write_tx(table_id, &ctx, |tx| {
-            let existing_raw = tx.get(&split_key)?;
-            let mut fence = match existing_raw.as_deref() {
-                Some(raw) => SplitFenceState::decode(raw)?,
-                None => SplitFenceState::default(),
-            };
-            if bind_split_import_fence(
-                &mut fence,
-                op_id,
-                target_epoch,
-                &parsed.start_pk,
-                parsed.end_pk.as_deref(),
-                existing_raw.is_some(),
-            )? {
-                tx.put(&split_key, &fence.encode()?)?;
-            }
-            Ok(())
-        })?;
-
         let total = parsed.rows.len();
+        if self.execute_write_tx(table_id, &ctx, |tx| window.bind(tx))? {
+            return Ok(total);
+        }
         let budget = SplitWriteBudget::new(self.store.limits());
         let mut idx = 0usize;
         while idx < total {
             let next_idx = self.execute_write_tx(table_id, &ctx, |tx| {
-                check_split_import_fence(&load_split_state_tx(tx, table_id)?, op_id)?;
+                window.check(tx)?;
                 let schema = self.get_table_schema_for_write(tx, table_id)?;
                 let now_ms = (self.now_ms)();
                 let mut cur = idx;
@@ -314,6 +308,10 @@ impl TableEngine {
         // B4: Reconcile any stale rows in this page's authoritative key window that were deleted
         // on the source between initial warm copy and final cutover, preventing row resurrection.
         self.reconcile_deleted_rows_in_window(&ctx, &window)?;
+        if op_id != 0 {
+            self.execute_write_tx(table_id, &ctx, |tx| window.finish(tx))?;
+            self.bridge.after_commit(&ctx, self.store.generation()?)?;
+        }
         Ok(total)
     }
 
@@ -503,12 +501,16 @@ impl TableEngine {
             let _schema = self.get_table_schema_for_write(tx, req.table_id)?;
             let mut fence = load_split_state_tx(tx, req.table_id)?;
             if apply_split_seal_transition(&mut fence, req)? {
+                self.ensure_no_prepared_rows(req.table_id)?;
                 let key = keys::meta_key(req.table_id, b"split_state")?;
                 tx.put(&key, &fence.encode()?)?;
             }
             Ok(fence.epoch)
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
+        if req.role == contracts::table::SplitSealRole::TargetComplete {
+            self.prune_split_receipts(&ctx, req.op_id)?;
+        }
         Ok(new_epoch)
     }
 

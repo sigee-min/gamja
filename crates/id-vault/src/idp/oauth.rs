@@ -49,6 +49,14 @@ struct StoredAuthCode {
     used: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredRefreshGrant {
+    #[serde(flatten)]
+    token: StoredRefreshToken,
+    // Missing purpose must still allow replay detection, but never authorizes minting.
+    token_purpose: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredRefreshToken {
     tenant: String,
@@ -308,10 +316,11 @@ impl OidcIdp {
     /// Refresh token rotation with instant family kill on replay (`gsi_family_id`).
     pub fn refresh_token(&self, refresh_token: &str, client_id: &str) -> Result<TokenResponse> {
         let pk = format!("{PK_REFRESH_PREFIX}{refresh_token}");
-        let (mut rec, raw_prev): (StoredRefreshToken, String) = self
+        let (mut grant, raw_prev): (StoredRefreshGrant, String) = self
             .store
             .get_json_with_raw(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
+        let rec = &mut grant.token;
         if rec.client_id != client_id || rec.expires_at_sec <= now_secs() {
             return Err(Error::Unauthorized);
         }
@@ -324,7 +333,7 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         if rec.used {
-            return self.deny_refresh_replay(&rec);
+            return self.deny_refresh_replay(rec);
         }
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
@@ -334,7 +343,7 @@ impl OidcIdp {
             self.store.ids.idp_tokens,
             &pk,
             SK_META,
-            &rec,
+            &grant,
             cond,
             |item| {
                 set_ttl(item, exp);
@@ -343,10 +352,16 @@ impl OidcIdp {
             },
         ) {
             if matches!(err, Error::Conflict(_)) {
-                return self.deny_refresh_replay(&rec);
+                return self.deny_refresh_replay(&grant.token);
             }
             return Err(err);
         }
+        let Some(token_purpose @ (TOKEN_PURPOSE_INTERACTIVE | TOKEN_PURPOSE_EXCHANGED)) =
+            grant.token_purpose.as_deref()
+        else {
+            return Err(Error::Unauthorized);
+        };
+        let rec = grant.token;
         self.mint_user_tokens(&MintUserReq {
             tenant: &rec.tenant,
             user_id: &rec.user_id,
@@ -356,7 +371,7 @@ impl OidcIdp {
             session_tags: &rec.session_tags,
             existing_family: Some(rec.family_id),
             auth_time: rec.auth_time,
-            token_purpose: TOKEN_PURPOSE_INTERACTIVE,
+            token_purpose,
         })
     }
 
@@ -498,7 +513,7 @@ impl OidcIdp {
             .clone()
             .unwrap_or_else(|| model::hex::encode(&raw[24..]));
         let exp = now_secs().saturating_add(REFRESH_TTL_SECS);
-        let rrec = StoredRefreshToken {
+        let token = StoredRefreshToken {
             tenant: req.tenant.to_owned(),
             family_id: family_id.clone(),
             client_id: req.client_id.to_owned(),
@@ -508,6 +523,10 @@ impl OidcIdp {
             auth_time: req.auth_time,
             used: false,
             expires_at_sec: exp,
+        };
+        let rrec = StoredRefreshGrant {
+            token,
+            token_purpose: Some(req.token_purpose.to_owned()),
         };
         let rpk = format!("{PK_REFRESH_PREFIX}{refresh}");
         self.store

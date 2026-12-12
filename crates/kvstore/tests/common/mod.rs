@@ -92,7 +92,10 @@ pub struct InMemoryTablePort {
     /// Optional persistent observer invoked on every `query` with the 1-based call count
     /// and request before rows are read (used to inject rows between paginated queries).
     query_observer: Mutex<Option<QueryObserver>>,
+    pub query_page: Mutex<Option<QueryPageHook>>,
 }
+
+type QueryPageHook = Box<dyn Fn(&QueryReq, &mut QueryResp) -> Result<()> + Send>;
 
 impl InMemoryTablePort {
     pub fn new() -> Self {
@@ -314,7 +317,7 @@ impl TablePort for InMemoryTablePort {
         };
 
         let guard = self.rows.read();
-        let mut matched: Vec<(String, Item)> = Vec::new();
+        let mut matched = Vec::new();
         for ((pk, sk), item) in guard.iter() {
             if pk != target_pk {
                 continue;
@@ -352,7 +355,7 @@ impl TablePort for InMemoryTablePort {
                 true
             };
             if cond_ok {
-                matched.push((sk.clone(), item.clone()));
+                matched.push((sk, item));
             }
         }
         if !req.scan_index_forward {
@@ -367,18 +370,23 @@ impl TablePort for InMemoryTablePort {
         let last_evaluated_key = if has_more {
             matched.last().map(|(sk, _)| TableKey {
                 pk: KeyScalar::String(target_pk.clone()),
-                sk: Some(KeyScalar::String(sk.clone())),
+                sk: Some(KeyScalar::String((*sk).clone())),
             })
         } else {
             None
         };
         let scanned_count = matched.len();
-        let items = matched.into_iter().map(|(_, i)| i).collect();
-        Ok(QueryResp {
+        let items = matched.into_iter().map(|(_, i)| i.clone()).collect();
+        drop(guard);
+        let mut page = QueryResp {
             items,
             last_evaluated_key,
             scanned_count,
-        })
+        };
+        if let Some(hook) = self.query_page.lock().as_ref() {
+            hook(req, &mut page)?;
+        }
+        Ok(page)
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {

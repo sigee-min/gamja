@@ -131,6 +131,178 @@ mod security_tests {
         Ok(tok.access_token)
     }
 
+    async fn post_option(
+        svc: &IdVaultService,
+        path: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        expected: StatusCode,
+    ) -> Value {
+        let response = svc
+            .handle_raw(
+                &Method::POST,
+                path,
+                headers,
+                Bytes::from(body.to_string()),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), expected, "{path} {body}");
+        body_json(response).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_options_reject_invalid_values_without_replacing_records() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x19; 32]))).await?;
+        let svc = &h.svc;
+        svc.bootstrap_auto_unseal()?;
+        let admin = admin_headers();
+        let table = svc.store.ids.idp_directory;
+        for (path, pk, sk, mut body, field, valid, invalid) in [
+            (
+                "/v1/idp/tenants",
+                "TENANT#larch",
+                "META",
+                json!({"tenant":"larch"}),
+                "allowed_email_domains",
+                json!(["larch.test"]),
+                vec![
+                    json!("larch.test"),
+                    json!([1]),
+                    json!(["larch.test", null]),
+                    json!(["bad domain"]),
+                ],
+            ),
+            (
+                "/v1/idp/groups",
+                "GROUP#larch#quartz",
+                "META",
+                json!({"tenant":"larch","group_name":"quartz"}),
+                "principal_tags",
+                json!({"orbit_7":"blue"}),
+                vec![
+                    json!([]),
+                    json!({"orbit_7":"blue","z":1}),
+                    json!({"Bad":"v"}),
+                    json!({"k":"x".repeat(257)}),
+                ],
+            ),
+            (
+                "/v1/idp/groups/members",
+                "MEMBER#larch#ivy",
+                "quartz",
+                json!({"tenant":"larch","user_id":"ivy","group_name":"quartz"}),
+                "ttl_secs",
+                json!(3600),
+                vec![
+                    json!("60"),
+                    json!(false),
+                    json!(-1),
+                    json!(0),
+                    json!(1.5),
+                    json!(u64::MAX),
+                ],
+            ),
+        ] {
+            let defaults = post_option(svc, path, &admin, &body, StatusCode::OK).await;
+            body[field] = valid.clone();
+            let saved = post_option(svc, path, &admin, &body, StatusCode::OK).await;
+            match field {
+                "allowed_email_domains" => {
+                    assert_eq!(defaults["email_policy"][field], json!([]));
+                    assert_eq!(saved["email_policy"][field], valid);
+                }
+                "principal_tags" => {
+                    assert_eq!(defaults[field], json!({}));
+                    assert_eq!(saved[field], valid);
+                }
+                _ => {
+                    assert!(defaults.get("expires_at_sec").is_none());
+                    assert!(saved["expires_at_sec"].is_u64());
+                }
+            }
+            let before = svc.store.get_item(table, pk, sk)?.expect("seed record");
+            for bad in invalid.into_iter().chain([Value::Null]) {
+                body[field] = bad;
+                post_option(svc, path, &admin, &body, StatusCode::BAD_REQUEST).await;
+                assert_eq!(
+                    svc.store.get_item(table, pk, sk)?.as_ref(),
+                    Some(&before),
+                    "{body}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn device_options_require_explicit_boolean_before_changing_pending_state() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x29; 32]))).await?;
+        let svc = &h.svc;
+        svc.bootstrap_auto_unseal()?;
+        let token =
+            setup_user_and_client(svc, "larch", "ivy", "ivy@larch.test", true, "quartz").await?;
+        let headers = bearer_headers(&token);
+        let path = "/oauth2/device/approve";
+        for approve in [false, true] {
+            let grant = post_option(
+                svc,
+                "/oauth2/device_authorization",
+                &headers,
+                &json!({"tenant":"larch","client_id":"quartz","scope":"openid"}),
+                StatusCode::OK,
+            )
+            .await;
+            let code = grant["user_code"].as_str().expect("user code");
+            let link = format!("{}?user_code={code}", crate::idp::device::VERIFY_PATH);
+            let view = svc
+                .handle_raw(&Method::GET, &link, &headers, Bytes::new(), None)
+                .await;
+            assert_eq!(view.status(), StatusCode::OK);
+            let review = body_json(view).await;
+            let confirmation = review["confirmation"].as_str().expect("confirmation");
+            let mut headers = headers.clone();
+            headers.insert(
+                "x-csrf-token",
+                HeaderValue::from_str(review["csrf_token"].as_str().expect("CSRF token")).unwrap(),
+            );
+            let pk = format!("OIDC#DEVICE#{code}");
+            let read = || svc.store.get_item(svc.store.ids.idp_tokens, &pk, "META");
+            let pending = read()?.expect("pending grant");
+            for body in [
+                json!({"confirmation":"","approve":true}),
+                json!({"confirmation":confirmation}),
+                json!({"confirmation":confirmation,"approve":null}),
+                json!({"confirmation":confirmation,"approve":1}),
+                json!({"confirmation":confirmation,"approve":"false"}),
+                json!({"confirmation":confirmation,"approve":true,"user_id":"ivy"}),
+                json!([confirmation, true]),
+            ] {
+                post_option(svc, path, &headers, &body, StatusCode::BAD_REQUEST).await;
+                assert_eq!(read()?.as_ref(), Some(&pending));
+            }
+            let reply = post_option(
+                svc,
+                path,
+                &headers,
+                &json!({"confirmation":confirmation,"approve":approve}),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(reply["approved"], approve);
+            let record: Value = svc
+                .store
+                .get_json(svc.store.ids.idp_tokens, &pk, "META")?
+                .expect("decision");
+            assert_eq!(record["denied"], !approve);
+            assert_eq!(
+                record["authorized_user_id"].as_str(),
+                approve.then_some("ivy")
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a1_unauthorized_lifecycle_and_directory_calls_rejected() -> Result<()> {
         let h = open_test_vault(Arc::new(ShamirUnsealProvider {
@@ -276,6 +448,125 @@ mod security_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn device_code_collision_expiry_and_denial() -> Result<()> {
+        use crate::idp::device::{StoredDeviceCode, VERIFY_PATH, preview, reserve};
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x14; 32]))).await?;
+        h.svc.bootstrap_auto_unseal()?;
+        let svc = &h.svc;
+        let client = "quartz-telescope-37";
+        let token =
+            setup_user_and_client(svc, "acme", "sam", "sam@acme.test", true, client).await?;
+        let mut headers = bearer_headers(&token);
+        let mut rec = StoredDeviceCode {
+            user_code: "0000-0000".into(),
+            tenant: "acme".into(),
+            client_id: client.into(),
+            scope: "profile".into(),
+            authorized_user_id: None,
+            denied: false,
+            expires_at_sec: model::time::now_secs() + 600,
+            poll_hash: *blake3::hash(b"private").as_bytes(),
+            confirmation_key: [1; 32],
+        };
+        reserve(&svc.store, &mut rec, || unreachable!())?;
+        let mut attempts = 1;
+        rec.confirmation_key = [2; 32];
+        rec.scope = "email".into();
+        assert!(matches!(
+            reserve(&svc.store, &mut rec, || {
+                attempts += 1;
+                Ok("0000-0000".into())
+            }),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(attempts, 8);
+        reserve(&svc.store, &mut rec, || Ok("9999-9999".into()))?;
+        assert_eq!(rec.user_code, "9999-9999");
+        assert!(preview(&svc.store, "0000-0000", "other", "sam").is_err());
+        let link = format!("{VERIFY_PATH}?user_code=0000-0000");
+        let view = body_json(
+            svc.handle_raw(&Method::GET, &link, &headers, Bytes::new(), None)
+                .await,
+        )
+        .await;
+        assert_eq!(view["client_id"], client);
+        assert_eq!(view["scope"], "profile");
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(view["csrf_token"].as_str().unwrap()).unwrap(),
+        );
+        let other = preview(&svc.store, &rec.user_code, "acme", "sam")?;
+        let endpoint = "/oauth2/device/approve";
+        for (proof, expected) in [
+            (other.confirmation.as_str(), StatusCode::UNAUTHORIZED),
+            (view["confirmation"].as_str().unwrap(), StatusCode::OK),
+            (
+                view["confirmation"].as_str().unwrap(),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let body = Bytes::from(json!({"confirmation":proof,"approve":false}).to_string());
+            assert_eq!(
+                svc.handle_raw(&Method::POST, endpoint, &headers, body, None)
+                    .await
+                    .status(),
+                expected
+            );
+        }
+        assert!(matches!(
+            svc.idp.exchange_device_code("0000-0000.private", client),
+            Err(Error::Unauthorized)
+        ));
+        // A decision issued for the previous generation cannot authorize
+        // another client request, even for the same user and public code.
+        assert!(
+            svc.idp
+                .approve_device_code(&other.confirmation, "acme", "someone-else", true)
+                .is_err()
+        );
+        svc.idp
+            .approve_device_code(&other.confirmation, "acme", "sam", true)?;
+        svc.idp.exchange_device_code("9999-9999.private", client)?;
+        rec.confirmation_key = [3; 32];
+        rec.poll_hash = *blake3::hash(b"replacement").as_bytes();
+        reserve(&svc.store, &mut rec, || unreachable!())?;
+        assert!(
+            svc.idp
+                .approve_device_code(&other.confirmation, "acme", "sam", true)
+                .is_err()
+        );
+        assert!(matches!(
+            svc.idp.exchange_device_code("9999-9999.private", client),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            svc.idp
+                .exchange_device_code("9999-9999.replacement", client),
+            Err(Error::Conflict(_))
+        ));
+
+        rec.user_code = "0001-9999".into();
+        rec.expires_at_sec = model::time::now_secs();
+        reserve(&svc.store, &mut rec, || unreachable!())?;
+        let expired_link = format!("{VERIFY_PATH}?user_code={}", rec.user_code);
+        assert_eq!(
+            svc.handle_raw(&Method::GET, &expired_link, &headers, Bytes::new(), None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for code in ["0001-9999", "0000-0000"] {
+            assert!(preview(&svc.store, code, "acme", "sam").is_err());
+        }
+        assert!(matches!(
+            svc.idp
+                .exchange_device_code("0001-9999.replacement", client),
+            Err(Error::Unauthorized)
+        ));
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a2_device_approval_session_binding_and_atomic_grant_consumption() -> Result<()> {
         let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x11u8; 32]))).await?;
@@ -285,9 +576,65 @@ mod security_tests {
         let alice_tok =
             setup_user_and_client(svc, "acme", "alice", "alice@acme.test", true, "cli-app").await?;
 
-        let dev = svc
-            .idp
-            .start_device_authorization("acme", "cli-app", "openid")?;
+        let headers = bearer_headers(&alice_tok);
+        let start = svc
+            .handle_raw(
+                &Method::POST,
+                "/oauth2/device_authorization",
+                &headers,
+                Bytes::from(
+                    json!({"tenant":"acme","client_id":"cli-app","scope":"openid profile"})
+                        .to_string(),
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(start.status(), StatusCode::OK);
+        let dev: crate::idp::DeviceAuthReply =
+            serde_json::from_value(body_json(start).await).expect("device reply");
+        let link = dev
+            .verification_uri_complete
+            .strip_prefix(&svc.dir.issuer)
+            .expect("issuer");
+        assert_eq!(
+            dev.verification_uri_complete,
+            format!("{}?user_code={}", dev.verification_uri, dev.user_code)
+        );
+        assert!(!link.contains(&dev.device_code));
+        let mut browser = HeaderMap::new();
+        browser.insert("accept", HeaderValue::from_static("text/html"));
+        for path in [
+            link,
+            dev.verification_uri.strip_prefix(&svc.dir.issuer).unwrap(),
+        ] {
+            let page = svc
+                .handle_raw(&Method::GET, path, &browser, Bytes::new(), None)
+                .await;
+            assert_eq!(page.status(), StatusCode::OK);
+            assert_eq!(page.headers()["cache-control"], "no-store");
+        }
+        let anonymous = svc
+            .handle_raw(&Method::GET, link, &HeaderMap::new(), Bytes::new(), None)
+            .await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let view = svc
+            .handle_raw(&Method::GET, link, &headers, Bytes::new(), None)
+            .await;
+        assert_eq!(view.status(), StatusCode::OK);
+        assert_eq!(view.headers()["cache-control"], "no-store");
+        let review = body_json(view).await;
+        assert_eq!(review["client_id"], "cli-app");
+        assert_eq!(review["scope"], "openid profile");
+        assert!(!review.to_string().contains(&dev.device_code));
+        assert!(matches!(
+            svc.idp.exchange_device_code(&dev.device_code, "cli-app"),
+            Err(Error::Conflict(_))
+        ));
+        assert!(
+            svc.idp
+                .approve_device_code(&dev.device_code, "acme", "alice", true)
+                .is_err()
+        );
 
         // Unauthenticated approval must fail with 401.
         let unauth = svc
@@ -321,20 +668,71 @@ mod security_tests {
             .await;
         assert_eq!(forged_uid.status(), StatusCode::BAD_REQUEST);
 
-        // Legitimate authenticated approval succeeds (deriving user from session).
-        let ok = svc
-            .handle_raw(
-                &Method::POST,
-                "/oauth2/device/approve",
-                &bearer_headers(&alice_tok),
-                Bytes::from(
-                    serde_json::to_vec(&json!({ "device_code": dev.device_code, "approve": true }))
-                        .expect("j"),
-                ),
-                None,
-            )
+        let body =
+            Bytes::from(json!({"confirmation":review["confirmation"],"approve":true}).to_string());
+        let endpoint = "/oauth2/device/approve";
+        let missing = svc
+            .handle_raw(&Method::POST, endpoint, &headers, body.clone(), None)
             .await;
-        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let mut headers = headers;
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(review["csrf_token"].as_str().unwrap()).unwrap(),
+        );
+        for invalid in [
+            json!({"confirmation":review["confirmation"]}),
+            json!({"confirmation":review["confirmation"],"approve":true,"user_id":"bob"}),
+            json!({"device_code":dev.device_code,"approve":true}),
+        ] {
+            let resp = svc
+                .handle_raw(
+                    &Method::POST,
+                    endpoint,
+                    &headers,
+                    Bytes::from(invalid.to_string()),
+                    None,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let mut decisions = Vec::new();
+        for _ in 0..2 {
+            let svc = Arc::clone(svc);
+            let headers = headers.clone();
+            let body = body.clone();
+            let gate = gate.clone();
+            decisions.push(tokio::spawn(async move {
+                gate.wait().await;
+                svc.handle_raw(&Method::POST, endpoint, &headers, body, None)
+                    .await
+                    .status()
+            }));
+        }
+        let mut results = Vec::new();
+        for task in decisions {
+            results.push(task.await.expect("decision"));
+        }
+        results.sort();
+        assert_eq!(results, [StatusCode::OK, StatusCode::UNAUTHORIZED]);
+        assert_eq!(
+            svc.handle_raw(&Method::POST, endpoint, &headers, body, None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            svc.handle_raw(&Method::GET, link, &headers, Bytes::new(), None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            svc.idp
+                .exchange_device_code(&format!("{}.invalid", dev.user_code), "cli-app")
+                .is_err()
+        );
 
         // Concurrent device code redemption across 8 tasks with a deterministic barrier.
         let dev_barrier = Arc::new(tokio::sync::Barrier::new(8));
@@ -756,6 +1154,60 @@ mod security_tests {
     }
 
     #[tokio::test]
+    async fn verification_requires_transport_ip_and_charges_only_that_peer() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x45u8; 32]))).await?;
+        h.svc.bootstrap_auto_unseal()?;
+        let svc = &h.svc;
+        let token = setup_user_and_client(
+            svc,
+            "orchard",
+            "lin",
+            "lin@orchard.test",
+            true,
+            "mail-client",
+        )
+        .await?;
+        let headers = bearer_headers(&token);
+        let send = |body: &Value, peer| {
+            svc.handle_raw(
+                &Method::POST,
+                "/v1/idp/email/send-verification",
+                &headers,
+                Bytes::from(serde_json::to_vec(body).expect("verification request")),
+                peer,
+            )
+        };
+        let peer = Some([192, 0, 2, 10].into());
+        let mut request = json!({"tenant":"orchard", "user_id":"lin"});
+        let mut conflicting = request.clone();
+        conflicting["client_ip"] = json!("192.0.2.11");
+        assert_eq!(
+            send(&conflicting, peer).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(send(&request, None).await.status(), StatusCode::BAD_REQUEST);
+        assert!(h.mail.sent.lock().is_empty());
+
+        // Both quotas must still have their full five sends available.
+        for _ in 0..5 {
+            assert_eq!(send(&request, peer).await.status(), StatusCode::OK);
+        }
+        // A fresh destination isolates the IP limit. Changing peers restores access.
+        request["email"] = json!("linden@orchard.test");
+        assert_eq!(
+            send(&request, peer).await.status(),
+            crate::http::status_for_error(&Error::ResourceExhausted("quota".into()))
+        );
+        assert_eq!(h.mail.sent.lock().len(), 5);
+        assert_eq!(
+            send(&request, Some([192, 0, 2, 11].into())).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(h.mail.sent.lock().len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a5_email_verification_session_binding_and_mail_egress_bounds() -> Result<()> {
         let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x44u8; 32]))).await?;
         h.svc.bootstrap_auto_unseal()?;
@@ -822,7 +1274,7 @@ mod security_tests {
                     }))
                     .expect("j"),
                 ),
-                None,
+                Some(std::net::Ipv4Addr::LOCALHOST.into()),
             )
             .await;
         assert_eq!(send_ok.status(), StatusCode::OK);

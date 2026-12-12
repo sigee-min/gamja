@@ -2,9 +2,12 @@
 
 use crate::{
     coalescer::AlertEvent,
-    decision::{ClusterFeatureVector, VerificationCheck, verify_post_action_snapshot},
+    decision::{
+        ClusterFeatureVector, VerificationCheck, dossier::DossierFields,
+        features::PreflightFeatures, verify_post_action_snapshot,
+    },
     policy::{Tier0Tool, Tier1Action, Tier2Action},
-    scrubber::scrub_outbound,
+    scrubber::{scrub_json_value_in_place, scrub_outbound},
 };
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
@@ -281,6 +284,7 @@ impl EvidencePlaybook {
     /// Template workflow: build Tier-0 queries -> execute bounded backend calls -> scrub & cap.
     pub async fn collect(&self, subject: &str, backend: &dyn ClusterBackend) -> EvidenceBundle {
         let mut items = Vec::new();
+        let mut features = Box::<PreflightFeatures>::default();
         let mut truncated = false;
 
         for tool in self.kind.preflight_queries(subject) {
@@ -288,25 +292,37 @@ impl EvidencePlaybook {
                 truncated = true;
                 break;
             }
-            let raw = match backend.execute_tier0(&tool).await {
-                Ok(val) => val.to_string(),
-                Err(err) => format!("error: {err}"),
+            let (display, dossier) = match backend.execute_tier0(&tool).await {
+                Ok(mut value) => {
+                    scrub_json_value_in_place(&mut value, &mut Default::default());
+                    features.observe(&value);
+                    let display = scrub_outbound(&value.to_string()).sanitized;
+                    (display, DossierFields::project(&tool, value))
+                }
+                Err(err) => (scrub_outbound(&format!("error: {err}")).sanitized, None),
             };
-            let scrubbed = scrub_outbound(&raw).sanitized;
-            let (bounded, did_truncate) = model::text::truncate_utf8_with_suffix(
-                &scrubbed,
-                MAX_EVIDENCE_VALUE_BYTES,
-                "...[truncated]",
-            );
-            truncated |= did_truncate;
+            const SUFFIX: &str = "...[truncated]";
+            let summary = if display.len() > MAX_EVIDENCE_VALUE_BYTES {
+                truncated = true;
+                model::text::truncate_utf8_with_suffix(
+                    &display,
+                    MAX_EVIDENCE_VALUE_BYTES - SUFFIX.len(),
+                    SUFFIX,
+                )
+                .0
+            } else {
+                display
+            };
             items.push(EvidenceItem {
                 tool: tool.name().to_owned(),
-                summary: bounded,
+                summary,
+                dossier,
             });
         }
 
         EvidenceBundle {
             playbook: self.kind,
+            features,
             items,
             truncated,
             zero_data_payload_reads: true,
@@ -317,6 +333,8 @@ impl EvidencePlaybook {
 /// One bounded, scrubbed pre-flight diagnostic item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceItem {
+    #[serde(skip)]
+    pub(crate) dossier: Option<DossierFields>,
     pub tool: String,
     pub summary: String,
 }
@@ -324,6 +342,8 @@ pub struct EvidenceItem {
 /// Bounded pre-flight evidence collected before any LLM call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceBundle {
+    #[serde(skip)]
+    pub(crate) features: Box<PreflightFeatures>,
     pub playbook: PlaybookKind,
     pub items: Vec<EvidenceItem>,
     pub truncated: bool,

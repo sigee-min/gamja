@@ -7,7 +7,7 @@ use super::{
 use crate::{
     IdVaultService,
     idp::{
-        crypto_auth::{ClientData, PasskeyAssertion, verify_passkey_assertion, verify_totp_code},
+        crypto_auth::{ClientData, PasskeyAssertion, verify_passkey_assertion},
         oauth::IssueAuthCodeReq,
     },
 };
@@ -59,42 +59,145 @@ pub(crate) fn handle_device_authorization(
     }
 }
 
+// The browser shell contains no request data. Only a recent interactive
+// bearer can load the client and scope, including for a prefilled link.
+const DEVICE_PAGE: &str = r#"<!doctype html>
+<meta charset="utf-8"><title>Verify device</title>
+<h1>Verify your device</h1>
+<p>Continue only if you requested access on this device and the codes match.</p>
+<form id="lookup">
+<label>Device user code <input id="code" required></label>
+<label>Session token <input type="password" id="token" autocomplete="off" required></label>
+<button>Review request</button>
+</form>
+<pre id="details" role="status"></pre>
+<div id="decision" hidden><button id="approve">Approve</button><button id="deny">Deny</button></div>
+<script>
+const el = id => document.getElementById(id);
+el('code').value = new URLSearchParams(location.search).get('user_code') || '';
+el('lookup').onsubmit = async event => {
+  event.preventDefault();
+  const code = el('code').value;
+  const headers = {authorization: 'Bearer ' + el('token').value};
+  el('token').value = '';
+  el('lookup').hidden = true;
+  try {
+    const response = await fetch(location.pathname + '?user_code=' + encodeURIComponent(code), {headers});
+    if (!response.ok) throw Error();
+    const request = await response.json();
+    el('details').textContent = ['Code: ' + code, 'Client: ' + JSON.stringify(request.client_id), 'Scopes: ' + JSON.stringify(request.scope)].join('\n');
+    el('decision').hidden = false;
+    for (const action of ['approve', 'deny']) {
+      el(action).onclick = async () => {
+        el('decision').hidden = true;
+        el('details').textContent = 'Submitting decision…';
+        try {
+          const result = await fetch('/oauth2/device/approve', {
+            method: 'POST',
+            headers: {...headers, 'content-type': 'application/json', 'x-csrf-token': request.csrf_token},
+            body: JSON.stringify({confirmation: request.confirmation, approve: action === 'approve'})
+          });
+          if (!result.ok) throw Error();
+          el('details').textContent = action === 'approve' ? 'Device approved.' : 'Device denied.';
+        } catch {
+          el('details').textContent = 'Decision could not be confirmed. Check your device.';
+        }
+      };
+    }
+  } catch {
+    el('details').textContent = 'Check the code and your session token.';
+    el('lookup').hidden = false;
+  }
+};
+</script>"#;
+
+fn device_session<'a>(
+    svc: &IdVaultService,
+    headers: &'a HeaderMap,
+) -> Result<(&'a str, crate::idp::OidcClaims)> {
+    let token = bearer_or_vault_token(headers).ok_or(Error::Unauthorized)?;
+    let claims = svc.idp.verify_interactive_session_token(
+        token,
+        Some(crate::idp::vault_token::RECENT_SESSION_MAX_AGE_SECS),
+    )?;
+    Ok((token, claims))
+}
+
+fn device_csrf(token: &str, confirmation: &str) -> String {
+    let key = blake3::derive_key("gamja device confirmation CSRF v1", token.as_bytes());
+    model::hex::encode(blake3::keyed_hash(&key, confirmation.as_bytes()).as_bytes())
+}
+
+pub(crate) fn handle_device_preview(
+    svc: &IdVaultService,
+    headers: &HeaderMap,
+    query: &str,
+) -> Response<Full<Bytes>> {
+    let mut response = if headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == "text/html"))
+    {
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+            .header(header::REFERRER_POLICY, "no-referrer")
+            .body(Full::new(Bytes::from_static(DEVICE_PAGE.as_bytes())))
+            .unwrap_or_else(|_| json_error_response(&Error::backend_message("device page unavailable")))
+    } else {
+        let result = device_session(svc, headers).and_then(|(token, claims)| {
+            let code = query
+                .strip_prefix("user_code=")
+                .ok_or_else(|| Error::InvalidArgument("missing user code".into()))?;
+            let request =
+                crate::idp::device::preview(&svc.store, code, &claims.tenant, &claims.sub)?;
+            Ok(json!({
+                "csrf_token": device_csrf(token, &request.confirmation),
+                "confirmation": request.confirmation,
+                "client_id": request.client_id,
+                "scope": request.scope,
+            }))
+        });
+        match result {
+            Ok(v) => json_resp(StatusCode::OK, &v),
+            Err(e) => json_error_response(&e),
+        }
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 pub(crate) fn handle_device_approve(
     svc: &IdVaultService,
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Response<Full<Bytes>> {
-    let Some(tok) = bearer_or_vault_token(headers) else {
-        return json_error_response(&Error::Unauthorized);
-    };
-    let claims = match svc.idp.verify_interactive_session_token(
-        tok,
-        Some(crate::idp::vault_token::RECENT_SESSION_MAX_AGE_SECS),
-    ) {
-        Ok(c) => c,
-        Err(e) => return json_error_response(&e),
-    };
-    match parse_json(body) {
-        Ok(v) => {
-            if v.get("user_id").is_some() {
-                return json_error_response(&Error::InvalidArgument(
-                    "user_id must be derived from authenticated session".into(),
-                ));
-            }
-            match req_str(&v, "device_code") {
-                Ok(dc) => {
-                    let approve = v.get("approve").and_then(Value::as_bool).unwrap_or(true);
-                    match svc
-                        .idp
-                        .approve_device_code(dc, &claims.tenant, &claims.sub, approve)
-                    {
-                        Ok(()) => json_resp(StatusCode::OK, &json!({ "approved": approve })),
-                        Err(e) => json_error_response(&e),
-                    }
-                }
-                Err(e) => json_error_response(&e),
-            }
-        }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DeviceDecision {
+        #[serde(deserialize_with = "super::idp::required_string")]
+        confirmation: String,
+        approve: bool,
+    }
+    let result = device_session(svc, headers).and_then(|(token, claims)| {
+        let decision = super::idp::decode_input::<DeviceDecision>(body)?;
+        auth::http::front_door::CsrfOriginGuard::verify_csrf_token(
+            headers,
+            &device_csrf(token, &decision.confirmation),
+        )?;
+        svc.idp.approve_device_code(
+            &decision.confirmation,
+            &claims.tenant,
+            &claims.sub,
+            decision.approve,
+        )?;
+        Ok(decision.approve)
+    });
+    match result {
+        Ok(approved) => json_resp(StatusCode::OK, &json!({ "approved": approved })),
         Err(e) => json_error_response(&e),
     }
 }
@@ -159,19 +262,19 @@ pub(crate) async fn handle_oauth_authorize(
         return Err(Error::Unauthorized);
     }
 
-    if let Some(sealed_totp) = &user.totp_sealed_b64 {
+    if let Some(sealed_totp) = user.totp_sealed_b64 {
         let code = v
             .get("totp_code")
             .and_then(Value::as_str)
             .ok_or(Error::Unauthorized)?;
-        let dek = svc.keys.tenant_dek(crate::tables::SYSTEM_TENANT)?;
-        let env = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sealed_totp)
-            .map_err(|_| Error::corruption("corrupt TOTP base64"))?;
-        let aad = format!("totp\0{tenant}\0{user_id}");
-        let secret = crate::crypto::open_aead(&dek, aad.as_bytes(), &env)?;
-        if !verify_totp_code(&secret, code) {
-            return Err(Error::Unauthorized);
-        }
+        let dir = svc.dir.clone();
+        let tenant = tenant.to_owned();
+        let user_id = user_id.to_owned();
+        let code = code.to_owned();
+        gateway_kit::runtime::spawn_blocking_mutation("consume user TOTP", move || {
+            dir.verify_user_totp(&tenant, &user_id, &sealed_totp, &code)
+        })
+        .await?;
     }
 
     svc.idp.issue_auth_code(&decode_authorize(v)?)
@@ -257,3 +360,6 @@ fn req_map<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::InvalidArgument(format!("missing parameter: {k}").into()))
 }
+
+#[cfg(test)]
+mod totp_tests;

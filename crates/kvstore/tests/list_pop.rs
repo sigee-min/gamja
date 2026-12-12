@@ -26,12 +26,16 @@ fn list(
     let Ok(pk) = schema::data_pk(&session.keyspace(), b"list") else {
         panic!("invalid test list key")
     };
-    let mut push = vec!["RPUSH", "list"];
-    push.extend_from_slice(values);
-    assert_eq!(
-        exec(&engine, &mut session, &push),
-        RespValue::integer(values.len() as i64)
-    );
+    let mut len = 0;
+    for chunk in values.chunks(MAX_TRANSACT_WRITE_ITEMS - 2) {
+        let mut push = vec!["RPUSH", "list"];
+        push.extend_from_slice(chunk);
+        len += chunk.len();
+        assert_eq!(
+            exec(&engine, &mut session, &push),
+            RespValue::integer(len as i64)
+        );
+    }
     (engine, table, clock, session, pk)
 }
 
@@ -129,14 +133,11 @@ fn root_expiry_during_a_short_read_returns_null() {
 fn pop_count_is_validated_before_lookup_and_only_shortened_by_live_length() {
     for command in ["LPOP", "RPOP"] {
         for long in [false, true] {
-            let (engine, table, _, mut session, pk) = list(&["first", "last"]);
+            let mut values = vec!["first", "last"];
             if long {
-                let mut push = vec!["RPUSH", "list"];
-                push.extend(["x"; 549]);
-                for len in [551, 1100] {
-                    assert_eq!(exec(&engine, &mut session, &push), RespValue::integer(len));
-                }
+                values.resize(1100, "x");
             }
+            let (engine, table, _, mut session, pk) = list(&values);
             let before = table.rows_for_pk(&pk);
             let writes = table.transact_write_calls.load(Ordering::SeqCst);
             let reads = table.batch_get_calls.load(Ordering::SeqCst);

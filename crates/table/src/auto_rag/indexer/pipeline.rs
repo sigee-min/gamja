@@ -10,6 +10,7 @@ use crate::auto_rag::{
     chunker::{self, ContentFormat},
     diff::{self, SourceChunk},
     schema::{ChunkHashProof, ResolvedRagTableAttrs, resolve_table_attrs},
+    store::encode_tagged_index,
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
@@ -84,7 +85,7 @@ impl AutoRagIndexer<'_> {
             return Ok((
                 Vec::new(),
                 IndexedObjectOutcome {
-                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys)?,
                     indexed_chunks: 0,
                     skipped_unchanged_chunks: existing_items.len() as u64,
                 },
@@ -109,7 +110,7 @@ impl AutoRagIndexer<'_> {
         Ok((
             ops,
             IndexedObjectOutcome {
-                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys)?,
                 indexed_chunks,
                 skipped_unchanged_chunks,
             },
@@ -183,12 +184,12 @@ fn validate_object_request(req: &IndexObjectRequest<'_>) -> Result<()> {
     Ok(())
 }
 
-fn build_chunk_record(
+pub(super) fn build_chunk_record(
     req: &IndexObjectRequest<'_>,
     source_chunk_hashes: Vec<String>,
     chunk_item_keys: Vec<(String, String)>,
-) -> DocChunkIndexRecord {
-    DocChunkIndexRecord {
+) -> Result<DocChunkIndexRecord> {
+    let record = DocChunkIndexRecord {
         policy_id: req.policy.policy_id.clone(),
         bucket: req.bucket.to_owned(),
         object_key: req.object_key.to_owned(),
@@ -196,7 +197,11 @@ fn build_chunk_record(
         source_chunk_hashes,
         chunk_item_keys,
         updated_at_ms: req.now_ms,
-    }
+    };
+    // Validate the final record before either direct writes or backfill can
+    // dispatch even the first delete. Encoding alone allocates no slab extent.
+    encode_tagged_index(&record)?;
+    Ok(record)
 }
 
 fn plan_chunks<'src>(

@@ -2328,70 +2328,14 @@ impl TlsClusterHarness {
                     "/v1/ctrl/ops/auth/upsert" => {
                         let up: contracts::ops::ControllerExternalAuthUpsertReq = js(&req.body);
                         let mut g = auth_cfg.lock().unwrap();
-                        let bootstrap = up.bootstrap_secrets.as_ref();
-                        let next_secret = up
-                            .oidc
-                            .client_secret
-                            .clone()
-                            .filter(|s| !s.expose_secret().is_empty())
-                            .or_else(|| g.oidc_client_secret.clone())
-                            .or_else(|| {
-                                bootstrap
-                                    .and_then(|b| b.oidc_client_secret.clone())
-                                    .filter(|s| !s.expose_secret().is_empty())
-                            });
-                        let secret_masked = next_secret
-                            .as_ref()
-                            .map(|s| contracts::events::mask_secret(s.expose_secret()));
-                        let oidc = contracts::ops::OidcExternalAuthConfig {
-                            enabled: up.oidc.enabled,
-                            preset: up.oidc.preset,
-                            issuer_url: up.oidc.issuer_url.clone(),
-                            client_id: up.oidc.client_id.clone(),
-                            client_secret_masked: secret_masked,
-                            ..Default::default()
-                        };
-                        let saml = contracts::ops::SamlExternalAuthConfig {
-                            enabled: up.saml.enabled,
-                            idp_metadata_url: up.saml.idp_metadata_url.clone(),
-                            idp_metadata_xml: up.saml.idp_metadata_xml.clone(),
-                            sp_entity_id: up.saml.sp_entity_id.clone(),
-                            acs_url: None,
-                        };
-                        let next_scim_token = g.scim_static_bearer_token.clone().or_else(|| {
-                            bootstrap
-                                .and_then(|b| b.scim_static_bearer_token.clone())
-                                .filter(|s| !s.expose_secret().is_empty())
-                        });
-                        let scim_masked = next_scim_token
-                            .as_ref()
-                            .map(|s| contracts::events::mask_secret(s.expose_secret()))
-                            .or_else(|| g.config.scim.token_masked.clone());
-                        let scim = contracts::ops::ScimExternalAuthConfig {
-                            enabled: up.scim.enabled,
-                            token_masked: scim_masked,
-                            scim_endpoint: None,
-                        };
-                        let cfg = contracts::ops::ExternalAuthConfig {
-                            oidc,
-                            saml,
-                            scim,
-                            workload_oidc_issuers: up
-                                .workload_oidc_issuers
-                                .iter()
-                                .map(contracts::ops::WorkloadOidcIssuerConfig::normalized)
-                                .collect(),
-                            updated_at_ms: 1_700_000_000_000,
-                        };
-                        g.config = cfg.clone();
-                        g.oidc_client_secret = next_secret;
-                        g.scim_static_bearer_token = next_scim_token;
-                        ok(&cfg)
+                        *g = up.merge(g.clone(), 1_700_000_000_000).unwrap();
+                        ok(&g.masked())
                     }
                     "/v1/ctrl/ops/auth/scim/rotate" => {
                         let tok = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
                         let masked = contracts::events::mask_secret(tok);
                         let mut g = auth_cfg.lock().unwrap();
+                        g.config.revision += 1;
                         g.config.scim.token_masked = Some(masked.clone());
                         g.scim_static_bearer_token = Some(contracts::SecretString::new(tok));
                         g.config.updated_at_ms = 1_700_000_000_001;

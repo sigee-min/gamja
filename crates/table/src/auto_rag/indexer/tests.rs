@@ -565,6 +565,186 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
 }
 
 #[test]
+fn metadata_preflight_checks_both_counts_independently() -> Result<()> {
+    use contracts::auto_rag::MAX_AUTO_RAG_SOURCE_CHUNKS as LIMIT;
+    use pipeline::build_chunk_record;
+
+    let policy = test_policy()?;
+    let req = exact_chunk_request(&policy, &[]);
+    // Empty strings exercise the real codec limits without building a million table items.
+    let mut hashes =
+        build_chunk_record(&req, vec![String::new(); LIMIT], vec![])?.source_chunk_hashes;
+    hashes.push(String::new());
+    assert!(build_chunk_record(&req, hashes, vec![]).is_err());
+    let mut keys =
+        build_chunk_record(&req, vec![], vec![Default::default(); LIMIT])?.chunk_item_keys;
+    keys.push(Default::default());
+    assert!(build_chunk_record(&req, vec![], keys).is_err());
+    Ok(())
+}
+
+#[test]
+fn metadata_preflight_checks_each_encoded_field() -> Result<()> {
+    use contracts::{auto_rag::MAX_AUTO_RAG_ID_BYTES, validation::MAX_OBJECT_KEY_BYTES};
+    use pipeline::build_chunk_record;
+
+    let mut policy = test_policy()?;
+    policy.policy_id = "p".repeat(MAX_AUTO_RAG_ID_BYTES);
+    let bucket = "b".repeat(256);
+    let etag = "e".repeat(1024);
+    let hash = "h".repeat(512);
+    let key = "k".repeat(MAX_OBJECT_KEY_BYTES);
+    let mut req = exact_chunk_request(&policy, &[]);
+    req.bucket = &bucket;
+    req.etag = Some(&etag);
+    req.object_key = &key;
+    build_chunk_record(&req, vec![hash.clone()], vec![(key.clone(), key.clone())])?;
+    assert!(build_chunk_record(&req, vec![hash + "x"], vec![]).is_err());
+    for pair in [
+        (format!("{key}x"), key.clone()),
+        (key.clone(), format!("{key}x")),
+    ] {
+        assert!(build_chunk_record(&req, vec![], vec![pair]).is_err());
+    }
+    let over = format!("{bucket}x");
+    req.bucket = &over;
+    assert!(build_chunk_record(&req, vec![], vec![]).is_err());
+    policy.policy_id.push('x');
+    assert!(build_chunk_record(&exact_chunk_request(&policy, &[]), vec![], vec![]).is_err());
+    Ok(())
+}
+
+#[test]
+fn metadata_preflight_preserves_generation_and_backfill_replacements() -> Result<()> {
+    use crate::auto_rag::AutoRagWorker;
+    use contracts::auto_rag::{AutoRagEventKind, AutoRagObjectEvent};
+
+    let dir = tempfile::tempdir()?;
+    let group = Group::create_image(dir.path().join("preflight.img"), 16 << 20)?;
+    let engine = TableEngine::new_for_test(Arc::new(Store::new(group, Limits::default())?));
+    let policy = test_policy()?;
+    let target = Arc::new(PartialAckTarget::new(&policy, None)?);
+    let tid = target
+        .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?
+        .id;
+    let worker = AutoRagWorker::zero_egress(engine).with_table_target(target.clone());
+    worker.upsert_policy(&policy)?;
+    let mut event = AutoRagObjectEvent {
+        event_id: "nebula-147".into(),
+        kind: AutoRagEventKind::Put,
+        bucket: policy.source_bucket.clone(),
+        object_key: "guides/nebula-147.txt".into(),
+        etag: Some("e".repeat(1024)),
+        content_type: Some("text/plain".into()),
+        timestamp_ms: 123,
+        payload: None,
+        source_chunks: Some(exact_chunks(3)),
+    };
+    let generation = 7;
+    let read = || {
+        worker.get_index_record_for_generation(
+            &policy.policy_id,
+            generation,
+            &event.bucket,
+            &event.object_key,
+        )
+    };
+    assert!(
+        worker
+            .process_event_for_generation(&policy, &event, Some(tid), generation, false)?
+            .succeeded
+    );
+    let previous = read()?.unwrap();
+    assert_eq!(previous.source_etag, event.etag);
+    assert_eq!(previous.chunk_item_keys.len(), 3);
+
+    event.source_chunks = Some(vec![b"replacement text".to_vec()]);
+    event.etag.as_mut().unwrap().push('x');
+    event.validate()?;
+    let rejected =
+        worker.process_event_for_generation(&policy, &event, Some(tid), generation, false)?;
+    assert!(!rejected.succeeded);
+    assert!(rejected.error.unwrap().contains("source_etag"));
+    assert_eq!(read()?.as_ref(), Some(&previous));
+    let stage = |event| {
+        worker.stage_backfill_chunk_for_generation(
+            &policy,
+            vec![(event, Some(previous.clone()))],
+            tid,
+            generation,
+            false,
+        )
+    };
+    let ordinary = worker.process_event_for_policy(&policy, &event)?.unwrap();
+    assert!(!ordinary.succeeded);
+    assert!(ordinary.error.unwrap().contains("source_etag"));
+    let mut large = event.clone();
+    large.source_chunks = Some(exact_chunks(MAX_BATCH_WRITE_ITEMS + 1));
+    let oversized_batch = stage(large)?;
+    assert_eq!(oversized_batch.failed, 1);
+    let invalid = stage(event.clone())?;
+    assert_eq!(invalid.failed, 1);
+    assert_eq!(
+        worker.commit_backfill_meta_for_generation(
+            &policy,
+            vec![invalid, oversized_batch],
+            generation
+        )?,
+        0
+    );
+    assert_eq!(read()?.as_ref(), Some(&previous));
+    assert_eq!(*target.batch_sizes.lock(), [3]);
+
+    event.etag = Some("next".into());
+    let valid = stage(event.clone())?;
+    assert_eq!(
+        worker.commit_backfill_meta_for_generation(&policy, vec![valid], generation)?,
+        1
+    );
+    let updated = read()?.unwrap();
+    assert_eq!(updated.source_etag, event.etag);
+    assert_eq!(updated.chunk_item_keys.len(), 1);
+    assert_eq!(*target.batch_sizes.lock(), [3, 3]);
+    Ok(())
+}
+
+#[test]
+fn metadata_preflight_precedes_all_chunk_batches() -> Result<()> {
+    use contracts::validation::MAX_OBJECT_KEY_BYTES;
+
+    let policy = test_policy()?;
+    let target = PartialAckTarget::new(&policy, None)?;
+    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+    let chunks = exact_chunks(MAX_BATCH_WRITE_ITEMS + 1);
+    let suffix = "/aurora-λ.txt";
+    let key = format!(
+        "{}{suffix}",
+        "k".repeat(MAX_OBJECT_KEY_BYTES - suffix.len())
+    );
+    let over = format!("{key}x");
+    let mut req = exact_chunk_request(&policy, &chunks);
+    req.object_key = &over;
+    assert!(indexer.index_object(req).is_err());
+    assert!(target.batch_sizes.lock().is_empty());
+    assert_eq!(target.chunk_count(&req)?, 0);
+
+    req.object_key = &key;
+    let outcome = indexer.index_object(req)?;
+    assert_eq!(target.chunk_count(&req)?, chunks.len());
+    assert_eq!(*target.batch_sizes.lock(), [MAX_BATCH_WRITE_ITEMS, 1]);
+    let oversized_etag = "x".repeat(1025);
+    req.etag = Some(&oversized_etag);
+    req.prev_record = Some(&outcome.record);
+    assert!(indexer.index_object(req).is_err());
+    let replacement = exact_chunks(1);
+    req.exact_source_chunks = Some(&replacement);
+    assert!(indexer.index_object(req).is_err());
+    assert_eq!(*target.batch_sizes.lock(), [MAX_BATCH_WRITE_ITEMS, 1]);
+    assert_eq!(target.chunk_count(&req)?, chunks.len());
+    Ok(())
+}
+
+#[test]
 fn index_object_full_ack_respects_batch_boundaries_and_no_op() -> Result<()> {
     let policy = test_policy()?;
     let max = MAX_BATCH_WRITE_ITEMS;

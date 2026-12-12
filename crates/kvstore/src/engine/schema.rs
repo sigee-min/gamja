@@ -219,19 +219,21 @@ pub fn decode_key_bytes(encoded: &str) -> Result<Vec<u8>, RespValue> {
     hex_decode(encoded).map_err(|_| RespValue::error("ERR corrupt key encoding"))
 }
 
-/// Extract the 16-hex-digit generation `version` from any collection sub-row sort key.
+const HASH: &str = "H:";
+const LIST: &str = "L:";
+const SET: &str = "E:";
+const ZM: &str = "ZM:";
+const ZS: &str = "ZS:";
+pub(super) const SUBROW_PREFIXES: [&str; 5] = [HASH, LIST, SET, ZM, ZS];
+
+/// Extract the 16-hex-digit generation from any collection sub-row sort key.
 pub fn parse_subrow_version(sk: &str) -> Option<u64> {
-    let rest = sk
-        .strip_prefix("H:")
-        .or_else(|| sk.strip_prefix("L:"))
-        .or_else(|| sk.strip_prefix("E:"))
-        .or_else(|| sk.strip_prefix("ZM:"))
-        .or_else(|| sk.strip_prefix("ZS:"))?;
-    let hex_ver = rest.get(..16)?;
-    if rest.as_bytes().get(16) != Some(&b':') {
-        return None;
-    }
-    u64::from_str_radix(hex_ver, 16).ok()
+    let rest = SUBROW_PREFIXES
+        .iter()
+        .find_map(|prefix| sk.strip_prefix(prefix))?;
+    let hex = rest.get(..17)?.strip_suffix(':')?;
+    hex.bytes().all(|b| b.is_ascii_hexdigit()).then_some(())?;
+    u64::from_str_radix(hex, 16).ok()
 }
 
 /// Build data partition key `d:{ns}:{cluster}:{db}:{key_hex}` with strict length validation.
@@ -290,34 +292,34 @@ fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
 /// Hash sub-row sort key `H:{ver_hex16}:{field_hex}`.
 pub fn hash_sk(version: u64, field: &[u8]) -> Result<String, RespValue> {
     check_field_len(field)?;
-    check_sk(format!("H:{version:016x}:{}", encode_key_bytes(field)))
+    check_sk(format!("{HASH}{version:016x}:{}", encode_key_bytes(field)))
 }
 
 /// Hash version prefix `H:{ver_hex16}:`.
 pub fn hash_prefix(version: u64) -> String {
-    format!("H:{version:016x}:")
+    format!("{HASH}{version:016x}:")
 }
 
 /// List sub-row sort key `L:{ver_hex16}:{ordered_i64_hex16}`.
 pub fn list_sk(version: u64, seq: i64) -> String {
-    format!("L:{version:016x}:{:016x}", ordered_i64(seq))
+    format!("{LIST}{version:016x}:{:016x}", ordered_i64(seq))
 }
 
 /// Set sub-row sort key `E:{ver_hex16}:{member_hex}`.
 pub fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
     check_field_len(member)?;
-    check_sk(format!("E:{version:016x}:{}", encode_key_bytes(member)))
+    check_sk(format!("{SET}{version:016x}:{}", encode_key_bytes(member)))
 }
 
 /// Set version prefix `E:{ver_hex16}:`.
 pub fn set_prefix(version: u64) -> String {
-    format!("E:{version:016x}:")
+    format!("{SET}{version:016x}:")
 }
 
 /// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_hex}`.
 pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
     check_field_len(member)?;
-    check_sk(format!("ZM:{version:016x}:{}", encode_key_bytes(member)))
+    check_sk(format!("{ZM}{version:016x}:{}", encode_key_bytes(member)))
 }
 
 /// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_hex}`.
@@ -326,7 +328,7 @@ pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> 
 pub fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, RespValue> {
     check_field_len(member)?;
     check_sk(format!(
-        "ZS:{version:016x}:{:016x}:{}",
+        "{ZS}{version:016x}:{:016x}:{}",
         ordered_f64(score),
         encode_key_bytes(member)
     ))
@@ -334,7 +336,7 @@ pub fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, 
 
 /// ZSet score-order prefix `ZS:{ver_hex16}:`.
 pub fn zset_score_prefix(version: u64) -> String {
-    format!("ZS:{version:016x}:")
+    format!("{ZS}{version:016x}:")
 }
 
 /// Build a DDB `TableKey` from string `pk` and `sk`.

@@ -8,7 +8,10 @@ use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
 use common::{InMemoryTablePort, MockClock, exec};
-use contracts::table::TableId;
+use contracts::table::{
+    MAX_ITEM_BYTES, MAX_TRANSACT_WRITE_ITEMS, MAX_WIRE_FRAME_BYTES, TableId, TableRpcRequest,
+    TransactWriteAction, TransactWriteReq, encode_rpc_request, validated_item_bytes,
+};
 use kvstore::engine::schema;
 use kvstore::resp::{
     MAX_FRAME_BYTES, MAX_FRAME_NODES, RespDecodeError, RespDecoder, RespValue, RespVersion,
@@ -256,9 +259,9 @@ fn concurrent_session_interleavings_for_incr_set_nx_zadd_and_expire() {
     );
 }
 
-/// Finding #4: Unprocessed batch retry/fail-closed + atomic publish on later-chunk failure.
+/// Finding #4: Unprocessed batch retry/fail-closed.
 #[test]
-fn incomplete_batches_and_later_chunk_failures_preserve_consistency() {
+fn incomplete_batch_reads_retry_then_fail_closed() {
     let (engine, table, _clock) = make_engine(1_000);
     let mut sess = SessionState::new(1, "ns", "cl", false);
 
@@ -289,61 +292,195 @@ fn incomplete_batches_and_later_chunk_failures_preserve_consistency() {
         RespValue::SimpleError(_)
     ));
     table.always_unprocessed_get.store(false, Ordering::SeqCst);
+}
 
-    // Later-chunk failure on large LPUSH (>100 elems stages sub-rows via batch_write_chunked):
-    // chunk 2 fails -> metadata M is never published, so LLEN remains 0.
-    let mut push_args: Vec<String> = vec!["RPUSH".to_owned(), "biglist".to_owned()];
-    for i in 0..105 {
-        push_args.push(format!("e{i}"));
+#[test]
+fn pushes_budget_the_index_only_on_creation_and_leave_no_rejected_rows() {
+    for cmd in ["LPUSH", "RPUSH"] {
+        let (engine, table, clock) = make_engine(1000);
+        let mut sess = SessionState::new(1, "ns", "cl", false);
+        let key = "cobalt:queue/47";
+        let pk = schema::data_pk(&sess.keyspace(), key.as_bytes()).unwrap();
+        let mut len = 0;
+        for limit in [MAX_TRANSACT_WRITE_ITEMS - 2, MAX_TRANSACT_WRITE_ITEMS - 1] {
+            let before = table.rows_for_pk(&pk);
+            let writes = table.transact_write_calls.load(Ordering::SeqCst);
+            let mut push = vec![cmd, key];
+            push.extend(std::iter::repeat_n("accepted", limit));
+            push.push("rejected");
+            assert_eq!(
+                exec(&engine, &mut sess, &push),
+                RespValue::error("ERR list push exceeds atomic transaction limit")
+            );
+            assert_eq!(table.rows_for_pk(&pk), before);
+            assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+            assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(table.row_count(), if len == 0 { 0 } else { len + 2 });
+            push.pop();
+            len += limit;
+            assert_eq!(
+                exec(&engine, &mut sess, &push),
+                RespValue::integer(len as i64)
+            );
+        }
+        let reopened = KvEngine::new(TableId(99), table.clone(), clock, None);
+        assert_eq!(
+            exec(&reopened, &mut sess, &["LRANGE", key, "0", "-1"]),
+            RespValue::Array(vec![RespValue::bulk("accepted"); len])
+        );
+        assert_eq!(
+            exec(&reopened, &mut sess, &["DEL", key]),
+            RespValue::integer(1)
+        );
+        assert_eq!(table.row_count(), 0);
     }
-    let push_refs: Vec<&str> = push_args.iter().map(String::as_str).collect();
-    table.batch_write_calls.store(0, Ordering::SeqCst);
-    table.fail_batch_write_on_call.store(2, Ordering::SeqCst);
-    assert!(matches!(
-        exec(&engine, &mut sess, &push_refs),
-        RespValue::SimpleError(_)
-    ));
-    table.fail_batch_write_on_call.store(0, Ordering::SeqCst);
-    assert_eq!(
-        exec(&engine, &mut sess, &["LLEN", "biglist"]),
-        RespValue::integer(0)
-    );
+}
 
-    // A pop that cannot fit one transaction must leave the whole list intact.
+#[test]
+fn full_live_push_replans_after_competing_writer_without_overwriting_slots() {
+    for cmd in ["LPUSH", "RPUSH"] {
+        let (engine, table, clock) = make_engine(1000);
+        let mut sess = SessionState::new(1, "ns", "cl", false);
+        let key = "quartz/δ:71";
+        assert_eq!(
+            exec(&engine, &mut sess, &[cmd, key, "seed"]),
+            RespValue::integer(1)
+        );
+        let other = KvEngine::new(TableId(99), table.clone(), clock.clone(), None);
+        table.set_before_write_hook(Box::new(move || {
+            let mut writer = SessionState::new(1, "ns", "cl", false);
+            assert_eq!(
+                exec(&other, &mut writer, &[cmd, key, "winner"]),
+                RespValue::integer(2)
+            );
+        }));
+        let values: Vec<_> = (1..MAX_TRANSACT_WRITE_ITEMS)
+            .map(|i| format!("slot-{i}"))
+            .collect();
+        let mut push = vec![cmd, key];
+        push.extend(values.iter().map(String::as_str));
+        let mut expected = vec![RespValue::bulk("seed"), RespValue::bulk("winner")];
+        expected.extend(values.iter().cloned().map(RespValue::bulk));
+        if cmd == "LPUSH" {
+            expected.reverse();
+        }
+        assert_eq!(
+            exec(&engine, &mut sess, &push),
+            RespValue::integer(expected.len() as i64)
+        );
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
+        drop(engine);
+        let reopened = KvEngine::new(TableId(99), table.clone(), clock, None);
+        assert_eq!(table.row_count(), expected.len() + 2);
+        assert_eq!(
+            exec(&reopened, &mut sess, &["LRANGE", key, "0", "-1"]),
+            RespValue::Array(expected)
+        );
+        assert_eq!(
+            exec(&reopened, &mut sess, &["DEL", key]),
+            RespValue::integer(1)
+        );
+        assert_eq!(table.row_count(), 0);
+    }
+}
+
+#[test]
+fn push_preflights_every_slot_before_writing() {
+    let (engine, table, _) = make_engine(1000);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+    let key = "byte-limit";
+    let pk = schema::data_pk(&sess.keyspace(), key.as_bytes()).unwrap();
     assert_eq!(
-        exec(&engine, &mut sess, &push_refs),
-        RespValue::integer(105)
+        exec(&engine, &mut sess, &["RPUSH", key, ""]),
+        RespValue::integer(1)
     );
-    table.batch_write_calls.store(0, Ordering::SeqCst);
-    assert!(matches!(
-        exec(&engine, &mut sess, &["LPOP", "biglist", "105"]),
-        RespValue::SimpleError(_)
-    ));
-    assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
+    let empty = table.get_raw_row(&pk, &schema::list_sk(1, 0)).unwrap();
+    let limit = MAX_ITEM_BYTES - validated_item_bytes(&empty, MAX_ITEM_BYTES).unwrap();
+    let value = "v".repeat(limit);
     assert_eq!(
-        exec(&engine, &mut sess, &["LLEN", "biglist"]),
-        RespValue::integer(105)
+        exec(&engine, &mut sess, &["LPUSH", key, &value]),
+        RespValue::integer(2)
+    );
+    let before = table.rows_for_pk(&pk);
+    let oversized = format!("{value}!");
+    assert!(
+        matches!(exec(&engine,&mut sess,&["RPUSH",key,"early",&oversized]),
+        RespValue::SimpleError(e) if e.starts_with(b"ERR value exceeds storage limit"))
+    );
+    assert_eq!(table.rows_for_pk(&pk), before);
+    assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn push_frame_includes_metadata_condition_and_key_index() {
+    let (engine, table, _) = make_engine(1000);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+    let ks = sess.keyspace();
+    let key = "frame-limit";
+    let pk = schema::data_pk(&ks, key.as_bytes()).unwrap();
+    // Measure the fixed overhead using real rows from an empty-payload push.
+    let count = MAX_WIRE_FRAME_BYTES.div_ceil(MAX_ITEM_BYTES);
+    let mut probe = vec!["RPUSH", key];
+    probe.resize(count + 2, "");
+    assert_eq!(
+        exec(&engine, &mut sess, &probe),
+        RespValue::integer(count as i64)
+    );
+    let mut items: Vec<_> = table
+        .rows_for_pk(&pk)
+        .into_iter()
+        .map(|(sk, item)| TransactWriteAction::Put {
+            table_id: TableId(99),
+            item,
+            condition: (sk == schema::META_SK).then(|| schema::meta_cas_condition(None)),
+        })
+        .collect();
+    items.push(TransactWriteAction::Put {
+        table_id: TableId(99),
+        item: schema::key_index_item(&ks, key.as_bytes(), 1, None).unwrap(),
+        condition: None,
+    });
+    let overhead = encode_rpc_request(&TableRpcRequest::TransactWrite(TransactWriteReq {
+        client_request_token: None,
+        items,
+    }))
+    .unwrap()
+    .len();
+    let payload = MAX_WIRE_FRAME_BYTES - overhead;
+    let value = "x".repeat(payload / count);
+    let last = "y".repeat(payload / count + payload % count);
+    let oversized = format!("{last}!");
+    let (engine, table, _) = make_engine(1000);
+    let mut push = vec!["RPUSH", key];
+    push.resize(count + 1, value.as_str());
+    push.push(&oversized);
+    assert!(matches!(exec(&engine,&mut sess,&push),
+        RespValue::SimpleError(e) if e.starts_with(b"ERR request exceeds TablePort frame budget")));
+    assert_eq!(table.row_count(), 0);
+    assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
+    push.pop();
+    push.push(&last);
+    assert_eq!(
+        exec(&engine, &mut sess, &push),
+        RespValue::integer(count as i64)
     );
 }
 
 #[test]
-fn draining_recreated_list_reclaims_staged_rows_from_failed_push() {
+fn draining_recreated_list_reclaims_orphaned_slots() {
     for command in ["LPOP", "RPOP"] {
-        let (engine, table, _clock) = make_engine(1_000);
+        let (engine, table, _) = make_engine(1000);
         let mut sess = SessionState::new(1, "ns", "cl", false);
-        let key = "staged-list";
+        let key = "retired-list";
         let pk = schema::data_pk(&sess.keyspace(), key.as_bytes()).unwrap();
-        let mut push = vec!["RPUSH", key];
-        push.extend(["staged"; 105]);
-        table.fail_batch_write_on_call.store(2, Ordering::SeqCst);
-        assert!(matches!(
-            exec(&engine, &mut sess, &push),
-            RespValue::SimpleError(_)
-        ));
-        table.fail_batch_write_on_call.store(0, Ordering::SeqCst);
-        assert!(!table.rows_for_pk(&pk).is_empty());
-        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
-
+        assert_eq!(
+            exec(&engine, &mut sess, &["RPUSH", key, "old"]),
+            RespValue::integer(1)
+        );
+        assert!(table.delete_raw_row(&pk, schema::META_SK));
         assert_eq!(
             exec(&engine, &mut sess, &["RPUSH", key, "live"]),
             RespValue::integer(1)
@@ -352,7 +489,7 @@ fn draining_recreated_list_reclaims_staged_rows_from_failed_push() {
             exec(&engine, &mut sess, &[command, key]),
             RespValue::bulk("live")
         );
-        assert_eq!(table.row_count(), 0, "{command} left rows after drain");
+        assert_eq!(table.row_count(), 0);
     }
 }
 

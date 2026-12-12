@@ -85,33 +85,106 @@ impl CanonicalNumber {
         if let Some(frac) = frac_part {
             all_digits.extend_from_slice(frac.as_bytes());
         }
-        let Some(first_nonzero) = all_digits.iter().position(|&b| b != b'0') else {
+        Self::normalize(negative, all_digits, int_part.len(), explicit_exp)
+    }
+
+    /// Construct an exact result from unsigned base-ten digits times ten to the scale.
+    pub fn from_scaled_digits(negative: bool, mut digits: Vec<u8>, scale: i32) -> Result<Self> {
+        if digits.iter().any(|&d| d > 9) {
+            return Err(Error::InvalidArgument("invalid decimal digit".into()));
+        }
+        for digit in &mut digits {
+            *digit += b'0';
+        }
+        let len = digits.len();
+        Self::normalize(negative, digits, len, scale)
+    }
+
+    fn normalize(
+        negative: bool,
+        mut digits: Vec<u8>,
+        point: usize,
+        explicit_exp: i32,
+    ) -> Result<Self> {
+        let Some(first) = digits.iter().position(|&b| b != b'0') else {
             return Ok(Self {
                 negative: false,
                 exponent: 0,
                 digits: Vec::new(),
             });
         };
-        let Some(last_nonzero) = all_digits.iter().rposition(|&b| b != b'0') else {
-            return Ok(Self {
-                negative: false,
-                exponent: 0,
-                digits: Vec::new(),
-            });
-        };
-        let digits = all_digits[first_nonzero..=last_nonzero].to_vec();
-        let shift = (int_part.len() as i32) - (first_nonzero as i32);
+        digits.drain(..first);
+        while digits.last() == Some(&b'0') {
+            digits.pop();
+        }
+        let shift = i32::try_from(point)
+            .and_then(|p| Ok(p - i32::try_from(first)?))
+            .map_err(|_| Error::InvalidArgument("decimal position out of bounds".into()))?;
         let exponent = explicit_exp
             .checked_add(shift)
             .filter(|e| (-MAX_NUMBER_EXPONENT..=MAX_NUMBER_EXPONENT).contains(e))
             .ok_or(Error::InvalidArgument(
                 "decimal exponent out of bounds".into(),
             ))?;
+        if digits.len() + usize::from(negative) > MAX_NUMBER_STR_BYTES {
+            return Err(Self::too_long());
+        }
         Ok(Self {
             negative,
             exponent,
             digits,
         })
+    }
+
+    fn too_long() -> Error {
+        Error::InvalidArgument("arithmetic result exceeds max number string length".into())
+    }
+
+    fn scale(&self) -> i32 {
+        self.exponent - self.digits.len() as i32
+    }
+
+    /// Sign, unsigned base-ten digits and exponent of the least significant digit.
+    /// The checked scientific exponent and 128-byte precision bound keep the scale in i32.
+    pub fn into_scaled_digits(mut self) -> (bool, Vec<u8>, i32) {
+        let scale = self.scale();
+        for digit in &mut self.digits {
+            *digit -= b'0';
+        }
+        (self.negative, self.digits, scale)
+    }
+
+    /// Render within the literal budget, preserving ordinary update expression formatting.
+    pub fn render(&self) -> Result<String> {
+        if self.is_zero() {
+            return Ok("0".into());
+        }
+        let sign = if self.negative { "-" } else { "" };
+        let digits = std::str::from_utf8(&self.digits)
+            .map_err(|_| Error::InvalidArgument("invalid decimal digits".into()))?;
+        let scale = self.scale();
+        let room = MAX_NUMBER_STR_BYTES - sign.len() - digits.len();
+        if (0..=16).contains(&scale) && scale as usize <= room {
+            return Ok(format!("{sign}{digits}{}", "0".repeat(scale as usize)));
+        }
+        if scale < 0 && self.exponent > 0 && room >= 1 {
+            let (whole, fraction) = digits.split_at(self.exponent as usize);
+            return Ok(format!("{sign}{whole}.{fraction}"));
+        }
+        let suffix = scale.to_string();
+        if self.exponent <= 0 {
+            let padding = (-self.exponent) as usize;
+            if scale >= -32 && padding + 2 <= room {
+                return Ok(format!("{sign}0.{}{digits}", "0".repeat(padding)));
+            }
+            if padding < room && suffix.len() >= room {
+                return Ok(format!("{sign}.{}{digits}", "0".repeat(padding)));
+            }
+        }
+        if suffix.len() >= room {
+            return Err(Self::too_long());
+        }
+        Ok(format!("{sign}{digits}e{suffix}"))
     }
 
     fn is_zero(&self) -> bool {

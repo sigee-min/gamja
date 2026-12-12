@@ -44,7 +44,7 @@ pub use file_settings::{
 };
 pub use oidc::OidcConfig;
 pub use revocation::{AUTH_REVOCATION_EPOCH_KEY, VerificationFreshness};
-pub use saml::{SamlConfig, SamlCore};
+pub use saml::{SamlConfig, SamlCore, SamlRequestBinding};
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};
 pub use sigv4::{SigV4Credentials, SigV4Error, SigV4Request, SigV4Verifier};

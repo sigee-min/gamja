@@ -132,7 +132,17 @@ impl TableEngine {
             }
         }
         let encoded = wtx.encode_tkv1()?;
-        wtx.drop_snapshot();
+        let barrier = self.publication_barrier();
+        let exclusive = matches!(
+            ctx.kind,
+            WriteOpKind::DeleteTable
+                | WriteOpKind::CreateTable
+                | WriteOpKind::MigrateTable
+                | WriteOpKind::UpdateTableSchema
+        );
+        let writer = exclusive.then(|| barrier.write());
+        let reader = (!exclusive).then(|| barrier.read());
+        self.validate_and_release_snapshot(ctx, &mut wtx)?;
         let generation = (|| {
             if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration) {
                 if let Some(generation) = self
@@ -188,6 +198,7 @@ impl TableEngine {
                 let _ = wtx.staged_extents.disarm_after_kv_commit();
             }
         })?;
+        drop((writer, reader));
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime
             .record_local_cold_index_bytes(cold_changes);
