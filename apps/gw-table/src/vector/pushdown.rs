@@ -76,7 +76,11 @@ pub(crate) fn hydrate_missing_items(
             unique.push(key.clone());
         }
     }
+    drop(seen);
     let mut hydrated = HashMap::new();
+    // One result across all chunks. Each visit also applies the schema's
+    // per-frame ceiling, so user-table pages can never exceed 8 MiB.
+    let mut remaining = contracts::table::MAX_PLATFORM_WIRE_FRAME_BYTES;
     for chunk in unique.chunks(MAX_BATCH_GET_ITEMS) {
         let mut pending = chunk;
         // At most one page per winner. Every successful page consumes at
@@ -96,7 +100,7 @@ pub(crate) fn hydrate_missing_items(
             let consumed = batch_read::visit(
                 &req,
                 schema.max_item_bytes(),
-                usize::MAX,
+                remaining,
                 &ReadRoutes(executor),
                 |_, item| {
                     let key = keys.next().ok_or_else(|| {
@@ -109,7 +113,14 @@ pub(crate) fn hydrate_missing_items(
                         if let Some(attr) = strip_attr {
                             row.remove(attr);
                         }
-                        hydrated.insert(canonical_key_bytes(key)?, row);
+                        let key = canonical_key_bytes(key)?;
+                        let bytes = key.len()
+                            + contracts::table::codec::BatchGetBudget::item_bytes(&row)
+                                .map_err(DynamoErrorMapper::from_model_error)?;
+                        remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+                            DynamoError::validation("vector hydration exceeds response size limit")
+                        })?;
+                        hydrated.insert(key, row);
                     }
                     Ok(true)
                 },
@@ -286,6 +297,62 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, DynamoErrorCode::InternalServerError);
         assert!(err.message.contains("scatter-gather worker panicked"));
+    }
+
+    struct LargeWinners {
+        payload: usize,
+        grants: parking_lot::Mutex<Vec<usize>>,
+    }
+
+    impl TestTablePort for LargeWinners {
+        fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
+            use contracts::table::{MAX_ITEM_BYTES, codec::BatchGetBudget};
+            self.grants.lock().push(req.page_bytes.unwrap() as usize);
+            let mut budget = BatchGetBudget::new(req, MAX_ITEM_BYTES, usize::MAX)?;
+            let mut row = mk_item("winner");
+            row.insert("body".into(), AttributeValue::B(vec![7; self.payload]));
+            let cost = BatchGetBudget::item_bytes(&row)?;
+            let mut tables = Vec::new();
+            for entry in &req.tables {
+                let admitted = !budget.stopped() && budget.admit(cost)?;
+                tables.push(BatchGetTableItems {
+                    table_id: entry.table_id,
+                    items: if admitted { vec![row.clone()] } else { vec![] },
+                    unprocessed_keys: if admitted { vec![] } else { entry.keys.clone() },
+                });
+            }
+            Ok(BatchGetResp { tables })
+        }
+    }
+    impl_table_port!(LargeWinners);
+
+    #[test]
+    fn large_hydration_pages_exhaust_shared_result_budget() {
+        let schema = make_schema(1, "docs", false, 0, 0);
+        for (count, payload) in [(100, 300 * 1024), (140, 200 * 1024)] {
+            let port = Arc::new(LargeWinners {
+                payload,
+                grants: Default::default(),
+            });
+            let exec = MapCluster::with_ports(
+                Some(schema.clone()),
+                Some(split_dir(schema.id, 1, &[])),
+                BTreeMap::from([(PartitionId(1), port.clone())]),
+            );
+            let keys: Vec<_> = (0..count).map(|n| pk_key(&format!("winner-{n}"))).collect();
+            let err = hydrate_missing_items(&schema, &keys, true, Some("vec"), exec.as_ref())
+                .unwrap_err();
+            assert!(err.message.contains("size limit"), "{err:?}");
+            let grants = port.grants.lock();
+            assert!(
+                grants
+                    .iter()
+                    .filter(|&&n| n == contracts::table::MAX_WIRE_FRAME_BYTES)
+                    .count()
+                    >= 3
+            );
+            assert!(*grants.last().unwrap() < payload);
+        }
     }
 
     struct MockHydratePort {
