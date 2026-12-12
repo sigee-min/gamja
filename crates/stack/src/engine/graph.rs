@@ -286,6 +286,8 @@ pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
     while let Some(key) = todo.pop() {
         if expanded.insert(key) {
             for next in adjacent(key) {
+                #[cfg(debug_assertions)]
+                super::work::count(|counts| counts.edges += 1);
                 if found.insert(next) {
                     todo.push(next);
                 }

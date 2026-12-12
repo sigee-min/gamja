@@ -3955,3 +3955,6 @@ async fn live_cycle_between_overlapping_delete_first_roots_fails_closed() {
     );
     assert_eq!(record, f.record().await);
 }
+
+#[path = "reconcile_engine/performance.rs"]
+mod performance;

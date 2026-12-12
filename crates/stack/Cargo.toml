@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]
