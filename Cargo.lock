@@ -7084,7 +7084,6 @@ dependencies = [
  "errno",
  "event-listener",
  "event-listener-strategy",
- "fastrand",
  "flate2",
  "fnv",
  "form_urlencoded",
