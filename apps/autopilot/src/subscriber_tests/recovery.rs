@@ -3,6 +3,7 @@ use super::{
     FaultInjectingBackend, FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record,
 };
 use crate::backend::ControllerBackend;
+use gateway_kit::http::{ClusterHttpClient, ClusterTlsReloader};
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
@@ -261,26 +262,32 @@ async fn failed_initial_cursor_save_respects_durable_cursor_from_another_leader(
     assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 2);
 }
 
+fn sign_leaf(
+    ca: &CaAuthority,
+    serial: u64,
+    role: PeerRole,
+    node_id: &str,
+) -> (String, zeroize::Zeroizing<String>) {
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let spec = LeafCertSpec {
+        serial,
+        role,
+        node_id,
+        dns_names: &["localhost".into()],
+        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        pubkey_sec1: &kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now_secs(),
+    };
+    (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
+}
+
 #[tokio::test]
 async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succeeds() {
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("test-autopilot-snapshot", now).unwrap();
-    let sign = |serial: u64, role: PeerRole, node_id: &str| {
-        let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
-        let spec = LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        };
-        (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
-    };
-    let (ctrl_cert, ctrl_key) = sign(2, PeerRole::Controller, "ctrl-1");
-    let (ap_cert, ap_key) = sign(3, PeerRole::Autopilot, "autopilot-1");
+    let (ctrl_cert, ctrl_key) = sign_leaf(&ca, 2, PeerRole::Controller, "ctrl-1");
+    let (ap_cert, ap_key) = sign_leaf(&ca, 3, PeerRole::Autopilot, "autopilot-1");
     let fail_snapshot = Arc::new(AtomicBool::new(true));
     let fail_flag = Arc::clone(&fail_snapshot);
 
@@ -441,18 +448,26 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
         summary: "degraded".into(),
         details: serde_json::json!({"offline_nodes":1}),
     };
-    use gateway_kit::http::test_support::{ClusterTestPki, h2_send};
-    let pki = ClusterTestPki::new();
+    let (_, ca) = CaAuthority::generate("test-autopilot-takeover", now_secs()).unwrap();
+    let slot = |serial, role, node_id: &str| {
+        let (cert, key) = sign_leaf(&ca, serial, role, node_id);
+        ClusterTlsReloader::new()
+            .install_material(cert.as_bytes(), key.as_bytes(), ca.cert_pem().as_bytes())
+            .unwrap()
+    };
     let api = crate::start_api_server(
         SocketAddr::from(([127, 0, 0, 1], 0)),
         standby.clone(),
-        pki.slot(PeerRole::Autopilot, "standby"),
+        slot(2, PeerRole::Autopilot, "standby"),
         Duration::from_secs(1),
     )
     .await
     .unwrap();
-    let client = pki.slot(PeerRole::Console, "console");
-    let decide = || {
+    let client = ClusterHttpClient::new(
+        Some(slot(3, PeerRole::Console, "console")),
+        Default::default(),
+    );
+    let decide = async || {
         let request = http::Request::post(format!(
             "https://localhost:{}/v1/autopilot/decide",
             api.local_addr().port()
@@ -462,7 +477,9 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
             serde_json::json!({"alert": alert}).to_string(),
         )))
         .unwrap();
-        h2_send(&client, api.local_addr(), request)
+        let response = client.send(request).await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        response
     };
     // Mode read succeeded, but the rest of the snapshot failed to load.
     table.fail_engine_read.store(true, Ordering::Release);
