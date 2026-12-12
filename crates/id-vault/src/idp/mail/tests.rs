@@ -234,3 +234,83 @@ async fn data_propagates_buffered_write_failure() {
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+use super::SmtpTlsSender;
+use gateway_kit::http::{PeerRole, test_support::ClusterTestPki};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
+
+fn sender(implicit_tls: bool) -> SmtpTlsSender {
+    SmtpTlsSender {
+        host: "localhost".into(),
+        port: if implicit_tls { 465 } else { 587 },
+        implicit_tls,
+        username: Some("user".into()),
+        password: Some("pass".to_owned().into()),
+        allow_loopback: true,
+    }
+}
+
+async fn expect_line<S: AsyncRead + Unpin>(reader: &mut BufReader<S>, expected: &str) {
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line, format!("{expected}\r\n"));
+}
+
+async fn before_tls(stream: DuplexStream, implicit: bool) -> DuplexStream {
+    if implicit {
+        return stream;
+    }
+    let mut peer = BufReader::new(stream);
+    peer.get_mut().write_all(b"220 welcome\r\n").await.unwrap();
+    expect_line(&mut peer, "EHLO localhost").await;
+    peer.get_mut().write_all(b"250 STARTTLS\r\n").await.unwrap();
+    expect_line(&mut peer, "STARTTLS").await;
+    peer.get_mut().write_all(b"220 upgrade\r\n").await.unwrap();
+    peer.into_inner()
+}
+
+async fn until_data<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut BufReader<S>, implicit: bool) {
+    if implicit {
+        peer.get_mut().write_all(b"220 welcome\r\n").await.unwrap();
+    }
+    for (command, reply) in [
+        ("EHLO localhost", "250 AUTH PLAIN"),
+        ("AUTH PLAIN AHVzZXIAcGFzcw==", "235 OK"),
+        ("MAIL FROM:<sender@example.org>", "250 OK"),
+        ("RCPT TO:<recipient@example.org>", "250 OK"),
+        ("DATA", "354 continue"),
+    ] {
+        expect_line(peer, command).await;
+        peer.get_mut()
+            .write_all(format!("{reply}\r\n").as_bytes())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_greeting_and_encrypted_commands_in_both_modes() {
+    let slot = ClusterTestPki::new().slot(PeerRole::IdVault, "smtp");
+    let tls = slot.load();
+    for implicit in [true, false] {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = async {
+            let stream = before_tls(server, implicit).await;
+            let mut peer = BufReader::new(tls.acceptor.accept(stream).await.unwrap());
+            until_data(&mut peer, implicit).await;
+            loop {
+                let mut line = String::new();
+                assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+                if line == ".\r\n" {
+                    break;
+                }
+            }
+            peer.get_mut().write_all(b"250 accepted\r\n").await.unwrap();
+            expect_line(&mut peer, "QUIT").await;
+        };
+        let sender = sender(implicit);
+        let msg = message("test");
+        let (result, ()) = tokio::join!(sender.deliver(client, &tls.connector, &msg), peer);
+        result.unwrap();
+    }
+}

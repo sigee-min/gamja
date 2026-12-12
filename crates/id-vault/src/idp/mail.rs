@@ -19,7 +19,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode};
 use zeroize::Zeroizing;
 
@@ -412,22 +412,12 @@ pub(crate) async fn read_smtp_reply_with_timeout<R: AsyncRead + Unpin>(
 }
 
 async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
+    mut reader: BufReader<TlsStream<S>>,
     sender: &SmtpTlsSender,
     msg: &MailMessage,
-    encrypted: bool,
 ) -> Result<()> {
-    if (sender.username.is_some() || sender.password.is_some()) && !encrypted {
-        return Err(Error::Unauthorized);
-    }
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    if !encrypted {
-        // Only reachable for unauthenticated loopback; already checked above.
-        read_smtp_reply(&mut reader, "220").await?;
-    }
     let ehlo = format!("EHLO {}\r\n", sender.host);
-    write_half.write_all(ehlo.as_bytes()).await?;
+    reader.get_mut().write_all(ehlo.as_bytes()).await?;
     read_smtp_reply(&mut reader, "250").await?;
 
     if let (Some(user), Some(pass)) = (&sender.username, &sender.password) {
@@ -439,25 +429,25 @@ async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
         plain.extend_from_slice(pass.as_bytes());
         let b64 = Zeroizing::new(STANDARD.encode(plain.as_slice()));
         let auth_cmd = Zeroizing::new(format!("AUTH PLAIN {}\r\n", b64.as_str()));
-        write_half.write_all(auth_cmd.as_bytes()).await?;
+        reader.get_mut().write_all(auth_cmd.as_bytes()).await?;
         read_smtp_reply(&mut reader, "235").await?;
     }
 
     let mail_from = format!("MAIL FROM:<{}>\r\n", msg.from);
-    write_half.write_all(mail_from.as_bytes()).await?;
+    reader.get_mut().write_all(mail_from.as_bytes()).await?;
     read_smtp_reply(&mut reader, "250").await?;
 
     let rcpt_to = format!("RCPT TO:<{}>\r\n", msg.to);
-    write_half.write_all(rcpt_to.as_bytes()).await?;
+    reader.get_mut().write_all(rcpt_to.as_bytes()).await?;
     read_smtp_reply(&mut reader, "250").await?;
 
-    write_half.write_all(b"DATA\r\n").await?;
+    reader.get_mut().write_all(b"DATA\r\n").await?;
     read_smtp_reply(&mut reader, "354").await?;
 
-    data::write_data(&mut write_half, msg).await?;
+    data::write_data(reader.get_mut(), msg).await?;
     read_smtp_reply(&mut reader, "250").await?;
 
-    let _ = write_half.write_all(b"QUIT\r\n").await;
+    let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
     Ok(())
 }
 
@@ -478,41 +468,42 @@ impl MailSender for SmtpTlsSender {
                 ))
             })?
             .map_err(Error::Io)?;
-        let tls_cfg = webpki_tls_config()?;
-        let connector = TlsConnector::from(tls_cfg);
+        self.deliver(tcp, &TlsConnector::from(webpki_tls_config()?), msg)
+            .await
+    }
+}
+
+impl SmtpTlsSender {
+    async fn deliver<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        connector: &TlsConnector,
+        msg: &MailMessage,
+    ) -> Result<()> {
         let server_name = ServerName::try_from(self.host.clone())
             .map_err(|_| Error::InvalidArgument("invalid SMTP TLS server name".into()))?;
 
-        if self.implicit_tls {
-            let tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(Error::Io)?;
-            let mut reader = BufReader::new(tls_stream);
-            read_smtp_reply(&mut reader, "220").await?;
-            return send_smtp_commands(reader.into_inner(), self, msg, true).await;
-        }
+        let stream = if self.implicit_tls {
+            stream
+        } else {
+            let mut plain = BufReader::new(stream);
+            read_smtp_reply(&mut plain, "220").await?;
+            let ehlo = format!("EHLO {}\r\n", self.host);
+            plain.get_mut().write_all(ehlo.as_bytes()).await?;
+            let caps = read_smtp_reply(&mut plain, "250").await?;
+            if !caps.to_ascii_uppercase().contains("STARTTLS") {
+                return Err(Error::Unauthorized);
+            }
+            plain.get_mut().write_all(b"STARTTLS\r\n").await?;
+            read_smtp_reply(&mut plain, "220").await?;
+            plain.into_inner()
+        };
 
-        // STARTTLS upgrade before AUTH PLAIN.
-        let mut buf_tcp = BufReader::new(tcp);
-        read_smtp_reply(&mut buf_tcp, "220").await?;
-        let mut raw_tcp = buf_tcp.into_inner();
-        let ehlo = format!("EHLO {}\r\n", self.host);
-        raw_tcp.write_all(ehlo.as_bytes()).await?;
-        let mut buf_tcp = BufReader::new(raw_tcp);
-        let caps = read_smtp_reply(&mut buf_tcp, "250").await?;
-        if !caps.to_ascii_uppercase().contains("STARTTLS") {
-            return Err(Error::Unauthorized);
+        let mut tls = BufReader::new(connector.connect(server_name, stream).await?);
+        if self.implicit_tls {
+            read_smtp_reply(&mut tls, "220").await?;
         }
-        let mut raw_tcp = buf_tcp.into_inner();
-        raw_tcp.write_all(b"STARTTLS\r\n").await?;
-        let mut buf_tcp = BufReader::new(raw_tcp);
-        read_smtp_reply(&mut buf_tcp, "220").await?;
-        let tls_stream = connector
-            .connect(server_name, buf_tcp.into_inner())
-            .await
-            .map_err(Error::Io)?;
-        send_smtp_commands(tls_stream, self, msg, true).await
+        send_smtp_commands(tls, self, msg).await
     }
 }
 
