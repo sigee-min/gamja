@@ -14,6 +14,24 @@ pub enum ErasurePolicy {
     Manual(ErasureScheme),
 }
 
+impl std::str::FromStr for ErasurePolicy {
+    type Err = model::Error;
+
+    fn from_str(raw: &str) -> model::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "rs_2_1" | "rs(2,1)" => Ok(Self::Manual(ErasureScheme::RS_2_1)),
+            "rs_4_2" | "rs(4,2)" => Ok(Self::Manual(ErasureScheme::RS_4_2)),
+            "rs_8_2" | "rs(8,2)" => Ok(Self::Manual(ErasureScheme::RS_8_2)),
+            "lrc_12_2_2" | "lrc(12,2,2)" => Ok(Self::Manual(ErasureScheme::LRC_12_2_2)),
+            _ => Err(model::Error::InvalidArgument(
+                "invalid erasure policy, expected auto, RS(2,1), RS(4,2), RS(8,2) or LRC(12,2,2)"
+                    .into(),
+            )),
+        }
+    }
+}
+
 /// Deterministic resolution of Tier 1 replica factor and Tier 2 erasure coding scheme.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
