@@ -979,12 +979,15 @@ mod tests {
                 }),
             ),
             (24, TableRpcResponse::TableList(vec![v3_schema.clone()])),
+            (
+                26,
+                TableRpcResponse::Decision(crate::table::decision::DecisionReply::Absent),
+            ),
         ];
 
-        assert_eq!(cases.len(), 21);
         let mut seen_tags = BTreeSet::new();
         for (expected_tag, resp) in cases {
-            seen_tags.insert(expected_tag);
+            assert!(seen_tags.insert(expected_tag));
             let encoded = encode_rpc_response(&resp).unwrap();
             assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
             assert_eq!(encoded[6], RPC_RESP_FRAME_KIND);
@@ -1079,12 +1082,13 @@ mod tests {
             .filter(|&tag| RespTag::decode(tag).is_ok())
             .collect();
         assert_eq!(seen_tags, valid_tags);
-        assert_eq!(seen_tags.len(), 26);
     }
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
         assert!(decode_rpc_response(&frame(26, &[])).is_err());
+        assert!(decode_rpc_response(&frame(26, &[4])).is_err());
+        assert!(decode_rpc_response(&frame(27, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());
