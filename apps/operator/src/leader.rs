@@ -59,6 +59,7 @@ struct ObservedLease {
 struct LeaseTiming {
     lease_seconds: i32,
     lease_ttl: Duration,
+    authority_window: Duration,
     renew_period: Duration,
     follower_period: Duration,
     api_budget: Duration,
@@ -83,11 +84,19 @@ impl LeaseTiming {
         let renew_period = renew_period.min(lease_ttl * 3 / 4);
         let api_budget = (renew_period / 2).min((config.lease_duration - lease_ttl) / 3);
         let follower_period = api_budget;
-        // A holder fences from write start. Followers wait the full advertised
-        // TTL from GET completion, even if their own API budget differs.
+        // Pre-upgrade followers date expiry from GET start. For lease L and
+        // any renew period R their GET budget is min(R/2, (L-R)/4), at most
+        // L/6 (also capped by the largest representable Lease TTL / 4).
+        // Reserve that skew even when our own API budget is smaller.
+        let max_read_skew =
+            (config.lease_duration / 6).min(Duration::from_secs(i32::MAX as u64) / 4);
+        let authority_window = lease_ttl - max_read_skew;
+        // Leave at least a third of local authority for the renewal response.
+        let renew_period = renew_period.min(authority_window * 2 / 3);
         Self {
             lease_seconds,
             lease_ttl,
+            authority_window,
             renew_period,
             follower_period,
             api_budget,
@@ -390,7 +399,7 @@ impl LeaseElector {
                 ..LeaseSpec::default()
             }),
         };
-        self.write_lease(lease, timing.lease_ttl).await
+        self.write_lease(lease, timing).await
     }
 
     async fn replace_lease(
@@ -414,13 +423,13 @@ impl LeaseElector {
         let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
         spec.renew_time = Some(now_ts);
         spec.lease_duration_seconds = Some(timing.lease_seconds);
-        self.write_lease(lease, timing.lease_ttl).await
+        self.write_lease(lease, timing).await
     }
 
     async fn write_lease(
         &mut self,
         mut lease: Lease,
-        lease_ttl: Duration,
+        timing: LeaseTiming,
     ) -> kube::Result<ClaimOutcome> {
         // The same holder and timestamps can appear in multiple conditional writes.
         let mut nonce = [0; 16];
@@ -435,7 +444,7 @@ impl LeaseElector {
         let prev_resource_version = lease.metadata.resource_version.clone();
         let create = prev_resource_version.is_none();
         let write_started = Instant::now();
-        let deadline = write_started + lease_ttl;
+        let deadline = write_started + timing.authority_window;
         self.pending_write = Some(PendingWrite {
             prev_resource_version,
             write_id,

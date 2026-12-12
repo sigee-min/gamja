@@ -352,7 +352,7 @@ async fn assert_failover(observation_latency: Duration) {
     );
 
     // The follower reads the old version just before renewal, then receives it after renewal.
-    sleep_until(started + Duration::from_millis(4_900)).await;
+    sleep_until(started + Duration::from_millis(2_900)).await;
     let run_b = tokio::spawn(async move {
         runtime_b
             .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
@@ -374,14 +374,14 @@ async fn assert_failover(observation_latency: Duration) {
         let state = store.lock();
         assert_eq!(state.version, 2, "only the first renewal committed");
         let last_renewal = state.last_replace.expect("renewal commit time");
-        assert_eq!(last_renewal - started, Duration::from_secs(5));
+        assert_eq!(last_renewal - started, Duration::from_secs(3));
         assert_eq!(
             first_reads.try_recv().expect("follower read"),
-            Duration::from_millis(4900)
+            Duration::from_millis(2900)
         );
         assert_eq!(
             first_reads.try_recv().expect("follower read"),
-            Duration::from_millis(7400)
+            Duration::from_millis(5400)
         );
         last_renewal
     };
@@ -397,7 +397,7 @@ async fn assert_failover(observation_latency: Duration) {
     );
     assert!(Instant::now() <= last_renewal + Duration::from_secs(15));
     if observation_latency == Duration::from_secs(2) {
-        assert_eq!(Instant::now() - started, Duration::from_millis(18_400));
+        assert_eq!(Instant::now() - last_renewal, Duration::from_millis(13_400));
     }
     assert!(events_a.try_recv().is_err(), "old leader must stay stopped");
 
@@ -552,7 +552,7 @@ async fn leader_election_recovers_after_committed_write_times_out_past_combined_
 async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader() {
     let store = MockLeaseStore::new();
     // Replica A's GET (1.3s) + POST (1.3s) commits v1 past the 2.5s deadline, then its
-    // subsequent GETs time out past the local fencing deadline (8.3s) before recovering at 10s.
+    // subsequent GETs time out past the local fencing deadline (5.8s) before recovering at 10s.
     let (client_a, task_a) = spawn_mock_lease_api_with_latency(store.clone(), |method, idx| {
         if idx <= 2 {
             Duration::from_millis(1_300)
@@ -610,7 +610,7 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
             .await
     });
 
-    // At 10.0s replica A reads its own unadoptable v1 (past 8.3s deadline) and must not renew it.
+    // At 10.0s replica A reads its own unadoptable v1 (past 5.8s deadline) and must not renew it.
     sleep_until(started + Duration::from_secs(11)).await;
     assert_eq!(
         store.lock().version,
