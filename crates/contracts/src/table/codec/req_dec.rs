@@ -254,7 +254,7 @@ impl<'a> Reader<'a> {
                     consistent_read: self.bool()?,
                     scan_index_forward: self.bool()?,
                     limit: self.u32()? as usize,
-                    exclusive_start_key: self.opt(Self::read_key)?,
+                    exclusive_start_key: self.opt(Self::read_query_cursor)?,
                 };
                 r.validate()?;
                 Ok(TableRpcRequest::Query(r))

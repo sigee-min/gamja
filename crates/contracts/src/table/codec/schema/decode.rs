@@ -99,14 +99,27 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_scalar(&mut self) -> Result<KeyScalar> {
-        let scalar = match self.u8()? {
-            0 => KeyScalar::String(self.str(MAX_BOUNDARY_BYTES)?),
-            1 => KeyScalar::Number(self.str(128)?),
-            2 => KeyScalar::Binary(self.bytes(MAX_BOUNDARY_BYTES)?),
-            _ => return Err(Error::corruption("unknown key scalar tag")),
-        };
+        let scalar = self.read_scalar_value(MAX_BOUNDARY_BYTES)?;
         scalar.validate()?;
         Ok(scalar)
+    }
+
+    fn read_scalar_value(&mut self, binary_limit: usize) -> Result<KeyScalar> {
+        Ok(match self.u8()? {
+            0 => KeyScalar::String(self.str(MAX_BOUNDARY_BYTES)?),
+            1 => KeyScalar::Number(self.str(128)?),
+            2 => KeyScalar::Binary(self.bytes(binary_limit)?),
+            _ => return Err(Error::corruption("unknown key scalar tag")),
+        })
+    }
+
+    pub(crate) fn read_query_cursor(&mut self) -> Result<TableKey> {
+        let key = TableKey {
+            pk: self.read_scalar()?,
+            sk: self.opt(|r| r.read_scalar_value(crate::table::item::MAX_GSI_POSITION_BYTES))?,
+        };
+        key.validate_query_cursor()?;
+        Ok(key)
     }
 
     pub(crate) fn read_key(&mut self) -> Result<TableKey> {

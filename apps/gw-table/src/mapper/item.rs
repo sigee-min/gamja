@@ -9,13 +9,13 @@ use crate::{
     coordinator_2pc::PartitionExecutor,
     dynamo::{
         decode_attr_names, decode_attr_values, decode_item, decode_key, decode_return_values,
-        encode_item, encode_key, estimate_item_bytes,
+        encode_item, estimate_item_bytes,
     },
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
 use contracts::table::{
     ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, KeyCondition, KeySchema, PutItemReq,
-    QueryReq, TableKey, TableSchema, UpdateExpr, UpdateItemReq,
+    QueryReq, TableKey, TableSchema, UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
 use std::{borrow::Cow, sync::Arc};
@@ -347,12 +347,16 @@ pub(super) fn handle_query(
 
     let (active_schema, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         admission.admit_read(s.id, s.throughput, rcu)?;
-        let last_key_schema = effective_query_key_schema(s, index_name.as_deref())?;
+        let last_key_schema = query_cursor_schema(s, index_name.as_deref(), branch_ctx.is_some())?;
         let exclusive_start_key = match obj.get("ExclusiveStartKey") {
             Some(v) => {
                 crate::leading_keys::resolve_query_partition_key(obj, s)
                     .map_err(|e| DynamoError::validation(e.to_string()))?;
-                Some(decode_key(v, last_key_schema.as_ref())?)
+                Some(
+                    last_key_schema
+                        .decode(v)
+                        .map_err(DynamoErrorMapper::from_model_error)?,
+                )
             }
             None => None,
         };
@@ -392,7 +396,8 @@ pub(super) fn handle_query(
             }
         }
     })?;
-    let last_key_schema = effective_query_key_schema(&active_schema, index_name.as_deref())?;
+    let last_key_schema =
+        query_cursor_schema(&active_schema, index_name.as_deref(), branch_ctx.is_some())?;
 
     let items: Vec<Value> = resp
         .items
@@ -405,26 +410,136 @@ pub(super) fn handle_query(
         "ScannedCount": resp.scanned_count,
     });
     if let Some(lek) = &resp.last_evaluated_key {
-        out["LastEvaluatedKey"] = Value::Object(encode_key(lek, last_key_schema.as_ref()));
+        out["LastEvaluatedKey"] = last_key_schema.encode(lek);
     }
     Ok(out)
 }
 
-fn effective_query_key_schema<'a>(
+fn query_cursor_schema<'a>(
     schema: &'a TableSchema,
     index_name: Option<&str>,
-) -> Result<Cow<'a, KeySchema>, DynamoError> {
+    branch: bool,
+) -> Result<QueryCursor<'a>, DynamoError> {
     let Some(idx) = index_name else {
-        return Ok(Cow::Borrowed(&schema.key_schema));
+        return Ok(QueryCursor::Logical(Cow::Borrowed(&schema.key_schema)));
     };
     if let Some(lsi) = schema.lsis.iter().find(|l| l.name == idx) {
-        return Ok(Cow::Owned(KeySchema {
+        return Ok(QueryCursor::Logical(Cow::Owned(KeySchema {
             partition_key: schema.key_schema.partition_key.clone(),
             sort_key: Some(lsi.sort_key.clone()),
-        }));
+        })));
     }
     if let Some(gsi) = schema.gsis.iter().find(|g| g.name == idx) {
-        return Ok(Cow::Borrowed(&gsi.key_schema));
+        return Ok(if branch {
+            QueryCursor::Logical(Cow::Borrowed(&gsi.key_schema))
+        } else {
+            QueryCursor::Gsi(&gsi.key_schema.partition_key)
+        });
     }
     Err(DynamoError::not_found(format!("index '{idx}' not found")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        MapCluster, TestTablePort, impl_table_port, make_schema, split_dir, test_adm,
+    };
+    use contracts::table::{
+        AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyScalar, PartitionId,
+        Projection, QueryResp,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct Index;
+    impl TestTablePort for Index {
+        fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+            let ids = if req.scan_index_forward {
+                [1, 2, 3]
+            } else {
+                [3, 2, 1]
+            };
+            let cursor = |id| TableKey {
+                pk: KeyScalar::String("orbit".into()),
+                sk: Some(KeyScalar::Binary(vec![id; 1500])),
+            };
+            let page = match &req.exclusive_start_key {
+                None => 0,
+                Some(k) => ids.iter().position(|&id| cursor(id) == *k).unwrap() + 1,
+            };
+            let id = ids[page];
+            Ok(QueryResp {
+                items: vec![BTreeMap::from([(
+                    "pk".into(),
+                    AttributeValue::N(id.to_string()),
+                )])],
+                last_evaluated_key: (page < 2).then(|| cursor(id)),
+                scanned_count: 1,
+            })
+        }
+    }
+    impl_table_port!(Index);
+
+    #[test]
+    fn query_round_trips_physical_gsi_positions_and_keeps_branch_keys_logical() {
+        for kind in [
+            None,
+            Some(AttributeType::String),
+            Some(AttributeType::Number),
+        ] {
+            let mut schema = make_schema(1, "docs", false, 0, 0);
+            schema.gsis.push(GlobalSecondaryIndex {
+                name: "by-orbit".into(),
+                projection: Projection::All,
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "group_id".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: kind.map(|kind| KeyAttribute {
+                        name: "rank".into(),
+                        kind,
+                    }),
+                },
+            });
+            let branch = query_cursor_schema(&schema, Some("by-orbit"), true).unwrap();
+            let logical = TableKey {
+                pk: KeyScalar::String("orbit".into()),
+                sk: kind.map(|k| {
+                    if k == AttributeType::String {
+                        KeyScalar::String("tie".into())
+                    } else {
+                        KeyScalar::Number("7".into())
+                    }
+                }),
+            };
+            assert_eq!(branch.decode(&branch.encode(&logical)).unwrap(), logical);
+            let dir = split_dir(schema.id, 1, &[]);
+            let exec = MapCluster::with_ports(
+                Some(schema),
+                Some(dir),
+                BTreeMap::from([(PartitionId(1), Arc::new(Index))]),
+            );
+            for forward in [true, false] {
+                let mut body = json!({"TableName":"docs","IndexName":"by-orbit","Limit":1,
+                    "ScanIndexForward":forward,"KeyConditionExpression":"group_id = :v",
+                    "ExpressionAttributeValues":{":v":{"S":"orbit"}}});
+                let mut seen = Vec::new();
+                for page in 0..3 {
+                    let resp = handle_query(&body, exec.as_ref(), &test_adm()).unwrap();
+                    seen.push(resp["Items"][0]["pk"]["N"].as_str().unwrap().to_owned());
+                    if page < 2 {
+                        body["ExclusiveStartKey"] = resp["LastEvaluatedKey"].clone();
+                    } else {
+                        assert!(resp.get("LastEvaluatedKey").is_none());
+                    }
+                }
+                if !forward {
+                    seen.reverse();
+                }
+                assert_eq!(seen, ["1", "2", "3"]);
+            }
+        }
+    }
 }

@@ -233,7 +233,7 @@ fn routed_gsi_resumes_inside_ties_and_partition_only_batches() -> Result<()> {
         }
         let rows: Vec<_> = (1..=5)
             .map(|slot| {
-                let mut item = row("zeta", slot, false);
+                let mut item = row(&"z".repeat(1500), slot, false);
                 item.insert("rank".into(), AttributeValue::N("7".into()));
                 item
             })
@@ -257,7 +257,20 @@ fn routed_gsi_resumes_inside_ties_and_partition_only_batches() -> Result<()> {
             req.limit = 2;
             let first = fenced.query(&req)?;
             assert_eq!(first.items.len(), 2);
-            req.exclusive_start_key = Some(first.last_evaluated_key.unwrap());
+            let cursor = json_codec::QueryCursor::Gsi(&s.gsis[0].key_schema.partition_key);
+            let frame = encode_rpc_response(&TableRpcResponse::Query(first.clone()))?;
+            let TableRpcResponse::Query(page) = decode_rpc_response(&frame)? else {
+                unreachable!()
+            };
+            let last = page.last_evaluated_key.unwrap();
+            let json = cursor.encode(&last);
+            req.exclusive_start_key = Some(cursor.decode(&json)?);
+            let frame = encode_rpc_request(&TableRpcRequest::Query(req.clone()))?;
+            assert_eq!(
+                decode_rpc_request(&frame)?,
+                TableRpcRequest::Query(req.clone())
+            );
+            assert_eq!(req.exclusive_start_key.as_ref(), Some(&last));
             let second = fenced.query(&req)?;
             assert!(second.last_evaluated_key.is_none());
             let mut seen = first.items;

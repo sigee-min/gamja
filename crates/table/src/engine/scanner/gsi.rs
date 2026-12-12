@@ -49,6 +49,7 @@ pub(crate) fn lsi_query_start_after(
     let Some(k) = exclusive_start_key else {
         return Ok(None);
     };
+    k.validate()?;
     if !k.pk.eq_canonical(pk)? {
         return Err(Error::InvalidArgument(
             "exclusive_start_key partition key mismatches KeyCondition".into(),
