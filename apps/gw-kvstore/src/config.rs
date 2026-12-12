@@ -156,7 +156,9 @@ pub struct KvGatewayConfig {
     pub region: String,
     #[serde(default = "default_cluster")]
     pub cluster: String,
-    /// Optional pod identifier stamped into `_gamja.kvstore.pubsub` rows.
+    /// Case-sensitive Pub/Sub origin (GAMJA_NODE_ID), unique per live publisher.
+    /// Use 1–64 ASCII letters, digits, dots, underscores or hyphens. Omit to
+    /// generate. Stop legacy aliases and drain their full TTL before reuse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_id: Option<String>,
     #[serde(default)]
@@ -318,13 +320,25 @@ impl KvGatewayConfig {
                 cfg.authz.resolve_paths(base);
                 cfg.tls.resolve_paths(base);
             },
-            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            |cfg| cfg.apply_env_with(Self::process_env()?),
             Self::validate,
         )
     }
 
     pub fn from_env() -> Result<Self> {
-        Self::from_env_with(|k| std::env::var(k).ok())
+        Self::from_env_with(Self::process_env()?)
+    }
+
+    fn process_env() -> Result<impl Fn(&str) -> Option<String>> {
+        // A non-Unicode NODE_ID is explicit and must never trigger generation.
+        let node_id = std::env::var_os(gamja_env::NODE_ID)
+            .map(|raw| raw.into_string())
+            .transpose()
+            .map_err(|_| Error::InvalidArgument("invalid Pub/Sub pod_id: expected ASCII".into()))?;
+        Ok(move |key: &str| match key {
+            gamja_env::NODE_ID => node_id.clone(),
+            _ => std::env::var(key).ok(),
+        })
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
@@ -355,7 +369,10 @@ impl KvGatewayConfig {
         )?;
         env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
         env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);
-        env.set_opt_str(gamja_env::NODE_ID, &mut self.pod_id);
+        // Preserve explicit empty and untrimmed IDs for lossless validation.
+        if let Some(raw) = env.getter()(gamja_env::NODE_ID) {
+            self.pod_id = Some(raw);
+        }
         env.set_parsed(
             "GAMJA_KVSTORE_TLS_MODE",
             &mut self.tls.mode,
@@ -402,6 +419,11 @@ impl KvGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_origin().map(|_| ())
+    }
+
+    pub(crate) fn validate_with_origin(&self) -> Result<Option<kvstore::pubsub::PubSubOrigin>> {
+        let origin = self.pod_id.as_deref().map(str::parse).transpose()?;
         self.public_endpoint()?;
         if self.region.is_empty() || self.region.len() > 64 {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
@@ -455,7 +477,8 @@ impl KvGatewayConfig {
             .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
         self.effective_plane_isolation()
             .validate(BaseSpec::KVSTORE.invalid_limits_err)?;
-        self.base().validate(&BaseSpec::KVSTORE)
+        self.base().validate(&BaseSpec::KVSTORE)?;
+        Ok(origin)
     }
 }
 
@@ -534,6 +557,24 @@ mod tests {
             ..Default::default()
         });
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn explicit_gateway_origin_is_never_trimmed_or_defaulted() {
+        let load = |id: &str| {
+            KvGatewayConfig::from_env_with(|key| match key {
+                gamja_env::NODE_ID => Some(id.into()),
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => Some("127.0.0.1".into()),
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => Some("6379".into()),
+                _ => None,
+            })
+        };
+        for raw in ["", " ", " west", "west ", "west/1", &"w".repeat(65)] {
+            assert!(
+                matches!(load(raw), Err(Error::InvalidArgument(msg)) if msg.contains("pod_id"))
+            );
+        }
+        assert!(load("West_4.a-Z").is_ok_and(|cfg| cfg.pod_id.as_deref() == Some("West_4.a-Z")));
     }
 
     #[test]

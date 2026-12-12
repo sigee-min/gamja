@@ -27,7 +27,7 @@ fn make_broker(
     max_msgs: usize,
     max_bytes: usize,
 ) -> Arc<PubSubBroker> {
-    let mut cfg = PubSubConfig::new(pod_id, PUBSUB_TABLE_ID);
+    let mut cfg = PubSubConfig::new(pod_id.parse().expect("valid test origin"), PUBSUB_TABLE_ID);
     cfg.max_subscriber_queue_msgs = max_msgs;
     cfg.max_subscriber_queue_bytes = max_bytes;
     cfg.poll_interval = Duration::from_millis(10);

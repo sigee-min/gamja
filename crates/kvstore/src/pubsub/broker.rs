@@ -53,7 +53,6 @@ impl PubSubBroker {
         table: Arc<dyn TablePort>,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        config.pod_id = sanitize_pod_id(&config.pod_id);
         config.max_subscriber_queue_msgs = config.max_subscriber_queue_msgs.max(1);
         config.max_subscriber_queue_bytes = config.max_subscriber_queue_bytes.max(1);
         config.max_subscriptions_per_conn = config
@@ -541,7 +540,7 @@ impl PubSubBroker {
             table_id: self.config.pubsub_table_id,
             scope: scope.clone(),
             stripe,
-            pod_id: self.config.pod_id.clone(),
+            pod_id: self.config.pod_id.to_string(),
             poll_interval: self.config.poll_interval,
             jitter_bps: self.config.poll_jitter_bps,
             activation_timeout: self.config.activation_timeout,
@@ -589,17 +588,4 @@ fn parse_single_name<'a>(raw: &'a [u8], label: &str) -> Result<&'a str, RespValu
     }
     std::str::from_utf8(raw)
         .map_err(|_| RespValue::error(format!("ERR {label} must be valid UTF-8")))
-}
-
-fn sanitize_pod_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "pod-default".to_owned()
-    } else {
-        cleaned
-    }
 }

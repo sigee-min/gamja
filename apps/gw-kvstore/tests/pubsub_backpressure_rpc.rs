@@ -117,7 +117,7 @@ async fn psubscribe_64_pattern_burst_activates_under_agent_max_workers_2() {
     let table_client: Arc<dyn TablePort> =
         Arc::new(TableClient::with_config(client_cfg).expect("create TableClient"));
 
-    let mut cfg = PubSubConfig::new("pod-burst", TABLE_ID);
+    let mut cfg = PubSubConfig::new("pod-burst".parse().expect("valid test origin"), TABLE_ID);
     assert_eq!(cfg.max_inflight_polls, DEFAULT_MAX_INFLIGHT_POLLS);
     assert_eq!(cfg.max_inflight_polls, 16);
     assert_eq!(cfg.activation_timeout, DEFAULT_ACTIVATION_TIMEOUT);

@@ -1022,7 +1022,10 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
             ));
             let (entered, mut writes) = tokio::sync::mpsc::unbounded_channel();
             let pubsub = PubSubBroker::new(
-                PubSubConfig::new("gated-publish", pubsub_id),
+                PubSubConfig::new(
+                    "gated-publish".parse().expect("valid test origin"),
+                    pubsub_id,
+                ),
                 Arc::new(GatedPublishTable {
                     inner: table,
                     entered,

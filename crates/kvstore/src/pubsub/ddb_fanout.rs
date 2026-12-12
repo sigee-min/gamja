@@ -48,8 +48,8 @@ pub fn channel_stripe(channel: &[u8]) -> u8 {
     (fnv1a64(channel) % u64::from(PUBSUB_STRIPES)) as u8
 }
 
-/// Deterministic 64-bit FNV-1a hash shared by channel striping and origin-pod fingerprints.
-pub(crate) fn fnv1a64(data: &[u8]) -> u64 {
+/// Deterministic 64-bit FNV-1a hash for channel striping.
+fn fnv1a64(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {
         hash ^= u64::from(b);

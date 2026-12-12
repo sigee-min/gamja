@@ -16,8 +16,8 @@ use bytes::Bytes;
 use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
 use contracts::table::{MAX_ITEM_BYTES, TableId};
 use kvstore::pubsub::{
-    DisconnectReason, PubSubBroker, PubSubConfig, PubSubRow, PubSubScope, SubscriberHandle,
-    queued_frame_charge,
+    DisconnectReason, PubSubBroker, PubSubConfig, PubSubOrigin, PubSubRow, PubSubScope,
+    SubscriberHandle, channel_stripe, pubsub_pk, queued_frame_charge,
 };
 use kvstore::resp::{RespValue, RespVersion, encode_to_bytes};
 
@@ -30,7 +30,7 @@ fn broker_with(
     clock: &Arc<MockClock>,
     tune: impl FnOnce(&mut PubSubConfig),
 ) -> Arc<PubSubBroker> {
-    let mut cfg = PubSubConfig::new(pod_id, TABLE_ID);
+    let mut cfg = PubSubConfig::new(pod_id.parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(10);
     cfg.poll_jitter_bps = 0;
     tune(&mut cfg);
@@ -82,6 +82,75 @@ async fn collect(sub: &mut SubscriberHandle, n: usize) -> Vec<Bytes> {
 async fn assert_quiet(sub: &mut SubscriberHandle) {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(sub.try_recv().is_err(), "unexpected duplicate delivery");
+}
+
+#[test]
+fn publisher_ids_are_lossless_or_rejected() {
+    let prefix = "x".repeat(64);
+    for valid in ["Z", "rack1", "pod-default", "A.z_7-8", &prefix] {
+        let origin = valid.parse::<PubSubOrigin>().unwrap();
+        assert_eq!(&*origin, valid);
+    }
+    for invalid in [
+        "",
+        " ",
+        "///",
+        "rack/1",
+        "rack:1",
+        "rack1 ",
+        "é",
+        &format!("{prefix}a"),
+        &format!("{prefix}b"),
+    ] {
+        assert!(
+            invalid
+                .parse::<PubSubOrigin>()
+                .unwrap_err()
+                .to_string()
+                .contains("pod_id")
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_tick_publishers_keep_distinct_keys_and_symmetric_delivery() {
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(T0));
+    let scope = PubSubScope::new("tenant-a", "default");
+    let a = broker_with("Ridge_7.w-9", &table, &clock, |_| {});
+    let b = broker_with("ridge_7.w-9", &table, &clock, |_| {});
+    let channel = b"rare.custom";
+    let mut left = subscriber(&a, channel).await;
+    let mut right = subscriber(&b, channel).await;
+    let pk = pubsub_pk("tenant-a", "default", channel_stripe(channel));
+    for (broker, name) in [(&a, "Ridge_7.w-9"), (&b, "ridge_7.w-9")] {
+        assert_eq!(broker.pod_id(), name);
+        publish_on_test_worker(broker, &scope, channel, name.as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            table
+                .get_raw_row(&pk, &format!("{T0:016x}:00000001:{name}"))
+                .is_some()
+        );
+    }
+
+    // A late-visible legacy fallback row is still readable within its TTL.
+    PubSubRow::build(&scope, "rare.custom", b"legacy", T0 - 1, 1, "pod-default")
+        .unwrap()
+        .put(table.as_ref(), TABLE_ID)
+        .unwrap();
+    for sub in [&mut left, &mut right] {
+        let mut received = collect(sub, 3).await;
+        received.sort();
+        assert_eq!(
+            received,
+            ["Ridge_7.w-9", "legacy", "ridge_7.w-9"].map(Bytes::from)
+        );
+        assert_quiet(sub).await;
+    }
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test]

@@ -36,7 +36,7 @@ fn broker(
     table: &Arc<InMemoryTablePort>,
     clock: &Arc<MockClock>,
 ) -> Arc<PubSubBroker> {
-    let mut cfg = PubSubConfig::new(pod_id, TABLE_ID);
+    let mut cfg = PubSubConfig::new(pod_id.parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(10);
     cfg.poll_jitter_bps = 0;
     cfg.max_subscriber_queue_msgs = 2 * PUBSUB_MAX_WINDOW_ROWS;
@@ -567,7 +567,7 @@ async fn max_poll_interval_with_jitter_never_trips_window_gap() {
     // Configure an over-limit 5_000 ms interval with max jitter (5_000 bps = ±50%):
     // broker clamps to MAX_POLL_INTERVAL and poller uses deadline-bounded jitter, so
     // steady-state cycles stay well inside PUBSUB_MAX_CLOCK_SKEW_MS.
-    let mut cfg = PubSubConfig::new("pod-b", TABLE_ID);
+    let mut cfg = PubSubConfig::new("pod-b".parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = Duration::from_millis(5_000);
     cfg.poll_jitter_bps = 5_000;
     let reader = PubSubBroker::new(cfg, Arc::clone(&table) as _, Arc::clone(&clock) as _);
@@ -713,7 +713,7 @@ async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
 async fn timeout_and_cancellation_roll_back_only_new_active_stripe_names() {
     let table = Arc::new(InMemoryTablePort::new());
     let clock = Arc::new(MockClock::new(T0));
-    let mut cfg = PubSubConfig::new("reader", TABLE_ID);
+    let mut cfg = PubSubConfig::new("reader".parse().expect("valid test origin"), TABLE_ID);
     cfg.poll_interval = MAX_POLL_INTERVAL;
     cfg.poll_jitter_bps = 0;
     cfg.activation_timeout = MAX_POLL_INTERVAL / 2;
