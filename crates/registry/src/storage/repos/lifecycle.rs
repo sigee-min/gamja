@@ -131,11 +131,7 @@ pub(in crate::storage) fn guard(
     repo: &str,
     incarnation: &str,
 ) -> Result<TransactWriteAction> {
-    Ok(TransactWriteAction::ConditionCheck {
-        table_id: state.tables.repos().map_err(map_table_err)?,
-        key: repo_key(repo),
-        condition: rev_cond(active_repo(state, repo, incarnation)?),
-    })
+    marker_check(state, repo, active_repo(state, repo, incarnation)?)
 }
 
 /// Upgrade a bounded page of existing tag projections. The marker and every

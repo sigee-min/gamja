@@ -148,7 +148,7 @@ fn seed_referrer(gateway: &Gateway, subject: &str, i: usize, artifact: &str) {
         annotations: BTreeMap::from([("index".into(), i.to_string())]),
         pushed_at_secs: 0,
     };
-    storage::put_manifest_bundle(&gateway.state, REPO, None, &record, &record.key).unwrap();
+    storage::seed_manifest(&gateway.state, REPO, None, &record).unwrap();
 }
 
 fn remove_manifest_only(tables: &Arc<CountingTables>, gateway: &Gateway, i: usize) {

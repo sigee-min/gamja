@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 
 pub(crate) use gc::{delete_manifest_gc, list_manifest_gc, put_manifest_gc};
 pub(crate) use manifests::{
-    batch_get_manifests, delete_manifest_tx, delete_tag_if_rev, list_manifests, list_referrers,
-    list_tags, load_manifest, load_tag, put_manifest_bundle,
+    Publication, batch_get_manifests, delete_manifest_tx, delete_tag_if_rev, list_manifests,
+    list_referrers, list_tags, load_manifest, load_tag, put_manifest_bundle,
 };
 pub(crate) use quota_stripes::{load_counters, release_spool_bytes, reserve_spool_bytes};
 pub use repos::{ImageTagMutability, RepoRecord};
@@ -36,6 +36,7 @@ pub(crate) use uploads::{
 #[derive(Clone)]
 pub(crate) struct RegistryTables {
     pub client: PlatformTableClient,
+    pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl RegistryTables {
@@ -47,11 +48,14 @@ impl RegistryTables {
             contracts::table::platform_specs::registry_repos_spec(),
             contracts::table::platform_specs::registry_gc_spec(),
         ])?;
-        Ok(Self { client })
+        Ok(Self::lazy(client))
     }
 
     pub fn lazy(client: PlatformTableClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            gc_after: Default::default(),
+        }
     }
 
     pub fn manifests_opt(&self) -> model::Result<Option<TableId>> {
@@ -189,3 +193,6 @@ pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {
         expr_attr_values: BTreeMap::from([(":rev".to_owned(), AttributeValue::B(rev.0.to_vec()))]),
     }
 }
+
+#[cfg(test)]
+pub(crate) use manifests::seed_manifest;

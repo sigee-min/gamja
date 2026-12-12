@@ -1,8 +1,6 @@
-use super::{
-    decode, encoded, extract_val, gc::delete_manifest_gc, map_table_err, rev_cond, rev_from_item,
-};
+use super::{decode, encoded, map_table_err, rev_cond, rev_from_item};
 use crate::{
-    manifest::{Orphan, Record},
+    manifest::Orphan,
     server::State,
     wire,
     wire::{Error, Result},
@@ -344,124 +342,41 @@ fn delete_all_repo_tags(state: &State, repo: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete_all_repo_manifests(state: &State, repo: &str) -> Result<()> {
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok(());
-    };
+fn delete_all_repo_manifests(state: &State, repo: &RepoRecord, marker_rev: ChunkId) -> Result<()> {
     loop {
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "repo = :r".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":r".to_owned(),
-                        AttributeValue::S(repo.to_owned()),
-                    )]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: 100,
-                exclusive_start_key: None,
-            })
-            .map_err(map_table_err)?;
-        if resp.items.is_empty() {
-            break;
+        let (records, more) = super::list_manifests(state, &repo.name, None, 32)?;
+        for (record, rev) in records {
+            crate::manifest::retire(state, (repo, marker_rev), &record, rev)?;
         }
-        let mut keys = Vec::with_capacity(resp.items.len());
-        for item in &resp.items {
-            let Some(AttributeValue::S(sk)) = item.get("digest") else {
-                continue;
-            };
-            if sk.starts_with("m/")
-                && let Ok((record, _)) = extract_val::<Record>(item)
-            {
-                match state.objects.delete_object(
-                    state.config.dataset,
-                    &record.key,
-                    model::ObjectCondition::Any,
-                ) {
-                    Ok(()) | Err(model::Error::NotFound) => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            keys.push(TableKey {
-                pk: KeyScalar::String(repo.to_owned()),
-                sk: Some(KeyScalar::String(sk.clone())),
-            });
+        if !more {
+            return Ok(());
         }
-        delete_keys_batched(state, tid, keys)?;
     }
-    Ok(())
 }
 
 fn delete_repo_gc_markers(state: &State, repo: &str) -> Result<()> {
-    let Some(tid) = state.tables.gc_opt().map_err(map_table_err)? else {
-        return Ok(());
-    };
-    let mut cursor = None;
+    let mut after = None;
     loop {
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "gc_kind = :k AND begins_with(task_key, :p)".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([
-                        (
-                            ":k".to_owned(),
-                            AttributeValue::S(super::gc::GC_KIND_MANIFEST.to_owned()),
-                        ),
-                        (
-                            ":p".to_owned(),
-                            AttributeValue::S("manifest-gc/".to_owned()),
-                        ),
-                    ]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: 100,
-                exclusive_start_key: cursor,
-            })
-            .map_err(map_table_err)?;
-        for item in &resp.items {
-            let Some(AttributeValue::S(key)) = item.get("task_key") else {
-                continue;
-            };
-            let (orphan, rev) = extract_val::<Orphan>(item)?;
-            if orphan.repo == repo {
-                match state.objects.delete_object(
-                    state.config.dataset,
-                    &orphan.key,
-                    model::ObjectCondition::Any,
-                ) {
-                    Ok(()) | Err(model::Error::NotFound) => {}
-                    Err(err) => return Err(err.into()),
-                }
-                delete_manifest_gc(state, key, rev)?;
+        let page = super::list_manifest_gc::<Orphan>(state, 100, after.as_deref())?;
+        let full = page.len() == 100;
+        for (key, task, rev) in page {
+            if task.repo == repo {
+                crate::manifest::reclaim(state, &key, task, rev)?;
             }
+            after = Some(key);
         }
-        if resp.last_evaluated_key.is_none() {
-            break;
+        if !full {
+            return Ok(());
         }
-        cursor = resp.last_evaluated_key;
     }
-    Ok(())
+}
+
+pub(super) fn marker_check(state: &State, repo: &str, rev: ChunkId) -> Result<TransactWriteAction> {
+    Ok(TransactWriteAction::ConditionCheck {
+        table_id: state.tables.repos().map_err(map_table_err)?,
+        key: repo_key(repo),
+        condition: rev_cond(rev),
+    })
 }
 
 /// Keep private staging ownership intact until terminal settlement.
@@ -511,7 +426,7 @@ pub(crate) fn delete_repo(
             .map_err(map_table_err)?;
         rev = ChunkId::from_bytes(&encoded(&record)?);
         delete_all_repo_tags(state, repo)?;
-        delete_all_repo_manifests(state, repo)?;
+        delete_all_repo_manifests(state, &record, rev)?;
         delete_repo_gc_markers(state, repo)?;
     }
     state

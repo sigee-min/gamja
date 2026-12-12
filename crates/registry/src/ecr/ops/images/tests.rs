@@ -42,7 +42,7 @@ fn fixture(n: usize) -> (State, Arc<CountingTables>) {
 
 fn tag(state: &State, i: usize, name: &str) {
     let rec = manifest::by_digest(state, NAME, &digest(i)).unwrap();
-    storage::put_manifest_bundle(state, NAME, Some(name), &rec, "test").unwrap();
+    storage::seed_manifest(state, NAME, Some(name), &rec).unwrap();
 }
 
 fn measure(n: usize) {

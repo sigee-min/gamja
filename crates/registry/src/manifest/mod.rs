@@ -11,7 +11,7 @@ use crate::{
 use model::ChunkId;
 use serde::{Deserialize, Serialize};
 
-pub(crate) use delete::{Orphan, cleanup, remove};
+pub(crate) use delete::{Orphan, cleanup, reclaim, remove, retire};
 pub(crate) use put::{CommitError, commit_manifest};
 
 #[derive(Clone, Serialize, Deserialize)]

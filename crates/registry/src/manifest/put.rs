@@ -108,8 +108,20 @@ pub(crate) fn commit_manifest(
     let document = json::parse(bytes, media)?;
     check_tag_immutability(state, repo, &reference, &digest)?;
     verify_dependencies(state, repo, &document)?;
-    let record = build_record(state, repo, &digest, bytes.len() as u64, document)?;
-    stage_and_publish(state, repo, reference, bytes, &record)?;
+    let marker = storage::ensure_repo(state, repo)?;
+    let tag = wire::tag(&reference).then_some(reference.as_str());
+    if let Some((record, rev)) = storage::load_manifest(state, repo, &digest)? {
+        storage::put_manifest_bundle(
+            state,
+            &marker,
+            tag,
+            &record,
+            storage::Publication::Existing(rev),
+        )?;
+        return Ok(record);
+    }
+    let record = build_record(repo, &digest, bytes.len() as u64, document)?;
+    stage_and_publish(state, &marker, tag, bytes, &record)?;
     Ok(record)
 }
 
@@ -181,7 +193,7 @@ fn verify_index_child(state: &State, repo: &str, descriptor: &json::Descriptor) 
 
 fn resolve_dependency_size(state: &State, repo: &str, is_index: bool, digest: &str) -> Result<u64> {
     let key = if is_index {
-        wire::manifest_key(repo, digest)
+        by_digest(state, repo, digest)?.key
     } else {
         wire::blob_key(repo, digest)
     };
@@ -197,26 +209,17 @@ fn resolve_dependency_size(state: &State, repo: &str, is_index: bool, digest: &s
 }
 
 fn build_record(
-    state: &State,
     repo: &str,
     digest: &str,
     byte_len: u64,
     document: json::Document,
 ) -> Result<Record> {
-    let old = storage::load_manifest(state, repo, digest)?;
-    let incarnation = old
-        .as_ref()
-        .map(|(old, _)| old.incarnation.clone())
-        .unwrap_or(wire::id()?);
-    let pushed_at_secs = old
-        .as_ref()
-        .map(|(old, _)| old.pushed_at_secs)
-        .filter(|&ts| ts > 0)
-        .unwrap_or_else(storage::now);
+    let incarnation = wire::id()?;
+    let pushed_at_secs = storage::now();
     let artifact_type = document.artifact_type();
     Ok(Record {
         digest: digest.to_owned(),
-        key: wire::manifest_key(repo, digest),
+        key: format!("{}/{}", wire::manifest_key(repo, digest), incarnation),
         size: byte_len,
         media: document.media,
         incarnation,
@@ -229,8 +232,8 @@ fn build_record(
 
 fn stage_and_publish(
     state: &State,
-    repo: &str,
-    reference: String,
+    marker: &storage::RepoRecord,
+    tag: Option<&str>,
     bytes: &[u8],
     record: &Record,
 ) -> Result<()> {
@@ -240,20 +243,26 @@ fn stage_and_publish(
         wire::id()?
     );
     let orphan = Orphan {
-        repo: repo.to_owned(),
+        repo: marker.name.clone(),
+        claimed: false,
         digest: record.digest.clone(),
         key: record.key.clone(),
     };
-    storage::put_manifest_gc(state, &orphan_key, &encoded(&orphan)?)?;
+    let rev = storage::put_manifest_gc(state, &orphan_key, &encoded(&orphan)?, None)?;
     state.objects.put_object(
         state.config.dataset,
         &record.key,
         &mut std::io::Cursor::new(bytes),
-        model::ObjectCondition::Any,
+        model::ObjectCondition::Missing,
         record.digest.as_bytes(),
     )?;
-    let tag_ref = wire::tag(&reference).then_some(reference.as_str());
-    storage::put_manifest_bundle(state, repo, tag_ref, record, &orphan_key)?;
+    storage::put_manifest_bundle(
+        state,
+        marker,
+        tag,
+        record,
+        storage::Publication::Staged(&orphan_key, rev),
+    )?;
     Ok(())
 }
 

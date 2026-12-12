@@ -164,6 +164,13 @@ struct Node {
 const GROUP: ReplicaGroupId = ReplicaGroupId([7; 16]);
 impl Node {
     fn open(dir: &Path, n: u8) -> model::Result<Self> {
+        Self::with_fabric(dir, n, None)
+    }
+    fn with_fabric(
+        dir: &Path,
+        n: u8,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> model::Result<Self> {
         let disks = (0..4)
             .map(|s| DiskSpec {
                 disk_id: format!("node-{n}-{s}"),
@@ -173,10 +180,11 @@ impl Node {
                 shards_override: Some(1),
             })
             .collect();
-        let router = Arc::new(MicroStoreRouter::open_with_image_capacity(
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
             MicroStoreConfig::default(),
             disks,
             32 << 20,
+            fabric,
         )?);
         assert_eq!(router.shards().len(), 4);
         router.project_secondary_tails()?;
@@ -222,20 +230,7 @@ fn migration_survives_four_shard_restart_and_promotion() -> model::Result<()> {
         primary.router.attach_quorum_all(&coord)?;
         follower.router.set_all_follower_mode();
         let state = test_state();
-        let workers: Vec<_> = primary
-            .router
-            .shards()
-            .iter()
-            .map(|shard| {
-                let rt = shard.owner.runtime().clone();
-                std::thread::spawn(move || -> model::Result<()> {
-                    while !rt.is_closed_and_idle()? {
-                        rt.dispatch_batch(Duration::from_millis(10))?;
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
+        let workers = primary.start();
         for (s, shard) in primary.router.shards().iter().enumerate() {
             let name = format!("orbits/cobalt-{s}");
             if s % 2 == 0 {
@@ -252,12 +247,7 @@ fn migration_survives_four_shard_restart_and_promotion() -> model::Result<()> {
             expected.push((key, record));
         }
         let (_, order) = coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
-        for shard in primary.router.shards().iter() {
-            shard.owner.runtime().close_admission()?;
-        }
-        for w in workers {
-            w.join().unwrap()?;
-        }
+        primary.stop(workers)?;
         coord.shutdown();
         order
     };
@@ -492,3 +482,34 @@ fn legacy_tag_projection_is_cut_over_only_on_final_page() {
         17
     );
 }
+
+type Workers = Vec<std::thread::JoinHandle<model::Result<()>>>;
+impl Node {
+    fn start(&self) -> Workers {
+        self.router
+            .shards()
+            .iter()
+            .map(|shard| {
+                let rt = shard.owner.runtime().clone();
+                std::thread::spawn(move || -> model::Result<()> {
+                    while !rt.is_closed_and_idle()? {
+                        rt.dispatch_batch(Duration::from_millis(10))?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect()
+    }
+    fn stop(&self, workers: Workers) -> model::Result<()> {
+        for shard in self.router.shards().iter() {
+            shard.owner.runtime().close_admission()?;
+        }
+        for w in workers {
+            w.join().unwrap()?;
+        }
+
+        Ok(())
+    }
+}
+
+mod retirement;
