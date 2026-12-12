@@ -311,13 +311,17 @@ impl ClusterFeatureVector {
             }
             let healthy = read_u64(item, &["stripes_healthy"]).unwrap_or(0);
             let degraded = read_u64(item, &["stripes_degraded"]).unwrap_or(0);
-            if degraded > 0 {
-                let total = u128::from(healthy) + u128::from(degraded);
-                let pct = bounded_percent(degraded, total).max(1);
-                self.scrub_lag_pct = self.scrub_lag_pct.max(pct);
-            }
+            self.scrub_lag_pct = self
+                .scrub_lag_pct
+                .max(stripe_degradation_pct(healthy, degraded));
         }
     }
+}
+
+/// Percentage of degraded stripes, keeping even sub-percent degradation visible.
+pub fn stripe_degradation_pct(healthy: u64, degraded: u64) -> u32 {
+    let total = u128::from(healthy) + u128::from(degraded);
+    bounded_percent(degraded, total).max(u32::from(degraded != 0))
 }
 
 // A zero denominator contributes no pressure to the running maximum.

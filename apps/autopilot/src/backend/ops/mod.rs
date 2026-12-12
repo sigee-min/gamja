@@ -2,7 +2,7 @@
 
 mod promote;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod tier1_commands;
 mod tier2_commands;
 

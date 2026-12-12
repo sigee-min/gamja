@@ -1,8 +1,13 @@
 //! Read-only Tier-0 diagnostic tool executors for `ControllerBackend`.
 
 use super::snapshot::collect_in_flight_maintenance;
-use autopilot::Tier0Tool;
-use contracts::agent::NodeState;
+use autopilot::{Tier0Tool, decision::features::stripe_degradation_pct};
+use contracts::{
+    agent::NodeState,
+    controller::AgentRecord,
+    events::{MAX_EVENT_FIELD_BYTES, OutboxEventRecord},
+};
+use model::text::truncate_utf8;
 use transport::ControllerClient;
 
 pub(super) fn execute_tier0_blocking(
@@ -14,9 +19,11 @@ pub(super) fn execute_tier0_blocking(
         Tier0Tool::GetNodeMetrics { node_id } => get_node_metrics(ctrl, node_id.as_deref()),
         Tier0Tool::GetScrubStatus { target } => get_scrub_status(ctrl, target.as_deref()),
         Tier0Tool::ExplainPlacement { key_or_group } => explain_placement(ctrl, key_or_group),
-        Tier0Tool::ListLogMetadata { node_id, limit } => {
-            list_log_metadata(ctrl, node_id.as_deref(), *limit)
-        }
+        Tier0Tool::ListLogMetadata { node_id, limit } => list_log_metadata(
+            |cap| ctrl.list_newest_outbox_events(cap),
+            node_id.as_deref(),
+            *limit,
+        ),
     }
 }
 
@@ -62,8 +69,11 @@ fn get_node_metrics(
     node_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
-    let matched: Vec<_> = snap
-        .agents
+    Ok(node_metrics(&snap.agents, node_id))
+}
+
+fn node_metrics(agents: &[AgentRecord], node_id: Option<&str>) -> serde_json::Value {
+    let nodes: Vec<_> = agents
         .iter()
         .filter(|a| {
             node_id.is_none_or(|id| {
@@ -75,14 +85,6 @@ fn get_node_metrics(
                         .is_some_and(|g| g.to_hex() == id)
             })
         })
-        .collect();
-    let selected = if matched.is_empty() {
-        snap.agents.iter().collect()
-    } else {
-        matched
-    };
-    let nodes: Vec<_> = selected
-        .into_iter()
         .map(|a| {
             let st = a.last_status.as_ref();
             let cap = st.map(|s| s.disk.capacity_bytes).unwrap_or(0);
@@ -114,7 +116,7 @@ fn get_node_metrics(
             })
         })
         .collect();
-    Ok(serde_json::json!({ "nodes": nodes }))
+    serde_json::Value::from_iter([("nodes", serde_json::Value::Array(nodes))])
 }
 
 fn get_scrub_status(
@@ -122,18 +124,13 @@ fn get_scrub_status(
     target: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
-    let matched: Vec<_> = snap
-        .agents
+    Ok(scrub_status(&snap.agents, target))
+}
+
+fn scrub_status(agents: &[AgentRecord], target: Option<&str>) -> serde_json::Value {
+    let scrub: Vec<_> = agents
         .iter()
         .filter(|a| target.is_none_or(|t| a.node_id == t || a.pool_id == t || a.rack == t))
-        .collect();
-    let selected = if matched.is_empty() {
-        snap.agents.iter().collect()
-    } else {
-        matched
-    };
-    let scrub: Vec<_> = selected
-        .into_iter()
         .map(|a| {
             let st = a.last_status.as_ref();
             let rec = st
@@ -142,6 +139,7 @@ fn get_scrub_status(
             serde_json::json!({
                 "node_id": a.node_id,
                 "in_flight_maintenance": st.map(|s| &s.in_flight_maintenance),
+                "scrub_lag_pct": rec.map(|r| stripe_degradation_pct(r.stripes_healthy, r.stripes_degraded)),
                 "stripes_healthy": rec.map(|r| r.stripes_healthy),
                 "stripes_degraded": rec.map(|r| r.stripes_degraded),
                 "stripes_repaired": rec.map(|r| r.stripes_repaired),
@@ -149,7 +147,7 @@ fn get_scrub_status(
             })
         })
         .collect();
-    Ok(serde_json::json!({ "scrub": scrub }))
+    serde_json::Value::from_iter([("scrub", serde_json::Value::Array(scrub))])
 }
 
 fn explain_placement(
@@ -182,43 +180,45 @@ fn explain_placement(
 }
 
 fn list_log_metadata(
-    ctrl: &ControllerClient,
+    fetch: impl FnOnce(usize) -> model::Result<Vec<OutboxEventRecord>>,
     node_id: Option<&str>,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
-    let cap = limit.unwrap_or(16).clamp(16, 64);
-    let all_events = ctrl
-        .list_newest_outbox_events(cap)
-        .map_err(|err| format!("read recent outbox events: {err}"))?;
-    let filtered: Vec<_> = all_events
-        .iter()
-        .filter(|ev| node_id.is_none_or(|id| ev.event.subject.contains(id)))
-        .collect();
-    let selected = if filtered.is_empty() {
-        all_events.iter().collect()
-    } else {
-        filtered
-    };
-    let events: Vec<_> = selected
+    const DEFAULT_LIMIT: usize = 16;
+    const MAX_LIMIT: usize = 64;
+    let cap = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    if cap == 0 {
+        return Ok(serde_json::json!({"events":[]}));
+    }
+    let events = fetch(cap)
+        .map_err(|err| format!("read recent outbox events: {err}"))?
         .into_iter()
+        .filter(|ev| node_id.is_none_or(|id| ev.event.subject == id))
+        .take(cap)
         .map(|ev| {
+            // Bound borrowed fields before JSON serialization. Never format arbitrary event data.
             let summary = ev
                 .event
                 .data
                 .get("summary")
                 .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| ev.event.data.to_string());
+                .unwrap_or(&ev.event.event_type);
             serde_json::json!({
                 "seq": ev.seq,
-                "id": ev.event.id,
-                "type": ev.event.event_type,
-                "subject": ev.event.subject,
+                "id": truncate_utf8(&ev.event.id, MAX_EVENT_FIELD_BYTES),
+                "type": truncate_utf8(&ev.event.event_type, MAX_EVENT_FIELD_BYTES),
+                "subject": truncate_utf8(&ev.event.subject, MAX_EVENT_FIELD_BYTES),
                 "severity": ev.event.severity,
                 "time_ms": ev.event.time_ms,
-                "summary": summary,
+                "summary": truncate_utf8(summary, MAX_EVENT_FIELD_BYTES),
             })
         })
         .collect();
-    Ok(serde_json::json!({ "events": events }))
+    Ok(serde_json::Value::from_iter([(
+        "events",
+        serde_json::Value::Array(events),
+    )]))
 }
+
+#[cfg(test)]
+mod tests;

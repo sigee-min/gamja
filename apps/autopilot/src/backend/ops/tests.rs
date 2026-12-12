@@ -173,7 +173,9 @@ fn sample_agent(
     }
 }
 
-fn sample_snapshot(maint_on_node1: Vec<MaintenanceKind>) -> (ClusterSnapshot, ReplicaGroupId) {
+pub(in crate::backend) fn sample_snapshot(
+    maint_on_node1: Vec<MaintenanceKind>,
+) -> (ClusterSnapshot, ReplicaGroupId) {
     let gid = ReplicaGroupId::from_hex(&"11".repeat(16)).unwrap();
     let a1 = sample_agent(
         "node-1",
