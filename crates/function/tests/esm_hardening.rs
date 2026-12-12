@@ -1555,6 +1555,8 @@ impl EventSourcePoller for PerUuidShutdownPoller {
         mapping: &EventSourceMappingRecord,
         _cancel: &CancellationToken,
     ) -> PollOutcome {
+        // The test awaits startup sequentially. Keep a permit if either worker starts
+        // before its waiter is registered, since the stuck worker signals only once.
         if mapping.uuid == self.fast_uuid {
             self.fast_started.notify_one();
             tokio::time::sleep(Duration::from_millis(10)).await;
