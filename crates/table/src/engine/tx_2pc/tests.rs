@@ -891,6 +891,7 @@ mod secondary_keys {
         tkey,
     };
     use crate::engine::TableEngine;
+    use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
     use contracts::table::*;
     use model::{Error, Result};
     use std::sync::{
@@ -967,6 +968,20 @@ mod secondary_keys {
     }
 
     struct Shards(Vec<Arc<Participant>>);
+
+    impl DecisionPort for Shards {
+        fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+            // The first shard hosts the shared decision table for this fixture.
+            let engine = &self.0[0].engine;
+            transport::table_2pc::decision::DecisionStore {
+                table: engine,
+                directory: engine,
+                ensure: engine,
+            }
+            .decision(request)
+        }
+    }
+
     impl Tx2pcResolver for Shards {
         fn resolve_actions(
             &self,
