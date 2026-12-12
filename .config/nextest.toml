@@ -50,7 +50,7 @@ final-status-level = "slow"
 failure-output = "immediate-final"
 slow-timeout = { period = "5s", terminate-after = 12 }
 # CI archives (`pipeline.py build-archive`, #934/#976) take their `archive.include` per test-job
-# shard from `pipeline.py ARCHIVE_INCLUDES`, derived from the CI Cargo profile directory;
+# shard from `ci_policy.py ARCHIVE_INCLUDES`, derived from the CI Cargo profile directory;
 # this file must not set one (`check-workflow`).
 
 [[profile.default.overrides]]

@@ -14,7 +14,7 @@ import tomllib
 
 DEPLOY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(DEPLOY.parent / "ci"))
-from deploy import REQUIRED_BINARIES, parse_binaries  # noqa: E402
+from components import REQUIRED_BINARIES, parse_binaries  # noqa: E402
 HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
 CSI_CHART = HELM_CHART / "charts" / "csi"

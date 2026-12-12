@@ -9,7 +9,7 @@ docker-compose = "2.40.3"
 # Scopes: affected, changed, <component|crate>, all (see `bash tools/ci/run.sh --help`)
 
 [tasks.build]
-description = "Build 11 MSA bins (default), affected, changed, web, <component|crate>, all, or docker"
+description = "Build MSA bins (default), affected, changed, web, <component|crate>, all, or docker"
 run = "bash tools/ci/run.sh build"
 
 [tasks.test]
@@ -17,23 +17,20 @@ description = "Test affected crates (default), changed, web, <component|crate>, 
 run = "bash tools/ci/run.sh test"
 
 [tasks."test:e2e"]
-description = "Run real multi-process 11-binary MSA E2E suite"
-depends = ["build"]
-run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p gamja --profile e2e"
+description = "Run real multi-process MSA E2E suite"
+run = "bash tools/ci/run.sh test e2e"
 
 [tasks."test:fast"]
 description = "Workspace Gate 1: Run all workspace tests with dev/test-only fast-sync"
-depends = ["build"]
-run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast"
+run = "bash tools/ci/run.sh test fast"
 
 [tasks."test:durability"]
 description = "Workspace Gate 2: Run crash, SIGKILL, flush-barrier, recovery & MSA E2E with real OS sync"
-depends = ["build"]
-run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability"
+run = "bash tools/ci/run.sh test durability"
 
 [tasks."test:heavy"]
 description = "Workspace Gate 3: Run nightly soak & throughput stress tests with real OS sync"
-run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only"
+run = "bash tools/ci/run.sh test heavy"
 
 [tasks.check]
 description = "Check affected crates (default), changed, fmt, lint, web, deploy [docker|helm], <component|crate>, or all"
@@ -45,24 +42,20 @@ run = "bash tools/ci/run.sh check web"
 
 [tasks."check:fmt"]
 description = "Check Rust workspace formatting"
-run = "cargo fmt --all --check"
+run = "bash tools/ci/run.sh check fmt"
 
 [tasks."check:lint"]
-description = "Verify 11-binary MSA Cargo DAG isolation and workspace clippy (-D warnings)"
-run = [
-  "bash tools/ci/dag.sh",
-  "cargo clippy --locked --workspace --all-targets -- -D warnings",
-]
+description = "Verify MSA Cargo DAG isolation and workspace clippy (-D warnings)"
+run = "bash tools/ci/run.sh check lint"
 
 [tasks."check:deploy"]
 description = "Validate MSA Helm charts and Docker Compose profiles with real binaries"
-depends = ["build"]
-run = "python3 tools/ci/deploy.py"
+run = "bash tools/ci/run.sh check deploy"
 
 [tasks."check:all"]
 description = "Run all check pillars sequentially (fmt -> lint -> deploy)"
-run = ["mise run check:fmt", "mise run check:lint", "mise run check:deploy"]
+run = "bash tools/ci/run.sh check all"
 
 [tasks."check:deny"]
 description = "Audit Cargo dependencies"
-run = "cargo deny check --config .config/deny.toml advisories licenses bans sources"
+run = "bash tools/ci/run.sh check deny"

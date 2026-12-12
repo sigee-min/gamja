@@ -3154,6 +3154,10 @@ fn edge_deployment_env_keys_are_registered_in_model() {
         "tools/deploy/docker/compose.ha.yaml",
         "tools/deploy/docker/compose.autopilot.yaml",
         "tools/ci/deploy.py",
+        "tools/ci/components.py",
+        "tools/ci/deploy_helm.py",
+        "tools/ci/deploy_compose.py",
+        "tools/ci/deploy_release.py",
         "tools/ci/deploy_edge.py",
         "tools/ci/smoke_edge.sh",
     ] {

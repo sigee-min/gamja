@@ -16,49 +16,32 @@ Usage:
   mise run check [affected|changed|fmt|lint|web|deploy [docker|helm]|<component|crate>|all] [args...]
 
 Defaults (bare verb):
-  mise run build     -> bins     (all 11 MSA binaries)
+  mise run build     -> bins     (all MSA binaries)
   mise run test      -> affected (modified crates + transitive reverse dependents, fast-sync)
   mise run check     -> affected (cargo fmt --check + affected clippy -D warnings)
 
 Explicit Workspace Gates (colon tasks in .config/mise.toml):
-  mise run test:e2e          Real multi-process 11-binary MSA E2E (--profile e2e)
+  mise run test:e2e          Real multi-process MSA E2E (--profile e2e)
   mise run test:fast         Gate 1: non-durability workspace tests (GAMJA_TEST_FAST_SYNC=1)
   mise run test:durability   Gate 2: crash/SIGKILL/recovery/E2E (GAMJA_TEST_FAST_SYNC=0)
   mise run test:heavy        Gate 3: nightly soak stress tests (--run-ignored only)
   mise run check:fmt         Rust formatting check (cargo fmt --all --check)
-  mise run check:lint        11-binary Cargo DAG isolation + workspace clippy (-D warnings)
+  mise run check:lint        Cargo DAG isolation + workspace clippy (-D warnings)
   mise run check:web         Dashboard web typecheck + Vitest suite + Vite production build
   mise run check:deploy      MSA Helm & Compose render + real binary check-config
   mise run check:all         Sequential check:fmt -> check:lint -> check:deploy
 
-MSA Short Aliases (<component> -> Cargo package; any workspace crate name also works):
-  controller   -> gamja-controller   (quorum HA / CA / audit)
-  agent        -> gamja-agent        (storage owner / replication / GC)
-  console-user -> gamja-console      (User Portal binary gamja-console-user)
-  console-admin -> gamja-console     (Admin Console binary gamja-console-admin / guarded admin)
-  autopilot    -> gamja-autopilot    (optional standalone AI Ops service)
-  gw-s3        -> gamja-gw-s3        (S3 protocol gateway)
-  gw-nfs       -> gamja-gw-nfs       (NFSv4 protocol gateway)
-  gw-registry  -> gamja-gw-registry  (OCI registry gateway)
-  gw-webdav    -> gamja-gw-webdav    (WebDAV gateway)
-  gw-table     -> gamja-gw-table     (DynamoDB-compatible Table & Vector gateway)
-  gw-sqs       -> gamja-gw-sqs       (AWS SQS dual-wire queue gateway)
-  gw-function    -> gamja-gw-function    (AWS Lambda V8 gateway)
-  gw-rdb       -> gamja-gw-rdb       (Aurora PostgreSQL v3 + RDS IAM + RDS Data API gateway)
-  gw-kvstore   -> gamja-gw-kvstore   (Valkey/Redis RESP2/RESP3 + ElastiCache control-plane gateway)
-  id-vault     -> gamja-id           (OIDC IdP, Secrets Manager, KMS, STS, PKI/SSH Vault)
-  csi          -> gamja-csi          (Block CSI controller & node)
-  cli          -> gamja              (slim operator CLI & MSA E2E)
+Component names come from tools/deploy/components.json. Any workspace package is also valid.
 
 Examples:
-  mise run build                     # build all 11 MSA binaries
+  mise run build                     # build all MSA binaries
   mise run build agent               # build gamja-agent only
-  mise run build docker              # build all 11 MSA Docker images
+  mise run build docker              # build all MSA Docker images
   mise run test                      # test affected crates (default)
   mise run test changed              # test strictly directly modified crate(s)
   mise run test volume               # test any workspace crate directly
   mise run test agent                # test gamja-agent via short alias
-  mise run test e2e                  # run 11-binary multi-process MSA E2E
+  mise run test e2e                  # run multi-process MSA E2E
   mise run check                     # fmt + clippy on affected crates (default)
   mise run check deploy              # validate Helm + Docker Compose with real binaries
   mise run check deploy helm         # validate Helm charts only
@@ -69,25 +52,7 @@ EOF
 }
 
 resolve_pkg() {
-  case "$1" in
-    controller)  echo "gamja-controller" ;;
-    agent)       echo "gamja-agent" ;;
-    console-user|console-admin) echo "gamja-console" ;;
-    autopilot)   echo "gamja-autopilot" ;;
-    gw-s3)       echo "gamja-gw-s3" ;;
-    gw-nfs)      echo "gamja-gw-nfs" ;;
-    gw-registry) echo "gamja-gw-registry" ;;
-    gw-webdav)   echo "gamja-gw-webdav" ;;
-    gw-table)    echo "gamja-gw-table" ;;
-    gw-sqs)      echo "gamja-gw-sqs" ;;
-    gw-function)   echo "gamja-gw-function" ;;
-    gw-rdb)      echo "gamja-gw-rdb" ;;
-    gw-kvstore)  echo "gamja-gw-kvstore" ;;
-    id-vault)    echo "gamja-id" ;;
-    csi)         echo "gamja-csi" ;;
-    cli)         echo "gamja" ;;
-    *)           echo "$1" ;;
-  esac
+  msa_manifest_query package "$1"
 }
 
 validate_target() {
@@ -117,27 +82,7 @@ ensure_console_web_dist() {
 }
 
 msa_manifest_query() {
-  python3 - "${REPO_ROOT}/tools/deploy/components.json" "$@" <<'PY'
-import json
-import sys
-
-manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-action = sys.argv[2]
-comps = manifest["components"]
-if action == "packages":
-    for c in comps:
-        print(c["package"])
-elif action == "ids":
-    for c in comps:
-        print(c["id"])
-elif action == "tag":
-    target = sys.argv[3]
-    for c in comps:
-        if c["id"] == target:
-            print(f"{c['envVar']}|{c['image']}:local")
-            sys.exit(0)
-    sys.exit(1)
-PY
+  python3 tools/ci/components.py "$@"
 }
 
 build_msa_bins() {
@@ -174,7 +119,7 @@ build_docker() {
   fi
   for comp in "${components[@]}"; do
     tag="$(docker_image_tag "$comp")"
-    docker build ${1+"$@"} -f "tools/deploy/docker/${comp}/Dockerfile" -t "${tag}" .
+    docker build ${1+"$@"} -f "$(msa_manifest_query dockerfile "$comp")" -t "${tag}" .
   done
 }
 
@@ -313,6 +258,9 @@ dispatch_check() {
     changed)
       cargo fmt --all --check
       exec python3 tools/ci/affected.py lint --changed-only ${1+"$@"}
+      ;;
+    deny)
+      exec cargo deny check --config .config/deny.toml advisories licenses bans sources
       ;;
     fmt)
       exec cargo fmt --all --check ${1+"$@"}

@@ -18,23 +18,25 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-import deploy  # noqa: E402
-import metrics  # noqa: E402
+import components
+import measurements
+import metrics
+import metrics_report
 
 
 def make_hotpath_doc(
     *,
-    os_peak_rss_bytes: int | None = 64 * metrics.MIB,
+    os_peak_rss_bytes: int | None = 64 * measurements.MIB,
     scale: float = 1.0,
 ) -> dict:
     """Build a realistic `gamja-ci-metrics` schema_version: 1 JSON payload."""
     base_scenarios = [
-        ("codec", 1000, 1200, 262_144, 16_384, 32 * metrics.MIB),
-        ("volume", 200, 2400, 1_048_576, 65_536, 40 * metrics.MIB),
-        ("table", 200, 4800, 2_097_152, 131_072, 48 * metrics.MIB),
-        ("s3", 100, 3200, 1_572_864, 98_304, 52 * metrics.MIB),
-        ("sqs", 200, 1800, 524_288, 32_768, 58 * metrics.MIB),
-        ("rdb", 100, 2600, 786_432, 49_152, 64 * metrics.MIB),
+        ("codec", 1000, 1200, 262_144, 16_384, 32 * measurements.MIB),
+        ("volume", 200, 2400, 1_048_576, 65_536, 40 * measurements.MIB),
+        ("table", 200, 4800, 2_097_152, 131_072, 48 * measurements.MIB),
+        ("s3", 100, 3200, 1_572_864, 98_304, 52 * measurements.MIB),
+        ("sqs", 200, 1800, 524_288, 32_768, 58 * measurements.MIB),
+        ("rdb", 100, 2600, 786_432, 49_152, 64 * measurements.MIB),
     ]
     scenarios = []
     for name, ops, alloc_count, alloc_bytes, peak_live, rss_after in base_scenarios:
@@ -64,16 +66,16 @@ def make_hotpath_doc(
 def populate_mock_binaries(
     bin_dir: Path,
     *,
-    base_size: int = 2 * metrics.MIB,
+    base_size: int = 2 * measurements.MIB,
     overrides: dict[str, int] | None = None,
     omit: set[str] | None = None,
 ) -> dict[str, int]:
-    """Create mock binary files for deploy.REQUIRED_BINARIES and return expected sizes."""
+    """Create mock binary files for components.REQUIRED_BINARIES and return expected sizes."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     overrides = overrides or {}
     omit = omit or set()
     sizes: dict[str, int] = {}
-    for idx, name in enumerate(deploy.REQUIRED_BINARIES):
+    for idx, name in enumerate(components.REQUIRED_BINARIES):
         if name in omit:
             continue
         size = overrides.get(name, base_size + idx * 1024)
@@ -93,7 +95,7 @@ def write_mock_cargo_lock(path: Path, package_count: int = 42) -> None:
 
 class CollectMetricsTests(unittest.TestCase):
     def test_ssot_required_binaries_imported_from_deploy(self) -> None:
-        self.assertIs(metrics.REQUIRED_BINARIES, deploy.REQUIRED_BINARIES)
+        self.assertIs(metrics.REQUIRED_BINARIES, components.REQUIRED_BINARIES)
         self.assertGreaterEqual(len(metrics.REQUIRED_BINARIES), 14)
 
     def test_collect_merges_hotpath_binaries_and_cargo_lock(self) -> None:
@@ -133,7 +135,7 @@ class CollectMetricsTests(unittest.TestCase):
                 patch("io.open", side_effect=tracked_io_open),
                 patch.object(Path, "open", tracked_path_open),
             ):
-                result = metrics.collect_metrics(
+                result = measurements.collect_metrics(
                     hotpath_path=hotpath_path,
                     bin_dir=bin_dir,
                     cargo_lock_path=cargo_lock,
@@ -158,7 +160,7 @@ class CollectMetricsTests(unittest.TestCase):
             self.assertEqual(written["os"], "linux")
             self.assertEqual(written["arch"], "x86_64")
             self.assertEqual(written["build_profile"], "debug")
-            self.assertEqual(written["process"]["os_peak_rss_bytes"], 64 * metrics.MIB)
+            self.assertEqual(written["process"]["os_peak_rss_bytes"], 64 * measurements.MIB)
             self.assertEqual(len(written["scenarios"]), 6)
             self.assertEqual(written["workspace_dep_count"], 123)
 
@@ -166,14 +168,14 @@ class CollectMetricsTests(unittest.TestCase):
             self.assertEqual(written["binaries"]["total_binary_bytes"], expected_total)
             self.assertEqual(
                 written["binaries"]["total_binary_mib"],
-                round(expected_total / metrics.MIB, 2),
+                round(expected_total / measurements.MIB, 2),
             )
-            self.assertEqual(set(written["binaries"]["items"]), set(deploy.REQUIRED_BINARIES))
+            self.assertEqual(set(written["binaries"]["items"]), set(components.REQUIRED_BINARIES))
             for name, size in expected_sizes.items():
                 self.assertEqual(written["binaries"]["items"][name]["bytes"], size)
                 self.assertEqual(
                     written["binaries"]["items"][name]["mib"],
-                    round(size / metrics.MIB, 2),
+                    round(size / measurements.MIB, 2),
                 )
 
     def test_collect_subset_carries_baseline_entries_and_hotpath_exactly(self) -> None:
@@ -186,7 +188,7 @@ class CollectMetricsTests(unittest.TestCase):
             write_mock_cargo_lock(lock)
             baseline_bin = root / "baseline-bin"
             sizes = populate_mock_binaries(baseline_bin)
-            baseline = metrics.collect_metrics(
+            baseline = measurements.collect_metrics(
                 hotpath_path=hotpath, bin_dir=baseline_bin, cargo_lock_path=lock,
                 commit="main", out_path=baseline_path,
             )
@@ -197,7 +199,7 @@ class CollectMetricsTests(unittest.TestCase):
             # Deliberately leave a stale unrelated executable behind: it must never be measured.
             (leaf_dir / "gamja-agent").write_bytes(b"stale")
             current_path = root / "current.json"
-            current = metrics.collect_metrics(
+            current = measurements.collect_metrics(
                 hotpath_path=None, bin_dir=leaf_dir, cargo_lock_path=lock,
                 commit="pr", out_path=current_path,
                 binaries=(selected,), baseline_path=baseline_path,
@@ -212,9 +214,9 @@ class CollectMetricsTests(unittest.TestCase):
                     self.assertNotIn("carried", item)
                 else:
                     self.assertEqual(item, {**baseline["binaries"]["items"][name], "carried": True})
-            report, regressions = metrics.compare_metrics(
+            report, regressions = metrics_report.compare_metrics(
                 current_path=current_path, baseline_path=baseline_path,
-                thresholds=metrics.Thresholds(), markdown_out=None,
+                thresholds=measurements.Thresholds(), markdown_out=None,
             )
             self.assertEqual(regressions, [])
             self.assertRegex(report, r"\| `gamja-agent` \| .* \| unchanged \| carried \|")
@@ -228,7 +230,7 @@ class CollectMetricsTests(unittest.TestCase):
             selected = "gamja-gw-sqs"
             (root / selected).write_bytes(b"x" * 123)
             current_path = root / "current.json"
-            current = metrics.collect_metrics(
+            current = measurements.collect_metrics(
                 hotpath_path=None, bin_dir=root, cargo_lock_path=lock,
                 commit="pr", out_path=current_path, binaries=(selected,),
                 baseline_path=root / "missing-baseline.json",
@@ -241,24 +243,24 @@ class CollectMetricsTests(unittest.TestCase):
             self.assertIsNone(current["binaries"]["total_binary_mib"])
             self.assertIsNone(current["process"]["os_peak_rss_bytes"])
             self.assertEqual(current["scenarios"], [])
-            report, _ = metrics.compare_metrics(
+            report, _ = metrics_report.compare_metrics(
                 current_path=current_path, baseline_path=None,
-                thresholds=metrics.Thresholds(), markdown_out=None,
+                thresholds=measurements.Thresholds(), markdown_out=None,
             )
             self.assertIn("| `gamja-agent` | not measured (unchanged) |", report)
             self.assertIn("| Total Hot-Path Alloc Count | not measured (unchanged) |", report)
             self.assertNotIn("0.00 MiB (0 B)", report)
             invalid = copy.deepcopy(current)
             del invalid["binaries"]["items"]["gamja-agent"]["carried"]
-            with self.assertRaisesRegex(metrics.MetricsError, "gamja-agent.bytes"):
-                metrics.validate_metrics_snapshot(invalid, "invalid")
+            with self.assertRaisesRegex(measurements.MetricsError, "gamja-agent.bytes"):
+                measurements.validate_metrics_snapshot(invalid, "invalid")
             invalid = copy.deepcopy(current)
             invalid["binaries"]["total_binary_bytes"] = 123
-            with self.assertRaisesRegex(metrics.MetricsError, "binary total"):
-                metrics.validate_metrics_snapshot(invalid, "invalid")
+            with self.assertRaisesRegex(measurements.MetricsError, "binary total"):
+                measurements.validate_metrics_snapshot(invalid, "invalid")
             # A selected binary may never be carried or silently omitted if it is missing.
-            with self.assertRaisesRegex(metrics.MetricsError, "gamja-gw-s3"):
-                metrics.collect_binary_sizes(root, ("gamja-gw-s3",))
+            with self.assertRaisesRegex(measurements.MetricsError, "gamja-gw-s3"):
+                measurements.collect_binary_sizes(root, ("gamja-gw-s3",))
 
     def test_metrics_own_input_can_collect_without_any_binary_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -271,7 +273,7 @@ class CollectMetricsTests(unittest.TestCase):
                 "--cargo-lock", str(lock), "--commit", "pr", "--out", str(current),
             ])
             self.assertEqual(rc, 0)
-            snapshot = metrics.validate_metrics_snapshot(json.loads(current.read_text()), "fixed-only")
+            snapshot = measurements.validate_metrics_snapshot(json.loads(current.read_text()), "fixed-only")
             self.assertTrue(all(item["bytes"] is None for item in snapshot["binaries"]["items"].values()))
 
     def test_collect_fails_closed_on_schema_mismatch(self) -> None:
@@ -286,8 +288,8 @@ class CollectMetricsTests(unittest.TestCase):
             cargo_lock = root / "Cargo.lock"
             write_mock_cargo_lock(cargo_lock)
 
-            with self.assertRaisesRegex(metrics.MetricsError, "unsupported schema_version"):
-                metrics.collect_metrics(
+            with self.assertRaisesRegex(measurements.MetricsError, "unsupported schema_version"):
+                measurements.collect_metrics(
                     hotpath_path=hotpath_path,
                     bin_dir=bin_dir,
                     cargo_lock_path=cargo_lock,
@@ -305,8 +307,8 @@ class CollectMetricsTests(unittest.TestCase):
             cargo_lock = root / "Cargo.lock"
             write_mock_cargo_lock(cargo_lock)
 
-            with self.assertRaisesRegex(metrics.MetricsError, "gamja-gw-s3.*gamja"):
-                metrics.collect_metrics(
+            with self.assertRaisesRegex(measurements.MetricsError, "gamja-gw-s3.*gamja"):
+                measurements.collect_metrics(
                     hotpath_path=hotpath_path,
                     bin_dir=bin_dir,
                     cargo_lock_path=cargo_lock,
@@ -326,8 +328,8 @@ class CollectMetricsTests(unittest.TestCase):
             cargo_lock = root / "Cargo.lock"
             write_mock_cargo_lock(cargo_lock)
 
-            with self.assertRaisesRegex(metrics.MetricsError, "alloc_bytes"):
-                metrics.collect_metrics(
+            with self.assertRaisesRegex(measurements.MetricsError, "alloc_bytes"):
+                measurements.collect_metrics(
                     hotpath_path=hotpath_path,
                     bin_dir=bin_dir,
                     cargo_lock_path=cargo_lock,
@@ -338,8 +340,8 @@ class CollectMetricsTests(unittest.TestCase):
             # Now valid hotpath, but empty Cargo.lock.
             hotpath_path.write_text(json.dumps(make_hotpath_doc()), encoding="utf-8")
             cargo_lock.write_text("# empty lock\nversion = 4\n", encoding="utf-8")
-            with self.assertRaisesRegex(metrics.MetricsError, "0 \\[\\[package\\]\\]"):
-                metrics.collect_metrics(
+            with self.assertRaisesRegex(measurements.MetricsError, "0 \\[\\[package\\]\\]"):
+                measurements.collect_metrics(
                     hotpath_path=hotpath_path,
                     bin_dir=bin_dir,
                     cargo_lock_path=cargo_lock,
@@ -355,9 +357,9 @@ class CompareMetricsTests(unittest.TestCase):
         label: str,
         *,
         commit: str,
-        os_peak_rss_bytes: int | None = 64 * metrics.MIB,
+        os_peak_rss_bytes: int | None = 64 * measurements.MIB,
         alloc_scale: float = 1.0,
-        bin_base_size: int = 2 * metrics.MIB,
+        bin_base_size: int = 2 * measurements.MIB,
         bin_overrides: dict[str, int] | None = None,
         dep_count: int = 100,
     ) -> Path:
@@ -373,7 +375,7 @@ class CompareMetricsTests(unittest.TestCase):
         cargo_lock = sub / "Cargo.lock"
         write_mock_cargo_lock(cargo_lock, package_count=dep_count)
         out_path = sub / "metrics.json"
-        metrics.collect_metrics(
+        measurements.collect_metrics(
             hotpath_path=hotpath,
             bin_dir=bin_dir,
             cargo_lock_path=cargo_lock,
@@ -392,20 +394,20 @@ class CompareMetricsTests(unittest.TestCase):
 
             for baseline_arg in (None, missing_baseline, empty_baseline):
                 md_out = root / f"report-{baseline_arg.name if baseline_arg else 'none'}.md"
-                report, regressions = metrics.compare_metrics(
+                report, regressions = metrics_report.compare_metrics(
                     current_path=current_path,
                     baseline_path=baseline_arg,
-                    thresholds=metrics.Thresholds(),
+                    thresholds=measurements.Thresholds(),
                     markdown_out=md_out,
                 )
                 self.assertEqual(regressions, [])
-                self.assertTrue(report.startswith(f"{metrics.STICKY_MARKER}\n"))
-                self.assertIn(metrics.NO_BASELINE_NOTE, report)
+                self.assertTrue(report.startswith(f"{measurements.STICKY_MARKER}\n"))
+                self.assertIn(measurements.NO_BASELINE_NOTE, report)
                 self.assertIn("### Summary KPIs", report)
                 self.assertIn("### Hot-Path Breakdown", report)
                 self.assertIn("<details>", report)
                 self.assertIn("</details>", report)
-                for binary in deploy.REQUIRED_BINARIES:
+                for binary in components.REQUIRED_BINARIES:
                     self.assertIn(f"`{binary}`", report)
                 self.assertEqual(md_out.read_text(encoding="utf-8"), report)
 
@@ -416,19 +418,19 @@ class CompareMetricsTests(unittest.TestCase):
                 root,
                 "base",
                 commit="aaaa1111bbbb2222",
-                os_peak_rss_bytes=64 * metrics.MIB,
+                os_peak_rss_bytes=64 * measurements.MIB,
                 alloc_scale=1.0,
-                bin_base_size=2 * metrics.MIB,
+                bin_base_size=2 * measurements.MIB,
                 dep_count=100,
             )
             current_path = self._collect_snapshot(
                 root,
                 "cur",
                 commit="cccc3333dddd4444",
-                os_peak_rss_bytes=72 * metrics.MIB,  # +12.5% (> 5%)
+                os_peak_rss_bytes=72 * measurements.MIB,  # +12.5% (> 5%)
                 alloc_scale=1.20,  # +20.0% (> 10%)
-                bin_base_size=2 * metrics.MIB,
-                bin_overrides={"gamja-gw-s3": int(2.5 * metrics.MIB)},  # ~+25% (> 5%)
+                bin_base_size=2 * measurements.MIB,
+                bin_overrides={"gamja-gw-s3": int(2.5 * measurements.MIB)},  # ~+25% (> 5%)
                 dep_count=103,
             )
             md_out = root / "report.md"
@@ -450,7 +452,7 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertEqual(rc_default, 0)
             report = buf.getvalue()
             self.assertEqual(md_out.read_text(encoding="utf-8"), report)
-            self.assertTrue(report.startswith(f"{metrics.STICKY_MARKER}\n"))
+            self.assertTrue(report.startswith(f"{measurements.STICKY_MARKER}\n"))
             self.assertIn("⚠️", report)
             self.assertIn("+12.5%", report)
             self.assertIn("+20.0%", report)
@@ -477,7 +479,7 @@ class CompareMetricsTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_strict, 1)
-            self.assertTrue(buf_strict.getvalue().startswith(f"{metrics.STICKY_MARKER}\n"))
+            self.assertTrue(buf_strict.getvalue().startswith(f"{measurements.STICKY_MARKER}\n"))
 
     def test_compare_improvement_and_no_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -486,25 +488,25 @@ class CompareMetricsTests(unittest.TestCase):
                 root,
                 "base",
                 commit="aaaa1111bbbb2222",
-                os_peak_rss_bytes=80 * metrics.MIB,
+                os_peak_rss_bytes=80 * measurements.MIB,
                 alloc_scale=1.0,
-                bin_base_size=4 * metrics.MIB,
+                bin_base_size=4 * measurements.MIB,
                 dep_count=120,
             )
             improved_path = self._collect_snapshot(
                 root,
                 "improved",
                 commit="eeee5555ffff6666",
-                os_peak_rss_bytes=72 * metrics.MIB,  # -10.0%
+                os_peak_rss_bytes=72 * measurements.MIB,  # -10.0%
                 alloc_scale=0.85,  # -15.0%
-                bin_base_size=3 * metrics.MIB,  # ~-25%
+                bin_base_size=3 * measurements.MIB,  # ~-25%
                 dep_count=115,
             )
 
-            report_imp, reg_imp = metrics.compare_metrics(
+            report_imp, reg_imp = metrics_report.compare_metrics(
                 current_path=improved_path,
                 baseline_path=baseline_path,
-                thresholds=metrics.Thresholds(),
+                thresholds=measurements.Thresholds(),
                 markdown_out=None,
             )
             self.assertEqual(reg_imp, [])
@@ -517,10 +519,10 @@ class CompareMetricsTests(unittest.TestCase):
                 report_imp,
             )
 
-            report_same, reg_same = metrics.compare_metrics(
+            report_same, reg_same = metrics_report.compare_metrics(
                 current_path=baseline_path,
                 baseline_path=baseline_path,
-                thresholds=metrics.Thresholds(),
+                thresholds=measurements.Thresholds(),
                 markdown_out=None,
             )
             self.assertEqual(reg_same, [])
@@ -552,10 +554,10 @@ class CompareMetricsTests(unittest.TestCase):
             cur_path = root / "cur.json"
             cur_path.write_text(json.dumps(cur_doc), encoding="utf-8")
 
-            report, regressions = metrics.compare_metrics(
+            report, regressions = metrics_report.compare_metrics(
                 current_path=cur_path,
                 baseline_path=base_path,
-                thresholds=metrics.Thresholds(),
+                thresholds=measurements.Thresholds(),
                 markdown_out=None,
             )
             self.assertEqual(regressions, [])
@@ -564,24 +566,24 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertIn("(new)", report)
 
             # Verify zero-baseline regression detection directly.
-            zero_same = metrics.compute_delta(0, 0, 5.0)
+            zero_same = measurements.compute_delta(0, 0, 5.0)
             self.assertFalse(zero_same.regressed)
             self.assertEqual(zero_same.pct, 0.0)
-            zero_reg = metrics.compute_delta(10, 0, 5.0)
+            zero_reg = measurements.compute_delta(10, 0, 5.0)
             self.assertTrue(zero_reg.regressed)
 
             # Exact threshold equality is not a regression; slightly above is.
-            exact = metrics.compute_delta(105, 100, 5.0)
+            exact = measurements.compute_delta(105, 100, 5.0)
             self.assertFalse(exact.regressed)
-            above = metrics.compute_delta(106, 100, 5.0)
+            above = measurements.compute_delta(106, 100, 5.0)
             self.assertTrue(above.regressed)
 
     def test_compare_exact_threshold_boundary_107_vs_100_at_7_pct(self) -> None:
         # In IEEE-754 float: (107 - 100) / 100 * 100 == 7.000000000000001 > 7.0.
         # Exact arithmetic must treat 107 vs 100 at 7.0% as NOT regressed and 108 vs 100 as regressed.
-        self.assertFalse(metrics.compute_delta(107, 100, "7.0").regressed)
-        self.assertFalse(metrics.compute_delta(107, 100, 7.0).regressed)
-        self.assertTrue(metrics.compute_delta(108, 100, "7.0").regressed)
+        self.assertFalse(measurements.compute_delta(107, 100, "7.0").regressed)
+        self.assertFalse(measurements.compute_delta(107, 100, 7.0).regressed)
+        self.assertTrue(measurements.compute_delta(108, 100, "7.0").regressed)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -703,19 +705,19 @@ class CompareMetricsTests(unittest.TestCase):
             bad_doc["schema_version"] = 99
             bad_base.write_text(json.dumps(bad_doc), encoding="utf-8")
 
-            with self.assertRaisesRegex(metrics.MetricsError, "unsupported schema_version"):
-                metrics.compare_metrics(
+            with self.assertRaisesRegex(measurements.MetricsError, "unsupported schema_version"):
+                metrics_report.compare_metrics(
                     current_path=cur_path,
                     baseline_path=bad_base,
-                    thresholds=metrics.Thresholds(),
+                    thresholds=measurements.Thresholds(),
                     markdown_out=None,
                 )
 
-            with self.assertRaisesRegex(metrics.MetricsError, "--rss-warn-pct"):
-                metrics.compare_metrics(
+            with self.assertRaisesRegex(measurements.MetricsError, "--rss-warn-pct"):
+                metrics_report.compare_metrics(
                     current_path=cur_path,
                     baseline_path=None,
-                    thresholds=metrics.Thresholds(rss_warn_pct=-1.0),
+                    thresholds=measurements.Thresholds(rss_warn_pct=-1.0),
                     markdown_out=None,
                 )
 
@@ -743,8 +745,8 @@ class CompareMetricsTests(unittest.TestCase):
 
             # Verify huge baseline with exact Fraction comparison never overflows Decimal context.
             huge_base = 10**40
-            self.assertFalse(metrics.compute_delta(huge_base + (huge_base * 7) // 100, huge_base, "7.0").regressed)
-            self.assertTrue(metrics.compute_delta(huge_base + (huge_base * 7) // 100 + 1, huge_base, "7.0").regressed)
+            self.assertFalse(measurements.compute_delta(huge_base + (huge_base * 7) // 100, huge_base, "7.0").regressed)
+            self.assertTrue(measurements.compute_delta(huge_base + (huge_base * 7) // 100 + 1, huge_base, "7.0").regressed)
 
     def test_cli_subprocess_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -796,7 +798,7 @@ class CompareMetricsTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(compare_proc.returncode, 0, compare_proc.stderr)
-            self.assertTrue(compare_proc.stdout.startswith(f"{metrics.STICKY_MARKER}\n"))
+            self.assertTrue(compare_proc.stdout.startswith(f"{measurements.STICKY_MARKER}\n"))
             self.assertEqual(report_md.read_text(encoding="utf-8"), compare_proc.stdout)
 
 

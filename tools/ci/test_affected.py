@@ -15,15 +15,19 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import affected  # noqa: E402
-import pipeline  # noqa: E402
+import layout
+import costs
+import execution
+import planning
+import timing
 
 class LayoutTests(unittest.TestCase):
     def test_tracked_inventory_and_release_inputs(self):
-        affected.layout.check()
+        layout.check()
 
     def test_root_rejects_an_extra_tree(self):
         with self.assertRaisesRegex(ValueError, "root inventory"):
-            affected.layout.verify({"extra/tool"})
+            layout.verify({"extra/tool"})
 
 
 ROOT = "/ws"
@@ -73,7 +77,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["build_packages"], ["leaf"])
         self.assertEqual(scope["fixed_units"], [])
         self.assertFalse(scope["console"])
-        self.assertIn("clippy_scope=-p leaf", affected.format_ci_scope(scope))
+        self.assertIn("clippy_scope=-p leaf", planning.format_ci_scope(scope))
 
     def test_core_crate_selects_its_reverse_dependency_closure(self) -> None:
         scope = self.scope("crates/core/src/lib.rs")
@@ -84,10 +88,10 @@ class CiScopeTest(unittest.TestCase):
         scope = self.scope("apps/agent/src/main.rs")
         self.assertEqual(scope["packages"], ["gamja-agent"])
         self.assertEqual(scope["test_packages"], ["gamja", "gamja-agent"])
-        self.assertIn("clippy_scope=-p gamja-agent", affected.format_ci_scope(scope))
+        self.assertIn("clippy_scope=-p gamja-agent", planning.format_ci_scope(scope))
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
         self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console", "gamja-id"])
-        self.assertIn("metrics=true", affected.format_ci_scope(scope))
+        self.assertIn("metrics=true", planning.format_ci_scope(scope))
         # A bench change runs the metrics unit, but does not invent a Rust/E2E edge.
         metrics = self.scope("apps/bench/src/main.rs")
         self.assertEqual(metrics["packages"], ["bench"])
@@ -109,7 +113,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertTrue(scope["full"], path)
             self.assertEqual(scope["packages"], sorted(GRAPH), path)
             self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], path)
-            self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(scope))
+            self.assertIn("clippy_scope=--workspace", planning.format_ci_scope(scope))
         main = affected.ci_scope([], _metadata(), full=True)
         self.assertEqual(main["packages"], sorted(GRAPH))
         self.assertEqual(main["build_packages"], sorted(GRAPH))
@@ -137,7 +141,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["deploy_binaries"], sorted(binaries), path)
             self.assertEqual(scope["metrics_binaries"], [], path)
             self.assertFalse(scope["metrics_hotpath"], path)
-            outputs = affected.format_ci_scope(scope)
+            outputs = planning.format_ci_scope(scope)
             self.assertIn("active=true", outputs, path)
             self.assertIn("build=true", outputs, path)
 
@@ -170,7 +174,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["lint"], smoke, path)
             self.assertFalse(scope["console"], path)
             self.assertFalse(scope["web"], path)
-            outputs = affected.format_ci_scope(scope)
+            outputs = planning.format_ci_scope(scope)
             metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
             for output in ("active=true", f"lint={str(smoke).lower()}", "clippy_scope=", "build=true", metrics_flag, f"smoke={str(smoke).lower()}"):
                 self.assertIn(output, outputs, path)
@@ -193,7 +197,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertTrue(scope["lint"])
         self.assertFalse(scope["console"])
         self.assertFalse(scope["web"])
-        outputs = affected.format_ci_scope(scope)
+        outputs = planning.format_ci_scope(scope)
         for output in ("active=true", "lint=true", "clippy_scope=", "build=true", "metrics=false", "smoke=true"):
             self.assertIn(output, outputs)
 
@@ -230,7 +234,7 @@ class CiScopeTest(unittest.TestCase):
         for path, owner in affected.NON_RUST_PACKAGE_INPUTS.items():
             for pkg in (*owner.packages, *owner.runtime_tests):
                 self.assertIn(pkg, workspace_pkgs, path)
-        timings = pipeline.load_timings()
+        timings = timing.load_timings()
         for path, expected_pkgs, expected_fixed in (
             ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
             ("tools/deploy/docker/compose.yaml", ["contracts"], ["deploy"]),
@@ -247,9 +251,9 @@ class CiScopeTest(unittest.TestCase):
                 expected_build = set(expected_pkgs) | set(affected.BINARY_PACKAGES.values())
                 expected_build.add(affected.WORKSPACE_HACK_PACKAGE)
                 self.assertEqual(scope["build_packages"], sorted(expected_build), path)
-            scoped = pipeline.scoped_timings(timings, scope)
-            plan = pipeline.plan_test_jobs(scoped)
-            errs = pipeline.verify_partitions(
+            scoped = timing.scoped_timings(timings, scope)
+            plan = costs.plan_test_jobs(scoped)
+            errs = costs.verify_partitions(
                 plan, set(scope["packages"]), scoped, max_spread=1.0, fixed_units=set(scope["fixed_units"]),
             )
             self.assertEqual(errs, [], (path, errs))
@@ -262,7 +266,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["packages"], [], path)
             self.assertEqual(scope["build_packages"], [], path)
             self.assertEqual(scope["fixed_units"], [], path)
-            self.assertIn("active=false", affected.format_ci_scope(scope), path)
+            self.assertIn("active=false", planning.format_ci_scope(scope), path)
         self.assertTrue(self.scope("apps/website-other/app/page.tsx")["full"])
         self.assertTrue(self.scope("examples-other/rag/demo.py")["full"])
 
@@ -282,7 +286,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["packages"], [])
         self.assertEqual(scope["build_packages"], [])
         self.assertEqual(scope["fixed_units"], [])
-        outputs = affected.format_ci_scope(scope)
+        outputs = planning.format_ci_scope(scope)
         for line in ("clippy_scope=", "active=false", "lint=false", "build=false", "web=false", "metrics=false",
                      "console=false", "smoke=false"):
             self.assertIn(line, outputs)
@@ -292,8 +296,8 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["packages"], [])
         self.assertTrue(scope["console"])
         self.assertTrue(scope["lint"])
-        self.assertIn("active=true", affected.format_ci_scope(scope))
-        self.assertIn("lint=true", affected.format_ci_scope(scope))
+        self.assertIn("active=true", planning.format_ci_scope(scope))
+        self.assertIn("lint=true", planning.format_ci_scope(scope))
         mapped = self.scope("docs/openapi/gamja-console.yaml")
         self.assertIn("gamja-console", mapped["packages"])
 
@@ -308,7 +312,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertFalse(scope["console"])
         self.assertTrue(scope["web"])
         self.assertFalse(scope["smoke"])
-        outputs = affected.format_ci_scope(scope)
+        outputs = planning.format_ci_scope(scope)
         for line in (
             "clippy_scope=",
             "active=true",
@@ -341,7 +345,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertTrue(scope["lint"], rust_path)
             self.assertTrue(scope["console"], rust_path)
             self.assertTrue(scope["web"], rust_path)
-            outputs = affected.format_ci_scope(scope)
+            outputs = planning.format_ci_scope(scope)
             self.assertIn("clippy_scope=-p dashboard -p gamja-console", outputs, rust_path)
             self.assertIn("lint=true", outputs, rust_path)
             self.assertIn("metrics=true", outputs, rust_path)
@@ -385,13 +389,13 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(leaf["packages"], ["leaf"])
         self.assertEqual(leaf["build_packages"], ["leaf", "workspace-hack"])
         self.assertEqual(leaf["clippy_packages"], ["leaf", "workspace-hack"])
-        self.assertIn("clippy_scope=-p leaf -p workspace-hack", affected.format_ci_scope(leaf))
+        self.assertIn("clippy_scope=-p leaf -p workspace-hack", planning.format_ci_scope(leaf))
 
         full = affected.ci_scope([], metadata, full=True)
         self.assertTrue(full["full"])
         self.assertNotIn("workspace-hack", full["packages"])
         self.assertIn("workspace-hack", full["build_packages"])
-        self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(full))
+        self.assertIn("clippy_scope=--workspace", planning.format_ci_scope(full))
 
         docs = affected.ci_scope(["README.md"], metadata)
         self.assertEqual(docs["build_packages"], [])
@@ -410,7 +414,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(triggered["test_packages"], sorted(GRAPH), trigger)
             self.assertIn("workspace-hack", triggered["build_packages"], trigger)
             for output in ("clippy_scope=--workspace", "lint=true", "build=true"):
-                self.assertIn(output, affected.format_ci_scope(triggered), trigger)
+                self.assertIn(output, planning.format_ci_scope(triggered), trigger)
 
 
 class RealWorkspaceScopeTest(unittest.TestCase):
@@ -449,7 +453,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(set(scope["build_packages"]), selected | extra | {affected.WORKSPACE_HACK_PACKAGE})
         self.assertIn(
             "clippy_scope=" + " ".join(f"-p {name}" for name in sorted(expected_clippy)),
-            affected.format_ci_scope(scope),
+            planning.format_ci_scope(scope),
         )
         return scope
 
@@ -489,7 +493,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(scope["metrics_binaries"], sorted(affected.REQUIRED_BINARIES))
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
         self.assertTrue(scope["metrics_hotpath"])
-        self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(scope))
+        self.assertIn("clippy_scope=--workspace", planning.format_ci_scope(scope))
 
 
 # These are the only dynamic forwarding helpers. Each accepts the binary name in its
@@ -1026,20 +1030,20 @@ class PlanGoldenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp, "list.json")
             with self.assertRaises(FileNotFoundError):
-                pipeline.count_listed_tests(path)
+                execution.count_listed_tests(path)
             path.write_text("{}", encoding="utf-8")
             with self.assertRaises(KeyError):
-                pipeline.count_listed_tests(path)
+                execution.count_listed_tests(path)
             path.write_text('{"rust-suites": {}}', encoding="utf-8")
-            self.assertEqual(pipeline.count_listed_tests(path), 0)
+            self.assertEqual(execution.count_listed_tests(path), 0)
 
     def test_stale_scope(self):
         with patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c"):
             scope = affected.ci_scope(["README.md"], _metadata())
-            pipeline.verify_revision(scope)
+            planning.verify_revision(scope)
             for key in ("base_sha", "head_sha", "revision"):
                 with self.assertRaises(SystemExit):
-                    pipeline.verify_revision(scope | {key: "old"})
+                    planning.verify_revision(scope | {key: "old"})
 
 
 class ConsoleDistAuditTest(unittest.TestCase):

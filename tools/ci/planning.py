@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from typing import Any
+import argparse
+import json
+import os
+import pathlib
+from ci_policy import (
+    DEPLOY_UNIT,
+    METRICS_UNIT,
+    TEST_JOBS,
+)
+import affected
+import compiler
+import layout
+import tiers
+from ci_workspace import workspace_metadata
+from ci_policy import CI_CARGO_PROFILE, MOLD_SHA256, TIMINGS_PATH
+from costs import verify_partitions
+from costs import (
+    plan_test_jobs,
+)
+from timing import (
+    load_timings,
+    scoped_timings,
+)
+
+
+def expected(scope, plan):
+    active = [i for i, units in enumerate(plan["assignments"], 1) if units]
+    packed = (active == [1] and plan["loads_secs"][0] <= 90 and scope["lint"]
+              and not any(scope[k] for k in ("full", "web", "smoke", "console", "fixed_units")))
+    return {
+        "packed": packed,
+        "active_jobs": active,
+        "expected": {"lint": True, "web": scope["web"], "build": bool(active) and not packed,
+                     "test": bool(active) and not packed},
+        "tier": "standard",
+        "budgets": tiers.budgets(tiers.CONFIG.read_text()),
+        "cache_inputs": {"profile": CI_CARGO_PROFILE, "mold": MOLD_SHA256, "compiler": compiler.SHA256,
+                         "rustflags": os.getenv("RUSTFLAGS", ""), "incremental": os.getenv("CARGO_INCREMENTAL", "")},
+        "version": 1,
+    }
+
+
+def create_plan(scope, path=TIMINGS_PATH):
+    timings = scoped_timings(load_timings(path), scope)
+    plan = plan_test_jobs(timings)
+    plan.update(scope=scope, **expected(scope, plan))
+    validate(plan, timings)
+    return plan
+
+
+def validate(plan, timings=None):
+    scope = plan["scope"]
+    if timings is None:
+        verify_revision(scope)
+        timings = scoped_timings(load_timings(), scope)
+    errors = verify_partitions(plan, set(scope["test_packages"]), timings, max_spread=1.0,
+                               fixed_units=set(scope["fixed_units"]))
+    for field, value in expected(scope, plan).items():
+        if plan.get(field) != value:
+            errors.append(f"inconsistent {field}")
+    if set(scope["test_packages"]) - set(scope["build_packages"]):
+        errors.append("affected test packages missing from build scope")
+    if errors:
+        raise SystemExit("invalid execution plan: " + "; ".join(errors))
+
+
+def format_ci_scope(scope: dict[str, object]) -> list[str]:
+    """Serialize the sole scope for GitHub job outputs, plus gates for individual steps."""
+    return job_outputs(create_plan(scope))
+
+
+def job_outputs(plan):
+    scope = plan["scope"]
+    clippy_packages = scope["clippy_packages"]
+    clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
+    active = bool(scope["lint"] or scope["build_packages"] or scope["fixed_units"] or scope["web"])
+    return [
+        f"packed={str(plan['packed']).lower()}",
+        f"plan={json.dumps(plan, separators=(',', ':'))}",
+        f"clippy_scope={clippy}",
+        f"active={str(active).lower()}",
+        f"lint={str(scope['lint']).lower()}",
+        f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
+        f"metrics={str('metrics' in scope['fixed_units']).lower()}",
+        *(f"{key}={str(scope[key]).lower()}" for key in (
+            "console", "web", "smoke", "ui", "dag", "full", "workflow", "pipeline_tests", "affected_tests",
+        )),
+    ]
+
+
+def emit(args):
+    layout.check()
+    if args.base and args.base != os.getenv("CI_BASE_SHA", args.base):
+        raise SystemExit("scope base does not match the event")
+    scope = affected.committed_scope(args.base, os.getenv("CI_HEAD_SHA"), full=args.full)
+    for line in format_ci_scope(scope):
+        print(line)
+    return 0
+
+
+def verify_revision(scope: dict[str, Any]) -> None:
+    for key, env in (("base_sha", "CI_BASE_SHA"), ("head_sha", "CI_HEAD_SHA"), ("revision", "GITHUB_SHA")):
+        if scope[key] != os.environ.get(env, ""):
+            raise SystemExit(f"Stale scope for {key}")
+
+
+def load_shard_plan(path: pathlib.Path, job: int) -> dict[str, Any]:
+    """The plan the `build` job cut test (job)'s archive from (`build-archive` writes it into
+    every shard as PLAN_FILE). Test jobs run it as shipped and never re-derive the LPT plan."""
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    validate(plan)
+    if plan.get("job") != job or len(plan.get("assignments", [])) != TEST_JOBS:
+        raise SystemExit(f"{path}: shard plan is for test ({plan.get('job')}), not test ({job})")
+    return plan
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    if args.plan_file:
+        if args.job is None:
+            raise SystemExit("--plan-file needs --job")
+        plan = load_shard_plan(pathlib.Path(args.plan_file), args.job)
+    else:
+        scope = (affected.committed_scope(args.base, os.getenv("CI_HEAD_SHA"), full=False)
+                 if args.base else affected.ci_scope([], workspace_metadata(), full=True))
+        plan = create_plan(scope, pathlib.Path(args.timings))
+    if args.job is None:
+        print(json.dumps(plan, indent=2))
+        return 0
+    units = plan["assignments"][args.job - 1]
+    out = {
+        "units": " ".join(units),
+        "has_deploy": str(DEPLOY_UNIT in units).lower(),
+        "has_helm": str(DEPLOY_UNIT in units and
+                        "helm" in plan["scope"]["deploy_checks"]).lower(),
+        "has_metrics": str(METRICS_UNIT in units).lower(),
+        "load_secs": str(plan["loads_secs"][args.job - 1]),
+    }
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if args.github_output and gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            for k, v in out.items():
+                fh.write(f"{k}={v}\n")
+    print(json.dumps(out))
+    return 0
+
+
+# --------------------------------------------------------------------------- execution
+
+
+def verify_results(jobs):
+    outputs = jobs["lint"]["outputs"]
+    plan = json.loads(outputs["plan"])
+    validate(plan)
+    scope = plan["scope"]
+    build = bool(plan["active_jobs"])
+    if build != bool(scope["build_packages"] or scope["fixed_units"]):
+        raise SystemExit("Inconsistent build scope")
+    if scope["full"] and not (build and scope["web"] and scope["lint"]):
+        raise SystemExit("Incomplete full plan")
+    if not (build or scope["web"] or scope["lint"]) and not (scope["empty_reason"] and scope["changed_paths"]):
+        raise SystemExit("Unverified empty scope")
+    for line in job_outputs(plan):
+        key, value = line.split("=", 1)
+        if key in ("build", "web", "active", "lint", "console", "smoke", "metrics", "packed", "clippy_scope"):
+            if outputs[key] != value:
+                raise SystemExit(f"Inconsistent selection for {key}")
+    if plan["packed"] and outputs["local_test"] != "success":
+        raise SystemExit("Missing packed test result")
+    if plan["expected"]["build"]:
+        if jobs["build"]["outputs"]["active_jobs"] != json.dumps(plan["active_jobs"], separators=(",", ":")):
+            raise SystemExit("Missing or invalid shard plan")
+    for name, selected in plan["expected"].items():
+        expected_result = "success" if selected else "skipped"
+        actual = jobs[name]["result"]
+        if actual != expected_result:
+            raise SystemExit(f"{name} ended with {actual}, expected {expected_result}")
+
+
+if __name__ == "__main__":
+    verify_results(json.loads(os.environ["RESULTS"]))

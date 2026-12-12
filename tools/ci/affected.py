@@ -18,8 +18,7 @@ import re
 import tarfile
 import tempfile
 
-import layout
-from deploy import MANIFEST, REQUIRED_BINARIES
+from components import MANIFEST, REQUIRED_BINARIES
 
 ROOT = Path(__file__).resolve().parents[2]
 # Feature-unification build-only crate (`tools/ci/workspace_hack.py`): included in every
@@ -40,6 +39,10 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     ".github/workflows/ci.yml",
     "tools/ci/affected.py",
     "tools/ci/pipeline.py",
+    *(f"tools/ci/{name}.py" for name in (
+        "archive_build", "artifacts", "build_checks", "ci_policy", "ci_workspace", "costs",
+        "execution", "layout", "lint", "planning", "runner", "timing", "workflow_checks",
+    )),
     "tools/ci/compiler.py",
     "tools/ci/tiers.py",
     "tools/ci/workspace_hack.py",
@@ -92,12 +95,15 @@ NON_RUST_PACKAGE_INPUTS = {
     "tools/deploy/": InputOwner(units=("deploy", "smoke"), runtime_tests=("contracts",)),
     # Both deploy scripts feed crates/contracts/tests/architecture/ssot_guards.rs::
     # edge_deployment_env_keys_are_registered_in_model.
-    # deploy.py also owns the manifest and CLI selection parser used by metrics.
-    **dict.fromkeys(("tools/ci/deploy.py", "tools/deploy/components.json"), InputOwner(
+    # components.py owns the manifest and CLI selection parser used by metrics.
+    **dict.fromkeys(("tools/ci/deploy.py", "tools/ci/components.py", "tools/deploy/components.json"), InputOwner(
         units=("deploy", "metrics", "smoke", "workflow", "affected_tests"), runtime_tests=("contracts",),
     )),
     "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",)),
-    "tools/ci/metrics.py": InputOwner(units=("metrics",)),
+    **dict.fromkeys(("tools/ci/deploy_helm.py", "tools/ci/deploy_compose.py", "tools/ci/deploy_release.py"),
+                    InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",))),
+    **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py"),
+                    InputOwner(units=("metrics",))),
     "tools/ci/test_metrics.py": InputOwner(units=("metrics",)),
     "tools/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
@@ -357,7 +363,6 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     affected_tests = dag or "affected_tests" in units or bool(tests & SPAWN_BINARIES.keys())
     lint = bool(clippy_packages) or console or smoke or pipeline_tests or affected_tests
     web = full or "dashboard" in rust_packages or "web" in units
-    build_ui = web or console or bool(build & {"dashboard", CONSOLE_PACKAGE})
     selected = test_packages | fixed
     signals = {
         "lint": lint, "web": web, "console": console, "smoke": smoke,
@@ -384,8 +389,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "excluded": sorted((testable_all | FIXED_CONSUMERS) - selected),
         "deploy_checks": sorted(deploy),
         "dag": dag,
-        "lint_ui": lint and (smoke or build_ui),
-        "build_ui": build_ui,
+        "ui": web or console or bool(build & {"dashboard", CONSOLE_PACKAGE}),
         "full": full,
         "packages": sorted(packages),
         "test_packages": sorted(test_packages),
@@ -397,24 +401,6 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "metrics_hotpath": hotpath,
         **signals,
     }
-
-
-def format_ci_scope(scope: dict[str, object]) -> list[str]:
-    """Serialize the sole scope for GitHub job outputs, plus gates for individual steps."""
-    clippy_packages = scope["clippy_packages"]
-    clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
-    active = bool(scope["lint"] or scope["build_packages"] or scope["fixed_units"] or scope["web"])
-    return [
-        f"scope={json.dumps(scope, separators=(',', ':'))}",
-        f"clippy_scope={clippy}",
-        f"active={str(active).lower()}",
-        f"lint={str(scope['lint']).lower()}",
-        f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
-        f"metrics={str('metrics' in scope['fixed_units']).lower()}",
-        *(f"{key}={str(scope[key]).lower()}" for key in (
-            "console", "web", "smoke", "lint_ui", "build_ui", "dag", "full", "workflow", "pipeline_tests", "affected_tests",
-        )),
-    ]
 
 
 def committed_scope(base, head, *, full=False):
@@ -458,8 +444,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "mode",
-        choices=("build", "test", "lint", "list", "ci-scope"),
-        help="Action to execute on affected workspace crates (`ci-scope`: shared CI scope as $GITHUB_OUTPUT lines)",
+        choices=("build", "test", "lint", "list"),
+        help="Action to execute on affected workspace crates",
     )
     parser.add_argument(
         "--base",
@@ -476,28 +462,11 @@ def main() -> int:
         action="store_true",
         help="Output machine-readable JSON (list mode only)",
     )
-    parser.add_argument(
-        "--full",
-        action="store_true",
-        help="ci-scope only: select the whole workspace without diffing (main pushes)",
-    )
     args, extra_args = parser.parse_known_args()
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
     if args.mode == "list" and extra_args:
         parser.error(f"unrecognized arguments for list mode: {' '.join(extra_args)}")
-
-    if args.mode == "ci-scope":
-        if extra_args or args.changed_only or args.json:
-            parser.error("ci-scope takes only --base or --full")
-        layout.check()
-        scope = committed_scope(args.base, os.getenv("CI_HEAD_SHA"), full=args.full)
-        if args.base and args.base != os.getenv("CI_BASE_SHA", args.base):
-            raise SystemExit("scope base does not match the event")
-        for line in format_ci_scope(scope):
-            print(line)
-            print(f"affected.py ci-scope: {line}", file=sys.stderr)
-        return 0
 
     base_ref = detect_base_ref(args.base)
     changed_files = collect_changed_files(base_ref)
