@@ -15,7 +15,7 @@ use crate::{
         types::{OAuthClientRecord, TokenResponse, UserRecord, UserStatus},
     },
 };
-use auth::authz::pure_eval::mint_principal;
+use auth::authz::{RoleRecord, pure_eval::mint_principal};
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
 use model::{Error, Result, time::now_secs};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
@@ -93,8 +93,18 @@ pub(crate) fn evaluate_vault_role_trust(
     role_name: &str,
 ) -> Result<String> {
     let role_arn = format!("arn:gamja:iam::{}:role/{role_name}", claims.tenant);
+    evaluate_role_trust_by_arn(iam, claims, &role_arn)?;
+    Ok(role_arn)
+}
+
+/// Evaluate the exact target without signing a token or recording issuance.
+pub(super) fn evaluate_role_trust_by_arn(
+    iam: &IamBridge,
+    claims: &OidcClaims,
+    role_arn: &str,
+) -> Result<RoleRecord> {
     let role = iam
-        .get_role_by_arn(&role_arn)?
+        .get_role_by_arn(role_arn)?
         .filter(|r| r.enabled && r.namespace == claims.tenant)
         .ok_or(Error::Unauthorized)?;
     let (dir_tags, trans) = extract_aws_tags(claims);
@@ -105,14 +115,14 @@ pub(crate) fn evaluate_vault_role_trust(
     iam.check_role_trust(RoleTrustCheck {
         role: &role,
         trust_principal: &trust_principal,
-        action: "sts:AssumeRoleWithWebIdentity",
-        role_arn: &role_arn,
+        action: contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+        role_arn,
         req_tags: &claims.session_tags,
         external_id: None,
         email_verified: claims.email_verified,
         require_tag_session: !claims.session_tags.is_empty(),
     })?;
-    Ok(role_arn)
+    Ok(role)
 }
 
 pub(crate) fn extract_aws_tags(claims: &OidcClaims) -> (BTreeMap<String, String>, Vec<String>) {

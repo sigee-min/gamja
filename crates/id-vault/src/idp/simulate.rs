@@ -1,26 +1,27 @@
 //! Token & IAM policy simulation (`POST /v1/idp/simulate-token`).
 
 use crate::{
-    authz_bridge::{IamBridge, RoleTrustCheck, VerifiedCaller, account_for_ns},
+    authz_bridge::IamBridge,
     idp::{
         domain::is_email_allowed,
-        jwks::{ClaimsInput, build_claims_struct},
+        jwks::{ClaimsInput, OidcClaims, build_claims_struct},
         oauth::OidcIdp,
         types::{SimulateTokenReq, SimulateTokenResp, UserStatus},
+        vault_token::{evaluate_role_trust_by_arn, extract_effective_tags},
     },
 };
-use auth::authz::pure_eval::mint_principal;
-use contracts::{
-    authz::{AuthMethod, AuthenticatedPrincipalSpec, Decision, DenyKind, PrincipalKind},
-    iam_actions::sts,
+use auth::authz::{AuthzRequest, pure_eval::mint_principal};
+use contracts::authz::{
+    AuthMethod, AuthenticatedPrincipalSpec, Decision, DenyKind, PrincipalKind,
+    format_assumed_role_user_arn,
 };
-use model::{Error, ErrorKind, Result, time::now_secs};
+use model::{Error, ErrorKind, Result};
 use std::collections::BTreeMap;
 
-fn trust_decision(result: Result<()>) -> Result<bool> {
+fn trust_decision<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::Unauthorized => Ok(false),
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == ErrorKind::Unauthorized => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -79,75 +80,17 @@ pub fn simulate_token(
     if let Some(role_arn) = &req.role_arn {
         // Trust-only simulations never reach the action authorization freshness check.
         iam.check_sync_freshness()?;
-        if let Some(role) = iam.get_role_by_arn(role_arn)? {
-            let mut claim_map = BTreeMap::new();
-            claim_map.insert("groups".to_owned(), groups.clone());
-            claim_map.insert(
-                "email_verified".to_owned(),
-                vec![user.email_verified.to_string()],
-            );
-            let principal = mint_principal(AuthenticatedPrincipalSpec {
-                kind: PrincipalKind::RoleSession,
-                arn: format!("arn:gamja:sts::000000000000:assumed-role/{}/sim", role.name),
-                namespace: role.namespace.clone(),
-                userid: user.user_id.clone(),
-                role_name: Some(role.name.clone()),
-                role_session_name: Some("sim".to_owned()),
-                source_identity: None,
-                issuer: Some(idp.issuer.clone()),
-                sub: Some(user.user_id.clone()),
-                aud: vec![
-                    req.client_id
-                        .clone()
-                        .unwrap_or_else(|| "simulator".to_owned()),
-                ],
-                tags: tags.clone(),
-                transitive_tag_keys: user.transitive_tag_keys.clone(),
-                claims: claim_map,
-                auth_method: AuthMethod::OidcBearer,
-                expires_at: Some(now_secs() + 3600),
-                revocation_epoch: None,
-                scim_active: user.status == UserStatus::Active,
-                access_key_id: None,
-                service_account_id: None,
-                peer_node_id: None,
-            })?;
-            role_trust_allowed = Some(trust_decision(iam.check_role_trust(RoleTrustCheck {
-                role: &role,
-                trust_principal: &principal,
-                action: sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
-                role_arn,
-                req_tags: &req.session_tags,
-                external_id: None,
-                email_verified: Some(user.email_verified),
-                require_tag_session: !req.session_tags.is_empty(),
-            }))?);
-            if let (Some(action), Some(resource)) = (&req.action, &req.resource) {
-                let caller = VerifiedCaller {
-                    principal,
-                    account_id: account_for_ns(&role.namespace),
-                    role_arn: Some(role_arn.clone()),
-                    inline_policy_json: None,
-                    session_policy_json: None,
-                    email_verified: Some(user.email_verified),
-                    chain_depth: 0,
-                    expires_at_sec: None,
-                    access_key_id: None,
-                    signing_session: None,
-                    source_ip: None,
-                    secure_transport: None,
-                };
-                action_allowed = Some(action_decision(iam.evaluate_caller(
-                    &caller,
-                    action,
-                    resource,
-                    &req.session_tags,
-                    None,
-                    None,
-                )?)?);
-            }
+        let role = if user.status == UserStatus::Active {
+            trust_decision(evaluate_role_trust_by_arn(iam, &claims, role_arn))?
         } else {
-            role_trust_allowed = Some(false);
+            None
+        };
+        role_trust_allowed = Some(role.is_some());
+        if let (Some(action), Some(resource)) = (&req.action, &req.resource) {
+            action_allowed = Some(match role {
+                Some(role) => simulate_action(iam, &claims, role_arn, role.name, action, resource)?,
+                None => false,
+            });
         }
     }
     Ok(SimulateTokenResp {
@@ -157,6 +100,50 @@ pub fn simulate_token(
         role_trust_allowed,
         action_allowed,
     })
+}
+
+fn simulate_action(
+    iam: &IamBridge,
+    claims: &OidcClaims,
+    role_arn: &str,
+    role_name: String,
+    action: &str,
+    resource: &str,
+) -> Result<bool> {
+    let (tags, transitive_tag_keys) = extract_effective_tags(claims);
+    let session_name = format!("vault-jwt-{}", claims.sub);
+    let principal = mint_principal(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: format_assumed_role_user_arn(role_arn, &session_name)?,
+        namespace: claims.tenant.clone(),
+        userid: claims.sub.clone(),
+        role_name: Some(role_name),
+        role_session_name: Some(session_name),
+        source_identity: None,
+        issuer: Some(claims.iss.clone()),
+        sub: Some(claims.sub.clone()),
+        aud: vec![claims.aud.clone()],
+        tags,
+        transitive_tag_keys,
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: Some(claims.exp),
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })?;
+    let mut request = AuthzRequest::new(action, resource);
+    request.request_tags = &claims.session_tags;
+    request.email_verified = claims.email_verified;
+    // Explain evaluates the same stages without emitting persistent denial records.
+    action_decision(
+        iam.authority
+            .authorizer()
+            .explain(&principal, &request)?
+            .decision,
+    )
 }
 
 #[cfg(test)]
@@ -174,15 +161,15 @@ mod tests {
 
     #[test]
     fn only_authorization_denials_become_false() -> Result<()> {
-        assert!(trust_decision(Ok(()))?);
-        assert!(!trust_decision(Err(Error::Unauthorized))?);
+        assert_eq!(trust_decision(Ok(()))?, Some(()));
+        assert_eq!(trust_decision::<()>(Err(Error::Unauthorized))?, None);
         for error in [
             Error::Backend("unavailable".into()),
             Error::NotFound,
             Error::InvalidArgument("invalid policy".into()),
         ] {
             let kind = error.kind();
-            assert_eq!(trust_decision(Err(error)).unwrap_err().kind(), kind);
+            assert_eq!(trust_decision::<()>(Err(error)).unwrap_err().kind(), kind);
         }
         Ok(())
     }
@@ -208,7 +195,7 @@ mod tests {
             user_id: "alice".into(),
             email: "alice@example.org".into(),
             password: None,
-            principal_tags: BTreeMap::new(),
+            principal_tags: BTreeMap::from([("team".into(), "blue".into())]),
             transitive_tag_keys: vec![],
             email_verified: true,
         })?;
@@ -223,6 +210,91 @@ mod tests {
             session_tags: BTreeMap::new(),
         };
         Ok((h, req))
+    }
+
+    #[tokio::test]
+    async fn preview_matches_issuance_before_assuming_the_role() -> Result<()> {
+        use crate::idp::vault_token::evaluate_vault_role_trust;
+        use auth::authz::{ActorAuthority, UpsertRoleInput};
+        use contracts::iam_actions::sts;
+        use serde_json::json;
+        let (h, mut req) = fixture().await?;
+        let svc = &h.svc;
+        req.session_tags.insert("project".into(), "test".into());
+        svc.dir.create_user(&CreateUserReq {
+            tenant: "other".into(),
+            user_id: req.user_id.clone(),
+            email: "alice@example.org".into(),
+            password: None,
+            principal_tags: BTreeMap::new(),
+            transitive_tag_keys: vec![],
+            email_verified: true,
+        })?;
+        // The foreign subject matches the policy, isolating the namespace guard.
+        for (tenant, arn, enabled, conflict, expected) in [
+            ("root", "arn:gamja:oidc::root:sub/alice", true, false, true),
+            ("root", "arn:gamja:oidc::root:sub/bob", true, false, false),
+            (
+                "other",
+                "arn:gamja:oidc::other:sub/alice",
+                true,
+                false,
+                false,
+            ),
+            (
+                "root",
+                "arn:gamja:oidc::root:sub/alice",
+                false,
+                false,
+                false,
+            ),
+            ("root", "arn:gamja:oidc::root:sub/alice", true, true, false),
+        ] {
+            let mut req = req.clone();
+            req.tenant = tenant.into();
+            if conflict {
+                req.session_tags.insert("team".into(), "blue".into());
+            }
+            let role = UpsertRoleInput {
+                namespace: "root".into(),
+                name: "lambda-exec".into(),
+                description: None,
+                trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
+                    "Effect":"Allow","Principal":"*",
+                    "Action":[sts::ASSUME_ROLE_WITH_WEB_IDENTITY,sts::TAG_SESSION],
+                    "Condition":{"StringEquals":{"aws:PrincipalArn":arn}}
+                }]}).to_string(),
+                attached_policies: vec![],
+                inline_policy_json: Some(json!({"Version":"2012-10-17","Statement":[{
+                    "Effect":"Allow","Action":kms::ENCRYPT,"Resource":"*",
+                    "Condition":{"StringEquals":{
+                        "aws:PrincipalArn":"arn:gamja:sts::root:assumed-role/lambda-exec/vault-jwt-alice",
+                        "aws:PrincipalTag/project":"test"
+                    }}
+                }]}).to_string()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled,
+            };
+            svc.authority
+                .authz_store()
+                .upsert_role(&ActorAuthority::root(), role)?;
+            svc.authority.sync_authz_epoch()?;
+            let preview = simulate_token(&svc.idp, &svc.iam, &req)?;
+            let claims = serde_json::from_value(preview.claims).map_err(Error::backend)?;
+            let issued =
+                trust_decision(evaluate_vault_role_trust(&svc.iam, &claims, "lambda-exec"))?;
+            assert_eq!(issued.is_some(), expected);
+            assert_eq!(preview.role_trust_allowed, Some(expected));
+            assert_eq!(preview.action_allowed, Some(expected));
+        }
+        req.role_arn = Some("invalid".into());
+        assert!(matches!(
+            simulate_token(&svc.idp, &svc.iam, &req),
+            Err(Error::InvalidArgument(_))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
