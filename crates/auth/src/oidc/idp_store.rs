@@ -4,25 +4,21 @@
 //! `gamja-id` STS `AssumeRoleWithWebIdentity`, and `auth::Authority` JWT verification.
 
 use super::validate_issuer_url;
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use contracts::{
     ops::{
         MAX_WORKLOAD_OIDC_ALGORITHMS, MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcAlgorithm,
         WorkloadOidcIssuerConfig, validate_workload_oidc_issuers,
     },
     table::{
-        AttributeValue, DeleteItemReq, EnsurePlatformTableSpec, KeyCondition, KeyScalar,
-        MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
-        platform_specs::idp_oidc_spec,
+        AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
+        KeyScalar, MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, QueryReq, TableId, TableKey,
+        TransactWriteAction, TransactWriteReq, platform_specs::idp_oidc_spec,
     },
 };
 use jsonwebtoken::Algorithm;
 use model::{Error, Result};
-use std::{
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub(crate) const PK_WORKLOAD_OIDC: &str = "WORKLOAD_OIDC";
 pub(crate) const WORKLOAD_OIDC_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -111,151 +107,341 @@ pub fn validate_workload_issuer_list(
     Ok(normalized)
 }
 
-/// Platform-table backed store for `_gamja.idp.oidc` with wait-free `ArcSwapOption` read cache.
+// Keep revision metadata out of the issuer partition, including when empty.
+const CONTROL: &str = "WORKLOAD_OIDC_REVISION";
+
+/// A unique write id distinguishes this writer from a competing commit even
+/// when the transaction reply is lost. Pending survives process cancellation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Revision {
+    pub(crate) id: String,
+    pub(crate) pending: bool,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) revision: Option<Revision>,
+    pub(crate) issuers: Vec<WorkloadOidcIssuerConfig>,
+}
+
 pub(crate) struct IdpOidcStore {
     client: PlatformTableClient,
     spec: EnsurePlatformTableSpec,
-    cache: ArcSwapOption<Vec<WorkloadOidcIssuerConfig>>,
+    cache: ArcSwap<Option<Arc<Snapshot>>>,
+    allow_http: bool,
+}
+
+fn key(pk: &str, sk: &str) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(pk.into()),
+        sk: Some(KeyScalar::String(sk.into())),
+    }
+}
+
+fn item(pk: &str, sk: String, payload: String) -> Item {
+    BTreeMap::from([
+        ("pk".into(), AttributeValue::S(pk.into())),
+        ("sk".into(), AttributeValue::S(sk)),
+        ("payload".into(), AttributeValue::S(payload)),
+    ])
+}
+
+fn issuer_key(index: usize, cfg: &WorkloadOidcIssuerConfig) -> String {
+    format!("{index:02}#{}", cfg.name.to_lowercase())
+}
+
+fn payload(row: &Item) -> Result<&str> {
+    match row.get("payload") {
+        Some(AttributeValue::S(s)) => Ok(s),
+        _ => Err(Error::corruption("missing OIDC registry payload")),
+    }
+}
+
+fn changed() -> Error {
+    Error::Conflict("workload OIDC registry changed".into())
 }
 
 impl IdpOidcStore {
-    pub(crate) fn new(client: PlatformTableClient) -> Self {
+    pub(crate) fn new(client: PlatformTableClient, allow_http: bool) -> Self {
         Self {
             client,
             spec: idp_oidc_spec(),
-            cache: ArcSwapOption::empty(),
+            cache: ArcSwap::from_pointee(None),
+            allow_http,
         }
     }
 
     pub(crate) fn invalidate(&self) {
-        self.cache.store(None);
+        self.cache.store(Arc::new(None));
     }
 
-    pub(crate) fn cached_or_load(&self) -> Result<Arc<Vec<WorkloadOidcIssuerConfig>>> {
-        if let Some(cached) = self.cache.load_full() {
-            return Ok(cached);
+    fn revision(&self, table_id: TableId) -> Result<Option<Revision>> {
+        let resp = self.client.tables().get_item(&GetItemReq {
+            table_id,
+            key: key(CONTROL, CONTROL),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?;
+        resp.item
+            .map(|row| {
+                let revision: Revision = serde_json::from_str(payload(&row)?)
+                    .map_err(|_| Error::corruption("invalid OIDC revision"))?;
+                if revision.id.is_empty() {
+                    return Err(Error::corruption("empty OIDC revision"));
+                }
+                Ok(revision)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn current(&self) -> Result<Option<Revision>> {
+        let Some(id) = self.client.ensure_or_resolve(&self.spec)? else {
+            return Err(Error::Unauthorized);
+        };
+        self.revision(id)
+    }
+
+    pub(crate) fn cached_or_load(&self) -> Result<Arc<Snapshot>> {
+        let cached = self.cache.load_full();
+        let revision = self.current()?;
+        if revision.as_ref().is_some_and(|r| r.pending) {
+            return Err(changed());
         }
-        let fresh = Arc::new(self.load_from_table()?);
-        self.cache.store(Some(Arc::clone(&fresh)));
-        Ok(fresh)
+        if let Some(snapshot) = cached.as_ref()
+            && snapshot.revision == revision
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        let snapshot = Arc::new(self.load(self.client.ensure_table(&self.spec)?, revision)?);
+        // A late loader cannot overwrite a newer published snapshot. Every
+        // consumer fences even cache hits against the durable control row.
+        let previous = self
+            .cache
+            .compare_and_swap(&cached, Arc::new(Some(Arc::clone(&snapshot))));
+        if !Arc::ptr_eq(&previous, &cached) && self.current()? != snapshot.revision {
+            return Err(changed());
+        }
+        Ok(snapshot)
     }
 
     pub(crate) fn load_from_table(&self) -> Result<Vec<WorkloadOidcIssuerConfig>> {
-        let Some(table_id) = self.client.ensure_or_resolve(&self.spec)? else {
-            return Ok(Vec::new());
-        };
-        let items = self.query_raw_items(table_id)?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(AttributeValue::S(raw)) = item.get("payload") else {
-                return Err(Error::corruption(
-                    "missing string payload in _gamja.idp.oidc item",
-                ));
-            };
-            let cfg: WorkloadOidcIssuerConfig = serde_json::from_str(raw)
-                .map_err(|_| Error::corruption("corrupt JSON payload in _gamja.idp.oidc item"))?;
-            out.push(cfg);
+        let revision = self.current()?;
+        if revision.as_ref().is_some_and(|r| r.pending) {
+            return Err(changed());
         }
-        Ok(out)
+        Ok(self
+            .load(self.client.ensure_table(&self.spec)?, revision)?
+            .issuers)
     }
 
+    fn load(&self, table_id: TableId, revision: Option<Revision>) -> Result<Snapshot> {
+        let mut issuers = Vec::new();
+        let mut cursor = None;
+        for _ in 0..=MAX_WORKLOAD_OIDC_ISSUERS {
+            let page = self.client.tables().query(&QueryReq {
+                table_id,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression: "pk = :pk".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":pk".into(),
+                        AttributeValue::S(PK_WORKLOAD_OIDC.into()),
+                    )]),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit: MAX_WORKLOAD_OIDC_ISSUERS,
+                exclusive_start_key: cursor,
+            })?;
+            for row in page.items {
+                let Some(AttributeValue::S(sk)) = row.get("sk") else {
+                    return Err(Error::corruption("missing OIDC sort key"));
+                };
+                let cfg = serde_json::from_str(payload(&row)?)
+                    .map_err(|_| Error::corruption("invalid workload issuer"))?;
+                if issuers.len() >= MAX_WORKLOAD_OIDC_ISSUERS
+                    || *sk != issuer_key(issuers.len(), &cfg)
+                {
+                    return Err(Error::corruption("invalid workload issuer order or count"));
+                }
+                issuers.push(cfg);
+            }
+            cursor = page.last_evaluated_key;
+            if cursor.is_none() {
+                if self.revision(table_id)? != revision {
+                    return Err(changed());
+                }
+                return Ok(Snapshot {
+                    revision,
+                    issuers: validate_workload_issuer_list(&issuers, self.allow_http)?,
+                });
+            }
+        }
+        Err(Error::corruption("OIDC pagination did not terminate"))
+    }
+
+    /// Bootstrap only an unversioned, empty registry. An explicit empty
+    /// replacement retains its revision and can never be seeded again.
     pub(crate) fn replace_all(
         &self,
         issuers: &[WorkloadOidcIssuerConfig],
-        allow_http: bool,
-    ) -> Result<Vec<WorkloadOidcIssuerConfig>> {
-        let normalized = validate_workload_issuer_list(issuers, allow_http)?;
+        bootstrap: bool,
+    ) -> Result<Option<Snapshot>> {
+        let normalized = validate_workload_issuer_list(issuers, self.allow_http)?;
         let table_id = self.client.ensure_table(&self.spec)?;
-        let existing_items = self.query_raw_items(table_id)?;
-        let mut existing_sks = HashSet::with_capacity(existing_items.len());
-        for item in existing_items {
-            if let Some(AttributeValue::S(sk)) = item.get("sk") {
-                existing_sks.insert(sk.clone());
-            }
+        let observed = self.revision(table_id)?;
+        if bootstrap && observed.is_some() {
+            return Ok(None);
         }
-
-        let mut desired_sks = HashSet::with_capacity(normalized.len());
-        for (idx, cfg) in normalized.iter().enumerate() {
-            let sk = format!("{idx:02}#{}", cfg.name.to_lowercase());
-            desired_sks.insert(sk.clone());
-            let json = serde_json::to_string(cfg).map_err(Error::backend)?;
-            let item = BTreeMap::from([
-                (
-                    "pk".to_owned(),
-                    AttributeValue::S(PK_WORKLOAD_OIDC.to_owned()),
-                ),
-                ("sk".to_owned(), AttributeValue::S(sk)),
-                ("payload".to_owned(), AttributeValue::S(json)),
-            ]);
-            let req = PutItemReq {
+        if observed.as_ref().is_some_and(|r| r.pending) {
+            return Err(changed());
+        }
+        let old = self.load(table_id, observed)?;
+        if bootstrap && !old.issuers.is_empty() {
+            return Ok(None);
+        }
+        let mut obsolete: BTreeMap<_, _> = old
+            .issuers
+            .iter()
+            .enumerate()
+            .map(|(i, cfg)| (issuer_key(i, cfg), cfg))
+            .collect();
+        let mut actions = Vec::new();
+        for (i, cfg) in normalized.iter().enumerate() {
+            let sk = issuer_key(i, cfg);
+            if obsolete.remove(&sk) == Some(cfg) {
+                continue;
+            }
+            actions.push(TransactWriteAction::Put {
                 table_id,
-                item,
+                item: item(
+                    PK_WORKLOAD_OIDC,
+                    sk,
+                    serde_json::to_string(cfg).map_err(Error::backend)?,
+                ),
                 condition: None,
-                return_values: ReturnValues::None,
-            };
-            req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-            self.client.tables().put_item(&req)?;
+            });
         }
-
-        for old_sk in existing_sks {
-            if !desired_sks.contains(&old_sk) {
-                self.client.tables().delete_item(&DeleteItemReq {
-                    table_id,
-                    key: TableKey {
-                        pk: KeyScalar::String(PK_WORKLOAD_OIDC.to_owned()),
-                        sk: Some(KeyScalar::String(old_sk)),
-                    },
-                    condition: None,
-                    return_values: ReturnValues::None,
-                })?;
+        for sk in obsolete.keys() {
+            actions.push(TransactWriteAction::Delete {
+                table_id,
+                key: key(PK_WORKLOAD_OIDC, sk),
+                condition: None,
+            });
+        }
+        let next = Revision {
+            id: crate::random(24)?,
+            pending: true,
+        };
+        match self.commit(table_id, old.revision.as_ref(), &next, actions) {
+            // Another bootstrap or administrator established the first revision.
+            Err(Error::Conflict(_)) if bootstrap && self.revision(table_id)?.is_some() => {
+                return Ok(None);
             }
+            result => result?,
         }
-
-        self.cache.store(Some(Arc::new(normalized.clone())));
-        Ok(normalized)
+        Ok(Some(Snapshot {
+            revision: Some(next),
+            issuers: normalized,
+        }))
     }
 
-    pub(crate) fn seed_if_empty(
+    pub(crate) fn acknowledge(&self, pending: &Revision) -> Result<()> {
+        let ready = Revision {
+            id: pending.id.clone(),
+            pending: false,
+        };
+        self.commit(
+            self.client.ensure_table(&self.spec)?,
+            Some(pending),
+            &ready,
+            Vec::new(),
+        )
+    }
+
+    fn commit(
         &self,
-        issuers: &[WorkloadOidcIssuerConfig],
-        allow_http: bool,
+        table_id: TableId,
+        previous: Option<&Revision>,
+        next: &Revision,
+        mut items: Vec<TransactWriteAction>,
     ) -> Result<()> {
-        if issuers.is_empty() {
-            return Ok(());
-        }
-        let existing = self.load_from_table()?;
-        if existing.is_empty() {
-            let _ = self.replace_all(issuers, allow_http)?;
-        } else {
-            self.cache.store(Some(Arc::new(existing)));
-        }
-        Ok(())
-    }
-
-    fn query_raw_items(
-        &self,
-        table_id: contracts::table::TableId,
-    ) -> Result<Vec<contracts::table::Item>> {
-        let resp = self.client.tables().query(&QueryReq {
-            table_id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "pk = :pk".to_owned(),
+        let condition = match previous {
+            None => ConditionExpr {
+                expression: "attribute_not_exists(pk)".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::new(),
+            },
+            Some(old) => ConditionExpr {
+                expression: "payload = :old".into(),
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: BTreeMap::from([(
-                    ":pk".to_owned(),
-                    AttributeValue::S(PK_WORKLOAD_OIDC.to_owned()),
+                    ":old".into(),
+                    AttributeValue::S(serde_json::to_string(old).map_err(Error::backend)?),
                 )]),
             },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: (MAX_WORKLOAD_OIDC_ISSUERS * 2).max(32),
-            exclusive_start_key: None,
-        })?;
-        Ok(resp.items)
+        };
+        items.push(TransactWriteAction::Put {
+            table_id,
+            item: item(
+                CONTROL,
+                CONTROL.into(),
+                serde_json::to_string(next).map_err(Error::backend)?,
+            ),
+            condition: Some(condition),
+        });
+        let request = TransactWriteReq {
+            client_request_token: None,
+            items,
+        };
+        request.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+        match self.client.tables().transact_write(&request) {
+            Ok(_) => (),
+            Err(err @ (Error::OutcomeUnknown(_) | Error::Conflict(_))) => {
+                let observed = self
+                    .revision(table_id)
+                    .map_err(|_| Error::OutcomeUnknown("cannot confirm OIDC commit".into()))?;
+                if !observed.is_some_and(|r| r.id == next.id && (next.pending || !r.pending)) {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        self.invalidate();
+        Ok(())
+    }
+}
+
+impl crate::Authority {
+    /// Only writable authorities discharge pending invalidations. An interrupted
+    /// epoch bump can be repeated safely before the conditional acknowledgement.
+    pub(crate) async fn recover_workload_registry(&self) -> Result<()> {
+        let store = Arc::clone(&self.idp_oidc);
+        let revision = self
+            .run_state_blocking("OIDC revision read failed", move || {
+                // A gateway may start before the workload registry exists.
+                match store.client.ensure_or_resolve(&store.spec)? {
+                    Some(id) => store.revision(id),
+                    None => Ok(None),
+                }
+            })
+            .await?;
+        let Some(pending) = revision.filter(|r| r.pending) else {
+            return Ok(());
+        };
+        let mut generation = self.jwks_revision.write().await;
+        self.oidc_client.clear_caches().await;
+        self.bump_revocation_epoch_async().await?;
+        let store = Arc::clone(&self.idp_oidc);
+        *generation = Some(pending.id.clone());
+        self.run_state_blocking("OIDC acknowledgement failed", move || {
+            store.acknowledge(&pending)
+        })
+        .await
     }
 }
 

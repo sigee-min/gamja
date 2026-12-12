@@ -71,6 +71,7 @@ pub struct Authority {
     pub(crate) argon: Arc<Semaphore>,
     pub(crate) attempts: [CachePadded<Mutex<cache::Attempts>>; ATTEMPT_SHARDS],
     pub(crate) oidc_client: oidc::Client,
+    pub(crate) jwks_revision: tokio::sync::RwLock<Option<String>>,
     pub(crate) http_slots: Arc<Semaphore>,
     pub(crate) state_slots: Arc<Semaphore>,
     pub(crate) file_slots: Arc<Semaphore>,
@@ -94,6 +95,7 @@ impl Authority {
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
         sts::migrate_persisted_sts_roles(records.clone()).await?;
         let auth = Self::assemble(tables, config, records, master, policy_gen).await?;
+        auth.recover_workload_registry().await?;
         let idp_dir = Arc::clone(&auth.idp_directory);
         auth.run_state_blocking("SCIM lookup index backfill worker failed", move || {
             idp_dir.ensure_scim_lookup_index_ready_if_present()
@@ -109,7 +111,10 @@ impl Authority {
         master: [u8; 32],
         policy_gen: u64,
     ) -> Result<Arc<Self>> {
-        let idp_oidc = Arc::new(oidc::IdpOidcStore::new(tables.clone()));
+        let idp_oidc = Arc::new(oidc::IdpOidcStore::new(
+            tables.clone(),
+            config.network.allow_insecure_loopback,
+        ));
         let idp_directory = Arc::new(scim::IdpDirectoryStore::new(tables.clone()));
         let password = config.providers.bootstrap_admin_password.take();
         let seed_workload_oidc = std::mem::take(&mut config.providers.seed_workload_oidc_issuers);
@@ -158,8 +163,15 @@ impl Authority {
                     return true;
                 }
                 let ext = issuer_ext.load();
-                let workload_issuers = issuer_idp_oidc.cached_or_load().unwrap_or_default();
-                if ext.oidc.is_none() && workload_issuers.is_empty() && ext.saml.is_none() {
+                let Ok(registry) = issuer_idp_oidc.cached_or_load() else {
+                    return false;
+                };
+                let workload_issuers = &registry.issuers;
+                if registry.revision.is_none()
+                    && ext.oidc.is_none()
+                    && workload_issuers.is_empty()
+                    && ext.saml.is_none()
+                {
                     return true;
                 }
                 let matches_oidc = ext
@@ -199,6 +211,7 @@ impl Authority {
                 )))
             }),
             oidc_client,
+            jwks_revision: Default::default(),
             http_slots: Arc::new(Semaphore::new(HTTP_SLOTS as usize)),
             state_slots: Arc::new(Semaphore::new(STATE_SLOTS as usize)),
             catalog_slots: Arc::new(Semaphore::new(CATALOG_SLOTS as usize)),
@@ -221,9 +234,9 @@ impl Authority {
         this.hydrate_boot_revocation_state().await?;
         if !seed_workload_oidc.is_empty() {
             let store = Arc::clone(&this.idp_oidc);
-            let allow_http = this.config.network.allow_insecure_loopback;
+
             this.run_state_blocking("idp oidc seed worker failed", move || {
-                store.seed_if_empty(&seed_workload_oidc, allow_http)
+                store.replace_all(&seed_workload_oidc, true)
             })
             .await?;
         }
@@ -471,15 +484,16 @@ impl Authority {
     ) -> Result<Vec<contracts::ops::WorkloadOidcIssuerConfig>> {
         let _permit = self.enter()?;
         let store = Arc::clone(&self.idp_oidc);
-        let allow_http = self.config.network.allow_insecure_loopback;
+        self.recover_workload_registry().await?;
         let saved = self
             .run_state_blocking("idp oidc replace worker failed", move || {
-                store.replace_all(&issuers, allow_http)
+                store
+                    .replace_all(&issuers, false)?
+                    .ok_or_else(|| Error::corruption("missing OIDC commit"))
             })
             .await?;
-        self.oidc_client.clear_caches().await;
-        self.bump_revocation_epoch_async().await?;
-        Ok(saved)
+        self.recover_workload_registry().await?;
+        Ok(saved.issuers)
     }
 
     /// Return the last security sync timestamp (epoch milliseconds) observed by this authority.
@@ -681,7 +695,9 @@ mod tests {
     struct GatedMemTable {
         inner: contracts::test_support::MemTable,
         query_gate: Mutex<Option<BlockingGate>>,
-        put_gate: Mutex<Option<BlockingGate>>,
+        commit_gate: Mutex<Option<BlockingGate>>,
+        lose_reply: AtomicBool,
+        single_page_item: AtomicBool,
     }
 
     impl GatedMemTable {
@@ -713,13 +729,13 @@ mod tests {
             Self::arm_gate(&self.query_gate)
         }
 
-        fn arm_put(
+        fn arm_commit(
             &self,
         ) -> (
             tokio::sync::oneshot::Receiver<()>,
             std::sync::mpsc::Sender<Result<()>>,
         ) {
-            Self::arm_gate(&self.put_gate)
+            Self::arm_gate(&self.commit_gate)
         }
 
         fn wait_gate(slot: &Mutex<Option<BlockingGate>>) -> Result<()> {
@@ -741,7 +757,6 @@ mod tests {
             &self,
             req: &contracts::table::PutItemReq,
         ) -> Result<contracts::table::PutItemResp> {
-            Self::wait_gate(&self.put_gate)?;
             self.inner.put_item(req)
         }
         fn get_item(
@@ -763,8 +778,13 @@ mod tests {
             self.inner.delete_item(req)
         }
         fn query(&self, req: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
+            let mut req = req.clone();
+            if self.single_page_item.load(Ordering::Acquire) {
+                req.limit = 1;
+            }
+            let result = self.inner.query(&req);
             Self::wait_gate(&self.query_gate)?;
-            self.inner.query(req)
+            result
         }
         fn batch_get(
             &self,
@@ -782,7 +802,12 @@ mod tests {
             &self,
             req: &contracts::table::TransactWriteReq,
         ) -> Result<contracts::table::TransactWriteResp> {
-            self.inner.transact_write(req)
+            Self::wait_gate(&self.commit_gate)?;
+            let reply = self.inner.transact_write(req)?;
+            if self.lose_reply.swap(false, Ordering::AcqRel) {
+                return Err(Error::OutcomeUnknown("lost transaction response".into()));
+            }
+            Ok(reply)
         }
         fn prepare_transact_item(
             &self,
@@ -855,6 +880,167 @@ mod tests {
         }
     }
 
+    fn custom_issuers(count: usize) -> Vec<contracts::ops::WorkloadOidcIssuerConfig> {
+        (0..count)
+            .map(|n| contracts::ops::WorkloadOidcIssuerConfig {
+                name: format!("orchard-{n}"),
+                issuer_url: format!("https://orchard-{n}.example.org"),
+                ..sample_workload_issuer()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unversioned_registry_is_adopted_without_reseeding_or_retaining_old_rows() -> Result<()>
+    {
+        use contracts::table::{
+            AttributeValue, PutItemReq, ReturnValues, platform_specs::idp_oidc_spec,
+        };
+        let table = Arc::new(GatedMemTable::default());
+        let client = table.into_client();
+        let id = client.ensure_table(&idp_oidc_spec())?;
+        let original = sample_workload_issuer();
+        client.tables().put_item(&PutItemReq {
+            table_id: id,
+            item: [
+                (
+                    "pk".into(),
+                    AttributeValue::S(oidc::idp_store::PK_WORKLOAD_OIDC.into()),
+                ),
+                (
+                    "sk".into(),
+                    AttributeValue::S(format!("00#{}", original.name)),
+                ),
+                (
+                    "payload".into(),
+                    AttributeValue::S(serde_json::to_string(&original).unwrap()),
+                ),
+            ]
+            .into(),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        let mut config = crate::test_support::loopback_cfg();
+        config.providers.seed_workload_oidc_issuers = custom_issuers(1);
+        let auth = Authority::new(client, config).await?;
+        assert_eq!(auth.list_workload_oidc_issuers().await?, vec![original]);
+        let next = custom_issuers(3);
+        auth.replace_workload_oidc_issuers(next.clone()).await?;
+        let reopened =
+            Authority::new(table.into_client(), crate::test_support::loopback_cfg()).await?;
+        assert_eq!(reopened.list_workload_oidc_issuers().await?, next);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_oidc_commit_resolves_only_its_own_revision_across_reopen() -> Result<()> {
+        let table = Arc::new(GatedMemTable::default());
+        let open = || Authority::new(table.into_client(), crate::test_support::loopback_cfg());
+        let auth = open().await?;
+        let old = custom_issuers(2);
+        auth.replace_workload_oidc_issuers(old.clone()).await?;
+        let epoch = auth.local_revocation_epoch();
+        let (entered, release) = table.arm_commit();
+        let writer = tokio::spawn({
+            let auth = auth.clone();
+            async move {
+                auth.replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        release
+            .send(Err(Error::OutcomeUnknown("before apply".into())))
+            .unwrap();
+        assert!(matches!(
+            writer.await.unwrap(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(auth.local_revocation_epoch(), epoch);
+        assert_eq!(open().await?.list_workload_oidc_issuers().await?, old);
+        table.lose_reply.store(true, Ordering::Release);
+        let next = vec![sample_workload_issuer()];
+        assert_eq!(
+            auth.replace_workload_oidc_issuers(next.clone()).await?,
+            next
+        );
+        assert!(auth.local_revocation_epoch() > epoch);
+        assert_eq!(open().await?.list_workload_oidc_issuers().await?, next);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_oidc_invalidation_fences_readers_and_empty_registry_survives_seed()
+    -> Result<()> {
+        let table = Arc::new(GatedMemTable::default());
+        let config = || {
+            let mut cfg = crate::test_support::loopback_cfg();
+            cfg.providers.seed_workload_oidc_issuers = custom_issuers(2);
+            cfg
+        };
+        let auth = Authority::new(table.into_client(), config()).await?;
+        let peer =
+            Authority::open_readonly(table.into_client(), crate::test_support::loopback_cfg())
+                .await?;
+        let epoch = auth.local_revocation_epoch();
+        assert_eq!(peer.idp_oidc.cached_or_load()?.issuers, custom_issuers(2));
+        // Crash after the durable transaction, before clearing JWKS or bumping the epoch.
+        auth.idp_oidc.replace_all(&[], false)?;
+        drop(auth);
+        assert!(peer.idp_oidc.cached_or_load().is_err());
+        assert!(peer.list_workload_oidc_issuers().await.is_err());
+        let reopened = Authority::new(table.into_client(), config()).await?;
+        assert!(reopened.local_revocation_epoch() > epoch);
+        assert!(peer.idp_oidc.cached_or_load()?.issuers.is_empty());
+        let again = Authority::new(table.into_client(), config()).await?;
+        assert_eq!(
+            again.local_revocation_epoch(),
+            reopened.local_revocation_epoch()
+        );
+        assert!(again.list_workload_oidc_issuers().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_oidc_writer_rolls_back_entire_diff_and_late_page_cannot_publish() -> Result<()> {
+        let table = Arc::new(GatedMemTable::default());
+        let auth = Authority::new(table.into_client(), crate::test_support::loopback_cfg()).await?;
+        let peer = Authority::new(table.into_client(), crate::test_support::loopback_cfg()).await?;
+        let (entered, release) = table.arm_commit();
+        let stale = tokio::spawn({
+            let auth = auth.clone();
+            async move {
+                auth.replace_workload_oidc_issuers(vec![sample_workload_issuer()])
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        let max = contracts::ops::MAX_WORKLOAD_OIDC_ISSUERS;
+        assert!(
+            peer.replace_workload_oidc_issuers(custom_issuers(max + 1))
+                .await
+                .is_err()
+        );
+        let full = custom_issuers(max);
+        peer.replace_workload_oidc_issuers(full.clone()).await?;
+        release.send(Ok(())).unwrap();
+        assert!(matches!(stale.await.unwrap(), Err(Error::Conflict(_))));
+        table.single_page_item.store(true, Ordering::Release);
+        assert_eq!(auth.list_workload_oidc_issuers().await?, full);
+        let (entered, release) = table.arm_query();
+        let loader = tokio::task::spawn_blocking({
+            let store = auth.idp_oidc.clone();
+            move || store.cached_or_load()
+        });
+        entered.await.unwrap();
+        peer.replace_workload_oidc_issuers(Vec::new()).await?;
+        assert!(auth.idp_oidc.cached_or_load()?.issuers.is_empty());
+        release.send(Ok(())).unwrap();
+        assert!(loader.await.unwrap().is_err());
+        assert!(auth.idp_oidc.cached_or_load()?.issuers.is_empty());
+        Ok(())
+    }
+
     fn sample_external_identity() -> crate::identity::Identity {
         crate::identity::Identity {
             provider: crate::identity::IdentityProvider::Oidc,
@@ -906,7 +1092,7 @@ mod tests {
         assert_all_permits_reclaimed(&auth);
 
         // Error path for replace.
-        let (entered, release) = table.arm_put();
+        let (entered, release) = table.arm_commit();
         let replace_fut = tokio::spawn({
             let auth = Arc::clone(&auth);
             async move {
@@ -1033,7 +1219,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (entered, release) = table.arm_put();
+        let (entered, release) = table.arm_commit();
         let task = tokio::spawn({
             let auth = Arc::clone(&auth);
             async move {
