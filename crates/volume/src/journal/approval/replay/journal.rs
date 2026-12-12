@@ -1,7 +1,7 @@
 //! Recovery, checkpointing, fencing, and status queries for [`ApprovalJournal`].
 
 use super::{
-    ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus,
+    ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus, ProjectionOrigin,
     log::{durable_streams, log_end},
     merge::{
         APPROVAL_CHECKPOINT_KEY_BYTES, Replay, checkpoint_key, decode_checkpoint_cursor, merge,
@@ -133,6 +133,7 @@ impl ApprovalJournal {
         let projected = checkpoint_order.max(last_replayed);
         Ok(Self {
             lanes,
+            origins: parking_lot::Mutex::new([[None; SLOTS as usize]; 2]),
             active: AtomicU8::new(0),
             order: AtomicU64::new(last_order),
             term: AtomicU64::new(last_term),
@@ -239,19 +240,33 @@ impl ApprovalJournal {
                 let mut tx = writer
                     .take()
                     .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
-                if !(tx.write_cost() + retire_cost + CHECKPOINT_TAIL_COST).fits(limit) {
+                let mut origin = ProjectionOrigin::from_decision(&decision)?;
+                if decision.is_barrier() {
+                    origin = None;
+                }
+                if let Some(mark) = origin
+                    && !mark.needs_checkpoint(&mut tx)?
+                {
+                    origin = None;
+                }
+                let reserved = retire_cost
+                    + origin.map_or_else(WriteCost::default, |_| ProjectionOrigin::COST);
+                if !(tx.write_cost() + reserved + CHECKPOINT_TAIL_COST).fits(limit) {
                     writer = Some(tx);
                     return Ok(false);
                 }
                 let (mut tx, applied) = if decision.is_barrier() {
                     (tx, true)
                 } else {
-                    tx.set_reserved_write_cost(retire_cost);
+                    tx.set_reserved_write_cost(reserved);
                     let (mut tx, applied) = apply(&context, tx, payload, record, decision)?;
                     tx.set_reserved_write_cost(WriteCost::default());
                     (tx, applied)
                 };
                 if applied {
+                    if let Some(mark) = origin {
+                        tx.put(&mark.key(), mark.value())?;
+                    }
                     for _ in 0..retire_count {
                         let head = pending_heads[lane].pop_front().ok_or_else(|| {
                             Error::Corruption("missing planned batch-head override".into())
@@ -308,6 +323,14 @@ impl ApprovalJournal {
                 format!("approval checkpoint committed but projection retirement failed: {error}")
                     .into(),
             ));
+        }
+        {
+            let mut index = self.origins.lock();
+            for (lane, (start, end)) in starts.iter().zip(ends).enumerate() {
+                for seq in start.sequence..end.sequence {
+                    index[lane][((seq + 1) % SLOTS) as usize] = None;
+                }
+            }
         }
         for (shard, end) in self.lanes.iter().zip(ends) {
             match shard.state() {

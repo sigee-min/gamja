@@ -108,6 +108,13 @@ fn over_budget_frame() -> (Bytes, Vec<Vec<u8>>) {
 
 fn assert_replica_contents(runtime: &Runtime, rejected_keys: &[Vec<u8>]) -> Result<()> {
     let snapshot = runtime.pool().raw_store().snapshot()?;
+    assert_eq!(
+        snapshot
+            .scan_prefix(b"\x82tbl/budget-", None, 3)?
+            .entries
+            .len(),
+        2
+    );
     for key in [LEFT, RIGHT] {
         assert_eq!(snapshot.get(key)?.as_deref(), Some(b"ok".as_slice()));
     }
@@ -239,7 +246,17 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
     let reopened = RoutedCluster::open(dir)?;
     let mut additional_applications = [0; 3];
     for (index, (root, writer)) in reopened.roots.iter().zip(&reopened.writers).enumerate() {
+        let observed = Arc::new(AtomicU64::new(0));
+        let calls = observed.clone();
+        writer.install_table_kv_project_observer(
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }),
+            || {},
+        );
+        reopened.routers[index].project_secondary_tails()?;
         root.project_through(committed_order)?;
+        assert_eq!(observed.load(Ordering::Relaxed), 0);
         assert_replica_contents(writer, &rejected_keys)?;
         additional_applications[index] = writer.last_order() - before_replay[index];
     }
@@ -251,9 +268,8 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
     let dir = tempfile::tempdir()?;
     let control = routed_replay(&dir.path().join("control"), false)?;
     let rejected = routed_replay(&dir.path().join("rejected"), true)?;
-    // The control has only the admitted entries. Their append/project path
-    // is unchanged from main, including pre-checkpoint routed replay (#1628).
-    assert_eq!(rejected, control);
+    assert_eq!(control, [0; 3]);
+    assert_eq!(rejected, [0; 3]);
     Ok(())
 }
 
@@ -354,5 +370,112 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
     assert!(replicas[0].pool().raw_store().get(LEFT)?.is_none());
     coord.shutdown();
     drop(followers);
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual routed TKV1 projection throughput comparison"]
+fn routed_tkv1_throughput() -> Result<()> {
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        let primary = &cluster.writers[0];
+        let frame = encode(&[TableKvOp::Put(LEFT, b"ok")]);
+        let start = std::time::Instant::now();
+        for _ in 0..48 {
+            let job = submit(primary, 1, frame.clone())?;
+            assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+            job.blocking_wait()?;
+        }
+        for follower in &followers {
+            follower
+                .replicated_log()
+                .commit_through(coord.committed_order())?;
+        }
+        samples.push(start.elapsed().as_micros());
+        coord.shutdown();
+    }
+    samples.sort_unstable();
+    eprintln!("48 routed approvals (us): {samples:?}");
+    Ok(())
+}
+
+#[test]
+fn routed_origin_survives_guard_failure_checkpoint_and_truncation() -> Result<()> {
+    use crate::approval::RoutedShardEntry;
+
+    let dir = tempfile::tempdir()?;
+    let deliver = |writer: &Runtime, lane: u8, sequence, term, ops: &[TableKvOp<'_>]| {
+        let store = writer.pool().raw_store();
+        let batch = ValidatedTableKvBatch::new(&store, encode(ops))?;
+        let (mut stage, _context) = prepare_batch(&store, 1, batch, Arc::new(OnceLock::new()))?;
+        let (epoch, header, payload) = stage.batch_parts();
+        writer.apply_routed_entry(RoutedShardEntry {
+            epoch,
+            term,
+            origin_incarnation: [lane; 16],
+            origin_sequence: sequence,
+            mutation: &header[Decision::HEADER_BYTES..],
+            payload,
+        })
+    };
+    let rejected = [
+        TableKvOp::AssertEq(LEFT, b"ready"),
+        TableKvOp::Put(RIGHT, b"wrong"),
+    ];
+    let put = [TableKvOp::Put(LEFT, b"ready")];
+    let ddl = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/schema";
+    let committed = {
+        let cluster = RoutedCluster::open(dir.path())?;
+        let writer = &cluster.writers[0];
+        let start = writer.last_order();
+        deliver(writer, 1, 5, 1, &rejected)?;
+        deliver(writer, 2, 5, 1, &put)?;
+        deliver(writer, 1, 5, 1, &rejected)?;
+        deliver(writer, 1, 4, 1, &rejected)?;
+        assert_eq!(writer.last_order(), start + 2);
+        assert!(writer.pool().raw_store().get(RIGHT)?.is_none());
+        start + 2
+    };
+    {
+        let cluster = RoutedCluster::open(dir.path())?;
+        let writer = &cluster.writers[0];
+        cluster.routers[0].project_secondary_tails()?;
+        assert!(writer.pool().raw_store().get(RIGHT)?.is_none());
+        assert_eq!(
+            writer.pool().raw_store().get(LEFT)?.as_deref(),
+            Some(b"ready".as_slice())
+        );
+        deliver(writer, 1, 6, 1, &[TableKvOp::Put(ddl, b"new")])?;
+        assert_eq!(writer.checkpoint(1)?, 1);
+        deliver(writer, 1, 5, 1, &rejected)?;
+        assert_eq!(writer.checkpoint(8)?, 2);
+        let end = writer.last_order();
+        assert_eq!(end, committed + 1);
+        writer.append_leadership_barrier(2)?;
+        writer.truncate_replicated_after(end)?;
+        assert_eq!(writer.last_order(), end);
+    }
+    let cluster = RoutedCluster::open(dir.path())?;
+    let writer = &cluster.writers[0];
+    assert_eq!(writer.projected_order(), committed + 1);
+    deliver(writer, 1, 6, 1, &rejected)?;
+    deliver(writer, 2, 5, 1, &rejected)?;
+    assert_eq!(writer.last_order(), committed + 1);
+    assert_eq!(writer.checkpoint(8)?, 0);
+    assert!(writer.pool().raw_store().get(RIGHT)?.is_none());
+    assert_eq!(
+        writer.pool().raw_store().get(ddl)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    deliver(writer, 1, 7, 2, &[TableKvOp::Put(RIGHT, b"ok")])?;
+    deliver(writer, 1, 6, 1, &rejected)?;
+    assert_eq!(writer.last_order(), committed + 2);
+    assert_eq!(
+        writer.pool().raw_store().get(RIGHT)?.as_deref(),
+        Some(b"ok".as_slice())
+    );
     Ok(())
 }

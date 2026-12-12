@@ -1,0 +1,120 @@
+//! A lane incarnation names one origin stream. Authority terms order successive
+//! leadership epochs, including a sequence reused after suffix truncation.
+//! A visible proof holds the origin alongside its effects until checkpoint.
+//! The fixed ring below only indexes those proofs. Replaying the committed
+//! secondary tail reconstructs it before GJS1 redelivery. Eager projections
+//! (TKV1) also write the same cursor in their own atomic Store commit, so a
+//! crash before visibility cannot repeat a conditional or unconditional edit.
+//! Checkpoint advances the cursor with deferred effects before retiring proofs.
+//! Neither retirement nor truncation of invisible entries can lower the cursor.
+
+use super::{ApprovalJournal, Decision};
+use crate::{Error, Result, Store, Transaction, budget::WriteCost, journal::SLOTS};
+
+const PREFIX: &[u8] = b"\x80volume/approval-origin/";
+const KEY_LEN: usize = PREFIX.len() + 16;
+
+#[derive(Clone, Copy)]
+pub struct ProjectionOrigin {
+    lane: [u8; 16],
+    position: [u8; 16],
+}
+
+impl ProjectionOrigin {
+    pub fn new(lane: [u8; 16], sequence: u64, term: u64) -> Result<Self> {
+        if lane == [0; 16] || sequence == 0 || term == 0 {
+            return Err(Error::corruption("invalid approval origin"));
+        }
+        let mut position = [0; 16];
+        position[..8].copy_from_slice(&term.to_be_bytes());
+        position[8..].copy_from_slice(&sequence.to_be_bytes());
+        Ok(Self { lane, position })
+    }
+
+    pub fn from_decision(decision: &Decision<'_>) -> Result<Option<Self>> {
+        decision
+            .origin
+            .map(|(lane, sequence)| Self::new(lane, sequence, decision.term))
+            .transpose()
+    }
+
+    pub(crate) fn is_cursor(op: &crate::KvOp<'_>) -> bool {
+        matches!(op, crate::KvOp::Put(key, value) if key.starts_with(PREFIX) && key.len() == KEY_LEN && value.len() == 16)
+    }
+
+    pub fn max_pages() -> usize {
+        crate::tree::max_appended_pages([(KEY_LEN, Some(16))])
+    }
+
+    pub fn key(&self) -> [u8; KEY_LEN] {
+        let mut key = [0; KEY_LEN];
+        key[..PREFIX.len()].copy_from_slice(PREFIX);
+        key[PREFIX.len()..].copy_from_slice(&self.lane);
+        key
+    }
+
+    pub fn value(&self) -> &[u8; 16] {
+        &self.position
+    }
+
+    fn covered(&self, value: &[u8]) -> Result<bool> {
+        let cursor: [u8; 16] = model::binary::read_bytes(value)?;
+        if value.len() != 16 || cursor[..8] == [0; 8] || cursor[8..] == [0; 8] {
+            return Err(Error::corruption("invalid approval origin cursor"));
+        }
+        Ok(cursor >= self.position)
+    }
+
+    pub fn persisted(&self, store: &Store) -> Result<bool> {
+        Ok(store
+            .snapshot()?
+            .get_with(&self.key(), |v| self.covered(v))?
+            .unwrap_or(false))
+    }
+
+    pub(super) fn needs_checkpoint(&self, tx: &mut Transaction<'_>) -> Result<bool> {
+        Ok(!tx
+            .get(&self.key())?
+            .as_deref()
+            .map(|v| self.covered(v))
+            .transpose()?
+            .unwrap_or(false))
+    }
+
+    pub(super) const COST: WriteCost = WriteCost {
+        operations: 1,
+        bytes: KEY_LEN + 16,
+    };
+}
+
+pub(super) type ProofIndex = [[Option<ProjectionOrigin>; SLOTS as usize]; 2];
+
+impl ApprovalJournal {
+    pub(super) fn index_origin(
+        &self,
+        lane: usize,
+        sequence: u64,
+        origin: Option<ProjectionOrigin>,
+    ) {
+        self.origins.lock()[lane][(sequence % SLOTS) as usize] = origin;
+    }
+
+    pub(in crate::journal::approval) fn has_origin(
+        &self,
+        origin: ProjectionOrigin,
+    ) -> Result<bool> {
+        // Check the proof first. Retirement clears it only after publishing
+        // the Store cursor, so racing a checkpoint cannot miss both.
+        if self
+            .origins
+            .lock()
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|held| held.lane == origin.lane && held.position >= origin.position)
+        {
+            return Ok(true);
+        }
+        origin.persisted(self.store())
+    }
+}

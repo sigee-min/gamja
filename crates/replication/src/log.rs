@@ -61,13 +61,6 @@ pub trait ApprovalApplyPort: Send + Sync {
     /// Project every held entry through `order` (the caller asserts it is committed).
     fn project_through(&self, order: u64) -> Result<u64>;
 
-    /// Project every held entry through `order`, skipping `GJS1` shard-routed fan-out for
-    /// entries with `entry.order >= skip_routed_from` (used on Primary right after a
-    /// secondary shard already projected its own committed batch locally).
-    fn project_through_skipping_routed(&self, order: u64, _skip_routed_from: u64) -> Result<u64> {
-        self.project_through(order)
-    }
-
     /// Remove the uncommitted suffix after `order`; refuses to cross the projected order.
     fn truncate_after(&self, order: u64) -> Result<()>;
 
@@ -273,16 +266,6 @@ impl ReplicatedLog {
             });
         }
         Ok(entries)
-    }
-
-    /// Advance projection through `order` on the authoritative Raft journal after a secondary
-    /// shard has already committed and projected its own `GJS1` orders starting at `skip_routed_from`.
-    pub fn mark_routed_projected(&self, order: u64, skip_routed_from: u64) -> Result<u64> {
-        let _commit = self.commit.lock();
-        let journal = self.journal()?;
-        let projected = journal.project_through_skipping_routed(order, skip_routed_from)?;
-        journal.notify_checkpoint_if_needed();
-        Ok(projected)
     }
 
     /// Remove the uncommitted suffix after `order`. Committed entries are never removed.

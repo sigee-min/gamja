@@ -493,6 +493,11 @@ impl Lane<'_> {
                 )
             })?;
         }
+        for record in &published {
+            let origin = super::ProjectionOrigin::from_decision(&Decision::decode(record)?)?;
+            self.journal
+                .index_origin(self.index, record.sequence(), origin);
+        }
         let last_seq = published
             .last()
             .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
