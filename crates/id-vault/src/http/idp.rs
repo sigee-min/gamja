@@ -1,5 +1,6 @@
 //! OIDC 1.0 / OAuth 2.1, Directory, Mail Settings, Email Verification, and Simulator HTTP routes.
 
+mod created_user;
 use super::{
     IdpAuthzReq, bearer_or_vault_token, idp_oauth, json_error_response, json_resp,
     parse_form_urlencoded, parse_json, req_str, require_admin_or_sigv4,
@@ -110,7 +111,7 @@ pub async fn handle_idp_route(
                         None => None,
                     };
                     match svc.dir.create_user_with_hash(&req, hash) {
-                        Ok(u) => json_resp(StatusCode::OK, &u),
+                        Ok(u) => json_resp(StatusCode::OK, &created_user::public_view(&u)),
                         Err(e) => json_error_response(&e),
                     }
                 }
