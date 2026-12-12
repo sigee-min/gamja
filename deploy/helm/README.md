@@ -198,6 +198,21 @@ helm upgrade --install gamja ./deploy/helm -n storage -f storage-values.yaml \
   --set 'operator.tenantNamespaces={team-a,team-b}'
 ```
 
+### Operator upgrade and rollback gate
+
+Run one operator Deployment per Lease. The chart uses `Recreate` and a separate
+ConfigMap for each election configuration. Expect a reconciliation pause while
+the old pods terminate and the new replicas acquire the Lease. Keep the Lease
+in place. A 15/5 follower that measures expiry from GET start can spend 2.5
+seconds reading a 3/1 holder's two-second Lease, so no positive local term can
+reserve enough time for that read.
+
+For standalone deployments or rollback to a chart without this gate, scale
+the operator to zero and confirm all old processes have exited before starting
+the replacement version or changing election timings. Disable automatic rollback
+to an ungated revision. Do not force-delete unreachable pods or run a second
+release against the same Lease.
+
 ### Least-Privilege Per-Namespace Enrollment
 
 `gamja-operator` holds **no operator-wide Gamja role** and **no cluster-wide `secrets` or `serviceaccounts/token` permissions**. For each tenant namespace, it requests a short-lived (15 min) `TokenRequest` for ServiceAccount `gamja-stack` with audience `operator.config.stsAudience` (default `gamja-sts`) and exchanges it with Gamja STS `AssumeRoleWithWebIdentity` bounded by the role trust condition `gamja:sub = system:serviceaccount:<ns>:gamja-stack`.

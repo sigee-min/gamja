@@ -96,6 +96,49 @@ async fn next_term(
 }
 
 #[tokio::test(start_paused = true)]
+async fn stalled_holder_stops_before_get_start_follower_can_replace() -> TestResult<()> {
+    for (skew_ms, snapshot_ms) in [(1000, 1100), (2498, 2499)] {
+        let (elector, mut api) = setup();
+        let timing = LeaseTiming::from_config(&elector.config);
+        let (_shutdown, stop) = watch::channel(false);
+        let (leader, mut terms) = watch::channel(None);
+        let mut election = std::pin::pin!(elector.run(leader, stop));
+
+        // A pre-upgrade 15/5 follower starts its GET before the new holder writes.
+        let get_started = Instant::now();
+        advance(Duration::from_millis(skew_ms)).await;
+        let (_, read) = next_request(&mut api, election.as_mut(), Method::GET).await?;
+        read.send_response(status(StatusCode::NOT_FOUND, "NotFound")?);
+        let (create, reply) = next_request(&mut api, election.as_mut(), Method::POST).await?;
+        let mut lease = written_lease(create).await?;
+        lease.metadata.resource_version = Some("1".into());
+        reply.send_response(response(StatusCode::CREATED, &lease)?);
+        let mut term = next_term(&mut terms, election.as_mut()).await?;
+
+        sleep_until(get_started + Duration::from_millis(snapshot_ms)).await;
+        assert!(Instant::now() < get_started + Duration::from_millis(2500));
+        let snapshot = lease;
+        let ttl = snapshot
+            .spec
+            .and_then(|spec| spec.lease_duration_seconds)
+            .ok_or("missing advertised TTL")?;
+        let replace_at = get_started + Duration::from_secs(ttl.cast_unsigned().into());
+
+        // Leave the renewal uncommitted, so the follower's conditional PUT can succeed.
+        sleep_until(get_started + Duration::from_millis(skew_ms) + timing.renew_period).await;
+        let (renew, _stalled) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
+        assert_eq!(
+            written_lease(renew).await?.metadata.resource_version,
+            snapshot.metadata.resource_version
+        );
+        assert!(Instant::now() < replace_at);
+        timeout_at(replace_at, term.lost()).await?;
+        assert!(Instant::now() <= replace_at);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn renewal_ready_at_expiry_starts_a_new_term_after_controller_stops() -> TestResult<()> {
     let (elector, mut api) = setup();
     let timing = LeaseTiming::from_config(&elector.config);
@@ -118,7 +161,8 @@ async fn renewal_ready_at_expiry_starts_a_new_term_after_controller_stops() -> T
 
     advance(timing.renew_period).await;
     let (renew, reply) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
-    assert_eq!(Instant::now() + timing.api_budget, deadline);
+    assert_eq!(timing.api_budget, Duration::from_millis(2500));
+    assert_eq!(deadline - Instant::now(), Duration::from_millis(1500));
     lease = written_lease(renew).await?;
     lease.metadata.resource_version = Some("2".to_owned());
 
@@ -158,7 +202,7 @@ async fn delayed_commit_with_matching_timestamps_cannot_inherit_retry_deadline()
     let (first, first_reply) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
     let mut first = written_lease(first).await?;
     let first_started = Instant::now();
-    let first_deadline = first_started + timing.renewal_window;
+    let first_deadline = first_started + timing.authority_window;
 
     // The first PUT times out, then commits after the next GET has taken its snapshot.
     advance(timing.api_budget).await;
@@ -170,7 +214,7 @@ async fn delayed_commit_with_matching_timestamps_cannot_inherit_retry_deadline()
 
     let (retry, conflict) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
     let retry = written_lease(retry).await?;
-    let retry_deadline = Instant::now() + timing.renewal_window;
+    let retry_deadline = Instant::now() + timing.authority_window;
     assert!(retry_deadline > first_deadline);
     assert_eq!(
         retry.metadata.resource_version,
@@ -185,14 +229,83 @@ async fn delayed_commit_with_matching_timestamps_cannot_inherit_retry_deadline()
     advance(timing.api_budget).await;
     let (_, read) = next_request(&mut api, election.as_mut(), Method::GET).await?;
     conflict.send_response(status(StatusCode::CONFLICT, "Conflict")?);
+    assert!(Instant::now() >= first_deadline);
+    assert!(Instant::now() < retry_deadline);
     read.send_response(response(StatusCode::OK, &first)?);
 
     let (_, _read) = next_request(&mut api, election.as_mut(), Method::GET).await?;
-    assert!(Instant::now() >= first_deadline);
-    assert!(Instant::now() < retry_deadline);
     assert!(
         !terms.has_changed()?,
         "the first write must never receive the retry's term"
     );
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_snapshot_dates_each_resource_version_from_completion() -> TestResult<()> {
+    for ttl in [2, 10] {
+        let (elector, mut api) = setup();
+        let (tx, leader) = watch::channel(None);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut election = std::pin::pin!(elector.run(tx, shutdown));
+        let started = Instant::now();
+        let (_, reply) = next_request(&mut api, election.as_mut(), Method::GET).await?;
+        advance(Duration::from_millis(1700)).await;
+        let lease = Lease {
+            metadata: ObjectMeta {
+                resource_version: Some("1".into()),
+                ..Default::default()
+            },
+            spec: Some(LeaseSpec {
+                holder_identity: Some("replica-b".into()),
+                lease_duration_seconds: Some(ttl),
+                ..Default::default()
+            }),
+        };
+        advance(Duration::from_millis(100)).await;
+        let expires = Instant::now() + Duration::from_secs(ttl.cast_unsigned().into());
+        reply.send_response(response(StatusCode::OK, &lease)?);
+        loop {
+            let (request, reply) = next_request(&mut api, election.as_mut(), Method::GET).await?;
+            assert!(leader.borrow().is_none());
+            assert!(request.uri().path().ends_with("/gamja-operator-leader"));
+            reply.send_response(response(StatusCode::OK, &lease)?);
+            if Instant::now() >= expires {
+                break;
+            }
+        }
+        let (request, _reply) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
+        assert_eq!(Instant::now(), expires);
+        assert!(Instant::now() <= started + Duration::from_secs(15));
+        assert_eq!(
+            written_lease(request)
+                .await?
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some("1")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lease_budget_covers_a_missed_poll_observation_and_acquisition() {
+    let (mut elector, _) = setup();
+    for seconds in 2..=60 {
+        for period in 1..seconds {
+            elector.config.lease_duration = Duration::from_secs(seconds);
+            elector.config.renew_period = Duration::from_secs(period);
+            let timing = LeaseTiming::from_config(&elector.config);
+            assert!(timing.api_budget > Duration::ZERO);
+            assert!(timing.renew_period < timing.authority_window);
+            assert!(
+                timing.authority_window + elector.config.lease_duration / 6 <= timing.lease_ttl
+            );
+            assert!(
+                timing.follower_period + timing.api_budget * 2 + timing.lease_ttl
+                    <= elector.config.lease_duration
+            );
+        }
+    }
 }

@@ -137,9 +137,45 @@ pub struct HistogramFamily<'a> {
 }
 
 impl HistogramFamily<'_> {
+    fn sample<'a>(&'a mut self, suffix: &str, labels: &[(&str, &str)]) -> LabeledSample<'a> {
+        self.buf.push_str(self.name);
+        self.buf.push_str(suffix);
+        let mut sample = LabeledSample {
+            buf: self.buf,
+            has_labels: false,
+        };
+        for &(key, value) in labels {
+            sample = sample.label(key, value);
+        }
+        sample
+    }
+
+    /// Emit cumulative finite buckets, the implicit infinite bucket, sum and count.
+    pub fn cumulative(
+        &mut self,
+        labels: &[(&str, &str)],
+        buckets: impl IntoIterator<Item = (f64, u64)>,
+        sum: impl Display,
+        total: u64,
+    ) -> &mut Self {
+        for (bound, count) in buckets {
+            self.sample("_bucket", labels)
+                .label("le", bound)
+                .finish(count);
+        }
+        self.sample("_bucket", labels)
+            .label("le", "+Inf")
+            .finish(total);
+        self.sample("_sum", labels).finish(sum);
+        self.sample("_count", labels).finish(total);
+        self
+    }
+
     /// Emit one `<name>_bucket{le="<le>"} <cumulative>` line.
     pub fn bucket(&mut self, le: impl Display, cumulative: u64) -> &mut Self {
-        let _ = writeln!(self.buf, "{}_bucket{{le=\"{le}\"}} {cumulative}", self.name);
+        self.sample("_bucket", &[])
+            .label("le", le)
+            .finish(cumulative);
         self
     }
 
@@ -150,7 +186,7 @@ impl HistogramFamily<'_> {
 
     /// Emit `<name>_count <total>`.
     pub fn count(&mut self, total: u64) -> &mut Self {
-        let _ = writeln!(self.buf, "{}_count {total}", self.name);
+        self.sample("_count", &[]).finish(total);
         self
     }
 
@@ -229,6 +265,28 @@ mod tests {
                 "demo_lat_seconds_bucket{le=\"+Inf\"} 3\n",
                 "demo_lat_seconds_count 3\n",
             )
+        );
+    }
+
+    #[test]
+    fn escaped_cumulative_histogram() {
+        let mut enc = PrometheusEncoder::new();
+        enc.histogram("lat", "Latency").cumulative(
+            &[("kind", "a\"\\\n")],
+            [(0.5, 1), (1.0, 2)],
+            4,
+            3,
+        );
+        assert_eq!(
+            enc.as_str(),
+            r#"# HELP lat Latency
+# TYPE lat histogram
+lat_bucket{kind="a\"\\\n",le="0.5"} 1
+lat_bucket{kind="a\"\\\n",le="1"} 2
+lat_bucket{kind="a\"\\\n",le="+Inf"} 3
+lat_sum{kind="a\"\\\n"} 4
+lat_count{kind="a\"\\\n"} 3
+"#
         );
     }
 }

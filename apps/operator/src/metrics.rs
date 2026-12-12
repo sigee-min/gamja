@@ -3,7 +3,6 @@
 use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -106,80 +105,37 @@ impl OperatorMetrics {
 
     /// Render Prometheus 0.0.4 text exposition format.
     pub fn render_prometheus(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        let ready = u8::from(self.is_ready());
-        let leader = u8::from(self.is_leader());
-        let _ = writeln!(
-            out,
-            "# HELP gamja_operator_ready Whether the operator HTTP runtime is ready (1 or 0)."
-        );
-        let _ = writeln!(out, "# TYPE gamja_operator_ready gauge");
-        let _ = writeln!(out, "gamja_operator_ready {ready}");
-        let _ = writeln!(
-            out,
-            "# HELP gamja_operator_leader Whether this replica currently holds the leader Lease (1 or 0)."
-        );
-        let _ = writeln!(out, "# TYPE gamja_operator_leader gauge");
-        let _ = writeln!(out, "gamja_operator_leader {leader}");
-
+        let mut out = transport::PrometheusEncoder::with_capacity(1024);
+        out.gauge(
+            "gamja_operator_ready",
+            "Whether the operator HTTP runtime is ready (1 or 0).",
+        )
+        .value(u8::from(self.is_ready()));
+        out.gauge(
+            "gamja_operator_leader",
+            "Whether this replica currently holds the leader Lease (1 or 0).",
+        )
+        .value(u8::from(self.is_leader()));
         let inner = self.reconcile.lock();
-        let _ = writeln!(
-            out,
-            "# HELP reconcile_total Total controller reconciliations partitioned by kind and result."
+        let mut totals = out.counter(
+            "reconcile_total",
+            "Total controller reconciliations partitioned by kind and result.",
         );
-        let _ = writeln!(out, "# TYPE reconcile_total counter");
         for ((kind, result), count) in &inner.totals {
-            let _ = writeln!(
-                out,
-                "reconcile_total{{kind=\"{}\",result=\"{}\"}} {count}",
-                escape_label(kind),
-                escape_label(result)
-            );
+            totals.sample(&[("kind", kind), ("result", result)], count);
         }
-
-        let _ = writeln!(
-            out,
-            "# HELP reconcile_duration_seconds Reconcile duration histogram in seconds."
+        let mut durations = out.histogram(
+            "reconcile_duration_seconds",
+            "Reconcile duration histogram in seconds.",
         );
-        let _ = writeln!(out, "# TYPE reconcile_duration_seconds histogram");
         for (kind, hist) in &inner.durations {
-            let escaped = escape_label(kind);
-            for (idx, &bound) in RECONCILE_DURATION_BUCKETS.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "reconcile_duration_seconds_bucket{{kind=\"{escaped}\",le=\"{bound}\"}} {}",
-                    hist.buckets[idx]
-                );
-            }
-            let _ = writeln!(
-                out,
-                "reconcile_duration_seconds_bucket{{kind=\"{escaped}\",le=\"+Inf\"}} {}",
-                hist.count
-            );
-            let _ = writeln!(
-                out,
-                "reconcile_duration_seconds_sum{{kind=\"{escaped}\"}} {:.6}",
-                hist.sum_secs
-            );
-            let _ = writeln!(
-                out,
-                "reconcile_duration_seconds_count{{kind=\"{escaped}\"}} {}",
-                hist.count
+            durations.cumulative(
+                &[("kind", kind)],
+                RECONCILE_DURATION_BUCKETS.iter().copied().zip(hist.buckets),
+                format_args!("{:.6}", hist.sum_secs),
+                hist.count,
             );
         }
-        out
+        out.into_string()
     }
-}
-
-fn escape_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            other => out.push(other),
-        }
-    }
-    out
 }

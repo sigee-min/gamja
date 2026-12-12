@@ -52,7 +52,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use std::{
     future::pending,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -64,7 +64,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 use tower_test::mock;
-use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest};
+use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
 
 struct FakeClock(AtomicU64);
 
@@ -89,7 +89,6 @@ struct MockLeaseStore {
     lease: Option<Lease>,
     version: u64,
     last_replace: Option<Instant>,
-    first_delayed_read: Option<Instant>,
 }
 
 impl MockLeaseStore {
@@ -98,7 +97,6 @@ impl MockLeaseStore {
             lease: None,
             version: 0,
             last_replace: None,
-            first_delayed_read: None,
         }))
     }
 }
@@ -133,9 +131,6 @@ fn spawn_mock_lease_api(
             let resp = handle_lease_request(&store, &method, &path, &body_bytes);
             if !response_latency.is_zero() {
                 let now = Instant::now();
-                if method == Method::GET {
-                    store.lock().first_delayed_read.get_or_insert(now);
-                }
                 sleep_until(now + response_latency).await;
             }
             send.send_response(resp);
@@ -286,11 +281,35 @@ impl ControllerSpec for PendingController {
 
 #[tokio::test(start_paused = true)]
 async fn leader_election_single_leader_and_failover_within_one_lease() {
+    assert_failover(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn variable_observation_latency_still_fails_over_within_one_lease() {
+    assert_failover(Duration::from_secs(2)).await;
+}
+
+async fn assert_failover(observation_latency: Duration) {
     let store = MockLeaseStore::new();
     let (stalled, mut renewal_stalled) = mpsc::unbounded_channel();
     let response_latency = Duration::from_secs(1);
     let (client_a, task_a) = spawn_mock_lease_api(store.clone(), Some(stalled), Duration::ZERO);
-    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let started = Instant::now();
+    let (reads, mut first_reads) = mpsc::unbounded_channel();
+    let (client_b, task_b) =
+        spawn_mock_lease_api_with_latency(store.clone(), move |method, idx| {
+            if idx <= 2 {
+                assert_eq!(*method, Method::GET);
+                reads
+                    .send(Instant::now() - started)
+                    .expect("record follower read");
+            }
+            if idx == 2 {
+                observation_latency
+            } else {
+                response_latency
+            }
+        });
     let config = OperatorConfig::from_toml_str(
         r#"
         gamja_endpoint = "https://sts.gamja.example.com"
@@ -320,7 +339,6 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
     );
 
     let stop_a = stop_rx.clone();
-    let started = Instant::now();
     let run_a = tokio::spawn(async move {
         runtime_a
             .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
@@ -334,7 +352,7 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
     );
 
     // The follower reads the old version just before renewal, then receives it after renewal.
-    sleep_until(started + Duration::from_millis(4_900)).await;
+    sleep_until(started + Duration::from_millis(2_900)).await;
     let run_b = tokio::spawn(async move {
         runtime_b
             .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
@@ -356,8 +374,15 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
         let state = store.lock();
         assert_eq!(state.version, 2, "only the first renewal committed");
         let last_renewal = state.last_replace.expect("renewal commit time");
-        let first_read = state.first_delayed_read.expect("follower read time");
-        assert!(first_read < last_renewal && last_renewal < first_read + response_latency);
+        assert_eq!(last_renewal - started, Duration::from_secs(3));
+        assert_eq!(
+            first_reads.try_recv().expect("follower read"),
+            Duration::from_millis(2900)
+        );
+        assert_eq!(
+            first_reads.try_recv().expect("follower read"),
+            Duration::from_millis(5400)
+        );
         last_renewal
     };
     assert!(
@@ -370,6 +395,10 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
             .expect("failover including the delayed acquisition GET and PUT response"),
         Some(true)
     );
+    assert!(Instant::now() <= last_renewal + Duration::from_secs(15));
+    if observation_latency == Duration::from_secs(2) {
+        assert_eq!(Instant::now() - last_renewal, Duration::from_millis(13_400));
+    }
     assert!(events_a.try_recv().is_err(), "old leader must stay stopped");
 
     let lease = store.lock().lease.clone().expect("lease exists");
@@ -523,7 +552,7 @@ async fn leader_election_recovers_after_committed_write_times_out_past_combined_
 async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader() {
     let store = MockLeaseStore::new();
     // Replica A's GET (1.3s) + POST (1.3s) commits v1 past the 2.5s deadline, then its
-    // subsequent GETs time out past the local fencing deadline (8.8s) before recovering at 10s.
+    // subsequent GETs time out past the local fencing deadline (5.8s) before recovering at 10s.
     let (client_a, task_a) = spawn_mock_lease_api_with_latency(store.clone(), |method, idx| {
         if idx <= 2 {
             Duration::from_millis(1_300)
@@ -571,7 +600,9 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
             .await
     });
 
-    sleep_until(started + Duration::from_millis(1_500)).await;
+    // Keep the follower's seven-second observation window open through
+    // the original writer's recovery GET at 10s.
+    sleep_until(started + Duration::from_millis(4_500)).await;
     assert_eq!(store.lock().version, 1, "replica A committed v1");
     let run_b = tokio::spawn(async move {
         runtime_b
@@ -579,7 +610,7 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
             .await
     });
 
-    // At 10.0s replica A reads its own unadoptable v1 (past 8.8s deadline) and must not renew it.
+    // At 10.0s replica A reads its own unadoptable v1 (past 5.8s deadline) and must not renew it.
     sleep_until(started + Duration::from_secs(11)).await;
     assert_eq!(
         store.lock().version,
@@ -1020,6 +1051,14 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
         sts_audience = "gamja-sts"
         "#,
     )?;
+    assert_eq!(cfg.bind.to_string(), "127.0.0.1:8080");
+    assert!(cfg.probe_tls_dir.is_none());
+    assert!(
+        OperatorConfig::from_toml_str(
+            "gamja_endpoint = \"https://sts.gamja.example.com\"\nbind = \"0.0.0.0:8080\""
+        )
+        .is_err()
+    );
     assert_eq!(cfg.resync_interval_s, 300);
     assert_eq!(cfg.max_concurrent_reconciles, 8);
     assert_eq!(cfg.lease_name, "gamja-operator-leader");
@@ -1070,7 +1109,8 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
     // Verify /healthz, /readyz, and /metrics (with reconcile_total and reconcile_duration_seconds).
     let metrics = Arc::new(OperatorMetrics::new());
     let server = OperatorHttpServer::start(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        SocketAddr::new(cfg.bind.ip(), 0),
+        cfg.probe_tls_dir.as_deref(),
         metrics.clone(),
     )
     .await?;
@@ -1106,7 +1146,477 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
     assert!(text.contains("reconcile_duration_seconds_count{kind=\"GamjaStack\"} 1"));
     assert!(text.contains("gamja_operator_leader 1"));
 
-    server.shutdown().await;
+    server.shutdown().await?;
     let _ = now_ms();
+    Ok(())
+}
+
+#[test]
+fn scrape_escapes_counter_and_cumulative_histogram_labels() {
+    let metrics = OperatorMetrics::new();
+    for millis in [5, 10, 11000] {
+        metrics.record_reconcile("a\"\\\n", "b\n", Duration::from_millis(millis));
+    }
+    let text = metrics.render_prometheus();
+    for line in [
+        r#"reconcile_total{kind="a\"\\\n",result="b\n"} 3"#,
+        r#"reconcile_duration_seconds_bucket{kind="a\"\\\n",le="0.005"} 1"#,
+        r#"reconcile_duration_seconds_bucket{kind="a\"\\\n",le="0.01"} 2"#,
+        r#"reconcile_duration_seconds_bucket{kind="a\"\\\n",le="+Inf"} 3"#,
+        r#"reconcile_duration_seconds_sum{kind="a\"\\\n"} 11.015000"#,
+        r#"reconcile_duration_seconds_count{kind="a\"\\\n"} 3"#,
+    ] {
+        assert!(text.lines().any(|actual| actual == line), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn identity_cache_refreshes_ties_and_expires_at_one_hour() -> Result<()> {
+    let (service, _handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let clock = FakeClock::new_ms(0);
+    let cache = NamespaceCredentials::with_clock(
+        Client::new(service, "gamja-system"),
+        HttpClient::new(HttpClientConfig::default())?,
+        "http://127.0.0.1:8080",
+        "gamja-sts",
+        clock.clone(),
+    );
+    let get = |ns: &str| {
+        cache
+            .for_namespace(ns, "arn:gamja:iam::acme:role/Stack")
+            .expect("provider")
+    };
+    let first = get("first");
+    let second = get("second");
+    for idx in 2..1024 {
+        get(&format!("tenant-{idx}"));
+    }
+    for _ in 0..1024 {
+        assert!(Arc::ptr_eq(&first, &get("first")));
+    }
+    get("overflow");
+    assert_eq!(cache.cached_len(), 1024);
+    assert!(Arc::ptr_eq(&first, &get("first")));
+    assert!(!Arc::ptr_eq(&second, &get("second")));
+    clock.advance_secs(3599);
+    assert!(Arc::ptr_eq(&first, &get("first")));
+    clock.advance_secs(1);
+    assert_eq!(cache.evict_idle(), 1023);
+    clock.advance_secs(3598);
+    assert_eq!(cache.evict_idle(), 0);
+    clock.advance_secs(1);
+    assert!(!Arc::ptr_eq(&first, &get("first")));
+    assert_eq!(cache.cached_len(), 1);
+    Ok(())
+}
+
+fn probe_runtime(client: Client, bind: &str) -> Result<OperatorRuntime> {
+    let mut config = OperatorConfig::from_toml_str(
+        r#"
+gamja_endpoint = "https://sts.gamja.example.com"
+lease_namespace = "gamja-system"
+holder_identity = "operator"
+"#,
+    )?;
+    config.bind = bind.parse().expect("bind address");
+    Ok(OperatorRuntime::new(
+        client,
+        config,
+        HttpClient::new(HttpClientConfig::default())?,
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_startup_rejection_prevents_election() -> Result<()> {
+    let store = MockLeaseStore::new();
+    let (client, task) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let runtime = probe_runtime(client, "0.0.0.0:0")?;
+    let metrics = runtime.metrics();
+    let (_stop, shutdown) = watch::channel(false);
+    let err = tokio::time::timeout(Duration::from_secs(1), runtime.run_until(vec![], shutdown))
+        .await
+        .expect("runtime exits")
+        .unwrap_err();
+    assert!(matches!(err, model::Error::InvalidArgument(_)));
+    assert!(!metrics.is_ready());
+    assert_eq!(store.lock().version, 0);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_failure_revokes_term_and_normal_shutdown_drains() -> Result<()> {
+    for fail in [true, false] {
+        let store = MockLeaseStore::new();
+        let (client, task) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+        let runtime = probe_runtime(client, "127.0.0.1:0")?;
+        let metrics = runtime.metrics();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel();
+        let server = if fail {
+            OperatorHttpServer::spawn(addr, move |_stopping| async move {
+                fail_rx.await.unwrap();
+                Err(model::Error::backend_message("injected accept failure"))
+            })
+            .await?
+        } else {
+            runtime.start_http_server().await?
+        };
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let run = tokio::spawn(runtime.run_with_server(
+            vec![Box::new(PendingController(tx))],
+            shutdown,
+            server,
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert!(metrics.is_ready() && metrics.is_leader());
+        if fail {
+            fail_tx.send(()).unwrap();
+        } else {
+            stop.send(true).unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("runtime exits")
+            .unwrap();
+        if fail {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected accept failure")
+            );
+        } else {
+            result?;
+        }
+
+        assert!(!metrics.is_ready() && !metrics.is_leader());
+        assert_eq!(events.try_recv(), Ok(false));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(store.lock().version, 1);
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_follower_snapshot_cannot_preempt_a_renewing_leader() -> Result<()> {
+    for (lease_duration_s, renew_period_s) in [(3, 1), (15, 5)] {
+        let store = MockLeaseStore::new();
+        let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+        let (service, mut api) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+        let client_b = Client::new(service, "gamja-system");
+        let config = OperatorConfig::from_toml_str(
+            r#"
+gamja_endpoint = "https://sts.gamja.example.com"
+lease_namespace = "gamja-system"
+holder_identity = "replica-b"
+bind = "127.0.0.1:0"
+"#,
+        )?;
+        let a = OperatorRuntime::new(
+            client_a,
+            OperatorConfig {
+                lease_duration_s,
+                renew_period_s,
+                holder_identity: "replica-a".into(),
+                ..config.clone()
+            },
+            HttpClient::new(HttpClientConfig::default())?,
+        );
+        let b = OperatorRuntime::new(
+            client_b,
+            config,
+            HttpClient::new(HttpClientConfig::default())?,
+        );
+        let (stop, shutdown) = watch::channel(false);
+        let (tx_a, mut events_a) = mpsc::unbounded_channel();
+        let (tx_b, mut events_b) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let run_b =
+            tokio::spawn(b.run_until(vec![Box::new(PendingController(tx_b))], shutdown.clone()));
+        let (get, reply) = api.next_request().await.unwrap();
+        assert_eq!(get.method(), Method::GET);
+        sleep_until(start + Duration::from_millis(1700)).await;
+        let run_a = tokio::spawn(a.run_until(vec![Box::new(PendingController(tx_a))], shutdown));
+        assert_eq!(events_a.recv().await, Some(true));
+        sleep_until(start + Duration::from_millis(1800)).await;
+        assert_eq!(store.lock().version, 1);
+        reply.send_response(handle_lease_request(
+            &store,
+            get.method(),
+            get.uri().path(),
+            &[],
+        ));
+        let (get, reply) = api.next_request().await.unwrap();
+        assert_eq!(get.method(), Method::GET);
+        assert_eq!(store.lock().version, 1);
+        reply.send_response(handle_lease_request(
+            &store,
+            get.method(),
+            get.uri().path(),
+            &[],
+        ));
+        // A replacement before the incumbent's first renewal would overlap its term.
+        assert!(
+            timeout_at(start + Duration::from_millis(2700), api.next_request())
+                .await
+                .is_err()
+        );
+        assert!(events_a.try_recv().is_err() && events_b.try_recv().is_err());
+        stop.send(true).unwrap();
+        run_a.await.unwrap()?;
+        run_b.await.unwrap()?;
+        task_a.abort();
+    }
+    Ok(())
+}
+
+struct LocalService;
+
+impl transport::http_client::HostResolver for LocalService {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        https: bool,
+    ) -> transport::http_client::ResolveFuture<'a> {
+        assert!(https);
+        assert_eq!(host, "test-operator.storage.svc");
+        Box::pin(async move { Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]) })
+    }
+}
+
+fn render_operator(
+    namespace: &str,
+    extra: &[&str],
+) -> std::result::Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    use serde::Deserialize;
+    use serde_json::Value;
+    let output = std::process::Command::new("helm")
+        .args([
+            "template",
+            "test",
+            "../../deploy/helm/charts/operator",
+            "--namespace",
+            namespace,
+            "--kube-version",
+            "1.33.0",
+            "--set",
+            "config.gamjaEndpoint=https://sts.gamja.example.com",
+            "--set",
+            "serviceMonitor.enabled=true",
+        ])
+        .args(extra)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let docs = serde_yaml_ng::Deserializer::from_slice(&output.stdout)
+        .map(Value::deserialize)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(docs)
+}
+
+#[tokio::test(start_paused = true)]
+async fn recreate_fences_old_15_5_get_before_new_3_1_term()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let docs = render_operator(
+        "gamja-system",
+        &[
+            "--set",
+            "leaderElection.leaseDurationSeconds=3,leaderElection.renewPeriodSeconds=1",
+        ],
+    )?;
+    let deployment = docs.iter().find(|d| d["kind"] == "Deployment").unwrap();
+    let config_map = docs
+        .iter()
+        .find(|d| d["data"]["operator.toml"].is_string())
+        .unwrap();
+    let volumes = deployment["spec"]["template"]["spec"]["volumes"]
+        .as_array()
+        .unwrap();
+    let mount = volumes.iter().find(|v| v["name"] == "config").unwrap();
+    assert_eq!(mount["configMap"]["name"], config_map["metadata"]["name"]);
+    let defaults = render_operator("gamja-system", &[])?;
+    assert!(!defaults.iter().any(
+        |d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == config_map["metadata"]["name"]
+    ));
+    let config = config_map["data"]["operator.toml"].as_str().unwrap();
+    let mut config = OperatorConfig::from_toml_str(config)?;
+    config.holder_identity = "new".into();
+    config.bind = "127.0.0.1:0".parse()?;
+    config.probe_tls_dir = None;
+    let store = MockLeaseStore::new();
+    let (client, api) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let runtime = OperatorRuntime::new(
+        client,
+        config,
+        HttpClient::new(HttpClientConfig::default())?,
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let (tx, mut events) = mpsc::unbounded_channel();
+
+    let start = Instant::now();
+    sleep_until(start + Duration::from_millis(1700)).await;
+    let run = tokio::spawn(runtime.run_until(vec![Box::new(PendingController(tx))], shutdown));
+    assert_eq!(events.recv().await, Some(true));
+    sleep_until(start + Duration::from_millis(1800)).await;
+    assert_eq!(store.lock().version, 1);
+
+    // Under RollingUpdate the GET from zero survives and the conditional
+    // PUT succeeds at 2s while the new controller is live. Recreate discards
+    // that GET. A rollback starts a fresh 15/5 process after the 3/1 holder exits.
+    let get_start = if deployment["spec"]["strategy"]["type"] == "Recreate" {
+        sleep_until(start + Duration::from_secs(2)).await;
+        assert!(events.try_recv().is_err());
+        stop.send(true)?;
+        run.await??;
+        let end = Instant::now();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        end
+    } else {
+        start
+    };
+
+    let (client, old_api) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let leases = kube::Api::<Lease>::namespaced(client, "gamja-system");
+    let name = "gamja-operator-leader";
+    // Model a pre-upgrade 15/5 follower. Its snapshot may arrive up to
+    // 2.5s after GET start, but the TTL runs from the start of that GET.
+    let observed = leases.get(name).await?;
+    assert!(Instant::now() < get_start + Duration::from_millis(2500));
+    assert_eq!(observed.metadata.resource_version.as_deref(), Some("1"));
+    let ttl = observed.spec.unwrap().lease_duration_seconds.unwrap();
+    assert_eq!(ttl, 2);
+    let expires = get_start + Duration::from_secs(ttl.cast_unsigned().into());
+    sleep_until(expires).await;
+    let mut current = leases.get(name).await?;
+    assert_eq!(
+        current.metadata.resource_version,
+        observed.metadata.resource_version
+    );
+    let spec = current.spec.as_mut().unwrap();
+    spec.holder_identity = Some("old".into());
+    spec.lease_duration_seconds = Some(10);
+    let controller_stopped = events.try_recv();
+    let replaced = leases.replace(name, &Default::default(), &current).await?;
+    assert_eq!(replaced.metadata.resource_version.as_deref(), Some("2"));
+    assert_eq!(
+        replaced.spec.unwrap().holder_identity.as_deref(),
+        Some("old")
+    );
+    assert_eq!(store.lock().last_replace, Some(expires));
+
+    assert_eq!(controller_stopped, Ok(false), "overlapping terms");
+    api.abort();
+    old_api.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rendered_operator_probes_and_scrape_reach_the_runtime()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let docs = render_operator("storage", &[])?;
+    let doc = |kind: &str| {
+        docs.iter()
+            .find(|d| d["kind"] == kind)
+            .expect("rendered resource")
+    };
+    let config = docs
+        .iter()
+        .find_map(|d| d["data"]["operator.toml"].as_str())
+        .expect("operator.toml");
+    let mut cfg = OperatorConfig::from_toml_str(config)?;
+    assert_eq!(cfg.bind.to_string(), "0.0.0.0:8080");
+    let pod = &doc("Deployment")["spec"]["template"]["spec"];
+    let container = &pod["containers"][0];
+    let secret = doc("Secret");
+    let mount = &container["volumeMounts"][0];
+    assert_eq!(
+        mount["mountPath"],
+        cfg.probe_tls_dir.as_deref().unwrap().to_str().unwrap()
+    );
+    assert_eq!(mount["name"], pod["volumes"][0]["name"]);
+    assert_eq!(
+        pod["volumes"][0]["secret"]["secretName"],
+        secret["metadata"]["name"]
+    );
+    let dir = tempfile::tempdir()?;
+    for name in ["ca.crt", "tls.crt", "tls.key"] {
+        let pem = base64::engine::general_purpose::STANDARD
+            .decode(secret["data"][name].as_str().unwrap())?;
+        model::fs::atomic_write(&dir.path().join(name), &pem, Some(0o600))?;
+    }
+    let monitor = &doc("ServiceMonitor")["spec"]["endpoints"][0];
+    let ca_ref = &monitor["tlsConfig"]["ca"]["configMap"];
+    let ca = docs
+        .iter()
+        .find(|d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == ca_ref["name"])
+        .unwrap();
+    let pem = ca["data"][ca_ref["key"].as_str().unwrap()]
+        .as_str()
+        .unwrap();
+    let http = HttpClient::new(HttpClientConfig {
+        tls: TlsMode::Custom(pki::tls::client_tls_ca(pem.as_bytes())?),
+        resolver: Some(Arc::new(LocalService)),
+        ..Default::default()
+    })?;
+    let port = &container["ports"][0];
+    let service = &doc("Service")["spec"]["ports"][0];
+    assert_eq!(service["port"], cfg.bind.port());
+    assert_eq!(port["containerPort"], cfg.bind.port());
+    assert_eq!(port["name"], service["targetPort"]);
+    assert_eq!(monitor["port"], service["name"]);
+    assert_eq!(monitor["scheme"], "https");
+    assert_eq!(monitor["path"], "/metrics");
+    // Isolate the pod's mount and port in the host test process.
+    cfg.probe_tls_dir = Some(dir.path().to_owned());
+    cfg.bind.set_port(0);
+    let (client, api) = spawn_mock_lease_api(MockLeaseStore::new(), None, Duration::ZERO);
+    let runtime = OperatorRuntime::new(client, cfg, HttpClient::new(HttpClientConfig::default())?);
+    let server = runtime.start_http_server().await?;
+    let plaintext = format!("http://127.0.0.1:{}/healthz", server.addr().port());
+    let origin = format!(
+        "https://{}:{}",
+        monitor["tlsConfig"]["serverName"].as_str().unwrap(),
+        server.addr().port()
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(runtime.run_with_server(vec![], shutdown, server));
+    assert!(
+        HttpClient::new(HttpClientConfig::default())?
+            .send(HttpRequest::get(plaintext))
+            .await
+            .is_err()
+    );
+    for (kind, path) in [("livenessProbe", "/healthz"), ("readinessProbe", "/readyz")] {
+        let probe = &container[kind]["httpGet"];
+        assert_eq!(probe["scheme"], "HTTPS");
+        assert_eq!(probe["port"], port["name"]);
+        assert_eq!(probe["path"], path);
+        assert_eq!(
+            http.send(HttpRequest::get(format!("{origin}{path}")))
+                .await?
+                .status,
+            StatusCode::OK
+        );
+    }
+    let response = http
+        .send(HttpRequest::get(format!("{origin}/metrics")))
+        .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(std::str::from_utf8(&response.body)?.contains("gamja_operator_leader"));
+    stop.send(true)?;
+    task.await??;
+    api.abort();
     Ok(())
 }

@@ -541,7 +541,9 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         assert token_rule[0]["verbs"] == ["create"]
 
     # Validate rendered operator.toml with the real `gamja-operator check-config` binary when built.
-    op_cm = one(combined, "ConfigMap", suffix="-operator-config")["data"]
+    assert dep["spec"]["strategy"]["type"] == "Recreate"
+    config_name = next(v["configMap"]["name"] for v in pod_spec["volumes"] if v["name"] == "config")
+    op_cm = one(combined, "ConfigMap", suffix=config_name)["data"]
     op_cfg = tomllib.loads(op_cm["operator.toml"])
     assert op_cfg["gamja_endpoint"] == endpoint
     ingress = one(combined, "Ingress")["spec"]

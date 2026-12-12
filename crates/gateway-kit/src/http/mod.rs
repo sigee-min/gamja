@@ -41,9 +41,9 @@ pub use pki::{PeerPrincipal, PeerRole};
 pub use request_id::{
     RequestIdSpan, request_id, request_id_unavailable_response, with_request_id_span,
 };
-#[cfg(feature = "http-mtls")]
-pub use server::serve_http_mtls;
 pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
+#[cfg(feature = "http-mtls")]
+pub use server::{serve_http_mtls, serve_probe_https};
 
 #[cfg(test)]
 #[path = "../http_tests.rs"]

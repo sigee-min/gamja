@@ -1556,13 +1556,13 @@ impl EventSourcePoller for PerUuidShutdownPoller {
         _cancel: &CancellationToken,
     ) -> PollOutcome {
         if mapping.uuid == self.fast_uuid {
-            self.fast_started.notify_waiters();
+            self.fast_started.notify_one();
             tokio::time::sleep(Duration::from_millis(10)).await;
             PollOutcome::Idle
         } else {
             self.stuck_running.fetch_add(1, Ordering::SeqCst);
             let _guard = ChildGuard(Arc::clone(&self.stuck_running));
-            self.stuck_started.notify_waiters();
+            self.stuck_started.notify_one();
             std::future::pending::<()>().await;
             PollOutcome::Idle
         }
@@ -1591,6 +1591,7 @@ async fn round2_finding2_stalled_lease_release_respects_shutdown_deadline() {
     let store = Arc::new(Round2EsmStore::new(base));
     *store.stall_release_uuid.lock() = Some(fast_uuid.to_owned());
 
+    // Each worker can start before its single waiter subscribes. Keep the permit.
     let fast_started = Arc::new(Notify::new());
     let stuck_started = Arc::new(Notify::new());
     let stuck_running = Arc::new(AtomicUsize::new(0));

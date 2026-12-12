@@ -531,9 +531,9 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let page: Value = serde_json::from_slice(&page).unwrap();
-    assert_eq!(page["clusters"].as_array().unwrap().len(), 1);
-    assert_eq!(page["clusters"][0]["cluster_id"], "ec-c2");
     let next = page["next_token"].as_str().unwrap();
+    assert!(!next.is_empty());
+    assert_eq!(page, json!({"clusters":[get_json],"next_token":next}));
     let (st, page) = send_h2_mtls(
         stack.pod_b.api_addr(),
         &edge_tls,
@@ -545,9 +545,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let page: Value = serde_json::from_slice(&page).unwrap();
-    assert_eq!(page["clusters"].as_array().unwrap().len(), 1);
-    assert_eq!(page["clusters"][0]["cluster_id"], "native-c1");
-    assert!(page["next_token"].is_null());
+    assert_eq!(page, json!({"clusters":[created],"next_token":null}));
 
     let mut marker = None;
     for expected in ["ec-c2", "native-c1"] {
@@ -893,4 +891,62 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     assert_eq!(list_json["clusters"].as_array().unwrap().len(), 0);
 
     stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_page_allocations_do_not_scale_with_tag_count() {
+    use gamja_gw_kvstore::control_api::native::list_response;
+    use kvstore::{ClusterPage, KvstoreClusterRecord};
+
+    for token in [None, Some("next")] {
+        let mut counts = Vec::new();
+        for tags in [0, 50] {
+            let page = ClusterPage {
+                records: (0..100)
+                    .map(|i| KvstoreClusterRecord {
+                        namespace: "acme".into(),
+                        cluster_id: format!("cluster-{i}"),
+                        status: "available".into(),
+                        engine: "gamja".into(),
+                        endpoint_host: "cache.example".into(),
+                        endpoint_port: 6379,
+                        tls_enabled: true,
+                        created_at_secs: 42,
+                        tags: (0..tags)
+                            .map(|j| (format!("k{j}"), format!("v{j}")))
+                            .collect(),
+                    })
+                    .collect(),
+                next_token: token.map(str::to_owned),
+            };
+            let mut response = None;
+            let stats = allocation_counter::measure(|| {
+                response = Some(list_response("us-east-1", page, "request"));
+            });
+            counts.push(stats.count_total);
+            let body = response
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let wire: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(wire.as_object().unwrap().len(), 2);
+            assert_eq!(wire.get("next_token"), Some(&json!(token)));
+            assert_eq!(wire["clusters"].as_array().unwrap().len(), 100);
+            assert_eq!(
+                wire["clusters"][99],
+                json!({
+                "arn":"arn:gamja:kvstore:us-east-1:acme:cluster:cluster-99",
+                "namespace":"acme","cluster_id":"cluster-99","status":"available","engine":"gamja",
+                "endpoint_host":"cache.example","endpoint_port":6379,"tls_enabled":true,"created_at_secs":42,
+                "tags":(0..tags).map(|j|(format!("k{j}"),format!("v{j}"))).collect::<std::collections::BTreeMap<_,_>>()
+                })
+            );
+        }
+        // Only the output buffer needs additional geometric growth for 5,000 tags.
+        eprintln!("token={token:?}, allocations for 0 and 50 tags per record: {counts:?}");
+        assert!(counts[1] <= counts[0] + 4, "{counts:?}");
+    }
 }

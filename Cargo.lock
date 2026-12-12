@@ -2161,6 +2161,7 @@ dependencies = [
 name = "gamja-gw-kvstore"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "auth",
  "base64 0.22.1",
  "bytes",
@@ -2456,8 +2457,11 @@ dependencies = [
  "kube-runtime",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
  "tokio",
  "toml",
  "tower",
@@ -7081,7 +7085,6 @@ dependencies = [
  "errno",
  "event-listener",
  "event-listener-strategy",
- "fastrand",
  "flate2",
  "fnv",
  "form_urlencoded",

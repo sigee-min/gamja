@@ -25,6 +25,7 @@ k8s-openapi = { workspace = true }
 kube = { workspace = true }
 kube-runtime = { workspace = true }
 model = { path = "../../crates/model" }
+pki = { path = "../../crates/pki" }
 parking_lot = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -41,6 +42,8 @@ futures-util = { workspace = true }
 id-vault = { path = "../../crates/id-vault" }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 tokio = { workspace = true, features = ["test-util"] }
+serde_yaml_ng.workspace = true
+tempfile.workspace = true
 tower = { workspace = true }
 tower-test = { workspace = true }
 
