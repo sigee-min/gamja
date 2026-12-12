@@ -22,6 +22,7 @@ impl WireSink for usize {
 /// Reserve all table headers and the unprocessed suffix before admitting any row.
 pub struct BatchGetBudget {
     child: bool,
+    candidate_capacity: usize,
     overhead: usize,
     capacity: usize,
     remaining: usize,
@@ -65,6 +66,12 @@ impl BatchGetBudget {
         Ok(Self {
             overhead,
             child: req.page_bytes.is_some(),
+            // A caller may impose a smaller final encoding limit on a root
+            // response. A routed grant always limits the decoder as well.
+            candidate_capacity: req
+                .page_bytes
+                .map_or(frame_cap_for_item_limit(max_item_bytes), |_| limit)
+                - overhead,
             capacity: limit - overhead,
             remaining: limit - overhead,
             suffix,
@@ -82,6 +89,25 @@ impl BatchGetBudget {
         }
         .write_item(item)?;
         Ok(buf)
+    }
+
+    /// Check the full candidate before fetching slabs. Each budget belongs to
+    /// one serial decoder, so the balance stays reserved until admit() charges
+    /// the projected item. A stored frame adds magic, frame kind and map tag
+    /// to the same map entries written by write_item.
+    pub fn reserve_candidate(&mut self, stored_frame_bytes: usize) -> Result<bool> {
+        let bytes = stored_frame_bytes
+            .checked_sub(super::TABLE_WIRE_MAGIC.len() + 2)
+            .ok_or_else(|| Error::corruption("truncated BatchGet item frame"))?;
+        let deferred = *self
+            .suffix
+            .last()
+            .ok_or_else(|| Error::InvalidArgument("unexpected BatchGet occurrence".into()))?;
+        if bytes <= self.candidate_capacity - self.used_item_bytes() - deferred {
+            return Ok(true);
+        }
+        // This also enforces the root's irreducible-size error policy.
+        self.admit(bytes)
     }
 
     /// Advance exactly one request position. Missing rows cost zero bytes.

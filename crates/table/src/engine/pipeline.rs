@@ -65,7 +65,7 @@ pub(super) fn decode_and_project_row(
     }
     let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
     match proj {
-        Some(p) => p.apply(&doc).map(Some),
+        Some(p) => Ok(Some(p.apply_owned(doc))),
         None => Ok(Some(doc)),
     }
 }

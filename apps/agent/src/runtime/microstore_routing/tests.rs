@@ -30,6 +30,7 @@ use std::{
 use tempfile::TempDir;
 use transport::TableSplitPort;
 
+mod batch_candidates;
 mod decision;
 mod page_budget;
 

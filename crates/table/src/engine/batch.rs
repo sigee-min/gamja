@@ -4,6 +4,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
+        codec::{row_is_expired, stored_row_logical_bytes},
         pipeline::decode_and_project_row,
         projection::{
             ItemTransition, apply_item_transition, check_split_range, enforce_split_range_tx,
@@ -261,6 +262,11 @@ impl TableEngine {
                 while pos < start + offset {
                     budget.admit(0)?;
                     pos += 1;
+                }
+                if !row_is_expired(raw)
+                    && !budget.reserve_candidate(stored_row_logical_bytes(raw)?)?
+                {
+                    return Ok(());
                 }
                 let item = decode_and_project_row(
                     snap,
