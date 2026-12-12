@@ -1106,7 +1106,7 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
     assert!(text.contains("reconcile_duration_seconds_count{kind=\"GamjaStack\"} 1"));
     assert!(text.contains("gamja_operator_leader 1"));
 
-    server.shutdown().await;
+    server.shutdown().await?;
     let _ = now_ms();
     Ok(())
 }
@@ -1167,5 +1167,100 @@ async fn identity_cache_refreshes_ties_and_expires_at_one_hour() -> Result<()> {
     clock.advance_secs(1);
     assert!(!Arc::ptr_eq(&first, &get("first")));
     assert_eq!(cache.cached_len(), 1);
+    Ok(())
+}
+
+fn probe_runtime(client: Client, bind: &str) -> Result<OperatorRuntime> {
+    let mut config = OperatorConfig::from_toml_str(
+        r#"
+gamja_endpoint = "https://sts.gamja.example.com"
+lease_namespace = "gamja-system"
+holder_identity = "operator"
+"#,
+    )?;
+    config.bind = bind.parse().expect("bind address");
+    Ok(OperatorRuntime::new(
+        client,
+        config,
+        HttpClient::new(HttpClientConfig::default())?,
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_startup_rejection_prevents_election() -> Result<()> {
+    let store = MockLeaseStore::new();
+    let (client, task) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let runtime = probe_runtime(client, "0.0.0.0:0")?;
+    let metrics = runtime.metrics();
+    let (_stop, shutdown) = watch::channel(false);
+    let err = tokio::time::timeout(Duration::from_secs(1), runtime.run_until(vec![], shutdown))
+        .await
+        .expect("runtime exits")
+        .unwrap_err();
+    assert!(matches!(err, model::Error::InvalidArgument(_)));
+    assert!(!metrics.is_ready());
+    assert_eq!(store.lock().version, 0);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_failure_revokes_term_and_normal_shutdown_drains() -> Result<()> {
+    for fail in [true, false] {
+        let store = MockLeaseStore::new();
+        let (client, task) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+        let runtime = probe_runtime(client, "127.0.0.1:0")?;
+        let metrics = runtime.metrics();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel();
+        let server = if fail {
+            OperatorHttpServer::spawn(addr, move |_stopping| async move {
+                fail_rx.await.unwrap();
+                Err(model::Error::backend_message("injected accept failure"))
+            })
+            .await?
+        } else {
+            OperatorHttpServer::start(addr, metrics.clone()).await?
+        };
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let run = tokio::spawn(runtime.run_with_server(
+            vec![Box::new(PendingController(tx))],
+            shutdown,
+            server,
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert!(metrics.is_ready() && metrics.is_leader());
+        if fail {
+            fail_tx.send(()).unwrap();
+        } else {
+            stop.send(true).unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("runtime exits")
+            .unwrap();
+        if fail {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected accept failure")
+            );
+        } else {
+            result?;
+        }
+
+        assert!(!metrics.is_ready() && !metrics.is_leader());
+        assert_eq!(events.try_recv(), Ok(false));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(store.lock().version, 1);
+        task.abort();
+    }
     Ok(())
 }

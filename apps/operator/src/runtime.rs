@@ -97,9 +97,20 @@ impl OperatorRuntime {
     pub async fn run_until(
         self,
         controllers: Vec<Box<dyn ControllerSpec>>,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let http_server = OperatorHttpServer::start(self.config.bind, self.metrics.clone()).await?;
+        self.run_with_server(controllers, shutdown, http_server)
+            .await
+    }
+
+    /// Run with an already started probe server, supervising its entire remaining lifetime.
+    pub async fn run_with_server(
+        self,
+        controllers: Vec<Box<dyn ControllerSpec>>,
+        mut shutdown: watch::Receiver<bool>,
+        mut http_server: OperatorHttpServer,
+    ) -> Result<()> {
         self.metrics.set_ready(true);
         model::log::info(
             "gamja-operator",
@@ -119,7 +130,8 @@ impl OperatorRuntime {
         };
         let elector = LeaseElector::new(self.client.clone(), lease_cfg, self.clock);
         let (leader_tx, mut leader_rx) = watch::channel(None);
-        let elector_task = tokio::spawn(elector.run(leader_tx, shutdown.clone()));
+        let (stop_election, stopping) = watch::channel(false);
+        let elector_task = tokio::spawn(elector.run(leader_tx, stopping));
 
         let controllers: Arc<Vec<Box<dyn ControllerSpec>>> = Arc::new(controllers);
         let ctx = ControllerContext {
@@ -132,9 +144,14 @@ impl OperatorRuntime {
         let mut active_stop: Option<watch::Sender<bool>> = None;
         let mut active_tasks: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
 
+        let mut failure = None;
         while !*shutdown.borrow() {
             tokio::select! {
                 biased;
+                result = http_server.wait() => {
+                    failure = Some(crate::server::unexpected_exit(result));
+                    break;
+                }
                 _ = shutdown.changed() => break,
                 changed = leader_rx.changed() => {
                     if changed.is_err() {
@@ -178,11 +195,14 @@ impl OperatorRuntime {
         }
 
         self.metrics.set_ready(false);
+        let _ = stop_election.send(true);
         self.metrics.set_leader(false);
         stop_controllers(&mut active_stop, &mut active_tasks).await;
         let _ = elector_task.await;
-        http_server.shutdown().await;
-        Ok(())
+        match failure {
+            Some(err) => Err(err),
+            None => http_server.shutdown().await,
+        }
     }
 }
 

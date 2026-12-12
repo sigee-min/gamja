@@ -5,7 +5,7 @@ use bytes::Bytes;
 use gateway_kit::http::{HttpServerConfig, serve_api_http};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
-use model::Result;
+use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::metrics::PROMETHEUS_CONTENT_TYPE;
@@ -25,22 +25,38 @@ impl OperatorHttpServer {
     pub async fn start(bind: SocketAddr, metrics: Arc<OperatorMetrics>) -> Result<Self> {
         let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
-        let (stop, stopping) = watch::channel(false);
         let cfg = HttpServerConfig::api(
             MAX_PROBE_CONNECTIONS,
             PROBE_REQUEST_TIMEOUT,
             PROBE_DRAIN_TIMEOUT,
         );
-        let task = tokio::spawn(serve_api_http(
-            listener,
-            None,
-            cfg,
-            stopping,
-            move |req, _| {
+        Self::spawn(addr, move |stopping| {
+            serve_api_http(listener, None, cfg, stopping, move |req, _| {
                 let metrics = metrics.clone();
                 async move { handle_request(req, &metrics) }
-            },
-        ));
+            })
+        })
+        .await
+    }
+
+    /// Supervise a probe listener that validates its configuration on the first poll.
+    pub async fn spawn<F>(
+        addr: SocketAddr,
+        serve: impl FnOnce(watch::Receiver<bool>) -> F,
+    ) -> Result<Self>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (stop, stopping) = watch::channel(false);
+        let mut serve = Box::pin(serve(stopping));
+        // The gateway validates the listener before waiting for its first connection.
+        // Poll it here so startup rejection cannot race readiness or election.
+        tokio::select! {
+            biased;
+            result = &mut serve => return Err(unexpected_exit(result)),
+            () = std::future::ready(()) => {}
+        }
+        let task = tokio::spawn(serve);
         Ok(Self { addr, stop, task })
     }
 
@@ -48,10 +64,20 @@ impl OperatorHttpServer {
         self.addr
     }
 
-    pub async fn shutdown(self) {
-        let _ = self.stop.send(true);
-        let _ = self.task.await;
+    pub(crate) async fn wait(&mut self) -> Result<()> {
+        (&mut self.task).await.map_err(Error::backend)?
     }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        let _ = self.stop.send(true);
+        self.wait().await
+    }
+}
+
+pub(crate) fn unexpected_exit(result: Result<()>) -> Error {
+    result
+        .err()
+        .unwrap_or_else(|| Error::backend_message("operator HTTP server exited unexpectedly"))
 }
 
 fn handle_request<B>(req: Request<B>, metrics: &OperatorMetrics) -> Response<Full<Bytes>> {
