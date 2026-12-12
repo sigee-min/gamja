@@ -296,7 +296,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         fs::create_dir_all(&root).unwrap();
         let img = root.join("pool.img");
         {
-            let blk = Pool::create_image(&img, 32 << 20, lim.clone()).unwrap().offline_block_owner(ShardId(1));
+            let blk = Pool::create_image(&img, 32 << 20, lim.clone()).unwrap().offline_block_owner(ShardId(1), contracts::branch::BranchFrameFormatSource::new_gjbr02());
             blk.create(VolumeId([1; 16]), OwnerEpoch(1), (16 * SECTOR_BYTES) as u64).unwrap();
             blk.grant(VolumeId([1; 16]), OwnerEpoch(1), Attachment { generation: 1, writer: wid }).unwrap();
         }
@@ -409,6 +409,7 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
         parent_branch: None,
         scope: BranchScope::Bucket("demo".into()),
         as_of: None,
+        owner: None,
     })?;
     let sel = BranchSelector {
         branch_name: Some("feat-obj".into()),
@@ -464,6 +465,7 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
         parent_branch: None,
         scope: BranchScope::Table("docs".into()),
         as_of: None,
+        owner: None,
     })?;
 
     let peer_pool = test_pki().console_peer_pool();
@@ -1382,7 +1384,26 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         parent_branch: None,
         scope: BranchScope::Table("orders".into()),
         as_of: None,
+        owner: None,
     };
+    let cli_pool = DirectPeerPool::new_mtls(&ca_pem, &admin_cert, &admin_key)?;
+    let cli_br = cli_pool.branch_client(node.rpc_addr(), t)?;
+    assert!(matches!(
+        cli_br.call(&BranchRpcReq::CreateBranch(create_req.clone())),
+        Err(Error::FeatureNotActive)
+    ));
+    let gateway_br = s3_pool.branch_client(node.rpc_addr(), t)?;
+    assert!(matches!(
+        gateway_br.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: create_req.branch_id.clone(),
+            owner: contracts::branch::BranchOwner::parse("gateway-asserted-owner")?,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    // Simulate fleet activation for the rest of this enrolled-agent test.
+    node.microstore_router()
+        .branch_frame_format()
+        .latch_gjbr02();
     let created: BranchRef = match ctrl_br
         .call(&BranchRpcReq::CreateBranch(create_req))
         .expect("create branch for controller-created orders table")
@@ -2055,4 +2076,178 @@ fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> R
     }
 
     node.shutdown()
+}
+
+#[test]
+fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Result<()> {
+    use contracts::{
+        branch::{BranchFrameFormat, BranchId, BranchOwner, BranchScope, CreateBranchReq},
+        branch_rpc::{BranchRpcReq, BranchRpcResp},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("single-node-gjbr02.img");
+    let lim = Limits::for_memory_budget(32 << 20)?;
+    drop(Pool::create_image(&img, 32 << 20, lim.clone())?);
+
+    let mk_cfg = || {
+        let mut cfg = base_cfg(&img, false);
+        cfg.datasets.buckets_enabled = true;
+        cfg.storage.media_class = MediaClass::Nvme;
+        cfg.storage.nvme_shards_per_disk = 4;
+        cfg
+    };
+
+    let node = AgentNode::start(mk_cfg())?;
+    assert_eq!(node.microstore_router().shards().len(), 4);
+    assert_eq!(
+        node.microstore_router().branch_frame_format().current(),
+        BranchFrameFormat::Gjbr02,
+        "single-node startup must latch GJBR02"
+    );
+
+    let pki = test_pki();
+    let pool = pki.console_peer_pool();
+    let br = pool.branch_client(node.rpc_addr(), Duration::from_secs(5))?;
+    assert_eq!(
+        br.call(&BranchRpcReq::GetFrameFormat)?,
+        BranchRpcResp::FrameFormat(BranchFrameFormat::Gjbr02)
+    );
+
+    let cat = pki.catalog(node.rpc_addr())?;
+    contracts::containers::Directory::create(
+        &cat,
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Bucket,
+            name: "single-node-br-bkt".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        },
+    )?;
+
+    let alice = BranchOwner::parse("arn:gamja:iam::tenant-a:role/dev-a/alice")?;
+    let bob = BranchOwner::parse("arn:gamja:iam::tenant-b:role/dev-b/bob")?;
+    let legacy_id = BranchId::parse("legacy-v1-branch")?;
+    let legacy_meta_key = [
+        contracts::branch_cow::BRANCH_META_PREFIX,
+        legacy_id.as_str().as_bytes(),
+    ]
+    .concat();
+
+    // Build an unowned catalog record and give it the pre-upgrade GJBR01 frame.
+    let legacy_shard = node
+        .microstore_router()
+        .shard_for_key_healthy(legacy_id.as_str().as_bytes())?;
+    legacy_shard
+        .branch_store()
+        .create_branch(&CreateBranchReq {
+            branch_id: legacy_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("single-node-br-bkt".into()),
+            as_of: None,
+            owner: None,
+        })?;
+    let store = legacy_shard.raw_store();
+    let v2 = store
+        .snapshot()?
+        .get(&legacy_meta_key)?
+        .expect("ownerless branch meta exists");
+    let mut body =
+        model::binary::verify_blake3_frame(&v2, model::binary::Magic::BranchRefV2.as_bytes(), 3)?
+            .to_vec();
+    assert_eq!(body.pop(), Some(0)); // GJBR02's absent owner tag
+    body[..2].copy_from_slice(&1u16.to_be_bytes());
+    let legacy =
+        model::binary::seal_blake3_frame(model::binary::Magic::BranchRef.as_bytes(), &body);
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&legacy_meta_key, &legacy)],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    drop(store);
+
+    let (ca, ctrl_cert, ctrl_key) = pki.ctrl_tls();
+    let controller = DirectPeerPool::new_mtls(ca, ctrl_cert, ctrl_key)?
+        .branch_client(node.rpc_addr(), Duration::from_secs(5))?;
+    assert!(matches!(
+        controller.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: legacy_id.clone(),
+            owner: bob.clone(),
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        controller.call(&BranchRpcReq::GetBranch(legacy_id.clone()))?,
+        BranchRpcResp::Branch(Some(branch)) if branch.owner.is_none()
+    ));
+
+    // Adopt owner via live mTLS RPC: CAS set-if-absent, idempotent repeat, conflict on mismatch.
+    assert_eq!(
+        br.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: legacy_id.clone(),
+            owner: alice.clone(),
+        })?,
+        BranchRpcResp::Unit
+    );
+    assert_eq!(
+        br.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: legacy_id.clone(),
+            owner: alice.clone(),
+        })?,
+        BranchRpcResp::Unit
+    );
+    assert!(matches!(
+        br.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: legacy_id.clone(),
+            owner: bob.clone(),
+        }),
+        Err(Error::Conflict(_))
+    ));
+
+    // Overlay write on the adopted branch keeps GJBR02 and preserves the adopted owner.
+    let view = legacy_shard.branch_store().open_view(&legacy_id, None)?;
+    view.put(b"k1", b"v1")?;
+    let raw_after = legacy_shard
+        .raw_store()
+        .snapshot()?
+        .get(&legacy_meta_key)?
+        .expect("legacy branch meta exists");
+    assert_eq!(&raw_after[..6], b"GJBR02");
+
+    // Newly created owned branch writes GJBR02 and round-trips owner over RPC.
+    let owned_id = BranchId::parse("owned-v2-branch")?;
+    let BranchRpcResp::CreatedBranch(created) =
+        br.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: owned_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("single-node-br-bkt".into()),
+            as_of: None,
+            owner: Some(bob.clone()),
+        }))?
+    else {
+        panic!("expected CreatedBranch");
+    };
+    assert_eq!(created.owner.as_ref(), Some(&bob));
+    drop((view, legacy_shard));
+    node.shutdown()?;
+
+    // Restart single-node agent and verify both owners survive with GJBR02 on disk.
+    let restarted = AgentNode::start(mk_cfg())?;
+    let br2 = pool.branch_client(restarted.rpc_addr(), Duration::from_secs(5))?;
+    let BranchRpcResp::Branch(Some(got_legacy)) = br2.call(&BranchRpcReq::GetBranch(legacy_id))?
+    else {
+        panic!("expected adopted legacy branch after restart");
+    };
+    assert_eq!(got_legacy.owner.as_ref(), Some(&alice));
+    assert_eq!(got_legacy.overlay_key_count, 1);
+
+    let BranchRpcResp::Branch(Some(got_owned)) = br2.call(&BranchRpcReq::GetBranch(owned_id))?
+    else {
+        panic!("expected owned branch after restart");
+    };
+    assert_eq!(got_owned.owner.as_ref(), Some(&bob));
+
+    restarted.shutdown()
 }

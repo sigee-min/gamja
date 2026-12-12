@@ -377,7 +377,7 @@ mod tests {
         names: &[&str],
     ) -> Result<ProjectionCatalogRecord> {
         let pid = ProjectionId::parse(id)?;
-        let proj = pool.projection_store();
+        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
         proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
             projection_id: pid.clone(),
             export_path: format!("/{id}"),
@@ -448,9 +448,11 @@ mod tests {
         assert!(!page_eof);
 
         // Mutate concurrently in the branch overlay: unlink alpha.txt and rename beta.txt -> delta.txt.
+        let fmt = contracts::branch::BranchFrameFormatSource::new_gjbr02();
         let ctx = OverlayStoreContext {
             store: &store,
             durability: &durability,
+            frame_format: &fmt,
         };
         unlink_entry_overlay(ctx, &record, ROOT_INODE, "alpha.txt")?;
         rename_entry_overlay(
@@ -550,7 +552,8 @@ mod tests {
                     "destination/keep.txt",
                 ],
             )?;
-            let proj = pool.projection_store();
+            let proj =
+                pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
             let old = proj.lookup(&pid, ROOT_INODE, "old", "alice", &[])?.inode;
             destination = proj
                 .lookup(&pid, ROOT_INODE, "destination", "alice", &[])?
@@ -622,7 +625,8 @@ mod tests {
 
         {
             let pool = Pool::open(std::slice::from_ref(&image), limits.clone())?;
-            let proj = pool.projection_store();
+            let proj =
+                pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
             assert_eq!(proj.getattr(&pid, ROOT_INODE, "alice", &[])?.full_path, "/");
             for (id, path) in [
                 (moved, "/destination/moved"),
@@ -672,7 +676,7 @@ mod tests {
         }
         let pool = Pool::open(std::slice::from_ref(&image), limits)?;
         assert_eq!(
-            pool.projection_store()
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
                 .lookup(&pid, overlay, "after-reopen.txt", "alice", &[])?
                 .full_path,
             "/destination/moved/deep/overlay/after-reopen.txt"
@@ -747,9 +751,11 @@ mod tests {
         let writer_record = record.clone();
 
         let writer = std::thread::spawn(move || -> Result<()> {
+            let fmt = contracts::branch::BranchFrameFormatSource::new_gjbr02();
             let ctx = OverlayStoreContext {
                 store: &writer_store,
                 durability: &writer_durability,
+                frame_format: &fmt,
             };
             for i in 0..32u64 {
                 create_entry_overlay(

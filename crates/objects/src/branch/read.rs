@@ -1,13 +1,11 @@
 use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
-use crate::branch_codec::{
-    BranchObjectEntry, ReceiptReadBody, decode_branch_entry, entry_to_object_info,
-};
+use crate::branch_codec::{decode_branch_entry, entry_to_object_info};
 use contracts::{
     branch::BranchSelector,
-    shard::{ReadBody, ReadReply, ReadRequest},
+    shard::{ReadReply, ReadRequest, range_reply},
 };
 use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result};
-use std::{io::Write, sync::Arc};
+use std::io::Write;
 
 impl BranchedObjectService {
     pub fn head_object_branch(
@@ -61,14 +59,10 @@ impl BranchedObjectService {
                 let entry = decode_branch_entry(&raw)?;
                 let object = entry_to_object_info(dataset, key, view.as_of_generation(), &entry)?
                     .ok_or(Error::NotFound)?;
-                let body: Box<dyn ReadBody> = match entry {
-                    BranchObjectEntry::Deleted => return Err(Error::NotFound),
-                    BranchObjectEntry::LiveReceipt { receipt, .. } => Box::new(ReceiptReadBody {
-                        blob: Arc::clone(&self.blob),
-                        receipt,
-                    }),
-                };
-                return Ok(ReadReply { object, body });
+                // A COW pre-image can still be resident in the approval journal.
+                // Read the selected receipt through its owning service, not the
+                // checkpointed Blob store alone.
+                return Ok(range_reply(&self.inner, object));
             }
             contracts::shard::open_local(
                 &self.inner,

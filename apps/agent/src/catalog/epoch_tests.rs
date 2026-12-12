@@ -85,9 +85,10 @@ fn open_owner(dir: &Path, name: &str) -> Result<Arc<Owner>> {
 }
 
 fn open_catalog(owner: &Arc<Owner>) -> Result<Arc<Catalog>> {
-    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
-        owner,
-    ))?);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+        Arc::clone(owner),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?);
     let config = toml::from_str("devices = []").unwrap();
     Catalog::open(
         Arc::clone(owner),

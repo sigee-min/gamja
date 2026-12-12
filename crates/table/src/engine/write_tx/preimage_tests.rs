@@ -203,8 +203,12 @@ fn one_snapshot_read_per_transition_across_restart_and_promotion() -> Result<()>
                 primary.clone(),
                 cluster.follower_stores[shard].clone(),
             );
-            let engine =
-                TableEngine::with_bridge(primary, Arc::new(Trace(bridge)), cluster.slab.clone());
+            let engine = TableEngine::with_bridge(
+                primary,
+                Arc::new(Trace(bridge)),
+                cluster.slab.clone(),
+                cluster.primary_engines[shard].branch_frame_format.clone(),
+            );
             for (size, count) in [(128, 0), (8192, 1), (300 * 1024, 2)] {
                 for expired in [false, true] {
                     exercise(&engine, size, count, expired)?;

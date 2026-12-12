@@ -1,0 +1,218 @@
+//! Atomic COW branch pre-image capture inside authoritative [`MetadataStore`] write transactions.
+//!
+//! Single Source of Truth for object-layer `\x82branch_hist/`, `\x82branch_main/last_write_gen`,
+//! `\x82branch_hgen/`, and `\x82branch_ts/` updates: every `MetadataStore` object mutation (put, prepared put,
+//! clone, compose, idempotent publication, delete, rename, and checkpoint materialization)
+//! records the serialized previous `OBJECTS` entry in the exact same WAL/CoW transaction.
+
+use crate::{MetadataStore, format::OperationRecord};
+use contracts::branch_cow::{
+    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, HistoryChangeKind,
+    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_overlay_value,
+    encode_object_preimage_bytes, pins,
+};
+use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
+
+/// Pre-mutation object state captured inside a serialized write transaction.
+#[derive(Clone, Debug)]
+pub(crate) struct ObjectPreimage {
+    dataset: DatasetId,
+    key: String,
+    previous: Option<(PreparedReceipt, Vec<u8>)>,
+    change: HistoryChangeKind,
+}
+
+impl ObjectPreimage {
+    /// Decode the pre-mutation `(PreparedReceipt, application_metadata)` from a raw `OBJECTS` row.
+    pub(crate) fn from_raw(
+        dataset: DatasetId,
+        key: &str,
+        raw: Option<&[u8]>,
+        change: HistoryChangeKind,
+    ) -> Result<Self> {
+        let previous = match raw {
+            None => None,
+            Some(bytes) => {
+                let record = OperationRecord::decode(bytes)?;
+                let committed = record.committed_object()?;
+                Some((committed.receipt, record.application_metadata))
+            }
+        };
+        Ok(Self {
+            dataset,
+            key: key.to_owned(),
+            previous,
+            change,
+        })
+    }
+}
+
+/// Check whether live pins or recorded timestamps require native object COW.
+pub(crate) fn has_branch_history_demand_snapshot(snapshot: &volume::Snapshot) -> Result<bool> {
+    for prefix in [BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX] {
+        if snapshot.may_contain_prefix(prefix)
+            && !snapshot.scan_prefix(prefix, None, 1)?.entries.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    if !snapshot.may_contain_prefix(pins::PREFIX) {
+        return Ok(false);
+    }
+    let now_ms = now_ms();
+    use std::ops::ControlFlow;
+    let result =
+        volume::PageCursorIter::from_fetcher(pins::PREFIX, 64, |after: Option<&[u8]>, limit| {
+            snapshot.scan_prefix(pins::PREFIX, after, limit)
+        })
+        .visit_until(|key, value| {
+            Ok(if pins::decode(key, value)?.kind.active(now_ms) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+    Ok(result.is_some())
+}
+
+pub(crate) fn has_branch_history_demand_raw(raw: &mut dyn kv::RawKv) -> Result<bool> {
+    Ok(has_raw_prefix(raw, BRANCH_TS_PREFIX)? || has_active_pin_raw(raw)?)
+}
+
+fn has_raw_prefix(raw: &mut dyn kv::RawKv, prefix: &[u8]) -> Result<bool> {
+    Ok(raw
+        .scan_raw(Some(prefix), 1)?
+        .entries
+        .first()
+        .is_some_and(|(key, _)| key.starts_with(prefix)))
+}
+
+fn has_active_pin_raw(raw: &mut dyn kv::RawKv) -> Result<bool> {
+    if has_raw_prefix(raw, BRANCH_PIN_PREFIX)? {
+        return Ok(true);
+    }
+    let mut cursor = pins::PREFIX.to_vec();
+    let now_ms = now_ms();
+    loop {
+        let page = raw.scan_raw(Some(&cursor), 64)?;
+        for (key, value) in &page.entries {
+            if !key.starts_with(pins::PREFIX) {
+                return Ok(false);
+            }
+            if pins::decode(key, value)?.kind.active(now_ms) {
+                return Ok(true);
+            }
+        }
+        let Some((last, _)) = page.entries.last() else {
+            return Ok(false);
+        };
+        cursor = last.clone();
+    }
+}
+
+impl MetadataStore {
+    /// Start a serialized write transaction for an object mutation.
+    ///
+    /// Without history demand, returns a dataset-sharded overlay transaction
+    /// (`capture_cow = false`). If a pin or timestamp exists when the write begins,
+    /// upgrades to an exclusive
+    /// native `volume::Transaction` (`capture_cow = true`) serialized with `BranchStore` so the
+    /// object mutation, history pre-image, and change index commit atomically at one generation.
+    pub(crate) fn begin_object_mutation_tx(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<(kv::WriteTransaction<'_>, bool)> {
+        if has_branch_history_demand_snapshot(&self.database.raw_store().snapshot()?)? {
+            return Ok((self.database.begin_native_write()?, true));
+        }
+        let tx = self.database.begin_write_for(dataset.0)?;
+        if tx.with_raw_kv(has_branch_history_demand_raw)? {
+            drop(tx);
+            return Ok((self.database.begin_native_write()?, true));
+        }
+        Ok((tx, false))
+    }
+
+    /// Stage COW pre-images for one or more object mutations inside the active write transaction.
+    ///
+    /// Re-checks history demand inside the transaction before staging side rows.
+    pub(crate) fn stage_cow_preimages(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        preimages: &[ObjectPreimage],
+    ) -> Result<()> {
+        if preimages.is_empty() {
+            return Ok(());
+        }
+        tx.with_raw_kv(|raw| {
+            let has_timestamps = has_raw_prefix(raw, BRANCH_TS_PREFIX)?;
+            if !has_timestamps && !has_active_pin_raw(raw)? {
+                return Ok(());
+            }
+            let last_main_gen = match raw.get(BRANCH_MAIN_LAST_GEN)? {
+                Some(bytes) => {
+                    if bytes.len() != 8 {
+                        return Err(Error::corruption("invalid branch main_last_write_gen"));
+                    }
+                    binary::read_u64_be(&bytes)?
+                }
+                None => 0,
+            };
+            let write_gen = raw.store_generation().max(last_main_gen).saturating_add(1);
+
+            for preimage in preimages {
+                let obj_key = branch_obj_key(preimage.dataset, &preimage.key)?;
+                let (hist_key, gen_key) = branch_hist_pair_keys(&obj_key, write_gen)?;
+                let payload = encode_object_preimage_bytes(
+                    preimage
+                        .previous
+                        .as_ref()
+                        .map(|(receipt, meta)| (receipt, meta.as_slice())),
+                )?;
+                let encoded = encode_live_overlay_value(&payload, volume::tree::MAX_VALUE_BYTES)?;
+                raw.put(&hist_key, &encoded)?;
+                raw.put(&gen_key, &preimage.change.encode())?;
+                #[cfg(test)]
+                fault::check_injected_fault()?;
+            }
+
+            let gen_bytes = write_gen.to_be_bytes();
+            raw.put(BRANCH_MAIN_LAST_GEN, &gen_bytes)?;
+            if has_timestamps {
+                let ts_key = branch_ts_key(now_ms(), write_gen);
+                raw.put(&ts_key, &gen_bytes)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) use fault::{arm_next_history_stage_failure, disarm_history_stage_failure};
+
+#[cfg(test)]
+mod fault {
+    use model::{Error, Result};
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_NEXT_HISTORY_STAGE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn check_injected_fault() -> Result<()> {
+        if FAIL_NEXT_HISTORY_STAGE.replace(false) {
+            return Err(Error::Io(std::io::Error::other(
+                "injected COW history staging failure",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn arm_next_history_stage_failure() {
+        FAIL_NEXT_HISTORY_STAGE.set(true);
+    }
+
+    pub(crate) fn disarm_history_stage_failure() {
+        FAIL_NEXT_HISTORY_STAGE.set(false);
+    }
+}

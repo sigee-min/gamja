@@ -667,7 +667,7 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
     // 1. Live object, shared clone + deleted source, dead unshared object, and already-retired op.
     let live_data = pattern_bytes(160_000, 301);
     let shared_data = pattern_bytes(1024 * 1024, 302);
-    let dead_data = pattern_bytes(200_000, 303);
+    let post_pin_data = pattern_bytes(200_000, 303);
     let base_pinned_data = pattern_bytes(140_000, 304);
     let branch_row_data = pattern_bytes(32 * 1024, 305);
     let main_row_data = pattern_bytes(64 * 1024, 306);
@@ -703,7 +703,6 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
             &[],
         )?
         .into_info();
-    let _ = base_pinned;
 
     // 2. Prepared and Aborted blob stages.
     let _prepared = pool.blob().prepare(
@@ -730,26 +729,48 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
 
     // 4. Active COW branch with base pin + branch overlay receipt + branch overlay row.
     pool.raw_store().seal_active_data_segments()?;
-    let branches = BranchStore::new(pool.raw_store());
+    let branches = BranchStore::new(
+        pool.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let branch_id = BranchId::parse("parity-branch")?;
     branches.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
         parent_branch: None,
         scope: BranchScope::Bucket("parity".into()),
         as_of: None,
+        owner: None,
     })?;
     objs.delete_object(DatasetId(1), "base-pinned", ObjectCondition::Any)?;
 
-    // Unshared object created and deleted AFTER branch creation so it is genuinely dead & unpinned.
-    objs.put_object(
-        DatasetId(1),
-        "dead-unshared",
-        &mut Cursor::new(&dead_data),
-        ObjectCondition::Missing,
-        &[],
-    )?
-    .into_info();
-    objs.delete_object(DatasetId(1), "dead-unshared", ObjectCondition::Any)?;
+    // #1481 now captures the deleted object's preimage even when it was created after the pin.
+    // The history receipt therefore stays live while the branch exists.
+    let deleted = objs
+        .put_object(
+            DatasetId(1),
+            "post-pin-deleted",
+            &mut Cursor::new(&post_pin_data),
+            ObjectCondition::Missing,
+            &[],
+        )?
+        .into_info();
+    objs.delete_object(DatasetId(1), "post-pin-deleted", ObjectCondition::Any)?;
+
+    // A committed stage created after the pin with no namespace or history root is genuinely dead.
+    let unrooted = pool.blob().prepare(
+        DatasetId(2),
+        OperationId(888),
+        &mut Cursor::new(&pattern_bytes(200_000, 310)),
+    )?;
+    pool.blob()
+        .apply_decision(&model::OperationDecision::Committed(
+            model::CommittedObject {
+                dataset_id: unrooted.dataset_id,
+                key: "unrooted".into(),
+                generation: 1,
+                receipt: unrooted.clone(),
+            },
+        ))?;
 
     let branch_rcpt = pool.blob().prepare(
         DatasetId(1),
@@ -797,6 +818,18 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
         .map(|(dataset, op, _, _)| (*dataset, *op))
         .collect();
     assert!(!dead.is_empty());
+    assert!(dead.contains(&(unrooted.dataset_id, unrooted.operation_id)));
+    for receipt in [
+        object_receipt(&base_pinned),
+        object_receipt(&deleted),
+        &branch_rcpt,
+    ] {
+        assert!(
+            class
+                .stages
+                .contains(&(receipt.dataset_id, receipt.operation_id, true, false))
+        );
+    }
     assert!(class.stages.iter().any(|(_, _, live, _)| *live));
     assert!(class.shared_manifests.iter().any(|(_, live)| *live));
     assert!(class.marked_operations > 0 && class.marked_shared_manifests > 0);
@@ -807,14 +840,40 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
     for (dataset, op) in &dead {
         assert!(native::retired(&snap, *dataset, *op)?.is_some());
     }
+    assert!(
+        snap.scan_prefix(
+            &native::manifest_prefix(unrooted.dataset_id, unrooted.operation_id),
+            None,
+            1,
+        )?
+        .entries
+        .is_empty()
+    );
     drop(snap);
     drop((objs, branches, branch_view, pool));
 
     let reopened = Pool::open(&[image], volume::Limits::default())?;
     let snap = reopened.raw_store().snapshot()?;
     assert_eq!(snap.get(main_row_key)?.unwrap().as_ref(), main_row_data);
-    let r_branches = BranchStore::new(reopened.raw_store());
+    let r_branches = BranchStore::new(
+        reopened.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let r_view = r_branches.open_view(&branch_id, None)?;
     assert_eq!(r_view.get(br_row_key)?.unwrap().as_ref(), branch_row_data);
+    let encoded = r_view.get(b"branch-rcpt")?.unwrap();
+    let (receipt, meta) = crate::branch::keys::decode_receipt_payload(&encoded)?.unwrap();
+    assert_eq!((receipt, meta), (branch_rcpt.clone(), b"meta".as_slice()));
+    for (receipt, expected) in [
+        (object_receipt(&base_pinned), base_pinned_data),
+        (object_receipt(&deleted), post_pin_data),
+        (&branch_rcpt, pattern_bytes(100_000, 309)),
+    ] {
+        let mut body = Vec::new();
+        reopened
+            .blob()
+            .read_range(receipt, 0, receipt.logical_bytes, &mut body)?;
+        assert_eq!(body, expected);
+    }
     Ok(())
 }

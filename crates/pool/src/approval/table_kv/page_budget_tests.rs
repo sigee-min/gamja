@@ -139,6 +139,7 @@ impl RoutedCluster {
                     shards_override: Some(SHARDS),
                 }],
                 32 << 20,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?);
             assert_eq!(router.shards().len(), SHARDS);
             router.install_shard_replication_router();

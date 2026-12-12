@@ -177,10 +177,20 @@ fn queued_fences_and_cdc_survive_restart_and_promotion() -> Result<()> {
         verify(engine, 2)?;
     }
     cluster.restart();
-    for (primary, follower) in cluster.primary_stores.iter().zip(&cluster.follower_stores) {
-        for (owner, peer, rounds) in [(primary, follower, 2), (follower, primary, 3)] {
+    for shard in 0..cluster.shard_count() {
+        let primary = &cluster.primary_stores[shard];
+        let follower = &cluster.follower_stores[shard];
+        for (owner, peer, current, rounds) in [
+            (primary, follower, &cluster.primary_engines[shard], 2),
+            (follower, primary, &cluster.follower_engines[shard], 3),
+        ] {
             let bridge = ReplicatedTableKvBridge::primary(owner.clone(), peer.clone());
-            let engine = TableEngine::with_bridge(owner.clone(), bridge, cluster.slab.clone());
+            let engine = TableEngine::with_bridge(
+                owner.clone(),
+                bridge,
+                cluster.slab.clone(),
+                current.branch_frame_format.clone(),
+            );
             verify(&engine, rounds)?;
             let writer = fenced(&engine, TARGET)?;
             contend(&engine, &writer, peer, rounds + 1)?;
@@ -318,6 +328,7 @@ fn continuous_refill_hands_off_after_each_commit_and_reclaims_slabs() -> Result<
         cluster.follower_stores[0].clone(),
         bridge,
         cluster.slab.clone(),
+        cluster.follower_engines[0].branch_frame_format.clone(),
     );
     assert_eq!(
         get(&promoted, TARGET, tkey("row", None), true)?,

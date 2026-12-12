@@ -15,6 +15,7 @@ pub(super) const GATEWAY_S3_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/objects/activation",
         "arn:gamja:rpc:::/v1/objects/clone",
         "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/branch/stack",
         "arn:gamja:rpc:::/v1/autorag/read",
         "arn:gamja:rpc:::/v1/autorag/event",
         "arn:gamja:rpc:::/v1/shield/read",
@@ -111,6 +112,7 @@ pub(super) const GATEWAY_TABLE_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",
         "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/branch/stack",
         "arn:gamja:rpc:::/v1/branch/table",
         "arn:gamja:rpc:::/v1/shield/read",
         "arn:gamja:rpc:::/v1/shield/event"

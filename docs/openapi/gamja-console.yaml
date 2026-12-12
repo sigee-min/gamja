@@ -276,6 +276,165 @@ components:
         generation:
           type: integer
           format: int64
+    StackAsOfPoint:
+      description: 'Point-in-time anchor for a stack branch (`latest` or `timestamp_ms`; `generation` is rejected).'
+      oneOf:
+        - type: object
+          required: [kind]
+          properties:
+            kind:
+              type: string
+              enum: [latest]
+        - type: object
+          required: [kind, value]
+          properties:
+            kind:
+              type: string
+              enum: [timestamp_ms]
+            value:
+              type: integer
+              format: int64
+              minimum: 0
+    StackMemberSpec:
+      type: object
+      required: [service, resource]
+      properties:
+        service:
+          type: string
+          enum: [s3, table, vector, rdb, kv]
+          description: 'Resource service kind (`s3`, `table`, and `vector` are supported in Phase A1).'
+        resource:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: 'Resource name (`_gamja.*` platform tables are rejected).'
+    CreateStackReq:
+      type: object
+      required: [name, members, as_of]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 'Stack branch name (`[A-Za-z0-9._-]`, excluding `.`, `..`, and `main`).'
+        members:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/StackMemberSpec'
+        as_of:
+          $ref: '#/components/schemas/StackAsOfPoint'
+    DeleteStackReq:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+    DeleteStackResp:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: boolean
+    StackMember:
+      type: object
+      required:
+        - service
+        - resource
+        - shard_id
+        - resource_id
+        - branch_id
+        - base_timestamp_ms
+        - base_generation
+      properties:
+        service:
+          type: string
+          enum: [s3, table, vector, rdb, kv]
+        resource:
+          type: string
+        shard_id:
+          type: integer
+          format: int32
+          minimum: 0
+        resource_id:
+          type: string
+        branch_id:
+          type: string
+        base_timestamp_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        base_generation:
+          type: integer
+          format: int64
+          minimum: 0
+    StackRef:
+      type: object
+      required:
+        - stack_id
+        - name
+        - account
+        - region
+        - arn
+        - as_of_ms
+        - state
+        - step
+        - members
+        - created_at_ms
+        - updated_at_ms
+        - owner_principal
+        - error
+      properties:
+        stack_id:
+          type: string
+        name:
+          type: string
+        account:
+          type: string
+        region:
+          type: string
+        arn:
+          type: string
+        as_of_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        state:
+          type: string
+          enum: [Creating, Ready, Compensating, Deleting, Failed]
+        step:
+          type: integer
+          format: int32
+          minimum: 0
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/StackMember'
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        owner_principal:
+          type: string
+        error:
+          type: [string, 'null']
+    StackRefPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StackRef'
+        next_cursor:
+          type: [string, 'null']
     CreateProjectionReq:
       type: object
       required: [projection_id, source, mode]
@@ -2632,6 +2791,99 @@ paths:
       responses:
         '200':
           description: Resolved generation
+  /console/api/user/stack-branches:
+    get:
+      tags: [User Space]
+      summary: List multi-resource stack branches visible to the authenticated user
+      description: 'Requires IAM permission `branch:ListBranches` on `arn:gamja:branch:{region}:{account}:stack/*`.'
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: prefix
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated stack branch list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StackRefPage'
+    post:
+      tags: [User Space]
+      summary: Create a point-in-time multi-resource stack branch within caller IAM scope
+      description: 'Requires IAM permission `branch:CreateBranch` on `arn:gamja:branch:{region}:{account}:stack/{name}` plus read access on each member resource (`s3:GetObject`, `dynamodb:GetItem`, `gamjavector:Query`, `rds-data:ExecuteStatement`, or `kvstore:DescribeClusters`).'
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateStackReq'
+      responses:
+        '200':
+          description: 'Created `StackRef`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StackRef'
+  /console/api/user/stack-branches/get:
+    get:
+      tags: [User Space]
+      summary: Get a multi-resource stack branch by name
+      description: 'Requires IAM permission `branch:GetBranch` on `arn:gamja:branch:{region}:{account}:stack/{name}`.'
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: 'Matching `StackRef`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StackRef'
+  /console/api/user/stack-branches/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an authorized multi-resource stack branch
+      description: 'Requires IAM permission `branch:DeleteBranch` on `arn:gamja:branch:{region}:{account}:stack/{name}`.'
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteStackReq'
+      responses:
+        '200':
+          description: Deletion confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteStackResp'
   /console/api/user/projections:
     get:
       tags: [User Space]

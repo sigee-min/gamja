@@ -12,9 +12,9 @@ use crate::branch::{
     keys as pool_keys,
 };
 use branch::{
-    codec::{State, encode_ref},
+    codec::{State, encode_branch_rewrite},
     keys,
-    view::{OverlaySnapshot, get_branch_from_snapshot},
+    view::{OverlaySnapshot, stored_branch_from_snapshot},
 };
 use contracts::{
     branch::BranchStatus,
@@ -198,7 +198,7 @@ impl OverlayMutation<'_> {
         let store = view.inner.store();
         let overlay_snap = view.inner.snapshot()?;
         let snap = overlay_snap.store_snapshot();
-        let mut meta = get_branch_from_snapshot(snap, &branch_id)?;
+        let (mut meta, stored) = stored_branch_from_snapshot(snap, &branch_id)?;
         if meta.status != BranchStatus::Active {
             return Err(Error::Conflict(
                 format!("branch '{branch_id}' is not active").into(),
@@ -215,9 +215,13 @@ impl OverlayMutation<'_> {
         let has_children = has_active_child_branch_snap(snap, &branch_id)?;
         let meta_key = keys::branch_meta_key(&branch_id);
         let tombstone = keys::encode_tombstone();
+        // Read the frame format once per batch and use it for both sizing and commit.
+        let frame_format = view.frame_format.current();
         // The overlay count is a fixed-width field in the encoded catalog entry.
-        let catalog_bytes =
-            meta_key.len() + encode_ref(&meta)?.len() + state_key.len() + State::ENCODED_BYTES;
+        let catalog_bytes = meta_key.len()
+            + encode_branch_rewrite(&meta, stored, frame_format)?.len()
+            + state_key.len()
+            + State::ENCODED_BYTES;
         let budget = BatchBudget {
             snap,
             branch_id: &branch_id,
@@ -293,7 +297,7 @@ impl OverlayMutation<'_> {
         drop(overlay_snap);
 
         meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
-        let encoded_meta = encode_ref(&meta)?;
+        let encoded_meta = encode_branch_rewrite(&meta, stored, frame_format)?;
         state.last_overlay_gen = write_gen;
         let encoded_state = state.encode();
 

@@ -75,14 +75,16 @@ fn build_table_schema(id: TableId) -> TableSchema {
     }
 }
 
-pub(super) fn run_table() -> Result<u64> {
+pub(super) fn run_table(
+    branch_frame_format: &contracts::branch::BranchFrameFormatSource,
+) -> Result<u64> {
     let dir = tempfile::tempdir()?;
     let store = open_temp_store(dir.path(), "table-metrics.img", 16 << 20)?;
     let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let engine = TableEngine::new(store, slab);
+    let engine = TableEngine::new(store, slab, branch_frame_format.clone());
     let table_id = TableId(526);
     engine.create_table(&build_table_schema(table_id))?;
 
@@ -455,7 +457,9 @@ fn make_s3_request<T>(input: T, method: http::Method, path: &str) -> S3Request<T
     }
 }
 
-pub(super) fn run_s3() -> Result<u64> {
+pub(super) fn run_s3(
+    _branch_frame_format: &contracts::branch::BranchFrameFormatSource,
+) -> Result<u64> {
     let objects = Arc::new(DeterministicMemObjects::default());
     let parts = Arc::new(DeterministicMemObjects::default());
     let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));

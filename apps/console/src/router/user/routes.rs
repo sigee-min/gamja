@@ -70,6 +70,7 @@ pub(super) enum UserDomain {
     Volumes,
     Webhooks,
     Branches,
+    StackBranches,
     Projections,
     AutoRag,
     Rdb,
@@ -101,6 +102,11 @@ pub(super) const DOMAIN_ROUTES: &[DomainRouteSpec] = &[
         base_path: "/console/api/user/branches",
         prefix: "/console/api/user/branches/",
         domain: UserDomain::Branches,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/stack-branches",
+        prefix: "/console/api/user/stack-branches/",
+        domain: UserDomain::StackBranches,
     },
     DomainRouteSpec {
         base_path: "/console/api/user/projections",

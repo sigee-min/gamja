@@ -289,13 +289,18 @@ impl Runtime {
         self.bound.pool.filesystem(dataset, create)
     }
 
-    pub fn block_owner(self: &Arc<Self>, shard: ShardId) -> Block {
+    pub fn block_owner(
+        self: &Arc<Self>,
+        shard: ShardId,
+        frame_format: contracts::branch::BranchFrameFormatSource,
+    ) -> Block {
         Block::new(
             self.clone(),
             Arc::new(pool_block::NativeBlockShard::new(
                 self.bound.pool.store.clone(),
                 shard,
                 self.bound.pool.blob.slab().clone(),
+                frame_format,
             )),
         )
     }

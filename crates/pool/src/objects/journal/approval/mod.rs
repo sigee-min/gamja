@@ -296,7 +296,7 @@ pub fn checkpoint<'store>(
         return Ok((tx, false));
     }
     pool.metadata
-        .stage_native_objects(tx, &[&description.object], |raw| {
+        .stage_native_object(tx, &description.object, |raw| {
             pool.blob
                 .checkpoint_extents_in(raw, receipt, &description.ptrs)
         })

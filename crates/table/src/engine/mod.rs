@@ -95,14 +95,19 @@ pub struct TableEngine {
     pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
     pub(crate) schema_fences: Arc<[(TableId, u64)]>,
+    pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
     #[cfg(test)]
     pub(crate) spfresh_indexes: SpfreshIndexCache,
 }
 
 impl TableEngine {
     /// Opens a standalone local `TableEngine` atop `store` without a [`KvDurabilityPort`].
-    pub fn new(store: Arc<Store>, slab_port: Arc<dyn SlabPort>) -> Self {
-        Self::with_bridge_slot(store, BridgeSlot::none(), slab_port)
+    pub fn new(
+        store: Arc<Store>,
+        slab_port: Arc<dyn SlabPort>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
+    ) -> Self {
+        Self::with_bridge_slot(store, BridgeSlot::none(), slab_port, branch_frame_format)
     }
 
     /// Opens a `TableEngine` atop `store` with a custom [`KvDurabilityPort`].
@@ -110,14 +115,24 @@ impl TableEngine {
         store: Arc<Store>,
         bridge: Arc<dyn KvDurabilityPort>,
         slab_port: Arc<dyn SlabPort>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Self {
-        Self::with_bridge_slot(store, BridgeSlot::some(bridge), slab_port)
+        Self::with_bridge_slot(
+            store,
+            BridgeSlot::some(bridge),
+            slab_port,
+            branch_frame_format,
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(store: Arc<Store>) -> Self {
         let slab_port = cold_runtime::test_slab_port_for_store(&store);
-        Self::new(store, slab_port)
+        Self::new(
+            store,
+            slab_port,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
     }
 
     #[cfg(test)]
@@ -126,13 +141,19 @@ impl TableEngine {
         bridge: Arc<dyn KvDurabilityPort>,
     ) -> Self {
         let slab_port = cold_runtime::test_slab_port_for_store(&store);
-        Self::with_bridge(store, bridge, slab_port)
+        Self::with_bridge(
+            store,
+            bridge,
+            slab_port,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
     }
 
     fn with_bridge_slot(
         store: Arc<Store>,
         bridge: BridgeSlot,
         slab_port: Arc<dyn SlabPort>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Self {
         let schema_catalog = SchemaCatalog::new();
         let vector_registry = VectorIndexRegistry::new();
@@ -160,6 +181,7 @@ impl TableEngine {
             vector_maint_lock,
             vector_perf,
             schema_fences: Arc::from([]),
+            branch_frame_format,
             #[cfg(test)]
             spfresh_indexes,
         };
@@ -702,7 +724,11 @@ mod tests {
     -> Result<()> {
         let (_dir, store) = crate::test_support::temp_store("plat-slab", 64 << 20)?;
         let slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
-        let engine = TableEngine::new(store.clone(), slab);
+        let engine = TableEngine::new(
+            store.clone(),
+            slab,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
 
         let user_tid = TableId(501);
         let user_schema = simple_schema(user_tid, "tenant_orders", "pk", false);

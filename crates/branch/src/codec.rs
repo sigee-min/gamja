@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! Single Source of Truth (SSOT) for `GJBR01` BLAKE3-sealed [`BranchRef`] binary frames
-//! and [`State`] persistence encoding.
+//! Single Source of Truth (SSOT) for `GJBR01`/`GJBR02` BLAKE3-sealed [`BranchRef`] binary
+//! frames and [`State`] persistence encoding.
 
 use contracts::branch::{
-    BranchId, BranchRef, BranchScope, BranchStatus, MAX_BRANCH_ID_BYTES, MAX_BRANCH_SCOPE_BYTES,
+    BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope, BranchStatus,
+    MAX_BRANCH_ID_BYTES, MAX_BRANCH_OWNER_BYTES, MAX_BRANCH_SCOPE_BYTES,
 };
 use model::{
     Error, Result,
@@ -12,66 +13,101 @@ use model::{
     },
 };
 
-/// Canonical magic header for BLAKE3-sealed [`BranchRef`] catalog entries.
+/// Canonical magic header for legacy `GJBR01` BLAKE3-sealed [`BranchRef`] catalog entries.
 pub const REF_MAGIC: &[u8; 6] = &Magic::BranchRef.as_6();
-/// Current binary wire format version for `GJBR01` frames.
+/// Canonical magic header for `GJBR02` BLAKE3-sealed [`BranchRef`] entries carrying optional owner.
+pub const REF_MAGIC_V2: &[u8; 6] = &Magic::BranchRefV2.as_6();
+/// Binary wire format version for `GJBR01` frames.
 pub const REF_VERSION: u16 = 1;
+/// Binary wire format version for `GJBR02` frames.
+pub const REF_VERSION_V2: u16 = 2;
 const BRANCH_REF_MIN_BODY_BYTES: usize = 2 + 2 + 1 + 1 + 2 + 8 * 4 + 1;
+const BRANCH_REF_V2_MIN_BODY_BYTES: usize = BRANCH_REF_MIN_BODY_BYTES + 1;
 
-/// Encodes a [`BranchRef`] into the canonical `GJBR01` BLAKE3-sealed binary frame.
-pub fn encode_ref(meta: &BranchRef) -> Result<Vec<u8>> {
-    meta.scope.validate()?;
-    seal_blake3_frame_with(REF_MAGIC, 96, |out| {
-        let mut w = BinaryWriter::from_vec(std::mem::take(out));
-        let res = (|| -> Result<()> {
-            w.write_u16_be(REF_VERSION);
-            w.write_str_u16(
-                meta.branch_id.as_str(),
-                MAX_BRANCH_ID_BYTES,
-                "branch_id",
-                Endian::Big,
-            )?;
-            w.write_opt_str_u16(
-                meta.parent_branch.as_ref().map(BranchId::as_str),
-                MAX_BRANCH_ID_BYTES,
-                "parent_branch",
-                Endian::Big,
-            )?;
-            let scope_tag = match &meta.scope {
-                BranchScope::Bucket(_) => 0u8,
-                BranchScope::Table(_) => 1u8,
-                BranchScope::Volume(_) => 2u8,
-                BranchScope::Namespace(_) => 3u8,
-            };
-            w.write_u8(scope_tag);
-            w.write_str_u16(
-                meta.scope.target(),
-                MAX_BRANCH_SCOPE_BYTES,
-                "branch_scope",
-                Endian::Big,
-            )?;
-            w.write_u64_be(meta.base_generation);
-            w.write_u64_be(meta.base_timestamp_ms);
-            w.write_u64_be(meta.created_at_ms);
-            w.write_u64_be(meta.overlay_key_count);
-            w.write_u8(match meta.status {
-                BranchStatus::Active => 0,
-                BranchStatus::Merged => 1,
-                BranchStatus::Deleted => 2,
-            });
-            Ok(())
-        })();
-        *out = w.into_bytes();
-        res
-    })
+fn write_common_fields(w: &mut BinaryWriter, version: u16, meta: &BranchRef) -> Result<()> {
+    w.write_u16_be(version);
+    w.write_str_u16(
+        meta.branch_id.as_str(),
+        MAX_BRANCH_ID_BYTES,
+        "branch_id",
+        Endian::Big,
+    )?;
+    w.write_opt_str_u16(
+        meta.parent_branch.as_ref().map(BranchId::as_str),
+        MAX_BRANCH_ID_BYTES,
+        "parent_branch",
+        Endian::Big,
+    )?;
+    let scope_tag = match &meta.scope {
+        BranchScope::Bucket(_) => 0u8,
+        BranchScope::Table(_) => 1u8,
+        BranchScope::Volume(_) => 2u8,
+        BranchScope::Namespace(_) => 3u8,
+    };
+    w.write_u8(scope_tag);
+    w.write_str_u16(
+        meta.scope.target(),
+        MAX_BRANCH_SCOPE_BYTES,
+        "branch_scope",
+        Endian::Big,
+    )?;
+    w.write_u64_be(meta.base_generation);
+    w.write_u64_be(meta.base_timestamp_ms);
+    w.write_u64_be(meta.created_at_ms);
+    w.write_u64_be(meta.overlay_key_count);
+    w.write_u8(match meta.status {
+        BranchStatus::Active => 0,
+        BranchStatus::Merged => 1,
+        BranchStatus::Deleted => 2,
+    });
+    Ok(())
 }
 
-/// Decodes and BLAKE3-verifies a `GJBR01` [`BranchRef`] frame (hard-cut: rejects legacy JSON).
-pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
-    let body = verify_blake3_frame(bytes, REF_MAGIC, BRANCH_REF_MIN_BODY_BYTES)?;
-    let mut r = BinaryReader::new(body, "BranchRef");
+/// Encodes a [`BranchRef`] using the active [`BranchFrameFormat`] read from the process's
+/// [`contracts::branch::BranchFrameFormatSource`].
+///
+/// Fails closed with [`Error::FeatureNotActive`] if asked to encode an owned branch in `GJBR01`.
+pub fn encode_branch_ref(meta: &BranchRef, format: BranchFrameFormat) -> Result<Vec<u8>> {
+    meta.scope.validate()?;
+    match format {
+        BranchFrameFormat::Gjbr01 => {
+            if meta.owner.is_some() {
+                return Err(Error::FeatureNotActive);
+            }
+            seal_blake3_frame_with(REF_MAGIC, 96, |out| {
+                let mut w = BinaryWriter::from_vec(std::mem::take(out));
+                let res = write_common_fields(&mut w, REF_VERSION, meta);
+                *out = w.into_bytes();
+                res
+            })
+        }
+        BranchFrameFormat::Gjbr02 => seal_blake3_frame_with(REF_MAGIC_V2, 128, |out| {
+            let mut w = BinaryWriter::from_vec(std::mem::take(out));
+            let res = (|| -> Result<()> {
+                write_common_fields(&mut w, REF_VERSION_V2, meta)?;
+                match &meta.owner {
+                    None => w.write_u8(0),
+                    Some(owner) => {
+                        w.write_u8(1);
+                        w.write_str_u16(
+                            owner.as_str(),
+                            MAX_BRANCH_OWNER_BYTES,
+                            "owner",
+                            Endian::Big,
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            *out = w.into_bytes();
+            res
+        }),
+    }
+}
+
+fn read_common_fields(r: &mut BinaryReader<'_>, expected_version: u16) -> Result<BranchRef> {
     let version = r.read_u16_be()?;
-    if version != REF_VERSION {
+    if version != expected_version {
         return Err(Error::Corruption(
             format!("corrupt BranchRef: unsupported version {version}").into(),
         ));
@@ -118,7 +154,6 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
             ));
         }
     };
-    r.finish()?;
     Ok(BranchRef {
         branch_id,
         parent_branch,
@@ -128,7 +163,69 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
         created_at_ms,
         overlay_key_count,
         status,
+        owner: None,
     })
+}
+
+/// Strictly decodes and BLAKE3-verifies a legacy `GJBR01` [`BranchRef`] frame (`owner: None`).
+pub fn decode_ref_v1(bytes: &[u8]) -> Result<BranchRef> {
+    let body = verify_blake3_frame(bytes, REF_MAGIC, BRANCH_REF_MIN_BODY_BYTES)?;
+    let mut r = BinaryReader::new(body, "BranchRef");
+    let meta = read_common_fields(&mut r, REF_VERSION)?;
+    r.finish()?;
+    Ok(meta)
+}
+
+fn decode_ref_v2(bytes: &[u8]) -> Result<BranchRef> {
+    let body = verify_blake3_frame(bytes, REF_MAGIC_V2, BRANCH_REF_V2_MIN_BODY_BYTES)?;
+    let mut r = BinaryReader::new(body, "BranchRefV2");
+    let mut meta = read_common_fields(&mut r, REF_VERSION_V2)?;
+    meta.owner = match r.read_u8()? {
+        0 => None,
+        1 => {
+            let raw = r.read_str_u16(MAX_BRANCH_OWNER_BYTES, "owner", Endian::Big)?;
+            let owner = BranchOwner::parse(raw)
+                .map_err(|_| Error::Corruption("invalid owner in BranchRef frame".into()))?;
+            Some(owner)
+        }
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt BranchRef: unknown owner presence tag {other}").into(),
+            ));
+        }
+    };
+    r.finish()?;
+    Ok(meta)
+}
+
+/// Preserve eligibility for legacy owner adoption until the owner is recorded.
+pub fn encode_branch_rewrite(
+    meta: &BranchRef,
+    stored: BranchFrameFormat,
+    current: BranchFrameFormat,
+) -> Result<Vec<u8>> {
+    let format = if stored == BranchFrameFormat::Gjbr01 && meta.owner.is_none() {
+        stored
+    } else {
+        current
+    };
+    encode_branch_ref(meta, format)
+}
+
+/// Decodes and BLAKE3-verifies a `GJBR01` (`owner: None`) or `GJBR02` [`BranchRef`] frame.
+pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
+    decode_ref_with_format(bytes).map(|(meta, _)| meta)
+}
+
+/// Return the verified record and the format of the same frame.
+pub fn decode_ref_with_format(bytes: &[u8]) -> Result<(BranchRef, BranchFrameFormat)> {
+    if bytes.starts_with(REF_MAGIC_V2) {
+        Ok((decode_ref_v2(bytes)?, BranchFrameFormat::Gjbr02))
+    } else if bytes.starts_with(REF_MAGIC) {
+        Ok((decode_ref_v1(bytes)?, BranchFrameFormat::Gjbr01))
+    } else {
+        Err(Error::Corruption("corrupt BranchRef: invalid magic".into()))
+    }
 }
 
 /// Fixed-width 24-byte per-branch lineage/mutation generation counters stored at `\x82branch_state/<id>`.
@@ -174,4 +271,11 @@ impl State {
         }
         Self::decode(bytes).map(Some)
     }
+}
+
+/// Test-only raw `GJBR01` encoder kept private to this crate; production paths MUST call
+/// [`encode_branch_ref`] with the format read from their `BranchFrameFormatSource`.
+#[cfg(test)]
+pub(crate) fn encode_ref(meta: &BranchRef) -> Result<Vec<u8>> {
+    encode_branch_ref(meta, BranchFrameFormat::Gjbr01)
 }

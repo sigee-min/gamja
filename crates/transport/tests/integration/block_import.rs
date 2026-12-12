@@ -64,7 +64,10 @@ fn cow_relocation_uses_a_separate_authenticated_owner_and_resumes_after_disconne
     let source_pool = Pool::create_image(path.join("source"), 64 << 20, volume::Limits::default())?;
     let target_id =
         Pool::create_image(path.join("target"), 64 << 20, volume::Limits::default())?.id();
-    let source = source_pool.offline_block_owner(SHARD);
+    let source = source_pool.offline_block_owner(
+        SHARD,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     source.create_volume(VOLUME, access.owner_epoch, 32 * SECTOR_BYTES as u64)?;
     source.attach(VOLUME, access.owner_epoch, access.attachment)?;
     source.write_and_flush(access, 0, &[7; 2 * SECTOR_BYTES])?;
@@ -233,7 +236,10 @@ fn block_import_target() -> Result<()> {
     };
     let path = Path::new(&path);
     let pool = Pool::open(&[path.join("target")], volume::Limits::default())?;
-    let owner = Arc::new(pool.offline_block_owner(SHARD));
+    let owner = Arc::new(pool.offline_block_owner(
+        SHARD,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let mut cfg = ServerConfig::mtls(mtls_addr());
     cfg.block_admin = Some(BlockAdminPeer {
         input_reserved: false,

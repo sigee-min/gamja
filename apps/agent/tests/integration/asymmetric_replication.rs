@@ -422,7 +422,10 @@ fn prep_node(
     {
         let blk = Pool::create_image(&image, cap, Limits::default())
             .unwrap()
-            .offline_block_owner(ShardId(1));
+            .offline_block_owner(
+                ShardId(1),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            );
         blk.create(VOL_ID, OwnerEpoch(1), (32 * SECTOR_BYTES) as u64)
             .unwrap();
         blk.grant(
@@ -673,7 +676,10 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         .unwrap();
         let mut got = vec![0u8; exp.len()];
         owner
-            .block_owner(ShardId(1))
+            .block_owner(
+                ShardId(1),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
             .read(access, 0, &mut got)
             .unwrap();
         assert_eq!(got, exp);

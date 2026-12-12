@@ -17,7 +17,9 @@ mod shard;
 #[cfg(test)]
 mod tests;
 
-pub use provision::open_primary_shard_store;
+pub use provision::{
+    DiskSpec, PrimaryDiskMicroStoreSpec, PrimaryMicroStoreSpec, open_primary_shard_store,
+};
 pub use routing::{PROJECTION_ROUTE_MIGRATION_KEY, projection_route_key, sqs_queue_route_key};
 
 use crate::{
@@ -45,46 +47,10 @@ use volume::{
     Limits, Store, StoreRuntimeProfile, block_container::BlockSlabRegion, budget::MemoryBudget,
 };
 
-/// Parameters for binding Shard `0` directly to an already-open primary [`crate::approval::Owner`]
-/// alongside optional additional independent physical disks.
-pub struct PrimaryMicroStoreSpec {
-    pub config: MicroStoreConfig,
-    pub primary_owner: Arc<crate::approval::Owner>,
-    pub primary_disk_id: String,
-    pub primary_media_class: MediaClass,
-    pub extra_disks: Vec<DiskSpec>,
-    pub image_capacity: u64,
-    pub fabric: Option<Arc<SlabFabric>>,
-}
-
-/// Parameters for opening a unified [`MicroStoreRouter`] anchored on Shard `0`'s already-open
-/// [`Owner`], any remaining shards `1..count-1` on `primary_disk`, `extra_disks`, and one shared
-/// node-wide [`MemoryBudget`].
-pub struct PrimaryDiskMicroStoreSpec {
-    pub config: MicroStoreConfig,
-    pub primary_owner: Arc<crate::approval::Owner>,
-    pub primary_disk: DiskSpec,
-    pub primary_replica_id: Option<ReplicaId>,
-    pub extra_disks: Vec<DiskSpec>,
-    pub image_capacity: u64,
-    pub fabric: Option<Arc<SlabFabric>>,
-    pub memory_budget: Arc<MemoryBudget>,
-}
-
 /// Default image capacity (64 MiB sparse) when provisioning new Micro-Store shard images.
 pub const DEFAULT_SHARD_IMAGE_CAPACITY: u64 = 64 << 20;
 
 const MAX_DISK_ID_BYTES: usize = 128;
-
-/// Physical disk specification registered with [`MicroStoreRouter`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiskSpec {
-    pub disk_id: String,
-    pub control_path: PathBuf,
-    pub devices: Vec<PathBuf>,
-    pub media_class: MediaClass,
-    pub shards_override: Option<usize>,
-}
 
 /// Configuration controlling Micro-Store provisioning per media class.
 #[derive(Clone, Debug)]
@@ -154,6 +120,7 @@ pub struct MicroStoreShard {
     /// First-class shared-approval serving [`Owner`] backed by this shard's embedded
     /// `BlockContainer` approval lanes (`ApprovalLane0` / `ApprovalLane1`).
     pub owner: Arc<Owner>,
+    pub branch_frame_format: contracts::branch::BranchFrameFormatSource,
     pub(crate) health: health::ShardHealthState,
 }
 
@@ -207,14 +174,16 @@ impl MicroStoreShard {
 
     /// Open an approved [`crate::approval::Block`] handle on this shard.
     pub fn block_owner(&self, shard: contracts::routing::ShardId) -> crate::approval::Block {
-        self.owner.runtime().block_owner(shard)
+        self.owner
+            .runtime()
+            .block_owner(shard, self.branch_frame_format.clone())
     }
 
     /// Open a shard-scoped [`crate::projection::ProjectionStore`] wired to this shard's [`KvDurabilityPort`].
     pub fn projection_store(&self) -> crate::projection::ProjectionStore {
         self.owner
             .pool()
-            .projection_store()
+            .projection_store(self.branch_frame_format.clone())
             .with_durability(self.kv_durability())
     }
 
@@ -223,6 +192,7 @@ impl MicroStoreShard {
         crate::branch::BranchStore::with_runtime(
             Arc::clone(&self.store),
             Arc::clone(self.owner.runtime()),
+            self.branch_frame_format.clone(),
         )
     }
 
@@ -260,6 +230,7 @@ pub struct MicroStoreRouter {
     memory_budget: Arc<MemoryBudget>,
     image_capacity: u64,
     shared_fabric: Option<Arc<SlabFabric>>,
+    branch_frame_format: contracts::branch::BranchFrameFormatSource,
     next_shard_id: CachePadded<AtomicU32>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
@@ -274,8 +245,17 @@ pub struct MicroStoreRouter {
 
 impl MicroStoreRouter {
     /// Open or provision Micro-Store shards for `disks` using [`DEFAULT_SHARD_IMAGE_CAPACITY`].
-    pub fn open(config: MicroStoreConfig, disks: Vec<DiskSpec>) -> Result<Self> {
-        Self::open_with_image_capacity(config, disks, DEFAULT_SHARD_IMAGE_CAPACITY)
+    pub fn open(
+        config: MicroStoreConfig,
+        disks: Vec<DiskSpec>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
+    ) -> Result<Self> {
+        Self::open_with_image_capacity(
+            config,
+            disks,
+            DEFAULT_SHARD_IMAGE_CAPACITY,
+            branch_frame_format,
+        )
     }
 
     /// Open or provision Micro-Store shards for `disks` with an explicit new-image `image_capacity`.
@@ -283,8 +263,9 @@ impl MicroStoreRouter {
         config: MicroStoreConfig,
         disks: Vec<DiskSpec>,
         image_capacity: u64,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Self> {
-        Self::open_with_fabric(config, disks, image_capacity, None)
+        Self::open_with_fabric(config, disks, image_capacity, None, branch_frame_format)
     }
 
     /// Open or provision Micro-Store shards sharing one node-wide [`SlabFabric`] across all shards.
@@ -293,6 +274,7 @@ impl MicroStoreRouter {
         disks: Vec<DiskSpec>,
         image_capacity: u64,
         fabric: Option<Arc<SlabFabric>>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Self> {
         config.validate()?;
         if disks.is_empty() {
@@ -319,7 +301,7 @@ impl MicroStoreRouter {
                 fabric.as_ref(),
                 &memory_budget,
                 &mut next_id,
-                OpenDiskMode::default(),
+                OpenDiskMode::for_format(branch_frame_format.clone()),
             )?);
         }
 
@@ -331,6 +313,7 @@ impl MicroStoreRouter {
             memory_budget,
             image_capacity,
             shared_fabric: fabric,
+            branch_frame_format,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             registered_disks: Mutex::new(seen_disks),
@@ -362,6 +345,7 @@ impl MicroStoreRouter {
             image_capacity: spec.image_capacity,
             fabric: spec.fabric,
             memory_budget,
+            branch_frame_format: spec.branch_frame_format,
         })
     }
 
@@ -378,6 +362,7 @@ impl MicroStoreRouter {
             image_capacity,
             fabric,
             memory_budget,
+            branch_frame_format,
         } = spec;
         config.validate()?;
         validate_disk_spec(&primary_disk)?;
@@ -398,6 +383,7 @@ impl MicroStoreRouter {
             slab_region,
             store,
             owner: primary_owner,
+            branch_frame_format: branch_frame_format.clone(),
             health: health::ShardHealthState::new(),
         }];
         let mut next_id = 1u32;
@@ -410,7 +396,7 @@ impl MicroStoreRouter {
                 fabric.as_ref(),
                 &memory_budget,
                 &mut next_id,
-                OpenDiskMode::anchored(&catalog_store, true),
+                OpenDiskMode::anchored(&catalog_store, true, branch_frame_format.clone()),
             )?);
         }
 
@@ -428,7 +414,7 @@ impl MicroStoreRouter {
                 fabric.as_ref(),
                 &memory_budget,
                 &mut next_id,
-                OpenDiskMode::anchored(&catalog_store, false),
+                OpenDiskMode::anchored(&catalog_store, false, branch_frame_format.clone()),
             )?);
         }
 
@@ -440,6 +426,7 @@ impl MicroStoreRouter {
             memory_budget,
             image_capacity,
             shared_fabric: fabric,
+            branch_frame_format,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             registered_disks: Mutex::new(seen_disks),
@@ -451,7 +438,10 @@ impl MicroStoreRouter {
     }
 
     /// Construct a single-shard router bound directly to `primary_owner` (zero double-opening).
-    pub fn for_primary_owner(primary_owner: Arc<crate::approval::Owner>) -> Result<Self> {
+    pub fn for_primary_owner(
+        primary_owner: Arc<crate::approval::Owner>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
+    ) -> Result<Self> {
         Self::open_with_primary_and_fabric(PrimaryMicroStoreSpec {
             config: MicroStoreConfig::default(),
             primary_owner,
@@ -460,7 +450,13 @@ impl MicroStoreRouter {
             extra_disks: Vec::new(),
             image_capacity: DEFAULT_SHARD_IMAGE_CAPACITY,
             fabric: None,
+            branch_frame_format,
         })
+    }
+
+    /// Borrow the process-wide [`contracts::branch::BranchFrameFormatSource`] handle shared by all shards.
+    pub fn branch_frame_format(&self) -> &contracts::branch::BranchFrameFormatSource {
+        &self.branch_frame_format
     }
 
     pub fn config(&self) -> &MicroStoreConfig {
@@ -543,7 +539,11 @@ impl MicroStoreRouter {
             self.shared_fabric.as_ref(),
             &self.memory_budget,
             &mut candidate_next_id,
-            OpenDiskMode::anchored(&self.primary_shard().store, false),
+            OpenDiskMode::anchored(
+                &self.primary_shard().store,
+                false,
+                self.branch_frame_format.clone(),
+            ),
         )?
         .into_iter()
         .map(Arc::new)

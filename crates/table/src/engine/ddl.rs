@@ -800,6 +800,7 @@ mod tests {
                 store.clone(),
                 ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[s].clone()),
                 cluster.slab.clone(),
+                engine.branch_frame_format.clone(),
             );
             engine.create_table(&simple_schema(id, "polar_echo", "pk", false))?;
             let schema = engine.get_table_schema(id)?;
@@ -943,8 +944,12 @@ mod tests {
                 pages: Default::default(),
                 swap: (s % 2 == 0).then(|| (engine.clone(), name.clone(), next)),
             });
-            let interrupted =
-                TableEngine::with_bridge(p.clone(), gate.clone(), cluster.slab.clone());
+            let interrupted = TableEngine::with_bridge(
+                p.clone(),
+                gate.clone(),
+                cluster.slab.clone(),
+                engine.branch_frame_format.clone(),
+            );
             assert!(matches!(
                 interrupted.delete_table(id),
                 Err(Error::Conflict(_))
@@ -1003,6 +1008,7 @@ mod tests {
                 f.clone(),
                 ReplicatedTableKvBridge::primary(f.clone(), p.clone()),
                 cluster.slab.clone(),
+                cluster.follower_engines[s].branch_frame_format.clone(),
             );
             assert!(matches!(
                 promoted.get_table_schema(id),
@@ -1076,6 +1082,7 @@ mod tests {
                 store.clone(),
                 ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[s].clone()),
                 cluster.slab.clone(),
+                engine.branch_frame_format.clone(),
             );
             let mut fence = write_tx::TableWriteTx::new(store.snapshot()?, cluster.slab.clone());
             fence.put(&marker, &incarnation.to_be_bytes())?;
@@ -1179,6 +1186,7 @@ mod tests {
                     prefix: prefix.clone(),
                 }),
                 cluster.slab.clone(),
+                primary.branch_frame_format.clone(),
             );
             assert!(matches!(
                 interrupted.delete_table(tid),
@@ -1199,6 +1207,7 @@ mod tests {
                 f.clone(),
                 ReplicatedTableKvBridge::primary(f.clone(), p.clone()),
                 cluster.slab.clone(),
+                cluster.follower_engines[s].branch_frame_format.clone(),
             );
             promoted.delete_table(tid)?;
         }
@@ -1404,6 +1413,7 @@ mod tests {
                     stop_at: 3 * batch,
                 }),
                 cluster.slab.clone(),
+                primary.branch_frame_format.clone(),
             );
             CHECKPOINT.set(0);
             PEAK_TX.set(0);
@@ -1446,6 +1456,7 @@ mod tests {
                     stop_at: 0,
                 }),
                 cluster.slab.clone(),
+                cluster.follower_engines[s].branch_frame_format.clone(),
             );
             promoted.delete_table(tid)?;
             let peak = PEAK_CHUNK.get()

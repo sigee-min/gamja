@@ -17,6 +17,7 @@ use contracts::{
         RelocationRequest, RelocationState, SECTOR_BYTES, VolumeId, VolumeLayout,
         flush_after_write_error,
     },
+    branch::BranchFrameFormatSource,
     routing::{OwnerEpoch, OwnerMap, ShardId},
     table::{
         AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
@@ -34,7 +35,7 @@ use pool::block::NativeBlockShard;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -602,8 +603,13 @@ fn open_owner(
     shard: u32,
     size: u64,
 ) -> model::Result<Arc<NativeBlockShard>> {
+    static FRAME_FORMAT: OnceLock<BranchFrameFormatSource> = OnceLock::new();
+
     let pool = pool::Pool::create_image(dir.path().join(name), size, Limits::default())?;
-    Ok(Arc::new(pool.offline_block_owner(ShardId(shard))))
+    let frame_format = FRAME_FORMAT.get_or_init(BranchFrameFormatSource::new_gjbr02);
+    Ok(Arc::new(
+        pool.offline_block_owner(ShardId(shard), frame_format.clone()),
+    ))
 }
 
 fn mk_route(owner: &NativeBlockShard, epoch: u64, port: u16) -> Route {

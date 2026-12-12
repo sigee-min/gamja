@@ -355,15 +355,24 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
     let (limits, access) = (Limits::default(), LIVE_ACCESS);
     {
         let pool = crate::Pool::create_image(&source_path, LIVE_CAPACITY, limits.clone())?;
-        let owner = pool.block_owner(access.shard);
+        let owner = pool.block_owner(
+            access.shard,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         owner.create_volume(access.volume, access.owner_epoch, LIVE_CAPACITY)?;
         owner.attach(access.volume, access.owner_epoch, access.attachment)?;
         owner.write_and_flush(access, 0, &[6; SECTOR_BYTES])?;
     }
     let target_pool = crate::Pool::create_image(&target_path, LIVE_CAPACITY, limits.clone())?;
-    let target = Arc::new(target_pool.block_owner(access.shard));
+    let target = Arc::new(target_pool.block_owner(
+        access.shard,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let source_rt = crate::approval::Runtime::open(std::slice::from_ref(&source_path), limits)?;
-    let source = Arc::new(source_rt.block_owner(access.shard));
+    let source = Arc::new(source_rt.block_owner(
+        access.shard,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let source_store = source_rt.pool().raw_store();
     let request = RelocationRequest {
         id: [18; 16],

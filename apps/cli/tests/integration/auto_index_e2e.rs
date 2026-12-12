@@ -713,6 +713,7 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
                     parent_branch: None,
                     scope: BranchScope::Table(target_table.clone()),
                     as_of: None,
+                    owner: None,
                 }))
                 .unwrap();
             assert!(matches!(created, BranchRpcResp::CreatedBranch(_)));

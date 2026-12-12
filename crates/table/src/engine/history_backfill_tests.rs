@@ -55,7 +55,12 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
         events: Mutex::default(),
     });
     let generation = primary.generation()?;
-    let engine = TableEngine::with_bridge(primary.clone(), port.clone(), cluster.slab.clone());
+    let engine = TableEngine::with_bridge(
+        primary.clone(),
+        port.clone(),
+        cluster.slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert_eq!(primary.generation()?, generation);
     assert!(matches!(engine.branch_history_backfill_error().as_deref(),
         Some(Error::Conflict(msg)) if msg == "backfill rejected"));
@@ -90,7 +95,12 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
         ]
     );
     let ready = primary.generation()?;
-    let reopened = TableEngine::with_bridge(primary.clone(), port.clone(), cluster.slab.clone());
+    let reopened = TableEngine::with_bridge(
+        primary.clone(),
+        port.clone(),
+        cluster.slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert!(reopened.branch_history_backfill_error().is_none());
     assert!(
         reopened

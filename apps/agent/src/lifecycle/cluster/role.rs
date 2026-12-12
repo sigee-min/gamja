@@ -429,7 +429,10 @@ mod tests {
             Limits::default(),
         )?);
         let f_owner = Arc::new(Owner::open_for_serving(&[f_img], Limits::default())?);
-        let f_router = Arc::new(pool::MicroStoreRouter::for_primary_owner(f_owner)?);
+        let f_router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+            f_owner,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?);
         let f_cfg = ReplicationConfig {
             replica_id: follower_id,
             group_id: group,

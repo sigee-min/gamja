@@ -52,7 +52,10 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
                 writer: [22; 16],
             },
         };
-        let block = runtime.block_owner(shard);
+        let block = runtime.block_owner(
+            shard,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         block.create(
             access.volume,
             access.owner_epoch,
@@ -508,7 +511,10 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     let frame_bytes = 4 * SECTOR_BYTES;
     let src_block = Arc::new(
         src_rt
-            .block_owner(shard)
+            .block_owner(
+                shard,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
             .with_cold_storage(ColdConfig::new(frame_bytes, 0)?)?
             .with_standalone_attachment_recovery(),
     );
@@ -519,7 +525,10 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     );
     let dst_block = Arc::new(
         dst_rt
-            .block_owner(shard)
+            .block_owner(
+                shard,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
             .with_cold_storage(ColdConfig::new(frame_bytes, 0)?)?,
     );
     assert!(dst_block.import().is_some());

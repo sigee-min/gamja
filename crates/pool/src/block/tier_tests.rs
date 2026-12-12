@@ -39,7 +39,10 @@ fn fixture(path: &Path, bytes: usize) -> Result<(Pool, NativeBlockShard, Scope)>
         Limits::default(),
     )?;
     let pool = Pool::open(&[img], Limits::default())?;
-    let owner = pool.block_owner(ACCESS.shard);
+    let owner = pool.block_owner(
+        ACCESS.shard,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     owner.create_volume(ACCESS.volume, ACCESS.owner_epoch, bytes as u64)?;
     owner.attach(ACCESS.volume, ACCESS.owner_epoch, ACCESS.attachment)?;
     Ok((pool, owner, Scope::new(ACCESS.shard, ACCESS.volume)?))
@@ -217,7 +220,10 @@ fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
         child.kill()?;
         assert!(!child.wait()?.success());
         let pool = Pool::open(&[dir.path().join("image")], Limits::default())?;
-        let owner = pool.block_owner(ACCESS.shard);
+        let owner = pool.block_owner(
+            ACCESS.shard,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let mut actual = vec![0; 16 * 1024];
         owner.read(ACCESS, 0, &mut actual)?;
         let expected0 = if stage == "conversion-io" { 7 } else { 8 };
@@ -258,7 +264,10 @@ fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Resul
 
     let target_img = create_image(dir.path(), "target", CAPACITY, Limits::default())?;
     let pool = Pool::open(&[target_img], Limits::default())?;
-    let target = pool.block_owner(ACCESS.shard);
+    let target = pool.block_owner(
+        ACCESS.shard,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert!(
         source
             .move_volume_to(&target, ACCESS.volume, ACCESS.owner_epoch)

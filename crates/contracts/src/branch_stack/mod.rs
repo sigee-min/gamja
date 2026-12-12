@@ -1,0 +1,556 @@
+//! Stack Branch Registry contracts, saga DTOs, typed errors, IAM requirements, and ULID helpers.
+//!
+//! Single Source of Truth for Phase A1 multi-resource stack branches (`_gamja.branch.stacks`).
+
+use crate::{
+    authz::Arn,
+    branch::{AsOfPoint, BranchId},
+    iam_actions::{branch as branch_act, dynamodb, gamjavector, kvstore, rds_data, s3},
+};
+use model::Error;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fmt, future::Future};
+
+/// Maximum byte length for a user-supplied stack branch name.
+pub const MAX_STACK_NAME_LEN: usize = 128;
+
+/// Maximum number of resource members in a single stack branch.
+pub const MAX_STACK_MEMBERS: usize = 64;
+
+/// Default page size for `StackBranchPort::list`.
+pub const DEFAULT_STACK_PAGE_LIMIT: u32 = 100;
+
+/// Maximum page size for `StackBranchPort::list`.
+pub const MAX_STACK_PAGE_LIMIT: u32 = 500;
+
+/// Lease duration (ms) after which a stuck `Creating` or `Deleting` stack saga is resumable.
+pub const STACK_SAGA_LEASE_MS: u64 = 15_000;
+
+/// Resource service kind participating in a stack branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberService {
+    S3,
+    Table,
+    Vector,
+    Rdb,
+    Kv,
+}
+
+impl MemberService {
+    /// Canonical lowercase service identifier.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::Table => "table",
+            Self::Vector => "vector",
+            Self::Rdb => "rdb",
+            Self::Kv => "kv",
+        }
+    }
+
+    /// Parses a lowercase service identifier.
+    pub fn parse(raw: &str) -> StackBranchResult<Self> {
+        match raw {
+            "s3" => Ok(Self::S3),
+            "table" => Ok(Self::Table),
+            "vector" => Ok(Self::Vector),
+            "rdb" => Ok(Self::Rdb),
+            "kv" => Ok(Self::Kv),
+            _ => Err(StackBranchError::InvalidArgument(format!(
+                "unknown stack member service '{raw}'"
+            ))),
+        }
+    }
+
+    /// Returns `true` for services supported in Phase A1 (S3, Table, Vector).
+    #[inline]
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::S3 | Self::Table | Self::Vector)
+    }
+}
+
+impl fmt::Display for MemberService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle state of a stack branch row in `_gamja.branch.stacks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StackState {
+    Creating,
+    Ready,
+    Compensating,
+    Deleting,
+    Failed,
+}
+
+impl StackState {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "Creating",
+            Self::Ready => "Ready",
+            Self::Compensating => "Compensating",
+            Self::Deleting => "Deleting",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> StackBranchResult<Self> {
+        match raw {
+            "Creating" => Ok(Self::Creating),
+            "Ready" => Ok(Self::Ready),
+            "Compensating" => Ok(Self::Compensating),
+            "Deleting" => Ok(Self::Deleting),
+            "Failed" => Ok(Self::Failed),
+            _ => Err(StackBranchError::Internal(format!(
+                "corrupt stack state '{raw}'"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for StackState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Caller specification for a single resource member to include in a stack branch.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MemberSpec {
+    pub service: MemberService,
+    pub resource: String,
+}
+
+impl MemberSpec {
+    pub fn new(service: MemberService, resource: impl Into<String>) -> Self {
+        Self {
+            service,
+            resource: resource.into(),
+        }
+    }
+
+    /// Validates syntax and rejects reserved `_gamja.` platform resources.
+    pub fn validate(&self) -> StackBranchResult<()> {
+        if !self.service.is_supported() {
+            return Err(StackBranchError::UnsupportedService(self.service));
+        }
+        if self.resource.is_empty()
+            || self.resource.len() > 255
+            || self.resource.chars().any(char::is_control)
+            || self.resource.contains('/')
+            || matches!(self.resource.as_str(), "." | "..")
+        {
+            return Err(StackBranchError::InvalidArgument(format!(
+                "invalid resource name '{}' for service '{}'",
+                self.resource, self.service
+            )));
+        }
+        if matches!(self.service, MemberService::Table | MemberService::Vector)
+            && self.resource.starts_with("_gamja.")
+        {
+            return Err(StackBranchError::InvalidArgument(format!(
+                "platform table '{}' cannot be included in a user stack branch",
+                self.resource
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Durable per-shard snapshot cut persisted during stack anchoring so recovery never
+/// substitutes a later generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackShardCut {
+    pub shard_id: u32,
+    pub anchored: bool,
+    pub base_generation: u64,
+    pub base_timestamp_ms: u64,
+}
+
+/// Materialized member branch entry stored inside a stack branch row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackMember {
+    pub service: MemberService,
+    pub resource: String,
+    pub shard_id: u32,
+    pub resource_id: String,
+    pub branch_id: BranchId,
+    pub base_timestamp_ms: u64,
+    pub base_generation: u64,
+}
+
+/// Canonical stack branch record returned by [`StackBranchPort`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRef {
+    pub stack_id: String,
+    pub name: String,
+    pub account: String,
+    pub region: String,
+    pub arn: String,
+    pub as_of_ms: u64,
+    pub state: StackState,
+    pub step: u32,
+    pub members: Vec<StackMember>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub owner_principal: String,
+    pub error: Option<String>,
+}
+
+/// Caller identity for audit metadata and account and region for IAM and registry scoping.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackAuthContext {
+    pub principal: String,
+    pub account: String,
+    pub region: String,
+}
+
+impl StackAuthContext {
+    pub fn new(
+        principal: impl Into<String>,
+        account: impl Into<String>,
+        region: impl Into<String>,
+    ) -> Self {
+        Self {
+            principal: principal.into(),
+            account: account.into(),
+            region: region.into(),
+        }
+    }
+
+    pub fn validate(&self) -> StackBranchResult<()> {
+        if self.principal.is_empty() || self.account.is_empty() {
+            return Err(StackBranchError::Unauthorized(
+                "missing caller principal or account".into(),
+            ));
+        }
+        if self.account.contains('/') || self.account.chars().any(char::is_control) {
+            return Err(StackBranchError::InvalidArgument(
+                "invalid caller account".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Request to create a point-in-time stack branch across multiple resources.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateStackReq {
+    pub name: String,
+    pub members: Vec<MemberSpec>,
+    pub as_of: AsOfPoint,
+}
+
+impl CreateStackReq {
+    /// Validates request name, timestamp anchor, and deduplicated member list.
+    pub fn validate(&self) -> StackBranchResult<()> {
+        validate_stack_name(&self.name)?;
+        if matches!(self.as_of, AsOfPoint::Generation(_)) {
+            return Err(StackBranchError::InvalidArgument(
+                "stack branch requires AsOfPoint::Latest or AsOfPoint::TimestampMs".into(),
+            ));
+        }
+        if self.members.is_empty() {
+            return Err(StackBranchError::InvalidArgument(
+                "stack branch requires at least one member".into(),
+            ));
+        }
+        if self.members.len() > MAX_STACK_MEMBERS {
+            return Err(StackBranchError::InvalidArgument(format!(
+                "stack branch exceeds maximum of {MAX_STACK_MEMBERS} members"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for member in &self.members {
+            member.validate()?;
+            if !seen.insert((member.service, member.resource.as_str())) {
+                return Err(StackBranchError::InvalidArgument(format!(
+                    "duplicate stack member '{}:{}'",
+                    member.service, member.resource
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pagination request parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageReq {
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+impl PageReq {
+    pub fn effective_limit(&self) -> usize {
+        self.limit
+            .unwrap_or(DEFAULT_STACK_PAGE_LIMIT)
+            .clamp(1, MAX_STACK_PAGE_LIMIT) as usize
+    }
+}
+
+/// Paginated response envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+/// Request to list stack branches for the caller's account.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListStackReq {
+    pub prefix: Option<String>,
+    pub page: PageReq,
+}
+
+/// Typed error domain for [`StackBranchPort`] operations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackBranchError {
+    StackExists(String),
+    StackNotFound(String),
+    MemberNotFound {
+        service: MemberService,
+        resource: String,
+    },
+    MemberCreateFailed {
+        member: String,
+        message: String,
+    },
+    StackBusy {
+        state: StackState,
+    },
+    Unauthorized(String),
+    InvalidArgument(String),
+    UnsupportedService(MemberService),
+    FeatureNotActive,
+    Internal(String),
+}
+
+impl fmt::Display for StackBranchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StackExists(name) => write!(f, "stack branch '{name}' already exists"),
+            Self::StackNotFound(name) => write!(f, "stack branch '{name}' not found"),
+            Self::MemberNotFound { service, resource } => {
+                write!(f, "stack member '{service}:{resource}' not found")
+            }
+            Self::MemberCreateFailed { member, message } => {
+                write!(f, "failed to branch stack member '{member}': {message}")
+            }
+            Self::StackBusy { state } => {
+                write!(f, "stack branch is busy in state '{state}'")
+            }
+            Self::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
+            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::UnsupportedService(svc) => {
+                write!(f, "stack branch service '{svc}' is not supported yet")
+            }
+            Self::FeatureNotActive => f.write_str("branch feature not active"),
+            Self::Internal(msg) => write!(f, "internal stack branch error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StackBranchError {}
+
+impl From<StackBranchError> for Error {
+    fn from(err: StackBranchError) -> Self {
+        match err {
+            StackBranchError::StackExists(name) => {
+                Error::conflict(format!("stack branch '{name}' already exists"))
+            }
+            StackBranchError::StackNotFound(_) => Error::NotFound,
+            StackBranchError::MemberNotFound { service, resource } => Error::InvalidArgument(
+                format!("stack member '{service}:{resource}' not found").into(),
+            ),
+            StackBranchError::MemberCreateFailed { member, message } => {
+                Error::backend_message(format!("member '{member}' create failed: {message}"))
+            }
+            StackBranchError::StackBusy { state } => {
+                Error::conflict(format!("stack branch is busy in state '{state}'"))
+            }
+            StackBranchError::Unauthorized(_) => Error::Unauthorized,
+            StackBranchError::InvalidArgument(msg) => Error::InvalidArgument(msg.into()),
+            StackBranchError::UnsupportedService(svc) => Error::InvalidArgument(
+                format!("stack branch service '{svc}' is not supported").into(),
+            ),
+            StackBranchError::FeatureNotActive => Error::FeatureNotActive,
+            StackBranchError::Internal(msg) => Error::backend_message(msg),
+        }
+    }
+}
+
+/// Convenience result alias for stack branch operations.
+pub type StackBranchResult<T> = std::result::Result<T, StackBranchError>;
+
+/// Canonical port for creating, inspecting, listing, and deleting multi-resource stack branches.
+pub trait StackBranchPort: Send + Sync {
+    fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef>;
+    fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef>;
+    fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>>;
+    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()>;
+}
+
+/// Single IAM `(action, resource_arn)` requirement evaluated before any mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequiredPermission {
+    pub action: &'static str,
+    pub resource_arn: String,
+}
+
+/// Single Source of Truth helper producing `arn:gamja:branch:{region}:{account}:stack/{name}`.
+#[inline]
+pub fn stack_arn(region: &str, account: &str, name: &str) -> String {
+    Arn::branch_stack(region, account, name).to_gamja_arn()
+}
+
+/// Canonical read-access IAM requirement for a stack member resource.
+pub fn member_read_permission(ctx: &StackAuthContext, member: &MemberSpec) -> RequiredPermission {
+    match member.service {
+        MemberService::S3 => RequiredPermission {
+            action: s3::GET_OBJECT,
+            resource_arn: Arn::s3_object(&member.resource, "*").to_gamja_arn(),
+        },
+        MemberService::Table => RequiredPermission {
+            action: dynamodb::GET_ITEM,
+            resource_arn: Arn::table(&ctx.region, &ctx.account, &member.resource).to_gamja_arn(),
+        },
+        MemberService::Vector => RequiredPermission {
+            action: gamjavector::QUERY,
+            resource_arn: Arn::table(&ctx.region, &ctx.account, &member.resource).to_gamja_arn(),
+        },
+        MemberService::Rdb => RequiredPermission {
+            action: rds_data::EXECUTE_STATEMENT,
+            resource_arn: Arn::rdb_cluster(&ctx.region, &ctx.account, &member.resource)
+                .to_gamja_arn(),
+        },
+        MemberService::Kv => RequiredPermission {
+            action: kvstore::DESCRIBE_CLUSTERS,
+            resource_arn: Arn::kvstore_cluster(&ctx.region, &ctx.account, &member.resource)
+                .to_gamja_arn(),
+        },
+    }
+}
+
+/// All IAM permissions required for `StackBranchPort::create`:
+/// `branch:CreateBranch` on the stack ARN plus read access on every included member resource.
+pub fn required_create_permissions(
+    ctx: &StackAuthContext,
+    req: &CreateStackReq,
+) -> Vec<RequiredPermission> {
+    let mut perms = Vec::with_capacity(1 + req.members.len());
+    perms.push(RequiredPermission {
+        action: branch_act::CREATE_BRANCH,
+        resource_arn: stack_arn(&ctx.region, &ctx.account, &req.name),
+    });
+    for member in &req.members {
+        perms.push(member_read_permission(ctx, member));
+    }
+    perms
+}
+
+/// IAM permission required for `StackBranchPort::get`.
+pub fn required_get_permission(ctx: &StackAuthContext, name: &str) -> RequiredPermission {
+    RequiredPermission {
+        action: branch_act::GET_BRANCH,
+        resource_arn: stack_arn(&ctx.region, &ctx.account, name),
+    }
+}
+
+/// IAM permission required for `StackBranchPort::list`.
+pub fn required_list_permission(ctx: &StackAuthContext) -> RequiredPermission {
+    RequiredPermission {
+        action: branch_act::LIST_BRANCHES,
+        resource_arn: stack_arn(&ctx.region, &ctx.account, "*"),
+    }
+}
+
+/// IAM permission required for `StackBranchPort::delete`.
+pub fn required_delete_permission(ctx: &StackAuthContext, name: &str) -> RequiredPermission {
+    RequiredPermission {
+        action: branch_act::DELETE_BRANCH,
+        resource_arn: stack_arn(&ctx.region, &ctx.account, name),
+    }
+}
+
+/// Authorizes a stack operation for the authenticated caller before dispatching it.
+pub trait StackBranchAuthorizer: Send + Sync {
+    type Error;
+
+    fn authorize(
+        &self,
+        permissions: &[RequiredPermission],
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
+}
+
+/// Validates a stack name (`1..=128` ASCII `[A-Za-z0-9._-]`, excluding `.`, `..`, and `main`).
+pub fn validate_stack_name(name: &str) -> StackBranchResult<()> {
+    if name.is_empty() || name.len() > MAX_STACK_NAME_LEN {
+        return Err(StackBranchError::InvalidArgument(format!(
+            "stack name must be 1..={MAX_STACK_NAME_LEN} bytes"
+        )));
+    }
+    if matches!(name, "." | ".." | "main") || name.contains("..") {
+        return Err(StackBranchError::InvalidArgument(format!(
+            "reserved or unsafe stack name '{name}'"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(StackBranchError::InvalidArgument(format!(
+            "stack name '{name}' contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Generates a 26-character Crockford Base32 ULID encoding `timestamp_ms` (48 bits) and
+/// 80 bits of cryptographic randomness.
+pub fn generate_stack_ulid(timestamp_ms: u64) -> StackBranchResult<String> {
+    let mut rand_bytes = [0u8; 10];
+    getrandom::fill(&mut rand_bytes)
+        .map_err(|e| StackBranchError::Internal(format!("ulid csprng failure: {e}")))?;
+    Ok(encode_ulid_bytes(timestamp_ms, &rand_bytes))
+}
+
+/// Encodes a 48-bit timestamp + 80-bit random payload into a 26-char Crockford Base32 ULID.
+pub fn encode_ulid_bytes(timestamp_ms: u64, rand_bytes: &[u8; 10]) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut val: u128 = ((timestamp_ms & 0xFFFF_FFFF_FFFF) as u128) << 80;
+    for (i, &byte) in rand_bytes.iter().enumerate() {
+        val |= (byte as u128) << (72 - i * 8);
+    }
+    let mut out = [0u8; 26];
+    for i in (0..26).rev() {
+        out[i] = ALPHABET[(val & 0x1F) as usize];
+        val >>= 5;
+    }
+    // SAFETY-free: ALPHABET is pure ASCII.
+    String::from_utf8(out.to_vec()).unwrap_or_default()
+}
+
+/// Derives the deterministic per-member `BranchId`: `stk/{stack_id}/{service}/{idx:02}`.
+pub fn stack_member_branch_id(
+    stack_id: &str,
+    service: MemberService,
+    index: usize,
+) -> StackBranchResult<BranchId> {
+    let raw = format!("stk/{stack_id}/{}/{index:02}", service.as_str());
+    BranchId::parse(raw).map_err(|e| StackBranchError::Internal(format!("member branch id: {e}")))
+}
+
+/// Derives the deterministic per-stack shard snapshot anchor pin ID: `stk/{stack_id}/_anchor`.
+pub fn stack_anchor_branch_id(stack_id: &str) -> StackBranchResult<BranchId> {
+    let raw = format!("stk/{stack_id}/_anchor");
+    BranchId::parse(raw).map_err(|e| StackBranchError::Internal(format!("anchor branch id: {e}")))
+}
+
+#[cfg(test)]
+mod tests;

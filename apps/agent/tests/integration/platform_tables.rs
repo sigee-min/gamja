@@ -322,6 +322,7 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
         owner.raw_store(),
         owner.runtime().clone(),
         TableRuntimeConfig::default(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
 
     let user_tid = TableId(700);

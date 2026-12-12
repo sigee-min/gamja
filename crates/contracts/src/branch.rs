@@ -2,6 +2,10 @@
 //!
 //! Pure POD domain types, validation bounds, and the synchronous [`BranchPort`] trait.
 
+pub use crate::branch_owner::{
+    BranchFrameFormat, BranchFrameFormatSource, BranchOwner, MAX_BRANCH_OWNER_BYTES,
+};
+
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
@@ -334,6 +338,8 @@ pub struct BranchRef {
     pub created_at_ms: u64,
     pub overlay_key_count: u64,
     pub status: BranchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<BranchOwner>,
 }
 
 /// Classification of a key-level difference between two branches.
@@ -407,6 +413,8 @@ pub struct CreateBranchReq {
     pub scope: BranchScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<AsOfPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<BranchOwner>,
 }
 
 impl CreateBranchReq {
@@ -517,6 +525,13 @@ pub trait BranchPort: Send + Sync {
     fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>>;
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport>;
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64>;
+    /// CAS set-if-absent adoption of a legacy owner onto an existing branch record.
+    ///
+    /// Adopting the same owner again is an idempotent no-op; a different existing owner returns
+    /// [`Error::Conflict`] without modifying the branch record.
+    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()>;
+    /// Report the active branch reference frame format (`GJBR01` vs `GJBR02`).
+    fn branch_frame_format(&self) -> Result<BranchFrameFormat>;
 }
 
 #[cfg(test)]
@@ -572,6 +587,7 @@ mod tests {
             parent_branch: None,
             scope: BranchScope::Table("orders".into()),
             as_of: Some(AsOfPoint::Generation(42)),
+            owner: Some(BranchOwner::parse("alice")?),
         };
         req.validate()?;
         assert_eq!(

@@ -160,13 +160,17 @@ mod tests {
             .transaction(|tx| tx.put(main_key, &main_payload))?;
 
         // Also test branch overlay + parent overlay history (`\x82branch_ohist/`) rows on device 1.
-        let branches = BranchStore::new(pool.raw_store());
+        let branches = BranchStore::new(
+            pool.raw_store(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let parent = BranchId::parse("evac-parent")?;
         branches.create_branch(&CreateBranchReq {
             branch_id: parent.clone(),
             parent_branch: None,
             scope: BranchScope::Table("vec".into()),
             as_of: None,
+            owner: None,
         })?;
         branches
             .open_view(&parent, None)?
@@ -178,6 +182,7 @@ mod tests {
             parent_branch: Some(parent.clone()),
             scope: BranchScope::Table("vec".into()),
             as_of: None,
+            owner: None,
         })?;
         branches
             .open_view(&parent, None)?
@@ -195,7 +200,10 @@ mod tests {
         let snap = reopened.raw_store().snapshot()?;
         assert_eq!(snap.get(main_key)?.unwrap().as_ref(), main_payload);
 
-        let r_branches = BranchStore::new(reopened.raw_store());
+        let r_branches = BranchStore::new(
+            reopened.raw_store(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let p_view = r_branches.open_view(&parent, None)?;
         assert_eq!(p_view.get(br_key)?.unwrap().as_ref(), br_payload_v2);
 

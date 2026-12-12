@@ -8,7 +8,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 pub struct ScenarioDef {
     pub name: &'static str,
-    pub run: fn() -> Result<u64>,
+    pub run: fn(&contracts::branch::BranchFrameFormatSource) -> Result<u64>,
 }
 
 const ALL_SCENARIOS: &[ScenarioDef] = &[

@@ -109,6 +109,7 @@ pub struct TableRuntime {
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
     pub(crate) ensure_lock: parking_lot::Mutex<()>,
+    pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
     vector_format_term: parking_lot::Mutex<Option<u64>>,
 }
 
@@ -119,6 +120,7 @@ impl TableRuntime {
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Arc<Self>> {
         let pid = config.partition_id;
         let gid = config.group_id;
@@ -128,6 +130,7 @@ impl TableRuntime {
             config,
             move |engine| Arc::new(RoutedGsiRecordSink::local(engine, pid, gid)),
             None,
+            branch_frame_format,
         )
     }
 
@@ -137,8 +140,16 @@ impl TableRuntime {
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
         gsi_sink: Arc<dyn GsiRecordSink>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Arc<Self>> {
-        Self::open_with_maintenance(store, runtime, config, |_| gsi_sink, None)
+        Self::open_with_maintenance(
+            store,
+            runtime,
+            config,
+            |_| gsi_sink,
+            None,
+            branch_frame_format,
+        )
     }
 
     pub fn open_with_maintenance<F>(
@@ -147,6 +158,7 @@ impl TableRuntime {
         config: TableRuntimeConfig,
         make_gsi_sink: F,
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Arc<Self>>
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
@@ -160,6 +172,7 @@ impl TableRuntime {
             slab_port,
             make_gsi_sink,
             maintenance,
+            branch_frame_format,
         )
     }
 
@@ -170,6 +183,7 @@ impl TableRuntime {
         slab_port: Arc<dyn contracts::slab::SlabPort>,
         make_gsi_sink: F,
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Arc<Self>>
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
@@ -181,6 +195,7 @@ impl TableRuntime {
             slab_port,
             make_gsi_sink,
             maintenance,
+            branch_frame_format,
         )?;
         table_runtime.activate_owner_vector_format()?;
         Ok(table_runtime)
@@ -194,6 +209,7 @@ impl TableRuntime {
         slab_port: Arc<dyn contracts::slab::SlabPort>,
         make_gsi_sink: F,
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Result<Arc<Self>>
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
@@ -201,9 +217,14 @@ impl TableRuntime {
         config.partition_id.validate()?;
         config.group_id.validate()?;
         let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
-        let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone(), slab_port)
-            .with_partition_id(config.partition_id)?
-            .with_cdc_retention_ms(config.cdc_retention_ms);
+        let engine = TableEngine::with_bridge(
+            Arc::clone(&store),
+            bridge.clone(),
+            slab_port,
+            branch_frame_format.clone(),
+        )
+        .with_partition_id(config.partition_id)?
+        .with_cdc_retention_ms(config.cdc_retention_ms);
         let gsi_sink = make_gsi_sink(engine.clone());
         let auto_rag = Arc::new(
             AutoRagRuntime::new(engine.clone(), config.auto_rag_queue_capacity)
@@ -221,6 +242,7 @@ impl TableRuntime {
             maintenance,
             auto_rag,
             ensure_lock: parking_lot::Mutex::new(()),
+            branch_frame_format,
             vector_format_term: parking_lot::Mutex::new(None),
         });
         let view_ref = Arc::downgrade(&view);

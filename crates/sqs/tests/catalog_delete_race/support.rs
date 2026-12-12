@@ -316,7 +316,11 @@ impl Harness {
         );
         let slab = TestSlab::new();
         let router = InstrumentedSqsRouter::new(Arc::clone(&store));
-        let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+        let table = Arc::new(TableEngine::new(
+            Arc::clone(&store),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         let barrier_table = BarrierTablePort::new(table.clone());
         Self {
             _dir: dir,

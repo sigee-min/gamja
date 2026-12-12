@@ -292,6 +292,11 @@ impl WormLockStore {
         let snap = self.store.snapshot()?;
         let mut staging_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut pinned_receipts = self.collect_worm_receipts(req, record.target.base_generation)?;
+        for receipt in &pinned_receipts {
+            if ::branch::history_pins::dataset_is_retiring(&snap, receipt.dataset_id)? {
+                return Err(Error::DatasetRetiring);
+            }
+        }
         let mut staged_extents: Vec<ExtentPtr> = Vec::new();
         let (object_count, total_bytes, manifest_blake3) = match encode_worm_objects(
             &snap,

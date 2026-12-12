@@ -18,11 +18,11 @@ use super::{
     tuple::collect_toast_ptrs_raw,
 };
 use branch::{
-    codec::{State, decode_ref, encode_ref},
+    codec::{State, decode_ref, encode_branch_ref},
     keys as bkeys, pin_cache_for_store,
 };
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
+    branch::{BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus},
     slab::{ExtentPtr, SlabPort},
 };
 use model::{Error, Result, time::now_ms};
@@ -99,6 +99,7 @@ pub fn create_cow_branch(
     parent_branch: Option<&str>,
     scope_name: &str,
     base_commit_seq: u64,
+    frame_format: BranchFrameFormat,
 ) -> Result<BranchRef> {
     let branch_id = BranchId::parse(branch_name)?;
     let parent_id = parent_branch.map(BranchId::parse).transpose()?;
@@ -123,6 +124,7 @@ pub fn create_cow_branch(
         created_at_ms: now,
         overlay_key_count: 0,
         status: BranchStatus::Active,
+        owner: None,
     };
     let state = State {
         base_main_write_gen,
@@ -130,7 +132,7 @@ pub fn create_cow_branch(
         last_overlay_gen: 0,
     };
     let meta_key = bkeys::branch_meta_key(&branch_id);
-    let encoded_meta = encode_ref(&meta)?;
+    let encoded_meta = encode_branch_ref(&meta, frame_format)?;
     let pin_key = bkeys::branch_pin_key(base_commit_seq, &branch_id);
     let state_key = bkeys::branch_state_key(&branch_id);
     let encoded_state = state.encode();

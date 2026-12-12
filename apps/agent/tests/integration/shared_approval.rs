@@ -64,7 +64,10 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     };
     {
         let p = pool::Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
-        let blk = p.offline_block_owner(ShardId(1));
+        let blk = p.offline_block_owner(
+            ShardId(1),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         blk.create(VOL_ID, OwnerEpoch(1), (32 * SECTOR_BYTES) as u64)
             .unwrap();
         blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();

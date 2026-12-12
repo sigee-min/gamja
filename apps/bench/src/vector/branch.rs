@@ -4,12 +4,12 @@ use super::data::{
 };
 use crate::{Result, metrics::Series, suite::build_kv_schema};
 use branch::{
-    codec::encode_ref,
+    codec::encode_branch_ref,
     keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
     should_stamp_ready_marker,
 };
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus},
+    branch::{BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus},
     table::{
         AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq,
         FusionStrategy, HybridQueryReq, Item, KeyScalar, MAX_BATCH_WRITE_ITEMS, PutItemReq,
@@ -53,7 +53,12 @@ pub struct BranchVectorReport {
     pub hybrid_p95_ratio: f64,
 }
 
-fn create_bench_branch(store: &Store, name: &str, table_name: &str) -> Result<BranchId> {
+fn create_bench_branch(
+    store: &Store,
+    name: &str,
+    table_name: &str,
+    frame_format: BranchFrameFormat,
+) -> Result<BranchId> {
     let bid = BranchId::parse(name)?;
     let pre_snap = store.snapshot()?;
     let stamp_marker = should_stamp_ready_marker(&pre_snap)?;
@@ -69,8 +74,12 @@ fn create_bench_branch(store: &Store, name: &str, table_name: &str) -> Result<Br
             created_at_ms: 1_000,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: None,
         };
-        tx.put(&branch_meta_key(&bid), &encode_ref(&meta)?)?;
+        tx.put(
+            &branch_meta_key(&bid),
+            &encode_branch_ref(&meta, frame_format)?,
+        )?;
         tx.put(
             &branch_pin_key(base_generation, &bid),
             &base_generation.to_be_bytes(),
@@ -155,6 +164,7 @@ pub fn bench_branch_vector_search(
     tid: TableId,
     corpus: &DenseCorpus,
     seed: u64,
+    frame_format: BranchFrameFormat,
 ) -> Result<BranchVectorReport> {
     create_tick_table(engine)?;
     let mut rng = Rng::new(seed ^ 0xA5A5_1485);
@@ -178,7 +188,7 @@ pub fn bench_branch_vector_search(
 
     // 2) Pin an older branch and accumulate RETAINED_HISTORY_ROWS main mutations so a large
     //    history log stays retained throughout all benchmark queries.
-    let _old_pin = create_bench_branch(store, "bench-old-pin", "ann_hybrid")?;
+    let _old_pin = create_bench_branch(store, "bench-old-pin", "ann_hybrid", frame_format)?;
     let retained_updates: Vec<Item> = (0..RETAINED_HISTORY_ROWS)
         .map(|id| {
             make_doc_item(
@@ -196,7 +206,7 @@ pub fn bench_branch_vector_search(
         .map_err(|err| format!("compact retained-history writes: {err}"))?;
 
     // 3) Create zero-drift branch after retained history; verify O(changed) under changing snapshots.
-    let zero_bid = create_bench_branch(store, "bench-zero-drift", "ann_hybrid")?;
+    let zero_bid = create_bench_branch(store, "bench-zero-drift", "ann_hybrid", frame_format)?;
     let zero_sel = BranchSelector {
         branch_name: Some(zero_bid.as_str().to_owned()),
         as_of_ms: None,
@@ -233,7 +243,7 @@ pub fn bench_branch_vector_search(
     let zero_drift_dense_latency = summarize_series(zero_d_series, nanos(zero_d_wall));
 
     // 4) Create the 10,000-changed-rows branch (Set 2 overlay + Set 3 live main drift).
-    let bid = create_bench_branch(store, "bench-a5", "ann_hybrid")?;
+    let bid = create_bench_branch(store, "bench-a5", "ann_hybrid", frame_format)?;
     let ctx = TableBranchContext {
         branch_name: Some(bid.as_str().to_owned()),
         as_of_ms: None,

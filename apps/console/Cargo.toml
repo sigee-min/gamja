@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+test-support = ["user"]
 default = ["user", "admin"]
 user = ["dashboard/user-ui", "dep:s3"]
 admin = ["dashboard/admin-ui", "dep:placement", "auth/scim-admin"]

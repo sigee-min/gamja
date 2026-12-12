@@ -1,5 +1,6 @@
 //! Trusted embedded-owner publication. No cross-service transaction or durability shortcut.
 use crate::{MetadataStore, format::*};
+use contracts::branch_cow::HistoryChangeKind;
 use model::*;
 
 pub enum NativeCommit {
@@ -42,21 +43,6 @@ impl MetadataStore {
             bytes: 3 * (obj_key_len + op_key_len) + 2 * value,
         };
         Ok((reg_cost, row_cost))
-    }
-
-    fn begin_native_or_overlay(&self, dataset: DatasetId) -> Result<kv::WriteTransaction<'_>> {
-        let snapshot = self.database.raw_store().snapshot()?;
-        let has_branch_pins = snapshot.may_contain_prefix(b"\x82branch_pin/")
-            && !snapshot
-                .scan_prefix(b"\x82branch_pin/", None, 1)?
-                .entries
-                .is_empty();
-        drop(snapshot);
-        if has_branch_pins {
-            self.database.begin_native_write()
-        } else {
-            self.database.begin_write_for(dataset.0)
-        }
     }
 
     /// Atomically publish an ordinary object with a locally prepared COMMITTED Blob stage.
@@ -130,7 +116,7 @@ impl MetadataStore {
         let encoded = target.encoded_key()?;
         let fingerprint = request.fingerprint()?;
         self.check_native_owner(owner)?;
-        let tx = self.begin_native_or_overlay(request.dataset_id)?;
+        let (tx, capture_cow) = self.begin_object_mutation_tx(request.dataset_id)?;
         let reserved = if let Some(existing) =
             crate::namespace::publication::pending_in(&tx, request, fingerprint)?
         {
@@ -147,7 +133,7 @@ impl MetadataStore {
         } else {
             None
         };
-        let (previous, _) = target.previous_state(&tx, &encoded)?;
+        let (previous, _, _) = target.previous_state(&tx, &encoded, false)?;
         if let Some(existing) = &reserved
             && existing.request.expected_generation != previous
         {
@@ -159,7 +145,8 @@ impl MetadataStore {
         // write transaction after `prepare` so a re-entrant or concurrent mutation can never
         // overwrite an existing request-ID mapping or double-publish.
         let post_existing = crate::namespace::publication::pending_in(&tx, request, fingerprint)?;
-        let (post_previous, post_prev_size) = target.previous_state(&tx, &encoded)?;
+        let (post_previous, post_prev_size, post_preimage) =
+            target.previous_state(&tx, &encoded, capture_cow)?;
         let (reserved_for_publish, insert_mapping) = match (reserved, post_existing) {
             (None, None) => (None, true),
             (Some(_), None) => {
@@ -215,6 +202,9 @@ impl MetadataStore {
                 let mapping = crate::namespace::publication::encode_mapping(fingerprint, op_id);
                 publications.insert(pub_key.as_slice(), mapping.as_slice())?;
             }
+            if let Some(pre) = post_preimage {
+                self.stage_cow_preimages(&tx, &[pre])?;
+            }
             let delta =
                 contracts::ops::signed_usage_delta(object.receipt.logical_bytes, post_prev_size);
             self.stage_dataset_bytes_delta(&tx, request.dataset_id, delta)?;
@@ -232,7 +222,7 @@ impl MetadataStore {
     ) -> Result<NativeCommit> {
         let encoded = target.encoded_key()?;
         self.check_native_owner(owner)?;
-        let tx = self.begin_native_or_overlay(target.dataset)?;
+        let (tx, capture_cow) = self.begin_object_mutation_tx(target.dataset)?;
         if let Some(source) = source {
             let dataset = target.dataset;
             let source_key = object_key(dataset, &source.key)?;
@@ -248,11 +238,14 @@ impl MetadataStore {
                 return Err(Error::conflict("clone source version or receipt changed"));
             }
         }
-        let (previous, prev_size) = target.previous_state(&tx, &encoded)?;
+        let (previous, prev_size, preimage) = target.previous_state(&tx, &encoded, capture_cow)?;
         let receipt = prepare(&tx)?;
         let dataset = target.dataset;
         let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
         if let NativeCommit::Published(ref object) = result {
+            if let Some(pre) = preimage {
+                self.stage_cow_preimages(&tx, &[pre])?;
+            }
             let delta = contracts::ops::signed_usage_delta(object.receipt.logical_bytes, prev_size);
             self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
             tx.commit()?;
@@ -260,67 +253,86 @@ impl MetadataStore {
         Ok(result)
     }
 
-    /// Materialize already-approved objects in the shared checkpoint writer.
-    pub fn stage_native_objects<'store>(
+    /// Materialize one approved journal record in the shared checkpoint writer.
+    pub fn stage_native_object<'store>(
         &self,
         raw: volume::Transaction<'store>,
-        objects: &[&ObjectInfo],
+        object: &ObjectInfo,
         prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
     ) -> Result<volume::Transaction<'store>> {
         let tx = self.database.adopt_native_write(raw)?;
-        self.stage_native_objects_in(&tx, objects, prepare)?;
-        tx.into_staged_native()
-    }
-
-    fn stage_native_objects_in(
-        &self,
-        tx: &kv::WriteTransaction<'_>,
-        objects: &[&ObjectInfo],
-        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
-    ) -> Result<()> {
-        let receipts = tx.with_native(prepare)?;
-        if objects.len() != receipts.len() {
-            return Err(Error::Corruption("checkpoint receipt count differs".into()));
-        }
-        let mut net_deltas: std::collections::BTreeMap<DatasetId, i64> =
-            std::collections::BTreeMap::new();
-        for (object, receipt) in objects.iter().zip(receipts) {
-            if object.reference != ObjectReference::Blob(receipt.clone()) {
-                return Err(Error::Corruption(
-                    "checkpoint changed an acknowledged receipt".into(),
-                ));
-            }
-            let target = NativeObjectTarget {
-                dataset: object.dataset_id,
-                key: &object.key,
-                condition: ObjectCondition::Any,
-                metadata: &object.application_metadata,
+        let ObjectReference::Blob(receipt) = &object.reference else {
+            return Err(Error::corruption(
+                "checkpoint object must refer to a native Blob",
+            ));
+        };
+        let operation = operation_key(object.dataset_id, receipt.operation_id);
+        let record = {
+            let operations = tx.open_table(OPERATIONS)?;
+            operations
+                .get(operation.as_slice())?
+                .map(|value| {
+                    decode_operation(value.value(), object.dataset_id, receipt.operation_id)
+                })
+                .transpose()?
+        };
+        if let Some(record) = record {
+            return match record.outcome {
+                Outcome::Committed {
+                    generation,
+                    receipt: committed_receipt,
+                } if record.request.key == object.key
+                    && &committed_receipt == receipt
+                    && generation == object.generation =>
+                {
+                    // The routed approval can replay after its local checkpoint.
+                    tx.into_staged_native()
+                }
+                _ => Err(Error::corruption(
+                    "checkpoint has an occupied operation identity",
+                )),
             };
-            let encoded = target.encoded_key()?;
-            let (previous, prev_size) = target.previous_state(tx, &encoded)?;
-            if previous.checked_add(1) != Some(object.generation) {
-                return Err(Error::Corruption(
-                    "checkpoint changed an acknowledged generation".into(),
-                ));
-            }
-            if !matches!(
-                target.publish_in(tx, &encoded, previous, receipt, None)?,
-                NativeCommit::Published(_)
-            ) {
-                return Err(Error::Corruption(
-                    "checkpoint has an occupied operation identity".into(),
-                ));
-            }
-            let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
-            if delta != 0 {
-                let entry = net_deltas.entry(object.dataset_id).or_insert(0);
-                *entry = entry.saturating_add(delta);
-            }
         }
-        for (dataset, delta) in net_deltas {
-            self.stage_dataset_bytes_delta(tx, dataset, delta)?;
+
+        let capture_cow = tx.with_raw_kv(crate::cow::has_branch_history_demand_raw)?;
+        let target = NativeObjectTarget {
+            dataset: object.dataset_id,
+            key: &object.key,
+            condition: ObjectCondition::Any,
+            metadata: &object.application_metadata,
+        };
+        let encoded = target.encoded_key()?;
+        let (previous, prev_size, preimage) = target.previous_state(&tx, &encoded, capture_cow)?;
+        if previous.checked_add(1) != Some(object.generation) {
+            return Err(Error::corruption(
+                "checkpoint changed an acknowledged generation",
+            ));
         }
-        Ok(())
+        let [prepared]: [PreparedReceipt; 1] = tx
+            .with_native(prepare)?
+            .try_into()
+            .map_err(|_| Error::corruption("checkpoint receipt count differs"))?;
+        if &prepared != receipt {
+            return Err(Error::corruption(
+                "checkpoint changed an acknowledged receipt",
+            ));
+        }
+        if !matches!(
+            target.publish_in(&tx, &encoded, previous, prepared, None)?,
+            NativeCommit::Published(_)
+        ) {
+            return Err(Error::corruption(
+                "checkpoint has an occupied operation identity",
+            ));
+        }
+        if let Some(preimage) = preimage {
+            self.stage_cow_preimages(&tx, &[preimage])?;
+        }
+        let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
+        if delta != 0 {
+            self.stage_dataset_bytes_delta(&tx, object.dataset_id, delta)?;
+        }
+        tx.into_staged_native()
     }
 
     fn check_native_owner(&self, owner: [u8; 16]) -> Result<()> {
@@ -343,13 +355,44 @@ impl NativeObjectTarget<'_> {
         object_key(self.dataset, self.key)
     }
 
-    fn previous_state(&self, tx: &kv::WriteTransaction<'_>, encoded: &[u8]) -> Result<(u64, u64)> {
-        let current = {
+    fn previous_state(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        encoded: &[u8],
+        capture_cow: bool,
+    ) -> Result<(u64, u64, Option<crate::cow::ObjectPreimage>)> {
+        let (current, preimage) = {
             let objects = tx.open_table(OBJECTS)?;
-            objects
-                .get(encoded)?
-                .map(|v| decode_object(v.value(), self.dataset, self.key))
-                .transpose()?
+            match objects.get(encoded)? {
+                Some(value) => {
+                    let raw = value.value();
+                    let decoded = decode_object(raw, self.dataset, self.key)?;
+                    let pre = if capture_cow {
+                        Some(crate::cow::ObjectPreimage::from_raw(
+                            self.dataset,
+                            self.key,
+                            Some(raw),
+                            HistoryChangeKind::Put,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (Some(decoded), pre)
+                }
+                None => {
+                    let pre = if capture_cow {
+                        Some(crate::cow::ObjectPreimage::from_raw(
+                            self.dataset,
+                            self.key,
+                            None,
+                            HistoryChangeKind::Put,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (None, pre)
+                }
+            }
         };
         match self.condition {
             ObjectCondition::Any => {}
@@ -373,7 +416,7 @@ impl NativeObjectTarget<'_> {
         if previous == u64::MAX {
             return Err(Error::conflict("namespace generation exhausted"));
         }
-        Ok((previous, prev_size))
+        Ok((previous, prev_size, preimage))
     }
 
     fn publish_in(

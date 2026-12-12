@@ -17,9 +17,12 @@ use self::{
     },
 };
 use crate::{Result, metrics::Series, settings::Args};
-use contracts::table::{
-    ExecutionPath, FusionStrategy, HybridQueryReq, MultiVectorQueryReq, PayloadPredicate,
-    PayloadValue, TableId, VectorQueryReq, VectorSearchPort,
+use contracts::{
+    branch::BranchFrameFormatSource,
+    table::{
+        ExecutionPath, FusionStrategy, HybridQueryReq, MultiVectorQueryReq, PayloadPredicate,
+        PayloadValue, TableId, VectorQueryReq, VectorSearchPort,
+    },
 };
 use serde::Serialize;
 use std::{collections::HashSet, fs, sync::Arc, time::Instant};
@@ -556,7 +559,10 @@ fn run_multivec_variant(
     })
 }
 
-fn open_vector_engine(args: &Args) -> Result<(Arc<Store>, Arc<TableEngine>)> {
+fn open_vector_engine(
+    args: &Args,
+    branch_frame_format: BranchFrameFormatSource,
+) -> Result<(Arc<Store>, Arc<TableEngine>)> {
     args.settings.validate()?;
     fs::create_dir(&args.directory)?;
     let store_dir = args.directory.join("store");
@@ -574,12 +580,19 @@ fn open_vector_engine(args: &Args) -> Result<(Arc<Store>, Arc<TableEngine>)> {
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(Arc::clone(&store), slab));
+    let engine = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        slab,
+        branch_frame_format,
+    ));
     Ok((store, engine))
 }
 
-pub fn run_branch(args: &Args) -> Result<BranchVectorReport> {
-    let (store, engine) = open_vector_engine(args)?;
+pub fn run_branch(
+    args: &Args,
+    branch_frame_format: BranchFrameFormatSource,
+) -> Result<BranchVectorReport> {
+    let (store, engine) = open_vector_engine(args, branch_frame_format.clone())?;
     engine.create_table(&build_hybrid_schema(HYBRID_TABLE_ID))?;
     let num_queries = args.settings.iterations.clamp(20, 500);
     let corpus = generate_dense_corpus(args.settings.seed, num_queries);
@@ -590,11 +603,12 @@ pub fn run_branch(args: &Args) -> Result<BranchVectorReport> {
         HYBRID_TABLE_ID,
         &corpus,
         args.settings.seed,
+        branch_frame_format.current(),
     )
 }
 
-pub fn run(args: &Args) -> Result<VectorBenchReport> {
-    let (store, engine) = open_vector_engine(args)?;
+pub fn run(args: &Args, branch_frame_format: BranchFrameFormatSource) -> Result<VectorBenchReport> {
+    let (store, engine) = open_vector_engine(args, branch_frame_format.clone())?;
     let tid_hybrid = HYBRID_TABLE_ID;
     let tid_mv = TableId(102);
     engine.create_table(&build_hybrid_schema(tid_hybrid))?;
@@ -619,9 +633,16 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
     let multivec = bench_multivec(&engine, tid_mv, args.settings.seed, num_queries)?;
     let cascade = bench_cascade_early_stopping(&engine, tid_hybrid, &corpus, &dense_truth)?;
     let microbatch = bench_concurrent_microbatch_gemm(&engine, tid_hybrid, &corpus, &dense_truth)?;
-    let pushdown = bench_multi_partition_pushdown(args, &corpus, &dense_truth)?;
-    let branch_aware =
-        bench_branch_vector_search(&store, &engine, tid_hybrid, &corpus, args.settings.seed)?;
+    let pushdown =
+        bench_multi_partition_pushdown(args, &corpus, &dense_truth, branch_frame_format.clone())?;
+    let branch_aware = bench_branch_vector_search(
+        &store,
+        &engine,
+        tid_hybrid,
+        &corpus,
+        args.settings.seed,
+        branch_frame_format.current(),
+    )?;
 
     let errors = dense.latency.errors
         + hybrid.latency.errors

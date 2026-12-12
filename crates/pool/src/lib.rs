@@ -43,7 +43,10 @@ pub use microstore::{
     PrimaryMicroStoreSpec,
 };
 pub use objects::journal::approval as object_approval;
-pub use owner::{Files, Objects, Pool, SharedPool, files_approval};
+pub use owner::{
+    BlobPurgeBatch, DatasetResidualCounts, Files, Objects, Pool, RetireDeferred, SharedPool,
+    files_approval,
+};
 pub use protocol::SYSTEM_DATASET;
 pub use quota_ilm::{
     AtomicTokenBucket, IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule,

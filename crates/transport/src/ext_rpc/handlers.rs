@@ -20,8 +20,9 @@ use contracts::{
         AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_req, encode_autorag_rpc_resp,
     },
     branch_rpc::{
-        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
-        encode_branch_rpc_resp,
+        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
+        StackBranchRpcResp, decode_branch_rpc_req, decode_stack_branch_rpc_req,
+        encode_branch_rpc_resp, encode_stack_branch_rpc_resp,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
@@ -80,9 +81,10 @@ where
 pub trait BranchRpcHandler: Send + Sync + 'static {
     fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp>;
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp>;
+    fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp>;
 }
 
-/// `:7000` extension mounting `/v1/branch/call` and `/v1/branch/table`.
+/// `:7000` extension mounting `/v1/branch/call`, `/v1/branch/table`, and `/v1/branch/stack`.
 pub struct BranchRpcExtension {
     handler: Arc<dyn BranchRpcHandler>,
 }
@@ -114,7 +116,14 @@ impl RpcServiceExtension for BranchRpcExtension {
             ]),
             decode_branch_rpc_req,
             encode_branch_rpc_resp,
-            move |_, req| h.handle_branch(req),
+            move |role, req| {
+                if matches!(req, BranchRpcReq::AdoptLegacyOwner { .. })
+                    && role != Some(PeerRole::Console)
+                {
+                    return Err(Error::Unauthorized);
+                }
+                h.handle_branch(req)
+            },
         ))?;
 
         let ht = Arc::clone(&self.handler);
@@ -131,6 +140,17 @@ impl RpcServiceExtension for BranchRpcExtension {
             decode_branch_table_rpc_req,
             encode_branch_table_rpc_resp,
             move |_, req| ht.handle_table_branch(req),
+        ))?;
+
+        let hs = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_BRANCH_STACK,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([PeerRole::Console, PeerRole::CliAdmin]),
+            decode_stack_branch_rpc_req,
+            encode_stack_branch_rpc_resp,
+            move |_, req| hs.handle_stack_branch(req),
         ))?;
         Ok(())
     }

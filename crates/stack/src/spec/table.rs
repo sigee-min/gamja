@@ -90,6 +90,7 @@ wire_enum!(PlatformService {
     Function,
     Kvstore,
     Table,
+    Branch,
     System,
 });
 

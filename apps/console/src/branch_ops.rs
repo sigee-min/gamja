@@ -8,8 +8,9 @@
 use crate::shared::controller_unavailable;
 use contracts::{
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
-        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchPort,
+        BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
+        MergeReport,
     },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
@@ -91,6 +92,40 @@ impl BranchPort for RpcBranchBackend {
             _ => Err(unexpected_rpc_reply("BranchRpcResp::ResolvedGen")),
         }
     }
+
+    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
+        match self.client.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: branch_id.clone(),
+            owner: owner.clone(),
+        }) {
+            Ok(BranchRpcResp::Unit) => Ok(()),
+            Ok(_) => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
+            // Released agents reject unknown request variants during wire decoding.
+            Err(err) => {
+                let unknown_method = |message: &str| {
+                    message.eq_ignore_ascii_case("unimplemented")
+                        || message.eq_ignore_ascii_case("unknown method")
+                };
+                let unsupported = match &err {
+                    Error::Corruption(message) => message == "invalid RPC wire payload",
+                    Error::InvalidArgument(message) => unknown_method(message),
+                    Error::Backend(cause) => unknown_method(&cause.to_string()),
+                    _ => false,
+                };
+                if unsupported && self.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
+                    return Err(Error::FeatureNotActive);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
+        match self.client.call(&BranchRpcReq::GetFrameFormat)? {
+            BranchRpcResp::FrameFormat(fmt) => Ok(fmt),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::FrameFormat")),
+        }
+    }
 }
 
 /// Fail-closed branch catalog backend used when no agent RPC client is configured.
@@ -125,6 +160,14 @@ impl BranchPort for UnavailableBranchBackend {
     fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
         Err(controller_unavailable())
     }
+
+    fn adopt_legacy_owner(&self, _branch_id: &BranchId, _owner: &BranchOwner) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
+        Err(controller_unavailable())
+    }
 }
 
 #[cfg(test)]
@@ -132,12 +175,35 @@ struct InMemoryBranchState {
     next_gen: u64,
     branches: BTreeMap<String, BranchRef>,
     timestamps: BTreeMap<u64, u64>,
+    frame_format: BranchFrameFormat,
 }
 
 /// Test-only in-memory branch catalog backend.
 #[cfg(test)]
 pub(crate) struct InMemoryBranchBackend {
     state: parking_lot::Mutex<InMemoryBranchState>,
+}
+
+#[cfg(test)]
+impl InMemoryBranchBackend {
+    #[cfg(feature = "user")]
+    pub(crate) fn with_frame_format(frame_format: BranchFrameFormat) -> Self {
+        let mut timestamps = BTreeMap::new();
+        timestamps.insert(crate::shared::now_ms(), 1);
+        Self {
+            state: parking_lot::Mutex::new(InMemoryBranchState {
+                next_gen: 1,
+                branches: BTreeMap::new(),
+                timestamps,
+                frame_format,
+            }),
+        }
+    }
+
+    #[cfg(feature = "user")]
+    pub(crate) fn latch_gjbr02(&self) {
+        self.state.lock().frame_format = BranchFrameFormat::Gjbr02;
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +216,7 @@ impl Default for InMemoryBranchBackend {
                 next_gen: 1,
                 branches: BTreeMap::new(),
                 timestamps,
+                frame_format: BranchFrameFormat::Gjbr02,
             }),
         }
     }
@@ -160,6 +227,9 @@ impl BranchPort for InMemoryBranchBackend {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         let mut guard = self.state.lock();
+        if req.owner.is_some() && guard.frame_format == BranchFrameFormat::Gjbr01 {
+            return Err(Error::FeatureNotActive);
+        }
         if guard.branches.contains_key(req.branch_id.as_str()) {
             return Err(Error::Conflict(
                 format!("branch '{}' already exists", req.branch_id).into(),
@@ -212,6 +282,7 @@ impl BranchPort for InMemoryBranchBackend {
             created_at_ms: now,
             overlay_key_count: 0,
             status: contracts::branch::BranchStatus::Active,
+            owner: req.owner.clone(),
         };
         guard
             .branches
@@ -231,6 +302,7 @@ impl BranchPort for InMemoryBranchBackend {
                 created_at_ms: 0,
                 overlay_key_count: 0,
                 status: contracts::branch::BranchStatus::Active,
+                owner: None,
             });
         }
         guard
@@ -327,8 +399,34 @@ impl BranchPort for InMemoryBranchBackend {
                 .ok_or(Error::NotFound),
         }
     }
+
+    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
+        let mut guard = self.state.lock();
+        if guard.frame_format == BranchFrameFormat::Gjbr01 {
+            return Err(Error::FeatureNotActive);
+        }
+        let branch = guard
+            .branches
+            .get_mut(branch_id.as_str())
+            .ok_or(Error::NotFound)?;
+        match &branch.owner {
+            None => {
+                branch.owner = Some(owner.clone());
+                Ok(())
+            }
+            Some(existing) if existing == owner => Ok(()),
+            Some(_) => Err(Error::Conflict(
+                format!("branch '{branch_id}' already has a different owner").into(),
+            )),
+        }
+    }
+
+    fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
+        Ok(self.state.lock().frame_format)
+    }
 }
 
+#[derive(Clone)]
 pub struct BranchCatalogService {
     backend: Arc<dyn BranchPort>,
 }
@@ -381,6 +479,16 @@ impl BranchCatalogService {
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
         self.backend.delete_branch(req)
+    }
+
+    #[cfg(feature = "user")]
+    pub fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
+        self.backend.adopt_legacy_owner(branch_id, owner)
+    }
+
+    #[cfg(feature = "user")]
+    pub fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
+        self.backend.branch_frame_format()
     }
 }
 

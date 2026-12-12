@@ -51,9 +51,10 @@ impl Fixture {
             volume::Limits::default(),
         )?);
         let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
-            &owner,
-        ))?);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+            Arc::clone(&owner),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?);
         let mut cfg: crate::AgentConfig = toml::from_str(&format!(
             "devices = []\n[nfs_root]\ndataset = {}\ncreate = true\n",
             SHARED_ROOT.0
@@ -372,6 +373,7 @@ fn production_stack_reports_quota_replays_shared_files_and_branch_writes() -> Re
             parent_branch: None,
             scope: BranchScope::Bucket("finance".into()),
             as_of: None,
+            owner: None,
         })?;
     let branch = BranchSelector {
         branch_name: Some("mutation/branch".into()),
@@ -439,6 +441,7 @@ fn production_stack_classifies_branch_writes_by_visible_objects() -> Result<()> 
             parent_branch: None,
             scope: BranchScope::Bucket("finance".into()),
             as_of: None,
+            owner: None,
         })?;
     let branch = BranchSelector {
         branch_name: Some("mutation/inherited".into()),

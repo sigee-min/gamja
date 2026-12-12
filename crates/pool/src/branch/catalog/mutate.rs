@@ -3,35 +3,42 @@
 
 use super::{
     BranchStore,
+    history_pins::{matching_history_pin_keys, scoped_branch_pin},
     query::{read_internal_state_snap, read_main_last_write_gen_snap},
 };
 use crate::{
     SCAN_PAGE,
     branch::{
-        commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay},
+        commit::{
+            OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog, lock_overlay,
+        },
         diff_merge,
     },
 };
 use branch::{
     BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
-    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, MAX_BRANCH_DEPTH, PruneOwner,
-    codec::{State, decode_ref, encode_ref},
+    DEFAULT_BACKFILL_BATCH, MAX_BRANCH_DEPTH,
+    codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
-use contracts::branch::{
-    AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchStatus, CreateBranchReq,
-    DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+use contracts::{
+    branch::{
+        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+    },
+    branch_cow::pins::HistoryPinKind,
+    storage::tkv1_put_batch_bytes,
 };
-use model::{Error, Result};
-use volume::{Snapshot, Transaction};
+use model::{DatasetId, Error, Result};
+use volume::{Snapshot, Transaction, tree::MAX_KEY_BYTES};
 
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
     pub fn record_timestamp(&self, timestamp_ms: u64) -> Result<u64> {
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
-        let gen_num = snap.generation();
+        let gen_num = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         drop(snap);
         let mut ops = Vec::with_capacity(2);
@@ -109,29 +116,86 @@ impl BranchStore {
 
     /// Create a new branch in a single atomic metadata transaction (`O(1)`, 0 data bytes copied).
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
+        self.create_branch_inner(req, None)
+    }
+
+    pub fn create_branch_for_dataset(
+        &self,
+        req: &CreateBranchReq,
+        dataset: DatasetId,
+    ) -> Result<BranchRef> {
+        self.create_branch_inner(req, Some(dataset))
+    }
+
+    pub(super) fn branch_create_format(&self) -> Result<BranchFrameFormat> {
+        match self.frame_format.current() {
+            BranchFrameFormat::Gjbr01 => Err(Error::FeatureNotActive),
+            BranchFrameFormat::Gjbr02 => Ok(BranchFrameFormat::Gjbr02),
+        }
+    }
+
+    fn create_branch_inner(
+        &self,
+        req: &CreateBranchReq,
+        dataset: Option<DatasetId>,
+    ) -> Result<BranchRef> {
         req.validate()?;
+        let frame_format = self.branch_create_format()?;
+        // Write-through fail-closed transition BEFORE settling pending approval-journal objects
+        // and committing the pin transaction so no concurrent small PUT or block write can ever
+        // observe stale `ABSENT` or bypass `MetadataStore` COW history.
+        self.pin_cache.note_pin_created();
+        if let Err(err) = self.settle_pending_before_snapshot() {
+            self.pin_cache.note_pin_deleted();
+            return Err(err);
+        }
         let now_ms = self.now_ms();
 
         let _catalog_guard = lock_catalog();
-        let snap = self.store.snapshot()?;
+        let snap = match self.store.snapshot() {
+            Ok(s) => s,
+            Err(err) => {
+                self.pin_cache.note_pin_deleted();
+                return Err(err);
+            }
+        };
         let resolved_as_of_gen = match req.as_of {
             Some(AsOfPoint::Generation(g)) => {
-                Some(resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g))?)
+                match resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g)) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        self.pin_cache.note_pin_deleted();
+                        return Err(err);
+                    }
+                }
             }
             Some(AsOfPoint::TimestampMs(ts)) => {
-                Some(resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts))?)
+                match resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts)) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        self.pin_cache.note_pin_deleted();
+                        return Err(err);
+                    }
+                }
             }
             Some(AsOfPoint::Latest) | None => None,
         };
         let meta_key = keys::branch_meta_key(&req.branch_id);
         if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
+            self.pin_cache.note_pin_deleted();
             return Err(Error::Conflict(
                 format!("branch '{}' already exists", req.branch_id).into(),
             ));
         }
         let (parent_base_gen, base_target_overlay_gen) =
-            validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref())?;
-        let current_gen = snap.generation();
+            match validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref()) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.pin_cache.note_pin_deleted();
+                    return Err(err);
+                }
+            };
+        let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let base_generation = match resolved_as_of_gen {
             Some(g) => g,
             None => parent_base_gen.unwrap_or(current_gen),
@@ -153,8 +217,9 @@ impl BranchStore {
             created_at_ms: now_ms,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: req.owner.clone(),
         };
-        let encoded_ref = encode_ref(&branch_ref)?;
+        let encoded_ref = encode_branch_ref(&branch_ref, frame_format)?;
         let state = State {
             base_main_write_gen,
             base_target_overlay_gen,
@@ -163,8 +228,10 @@ impl BranchStore {
         let encoded_state = state.encode().to_vec();
         let mut ops = Vec::with_capacity(5);
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
-        ops.push(OwnedKvOp::Put(
-            keys::branch_pin_key(base_generation, &req.branch_id),
+        ops.push(scoped_branch_pin(
+            base_generation,
+            &req.branch_id,
+            dataset,
             encoded_state.clone(),
         ));
         ops.push(OwnedKvOp::Put(
@@ -182,10 +249,13 @@ impl BranchStore {
             ));
         }
 
-        // Write-through fail-closed transition BEFORE committing the pin transaction so no
-        // concurrent or subsequent block write can ever observe stale `ABSENT`.
-        self.pin_cache.note_pin_created();
-        let result = commit_branch_ops(&self.store, self.bridge(), &ops, true);
+        let result = match dataset {
+            Some(dataset) => self.commit_history_pins(
+                &[dataset],
+                &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
+            ),
+            None => commit_branch_ops(&self.store, self.bridge(), &ops, true),
+        };
         if result.is_err() {
             // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
             // write re-verifies once and avoids staying stuck in `PRESENT`.
@@ -210,8 +280,9 @@ impl BranchStore {
         if crate::backup::is_branch_worm_locked(&snap_check, req.branch_id.as_str())? {
             return Err(Error::Unauthorized);
         }
+        let (branch_ref, stored) =
+            branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         drop(snap_check);
-        let branch_ref = self.get_branch(&req.branch_id)?;
         if branch_ref.status != BranchStatus::Deleted {
             let active_branches = self.list_branches(None)?;
             for other in &active_branches {
@@ -233,7 +304,8 @@ impl BranchStore {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
             let meta_key = keys::branch_meta_key(&req.branch_id);
-            let fence_ops = [OwnedKvOp::Put(meta_key, encode_ref(&fenced)?)];
+            let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
+            let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
 
@@ -286,7 +358,7 @@ impl BranchStore {
         Ok(finalized)
     }
 
-    fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
+    pub(super) fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
         let snap_check = self.store.snapshot()?;
         if crate::backup::is_branch_worm_locked(&snap_check, branch_ref.branch_id.as_str())? {
             return Err(Error::Unauthorized);
@@ -305,17 +377,24 @@ impl BranchStore {
         // Atomically drop pin marker, fenced catalog tombstone, and state marker.
         let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
         let snap = self.store.snapshot()?;
-        let pin_key = if let Some(current) = snap.get_with(&meta_key, decode_ref)? {
-            keys::branch_pin_key(current.base_generation, &branch_ref.branch_id)
-        } else {
-            keys::branch_pin_key(branch_ref.base_generation, &branch_ref.branch_id)
-        };
+        let generation = snap
+            .get_with(&meta_key, decode_ref)?
+            .map_or(branch_ref.base_generation, |current| {
+                current.base_generation
+            });
+        let scoped_pins = matching_history_pin_keys(
+            &snap,
+            generation,
+            &branch_ref.branch_id,
+            HistoryPinKind::Branch,
+        )?;
         drop(snap);
-        let final_ops = [
-            OwnedKvOp::Delete(pin_key),
+        let mut final_ops = vec![
+            OwnedKvOp::Delete(keys::branch_pin_key(generation, &branch_ref.branch_id)),
             OwnedKvOp::Delete(meta_key),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
         ];
+        final_ops.extend(scoped_pins.into_iter().map(OwnedKvOp::Delete));
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();
         Ok(())
@@ -336,6 +415,7 @@ impl BranchStore {
             &self.pin_cache,
             req,
             self.now_ms(),
+            self.frame_format.current(),
         )
     }
 
@@ -370,17 +450,21 @@ impl BranchStore {
     /// `\x82branch_hgen/` through this store's [`contracts::storage::KvDurabilityPort`].
     pub fn backfill_history_index_step(&self, batch_limit: usize) -> Result<BackfillStepReport> {
         let _catalog_guard = lock_catalog();
-        branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
-            self.commit_backfill_ops(ops)
-        })
+        branch::backfill_history_index_step_with(
+            &self.store,
+            self.backfill_batch_limit(batch_limit),
+            |ops| self.commit_backfill_ops(ops),
+        )
     }
 
     /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
     pub fn backfill_history_index(&self) -> Result<BackfillReport> {
         let _catalog_guard = lock_catalog();
-        branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
-            self.commit_backfill_ops(ops)
-        })
+        branch::backfill_history_index_with(
+            &self.store,
+            self.backfill_batch_limit(DEFAULT_BACKFILL_BATCH),
+            |ops| self.commit_backfill_ops(ops),
+        )
     }
 
     /// Run open-time backfill only when pre-existing history or branch/timestamp metadata exists
@@ -395,59 +479,27 @@ impl BranchStore {
         Ok(())
     }
 
-    /// Atomically prune Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries with
-    /// `write_gen <= max_gen_inclusive` (or all retained Pool history when `None`).
-    ///
-    /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
-    /// history untouched for their respective owners.
-    pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
-        let _catalog_guard = lock_catalog();
-        branch::prune_history_through_with(
-            &self.store,
-            PruneOwner::Pool,
-            max_gen_inclusive,
-            DEFAULT_PRUNE_BATCH,
-            |keys_to_del| self.commit_delete_keys(keys_to_del),
-        )
-    }
-
-    /// Atomically prune unpinned Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries.
-    ///
-    /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
-    /// history untouched for their respective owners.
-    pub fn prune_unpinned_history(&self) -> Result<usize> {
-        let _catalog_guard = lock_catalog();
-        branch::prune_unpinned_history_with(
-            &self.store,
-            PruneOwner::Pool,
-            DEFAULT_PRUNE_BATCH,
-            |keys_to_del| self.commit_delete_keys(keys_to_del),
-        )
-    }
-
     fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let owned: Vec<OwnedKvOp> = ops
-            .iter()
-            .map(|op| match op {
-                BackfillOp::Put(k, v) => OwnedKvOp::Put(k.clone(), v.clone()),
-                BackfillOp::Delete(k) => OwnedKvOp::Delete(k.clone()),
-            })
-            .collect();
-        commit_branch_ops(&self.store, self.bridge(), &owned, false)
+        branch::commit_backfill_ops_with(&self.store, ops, |guards, kv_ops| {
+            commit_conditional_branch_ops(&self.store, self.bridge(), guards, kv_ops)
+        })
     }
 
-    fn commit_delete_keys(&self, keys_to_del: &[Vec<u8>]) -> Result<()> {
-        if keys_to_del.is_empty() {
-            return Ok(());
-        }
-        let owned: Vec<OwnedKvOp> = keys_to_del
-            .iter()
-            .map(|k| OwnedKvOp::Delete(k.clone()))
-            .collect();
-        commit_branch_ops(&self.store, self.bridge(), &owned, false)
+    fn backfill_batch_limit(&self, requested: usize) -> usize {
+        let Some(transfer_limit) = self.bridge().tkv1_transfer_limit() else {
+            return requested;
+        };
+        // Bound the replicated batch with the cursor/marker and both copies of each index key.
+        let budget = transfer_limit.min(self.store.limits().max_write_bytes);
+        let progress_bytes = tkv1_put_batch_bytes(
+            2,
+            keys::HIST_GEN_CURSOR.len()
+                + MAX_KEY_BYTES
+                + keys::HIST_GEN_MARKER.len()
+                + keys::HIST_GEN_MARKER_VALUE.len(),
+        );
+        let entry_bytes = tkv1_put_batch_bytes(2, 2 * MAX_KEY_BYTES + 1);
+        requested.min((budget.saturating_sub(progress_bytes) / entry_bytes).max(1))
     }
 
     fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {

@@ -70,8 +70,11 @@ pub(super) struct ContainerRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetirePhase {
+    FenceHistory,
+    DropHistoryPins,
     DrainPayload,
     PurgeMetadata,
+    PurgeBlobs,
     PurgeFilesystem,
     Finalize,
     /// Storage, quota counter, and container record are gone; release the durable route pin.
@@ -85,6 +88,10 @@ pub(super) struct RetiredRecord {
     pub(super) dataset: u64,
     pub(super) container_key: Option<String>,
     pub(super) phase: RetirePhase,
+    #[serde(default)]
+    pub(super) history_fenced: bool,
+    #[serde(default)]
+    pub(super) owner_shard: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]

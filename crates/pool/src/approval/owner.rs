@@ -111,8 +111,12 @@ impl Owner {
         self.pool().tenant_protocol_objects(scope)
     }
 
-    pub fn block_owner(&self, shard: ShardId) -> Arc<dyn BlockOwner> {
-        Arc::new(self.0.block_owner(shard))
+    pub fn block_owner(
+        &self,
+        shard: ShardId,
+        frame_format: contracts::branch::BranchFrameFormatSource,
+    ) -> Arc<dyn BlockOwner> {
+        Arc::new(self.0.block_owner(shard, frame_format))
     }
 
     /// Drain this owner after ingress and approval workers have stopped, returning a

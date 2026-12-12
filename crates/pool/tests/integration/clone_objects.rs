@@ -302,14 +302,18 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
         // Pin an active branch so `commit_native_clone` routes through COW `begin_native_write`
         // (`SF-62`) and exercises fail-closed `Group` fault injection deterministically.
-        pool::branch::BranchStore::new(store.clone())
-            .create_branch(&contracts::branch::CreateBranchReq {
-                branch_id: contracts::branch::BranchId::parse("fault-pin").unwrap(),
-                parent_branch: None,
-                scope: contracts::branch::BranchScope::Bucket("failure".into()),
-                as_of: None,
-            })
-            .unwrap();
+        pool::branch::BranchStore::new(
+            store.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+        .create_branch(&contracts::branch::CreateBranchReq {
+            branch_id: contracts::branch::BranchId::parse("fault-pin").unwrap(),
+            parent_branch: None,
+            scope: contracts::branch::BranchScope::Bucket("failure".into()),
+            as_of: None,
+            owner: None,
+        })
+        .unwrap();
         let mut writer = store.begin_write().unwrap();
         writer
             .inject_fault(Some(FaultInjection {
