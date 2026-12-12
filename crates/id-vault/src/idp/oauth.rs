@@ -235,20 +235,19 @@ impl OidcIdp {
         )
     }
 
-    pub fn approve_device_code(
+    pub(crate) fn approve_device_code(
         &self,
-        device_code: &str,
-        tenant: &str,
-        user_id: &str,
+        confirmation: &str,
+        session: &OidcClaims,
         approve: bool,
     ) -> Result<()> {
         device::approve_device_code(
             &self.store,
-            device_code,
-            tenant,
-            user_id,
+            confirmation,
+            &session.tenant,
+            &session.sub,
             approve,
-            now_secs(),
+            session.auth_time.ok_or(Error::Unauthorized)?,
         )
     }
 
@@ -322,7 +321,7 @@ impl OidcIdp {
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,
-            auth_time: grant.auth_time,
+            auth_time: Some(grant.auth_time),
             token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
     }

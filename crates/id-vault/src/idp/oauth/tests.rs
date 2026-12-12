@@ -1,5 +1,9 @@
 use super::*;
 use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+use bytes::Bytes;
+use http::{HeaderMap, Method, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
 
 async fn replay_fixture() -> Result<crate::tests::TestVaultHandle> {
     open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x11; 32]))).await
@@ -224,16 +228,18 @@ async fn only_initial_openid_grants_include_identity() -> Result<()> {
 async fn device_assertions_require_openid() -> Result<()> {
     let h = identity_fixture().await?;
     let idp = &h.svc.idp;
+    let session =
+        idp.verify_interactive_session_token(&redeem(idp, "openid", None)?.access_token, None)?;
     for scope in ["openid", "lab.read"] {
         let device = idp.start_device_authorization("acme", CLIENT, scope)?;
         assert!(matches!(
-            idp.approve_device_code(&device.device_code, "acme", "kim", true),
+            idp.approve_device_code(&device.device_code, &session, true),
             Err(Error::Unauthorized)
         ));
         let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
         assert_eq!(preview.client_id, CLIENT);
         assert_eq!(preview.scope, scope);
-        idp.approve_device_code(&preview.confirmation, "acme", "kim", true)?;
+        idp.approve_device_code(&preview.confirmation, &session, true)?;
         let tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
         idp.verify_access_token(&tokens.access_token)?;
         assert_eq!(tokens.id_token.is_some(), scope == "openid");
@@ -254,10 +260,11 @@ async fn client_scope_policy_limits_code_and_device_grants() -> Result<()> {
     let idp = &h.svc.idp;
     let requested = "openid lab.read";
     let code_tokens = redeem(idp, requested, Some("challenge"))?;
+    let session = idp.verify_interactive_session_token(&code_tokens.access_token, None)?;
     let device = idp.start_device_authorization("acme", CLIENT, requested)?;
     let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
     assert_eq!(preview.scope, "lab.read");
-    idp.approve_device_code(&preview.confirmation, "acme", "kim", true)?;
+    idp.approve_device_code(&preview.confirmation, &session, true)?;
     let device_tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
     for tokens in [code_tokens, device_tokens] {
         assert!(tokens.id_token.is_none());
@@ -268,22 +275,89 @@ async fn client_scope_policy_limits_code_and_device_grants() -> Result<()> {
     Ok(())
 }
 
+fn session_headers(idp: &OidcIdp, session: &OidcClaims) -> Result<HeaderMap> {
+    let token = jwks::sign_jwt(&idp.store, &idp.keys, session)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {token}").parse().expect("bearer"),
+    );
+    headers.insert("content-type", "application/json".parse().expect("mime"));
+    Ok(headers)
+}
+
+#[tokio::test]
+async fn device_approval_requires_session_auth_time() -> Result<()> {
+    let h = identity_fixture().await?;
+    let idp = &h.svc.idp;
+    let device = idp.start_device_authorization("acme", CLIENT, "openid")?;
+    let mut session = idp.verify_access_token(&redeem(idp, "openid", None)?.access_token)?;
+    session.auth_time = None;
+    let headers = session_headers(idp, &session)?;
+    let path = format!("{}?user_code={}", device::VERIFY_PATH, device.user_code);
+    let preview = h
+        .svc
+        .handle_raw(&Method::GET, &path, &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(preview.status(), StatusCode::UNAUTHORIZED);
+    let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
+    assert!(matches!(
+        idp.approve_device_code(&preview.confirmation, &session, true),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        idp.exchange_device_code(&device.device_code, CLIENT),
+        Err(Error::Conflict(_))
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn delayed_device_redemption_preserves_authentication_time() -> Result<()> {
     let h = identity_fixture().await?;
     let idp = &h.svc.idp;
     let device = idp.start_device_authorization("acme", CLIENT, "openid")?;
-    let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
-    let authenticated_at = 1_700_000_000;
-    device::approve_device_code(
-        &idp.store,
-        &preview.confirmation,
-        "acme",
-        "kim",
-        true,
-        authenticated_at,
-    )?;
+    let authenticated_at = now_secs() - 300;
+    let mut session = idp.verify_access_token(&redeem(idp, "openid", None)?.access_token)?;
+    session.auth_time = Some(authenticated_at);
+    let mut headers = session_headers(idp, &session)?;
+    let path = format!("{}?user_code={}", device::VERIFY_PATH, device.user_code);
+    let preview = h
+        .svc
+        .handle_raw(&Method::GET, &path, &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let bytes = preview
+        .into_body()
+        .collect()
+        .await
+        .expect("preview")
+        .to_bytes();
+    let view: Value = serde_json::from_slice(&bytes).expect("device preview");
+    headers.insert(
+        "x-csrf-token",
+        view["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .parse()
+            .expect("header"),
+    );
+    let body =
+        Bytes::from(json!({"confirmation": view["confirmation"], "approve": true}).to_string());
+    let approval = h
+        .svc
+        .handle_raw(
+            &Method::POST,
+            "/oauth2/device/approve",
+            &headers,
+            body,
+            None,
+        )
+        .await;
+    assert_eq!(approval.status(), StatusCode::OK);
     let tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
+    let access = idp.verify_access_token(&tokens.access_token)?;
+    assert_eq!(access.auth_time, session.auth_time);
     let jwt = tokens.id_token.as_deref().expect("openid assertion");
     let identity = jwks::verify_id_token(&idp.store, &idp.issuer, jwt, "acme", CLIENT, None)?;
     assert_eq!(identity.auth_time, Some(authenticated_at));

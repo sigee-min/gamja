@@ -496,6 +496,7 @@ mod security_tests {
             "x-csrf-token",
             HeaderValue::from_str(view["csrf_token"].as_str().unwrap()).unwrap(),
         );
+        let session = svc.idp.verify_interactive_session_token(&token, None)?;
         let other = preview(&svc.store, &rec.user_code, "acme", "sam")?;
         let endpoint = "/oauth2/device/approve";
         for (proof, expected) in [
@@ -520,20 +521,22 @@ mod security_tests {
         ));
         // A decision issued for the previous generation cannot authorize
         // another client request, even for the same user and public code.
+        let mut other_session = session.clone();
+        other_session.sub = "someone-else".into();
         assert!(
             svc.idp
-                .approve_device_code(&other.confirmation, "acme", "someone-else", true)
+                .approve_device_code(&other.confirmation, &other_session, true)
                 .is_err()
         );
         svc.idp
-            .approve_device_code(&other.confirmation, "acme", "sam", true)?;
+            .approve_device_code(&other.confirmation, &session, true)?;
         svc.idp.exchange_device_code("9999-9999.private", client)?;
         rec.confirmation_key = [3; 32];
         rec.poll_hash = *blake3::hash(b"replacement").as_bytes();
         reserve(&svc.store, &mut rec, || unreachable!())?;
         assert!(
             svc.idp
-                .approve_device_code(&other.confirmation, "acme", "sam", true)
+                .approve_device_code(&other.confirmation, &session, true)
                 .is_err()
         );
         assert!(matches!(
@@ -632,7 +635,11 @@ mod security_tests {
         ));
         assert!(
             svc.idp
-                .approve_device_code(&dev.device_code, "acme", "alice", true)
+                .approve_device_code(
+                    &dev.device_code,
+                    &svc.idp.verify_interactive_session_token(&alice_tok, None)?,
+                    true
+                )
                 .is_err()
         );
 

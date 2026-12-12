@@ -227,7 +227,7 @@ pub(super) struct DeviceGrant {
     pub tenant: String,
     pub user_id: String,
     pub scope: String,
-    pub auth_time: Option<u64>,
+    pub auth_time: u64,
 }
 
 pub(super) fn consume_device_code(
@@ -251,6 +251,7 @@ pub(super) fn consume_device_code(
     let user_id = rec
         .authorized_user_id
         .ok_or_else(|| Error::Conflict("authorization_pending".into()))?;
+    let auth_time = decision.auth_time.ok_or(Error::Unauthorized)?;
     store
         .delete_item_if_returning_old::<StoredDeviceCode>(
             store.ids.idp_tokens,
@@ -267,6 +268,6 @@ pub(super) fn consume_device_code(
         tenant: rec.tenant,
         user_id,
         scope: rec.scope,
-        auth_time: decision.auth_time,
+        auth_time,
     })
 }
