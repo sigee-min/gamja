@@ -454,12 +454,7 @@ async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
     write_half.write_all(b"DATA\r\n").await?;
     read_smtp_reply(&mut reader, "354").await?;
 
-    let body_escaped = msg.text_body.replace("\r\n.", "\r\n..");
-    let payload = format!(
-        "From: <{}>\r\nTo: <{}>\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\n",
-        msg.from, msg.to, msg.subject, body_escaped
-    );
-    write_half.write_all(payload.as_bytes()).await?;
+    data::write_data(&mut write_half, msg).await?;
     read_smtp_reply(&mut reader, "250").await?;
 
     let _ = write_half.write_all(b"QUIT\r\n").await;
@@ -598,6 +593,8 @@ impl MailSender for InMemoryMailSender {
         Ok(())
     }
 }
+
+mod data;
 
 #[cfg(test)]
 mod tests;
