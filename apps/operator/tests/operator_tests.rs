@@ -1110,3 +1110,22 @@ async fn config_validation_jitter_and_probe_metrics_endpoints() -> Result<()> {
     let _ = now_ms();
     Ok(())
 }
+
+#[test]
+fn scrape_escapes_counter_and_cumulative_histogram_labels() {
+    let metrics = OperatorMetrics::new();
+    for millis in [5, 10, 11000] {
+        metrics.record_reconcile("a\"\\\n", "b\n", Duration::from_millis(millis));
+    }
+    let text = metrics.render_prometheus();
+    for line in [
+        r#"reconcile_total{kind="a\"\\\n",result="b\n"} 3"#,
+        r#"reconcile_duration_seconds_bucket{kind="a\"\\\n",le="0.005"} 1"#,
+        r#"reconcile_duration_seconds_bucket{kind="a\"\\\n",le="0.01"} 2"#,
+        r#"reconcile_duration_seconds_bucket{kind="a\"\\\n",le="+Inf"} 3"#,
+        r#"reconcile_duration_seconds_sum{kind="a\"\\\n"} 11.015000"#,
+        r#"reconcile_duration_seconds_count{kind="a\"\\\n"} 3"#,
+    ] {
+        assert!(text.lines().any(|actual| actual == line), "{line}");
+    }
+}
