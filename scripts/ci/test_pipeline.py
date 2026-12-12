@@ -490,6 +490,68 @@ class WorkflowTests(unittest.TestCase):
                         mock.patch.object(pipeline, "write_job_summary"):
                     self.assertEqual(pipeline.cmd_parallel(argparse.Namespace(cmd=commands)), 1)
 
+    def test_dashboard_artifacts_precede_smoke_independently_of_web_and_build(self) -> None:
+        metadata = pipeline.workspace_metadata(pipeline.REPO_ROOT)
+        for paths, expected in (
+            (["crates/kvstore/src/engine/hash.rs"], (True, True, False, False)),
+            (["scripts/ci/smoke_edge.sh"], (True, True, False, False)),
+            (["README.md"], (False, False, False, False)),
+            (["crates/dashboard/web/package-lock.json"], (False, False, True, True)),
+            ([], (True, True, True, True)),
+        ):
+            scope = pipeline.affected.ci_scope(paths, metadata, full=not paths)
+            outputs = dict(line.split("=", 1) for line in pipeline.affected.format_ci_scope(scope))
+            keys = ("smoke", "lint_ui", "web", "build_ui")
+            self.assertEqual(tuple(outputs[k] for k in keys), tuple(str(v).lower() for v in expected), paths)
+
+        jobs = pipeline.job_blocks(CI_YML)
+        lint = jobs["lint"]
+        order = [
+            "if: steps.scope.outputs.lint_ui == 'true'", "actions/cache/restore@",
+            "if: steps.ui-cache.outcome == 'success'", "check-ui-dist --probe",
+            "if: steps.ui-dist.outputs.ready == 'false'", 'node-version: "22"',
+            "if: steps.ui-dist.outputs.ready == 'false'", "run build:verify",
+            "python3 scripts/ci/pipeline.py check-ui-dist\n", "bash scripts/ci/smoke_edge.sh",
+        ]
+        pos = 0
+        for marker in order:
+            pos = lint.index(marker, pos) + len(marker)
+        self.assertNotIn("continue-on-error", lint[:pos])
+        self.assertIn("if: needs.lint.outputs.build_ui == 'true'", jobs["build"])
+        self.assertIn("if: needs.lint.outputs.web == 'true'", jobs["web"])
+
+    def test_dashboard_cache_and_failed_prebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [sys.executable, pipeline.__file__, "check-ui-dist"]
+
+            def probe(hit: bool) -> str:
+                return subprocess.check_output(
+                    [*command, "--probe"], cwd=tmp, text=True, env=dict(os.environ, CACHE_HIT=str(hit).lower()),
+                ).strip()
+
+            self.assertEqual(probe(False), "ready=false")
+            files = [pathlib.Path(tmp, directory, asset) for directory in pipeline.UI_DIST_DIRS
+                     for asset in ("index.html", "assets/console.js", "assets/console.css")]
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("asset")
+            self.assertEqual(probe(True), "ready=true")
+            subprocess.run(command, cwd=tmp, check=True)
+            for path in files:
+                path.unlink()
+                self.assertEqual(probe(True), "ready=false", path)
+                path.write_text("asset")
+            files[-1].write_text("")
+            self.assertEqual(probe(True), "ready=false")
+            failed = subprocess.run(command, cwd=tmp, text=True, capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("dist-admin/assets/console.css", failed.stderr)
+
+        gate = pipeline.job_blocks(CI_YML)["test-and-deploy"]
+        results = {"lint": {"result": "failure", "outputs": {}}}
+        with mock.patch.dict(os.environ, RESULTS=json.dumps(results)), self.assertRaisesRegex(SystemExit, "lint"):
+            exec(textwrap.dedent(gate.split("        run: |\n")[1]), {})
+
     @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
     def test_scope_graph_and_gate(self) -> None:
         metadata = pipeline.workspace_metadata(pipeline.REPO_ROOT)
