@@ -54,17 +54,30 @@ impl TableSplitPort for MicroStoreTableRouter {
         // A split snapshot carries the fenced source schema and owns target
         // installation, including when that schema is no longer revision zero.
         let _ddl = self.ddl_lock.lock();
-        let shard = self.router.pin_key_healthy(&table_id.0.to_be_bytes())?;
+        let key = table_id.0.to_be_bytes();
+        let shard = self.shard_for_table(table_id)?;
         let eng = self.resolve_shard_engine(&shard)?;
-        let res = eng.import_routed_snapshot(header, op_id);
-        match eng.get_table_schema(table_id) {
-            Ok(installed) => {
-                self.cache_local_name(&installed);
+        let mut created = false;
+        let res = eng.import_routed_snapshot(header, op_id, || {
+            let (pinned, new) = self.router.pin_key_healthy_with_status(&key)?;
+            created = new;
+            if pinned.shard_id != shard.shard_id {
+                if created {
+                    self.router.unpin_key(&key)?;
+                    created = false;
+                }
+                return Err(Error::Conflict("split target route changed".into()));
             }
-            Err(Error::NotFound) => {
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
-            }
-            Err(_) => {} // Preserve a possibly committed pin when health is uncertain.
+            Ok(())
+        });
+        if res.is_ok() {
+            self.cache_local_name(&eng.get_table_schema(table_id)?);
+        } else if created
+            && !matches!(res, Err(Error::OutcomeUnknown(_)))
+            && matches!(eng.get_table_schema(table_id), Err(Error::NotFound))
+        {
+            // Retain pre-existing pins and pins with uncertain publication.
+            self.router.unpin_key(&key)?;
         }
         res
     }
