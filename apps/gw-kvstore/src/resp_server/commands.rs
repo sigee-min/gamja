@@ -4,7 +4,7 @@
 use super::session::ConnState;
 use bytes::Bytes;
 use gateway_kit::plane::PlanePermit;
-use kvstore::{PubSubScope, RespValue, RespVersion, SubscriberHandle};
+use kvstore::{PubSubScope, RespValue, SessionState, SubscriberHandle, engine::Hello};
 
 pub(super) async fn handle_auth(conn: &mut ConnState, args: &[Bytes]) {
     let (username, password) = match args.len() {
@@ -27,129 +27,63 @@ pub(super) async fn handle_auth(conn: &mut ConnState, args: &[Bytes]) {
         conn.push_frame(&RespValue::error("ERR invalid password"));
         return;
     };
-    match verify_and_bind(conn, username, password_str).await {
-        Ok(()) => conn.push_frame(&RespValue::ok()),
-        Err(msg) => conn.push_frame(&RespValue::error(msg)),
-    }
-}
-
-pub(super) async fn handle_hello(conn: &mut ConnState, args: &[Bytes]) {
-    let mut target_version = conn.session.resp_version;
-    let mut idx = 0;
-    if let Some(ver_raw) = args.first() {
-        let Ok(ver_str) = std::str::from_utf8(ver_raw) else {
-            conn.push_frame(&RespValue::error("NOPROTO unsupported protocol version"));
-            return;
-        };
-        target_version = match ver_str {
-            "2" => RespVersion::Resp2,
-            "3" => RespVersion::Resp3,
-            _ => {
-                conn.push_frame(&RespValue::error("NOPROTO unsupported protocol version"));
-                return;
-            }
-        };
-        idx = 1;
-    }
-
-    let mut auth_creds: Option<(String, String)> = None;
-    let mut setname: Option<String> = None;
-    while idx < args.len() {
-        let Ok(opt) = std::str::from_utf8(&args[idx]) else {
-            conn.push_frame(&RespValue::error("ERR syntax error"));
-            return;
-        };
-        match opt.to_ascii_uppercase().as_str() {
-            "AUTH" => {
-                if idx + 2 >= args.len() {
-                    conn.push_frame(&RespValue::error("ERR syntax error in HELLO AUTH"));
-                    return;
-                }
-                let (Ok(u), Ok(p)) = (
-                    std::str::from_utf8(&args[idx + 1]),
-                    std::str::from_utf8(&args[idx + 2]),
-                ) else {
-                    conn.push_frame(&RespValue::error("ERR invalid AUTH credentials"));
-                    return;
-                };
-                auth_creds = Some((u.to_owned(), p.to_owned()));
-                idx += 3;
-            }
-            "SETNAME" => {
-                if idx + 1 >= args.len() {
-                    conn.push_frame(&RespValue::error("ERR syntax error in HELLO SETNAME"));
-                    return;
-                }
-                let Ok(name) = std::str::from_utf8(&args[idx + 1]) else {
-                    conn.push_frame(&RespValue::error("ERR invalid client name"));
-                    return;
-                };
-                setname = Some(name.to_owned());
-                idx += 2;
-            }
-            _ => {
-                conn.push_frame(&RespValue::error("ERR syntax error"));
-                return;
-            }
-        }
-    }
-
-    if let Some((u, p)) = auth_creds
-        && let Err(msg) = verify_and_bind(conn, &u, &p).await
+    let reply = match conn
+        .server
+        .auth
+        .verify_auth(username, password_str, conn.peer_ip, conn.is_tls)
+        .await
+        .map_err(RespValue::error)
+        .and_then(|identity| bind(&mut conn.session, identity.namespace))
     {
-        conn.push_frame(&RespValue::error(msg));
-        return;
-    }
-
-    if let Some(name) = setname {
-        if name.len() > 128 || name.bytes().any(|b| b.is_ascii_whitespace() || b < 0x21) {
-            conn.push_frame(&RespValue::error(
-                "ERR Client names cannot contain spaces, newlines or special characters.",
-            ));
-            return;
+        Ok(()) => {
+            conn.end_preauth();
+            RespValue::ok()
         }
-        conn.session.client_name = if name.is_empty() { None } else { Some(name) };
-    }
-    conn.session.resp_version = target_version;
-
-    let proto_num = match target_version {
-        RespVersion::Resp2 => 2,
-        RespVersion::Resp3 => 3,
+        Err(err) => err,
     };
-    let reply = RespValue::Map(vec![
-        (RespValue::bulk("server"), RespValue::bulk("gamja-kvstore")),
-        (RespValue::bulk("version"), RespValue::bulk("0.1.0")),
-        (RespValue::bulk("proto"), RespValue::integer(proto_num)),
-        (
-            RespValue::bulk("id"),
-            RespValue::integer(conn.session.client_id as i64),
-        ),
-        (RespValue::bulk("mode"), RespValue::bulk("standalone")),
-        (RespValue::bulk("role"), RespValue::bulk("master")),
-        (RespValue::bulk("modules"), RespValue::Array(Vec::new())),
-    ]);
     conn.push_frame(&reply);
 }
 
-async fn verify_and_bind(
-    conn: &mut ConnState,
-    username: &str,
-    password: &str,
-) -> Result<(), String> {
-    let identity = conn
-        .server
-        .auth
-        .verify_auth(username, password, conn.peer_ip, conn.is_tls)
-        .await?;
-    if conn.session.authenticated && conn.session.namespace != identity.namespace {
-        return Err(
-            "NOPERM cannot switch authenticated tenant namespace on an existing connection"
-                .to_owned(),
-        );
+pub(super) async fn handle_hello(conn: &mut ConnState, args: &[Bytes]) {
+    let auth = &conn.server.auth;
+    let reply = negotiate_hello(&mut conn.session, args, async |user, password| {
+        auth.verify_auth(user, password, conn.peer_ip, conn.is_tls)
+            .await
+            .map(|identity| identity.namespace)
+    })
+    .await;
+    match reply {
+        Ok(reply) => {
+            if conn.session.authenticated {
+                conn.end_preauth();
+            }
+            conn.push_frame(&reply);
+        }
+        Err(err) => conn.push_frame(&err),
     }
-    conn.session.namespace = identity.namespace;
-    conn.session.authenticated = true;
-    conn.end_preauth();
+}
+
+async fn negotiate_hello(
+    session: &mut SessionState,
+    args: &[Bytes],
+    verify: impl AsyncFnOnce(&str, &str) -> Result<String, String>,
+) -> Result<RespValue, RespValue> {
+    let hello = Hello::parse(args)?;
+    if let Some((user, password)) = hello.credentials() {
+        let namespace = verify(user, password).await.map_err(RespValue::error)?;
+        bind(session, namespace)?;
+    }
+    Ok(hello.commit(session))
+}
+
+fn bind(session: &mut SessionState, namespace: String) -> Result<(), RespValue> {
+    if session.authenticated && session.namespace != namespace {
+        return Err(RespValue::error(
+            "NOPERM cannot switch authenticated tenant namespace on an existing connection",
+        ));
+    }
+    session.namespace = namespace;
+    session.authenticated = true;
     Ok(())
 }
 
@@ -263,4 +197,155 @@ pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit:
         Err(_) => RespValue::error("ERR pubsub fanout worker failed"),
     };
     conn.push_frame(&reply);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvstore::{AuthVerifier, RespVersion, StaticPasswordAuth};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn args(parts: &[&str]) -> Vec<Bytes> {
+        parts
+            .iter()
+            .map(|s| Bytes::copy_from_slice(s.as_bytes()))
+            .collect()
+    }
+
+    struct Verifier(AtomicUsize);
+
+    impl AuthVerifier for Verifier {
+        fn verify(&self, user: &str, password: &str) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            StaticPasswordAuth::new("u", "p").verify(user, password)
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_failures_preserve_both_sessions() {
+        for authenticated in [false, true] {
+            let mut session = SessionState::new(
+                7,
+                if authenticated { "tenant" } else { "" },
+                "cluster",
+                !authenticated,
+            );
+            session.client_name = Some("original".into());
+            session.db = 4;
+            let before = session.clone();
+            for request in [
+                args(&["3", "AUTH", "u", "p", "SETNAME", "bad name"]),
+                args(&["3", "AUTH", "u", "p", "SETNAME", &"x".repeat(129)]),
+                args(&["3", "AUTH", "u", "p", "SETNAME", "bad\n", "SETNAME", "ok"]),
+                args(&["3", "AUTH", "u", "p", "SETNAME"]),
+                args(&["3", "AUTH", "u", "p", "UNKNOWN"]),
+                args(&["3", "AUTH", "u"]),
+                args(&["4", "AUTH", "u", "p"]),
+                vec![
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"SETNAME"),
+                    Bytes::from_static(b"\xff"),
+                ],
+                vec![
+                    Bytes::from_static(b"3"),
+                    Bytes::from_static(b"AUTH"),
+                    Bytes::from_static(b"u"),
+                    Bytes::from_static(b"\xff"),
+                ],
+            ] {
+                let verifier = Verifier(AtomicUsize::new(0));
+                let error = session.hello(&request, Some(&verifier));
+                assert!(matches!(error, RespValue::SimpleError(_)));
+                assert_eq!(session, before);
+                let result = negotiate_hello(&mut session, &request, async |u, p| {
+                    verifier.verify(u, p)?;
+                    Ok("tenant".into())
+                })
+                .await;
+                assert_eq!(result, Err(error));
+                assert_eq!(session, before);
+                assert_eq!(verifier.0.load(Ordering::Relaxed), 0);
+            }
+
+            let verifier = Verifier(AtomicUsize::new(0));
+            let bad = args(&["3", "SETNAME", "new", "AUTH", "u", "wrong"]);
+            assert!(matches!(
+                session.hello(&bad, Some(&verifier)),
+                RespValue::SimpleError(_)
+            ));
+            assert_eq!(session, before);
+            assert!(
+                negotiate_hello(&mut session, &bad, async |u, p| {
+                    verifier.verify(u, p)?;
+                    Ok("tenant".into())
+                })
+                .await
+                .is_err()
+            );
+            assert_eq!(session, before);
+            assert_eq!(verifier.0.load(Ordering::Relaxed), 2);
+            let valid = args(&["3", "AUTH", "u", "p", "SETNAME", "new"]);
+            assert!(matches!(
+                session.hello(&valid, None),
+                RespValue::SimpleError(_)
+            ));
+            assert_eq!(session, before);
+            if authenticated {
+                let denied =
+                    negotiate_hello(&mut session, &valid, async |_, _| Ok("other".into())).await;
+                assert!(
+                    matches!(denied, Err(RespValue::SimpleError(msg)) if msg.starts_with(b"NOPERM"))
+                );
+                assert_eq!(session, before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_commits_verified_changes_and_preserves_anonymous_policy() {
+        let verifier = Verifier(AtomicUsize::new(0));
+        let name = "x".repeat(128);
+        let request = args(&["3", "auth", "u", "p", "setname", &name]);
+        let mut engine = SessionState::new(7, "tenant", "cluster", true);
+        let mut gateway = SessionState::new(7, "", "cluster", true);
+        let version_only = args(&["3"]);
+        let before = engine.clone();
+        assert_eq!(
+            engine.hello(&version_only, None),
+            RespValue::error(kvstore::engine::ERR_NOAUTH)
+        );
+        assert_eq!(engine, before);
+        negotiate_hello(&mut gateway, &version_only, async |_, _| panic!())
+            .await
+            .unwrap();
+        assert!(!gateway.authenticated);
+        assert_eq!(gateway.resp_version, RespVersion::Resp3);
+        gateway.resp_version = RespVersion::Resp2;
+        for _ in 0..2 {
+            let reply = engine.hello(&request, Some(&verifier));
+            assert!(matches!(reply, RespValue::Map(_)));
+            assert_eq!(
+                negotiate_hello(&mut gateway, &request, async |u, p| {
+                    verifier.verify(u, p)?;
+                    Ok("tenant".into())
+                })
+                .await,
+                Ok(reply)
+            );
+            assert_eq!(gateway, engine);
+            assert!(gateway.authenticated);
+            assert_eq!(gateway.namespace, "tenant");
+            assert_eq!(gateway.client_name.as_deref(), Some(name.as_str()));
+            assert_eq!(gateway.resp_version, RespVersion::Resp3);
+            let clear = args(&["2", "SETNAME", ""]);
+            engine.hello(&clear, None);
+            negotiate_hello(&mut gateway, &clear, async |_, _| panic!())
+                .await
+                .unwrap();
+            assert_eq!(gateway, engine);
+            assert_eq!(gateway.client_name, None);
+            assert_eq!(gateway.resp_version, RespVersion::Resp2);
+        }
+        assert_eq!(verifier.0.load(Ordering::Relaxed), 4);
+    }
 }

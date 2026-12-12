@@ -28,7 +28,7 @@ pub use schema::{
 };
 
 /// Per-connection mutable session state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionState {
     /// Monotonic connection identifier returned by `CLIENT ID` / `HELLO`.
     pub client_id: u64,
@@ -71,6 +71,26 @@ impl SessionState {
         }
     }
 
+    /// Execute engine HELLO with the configured synchronous verifier.
+    pub fn hello(&mut self, args: &[Bytes], verifier: Option<&dyn AuthVerifier>) -> RespValue {
+        let hello = match Hello::parse(args) {
+            Ok(hello) => hello,
+            Err(err) => return err,
+        };
+        if let Some((user, password)) = hello.credentials() {
+            let Some(verifier) = verifier else {
+                return RespValue::error("ERR Client sent AUTH, but no password is set");
+            };
+            if let Err(msg) = verifier.verify(user, password) {
+                return RespValue::error(msg);
+            }
+            self.authenticated = true;
+        } else if !self.authenticated {
+            return RespValue::error(ERR_NOAUTH);
+        }
+        hello.commit(self)
+    }
+
     /// Return the active `(namespace, cluster, db)` keyspace.
     pub fn keyspace(&self) -> Keyspace {
         Keyspace {
@@ -78,6 +98,90 @@ impl SessionState {
             cluster: self.cluster.clone(),
             db: self.db,
         }
+    }
+}
+
+/// Validated HELLO options. Credentials borrow the input and never enter session state.
+pub struct Hello<'a> {
+    version: Option<RespVersion>,
+    credentials: Option<(&'a str, &'a str)>,
+    name: Option<&'a str>,
+}
+
+impl<'a> Hello<'a> {
+    /// Check the entire request before invoking either authentication provider.
+    pub fn parse(args: &'a [Bytes]) -> Result<Self, RespValue> {
+        let mut args = args.iter();
+        let version = match args.next().map(Bytes::as_ref) {
+            None => None,
+            Some(b"2") => Some(RespVersion::Resp2),
+            Some(b"3") => Some(RespVersion::Resp3),
+            _ => return Err(RespValue::error("NOPROTO unsupported protocol version")),
+        };
+        let mut credentials = None;
+        let mut name = None;
+        while let Some(option) = args.next() {
+            if option.eq_ignore_ascii_case(b"AUTH") {
+                let (Some(user), Some(password)) = (args.next(), args.next()) else {
+                    return Err(RespValue::error("ERR syntax error in HELLO AUTH"));
+                };
+                let (Ok(user), Ok(password)) =
+                    (std::str::from_utf8(user), std::str::from_utf8(password))
+                else {
+                    return Err(RespValue::error("ERR invalid AUTH credentials"));
+                };
+                credentials = Some((user, password));
+            } else if option.eq_ignore_ascii_case(b"SETNAME") {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| RespValue::error("ERR syntax error in HELLO SETNAME"))?;
+                let value = std::str::from_utf8(raw)
+                    .map_err(|_| RespValue::error("ERR invalid client name"))?;
+                if value.len() > 128 {
+                    return Err(RespValue::error(INVALID_CLIENT_NAME));
+                }
+                validate_client_name(value)?;
+                name = Some(value);
+            } else {
+                return Err(RespValue::error("ERR syntax error"));
+            }
+        }
+        Ok(Self {
+            version,
+            credentials,
+            name,
+        })
+    }
+
+    /// Credentials to verify before committing this request.
+    pub fn credentials(&self) -> Option<(&'a str, &'a str)> {
+        self.credentials
+    }
+
+    /// Finish negotiation without further fallible checks after successful auth.
+    pub fn commit(self, session: &mut SessionState) -> RespValue {
+        if let Some(name) = self.name {
+            session.client_name = (!name.is_empty()).then(|| name.to_owned());
+        }
+        if let Some(version) = self.version {
+            session.resp_version = version;
+        }
+        let proto_num = match session.resp_version {
+            RespVersion::Resp2 => 2,
+            RespVersion::Resp3 => 3,
+        };
+        RespValue::Map(vec![
+            (RespValue::bulk("server"), RespValue::bulk("gamja-kvstore")),
+            (RespValue::bulk("version"), RespValue::bulk("0.1.0")),
+            (RespValue::bulk("proto"), RespValue::integer(proto_num)),
+            (
+                RespValue::bulk("id"),
+                RespValue::integer(session.client_id as i64),
+            ),
+            (RespValue::bulk("mode"), RespValue::bulk("standalone")),
+            (RespValue::bulk("role"), RespValue::bulk("master")),
+            (RespValue::bulk("modules"), RespValue::Array(Vec::new())),
+        ])
     }
 }
 
@@ -183,7 +287,7 @@ impl KvEngine {
         // Handshake & disconnect commands allowed prior to authentication.
         match name.as_str() {
             "AUTH" => return self.cmd_auth(session, args),
-            "HELLO" => return self.cmd_hello(session, args),
+            "HELLO" => return session.hello(args, self.auth.as_deref()),
             "QUIT" => return self.cmd_quit(session, args),
             _ => {}
         }
@@ -270,94 +374,6 @@ impl KvEngine {
             }
             Err(msg) => RespValue::error(msg),
         }
-    }
-
-    fn cmd_hello(&self, session: &mut SessionState, args: &[Bytes]) -> RespValue {
-        let mut target_version = session.resp_version;
-        let mut idx = 0;
-        if let Some(ver_raw) = args.first() {
-            let Ok(ver_str) = std::str::from_utf8(ver_raw) else {
-                return RespValue::error("NOPROTO unsupported protocol version");
-            };
-            target_version = match ver_str {
-                "2" => RespVersion::Resp2,
-                "3" => RespVersion::Resp3,
-                _ => return RespValue::error("NOPROTO unsupported protocol version"),
-            };
-            idx = 1;
-        }
-
-        let mut auth_creds: Option<(String, String)> = None;
-        let mut setname: Option<String> = None;
-
-        while idx < args.len() {
-            let Ok(opt) = std::str::from_utf8(&args[idx]) else {
-                return RespValue::error("ERR syntax error");
-            };
-            match opt.to_ascii_uppercase().as_str() {
-                "AUTH" => {
-                    if idx + 2 >= args.len() {
-                        return RespValue::error("ERR syntax error in HELLO AUTH");
-                    }
-                    let (Ok(u), Ok(p)) = (
-                        std::str::from_utf8(&args[idx + 1]),
-                        std::str::from_utf8(&args[idx + 2]),
-                    ) else {
-                        return RespValue::error("ERR invalid AUTH credentials");
-                    };
-                    auth_creds = Some((u.to_owned(), p.to_owned()));
-                    idx += 3;
-                }
-                "SETNAME" => {
-                    if idx + 1 >= args.len() {
-                        return RespValue::error("ERR syntax error in HELLO SETNAME");
-                    }
-                    let Ok(name) = std::str::from_utf8(&args[idx + 1]) else {
-                        return RespValue::error("ERR invalid client name");
-                    };
-                    setname = Some(name.to_owned());
-                    idx += 2;
-                }
-                _ => return RespValue::error("ERR syntax error"),
-            }
-        }
-
-        if let Some((u, p)) = auth_creds {
-            let Some(verifier) = &self.auth else {
-                return RespValue::error("ERR Client sent AUTH, but no password is set");
-            };
-            if let Err(msg) = verifier.verify(&u, &p) {
-                return RespValue::error(msg);
-            }
-            session.authenticated = true;
-        } else if !session.authenticated {
-            return RespValue::error(ERR_NOAUTH);
-        }
-
-        if let Some(name) = setname {
-            if let Err(err) = validate_client_name(&name) {
-                return err;
-            }
-            session.client_name = if name.is_empty() { None } else { Some(name) };
-        }
-        session.resp_version = target_version;
-
-        let proto_num = match target_version {
-            RespVersion::Resp2 => 2,
-            RespVersion::Resp3 => 3,
-        };
-        RespValue::Map(vec![
-            (RespValue::bulk("server"), RespValue::bulk("gamja-kvstore")),
-            (RespValue::bulk("version"), RespValue::bulk("0.1.0")),
-            (RespValue::bulk("proto"), RespValue::integer(proto_num)),
-            (
-                RespValue::bulk("id"),
-                RespValue::integer(session.client_id as i64),
-            ),
-            (RespValue::bulk("mode"), RespValue::bulk("standalone")),
-            (RespValue::bulk("role"), RespValue::bulk("master")),
-            (RespValue::bulk("modules"), RespValue::Array(Vec::new())),
-        ])
     }
 
     fn cmd_quit(&self, session: &mut SessionState, args: &[Bytes]) -> RespValue {
@@ -462,11 +478,12 @@ pub(crate) fn arity_err(cmd: &str) -> RespValue {
     RespValue::error(format!("ERR wrong number of arguments for '{cmd}' command"))
 }
 
+const INVALID_CLIENT_NAME: &str =
+    "ERR Client names cannot contain spaces, newlines or special characters.";
+
 fn validate_client_name(name: &str) -> Result<(), RespValue> {
-    if name.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
-        return Err(RespValue::error(
-            "ERR Client names cannot contain spaces, newlines or special characters.",
-        ));
+    if name.bytes().any(|b| b < 0x21) {
+        return Err(RespValue::error(INVALID_CLIENT_NAME));
     }
     Ok(())
 }
