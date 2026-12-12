@@ -48,21 +48,29 @@ def archive_filterset(units: list[str], *, metrics_hotpath: bool = True) -> str:
     return " | ".join(f"({p})" for p in parts) if parts else "none()"
 
 
-def _shard_extras(units: list[str], table: dict[str, tuple[str, ...]]) -> list[str]:
-    keys = {unit_archive_key(u) for u in units}
+def _shard_extras(keys: set[str], table: dict[str, tuple[str, ...]]) -> list[str]:
     return sorted({path for key in keys for path in table.get(key, ())})
+
+
+def _archive_includes(keys: set[str], staged: bool) -> list[str]:
+    includes = _shard_extras(keys, ARCHIVE_INCLUDES)
+    if not staged and CI_BINS_DIR.removeprefix("target/") in includes:
+        includes.remove(CI_BINS_DIR.removeprefix("target/"))
+    return includes
 
 
 def archive_content_keys(units: list[str], *, metrics_hotpath: bool = True, staged: bool = True) -> list[str]:
     """What a job's shard archive holds, as `archive_mib` manifest keys: the binaries of each
     archive key its units run (a split package's once per shard) and each ARCHIVE_INCLUDES path
     once (`include:<path>`), even when several of its units need it."""
-    keys = {unit_archive_key(u) for u in units} - {DEPLOY_UNIT}
+    # LPT evaluates thousands of candidates. Only materialize filters and runtime files
+    # for the chosen assignments, keeping the same include rules for both paths.
+    keys = {unit_archive_key(u) for u in units}
+    includes = _archive_includes(keys, staged)
+    keys.discard(DEPLOY_UNIT)
     if not metrics_hotpath:
         keys.discard(METRICS_UNIT)
-    return sorted(keys) + [INCLUDE_KEY_PREFIX + p for p in shard_archive_spec(
-        units, metrics_hotpath=metrics_hotpath, staged=staged,
-    )["includes"]]
+    return sorted(keys) + [INCLUDE_KEY_PREFIX + p for p in includes]
 
 
 def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: Callable[[pathlib.Path], int]) -> dict[str, int]:
@@ -105,13 +113,11 @@ def shard_content_bytes(units: list[str], compressed: int, sizes: dict[str, int]
 
 def shard_archive_spec(units: list[str], *, metrics_hotpath: bool = True, staged: bool = True) -> dict[str, Any]:
     """Everything one test job's shard carries, derived from its plan units only."""
-    includes = _shard_extras(units, ARCHIVE_INCLUDES)
-    if not staged and CI_BINS_DIR.removeprefix("target/") in includes:
-        includes.remove(CI_BINS_DIR.removeprefix("target/"))
+    keys = {unit_archive_key(u) for u in units}
     return {
         "filterset": archive_filterset(units, metrics_hotpath=metrics_hotpath),
-        "includes": includes,
-        "runtime_files": _shard_extras(units, RUNTIME_FILES),
+        "includes": _archive_includes(keys, staged),
+        "runtime_files": _shard_extras(keys, RUNTIME_FILES),
     }
 
 
