@@ -242,10 +242,11 @@ fn verify_signature_value(
                 PublicKeyAlgorithm::RsaSha256,
                 "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
             ) => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            // XMLDSig encodes P-256 r and s as two 32-byte big-endian integers.
             (
                 PublicKeyAlgorithm::EcdsaP256Sha256,
                 "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
-            ) => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            ) if sig_bytes.len() == 64 => &ring::signature::ECDSA_P256_SHA256_FIXED,
             _ => return Err(Error::Unauthorized),
         };
     let pub_key = ring::signature::UnparsedPublicKey::new(verifier_alg, &cert_key.key_bytes);
@@ -281,10 +282,6 @@ fn decode_xml_base64(el: &Element) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::saml::xml::parse_xml;
-    use ring::{
-        rand::SystemRandom,
-        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},
-    };
 
     #[test]
     fn x509_rejects_non_canonical_der_length() {
@@ -320,54 +317,89 @@ mod tests {
         ));
     }
 
-    fn test_keypair_and_cert() -> (EcdsaKeyPair, CertPublicKey) {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let keypair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-                .unwrap();
-        let cert_key = CertPublicKey {
+    // Node.js crypto.sign with SHA-256 and ieee-p1363 over the canonical SignedInfo below.
+    // The first byte pads r to 32 bytes. DER encodes the same pair without that padding.
+    const FIXED_SIGNATURE: &str =
+        "ADP5ITay8OYGIL0W9jteseTvb2T6myIfdcr5oVy36C5bV4oQK2gW962Q5j0zEVgCQ19E8YyYv2++wL/z3ZLgfg==";
+    const DER_SIGNATURE: &str = "MEMCHzP5ITay8OYGIL0W9jteseTvb2T6myIfdcr5oVy36C4CIFtXihAraBb3rZDmPTMRWAJDX0TxjJi/b77Av/PdkuB+";
+
+    fn fixture_key() -> CertPublicKey {
+        CertPublicKey {
             alg: PublicKeyAlgorithm::EcdsaP256Sha256,
-            key_bytes: keypair.public_key().as_ref().to_vec(),
-        };
-        (keypair, cert_key)
+            key_bytes: STANDARD.decode("BKrhTbsfIYYiED8uzrVm5uCRkdRKzZgFYPNo9//+yk81cLxHu9WVb1vhzMgo9d4WEfTeHwC2kxxpWhgPzoriyWA=").unwrap(),
+        }
     }
 
-    fn sign_assertion_parts(keypair: &EcdsaKeyPair, id: &str) -> (String, String) {
-        let rng = SystemRandom::new();
-        let c14n_assertion = format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{id}\"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
-        );
-        let digest_b64 = STANDARD.encode(Sha256::digest(c14n_assertion.as_bytes()));
-        let signed_info = format!(
+    fn assertion_parts() -> (String, String) {
+        let signed_info = String::from(
             "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
 <ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod>\
 <ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"></ds:SignatureMethod>\
-<ds:Reference URI=\"#{id}\">\
+<ds:Reference URI=\"#_a1\">\
 <ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"></ds:Transform><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms>\
 <ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"></ds:DigestMethod>\
-<ds:DigestValue>{digest_b64}</ds:DigestValue>\
-</ds:Reference></ds:SignedInfo>"
+<ds:DigestValue>2MdaYQxRur/tf532pVyQX3QkGDPyPFD9Mdh50LBDxJM=</ds:DigestValue>\
+</ds:Reference></ds:SignedInfo>",
         );
-        let sig_bytes = keypair.sign(&rng, signed_info.as_bytes()).unwrap();
-        let sig_b64 = STANDARD.encode(sig_bytes.as_ref());
         let signature_xml = format!(
-            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"
+            "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}<ds:SignatureValue>{FIXED_SIGNATURE}</ds:SignatureValue></ds:Signature>"
         );
         (signed_info, signature_xml)
     }
 
+    fn signed_assertion() -> String {
+        let (_, signature_xml) = assertion_parts();
+        format!(
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}<saml:Subject><saml:NameID>orion-42</saml:NameID></saml:Subject></saml:Assertion>"
+        )
+    }
+
+    #[test]
+    fn ecdsa_requires_fixed_width_xmlsig_signature() {
+        let key = fixture_key();
+        let xml = signed_assertion();
+        let fixed = STANDARD.decode(FIXED_SIGNATURE).unwrap();
+        assert_eq!(fixed.len(), 64);
+        assert_eq!(fixed[0], 0);
+        verify_signed_element(&parse_xml(&xml).unwrap(), &key).unwrap();
+
+        let mut tampered = fixed.clone();
+        tampered[63] ^= 1;
+        for invalid in [
+            DER_SIGNATURE.to_owned(),
+            STANDARD.encode(&fixed[1..]),
+            STANDARD.encode([&[0], fixed.as_slice()].concat()),
+            STANDARD.encode(tampered),
+        ] {
+            let assertion = parse_xml(&xml.replace(FIXED_SIGNATURE, &invalid)).unwrap();
+            assert!(matches!(
+                verify_signed_element(&assertion, &key),
+                Err(Error::Unauthorized)
+            ));
+        }
+    }
+
+    #[test]
+    fn ecdsa_rejects_changed_content_and_unsupported_methods() {
+        let key = fixture_key();
+        let xml = signed_assertion();
+        for invalid in [
+            xml.replace("orion-42", "other"),
+            xml.replace("ecdsa-sha256", "rsa-sha256"),
+            xml.replace("ecdsa-sha256", "ecdsa-sha1"),
+            xml.replace("xml-exc-c14n#", "unsupported#"),
+        ] {
+            assert!(matches!(
+                verify_signed_element(&parse_xml(&invalid).unwrap(), &key),
+                Err(Error::Unauthorized)
+            ));
+        }
+    }
+
     #[test]
     fn verify_signed_element_enforces_exact_single_signature_signed_info_and_reference() {
-        let (keypair, cert_key) = test_keypair_and_cert();
-        let (signed_info, signature_xml) = sign_assertion_parts(&keypair, "_a1");
-
-        // Valid single signature, SignedInfo, and Reference.
-        let valid_xml = format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}<saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
-        );
-        let valid_el = parse_xml(&valid_xml).unwrap();
-        assert!(verify_signed_element(&valid_el, &cert_key).is_ok());
+        let cert_key = fixture_key();
+        let (signed_info, signature_xml) = assertion_parts();
 
         // Missing signature.
         let no_sig = parse_xml("<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer></saml:Assertion>").unwrap();
@@ -378,7 +410,7 @@ mod tests {
 
         // Duplicate direct Signature on target.
         let two_direct_sigs = parse_xml(&format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}{signature_xml}<saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}{signature_xml}<saml:Subject><saml:NameID>orion-42</saml:NameID></saml:Subject></saml:Assertion>"
         ))
         .unwrap();
         assert!(matches!(
@@ -388,7 +420,7 @@ mod tests {
 
         // Nested Signature inside child alongside valid direct Signature.
         let nested_extra_sig = parse_xml(&format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}<saml:Subject>{signature_xml}<saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer>{signature_xml}<saml:Subject>{signature_xml}<saml:NameID>orion-42</saml:NameID></saml:Subject></saml:Assertion>"
         ))
         .unwrap();
         assert!(matches!(
@@ -398,7 +430,7 @@ mod tests {
 
         // Single Signature that is NOT a direct child of target.
         let non_direct_sig = parse_xml(&format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject>{signature_xml}<saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject>{signature_xml}<saml:NameID>orion-42</saml:NameID></saml:Subject></saml:Assertion>"
         ))
         .unwrap();
         assert!(matches!(
@@ -408,7 +440,7 @@ mod tests {
 
         // Two SignedInfo elements inside Signature.
         let two_signed_info = parse_xml(&format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}{signed_info}<ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}{signed_info}<ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>orion-42</saml:NameID></saml:Subject></saml:Assertion>"
         ))
         .unwrap();
         assert!(matches!(
@@ -423,7 +455,7 @@ mod tests {
             1,
         );
         let two_refs = parse_xml(&format!(
-            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{double_ref_si}<ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>alice</saml:NameID></saml:Subject></saml:Assertion>"
+            "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_a1\"><saml:Issuer>https://idp.example</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{double_ref_si}<ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>orion-42</saml:NameID></saml:Subject></saml:Assertion>"
         ))
         .unwrap();
         assert!(matches!(
