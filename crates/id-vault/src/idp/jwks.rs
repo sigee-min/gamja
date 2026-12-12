@@ -2,12 +2,13 @@
 
 use crate::{
     crypto::{KeyHierarchy, open_aead, seal_aead},
-    tables::{VaultStore, decode_payload},
+    tables::{VaultStore, decode_payload, encode_json_item},
 };
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use contracts::table::{AttributeValue, Item, TransactWriteAction, TransactWriteReq};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use model::{
     Error, Result,
@@ -136,45 +137,121 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoredJwkKey {
     pub(crate) kid: String,
-    pub(crate) active: bool,
+    retired_at_ms: Option<u64>,
     pub(crate) pkcs8_sealed_b64: String,
     pub(crate) x_b64: String,
     pub(crate) y_b64: String,
     pub(crate) created_at_ms: u64,
 }
 
-pub fn ensure_signing_key(
-    store: &VaultStore,
-    keys: &KeyHierarchy,
-) -> Result<(String, Zeroizing<Vec<u8>>)> {
-    let dek = keys.tenant_dek(SYSTEM_TENANT)?;
-    let items = store.query_pk(store.ids.idp_tokens, PK_JWKS_PREFIX, None, false, 16)?;
-    for item in &items {
-        let k: StoredJwkKey = decode_payload(item)?;
-        if k.active {
-            let env = STANDARD
-                .decode(&k.pkcs8_sealed_b64)
-                .map_err(|_| Error::corruption("corrupt JWK sealed base64"))?;
-            let der = open_aead(&dek, format!("oidc-jwk\0{}", k.kid).as_bytes(), &env)?;
-            return Ok((k.kid, der));
-        }
-    }
-    rotate_signing_key(store, keys)
+const ACTIVE: &str = "ACTIVE";
+type Signer = (String, Zeroizing<Vec<u8>>);
+
+#[derive(Serialize, Deserialize)]
+struct Pointer {
+    kid: String,
+    generation: u64,
 }
 
-pub fn rotate_signing_key(
+struct Snapshot {
+    pointer: Option<(Pointer, String)>,
+    key: Option<(StoredJwkKey, String)>,
+}
+
+fn pointer(store: &VaultStore) -> Result<Option<(Pointer, String)>> {
+    store.get_json_with_raw(store.ids.idp_tokens, PK_JWKS_PREFIX, ACTIVE)
+}
+
+fn pointed_key(store: &VaultStore, ptr: &Pointer) -> Result<(StoredJwkKey, String)> {
+    let (key, raw) = store
+        .get_json_with_raw::<StoredJwkKey>(store.ids.idp_tokens, PK_JWKS_PREFIX, &ptr.kid)?
+        .ok_or_else(|| Error::corruption("missing JWKS signing key"))?;
+    if key.kid != ptr.kid || ptr.generation == 0 {
+        return Err(Error::corruption("invalid JWKS pointer"));
+    }
+    Ok((key, raw))
+}
+
+fn visit_keys(
     store: &VaultStore,
-    keys: &KeyHierarchy,
-) -> Result<(String, Zeroizing<Vec<u8>>)> {
-    let dek = keys.tenant_dek(SYSTEM_TENANT)?;
-    let items = store.query_pk(store.ids.idp_tokens, PK_JWKS_PREFIX, None, false, 16)?;
-    for item in &items {
-        let mut k: StoredJwkKey = decode_payload(item)?;
-        if k.active {
-            k.active = false;
-            store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, &k.kid, &k, |_| {})?;
+    mut visit: impl FnMut(&Item, StoredJwkKey) -> Result<()>,
+) -> Result<()> {
+    store.visit_pk_after(store.ids.idp_tokens, PK_JWKS_PREFIX, None, None, |item| {
+        let Some(AttributeValue::S(sk)) = item.get("sk") else {
+            return Err(Error::corruption("missing JWKS sort key"));
+        };
+        if sk == ACTIVE {
+            return Ok(());
+        }
+        let key: StoredJwkKey = decode_payload(item)?;
+        if key.kid != *sk {
+            return Err(Error::corruption("JWKS kid mismatch"));
+        }
+        visit(item, key)
+    })
+}
+
+fn snapshot(store: &VaultStore) -> Result<Snapshot> {
+    let mut current = pointer(store)?;
+    let mut key = None;
+    if current.is_none() {
+        // Legacy flags are input to the first CAS only. A concurrent publisher
+        // may have changed the partition between pages, so recheck the pointer.
+        #[derive(Deserialize)]
+        struct Legacy {
+            active: bool,
+        }
+        let scan = visit_keys(store, |item, candidate| {
+            if !decode_payload::<Legacy>(item)?.active {
+                return Ok(());
+            }
+            let Some(AttributeValue::S(raw)) = item.get("payload") else {
+                return Err(Error::corruption("missing JWK payload"));
+            };
+            if key.replace((candidate, raw.clone())).is_some() {
+                return Err(Error::corruption("ambiguous legacy JWKS signers"));
+            }
+            Ok(())
+        });
+        current = pointer(store)?;
+        if current.is_none() {
+            scan?;
         }
     }
+    if let Some((ptr, _)) = &current {
+        key = Some(pointed_key(store, ptr)?);
+    }
+    Ok(Snapshot {
+        pointer: current,
+        key,
+    })
+}
+
+fn unseal(keys: &KeyHierarchy, key: StoredJwkKey) -> Result<Signer> {
+    let dek = keys.tenant_dek(SYSTEM_TENANT)?;
+    let env = STANDARD
+        .decode(&key.pkcs8_sealed_b64)
+        .map_err(|_| Error::corruption("corrupt JWK sealed base64"))?;
+    let der = open_aead(&dek, format!("oidc-jwk\0{}", key.kid).as_bytes(), &env)?;
+    Ok((key.kid, der))
+}
+
+pub fn ensure_signing_key(store: &VaultStore, keys: &KeyHierarchy) -> Result<Signer> {
+    let state = snapshot(store)?;
+    if state.pointer.is_some()
+        && let Some((key, _)) = state.key
+    {
+        return unseal(keys, key);
+    }
+    publish(store, keys, state, false)
+}
+
+pub fn rotate_signing_key(store: &VaultStore, keys: &KeyHierarchy) -> Result<Signer> {
+    publish(store, keys, snapshot(store)?, true)
+}
+
+fn generate(keys: &KeyHierarchy) -> Result<(StoredJwkKey, Zeroizing<Vec<u8>>)> {
+    let dek = keys.tenant_dek(SYSTEM_TENANT)?;
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
         .map_err(|_| Error::backend_message("ES256 keygen failed"))?;
@@ -190,23 +267,99 @@ pub fn rotate_signing_key(
     let kid = format!("es256-{}", model::hex::encode(&kid_raw));
     let sealed = seal_aead(&dek, format!("oidc-jwk\0{kid}").as_bytes(), &der, 1)?;
     let rec = StoredJwkKey {
-        kid: kid.clone(),
-        active: true,
+        kid,
+        retired_at_ms: None,
         pkcs8_sealed_b64: STANDARD.encode(&sealed),
         x_b64: URL_SAFE_NO_PAD.encode(&pub_sec1[1..33]),
         y_b64: URL_SAFE_NO_PAD.encode(&pub_sec1[33..65]),
         created_at_ms: now_ms(),
     };
-    store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, &kid, &rec, |_| {})?;
-    Ok((kid, der))
+
+    Ok((rec, der))
+}
+
+fn put(
+    store: &VaultStore,
+    sk: &str,
+    value: &impl Serialize,
+    previous: Option<&str>,
+) -> Result<TransactWriteAction> {
+    Ok(TransactWriteAction::Put {
+        table_id: store.ids.idp_tokens,
+        item: encode_json_item(PK_JWKS_PREFIX, sk, value, |_| {})?,
+        condition: Some(auth::scim::user_row_condition(previous)),
+    })
+}
+
+fn publish(
+    store: &VaultStore,
+    keys: &KeyHierarchy,
+    state: Snapshot,
+    rotate: bool,
+) -> Result<Signer> {
+    let (generation, expected) = match &state.pointer {
+        Some((ptr, raw)) => (
+            ptr.generation
+                .checked_add(1)
+                .ok_or_else(|| Error::corruption("JWKS generation overflow"))?,
+            Some(raw.as_str()),
+        ),
+        None => (1, None),
+    };
+
+    let mut items = Vec::with_capacity(3);
+    let signer = match state.key {
+        Some((old, raw)) if !rotate => {
+            items.push(put(store, &old.kid, &old, Some(&raw))?);
+            unseal(keys, old)?
+        }
+        outgoing => {
+            let (key, der) = generate(keys)?;
+            if let Some((mut old, raw)) = outgoing {
+                old.retired_at_ms = Some(now_ms());
+                items.push(put(store, &old.kid, &old, Some(&raw))?);
+            }
+            items.push(put(store, &key.kid, &key, None)?);
+            (key.kid, der)
+        }
+    };
+    let ptr = Pointer {
+        kid: signer.0.clone(),
+        generation,
+    };
+    items.insert(0, put(store, ACTIVE, &ptr, expected)?);
+    commit(store, keys, expected, signer, items)
+}
+
+fn commit(
+    store: &VaultStore,
+    keys: &KeyHierarchy,
+    expected: Option<&str>,
+    signer: Signer,
+    items: Vec<TransactWriteAction>,
+) -> Result<Signer> {
+    match store.table.transact_write(&TransactWriteReq {
+        client_request_token: None,
+        items,
+    }) {
+        Ok(_) => Ok(signer),
+        Err(e @ Error::Conflict(_)) => {
+            let Some((winner, raw)) = pointer(store)? else {
+                return Err(e);
+            };
+            if Some(raw.as_str()) == expected {
+                return Err(e);
+            }
+            unseal(keys, pointed_key(store, &winner)?.0)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn jwks_document(store: &VaultStore, keys: &KeyHierarchy) -> Result<serde_json::Value> {
     let _ = ensure_signing_key(store, keys)?;
-    let items = store.query_pk(store.ids.idp_tokens, PK_JWKS_PREFIX, None, false, 16)?;
     let mut jwks = Vec::new();
-    for item in items {
-        let k: StoredJwkKey = decode_payload(&item)?;
+    visit_keys(store, |_, k| {
         jwks.push(serde_json::json!({
             "kty": "EC",
             "crv": "P-256",
@@ -216,7 +369,8 @@ pub fn jwks_document(store: &VaultStore, keys: &KeyHierarchy) -> Result<serde_js
             "x": k.x_b64,
             "y": k.y_b64,
         }));
-    }
+        Ok(())
+    })?;
     Ok(serde_json::json!({ "keys": jwks }))
 }
 
@@ -250,7 +404,7 @@ pub fn verify_token_with_audience(
     }
     let hdr = jsonwebtoken::decode_header(token).map_err(|_| Error::Unauthorized)?;
     let kid = hdr.kid.ok_or(Error::Unauthorized)?;
-    if hdr.alg != Algorithm::ES256 {
+    if hdr.alg != Algorithm::ES256 || kid == ACTIVE {
         return Err(Error::Unauthorized);
     }
     let item = store
@@ -356,3 +510,6 @@ fn peek_unverified_tenant_and_aud(token: &str) -> Result<(String, String)> {
         .ok_or(Error::Unauthorized)?;
     Ok((tenant.to_owned(), aud.to_owned()))
 }
+
+#[cfg(test)]
+mod tests;
