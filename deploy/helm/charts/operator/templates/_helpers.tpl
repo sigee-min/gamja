@@ -1,5 +1,10 @@
 {{- define "gamja-operator.name" -}}{{ printf "%s-operator" .Release.Name | trunc 56 | trimSuffix "-" }}{{- end -}}
 
+{{- /* Old ReplicaSets must never mount new election timings during an upgrade. */ -}}
+{{- define "gamja-operator.configName" -}}
+{{- printf "%s-config-%s" (include "gamja-operator.name" .) (toJson .Values.leaderElection | sha256sum | trunc 16) -}}
+{{- end -}}
+
 {{- define "gamja-operator.selector" -}}
 app.kubernetes.io/name: gamja-operator
 app.kubernetes.io/instance: {{ .Release.Name }}

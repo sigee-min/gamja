@@ -84,10 +84,10 @@ impl LeaseTiming {
         let renew_period = renew_period.min(lease_ttl * 3 / 4);
         let api_budget = (renew_period / 2).min((config.lease_duration - lease_ttl) / 3);
         let follower_period = api_budget;
-        // Pre-upgrade followers date expiry from GET start. For lease L and
-        // any renew period R their GET budget is min(R/2, (L-R)/4), at most
-        // L/6 (also capped by the largest representable Lease TTL / 4).
-        // Reserve that skew even when our own API budget is smaller.
+        // Same-duration GET-start followers budget min(R/2, (L-R)/4) <= L/6.
+        // This margin cannot cover arbitrary older configurations (a 15/5 GET
+        // can outlast the entire 3/1 TTL). The operator Deployment uses Recreate
+        // to drain those followers before changing versions or timings.
         let max_read_skew =
             (config.lease_duration / 6).min(Duration::from_secs(i32::MAX as u64) / 4);
         let authority_window = lease_ttl - max_read_skew;

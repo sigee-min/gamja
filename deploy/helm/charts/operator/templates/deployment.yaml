@@ -40,6 +40,10 @@ metadata:
   labels:
     {{- include "gamja-operator.labels" . | nindent 4 }}
 spec:
+  # A GET-start follower can replace a short Lease while the new holder is active.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   replicas: {{ int .Values.replicaCount }}
   selector:
     matchLabels:
@@ -122,7 +126,7 @@ spec:
             defaultMode: 0440
         - name: config
           configMap:
-            name: {{ $name }}-config
+            name: {{ include "gamja-operator.configName" . }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

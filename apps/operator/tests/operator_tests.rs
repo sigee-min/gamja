@@ -64,7 +64,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 use tower_test::mock;
-use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest};
+use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
 
 struct FakeClock(AtomicU64);
 
@@ -1393,19 +1393,19 @@ impl transport::http_client::HostResolver for LocalService {
     }
 }
 
-#[tokio::test]
-async fn rendered_operator_probes_and_scrape_reach_the_runtime()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+fn render_operator(
+    namespace: &str,
+    extra: &[&str],
+) -> std::result::Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
     use serde::Deserialize;
     use serde_json::Value;
-    use transport::http_client::TlsMode;
     let output = std::process::Command::new("helm")
         .args([
             "template",
             "test",
             "../../deploy/helm/charts/operator",
             "--namespace",
-            "storage",
+            namespace,
             "--kube-version",
             "1.33.0",
             "--set",
@@ -1413,6 +1413,7 @@ async fn rendered_operator_probes_and_scrape_reach_the_runtime()
             "--set",
             "serviceMonitor.enabled=true",
         ])
+        .args(extra)
         .output()?;
     assert!(
         output.status.success(),
@@ -1422,6 +1423,109 @@ async fn rendered_operator_probes_and_scrape_reach_the_runtime()
     let docs = serde_yaml_ng::Deserializer::from_slice(&output.stdout)
         .map(Value::deserialize)
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(docs)
+}
+
+#[tokio::test(start_paused = true)]
+async fn recreate_fences_old_15_5_get_before_new_3_1_term()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let docs = render_operator(
+        "gamja-system",
+        &[
+            "--set",
+            "leaderElection.leaseDurationSeconds=3,leaderElection.renewPeriodSeconds=1",
+        ],
+    )?;
+    let deployment = docs.iter().find(|d| d["kind"] == "Deployment").unwrap();
+    let config_map = docs
+        .iter()
+        .find(|d| d["data"]["operator.toml"].is_string())
+        .unwrap();
+    let volumes = deployment["spec"]["template"]["spec"]["volumes"]
+        .as_array()
+        .unwrap();
+    let mount = volumes.iter().find(|v| v["name"] == "config").unwrap();
+    assert_eq!(mount["configMap"]["name"], config_map["metadata"]["name"]);
+    let defaults = render_operator("gamja-system", &[])?;
+    assert!(!defaults.iter().any(
+        |d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == config_map["metadata"]["name"]
+    ));
+    let config = config_map["data"]["operator.toml"].as_str().unwrap();
+    let mut config = OperatorConfig::from_toml_str(config)?;
+    config.holder_identity = "new".into();
+    config.bind = "127.0.0.1:0".parse()?;
+    config.probe_tls_dir = None;
+    let store = MockLeaseStore::new();
+    let (client, api) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let runtime = OperatorRuntime::new(
+        client,
+        config,
+        HttpClient::new(HttpClientConfig::default())?,
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let (tx, mut events) = mpsc::unbounded_channel();
+
+    let start = Instant::now();
+    sleep_until(start + Duration::from_millis(1700)).await;
+    let run = tokio::spawn(runtime.run_until(vec![Box::new(PendingController(tx))], shutdown));
+    assert_eq!(events.recv().await, Some(true));
+    sleep_until(start + Duration::from_millis(1800)).await;
+    assert_eq!(store.lock().version, 1);
+
+    // Under RollingUpdate the GET from zero survives and the conditional
+    // PUT succeeds at 2s while the new controller is live. Recreate discards
+    // that GET. A rollback starts a fresh 15/5 process after the 3/1 holder exits.
+    let get_start = if deployment["spec"]["strategy"]["type"] == "Recreate" {
+        sleep_until(start + Duration::from_secs(2)).await;
+        assert!(events.try_recv().is_err());
+        stop.send(true)?;
+        run.await??;
+        let end = Instant::now();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        end
+    } else {
+        start
+    };
+
+    let (client, old_api) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let leases = kube::Api::<Lease>::namespaced(client, "gamja-system");
+    let name = "gamja-operator-leader";
+    // Model a pre-upgrade 15/5 follower. Its snapshot may arrive up to
+    // 2.5s after GET start, but the TTL runs from the start of that GET.
+    let observed = leases.get(name).await?;
+    assert!(Instant::now() < get_start + Duration::from_millis(2500));
+    assert_eq!(observed.metadata.resource_version.as_deref(), Some("1"));
+    let ttl = observed.spec.unwrap().lease_duration_seconds.unwrap();
+    assert_eq!(ttl, 2);
+    let expires = get_start + Duration::from_secs(ttl.cast_unsigned().into());
+    sleep_until(expires).await;
+    let mut current = leases.get(name).await?;
+    assert_eq!(
+        current.metadata.resource_version,
+        observed.metadata.resource_version
+    );
+    let spec = current.spec.as_mut().unwrap();
+    spec.holder_identity = Some("old".into());
+    spec.lease_duration_seconds = Some(10);
+    let controller_stopped = events.try_recv();
+    let replaced = leases.replace(name, &Default::default(), &current).await?;
+    assert_eq!(replaced.metadata.resource_version.as_deref(), Some("2"));
+    assert_eq!(
+        replaced.spec.unwrap().holder_identity.as_deref(),
+        Some("old")
+    );
+    assert_eq!(store.lock().last_replace, Some(expires));
+
+    assert_eq!(controller_stopped, Ok(false), "overlapping terms");
+    api.abort();
+    old_api.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rendered_operator_probes_and_scrape_reach_the_runtime()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let docs = render_operator("storage", &[])?;
     let doc = |kind: &str| {
         docs.iter()
             .find(|d| d["kind"] == kind)
