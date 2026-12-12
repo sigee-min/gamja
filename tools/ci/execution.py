@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+from collections.abc import Iterator
 from typing import Any
 from typing import Callable
 import argparse
@@ -39,6 +41,22 @@ from runner import (
     rustc_guard_env,
     write_job_summary,
 )
+
+
+@contextmanager
+def archive_workspace(workspace: pathlib.Path) -> Iterator[list[str]]:
+    """Expose each checked-out tools directory at the root for package-relative reads.
+
+    Keep Cargo's real package directories and compile-time paths intact. Never replace
+    existing checkout entries, and remove only links created for this run.
+    """
+    with ExitStack() as cleanup:
+        for source in sorted((workspace / "tools").glob("*")):
+            if source.is_dir() and not source.is_symlink():
+                link = workspace / source.name
+                link.symlink_to(source.relative_to(workspace), target_is_directory=True)
+                cleanup.callback(link.unlink)
+        yield archive_reuse_args(workspace)
 
 
 def archive_reuse_args(workspace: pathlib.Path) -> list[str]:
@@ -95,6 +113,11 @@ def _unit_tag(unit: str) -> str:
 
 def cmd_run_job(args: argparse.Namespace) -> int:
     workspace = pathlib.Path(args.workspace).resolve()
+    with archive_workspace(workspace) as reuse:
+        return _run_job(args, workspace, reuse)
+
+
+def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]) -> int:
     plan = load_shard_plan(workspace / PLAN_FILE, args.job)
     scope = plan["scope"]
     units = plan["assignments"][args.job - 1]
@@ -124,7 +147,6 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     archive = workspace / ARCHIVE_FILE
     if scope["build_packages"] and runner.phase("archive extract", ["tar", "--zstd", "-xf", str(archive), "-C", str(workspace)], env=base_env) != 0:
         failed.append("archive extract")
-    reuse = archive_reuse_args(workspace)
 
     # One nextest invocation for the whole packages, one per partition shard.
     invocations: list[tuple[str, list[str], str | None]] = []

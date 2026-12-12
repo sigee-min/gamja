@@ -1341,7 +1341,9 @@ class TierTests(unittest.TestCase):
             (crate / "tests/harvest.rs").write_text(
                 'fn check() { let p = std::process::Command::new(env!("CARGO_BIN_EXE_orchard")).output().unwrap();'
                 'assert_eq!(String::from_utf8(p.stdout).unwrap().trim(),include_str!("fruit.txt")); }'
-                '#[test] fn restart() { check(); } #[test] #[ignore] fn soak() { check(); }')
+                '#[test] fn restart() { check(); } #[test] #[ignore] fn soak() { check(); }'
+                '#[test] fn archive_data() { assert_eq!(std::fs::read_to_string('
+                '"../../orchards/fruit.txt").unwrap(), "pear"); }')
             config = root / "nextest.toml"
             config.write_text(tiers.CONFIG.read_text().split("[profile.fast]")[0].split("[[profile.default")[0]
                               + '[profile.fast]\nslow-timeout={period="1s",terminate-after=2}\n'
@@ -1370,6 +1372,23 @@ class TierTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     nightly.run(dict(plan, assignments=[["heavy"]]))
                 nightly.run(plan)
+                self.exercise_archive_workspace(root)
+
+    def exercise_archive_workspace(self, root):
+        # Reuse the compiled fixture, but run from a separate checkout with runtime-only data.
+        archive = root / "orchard.tar.zst"
+        subprocess.run(["cargo", "nextest", "archive", "--locked", "--archive-file", archive], check=True)
+        checkout = root / "checkout"
+        shutil.copytree(root / "apps", checkout / "apps")
+        shutil.copy(root / "Cargo.toml", checkout)
+        data = checkout / "tools/orchards"
+        data.mkdir(parents=True)
+        (data / "fruit.txt").write_text("pear")
+        subprocess.run(["tar", "--zstd", "-xf", archive, "-C", checkout], check=True)
+        with execution.archive_workspace(checkout) as reuse:
+            subprocess.run(["cargo-nextest", "nextest", "run", *reuse, "--no-tests=fail",
+                            "-E", "test(=archive_data)"], cwd=checkout, check=True)
+        self.assertFalse((checkout / "orchards").is_symlink())
 
     def exercise_component(self, root, metadata):
         import release
