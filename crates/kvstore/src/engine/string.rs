@@ -184,13 +184,10 @@ pub(super) fn cmd_mget(
             let pk = schema::data_pk(ks, raw)?;
             Ok((pk.clone(), schema::table_key(pk, META_SK)))
         },
-        |mut item| {
-            let AttributeValue::S(pk) = item.remove(ATTR_PK)? else {
-                return None;
-            };
-            let meta = schema::parse_meta(item).ok()?;
-            (meta.is_live(now) && meta.kind == KeyType::String)
-                .then(|| (pk, Bytes::from(meta.val.unwrap_or_default())))
+        |item| {
+            let (pk, meta) = super::multi_get::parse_batch_meta(item)?;
+            Ok((meta.is_live(now) && meta.kind == KeyType::String)
+                .then(|| (pk, Bytes::from(meta.val.unwrap_or_default()))))
         },
     )
 }

@@ -3,6 +3,7 @@
 pub mod hash;
 pub mod key_scan;
 pub mod list;
+mod multi_get;
 pub mod schema;
 pub mod set;
 pub(crate) mod storage;
@@ -69,60 +70,6 @@ impl ReplyBudget {
             .filter(|left| *left >= header)
             .ok_or_else(Self::exceeded)?;
         Ok(())
-    }
-
-    /// Remember the first output slot even for misses. Only the current
-    /// bounded batch needs scratch values, and duplicates share Bytes.
-    fn multi_get(
-        mut self,
-        engine: &KvEngine,
-        mut rest: &[Bytes],
-        key: impl Fn(&Bytes) -> Result<(String, contracts::table::TableKey), RespValue>,
-        decode: impl Fn(contracts::table::Item) -> Option<(String, Bytes)>,
-    ) -> RespValue {
-        use std::collections::{HashMap, hash_map::Entry};
-        let mut first = HashMap::new();
-        let mut out: Vec<RespValue> = Vec::new();
-        if let Err(e) = self.charge(aggregate_header_len(rest.len()), &[]) {
-            return e;
-        }
-        while let Some(chunk) = self.next_batch(&mut rest) {
-            let mut keys = Vec::new();
-            let mut ids = Vec::new();
-            for (offset, raw) in chunk.iter().enumerate() {
-                if let Entry::Vacant(slot) = first.entry(raw) {
-                    let (id, lookup) = match key(raw) {
-                        Ok(pair) => pair,
-                        Err(e) => return e,
-                    };
-                    slot.insert(out.len() + offset);
-                    ids.push(id);
-                    keys.push(lookup);
-                }
-            }
-            let mut values = HashMap::new();
-            if !keys.is_empty() {
-                let rows = match engine.batch_get_chunked(&keys) {
-                    Ok(rows) => rows,
-                    Err(e) => return e,
-                };
-                values.extend(rows.into_iter().filter_map(&decode));
-            }
-            let mut ids = ids.into_iter();
-            for raw in chunk {
-                let value = match out.get(first[raw]) {
-                    Some(previous) => previous.clone(),
-                    None => ids
-                        .next()
-                        .and_then(|id| values.remove(&id))
-                        .map_or(RespValue::Null, RespValue::BulkString),
-                };
-                if let Err(e) = self.push(&mut out, value) {
-                    return e;
-                }
-            }
-        }
-        RespValue::Array(out)
     }
 
     fn reserve_scan_frame(&mut self, cursor: &RespValue) -> Result<(), RespValue> {
