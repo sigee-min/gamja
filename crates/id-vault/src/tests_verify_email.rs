@@ -755,7 +755,7 @@ fn check_minted_email(svc: &crate::IdVaultService, address: &str, verified: bool
             user_id: "alice".into(),
             client_id: "web".into(),
             redirect_uri: "https://app.example/cb".into(),
-            scope: "openid email".into(),
+            scope: Some("openid email".into()),
             code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
             code_challenge_method: "S256".into(),
             nonce: None,

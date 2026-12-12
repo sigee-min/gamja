@@ -389,7 +389,7 @@ async fn issuance_and_claims_only_simulation_validate_user_overrides_at_tag_limi
         action: None,
         resource: None,
     };
-    let issue = || redeem(idp, "lab.read", None);
+    let issue = || redeem_with_nonce(idp, "lab.read", None);
     let simulate = || idp.simulate_token(&h.svc.iam, &req);
 
     // The fixture's "team" key is distinct from every group key.
