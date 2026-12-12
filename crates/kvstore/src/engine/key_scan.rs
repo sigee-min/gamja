@@ -64,7 +64,7 @@ fn del_chunk_atomic(
         .collect();
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let items = engine.batch_get_chunked(&meta_keys)?;
+        let items = engine.batch_get_fences(&meta_keys)?;
         let now = engine.now_ms();
         let mut existing: HashMap<String, KeyMeta> = HashMap::with_capacity(items.len());
         for mut item in items {
@@ -149,7 +149,7 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
         pk_by_arg.push(pk);
     }
 
-    let items = match engine.batch_get_chunked(&meta_keys) {
+    let items = match engine.batch_get_fences(&meta_keys) {
         Ok(items) => items,
         Err(e) => return e,
     };

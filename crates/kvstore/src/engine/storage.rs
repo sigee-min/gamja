@@ -59,13 +59,27 @@ impl RetiredBound {
     }
 }
 
+/// Columns required by parse_meta for liveness and conditional writes.
+fn fence_columns() -> String {
+    use schema::{ATTR_EXP_MS, ATTR_INCARNATION, ATTR_REV, ATTR_TYPE, ATTR_VERSION};
+    format!("{ATTR_TYPE},{ATTR_VERSION},{ATTR_REV},{ATTR_INCARNATION},{ATTR_EXP_MS}")
+}
+
 impl KvEngine {
     pub(crate) fn get_item(&self, key: TableKey) -> Result<Option<Item>, RespValue> {
+        self.read_item(key, None)
+    }
+
+    fn read_item(
+        &self,
+        key: TableKey,
+        projection_expr: Option<String>,
+    ) -> Result<Option<Item>, RespValue> {
         let req = GetItemReq {
             table_id: self.table_id,
             key,
             consistent_read: true,
-            projection_expr: None,
+            projection_expr,
             expr_attr_names: BTreeMap::new(),
         };
         self.table
@@ -91,6 +105,14 @@ impl KvEngine {
             unreachable!()
         };
         self.table.put_item(req).map(|_| ()).map_err(map_write_err)
+    }
+
+    /// Hash operations need the length and CAS fence even on a wrong-type string.
+    pub(super) fn get_hash_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
+        let projection = format!("{},{}", fence_columns(), schema::ATTR_LEN);
+        self.read_item(schema::table_key(pk, META_SK), Some(projection))?
+            .map(schema::parse_meta)
+            .transpose()
     }
 
     pub(crate) fn get_raw_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
@@ -253,9 +275,25 @@ impl KvEngine {
         Ok(reclaimed)
     }
 
-    /// Chunked `BatchGetReq` in slices of `MAX_BATCH_GET_ITEMS` (100), explicitly
-    /// retrying `unprocessed_keys` and failing closed if any remain unprocessed.
+    pub(super) fn batch_get_fences(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
+        let columns = format!("{},{}", schema::ATTR_PK, fence_columns());
+        self.read_batch(keys, Some(&columns))
+    }
+
+    pub(super) fn batch_get_field_keys(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
+        self.read_batch(keys, Some(ATTR_SK))
+    }
+
     pub(crate) fn batch_get_chunked(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
+        self.read_batch(keys, None)
+    }
+
+    /// Preserve the projection across every chunk and unprocessed-key retry.
+    fn read_batch(
+        &self,
+        keys: &[TableKey],
+        projection: Option<&str>,
+    ) -> Result<Vec<Item>, RespValue> {
         let mut all = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(MAX_BATCH_GET_ITEMS) {
             let mut pending = chunk.to_vec();
@@ -265,7 +303,7 @@ impl KvEngine {
                         table_id: self.table_id,
                         keys: pending,
                         consistent_read: true,
-                        projection_expr: None,
+                        projection_expr: projection.map(str::to_owned),
                         expr_attr_names: BTreeMap::new(),
                     }],
                 };

@@ -97,7 +97,7 @@ fn hset_chunk(
     chunk: &[(&[u8], &[u8])],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = engine.get_raw_meta(pk)?;
+        let raw_meta = engine.get_hash_meta(pk)?;
         let now = engine.now_ms();
         let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
             Some(m) => {
@@ -140,7 +140,7 @@ fn hset_chunk(
                 .iter()
                 .map(|(sk, _)| schema::table_key(pk.to_owned(), sk.clone()))
                 .collect();
-            engine.batch_get_chunked(&check_keys)?.len()
+            engine.batch_get_field_keys(&check_keys)?.len()
         };
 
         let added = planned.len().saturating_sub(existing_count) as u64;
@@ -323,7 +323,10 @@ fn hdel_chunk(
     chunk: &[&[u8]],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let Some(prev) = engine.get_live_meta(pk)? else {
+        let Some(prev) = engine
+            .get_hash_meta(pk)?
+            .filter(|m| m.is_live(engine.now_ms()))
+        else {
             return Ok(0);
         };
         if prev.kind != KeyType::Hash {
@@ -335,7 +338,7 @@ fn hdel_chunk(
             let sk = schema::hash_sk(prev.version, f)?;
             keys.push(schema::table_key(pk.to_owned(), sk));
         }
-        let existing = engine.batch_get_chunked(&keys)?;
+        let existing = engine.batch_get_field_keys(&keys)?;
         if existing.is_empty() {
             return Ok(0);
         }
@@ -406,7 +409,7 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
     };
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = match engine.get_raw_meta(&pk) {
+        let raw_meta = match engine.get_hash_meta(&pk) {
             Ok(m) => m,
             Err(e) => return e,
         };
