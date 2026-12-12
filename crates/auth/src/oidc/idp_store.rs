@@ -202,10 +202,13 @@ impl IdpOidcStore {
     }
 
     /// A writer can crash after committing a pending revision but before the
-    /// epoch bump. Fence warm data-plane snapshots on every security sync.
+    /// epoch bump. Fence even cold loaders on every security sync.
     pub(crate) fn sync_cached_revision(&self) -> Result<()> {
         let cached = self.cache.load_full();
         let Some(snapshot) = cached.as_ref() else {
+            // A loader may already have read the old revision. Replace the
+            // generation even if it published between our load and this store.
+            self.invalidate();
             return Ok(());
         };
         let current = self.current();

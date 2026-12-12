@@ -487,6 +487,7 @@ fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch
 
 /// Toggleable failing `TablePort` wrapper for deterministic fail-closed tests.
 struct ToggleFailTable {
+    after_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     inner: MemTable,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
@@ -499,6 +500,7 @@ impl ToggleFailTable {
     fn new() -> Self {
         Self {
             inner: MemTable::new(),
+            after_read: parking_lot::Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_table_reads: parking_lot::Mutex::new(None),
             fail_registry_reads: std::sync::atomic::AtomicBool::new(false),
@@ -549,7 +551,12 @@ impl TablePort for ToggleFailTable {
             self.non_consistent_or_gsi_queries
                 .fetch_add(1, Ordering::AcqRel);
         }
-        self.inner.get_item(req)
+        let reply = self.inner.get_item(req)?;
+        let hook = self.after_read.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(reply)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         self.inner.update_item(req)
@@ -788,6 +795,37 @@ async fn live_control_plane_fails_closed_on_store_error() -> Result<()> {
             .is_err(),
         "LiveControlPlane quarantine check must fail closed on store read error"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_fences_cold_oidc_loader_after_final_revision_read() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let table = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(table.clone());
+    let auth = build_authority(client.clone(), &idp).await;
+    auth.sync_revocation_epoch()?;
+    auth.idp_oidc.invalidate();
+
+    // Arm the second GetItem after the initial revision read. Its reply
+    // is captured before the peer commits, but returned only after sync.
+    let next = table.clone();
+    let reader = auth.clone();
+    *table.after_read.lock() = Some(Box::new(move || {
+        *next.after_read.lock() = Some(Box::new(move || {
+            crate::oidc::IdpOidcStore::new(client, true)
+                .replace_all(&[], false)
+                .unwrap();
+            assert!(!reader.sync_revocation_epoch().unwrap());
+        }));
+    }));
+    for _ in 0..2 {
+        assert!(matches!(
+            auth.idp_oidc
+                .for_authorization(VerificationFreshness::CachedDataPlane),
+            Err(Error::Conflict(_))
+        ));
+    }
     Ok(())
 }
 
