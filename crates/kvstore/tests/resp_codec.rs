@@ -370,3 +370,25 @@ fn repeated_large_bulks_are_borrowed_with_bounded_framing() {
         }
     }
 }
+
+#[test]
+fn double_lengths_and_wire_spelling_match_for_both_protocols() {
+    for (number, text) in [
+        (1.25, "1.25"),
+        (-0.0, "0"),
+        (0.0, "0"),
+        (-123.5, "-123.5"),
+        (f64::INFINITY, "inf"),
+        (f64::NEG_INFINITY, "-inf"),
+        (f64::NAN, "nan"),
+    ] {
+        for (version, expected) in [
+            (RespVersion::Resp2, format!("${}\r\n{text}\r\n", text.len())),
+            (RespVersion::Resp3, format!(",{text}\r\n")),
+        ] {
+            let value = RespValue::Double(number);
+            assert_eq!(encoded_len(&value, version), expected.len());
+            assert_eq!(encode_to_bytes(&value, version), expected);
+        }
+    }
+}

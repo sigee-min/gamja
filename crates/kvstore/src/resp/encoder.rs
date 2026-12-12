@@ -131,14 +131,15 @@ impl<'a> FrameEncoder<'a> {
                 RespVersion::Resp2 => out.put_slice(if *b { b":1\r\n" } else { b":0\r\n" }),
                 RespVersion::Resp3 => out.put_slice(if *b { b"#t\r\n" } else { b"#f\r\n" }),
             },
-            RespValue::Double(d) => match version {
-                RespVersion::Resp2 => encode_bulk(format_resp_double(*d).as_bytes(), out),
-                RespVersion::Resp3 => {
+            RespValue::Double(d) => {
+                if resp3 {
                     out.put_u8(b',');
-                    out.put_slice(format_resp_double(*d).as_bytes());
-                    out.put_slice(b"\r\n");
+                } else {
+                    let _ = write!(out, "${}\r\n", double_len(*d));
                 }
-            },
+                let _ = write_double(out, *d);
+                out.put_slice(b"\r\n");
+            }
             RespValue::BigNumber(n) if resp3 => {
                 out.put_u8(b'(');
                 self.line = n;
@@ -190,7 +191,7 @@ pub fn encoded_len(value: &RespValue, version: RespVersion) -> usize {
         }
         RespValue::Boolean(_) => 4,
         RespValue::Double(d) => {
-            let text = format_resp_double(*d).len();
+            let text = double_len(*d);
             match version {
                 RespVersion::Resp2 => bulk_len(text),
                 RespVersion::Resp3 => 3 + text,
@@ -263,25 +264,29 @@ fn write_single_line(data: &[u8], out: &mut BytesMut) {
     }
 }
 
-fn encode_bulk(data: &[u8], out: &mut BytesMut) {
-    out.put_u8(b'$');
-    let _ = write!(out, "{}", data.len());
-    out.put_slice(b"\r\n");
-    out.put_slice(data);
-    out.put_slice(b"\r\n");
+fn double_len(value: f64) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += text.len();
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = write_double(&mut count, value);
+    count.0
 }
 
-fn format_resp_double(d: f64) -> String {
+fn write_double(out: &mut impl std::fmt::Write, d: f64) -> std::fmt::Result {
     if d.is_nan() {
-        "nan".to_owned()
+        out.write_str("nan")
     } else if d == f64::INFINITY {
-        "inf".to_owned()
+        out.write_str("inf")
     } else if d == f64::NEG_INFINITY {
-        "-inf".to_owned()
+        out.write_str("-inf")
     } else if d == 0.0 {
-        // Normalize -0.0 to "0"
-        "0".to_owned()
+        out.write_str("0")
     } else {
-        d.to_string()
+        write!(out, "{d}")
     }
 }
