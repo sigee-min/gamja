@@ -157,9 +157,7 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
     for args in rest.into_iter().rev() {
         conn.pending.push_front(PipelineEntry::Command(args));
     }
-    for reply in &replies {
-        conn.push_frame(reply);
-    }
+    conn.push_replies(replies);
     SessionAction::Continue
 }
 

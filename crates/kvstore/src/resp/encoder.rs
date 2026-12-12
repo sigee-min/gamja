@@ -8,134 +8,165 @@ use super::value::{RespValue, RespVersion};
 
 /// Encode a `RespValue` into `out` using the negotiated `RespVersion`.
 pub fn encode_frame(value: &RespValue, version: RespVersion, out: &mut BytesMut) {
-    match value {
-        RespValue::SimpleString(s) => {
-            out.put_u8(b'+');
-            write_single_line(s, out);
-            out.put_slice(b"\r\n");
+    let mut encoder = FrameEncoder::new(value, version);
+    while let Some(payload) = encoder.append(out, usize::MAX) {
+        out.put_slice(payload);
+    }
+}
+
+/// A depth-first cursor over the original reply. Only nesting consumes stack
+/// entries, so a repeated bulk value needs no extra payload or segment list.
+pub struct FrameEncoder<'a> {
+    version: RespVersion,
+    current: Option<&'a RespValue>,
+    parents: Vec<Children<'a>>,
+    trailer: bool,
+    line: &'a [u8],
+}
+
+enum Children<'a> {
+    Sequence(std::slice::Iter<'a, RespValue>),
+    Map(
+        std::slice::Iter<'a, (RespValue, RespValue)>,
+        Option<&'a RespValue>,
+    ),
+}
+
+impl<'a> Children<'a> {
+    fn next(&mut self) -> Option<&'a RespValue> {
+        match self {
+            Self::Sequence(items) => items.next(),
+            Self::Map(pairs, pending) => pending.take().or_else(|| {
+                let (key, value) = pairs.next()?;
+                *pending = Some(value);
+                Some(key)
+            }),
         }
-        RespValue::SimpleError(e) => {
-            out.put_u8(b'-');
-            write_single_line(e, out);
-            out.put_slice(b"\r\n");
+    }
+}
+
+impl<'a> FrameEncoder<'a> {
+    pub fn new(value: &'a RespValue, version: RespVersion) -> Self {
+        Self {
+            version,
+            current: Some(value),
+            parents: Vec::new(),
+            trailer: false,
+            line: &[],
         }
-        RespValue::Integer(n) => {
-            out.put_u8(b':');
-            let _ = write!(out, "{n}");
-            out.put_slice(b"\r\n");
-        }
-        RespValue::BulkString(b) => encode_bulk(b, out),
-        RespValue::Null => match version {
-            RespVersion::Resp2 => out.put_slice(b"$-1\r\n"),
-            RespVersion::Resp3 => out.put_slice(b"_\r\n"),
-        },
-        RespValue::NullArray => match version {
-            RespVersion::Resp2 => out.put_slice(b"*-1\r\n"),
-            RespVersion::Resp3 => out.put_slice(b"_\r\n"),
-        },
-        RespValue::Array(items) => {
-            out.put_u8(b'*');
-            let _ = write!(out, "{}", items.len());
-            out.put_slice(b"\r\n");
-            for item in items {
-                encode_frame(item, version, out);
+    }
+
+    /// Append framing until the scratch mark (plus at most one scalar header)
+    /// or a borrowed payload. Write scratch first, then the returned payload,
+    /// clear scratch and resume. None ends the frame after the final scratch.
+    pub fn append(&mut self, out: &mut BytesMut, mark: usize) -> Option<&'a [u8]> {
+        let mark = mark.max(1);
+        loop {
+            if out.len() >= mark {
+                return Some(&[]);
             }
-        }
-        RespValue::Boolean(b) => match version {
-            RespVersion::Resp2 => {
-                out.put_slice(if *b { b":1\r\n" } else { b":0\r\n" });
-            }
-            RespVersion::Resp3 => {
-                out.put_slice(if *b { b"#t\r\n" } else { b"#f\r\n" });
-            }
-        },
-        RespValue::Double(d) => match version {
-            RespVersion::Resp2 => {
-                let s = format_resp_double(*d);
-                encode_bulk(s.as_bytes(), out);
-            }
-            RespVersion::Resp3 => {
-                out.put_u8(b',');
-                out.put_slice(format_resp_double(*d).as_bytes());
+            if self.trailer {
+                let n = self.line.len().min(mark - out.len());
+                write_single_line(&self.line[..n], out);
+                self.line = &self.line[n..];
+                if !self.line.is_empty() {
+                    return Some(&[]);
+                }
                 out.put_slice(b"\r\n");
+                self.trailer = false;
+                continue;
             }
-        },
-        RespValue::BigNumber(n) => match version {
-            RespVersion::Resp2 => encode_bulk(n, out),
-            RespVersion::Resp3 => {
+            let value = if let Some(value) = self.current.take() {
+                value
+            } else if let Some(child) = self.parents.last_mut()?.next() {
+                child
+            } else {
+                self.parents.pop();
+                continue;
+            };
+            if let Some(data) = self.start(value, out) {
+                self.trailer = true;
+                return Some(data);
+            }
+        }
+    }
+
+    fn start(&mut self, value: &'a RespValue, out: &mut BytesMut) -> Option<&'a [u8]> {
+        let version = self.version;
+        let resp3 = version == RespVersion::Resp3;
+        match value {
+            RespValue::SimpleString(s) | RespValue::SimpleError(s) => {
+                out.put_u8(if matches!(value, RespValue::SimpleString(_)) {
+                    b'+'
+                } else {
+                    b'-'
+                });
+                self.line = s;
+                self.trailer = true;
+            }
+            RespValue::Integer(n) => {
+                let _ = write!(out, ":{n}\r\n");
+            }
+            RespValue::Null | RespValue::NullArray if resp3 => out.put_slice(b"_\r\n"),
+            RespValue::Null => out.put_slice(b"$-1\r\n"),
+            RespValue::NullArray => out.put_slice(b"*-1\r\n"),
+            RespValue::Array(items) | RespValue::Set(items) | RespValue::Push(items) => {
+                out.put_u8(match value {
+                    RespValue::Set(_) if resp3 => b'~',
+                    RespValue::Push(_) if resp3 => b'>',
+                    _ => b'*',
+                });
+                let _ = write!(out, "{}\r\n", items.len());
+                self.parents.push(Children::Sequence(items.iter()));
+            }
+            RespValue::Map(pairs) => {
+                if resp3 {
+                    let _ = write!(out, "%{}\r\n", pairs.len());
+                } else {
+                    let _ = write!(out, "*{}\r\n", pairs.len() * 2);
+                }
+                self.parents.push(Children::Map(pairs.iter(), None));
+            }
+            RespValue::Boolean(b) => match version {
+                RespVersion::Resp2 => out.put_slice(if *b { b":1\r\n" } else { b":0\r\n" }),
+                RespVersion::Resp3 => out.put_slice(if *b { b"#t\r\n" } else { b"#f\r\n" }),
+            },
+            RespValue::Double(d) => match version {
+                RespVersion::Resp2 => encode_bulk(format_resp_double(*d).as_bytes(), out),
+                RespVersion::Resp3 => {
+                    out.put_u8(b',');
+                    out.put_slice(format_resp_double(*d).as_bytes());
+                    out.put_slice(b"\r\n");
+                }
+            },
+            RespValue::BigNumber(n) if resp3 => {
                 out.put_u8(b'(');
-                write_single_line(n, out);
-                out.put_slice(b"\r\n");
+                self.line = n;
+                self.trailer = true;
             }
-        },
-        RespValue::BulkError(e) => match version {
-            RespVersion::Resp2 => {
+            RespValue::BulkError(e) if !resp3 => {
                 out.put_u8(b'-');
-                write_single_line(e, out);
-                out.put_slice(b"\r\n");
+                self.line = e;
+                self.trailer = true;
             }
-            RespVersion::Resp3 => {
-                out.put_u8(b'!');
-                let _ = write!(out, "{}", e.len());
-                out.put_slice(b"\r\n");
-                out.put_slice(e);
-                out.put_slice(b"\r\n");
+            RespValue::BulkError(e) => {
+                let _ = write!(out, "!{}\r\n", e.len());
+                return Some(e);
             }
-        },
-        RespValue::VerbatimString { format, data } => match version {
-            RespVersion::Resp2 => encode_bulk(data, out),
-            RespVersion::Resp3 => {
-                out.put_u8(b'=');
-                let _ = write!(out, "{}", 4 + data.len());
-                out.put_slice(b"\r\n");
+            RespValue::VerbatimString { format, data } if resp3 => {
+                let _ = write!(out, "={}\r\n", 4 + data.len());
                 out.put_slice(format);
                 out.put_u8(b':');
-                out.put_slice(data);
-                out.put_slice(b"\r\n");
+                return Some(data);
             }
-        },
-        RespValue::Map(pairs) => match version {
-            RespVersion::Resp2 => {
-                out.put_u8(b'*');
-                let _ = write!(out, "{}", pairs.len() * 2);
-                out.put_slice(b"\r\n");
-                for (k, v) in pairs {
-                    encode_frame(k, version, out);
-                    encode_frame(v, version, out);
-                }
-            }
-            RespVersion::Resp3 => {
-                out.put_u8(b'%');
-                let _ = write!(out, "{}", pairs.len());
-                out.put_slice(b"\r\n");
-                for (k, v) in pairs {
-                    encode_frame(k, version, out);
-                    encode_frame(v, version, out);
-                }
-            }
-        },
-        RespValue::Set(items) => {
-            out.put_u8(match version {
-                RespVersion::Resp2 => b'*',
-                RespVersion::Resp3 => b'~',
-            });
-            let _ = write!(out, "{}", items.len());
-            out.put_slice(b"\r\n");
-            for item in items {
-                encode_frame(item, version, out);
+            RespValue::BulkString(data)
+            | RespValue::BigNumber(data)
+            | RespValue::VerbatimString { data, .. } => {
+                let _ = write!(out, "${}\r\n", data.len());
+                return Some(data);
             }
         }
-        RespValue::Push(items) => {
-            out.put_u8(match version {
-                RespVersion::Resp2 => b'*',
-                RespVersion::Resp3 => b'>',
-            });
-            let _ = write!(out, "{}", items.len());
-            out.put_slice(b"\r\n");
-            for item in items {
-                encode_frame(item, version, out);
-            }
-        }
+        None
     }
 }
 

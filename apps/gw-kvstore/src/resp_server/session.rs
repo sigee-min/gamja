@@ -12,6 +12,7 @@ use super::{
     preauth::{PREAUTH_MAX_FRAME_NODES, PreAuthBuffers, PreAuthDenied},
 };
 use bytes::BytesMut;
+use kvstore::resp::encoder::FrameEncoder;
 use kvstore::{RespDecoder, RespValue, SessionState, SubscriberHandle, encode_frame, encoded_len};
 use std::{collections::VecDeque, net::IpAddr, sync::Arc};
 use tokio::{
@@ -54,6 +55,7 @@ pub(super) struct ConnState {
     barrier: Option<PushBarrier>,
     pub(super) pending: VecDeque<PipelineEntry>,
     pub(super) write_buf: BytesMut,
+    streaming: Vec<RespValue>,
     read_buf: BytesMut,
     decoder: RespDecoder,
 }
@@ -82,6 +84,7 @@ impl ConnState {
             sub_count: 0,
             barrier: None,
             pending: VecDeque::new(),
+            streaming: Vec::new(),
             write_buf,
             read_buf,
             decoder,
@@ -115,9 +118,27 @@ impl ConnState {
         encode_frame(value, version, &mut self.write_buf);
     }
 
+    /// Keep large engine replies in their original storage until the next
+    /// flush. No pushes or later commands can pass the owned batch.
+    pub(super) fn push_replies(&mut self, replies: Vec<RespValue>) {
+        if replies
+            .iter()
+            .any(|reply| encoded_len(reply, self.session.resp_version) >= READ_CHUNK_BYTES)
+        {
+            self.streaming = replies;
+        } else {
+            for reply in replies {
+                self.push_frame(&reply);
+            }
+        }
+    }
+
     /// Move already-queued Pub/Sub frames into the outbound buffer, stopping at
     /// `max_frames`, the outbound high-water mark, or a pending [`PushBarrier`] boundary.
     pub(super) fn drain_pushes(&mut self, max_frames: usize) {
+        if !self.streaming.is_empty() {
+            return;
+        }
         let high_water = self.server.limits.max_output_buffer_bytes;
         for _ in 0..max_frames {
             if self.write_buf.len() >= high_water
@@ -205,7 +226,9 @@ impl ConnState {
     }
 
     fn output_full(&self) -> bool {
-        self.preauth.is_some() || self.write_buf.len() >= self.server.limits.max_output_buffer_bytes
+        self.preauth.is_some()
+            || !self.streaming.is_empty()
+            || self.write_buf.len() >= self.server.limits.max_output_buffer_bytes
     }
 
     /// Write buffered output under a deadline that applies whether or not the connection
@@ -215,10 +238,12 @@ impl ConnState {
         stream: &mut S,
         stopping: &mut watch::Receiver<bool>,
     ) -> bool {
-        if self.write_buf.is_empty() {
+        if self.write_buf.is_empty() && self.streaming.is_empty() {
             return true;
         }
         let deadline = self.write_deadline();
+        let replies = std::mem::take(&mut self.streaming);
+        let version = self.session.resp_version;
         let Self {
             write_buf,
             sub_handle,
@@ -236,7 +261,15 @@ impl ConnState {
             () = evicted => false,
             () = sleep_until(deadline) => false,
             res = async {
-                stream.write_all(&write_buf[..]).await?;
+                for reply in &replies {
+                    let mut encoder = FrameEncoder::new(reply, version);
+                    while let Some(data) = encoder.append(write_buf, READ_CHUNK_BYTES) {
+                        stream.write_all(write_buf).await?;
+                        write_buf.clear();
+                        stream.write_all(data).await?;
+                    }
+                }
+                stream.write_all(write_buf).await?;
                 stream.flush().await
             } => res.is_ok(),
         };
@@ -364,6 +397,7 @@ impl ConnState {
             sub_handle,
             sub_count: _,
             barrier,
+            streaming,
             pending,
             write_buf,
             read_buf,
@@ -372,7 +406,8 @@ impl ConnState {
         PreAuthBuffers::release_after(
             preauth,
             (
-                pending, decoder, read_buf, write_buf, barrier, sub_handle, session, server,
+                pending, decoder, read_buf, write_buf, streaming, barrier, sub_handle, session,
+                server,
             ),
         );
     }

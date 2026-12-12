@@ -325,6 +325,53 @@ async fn large_ack_groups_resume_in_order_with_and_without_a_registration() {
 }
 
 #[tokio::test]
+async fn streamed_engine_replies_match_wire_in_both_versions() {
+    use kvstore::{RespVersion, encode_frame};
+    let stack = LiveKvStoreStack::start().await;
+    let token = tenant_token(&stack, "tenant-wire", &stack.pod_a).await;
+    let a = "a".repeat(48 * 1024);
+    let b = "b".repeat(48 * 1024);
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        let mut client = stack.connect_pod_a_tls().await;
+        assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+        if version == RespVersion::Resp3 {
+            assert!(matches!(
+                client.cmd(&["HELLO", "3"]).await,
+                RespValue::Map(_)
+            ));
+        }
+        assert_eq!(
+            client.cmd(&["MSET", "a", &a, "b", &b]).await,
+            RespValue::ok()
+        );
+        client
+            .write_pipeline(&[
+                vec!["PING"],
+                vec!["GET", "b"],
+                vec!["MGET", "a", "missing", "b", "a"],
+                vec!["PING", "tail"],
+            ])
+            .await;
+        let mut expected = bytes::BytesMut::new();
+        for frame in [
+            RespValue::pong(),
+            RespValue::bulk(b.clone()),
+            RespValue::Array(vec![
+                RespValue::bulk(a.clone()),
+                RespValue::Null,
+                RespValue::bulk(b.clone()),
+                RespValue::bulk(a.clone()),
+            ]),
+            RespValue::bulk("tail"),
+        ] {
+            encode_frame(&frame, version, &mut expected);
+        }
+        assert!(client.read_wire(expected.len()).await == expected);
+    }
+    stack.shutdown().await;
+}
+
+#[tokio::test]
 async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
     let budget_bytes = 3 * PREAUTH_MIN_CONN_CHARGE;
     let stack = LiveKvStoreStack::start_with(|cfg| {

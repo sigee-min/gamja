@@ -340,3 +340,33 @@ fn fragmented_limit_lines_resume_and_reset() {
         Some(RespValue::Integer(7))
     );
 }
+
+#[test]
+fn repeated_large_bulks_are_borrowed_with_bounded_framing() {
+    use kvstore::resp::encoder::FrameEncoder;
+    let data = Bytes::from(vec![b'a'; 300 * 1024]);
+    for count in [1, 64] {
+        let value = if count == 1 {
+            RespValue::BulkString(data.clone())
+        } else {
+            RespValue::Array(vec![RespValue::BulkString(data.clone()); count])
+        };
+        for version in [RespVersion::Resp2, RespVersion::Resp3] {
+            let mut encoder = FrameEncoder::new(&value, version);
+            let mut scratch = BytesMut::with_capacity(32);
+            let mut total = 0;
+            let mut borrowed = 0;
+            while let Some(segment) = encoder.append(&mut scratch, 16) {
+                if !segment.is_empty() {
+                    assert_eq!(segment.as_ptr(), data.as_ptr());
+                    borrowed += 1;
+                }
+                total += scratch.len() + segment.len();
+                scratch.clear();
+            }
+            assert_eq!(borrowed, count);
+            assert_eq!(total + scratch.len(), encoded_len(&value, version));
+            assert_eq!(scratch.capacity(), 32);
+        }
+    }
+}
