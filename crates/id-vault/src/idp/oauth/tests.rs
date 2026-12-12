@@ -152,6 +152,48 @@ fn redeem(idp: &OidcIdp, scope: &str, nonce: Option<&str>) -> Result<TokenRespon
 }
 
 #[tokio::test]
+async fn issuance_and_claims_only_simulation_validate_user_overrides_at_tag_limit() -> Result<()> {
+    use contracts::authz::MAX_PRINCIPAL_TAGS;
+
+    let h = identity_fixture().await?;
+    let idp = &h.svc.idp;
+    let tags = (0..MAX_PRINCIPAL_TAGS)
+        .map(|i| (format!("tag{i}"), "group".into()))
+        .collect();
+    idp.dir.create_group("acme", "full", tags)?;
+    idp.dir.add_group_membership("acme", "kim", "full", None)?;
+    let req = SimulateTokenReq {
+        tenant: "acme".into(),
+        user_id: "kim".into(),
+        client_id: Some(CLIENT.into()),
+        scopes: vec!["lab.read".into()],
+        session_tags: BTreeMap::new(),
+        role_arn: None,
+        action: None,
+        resource: None,
+    };
+    let issue = || redeem(idp, "lab.read", None);
+    let simulate = || idp.simulate_token(&h.svc.iam, &req);
+
+    // The fixture's "team" key is distinct from every group key.
+    assert!(matches!(issue(), Err(Error::InvalidArgument(_))));
+    assert!(matches!(simulate(), Err(Error::InvalidArgument(_))));
+
+    idp.dir.update_user_cas("acme", "kim", |user| {
+        user.principal_tags = BTreeMap::from([("tag0".into(), "user".into())]);
+        Ok(())
+    })?;
+    let issued = idp.verify_access_token(&issue()?.access_token)?;
+    let simulated: OidcClaims =
+        serde_json::from_value(simulate()?.claims).map_err(Error::backend)?;
+    let tags = issued.aws_tags.unwrap().principal_tags;
+    assert_eq!(tags.len(), MAX_PRINCIPAL_TAGS);
+    assert_eq!(tags["tag0"], ["user"]);
+    assert_eq!(simulated.aws_tags.unwrap().principal_tags, tags);
+    Ok(())
+}
+
+#[tokio::test]
 async fn identity_and_access_are_not_interchangeable_for_the_same_client() -> Result<()> {
     let h = identity_fixture().await?;
     let idp = &h.svc.idp;

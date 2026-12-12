@@ -491,12 +491,9 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
 
-        let (groups, mut tags) = self
-            .dir
-            .effective_groups_and_tags(req.tenant, req.user_id)?;
-        for (k, v) in &user.principal_tags {
-            tags.insert(k.clone(), v.clone());
-        }
+        let (groups, tags) =
+            self.dir
+                .user_groups_and_tags(req.tenant, req.user_id, user.principal_tags)?;
         let access = ClaimsInput {
             issuer: &self.issuer,
             tenant: req.tenant,
