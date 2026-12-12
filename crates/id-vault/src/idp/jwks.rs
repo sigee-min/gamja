@@ -308,6 +308,7 @@ fn publish(
     };
 
     let mut items = Vec::with_capacity(3);
+    let mut outgoing_kid = None;
     let signer = match state.key {
         Some((old, raw)) if !rotate => {
             items.push(put(store, &old.kid, &old, Some(&raw))?);
@@ -318,6 +319,7 @@ fn publish(
             if let Some((mut old, raw)) = outgoing {
                 old.retired_at_ms = Some(now_ms());
                 items.push(put(store, &old.kid, &old, Some(&raw))?);
+                outgoing_kid = Some(old.kid);
             }
             items.push(put(store, &key.kid, &key, None)?);
             (key.kid, der)
@@ -328,16 +330,6 @@ fn publish(
         generation,
     };
     items.insert(0, put(store, ACTIVE, &ptr, expected)?);
-    commit(store, keys, expected, signer, items)
-}
-
-fn commit(
-    store: &VaultStore,
-    keys: &KeyHierarchy,
-    expected: Option<&str>,
-    signer: Signer,
-    items: Vec<TransactWriteAction>,
-) -> Result<Signer> {
     match store.table.transact_write(&TransactWriteReq {
         client_request_token: None,
         items,
@@ -347,7 +339,8 @@ fn commit(
             let Some((winner, raw)) = pointer(store)? else {
                 return Err(e);
             };
-            if Some(raw.as_str()) == expected {
+            // Adopting the legacy signer advances the pointer without rotating it.
+            if Some(raw.as_str()) == expected || outgoing_kid.as_ref() == Some(&winner.kid) {
                 return Err(e);
             }
             unseal(keys, pointed_key(store, &winner)?.0)

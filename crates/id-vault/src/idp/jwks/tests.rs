@@ -1,37 +1,8 @@
 use super::*;
-use crate::{
-    crypto::StaticAutoUnseal,
-    tests::{TestVaultHandle, open_test_vault},
-};
-use std::{path::Path, sync::Arc};
-use table::engine::TableEngine;
-use volume::{Limits, Store, device::Group};
+use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+use std::sync::Arc;
 
-fn open_shard(h: &TestVaultHandle, path: &Path) -> Result<(VaultStore, KeyHierarchy)> {
-    let fresh = !path.exists();
-    let group = if fresh {
-        Group::create_image(path, 32 << 20)?
-    } else {
-        Group::open(&[path.to_owned()])?
-    };
-    let engine = Arc::new(TableEngine::new(
-        Arc::new(Store::new(group, Limits::default())?),
-        h.engine.slab_port().clone(),
-    ));
-    let ids = h.svc.store.ids;
-    if fresh {
-        for id in [ids.idp_tokens, ids.vault_kms_audit] {
-            engine.create_table(h.engine.get_table_schema(id)?.as_ref())?;
-        }
-    }
-    let store = VaultStore::new(engine, ids);
-    let keys = KeyHierarchy::new(
-        store.clone(),
-        Arc::new(StaticAutoUnseal::from_bytes([7; 32])),
-    );
-    keys.try_bootstrap_auto_unseal()?;
-    Ok((store, keys))
-}
+mod routed;
 
 fn assert_keys(
     store: &VaultStore,
@@ -53,62 +24,43 @@ fn assert_keys(
     Ok(())
 }
 
-fn race(store: &VaultStore, keys: &KeyHierarchy, rotate: bool) -> Result<Signer> {
-    // Both callers finish their reads before either can commit.
-    let first = snapshot(store)?;
-    let second = snapshot(store)?;
-    std::thread::scope(|scope| {
-        let other = scope.spawn(move || publish(store, keys, first, rotate));
-        let winner = publish(store, keys, second, rotate)?;
-        assert!(other.join().unwrap()? == winner);
-        Ok(winner)
-    })
-}
-
-fn abort_rotation(store: &VaultStore, keys: &KeyHierarchy) -> Result<()> {
-    // The pointer condition passes but retirement fails inside the transaction.
-    let mut broken = snapshot(store)?;
-    broken.key.as_mut().unwrap().1.clear();
+#[tokio::test]
+async fn adopting_a_legacy_signer_cannot_satisfy_a_concurrent_rotation() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
+    h.svc.keys.try_bootstrap_auto_unseal()?;
+    let store = &h.svc.store;
+    let keys = &h.svc.keys;
+    let (key, der) = generate(keys)?;
+    let mut legacy = serde_json::to_value(&key).unwrap();
+    legacy["active"] = true.into();
+    store.put_json(
+        store.ids.idp_tokens,
+        PK_JWKS_PREFIX,
+        &key.kid,
+        &legacy,
+        |_| {},
+    )?;
+    let ensure = snapshot(store)?;
+    let rotation = snapshot(store)?;
+    assert!(ensure.pointer.is_none() && rotation.pointer.is_none());
+    let adopted = publish(store, keys, ensure, false)?;
+    assert!(adopted == (key.kid, der));
     assert!(matches!(
-        publish(store, keys, broken, true),
+        publish(store, keys, rotation, true),
         Err(Error::Conflict(_))
     ));
-    Ok(())
-}
-
-#[tokio::test]
-async fn stale_publishers_and_aborted_rotations_survive_four_shard_restart() -> Result<()> {
-    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
-    let dir = tempfile::tempdir()?;
-    let paths = (0..4)
-        .map(|i| dir.path().join(format!("shard-{i}.img")))
-        .collect::<Vec<_>>();
-    let mut winners = Vec::new();
-    for path in &paths {
-        let (store, keys) = open_shard(&h, path)?;
-        let original = race(&store, &keys, false)?;
-        assert_keys(&store, &keys, &original, 1)?;
-        let winner = race(&store, &keys, true)?;
-        assert_ne!(winner.0, original.0);
-        abort_rotation(&store, &keys)?;
-        assert_keys(&store, &keys, &winner, 2)?;
-        winners.push(winner);
-    }
-    for (path, winner) in paths.iter().zip(winners) {
-        let (store, keys) = open_shard(&h, path)?;
-        assert_keys(&store, &keys, &winner, 2)?;
-        let next = race(&store, &keys, true)?;
-        abort_rotation(&store, &keys)?;
-        assert_keys(&store, &keys, &next, 3)?;
-    }
-    Ok(())
+    assert_keys(store, keys, &adopted, 1)?;
+    let next = rotate_signing_key(store, keys)?;
+    assert_ne!(next.0, adopted.0);
+    assert_keys(store, keys, &next, 2)
 }
 
 #[tokio::test]
 async fn bootstrap_rejects_ambiguity_and_preserves_verification_keys_across_pages() -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
-    let dir = tempfile::tempdir()?;
-    let (store, keys) = open_shard(&h, &dir.path().join("legacy.img"))?;
+    h.svc.keys.try_bootstrap_auto_unseal()?;
+    let store = h.svc.store.clone();
+    let keys = h.svc.keys.clone();
     let (key, der) = generate(&keys)?;
     let legacy = |kid: &str, active: bool| -> Result<()> {
         let mut value = serde_json::to_value(&key).unwrap();

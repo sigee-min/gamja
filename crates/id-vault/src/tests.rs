@@ -1,3 +1,6 @@
+#[path = "../../table/src/test_support/k4.rs"]
+pub(crate) mod k4;
+
 use crate::{
     IdVaultConfig, IdVaultService,
     crypto::{

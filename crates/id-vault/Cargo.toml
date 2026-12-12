@@ -40,6 +40,8 @@ xmltree.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+placement = { path = "../placement" }
+replication = { path = "../replication" }
 tokio = { workspace = true, features = ["test-util"] }
 auth = { path = "../auth", features = ["scim-admin"] }
 contracts = { path = "../contracts", features = ["test-support"] }

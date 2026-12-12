@@ -3055,6 +3055,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "pem-rfc7468",
  "pki",
+ "placement",
+ "replication",
  "ring",
  "rustls",
  "serde",
