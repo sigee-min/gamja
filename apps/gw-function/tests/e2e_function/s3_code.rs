@@ -649,3 +649,58 @@ async fn create_metadata_limits_guard_signed_s3_requests() {
         }
     }
 }
+
+#[tokio::test]
+async fn signed_session_and_code_lookup_read_current_bucket_owner() {
+    use auth::sigv4::SigV4Request;
+    use gateway_kit::sigv4::{GatewaySigV4Authorizer, QuarantineMode, bucket_owner_namespace};
+
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    let bucket = "deploy-bucket";
+    fixture.register_bucket_owner(bucket, "root");
+    let mut request = fixture.prepare(Method::GET, FUNCTIONS, None);
+    fixture.sign(&mut request, FUNCTIONS);
+    let verifier = GatewaySigV4Authorizer::new(
+        "us-east-1",
+        &["lambda"],
+        300,
+        Some(fixture.authority().clone()),
+    );
+    let session = verifier
+        .verify_session_at(
+            SigV4Request {
+                method: "GET",
+                path: FUNCTIONS,
+                query: "",
+                headers: &request.headers,
+                body: &request.body,
+            },
+            QuarantineMode::AlwaysBlock,
+            model::time::now_secs(),
+        )
+        .await
+        .unwrap();
+    let first = session.bucket_owner_namespace(bucket).await.unwrap();
+    assert_eq!(first.as_deref(), Some(session.namespace()));
+    assert_eq!(
+        bucket_owner_namespace(session.authz_store(), bucket)
+            .await
+            .unwrap(),
+        first
+    );
+    fixture.register_bucket_owner(bucket, "team-b");
+    assert_eq!(
+        bucket_owner_namespace(session.authz_store(), bucket)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("team-b")
+    );
+    assert!(session.bucket_owner_namespace("INVALID").await.is_err());
+    assert!(
+        bucket_owner_namespace(session.authz_store(), "INVALID")
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.s3_get_count(), 0);
+}

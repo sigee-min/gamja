@@ -66,16 +66,22 @@ impl VerifiedSigV4Session {
         &self,
         bucket: &str,
     ) -> Result<Option<String>, GatewaySigV4Error> {
-        let store = self.authz_store();
-        let bucket = bucket.to_owned();
-        let record = tokio::task::spawn_blocking(move || store.get_bucket_owner(&bucket))
+        bucket_owner_namespace(self.authz_store(), bucket)
             .await
-            .map_err(|_| {
-                GatewaySigV4Error::Backend("bucket namespace lookup worker failed".into())
-            })?
-            .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?;
-        Ok(record.map(|r| r.owner_namespace))
+            .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))
     }
+}
+
+/// Read the active owner afresh, including for operations performed after signing.
+pub async fn bucket_owner_namespace(
+    store: Arc<auth::authz::AuthzStore>,
+    bucket: &str,
+) -> model::Result<Option<String>> {
+    let bucket = bucket.to_owned();
+    let record = tokio::task::spawn_blocking(move || store.get_bucket_owner(&bucket))
+        .await
+        .map_err(|_| model::Error::Backend("bucket namespace lookup worker failed".into()))??;
+    Ok(record.map(|r| r.owner_namespace))
 }
 
 /// Owned per-request IAM authorization context for [`GatewaySigV4Authorizer::authorize_session`]

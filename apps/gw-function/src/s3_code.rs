@@ -163,13 +163,9 @@ impl GatewayS3CodeFetcher {
                 "cross-namespace S3 bucket access is not allowed".into(),
             ));
         }
-        let store = Arc::clone(&self.authz_store);
-        let bucket = bucket.to_owned();
-        let owner_namespace = tokio::task::spawn_blocking(move || store.get_bucket_owner(&bucket))
-            .await
-            .map_err(|_| FunctionError::Service("bucket namespace lookup worker failed".into()))?
-            .map_err(FunctionError::from)?
-            .map(|record| record.owner_namespace);
+        let owner_namespace =
+            gateway_kit::sigv4::bucket_owner_namespace(Arc::clone(&self.authz_store), bucket)
+                .await?;
         if owner_namespace.as_deref() != Some(namespace) {
             return Err(FunctionError::AccessDenied(
                 "cross-namespace S3 bucket access is not allowed".into(),
@@ -296,13 +292,41 @@ mod tests {
             client: HttpClient::new(HttpClientConfig::default()).unwrap(),
             timeout: Duration::from_secs(5),
             body_budget: Arc::clone(&budget),
-            authz_store,
+            authz_store: Arc::clone(&authz_store),
             caller_namespace: "root".into(),
             access_key: "AKIAUNITTEST".into(),
             secret_key: "secret".to_owned().into(),
             session_token: None,
             held_permit: Mutex::new(None),
         };
+
+        // The signing check cannot authorize a later GET after an ownership change.
+        let owner =
+            gateway_kit::sigv4::bucket_owner_namespace(Arc::clone(&authz_store), "deploy-bucket")
+                .await
+                .unwrap();
+        assert_eq!(owner.as_deref(), Some("root"));
+        authz_store
+            .record_bucket_owner("deploy-bucket", "other", "bkt-unit-2")
+            .unwrap();
+        for bucket in ["deploy-bucket", "missing-bucket"] {
+            assert!(matches!(
+                fetcher
+                    .fetch_zip("root", bucket, "fn.zip", BODY_PERMIT_BYTES)
+                    .await,
+                Err(FunctionError::AccessDenied(_))
+            ));
+        }
+        assert!(matches!(
+            fetcher
+                .fetch_zip("root", "INVALID", "fn.zip", BODY_PERMIT_BYTES)
+                .await,
+            Err(FunctionError::InvalidParameterValue(_))
+        ));
+        assert_eq!(budget.available_permits(), 16);
+        authz_store
+            .record_bucket_owner("deploy-bucket", "root", "bkt-unit-3")
+            .unwrap();
 
         // Reserve up to 8 permits (512 KiB) during download, shrink to 2 permits (128 KiB) on 200 OK.
         let fetched = fetcher
