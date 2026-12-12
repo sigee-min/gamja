@@ -83,6 +83,13 @@ pub(crate) struct Orphan {
 }
 
 impl Orphan {
+    /// Only an incarnation-specific key can belong to a delayed staging PUT.
+    pub(crate) fn owns_staging_key(&self) -> bool {
+        self.key.rsplit_once('/').is_some_and(|(base, id)| {
+            wire::valid_id(id) && base == wire::manifest_key(&self.repo, &self.digest)
+        })
+    }
+
     pub(crate) fn deletion(repo: &str, record: &Record) -> Self {
         Self {
             repo: repo.into(),

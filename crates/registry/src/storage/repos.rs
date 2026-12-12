@@ -359,10 +359,14 @@ fn delete_repo_gc_markers(state: &State, repo: &str) -> Result<()> {
         let page = super::list_manifest_gc::<Orphan>(state, 100, after.as_deref())?;
         let full = page.len() == 100;
         for (key, task, rev) in page {
-            // A staging writer can still issue its PUT after the fence.
-            // Only drain tasks already owned by deletion.
-            if task.repo == repo && task.claimed {
-                crate::manifest::reclaim(state, &key, task, rev)?;
+            if task.repo == repo {
+                if task.claimed {
+                    crate::manifest::reclaim(state, &key, task, rev)?;
+                } else if !task.owns_staging_key() {
+                    // A delayed PUT still needs its marker. A mismatched key
+                    // grants no authority to delete the referenced object.
+                    super::delete_manifest_gc(state, &key, rev)?;
+                }
             }
             after = Some(key);
         }
