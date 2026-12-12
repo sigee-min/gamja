@@ -1,9 +1,8 @@
 //! Non-PK payload inverted index types, compact `u32` doc-id sets, dense bitsets,
-//! `doc_id` reuse allocator, and cost-based query plan optimizer.
+//! and cost-based query plan optimizer.
 
 #![forbid(unsafe_code)]
 
-pub mod doc_id;
 pub mod index;
 pub mod optimizer;
 
@@ -14,7 +13,6 @@ use std::{
 };
 
 pub use contracts::table::{PayloadFieldType, PayloadPredicate, PayloadValue};
-pub use doc_id::DocIdAllocator;
 pub use index::{PayloadIndex, PayloadIndexLimits};
 pub use optimizer::{FilterExecutionPlan, OptimizerConfig, PlannedFilter, plan_filter};
 

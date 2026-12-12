@@ -1,15 +1,10 @@
-//! Schema definition, incremental bounded document upsert/removal, `doc_id` reuse/compaction,
+//! Schema definition, incremental bounded document upsert/removal,
 //! and posting maintenance for [`PayloadIndex`].
 
 #![forbid(unsafe_code)]
 
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
-#[cfg(test)]
-use model::IntHashMap;
-
-#[cfg(test)]
-use super::super::DocBitset;
 use super::super::{PayloadFieldType, PayloadValue};
 use super::{FieldIndex, OrderedNumeric, PayloadIndex};
 use crate::{Error, Result};
@@ -116,35 +111,12 @@ impl PayloadIndex {
         let stored_attrs = self.apply_incremental_diff(doc_id, &old_attrs, validated, &delta)?;
 
         self.live_docs.insert(doc_id);
-        self.doc_id_allocator.mark_used(doc_id);
         self.doc_values.insert(doc_id, stored_attrs);
         self.total_postings = self
             .total_postings
             .saturating_sub(delta.removed_postings)
             .saturating_add(delta.added_postings);
         Ok(())
-    }
-
-    /// Upserts a document identified by `u64` external ID, allocating or reusing a compact
-    /// `u32` internal `doc_id` cleanly without `u32` wraparound under churn.
-    #[cfg(test)]
-    pub(crate) fn upsert_doc_u64(
-        &mut self,
-        external_id: u64,
-        attrs: &[(&str, PayloadValue)],
-    ) -> Result<u32> {
-        if let Some(&internal_id) = self.ext_to_internal.get(&external_id) {
-            self.upsert_doc(internal_id, attrs)?;
-            return Ok(internal_id);
-        }
-        let internal_id = self.doc_id_allocator.alloc()?;
-        if let Err(err) = self.upsert_doc(internal_id, attrs) {
-            let _ = self.doc_id_allocator.free(internal_id);
-            return Err(err);
-        }
-        self.ext_to_internal.insert(external_id, internal_id);
-        self.internal_to_ext.insert(internal_id, external_id);
-        Ok(internal_id)
     }
 
     /// Removes `doc_id` from all payload inverted lists and live-document tracking.
@@ -162,63 +134,6 @@ impl PayloadIndex {
             self.total_postings = self.total_postings.saturating_sub(removed);
         }
         true
-    }
-
-    /// Removes a document by its `u64` external ID and frees its `u32` internal slot for reuse.
-    #[cfg(test)]
-    pub(crate) fn remove_doc_u64(&mut self, external_id: u64) -> bool {
-        let Some(internal_id) = self.ext_to_internal.remove(&external_id) else {
-            return false;
-        };
-        self.internal_to_ext.remove(&internal_id);
-        let removed = self.remove_doc(internal_id);
-        let _ = self.doc_id_allocator.free(internal_id);
-        removed
-    }
-
-    /// Compacts sparse live internal `u32` document IDs into dense `0..total_docs()` slots,
-    /// returning `(external_id, new_internal_id)` mappings for `u64`-tracked documents.
-    #[cfg(test)]
-    pub(crate) fn compact_doc_ids(&mut self) -> Result<Vec<(u64, u32)>> {
-        let old_ids = self.live_docs.to_sorted_vec();
-        let new_count = u32::try_from(old_ids.len())
-            .map_err(|_| Error::ResourceExhausted("compacted doc_id exceeds u32".into()))?;
-        let mut remap: IntHashMap<u32, u32> = IntHashMap::default();
-        remap.reserve(old_ids.len());
-        for (new_idx, &old_id) in old_ids.iter().enumerate() {
-            remap.insert(old_id, new_idx as u32);
-        }
-
-        let mut new_live = DocBitset::with_capacity_bits(old_ids.len());
-        for new_id in 0..new_count {
-            new_live.insert(new_id);
-        }
-        self.live_docs = new_live;
-
-        for fidx in self.fields.values_mut() {
-            remap_field_postings(fidx, &remap);
-        }
-
-        let old_values = std::mem::take(&mut self.doc_values);
-        for (old_id, attrs) in old_values {
-            if let Some(&new_id) = remap.get(&old_id) {
-                self.doc_values.insert(new_id, attrs);
-            }
-        }
-
-        let mut mapped_out = Vec::with_capacity(self.ext_to_internal.len());
-        let old_ext = std::mem::take(&mut self.ext_to_internal);
-        self.internal_to_ext.clear();
-        for (ext_id, old_id) in old_ext {
-            if let Some(&new_id) = remap.get(&old_id) {
-                self.ext_to_internal.insert(ext_id, new_id);
-                self.internal_to_ext.insert(new_id, ext_id);
-                mapped_out.push((ext_id, new_id));
-            }
-        }
-        mapped_out.sort_unstable_by_key(|&(ext_id, _)| ext_id);
-        self.doc_id_allocator.reset_dense(new_count);
-        Ok(mapped_out)
     }
 
     fn validate_attrs<'a>(
@@ -490,33 +405,6 @@ fn apply_tagset_diff(
         insert_text_posting(map, new_tags[i].as_str(), doc_id);
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn remap_field_postings(fidx: &mut FieldIndex, remap: &IntHashMap<u32, u32>) {
-    let remap_vec = |vec: &mut Vec<u32>| {
-        for id in vec.iter_mut() {
-            if let Some(&new_id) = remap.get(id) {
-                *id = new_id;
-            }
-        }
-    };
-    match fidx {
-        FieldIndex::Keyword(map) | FieldIndex::TagSet(map) => {
-            for list in map.values_mut() {
-                remap_vec(list);
-            }
-        }
-        FieldIndex::Numeric(map) => {
-            for list in map.values_mut() {
-                remap_vec(list);
-            }
-        }
-        FieldIndex::Bool([f, t]) => {
-            remap_vec(f);
-            remap_vec(t);
-        }
-    }
 }
 
 fn insert_sorted_unique(vec: &mut Vec<u32>, doc_id: u32) -> bool {
