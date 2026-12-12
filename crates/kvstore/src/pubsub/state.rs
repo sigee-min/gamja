@@ -292,8 +292,7 @@ impl SubscriberSlot {
 pub(crate) struct BrokerState {
     pub(crate) subscribers: HashMap<u64, SubscriberSlot>,
     pub(crate) exact_index: HashMap<(PubSubScope, String), BTreeSet<u64>>,
-    pub(crate) pattern_index: HashMap<(PubSubScope, String), BTreeSet<u64>>,
-    pub(crate) scope_patterns: HashMap<PubSubScope, BTreeSet<String>>,
+    pub(crate) pattern_index: HashMap<PubSubScope, BTreeMap<String, BTreeSet<u64>>>,
     pub(crate) exact_stripe_refs: HashMap<(PubSubScope, u8), BTreeMap<u64, usize>>,
     pub(crate) pattern_scope_refs: HashMap<PubSubScope, BTreeMap<u64, usize>>,
     pub(crate) active_pollers: HashMap<(PubSubScope, u8), StripePollerHandle>,
@@ -311,13 +310,11 @@ impl BrokerState {
                 offer(id, None);
             }
         }
-        let Some(patterns) = self.scope_patterns.get(scope) else {
+        let Some(patterns) = self.pattern_index.get(scope) else {
             return;
         };
-        for pat in patterns {
-            if glob_match(pat, channel)
-                && let Some(ids) = self.pattern_index.get(&(scope.clone(), pat.clone()))
-            {
+        for (pat, ids) in patterns {
+            if glob_match(pat, channel) {
                 let pattern = Bytes::copy_from_slice(pat.as_bytes());
                 for &id in ids {
                     offer(id, Some(&pattern));
@@ -389,19 +386,19 @@ impl BrokerState {
         if !reserved {
             return;
         }
-        let key = (scope.clone(), name.to_owned());
-        match kind {
-            SubKind::Exact => {
-                self.exact_index.entry(key).or_default().insert(sub_id);
-            }
-            SubKind::Pattern => {
-                self.pattern_index.entry(key).or_default().insert(sub_id);
-                self.scope_patterns
-                    .entry(scope.clone())
-                    .or_default()
-                    .insert(name.to_owned());
-            }
-        }
+        let ids = match kind {
+            SubKind::Exact => self
+                .exact_index
+                .entry((scope.clone(), name.to_owned()))
+                .or_default(),
+            SubKind::Pattern => self
+                .pattern_index
+                .entry(scope.clone())
+                .or_default()
+                .entry(name.to_owned())
+                .or_default(),
+        };
+        ids.insert(sub_id);
     }
 
     /// Remove `name` from `sub_id`'s subscriptions and indexes, stopping stripe pollers
@@ -424,32 +421,35 @@ impl BrokerState {
     }
 
     fn drop_index_entry(&mut self, kind: SubKind, sub_id: u64, scope: &PubSubScope, name: &str) {
-        let key = (scope.clone(), name.to_owned());
-        let index = match kind {
-            SubKind::Exact => &mut self.exact_index,
-            SubKind::Pattern => &mut self.pattern_index,
-        };
-        if let Some(set) = index.get_mut(&key) {
-            set.remove(&sub_id);
-            if set.is_empty() {
-                index.remove(&key);
-                if kind == SubKind::Pattern
-                    && let Some(pats) = self.scope_patterns.get_mut(scope)
-                {
-                    pats.remove(name);
-                    if pats.is_empty() {
-                        self.scope_patterns.remove(scope);
+        match kind {
+            SubKind::Exact => {
+                let key = (scope.clone(), name.to_owned());
+                if let Some(ids) = self.exact_index.get_mut(&key) {
+                    ids.remove(&sub_id);
+                    if ids.is_empty() {
+                        self.exact_index.remove(&key);
                     }
                 }
+                decrement(
+                    &mut self.exact_stripe_refs,
+                    &(scope.clone(), channel_stripe(name.as_bytes())),
+                    sub_id,
+                );
             }
-        }
-        match kind {
-            SubKind::Exact => decrement(
-                &mut self.exact_stripe_refs,
-                &(scope.clone(), channel_stripe(name.as_bytes())),
-                sub_id,
-            ),
-            SubKind::Pattern => decrement(&mut self.pattern_scope_refs, scope, sub_id),
+            SubKind::Pattern => {
+                if let Some(patterns) = self.pattern_index.get_mut(scope) {
+                    if let Some(ids) = patterns.get_mut(name) {
+                        ids.remove(&sub_id);
+                        if ids.is_empty() {
+                            patterns.remove(name);
+                        }
+                    }
+                    if patterns.is_empty() {
+                        self.pattern_index.remove(scope);
+                    }
+                }
+                decrement(&mut self.pattern_scope_refs, scope, sub_id);
+            }
         }
         for stripe in kind.stripes(name) {
             self.stop_idle_stripe(scope, stripe);

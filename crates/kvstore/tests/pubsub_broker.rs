@@ -464,3 +464,68 @@ async fn overlapping_routes_evict_once_per_full_queue() {
         broker.shutdown().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn shared_patterns_survive_partial_removal_and_cancelled_join_in_one_scope() {
+    let broker = make_broker(
+        "reader",
+        Arc::new(InMemoryTablePort::new()),
+        Arc::new(MockClock::new(1700000000000)),
+        32,
+        65536,
+    );
+    let scope = PubSubScope::new("tenant", "one");
+    let other = PubSubScope::new("tenant", "two");
+    let a = broker.register_subscriber(scope.clone()).await.unwrap();
+    let b = broker.register_subscriber(scope.clone()).await.unwrap();
+    let c = broker.register_subscriber(other.clone()).await.unwrap();
+    let pattern = [Bytes::from_static(b"news.*")];
+    for id in [a.id(), b.id(), c.id()] {
+        broker.psubscribe(id, &pattern).await.unwrap();
+    }
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"news.a", b"1")
+            .await
+            .unwrap(),
+        2
+    );
+    broker.punsubscribe(a.id(), &pattern).await.unwrap();
+    // Poll once to reserve the name, then cancel before the fresh pass finishes.
+    {
+        let mut pending = Box::pin(broker.psubscribe(a.id(), &pattern));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("unexpected immediate activation {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(broker.subscription_count(a.id()).await, Some(1));
+    }
+    assert_eq!(broker.subscription_count(a.id()).await, Some(0));
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"news.a", b"2")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        (a.queued_frames(), b.queued_frames(), c.queued_frames()),
+        (1, 2, 0)
+    );
+    broker.punsubscribe(b.id(), &[]).await.unwrap();
+    assert_eq!(
+        publish_on_test_worker(&broker, &scope, b"news.a", b"3")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        publish_on_test_worker(&broker, &other, b"news.a", b"4")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(c.queued_frames(), 1);
+    broker.punsubscribe(c.id(), &[]).await.unwrap();
+    assert_eq!(broker.active_poller_count().await, 0);
+    broker.shutdown().await;
+}

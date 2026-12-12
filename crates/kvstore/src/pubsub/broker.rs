@@ -470,7 +470,6 @@ impl PubSubBroker {
         }
         st.exact_index.clear();
         st.pattern_index.clear();
-        st.scope_patterns.clear();
         st.exact_stripe_refs.clear();
         st.pattern_scope_refs.clear();
     }
