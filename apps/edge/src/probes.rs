@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use gateway_kit::http::ClusterTlsSlot;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -19,7 +20,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// Shared lock-free counters exposed on `/metrics` and readiness state for `/readyz`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EdgeMetrics {
     pub ready: AtomicBool,
     pub pending_tcp_listeners: AtomicUsize,
@@ -29,23 +30,16 @@ pub struct EdgeMetrics {
     pub upstream_errors_total: AtomicU64,
     pub tcp_connections_total: AtomicU64,
     pub tcp_rejected_total: AtomicU64,
-    pub cert_generation: AtomicU64,
+    upstream_tls: Option<ClusterTlsSlot>,
     pub upstream_mtls_handshakes_total: AtomicU64,
 }
 
 impl EdgeMetrics {
-    pub fn new(initial_ready: bool, cert_generation: u64) -> Arc<Self> {
+    pub fn new(initial_ready: bool, upstream_tls: Option<ClusterTlsSlot>) -> Arc<Self> {
         Arc::new(Self {
             ready: AtomicBool::new(initial_ready),
-            pending_tcp_listeners: AtomicUsize::new(0),
-            requests_total: AtomicU64::new(0),
-            denied_total: AtomicU64::new(0),
-            rate_limited_total: AtomicU64::new(0),
-            upstream_errors_total: AtomicU64::new(0),
-            tcp_connections_total: AtomicU64::new(0),
-            tcp_rejected_total: AtomicU64::new(0),
-            cert_generation: AtomicU64::new(cert_generation),
-            upstream_mtls_handshakes_total: AtomicU64::new(0),
+            upstream_tls,
+            ..Self::default()
         })
     }
 
@@ -99,10 +93,6 @@ impl EdgeMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn set_cert_generation(&self, gen_id: u64) {
-        self.cert_generation.store(gen_id, Ordering::Release);
-    }
-
     pub fn render_prometheus(&self) -> String {
         let ready = u64::from(self.is_ready());
         let reqs = self.requests_total.load(Ordering::Relaxed);
@@ -111,7 +101,10 @@ impl EdgeMetrics {
         let errs = self.upstream_errors_total.load(Ordering::Relaxed);
         let tcp_conns = self.tcp_connections_total.load(Ordering::Relaxed);
         let tcp_rej = self.tcp_rejected_total.load(Ordering::Relaxed);
-        let cert_gen = self.cert_generation.load(Ordering::Acquire);
+        let cert_gen = self
+            .upstream_tls
+            .as_ref()
+            .map_or(0, |slot| slot.load().generation);
         let mtls = self.upstream_mtls_handshakes_total.load(Ordering::Relaxed);
         format!(
             "# HELP gamja_edge_ready Whether gamja-edge is ready to serve traffic.\n\
@@ -179,8 +172,8 @@ pub async fn start_probe_server(
     let join = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                change = shutdown_rx.changed() => {
+                    if change.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -242,4 +235,41 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Full::new(Bytes::from_static(body.as_bytes())))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_releases_probe_listener_and_shutdown_joins() {
+        let metrics = EdgeMetrics::new(true, None);
+        let handle = start_probe_server(([127, 0, 0, 1], 0).into(), Arc::clone(&metrics))
+            .await
+            .expect("start");
+        let addr = handle.addr();
+        drop(handle);
+        let rebound = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => break listener,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    Err(e) => panic!("rebind: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("listener still bound after handle drop");
+        drop(rebound);
+        let handle = start_probe_server(addr, metrics).await.expect("restart");
+        tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+            .await
+            .expect("shutdown");
+        TcpListener::bind(addr)
+            .await
+            .expect("shutdown must release listener before returning");
+    }
 }

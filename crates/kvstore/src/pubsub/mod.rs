@@ -3,15 +3,19 @@
 //!
 //! ## Cross-pod stripe activation (#699, round 4)
 //!
-//! For a SUBSCRIBE or PSUBSCRIBE that activates a stripe, let `T0` be when the pod
+//! For each new SUBSCRIBE or PSUBSCRIBE registration, let `T0` be when the pod
 //! receives the command and `Tr` when it sends the confirmation.
 //!
 //! - Rows visible before `T0` are history and are never delivered. After `T0`,
-//!   one baseline pass reads the whole lookback window in ascending sort-key
+//!   one pass per required stripe reads the whole lookback window in ascending sort-key
 //!   order, with no upper sort-key bound, and remembers every returned row.
 //!   Each page starts strictly after the last returned sort key, so rows present
 //!   throughout the pass cannot be skipped. Older rows outside the lookback
 //!   window are not replayed.
+//! - On active stripes the shared poller continues dispatching to existing
+//!   listeners. Only a complete pass started after registration qualifies.
+//!   The broker routes new names together before replying. Duplicate names
+//!   retain their existing routes.
 //! - Rows becoming visible in `[T0, Tr]` race activation and are delivered at
 //!   most once: an observed row is suppressed, while an in-window row that
 //!   becomes visible behind an already scanned page may be delivered later.

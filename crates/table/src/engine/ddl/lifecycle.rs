@@ -1,0 +1,279 @@
+//! Durable drop visibility and publication ordering across engines sharing a Store.
+use super::*;
+use contracts::table::TABLE_KEY_PREFIX;
+use parking_lot::RwLock;
+use volume::Snapshot;
+
+pub(in crate::engine) fn dropping_key(id: TableId) -> Result<Vec<u8>> {
+    keys::global_meta_key(&[b"dropping/".as_slice(), &id.get().to_be_bytes()].concat())
+}
+
+pub(in crate::engine) fn check_visible(snap: &Snapshot, id: TableId) -> Result<()> {
+    let key = dropping_key(id)?;
+    if snap.may_contain_key(&key) && snap.get_with(&key, |_| Ok(()))?.is_some() {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+pub(in crate::engine) fn check_cached(snap: &Snapshot, id: TableId) -> Result<()> {
+    // A peer can finalize via the overlay without changing the local cache epoch.
+    snap.get_with(&keys::meta_key(id, b"schema")?, |_| Ok(()))?
+        .ok_or(Error::NotFound)
+}
+
+pub(super) struct DeleteTablePlan {
+    scope: DeleteScope,
+    marker: Vec<u8>,
+    incarnation: [u8; 8],
+    pub(super) local_schema_key: Vec<u8>,
+    global_id_key: Vec<u8>,
+    global_name_key: Vec<u8>,
+    global_generation_key: Vec<u8>,
+}
+
+impl DeleteTablePlan {
+    pub(super) fn new(
+        schema: &TableSchema,
+        local_schema_key: Vec<u8>,
+        scope: DeleteScope,
+    ) -> Result<Self> {
+        Ok(Self {
+            scope,
+            marker: dropping_key(schema.id)?,
+            incarnation: schema.incarnation.to_be_bytes(),
+            global_name_key: global_table_name_key(&schema.name)?,
+            global_id_key: global_table_id_key(schema.id)?,
+            global_generation_key: global_table_generation_key(schema.id)?,
+            local_schema_key,
+        })
+    }
+
+    pub(super) fn check_scope(&self, snap: &Snapshot, schema: &TableSchema) -> Result<()> {
+        if matches!(self.scope, DeleteScope::HiddenOnly)
+            && snap.get(&self.global_name_key)?.as_deref()
+                == Some(&schema.id.get().to_be_bytes()[..])
+        {
+            return Err(Error::Conflict(
+                format!(
+                    "cannot drop active generation table {} for '{}'",
+                    schema.id.get(),
+                    schema.name
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_catalog_delete(
+        &self,
+        tx: &mut write_tx::TableWriteTx,
+        table_id: TableId,
+    ) -> Result<()> {
+        // A damaged cursor must never hide an undeleted row or release intent.
+        let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+        if snap.get(&self.marker)?.is_some() {
+            let remaining = snap.scan_prefix(&keys::table_prefix(table_id)?, None, 2)?;
+            if remaining.entries.len() != 1 || remaining.entries[0].0 != self.local_schema_key {
+                return Err(Error::corruption("drop cursor skipped table keys"));
+            }
+            tx.delete(&self.marker)?;
+        }
+        tx.delete(&self.local_schema_key)?;
+        tx.delete(&self.global_id_key)?;
+        if tx.get(&self.global_generation_key)?.is_some() {
+            tx.delete(&self.global_generation_key)?;
+        }
+        if tx.get(&self.global_name_key)?.as_deref() == Some(&table_id.get().to_be_bytes()[..]) {
+            tx.delete(&self.global_name_key)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark(&self, tx: &mut write_tx::TableWriteTx, cursor: &[u8]) -> Result<()> {
+        tx.put(
+            &self.marker,
+            &[self.incarnation.as_slice(), cursor].concat(),
+        )
+    }
+
+    pub(super) fn resume(&self, snap: &Snapshot, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(raw) = snap.get(&self.marker)? else {
+            let current = snap
+                .get_with(&self.local_schema_key, decode_table_schema)?
+                .ok_or(Error::NotFound)?;
+            if current.incarnation.to_be_bytes() != self.incarnation {
+                return Err(Error::Conflict("table replaced before drop".into()));
+            }
+            self.check_scope(snap, &current)?;
+            return Ok(None);
+        };
+        let cursor = raw
+            .strip_prefix(self.incarnation.as_slice())
+            .ok_or_else(|| Error::corruption("drop incarnation mismatch"))?;
+        if !cursor.is_empty() && !cursor.starts_with(prefix) {
+            return Err(Error::corruption("drop cursor outside table"));
+        }
+        Ok(Some(cursor.to_vec()))
+    }
+}
+
+// Independent TableEngine handles can share one primary Store but have distinct
+// combiners. Take this barrier last, only through publication. Ordinary commits
+// run concurrently. Writer fencing across primary changes belongs to the port.
+static PUBLICATION: [RwLock<()>; 256] = [const { RwLock::new(()) }; 256];
+
+fn parse_checkpoint(saved: &[u8]) -> Result<(&[u8; 8], &[u8; 32], &[u8])> {
+    let (count, rest) = saved
+        .split_first_chunk::<8>()
+        .ok_or_else(|| Error::corruption("short drop cursor"))?;
+    let (digest, key) = rest
+        .split_first_chunk::<32>()
+        .ok_or_else(|| Error::corruption("short drop digest"))?;
+    Ok((count, digest, key))
+}
+
+impl TableEngine {
+    pub(super) fn replay_drop(
+        &self,
+        ctx: &WriteContext,
+        prefix: &[u8],
+        progress: &[u8],
+        releases: &[u8],
+    ) -> Result<()> {
+        // A progress record disarms *all* staged intents until the source delete.
+        let snap = self.store.snapshot()?;
+        if let Some(saved) = snap.get(progress)? {
+            let (count, digest, key) = parse_checkpoint(&saved)?;
+            let raw = snap
+                .get(key)?
+                .ok_or_else(|| Error::corruption("missing drop source"))?;
+            if !key.starts_with(prefix) || drop_digest(count, key, &raw).as_bytes() != digest {
+                return Err(Error::corruption("drop source changed"));
+            }
+            drop(snap);
+            self.drop_manifest(
+                ctx,
+                key,
+                &raw,
+                progress,
+                releases,
+                u64::from_be_bytes(*count),
+            )?;
+        } else {
+            drop(snap);
+        }
+        self.drain_drop_releases(ctx, releases)
+    }
+
+    pub(in crate::engine) fn publication_barrier(&self) -> &'static RwLock<()> {
+        &PUBLICATION[usize::from(self.store.id()[0])]
+    }
+
+    pub(in crate::engine) fn validate_and_release_snapshot(
+        &self,
+        ctx: &WriteContext,
+        tx: &mut write_tx::TableWriteTx,
+    ) -> Result<()> {
+        let before = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+        if ctx.kind == WriteOpKind::DeleteTable {
+            let now = self.store.snapshot()?;
+            let marker = dropping_key(ctx.table_id)?;
+            unchanged(before, &now, &marker)?;
+            let key = keys::meta_key(ctx.table_id, b"schema")?;
+            unchanged(before, &now, &key)?;
+            let finalizing = tx.staged_table_ops().any(|(k, put)| !put && k == key);
+            let unfenced = before.get(&marker)?.is_none();
+            if !unfenced {
+                // Compare both halves of the manifest transition. A peer can
+                // finish the entire manifest between snapshots, returning the
+                // checkpoint to absent while leaving the fence unchanged.
+                let progress = keys::meta_key(ctx.table_id, b"drop_progress")?;
+                unchanged(before, &now, &progress)?;
+                for (source, put) in tx.staged_table_ops() {
+                    if !put && ColdManifestKind::from_key(source).is_some() {
+                        unchanged(before, &now, source)?;
+                    }
+                    if put && source == progress {
+                        let saved = tx
+                            .get(&progress)?
+                            .ok_or_else(|| Error::corruption("missing staged checkpoint"))?;
+                        let (_, _, key) = parse_checkpoint(&saved)?;
+                        unchanged(before, &now, key)?;
+                    }
+                }
+            }
+            if finalizing && unfenced {
+                // A different handle could have inserted a row or spilled an
+                // inline value since planning. Compare the entire bounded page
+                // under the exclusive publication barrier before deleting it.
+                let prefix = keys::table_prefix(ctx.table_id)?;
+                let limit = tx.staged_len().min(volume::tree::MAX_SCAN);
+                let current = now.scan_prefix(&prefix, None, limit)?;
+                if current.next_cursor.is_some()
+                    || current.entries != before.scan_prefix(&prefix, None, limit)?.entries
+                {
+                    return Err(Error::Conflict("table changed during inline drop".into()));
+                }
+            }
+            if finalizing || unfenced {
+                let schema = before
+                    .get_with(&key, decode_table_schema)?
+                    .ok_or(Error::NotFound)?;
+                unchanged(before, &now, &global_table_name_key(&schema.name)?)?;
+            }
+            tx.drop_snapshot();
+            return Ok(());
+        }
+        // Overlay commits can change schemas without advancing the tree generation.
+        // Keep only fixed-size fingerprints so publication needs one read permit
+        // even when every other permit is occupied by concurrent callers.
+        let capture = |id| -> Result<_> {
+            let key = keys::meta_key(id, b"schema")?;
+            let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
+            Ok((id, key, digest))
+        };
+        let primary = (ctx.table_id.get() != 0)
+            .then(|| capture(ctx.table_id))
+            .transpose()?;
+        let mut secondary = Vec::new();
+        // Include secondary tables in multi-table batches, skipping global metadata.
+        let mut last = ctx.table_id;
+        for (key, _) in tx.staged_table_ops() {
+            if let Some((bytes, _)) = key[TABLE_KEY_PREFIX.len()..].split_first_chunk::<8>() {
+                let id = TableId(u64::from_be_bytes(*bytes));
+                if id.get() != 0 && id != last && id != ctx.table_id {
+                    secondary.push(capture(id)?);
+                    last = id;
+                }
+            }
+        }
+        tx.drop_snapshot();
+        let now = self.store.snapshot()?;
+        for (id, key, expected) in primary.into_iter().chain(secondary) {
+            check_visible(&now, id)?;
+            if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
+                return Err(Error::Conflict(
+                    "table lifecycle changed before commit".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unchanged(before: &Snapshot, now: &Snapshot, key: &[u8]) -> Result<()> {
+    let same = before.get_with(key, |old| {
+        Ok(now.get_with(key, |new| Ok(old == new))? == Some(true))
+    })?;
+    if match same {
+        Some(equal) => equal,
+        None => now.get_with(key, |_| Ok(()))?.is_none(),
+    } {
+        return Ok(());
+    }
+    Err(Error::Conflict(
+        "table lifecycle changed before commit".into(),
+    ))
+}

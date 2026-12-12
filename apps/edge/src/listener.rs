@@ -226,7 +226,7 @@ mod tests {
     async fn readiness_tracks_bound_service_lifecycle_and_respects_pre_shutdown() {
         let listener = bind_serving_listener("127.0.0.1:0".parse().expect("addr")).expect("bind");
         let addr = listener.local_addr().expect("local addr");
-        let metrics = EdgeMetrics::new(false, 0);
+        let metrics = EdgeMetrics::new(false, None);
         let (tx, rx) = watch::channel(true);
 
         let mut svc = BoundProxyService::new(

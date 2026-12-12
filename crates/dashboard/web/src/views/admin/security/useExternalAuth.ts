@@ -15,6 +15,7 @@ import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { ApiError } from '@/lib/api';
 
 const INITIAL_AUTH_STATE: NormalizedExternalAuthState = {
+  revision: null,
   oidc: {
     enabled: false,
     preset: 'custom',
@@ -41,6 +42,7 @@ const INITIAL_AUTH_STATE: NormalizedExternalAuthState = {
 
 export function useExternalAuth(csrfToken: string) {
   const { toast } = useToast();
+  const [loadError, setLoadError] = React.useState<Error | null>(null);
   const [authState, setAuthState] = React.useState<NormalizedExternalAuthState>(INITIAL_AUTH_STATE);
   const [oidcSecretInput, setOidcSecretInput] = React.useState('');
   const [discoveryResult, setDiscoveryResult] = React.useState<OidcDiscoveryTestResp | null>(null);
@@ -55,13 +57,19 @@ export function useExternalAuth(csrfToken: string) {
 
   React.useEffect(() => {
     let active = true;
-    void loadExternalAuthState().then(({ state }) => {
+    setAuthState(INITIAL_AUTH_STATE);
+    setLoadError(null);
+    setRotatedToken(null);
+    setOidcSecretInput('');
+    void loadExternalAuthState().then((state) => {
       if (active) setAuthState(state);
+    }).catch((error: unknown) => {
+      if (active) setLoadError(error instanceof Error ? error : new Error(String(error)));
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [csrfToken]);
 
   function handleCopy(key: string, value: string) {
     return copy(value, { key });
@@ -95,6 +103,7 @@ export function useExternalAuth(csrfToken: string) {
   }
 
   async function handleSaveSection(section: 'oidc' | 'saml' | 'scim'): Promise<boolean> {
+    if (loadError || rotateBusy || authState.revision === null) return false;
     setSavingSection(section);
     try {
       const updated = await saveExternalAuthState(
@@ -125,10 +134,12 @@ export function useExternalAuth(csrfToken: string) {
     try {
       const resp = await rotateScimToken(csrfToken);
       setRotatedToken(resp.token);
-      setAuthState((prev) => ({
-        ...prev,
-        scim: { ...prev.scim, token_masked: resp.token_masked },
-      }));
+      setAuthState(prev => ({ ...prev, scim: { ...prev.scim, token_masked: resp.token_masked } }));
+      try {
+        setAuthState(await loadExternalAuthState());
+      } catch (error) {
+        setLoadError(error instanceof Error ? error : new Error(String(error)));
+      }
       toast(t('security.toast_rotated'), 'success');
     } catch (err) {
       toast(
@@ -143,6 +154,7 @@ export function useExternalAuth(csrfToken: string) {
   }
 
   return {
+    loadError,
     authState,
     setAuthState,
     oidcSecretInput,

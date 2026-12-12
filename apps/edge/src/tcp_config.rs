@@ -45,6 +45,38 @@ impl TcpProtocol {
     }
 }
 
+/// Canonical SNI keys are sealed at construction for both TOML and Rust callers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "BTreeMap<String, UpstreamTarget>")]
+pub struct SniRoutes(BTreeMap<String, UpstreamTarget>);
+
+impl TryFrom<BTreeMap<String, UpstreamTarget>> for SniRoutes {
+    type Error = Error;
+
+    fn try_from(routes: BTreeMap<String, UpstreamTarget>) -> Result<Self> {
+        let mut index = BTreeMap::new();
+        for (mut name, target) in routes {
+            if name.is_empty() || name.chars().any(char::is_whitespace) {
+                return Err(Error::InvalidArgument(
+                    format!("sni_routes contains invalid SNI key `{name}`").into(),
+                ));
+            }
+            name.make_ascii_lowercase();
+            match index.entry(name) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(target);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    return Err(Error::InvalidArgument(
+                        format!("duplicate SNI route `{}`", entry.key()).into(),
+                    ));
+                }
+            }
+        }
+        Ok(Self(index))
+    }
+}
+
 /// Configuration for a single TCP TLS front-door listener (`:5432` or `:6379`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +88,7 @@ pub struct TcpListenerConfig {
     /// When empty, single-cluster mode routes all valid TLS handshakes to `default_upstream`.
     /// When non-empty, strict multi-tenant mode rejects missing or unknown SNI fail-closed.
     #[serde(default)]
-    pub sni_routes: BTreeMap<String, UpstreamTarget>,
+    pub sni_routes: SniRoutes,
 }
 
 impl TcpListenerConfig {
@@ -64,7 +96,7 @@ impl TcpListenerConfig {
         Self {
             bind,
             default_upstream,
-            sni_routes: BTreeMap::new(),
+            sni_routes: SniRoutes::default(),
         }
     }
 
@@ -73,20 +105,14 @@ impl TcpListenerConfig {
     /// Returns `None` (fail-closed) when strict multi-tenant `sni_routes` is configured and
     /// the client provided no SNI or an unrecognized SNI.
     pub fn resolve_upstream(&self, sni: Option<&str>) -> Option<&UpstreamTarget> {
-        if self.sni_routes.is_empty() {
+        if self.sni_routes.0.is_empty() {
             return Some(&self.default_upstream);
         }
         let requested = sni?.trim().to_ascii_lowercase();
         if requested.is_empty() {
             return None;
         }
-        if let Some(target) = self.sni_routes.get(&requested) {
-            return Some(target);
-        }
-        self.sni_routes
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&requested))
-            .map(|(_, v)| v)
+        self.sni_routes.0.get(&requested)
     }
 }
 
@@ -137,9 +163,7 @@ impl TcpFrontdoorConfig {
     pub fn configured_sni_hosts(&self) -> Vec<String> {
         let mut hosts = Vec::new();
         for listener in [&self.pgwire, &self.kvstore].into_iter().flatten() {
-            for sni in listener.sni_routes.keys() {
-                hosts.push(sni.trim().to_ascii_lowercase());
-            }
+            hosts.extend(listener.sni_routes.0.keys().cloned());
         }
         hosts
     }
@@ -334,13 +358,7 @@ fn validate_listener(
         check_distinct_port(metrics, Some(cfg.bind), label)?;
     }
     validate_tcp_target(&format!("{label}.default_upstream"), &cfg.default_upstream)?;
-    for (sni, target) in &cfg.sni_routes {
-        let trimmed = sni.trim();
-        if trimmed.is_empty() || trimmed != sni || trimmed.chars().any(char::is_whitespace) {
-            return Err(Error::InvalidArgument(
-                format!("{label}.sni_routes contains invalid SNI key `{sni}`").into(),
-            ));
-        }
+    for (sni, target) in &cfg.sni_routes.0 {
         validate_tcp_target(&format!("{label}.sni_routes[{sni}]"), target)?;
     }
     Ok(())

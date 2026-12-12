@@ -486,6 +486,11 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.getAdminExternalAuth).mockResolvedValue({
+      revision: 18,
+      workload_oidc_issuers: [{
+        name: 'alpine-tenant', issuer_url: 'https://alpine.example.test', enabled: true,
+        audiences: ['alpine-workload'], allowed_algorithms: ['RS256'],
+      }],
       oidc: {
         enabled: true,
         preset: 'okta',
@@ -527,20 +532,9 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       head_hash: 'deadbeef',
       entries: [],
     });
-    vi.mocked(api.saveAdminExternalAuth).mockImplementation(async (req) => ({
-      oidc: { ...req.oidc, client_secret_masked: 'secr****9999' },
-      saml: {
-        enabled: req.saml.enabled,
-        idp_metadata_url: req.saml.idp_metadata_url ?? null,
-        idp_metadata_xml: req.saml.idp_metadata_xml ?? null,
-        sp_entity_id: req.saml.sp_entity_id ?? null,
-        acs_url: 'https://console.example.com/auth/saml/acs',
-      },
-      scim: {
-        enabled: req.scim.enabled,
-        token_masked: 'scim_****abcd',
-        scim_endpoint: 'https://console.example.com/scim/v2',
-      },
+    vi.mocked(api.saveAdminExternalAuth).mockImplementation(async () => ({
+      ...await api.getAdminExternalAuth(),
+      revision: 19,
       updated_at_ms: 1_700_000_005_000,
     }));
     vi.mocked(api.testAdminOidcDiscovery).mockResolvedValue({
@@ -554,8 +548,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     });
   });
 
-  it('saves PUT /console/api/admin/auth/config, tests OIDC discovery, and rotates SCIM token', async () => {
-    const user = userEvent.setup();
+  function renderSecurityView() {
     render(
       <TooltipProvider>
         <NotificationProvider>
@@ -572,6 +565,21 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
         </NotificationProvider>
       </TooltipProvider>,
     );
+  }
+
+  it('withholds editing when the issuer projection is missing', async () => {
+    const incomplete = await api.getAdminExternalAuth();
+    Reflect.deleteProperty(incomplete, 'workload_oidc_issuers');
+    vi.mocked(api.getAdminExternalAuth).mockResolvedValueOnce(incomplete);
+    renderSecurityView();
+    expect(await screen.findByText('Incomplete external authentication configuration')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit OIDC identity provider' })).not.toBeInTheDocument();
+    expect(api.saveAdminExternalAuth).not.toHaveBeenCalled();
+  });
+
+  it('saves PUT /console/api/admin/auth/config, tests OIDC discovery, and rotates SCIM token', async () => {
+    const user = userEvent.setup();
+    renderSecurityView();
 
     // Providers render as summary rows; each edits in its own sheet.
     expect(await screen.findByText('https://idp.example.com/oauth2/default')).toBeInTheDocument();
@@ -592,13 +600,22 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() =>
       expect(api.saveAdminExternalAuth).toHaveBeenCalledWith(
-        expect.objectContaining({
-          oidc: expect.objectContaining({
-            enabled: true,
-            preset: 'okta',
-            issuer_url: 'https://idp.example.com/oauth2/default',
-          }),
-        }),
+        {
+          settings: {
+            expected_revision: 18,
+            change: {
+              oidc: {
+                enabled: true,
+                preset: 'okta',
+                issuer_url: 'https://idp.example.com/oauth2/default',
+                client_id: 'gamja-console',
+                client_secret: null,
+                admin_claim: 'groups',
+                admin_value: 'gamja-admins',
+              },
+            },
+          },
+        },
         'csrf-admin',
       ),
     );
@@ -608,9 +625,11 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
 
     // Rotate SCIM token
     await user.click(screen.getByRole('button', { name: 'Edit SCIM 2.0 provisioning' }));
+    vi.mocked(api.getAdminExternalAuth).mockRejectedValueOnce(new Error('Refresh unavailable'));
     await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
     await waitFor(() => expect(api.rotateAdminScimToken).toHaveBeenCalledWith('csrf-admin'));
     expect(await screen.findByText('scim_new_one_time_secret_token')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
   });
 
   it('renders BLAKE3 Audit tab cleanly when audit entries omit outcome, detail, and entry_hash', async () => {

@@ -7,7 +7,7 @@ use contracts::{
     ops::{
         ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthRuntimeConfig,
         OidcExternalAuthConfig, OidcExternalAuthUpsertReq, SamlExternalAuthConfig,
-        ScimExternalAuthConfig, WorkloadOidcIssuerConfig,
+        ScimExternalAuthConfig,
     },
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
@@ -137,11 +137,9 @@ impl fmt::Debug for StoredScimAuthConfig {
 /// Durable External Auth configuration (`OPS_STATE` table); secrets never appear in `Debug` or API getters.
 ///
 /// Composes canonical [`contracts::ops`] types (`OidcExternalAuthUpsertReq`, which redacts
-/// `client_secret` in `Debug` and zeroizes it on `Drop`, plus `SamlExternalAuthConfig` and
-/// `WorkloadOidcIssuerConfig`) alongside controller-private `StoredScimAuthConfig` holding
+/// `client_secret` in `Debug` and zeroizes it on `Drop`, plus `SamlExternalAuthConfig`) alongside controller-private `StoredScimAuthConfig` holding
 /// the BLAKE3 hash of the SCIM bearer token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StoredExternalAuthConfig {
     #[serde(default)]
     pub oidc: OidcExternalAuthUpsertReq,
@@ -150,103 +148,50 @@ pub struct StoredExternalAuthConfig {
     #[serde(default)]
     pub scim: StoredScimAuthConfig,
     #[serde(default)]
-    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
+    pub revision: u64,
     #[serde(default)]
     pub updated_at_ms: u64,
 }
 
 impl StoredExternalAuthConfig {
-    pub fn from_upsert(req: &ControllerExternalAuthUpsertReq, prev: &Self, now_ms: u64) -> Self {
-        let bootstrap = req.bootstrap_secrets.as_ref();
-        let secret = match &req.oidc.client_secret {
-            Some(s) if !s.expose_secret().is_empty() => Some(s.clone()),
-            _ => prev
-                .oidc
-                .client_secret
-                .as_ref()
-                .filter(|s| !s.expose_secret().is_empty())
-                .cloned()
-                .or_else(|| {
-                    bootstrap
-                        .and_then(|b| b.oidc_client_secret.as_ref())
-                        .filter(|s| !s.expose_secret().is_empty())
-                        .cloned()
-                }),
-        };
-        let has_stored_scim_token = prev.scim.token_hash.is_some()
-            || prev
-                .scim
-                .static_bearer_token
-                .as_ref()
-                .is_some_and(|s| !s.expose_secret().is_empty());
-        let (scim_token_hash, scim_token_masked, scim_static_bearer_token) =
-            if has_stored_scim_token {
-                (
-                    prev.scim.token_hash.clone(),
-                    prev.scim.token_masked.clone(),
-                    prev.scim.static_bearer_token.clone(),
-                )
-            } else if let Some(tok) = bootstrap
-                .and_then(|b| b.scim_static_bearer_token.as_ref())
-                .filter(|s| !s.expose_secret().is_empty())
-            {
-                let raw = tok.expose_secret();
-                (
-                    Some(blake3::hash(raw.as_bytes()).to_hex().to_string()),
-                    Some(mask_secret(raw)),
-                    Some(tok.clone()),
-                )
-            } else {
-                (None, None, None)
-            };
-        Self {
-            oidc: OidcExternalAuthUpsertReq {
-                enabled: req.oidc.enabled,
-                preset: req.oidc.preset,
-                issuer_url: req.oidc.issuer_url.trim().to_owned(),
-                client_id: req.oidc.client_id.trim().to_owned(),
-                client_secret: secret,
-                admin_claim: req.oidc.admin_claim.trim().to_owned(),
-                admin_value: req.oidc.admin_value.trim().to_owned(),
-            },
-            saml: SamlExternalAuthConfig {
-                enabled: req.saml.enabled,
-                idp_metadata_url: req
-                    .saml
-                    .idp_metadata_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                idp_metadata_xml: req
-                    .saml
-                    .idp_metadata_xml
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                sp_entity_id: req
-                    .saml
-                    .sp_entity_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                acs_url: None,
-            },
-            scim: StoredScimAuthConfig {
-                enabled: req.scim.enabled,
-                token_hash: scim_token_hash,
-                token_masked: scim_token_masked,
-                static_bearer_token: scim_static_bearer_token,
-            },
-            workload_oidc_issuers: req
-                .workload_oidc_issuers
-                .iter()
-                .map(WorkloadOidcIssuerConfig::normalized)
-                .collect(),
-            updated_at_ms: now_ms,
+    pub fn merge(self, mut req: ControllerExternalAuthUpsertReq, now_ms: u64) -> Result<Self> {
+        let current = self.to_runtime_config();
+        if self.scim.token_hash.is_some() && current.scim_static_bearer_token.is_none() {
+            // A hash-only credential is still provisioned.
+            if let Some(b) = &mut req.bootstrap_secrets {
+                b.scim_static_bearer_token = None;
+            }
         }
+        let current = req.merge(current, now_ms)?;
+        let cfg = current.config;
+        let o = cfg.oidc;
+        let token_hash = self.scim.token_hash.or_else(|| {
+            current.scim_static_bearer_token.as_ref().map(|s| {
+                blake3::hash(s.expose_secret().as_bytes())
+                    .to_hex()
+                    .to_string()
+            })
+        });
+        Ok(Self {
+            oidc: OidcExternalAuthUpsertReq {
+                enabled: o.enabled,
+                preset: o.preset,
+                issuer_url: o.issuer_url,
+                client_id: o.client_id,
+                admin_claim: o.admin_claim,
+                admin_value: o.admin_value,
+                client_secret: current.oidc_client_secret,
+            },
+            saml: cfg.saml,
+            scim: StoredScimAuthConfig {
+                enabled: cfg.scim.enabled,
+                token_hash,
+                token_masked: cfg.scim.token_masked,
+                static_bearer_token: current.scim_static_bearer_token,
+            },
+            revision: cfg.revision,
+            updated_at_ms: cfg.updated_at_ms,
+        })
     }
 
     pub fn to_masked_config(&self) -> ExternalAuthConfig {
@@ -270,7 +215,8 @@ impl StoredExternalAuthConfig {
                 token_masked: self.scim.token_masked.clone(),
                 scim_endpoint: None,
             },
-            workload_oidc_issuers: self.workload_oidc_issuers.clone(),
+            workload_oidc_issuers: Vec::new(),
+            revision: self.revision,
             updated_at_ms: self.updated_at_ms,
         }
     }

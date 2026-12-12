@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_types)]
 use super::{
     COMMAND_MUTATION_TAG, ControllerCommand as Cmd, ControllerStore, MAX_CATCHUP_LOG_BYTES,
-    commands::{RaftMeta, RotateScimTokenCmd, StoredExternalAuthConfig},
+    commands::{RaftMeta, RotateScimTokenCmd},
     open_or_create_store,
     snapshot::{
         CatalogSnapshotDelta, ControllerReadSnapshot, OpsSnapshotDelta, SecuritySnapshotDelta,
@@ -472,19 +472,24 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     let dir = tempdir().unwrap();
     let (gid, rid) = (ReplicaGroupId([2; 16]), ReplicaId([2; 16]));
     let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
-    let mut req: contracts::ops::ControllerExternalAuthUpsertReq = de(
-        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","admin_claim":"groups","admin_value":"cluster-admins"},"saml":{"enabled":true,"idp_metadata_url":null,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true},"workload_oidc_issuers":[{"name":"k8s-sa","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"allowed_algorithms":["RS256","EdDSA"],"jwks_uri_override":"   ","enabled":true}],"bootstrap_secrets":{"oidc_client_secret":"super-secret-oidc-key-9999","scim_static_bearer_token":"scim_static_initial_token_7777"}}"#,
+    use contracts::ops::{ControllerExternalAuthUpsertReq, ExternalAuthSection};
+    let mut req: ControllerExternalAuthUpsertReq = de(
+        r#"{"expected_revision":0,"change":{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","admin_claim":"groups","admin_value":"cluster-admins"}},"bootstrap_secrets":{"oidc_client_secret":"super-secret-oidc-key-9999","scim_static_bearer_token":"scim_static_initial_token_7777"}}"#,
+    );
+    let update = |r: ControllerExternalAuthUpsertReq| Cmd::UpsertExternalAuth {
+        config: Box::new(r),
+        audit: Box::new(de(AUD)),
+    };
+    apply(&store, &update(req.clone()));
+    apply_conflict_j(
+        &store,
+        &serde_json::to_string(&update(req.clone())).unwrap(),
     );
     apply(
         &store,
-        &Cmd::UpsertExternalAuth {
-            config: Box::new(StoredExternalAuthConfig::from_upsert(
-                &req,
-                &store.external_auth_internal(),
-                1_700_000_001_000,
-            )),
-            audit: Box::new(de(AUD)),
-        },
+        &update(de(
+            r#"{"expected_revision":1,"change":{"scim":{"enabled":true}}}"#,
+        )),
     );
     let v1 = store.external_auth_config();
     let v1_runtime = store.external_auth_runtime_config();
@@ -498,7 +503,8 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
                 .as_ref()
                 .map(|s| s.expose_secret())
                 == Some("scim_static_initial_token_7777")
-            && v1.workload_oidc_issuers[0].jwks_uri_override.is_none()
+            && v1.revision == 2
+            && v1.workload_oidc_issuers.is_empty()
             && !format!("{:?}", store.external_auth_internal())
                 .contains("super-secret-oidc-key-9999")
             && !format!("{:?}", store.external_auth_internal())
@@ -507,21 +513,14 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
 
     // Explicit OIDC replacement + SCIM rotation update Controller-owned credentials.
     let mut replace_oidc = req.clone();
-    replace_oidc.oidc.client_secret =
-        Some(contracts::SecretString::new("rotated-oidc-secret-8888"));
+    replace_oidc.expected_revision = 2;
+    let ExternalAuthSection::Oidc(ref mut o) = replace_oidc.change else {
+        unreachable!()
+    };
+    o.client_secret = Some(contracts::SecretString::new("rotated-oidc-secret-8888"));
     replace_oidc.bootstrap_secrets = None;
-    apply(
-        &store,
-        &Cmd::UpsertExternalAuth {
-            config: Box::new(StoredExternalAuthConfig::from_upsert(
-                &replace_oidc,
-                &store.external_auth_internal(),
-                1_700_000_001_500,
-            )),
-            audit: Box::new(de(AUD)),
-        },
-    );
-
+    apply(&store, &update(replace_oidc));
+    assert_eq!(store.external_auth_config().revision, 3);
     let hash = "ab".repeat(32);
     let scim_raw = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     apply(
@@ -535,19 +534,20 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
         })),
     );
     // Blank save carrying STALE bootstrap_secrets must preserve Controller's rotated credentials.
-    req.oidc.client_secret = None;
-    req.oidc.admin_value = "platform-admins".into();
-    apply(
+    req.expected_revision = 3;
+    let ExternalAuthSection::Oidc(ref mut o) = req.change else {
+        unreachable!()
+    };
+    o.admin_value = "platform-admins".into();
+    let rotated = store.external_auth_runtime_config();
+    apply_conflict_j(
         &store,
-        &Cmd::UpsertExternalAuth {
-            config: Box::new(StoredExternalAuthConfig::from_upsert(
-                &req,
-                &store.external_auth_internal(),
-                1_700_000_003_000,
-            )),
-            audit: Box::new(de(AUD)),
-        },
+        &serde_json::to_string(&update(req.clone())).unwrap(),
     );
+    assert_eq!(store.external_auth_runtime_config(), rotated);
+    req.expected_revision = rotated.config.revision;
+    apply(&store, &update(req));
+    assert_eq!(store.external_auth_config().revision, 5);
     let v3 = store.external_auth_config();
     assert!(
         v3.oidc.client_secret_masked.as_deref() == Some("****8888")
@@ -1000,7 +1000,7 @@ fn request_id_dedup_prevents_double_apply_enforces_bounded_eviction_and_dedups_j
 }
 
 mod log_matching {
-    use super::{Cmd, ControllerStore};
+    use super::{AUD, Cmd, ControllerStore, Error, de};
     use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicateReply};
     use tempfile::{TempDir, tempdir};
 
@@ -1019,6 +1019,36 @@ mod log_matching {
             matches!(reply, ReplicateReply::Accepted { .. }),
             "expected Accepted, got {reply:?}"
         );
+    }
+
+    #[test]
+    fn external_auth_revision_survives_leader_change() {
+        let (_da, a) = replica(1);
+        let (_df, f) = replica(2);
+        a.persist_term_and_vote(1, Some(ReplicaId([1; 16])))
+            .unwrap();
+        let update = Cmd::UpsertExternalAuth {
+            config: Box::new(de(
+                r#"{"expected_revision":0,"change":{"scim":{"enabled":true}}}"#,
+            )),
+            audit: Box::new(de(AUD)),
+        };
+        let mut batch = a.stage_leader_batch(T1, &update).unwrap();
+        a.apply_committed_up_to(1).unwrap();
+        batch.leader_commit = 1;
+        accepted(f.handle_replicate_batch(&batch).unwrap());
+        f.persist_term_and_vote(2, Some(ReplicaId([2; 16])))
+            .unwrap();
+        let stale = f.stage_leader_batch(T2, &update).unwrap();
+        let outcome = f
+            .apply_committed_up_to(stale.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        assert!(matches!(outcome.into_result(), Err(Error::Conflict(_))));
+        assert_eq!(f.external_auth_config(), a.external_auth_config());
+        assert_eq!(f.external_auth_config().revision, 1);
     }
 
     /// B1: a follower holding an uncommitted entry from a deposed term must not commit it when

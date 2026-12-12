@@ -1445,6 +1445,7 @@
     "has_more": false
   },
   "external_auth_config": {
+    "revision": 7,
     "oidc": {
       "enabled": true,
       "preset": "okta",

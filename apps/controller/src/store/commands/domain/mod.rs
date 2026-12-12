@@ -8,7 +8,6 @@ pub use metadata::{CommandAuditMode, CommandMetadata};
 use super::types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
     RecordPromotionAuditCmd, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd,
-    StoredExternalAuthConfig,
 };
 use crate::{
     audit::AuditInput,
@@ -366,7 +365,7 @@ pub enum ControllerCommand {
     },
     /// Persist or update live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) settings (`OPS_STATE`).
     UpsertExternalAuth {
-        config: Box<StoredExternalAuthConfig>,
+        config: Box<contracts::ops::ControllerExternalAuthUpsertReq>,
         audit: Box<AuditInput>,
     },
     /// Persist rotated hashed SCIM 2.0 bearer token (`OPS_STATE`) with masked preview and audit trail.

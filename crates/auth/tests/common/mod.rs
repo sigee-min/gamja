@@ -489,6 +489,16 @@ pub fn iso_offset(off: i64) -> String {
     )
 }
 
+pub fn decode_redirect_request(value: &str) -> String {
+    use std::io::Read;
+    let bytes = STANDARD.decode(value).unwrap();
+    let mut xml = String::new();
+    flate2::read::DeflateDecoder::new(bytes.as_slice())
+        .read_to_string(&mut xml)
+        .unwrap();
+    xml
+}
+
 pub struct TestSaml {
     pub keypair: EcdsaKeyPair,
     pub cert_pem: String,
@@ -654,7 +664,7 @@ impl TestSaml {
             .query_pairs()
             .find(|(k, _)| k == "SAMLRequest")
             .map(|(_, v)| {
-                let xml = String::from_utf8(STANDARD.decode(v.as_bytes()).unwrap()).unwrap();
+                let xml = decode_redirect_request(&v);
                 let p = xml.find("ID=\"").unwrap() + 4;
                 xml[p..p + xml[p..].find('"').unwrap()].to_owned()
             })

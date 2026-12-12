@@ -46,12 +46,22 @@ impl IdpDirectoryStore {
     }
 
     pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
-        let rows: Vec<IdpUserRow> = self.list_kind(KIND_USER, max_items, |r| r)?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| r.tenant == SCIM_TENANT)
-            .map(IdpUserRow::into_scim)
-            .collect())
+        let mut users = Vec::new();
+        self.visit_users(max_items, |page| users.extend(page))?;
+        Ok(users)
+    }
+
+    pub(in crate::scim) fn visit_users(
+        &self,
+        limit: usize,
+        visit: impl FnMut(Vec<ScimUserRecord>),
+    ) -> Result<()> {
+        self.visit_kind(
+            KIND_USER,
+            limit,
+            |r: IdpUserRow| (r.tenant == SCIM_TENANT).then(|| r.into_scim()),
+            visit,
+        )
     }
 
     /// Strongly consistent (`consistent_read: true`) authoritative user status lookup.

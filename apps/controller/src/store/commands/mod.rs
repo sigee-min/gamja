@@ -191,7 +191,7 @@ mod tests {
             format!(
                 r#"{{"cmd":"update_feature_gate","gate":{{"min_node_version":"1.0.0","supported_features":[],"active_features":[]}},"audit":{audit}}}"#
             ),
-            format!(r#"{{"cmd":"upsert_external_auth","config":{{}},"audit":{audit}}}"#),
+            format!(r#"{{"cmd":"upsert_external_auth","config":{{"expected_revision":0,"change":{{"scim":{{"enabled":true}}}}}},"audit":{audit}}}"#),
             format!(
                 r#"{{"cmd":"rotate_scim_token","token_hash":"h","token_masked":"m","updated_at_ms":1,"audit":{audit}}}"#
             ),
@@ -382,7 +382,7 @@ mod tests {
         );
 
         let auth_cmd: ControllerCommand = serde_json::from_str(&format!(
-            r#"{{"cmd":"upsert_external_auth","config":{{"oidc":{{"enabled":true,"issuer_url":"https://idp.example.com","client_id":"cid","client_secret":"oidc_super_secret_9876"}}}},"audit":{audit_json}}}"#
+            r#"{{"cmd":"upsert_external_auth","config":{{"expected_revision":0,"change":{{"oidc":{{"enabled":true,"issuer_url":"https://idp.example.com","client_id":"cid","client_secret":"oidc_super_secret_9876"}}}}}},"audit":{audit_json}}}"#
         ))
         .unwrap();
         assert!(!format!("{auth_cmd:?}").contains("oidc_super_secret_9876"));

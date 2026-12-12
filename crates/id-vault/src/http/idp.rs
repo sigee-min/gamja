@@ -60,13 +60,19 @@ pub async fn handle_idp_route(
             {
                 return Some(json_error_response(&e));
             }
-            Some(match parse_json(body) {
-                Ok(v) => match handle_upsert_tenant(svc, &v) {
+            Some(
+                match decode_input::<TenantInput>(body).and_then(|req| {
+                    svc.dir.upsert_tenant(
+                        &req.tenant,
+                        EmailDomainPolicy {
+                            allowed_email_domains: req.allowed_email_domains,
+                        },
+                    )
+                }) {
                     Ok(rec) => json_resp(StatusCode::OK, &rec),
                     Err(e) => json_error_response(&e),
                 },
-                Err(e) => json_error_response(&e),
-            })
+            )
         }
         (Method::POST, "/v1/idp/users") => {
             Some(match serde_json::from_slice::<CreateUserReq>(body) {
@@ -113,9 +119,8 @@ pub async fn handle_idp_route(
                 }
             })
         }
-        (Method::POST, "/v1/idp/groups") => Some(match parse_json(body) {
-            Ok(v) => {
-                let tenant = v.get("tenant").and_then(Value::as_str);
+        (Method::POST, "/v1/idp/groups") => Some(match decode_input::<GroupInput>(body) {
+            Ok(req) => {
                 if let Err(e) = require_operator_or_tenant_iam(
                     svc,
                     IdpAuthzReq {
@@ -125,7 +130,7 @@ pub async fn handle_idp_route(
                         headers,
                         body,
                         remote,
-                        tenant,
+                        tenant: Some(&req.tenant),
                         action: iam_act::CREATE_GROUP,
                     },
                 )
@@ -133,16 +138,18 @@ pub async fn handle_idp_route(
                 {
                     return Some(json_error_response(&e));
                 }
-                match handle_create_group(svc, &v) {
+                match svc
+                    .dir
+                    .create_group(&req.tenant, &req.group_name, req.principal_tags)
+                {
                     Ok(g) => json_resp(StatusCode::OK, &g),
                     Err(e) => json_error_response(&e),
                 }
             }
             Err(e) => json_error_response(&e),
         }),
-        (Method::POST, "/v1/idp/groups/members") => Some(match parse_json(body) {
-            Ok(v) => {
-                let tenant = v.get("tenant").and_then(Value::as_str);
+        (Method::POST, "/v1/idp/groups/members") => Some(match decode_input::<MemberInput>(body) {
+            Ok(req) => {
                 if let Err(e) = require_operator_or_tenant_iam(
                     svc,
                     IdpAuthzReq {
@@ -152,7 +159,7 @@ pub async fn handle_idp_route(
                         headers,
                         body,
                         remote,
-                        tenant,
+                        tenant: Some(&req.tenant),
                         action: iam_act::ADD_USER_TO_GROUP,
                     },
                 )
@@ -160,7 +167,12 @@ pub async fn handle_idp_route(
                 {
                     return Some(json_error_response(&e));
                 }
-                match handle_add_member(svc, &v) {
+                match svc.dir.add_group_membership(
+                    &req.tenant,
+                    &req.user_id,
+                    &req.group_name,
+                    req.ttl_secs,
+                ) {
                     Ok(m) => json_resp(StatusCode::OK, &m),
                     Err(e) => json_error_response(&e),
                 }
@@ -378,6 +390,9 @@ pub async fn handle_idp_route(
         (Method::POST, "/oauth2/device_authorization") => {
             Some(idp_oauth::handle_device_authorization(svc, headers, body))
         }
+        (Method::GET, crate::idp::device::VERIFY_PATH) => {
+            Some(idp_oauth::handle_device_preview(svc, headers, query))
+        }
         (Method::POST, "/oauth2/device/approve") => {
             Some(idp_oauth::handle_device_approve(svc, headers, body))
         }
@@ -422,43 +437,63 @@ pub async fn handle_idp_route(
     }
 }
 
-fn handle_upsert_tenant(svc: &IdVaultService, v: &Value) -> Result<Value> {
-    let tenant = req_str(v, "tenant")?;
-    let domains = v
-        .get("allowed_email_domains")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let rec = svc.dir.upsert_tenant(
-        tenant,
-        EmailDomainPolicy {
-            allowed_email_domains: domains,
-        },
-    )?;
-    serde_json::to_value(rec).map_err(Error::backend)
+pub(super) fn decode_input<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
+    // Serde also accepts positional arrays for structs. These routes require named fields.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Error::InvalidArgument("expected JSON object".into()));
+    }
+    serde_json::from_slice(body)
+        .map_err(|_| Error::InvalidArgument("invalid request fields".into()))
 }
 
-fn handle_create_group(svc: &IdVaultService, v: &Value) -> Result<Value> {
-    let tenant = req_str(v, "tenant")?;
-    let name = req_str(v, "group_name")?;
-    let tags = parse_string_map(v.get("principal_tags"));
-    let rec = svc.dir.create_group(tenant, name, tags)?;
-    serde_json::to_value(rec).map_err(Error::backend)
+pub(super) fn required_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(d)?;
+    if value.is_empty() {
+        return Err(serde::de::Error::custom("empty required field"));
+    }
+    Ok(value)
 }
 
-fn handle_add_member(svc: &IdVaultService, v: &Value) -> Result<Value> {
-    let tenant = req_str(v, "tenant")?;
-    let user_id = req_str(v, "user_id")?;
-    let group_name = req_str(v, "group_name")?;
-    let ttl_secs = v.get("ttl_secs").and_then(Value::as_u64);
-    let rec = svc
-        .dir
-        .add_group_membership(tenant, user_id, group_name, ttl_secs)?;
-    serde_json::to_value(rec).map_err(Error::backend)
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantInput {
+    #[serde(deserialize_with = "required_string")]
+    tenant: String,
+    #[serde(default)]
+    allowed_email_domains: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupInput {
+    #[serde(deserialize_with = "required_string")]
+    tenant: String,
+    #[serde(deserialize_with = "required_string")]
+    group_name: String,
+    #[serde(default)]
+    principal_tags: BTreeMap<String, String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberInput {
+    #[serde(deserialize_with = "required_string")]
+    tenant: String,
+    #[serde(deserialize_with = "required_string")]
+    user_id: String,
+    #[serde(deserialize_with = "required_string")]
+    group_name: String,
+    #[serde(default, deserialize_with = "present_ttl")]
+    ttl_secs: Option<u64>,
+}
+
+// Only omission means permanent membership. A supplied null must fail.
+fn present_ttl<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    <u64 as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 #[derive(serde::Deserialize)]
@@ -578,18 +613,6 @@ async fn handle_test_email(svc: &IdVaultService, tenant: &str, v: &Value) -> Res
 
 fn query_param(query: &str, name: &str) -> Option<String> {
     parse_form_urlencoded(query.as_bytes()).remove(name)
-}
-
-fn parse_string_map(v: Option<&Value>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    if let Some(obj) = v.and_then(Value::as_object) {
-        for (k, val) in obj {
-            if let Some(s) = val.as_str() {
-                out.insert(k.clone(), s.to_owned());
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

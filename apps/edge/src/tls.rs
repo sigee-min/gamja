@@ -6,6 +6,7 @@
 //! - Auto-generated self-signed downstream leaf cert persisted under `/run/gamja/edge-tls`
 //!   using workspace `pki` crates and crash-safe `model::fs::atomic_write`.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
@@ -37,30 +38,31 @@ pub fn install_rustls_ring_provider() {
 /// Parse PEM certificate chain + PEM private key into Pingora's `CertKey`,
 /// verifying that the leaf certificate public key matches the private key.
 pub fn parse_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertKey> {
-    let certs_der: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| {
+    use pki::tls::CertChainError;
+    let certs_der = pki::tls::parse_cert_chain(cert_pem).map_err(|e| match e {
+        CertChainError::Empty => {
+            Error::InvalidArgument("client certificate PEM contains no certificates".into())
+        }
+        CertChainError::Malformed(e) => {
             Error::InvalidArgument(format!("invalid client certificate PEM: {e}").into())
-        })?;
-    if certs_der.is_empty() {
-        return Err(Error::InvalidArgument(
-            "client certificate PEM contains no certificates".into(),
-        ));
-    }
+        }
+    })?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
         Error::InvalidArgument(format!("invalid client private key PEM: {e}").into())
     })?;
     let key_secret = key.secret_der().to_vec();
-    let certified = CertifiedKey::from_der(
-        certs_der.clone(),
-        key,
-        &rustls::crypto::ring::default_provider(),
-    )
-    .map_err(|e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()))?;
+    let certified =
+        CertifiedKey::from_der(certs_der, key, &rustls::crypto::ring::default_provider()).map_err(
+            |e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()),
+        )?;
     certified.keys_match().map_err(|e| {
         Error::InvalidArgument(format!("certificate and private key do not match: {e}").into())
     })?;
-    let certs: Vec<Vec<u8>> = certs_der.into_iter().map(|c| c.as_ref().to_vec()).collect();
+    let certs: Vec<Vec<u8>> = certified
+        .cert
+        .into_iter()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
     Ok(CertKey::new(certs, key_secret))
 }
 
@@ -174,9 +176,13 @@ fn required_downstream_names(hosts: &[String]) -> Result<Vec<ServerName<'static>
         IpAddr::V4(Ipv4Addr::LOCALHOST).into(),
         IpAddr::V6(Ipv6Addr::LOCALHOST).into(),
     ];
+    // ServerName hashes DNS names case-insensitively and IPs by address.
+    let mut seen: HashSet<_> = names.iter().cloned().collect();
     for host in hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
         let name = pki::tls::parse_server_name(host)?;
-        if !names.contains(&name) {
+        #[cfg(test)]
+        NAME_INSERTS.set(NAME_INSERTS.get() + 1);
+        if seen.insert(name.clone()) {
             names.push(name);
         }
     }
@@ -239,8 +245,40 @@ fn generate_and_persist_self_signed(
 }
 
 #[cfg(test)]
+thread_local! { static NAME_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_names_keep_first_spelling_with_one_insert_per_input() {
+        let mut hosts: Vec<_> = (0..1000)
+            .rev()
+            .map(|i| format!("Tenant-{i}.example"))
+            .collect();
+        let mut expected = vec!["localhost".to_owned(), "127.0.0.1".into(), "::1".into()];
+        expected.extend(hosts.iter().cloned());
+        hosts.extend(
+            [
+                "tenant-9.example",
+                "LOCALHOST",
+                "127.0.0.1",
+                " [::1] ",
+                "0:0:0:0:0:0:0:1",
+                " ",
+            ]
+            .map(String::from),
+        );
+        NAME_INSERTS.set(0);
+        let names = required_downstream_names(&hosts).expect("valid names");
+        assert_eq!(NAME_INSERTS.get(), hosts.len() - 1);
+        assert_eq!(
+            names.iter().map(|n| n.to_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(required_downstream_names(&["bad host".into()]).is_err());
+    }
 
     fn make_edge_cert_material(serial: u64, node_id: &str) -> (CaAuthority, String, String) {
         let now = model::time::now_secs();
@@ -265,6 +303,46 @@ mod tests {
             })
             .expect("sign leaf");
         (leaf.cert_pem, kp.key_pem.to_string())
+    }
+
+    #[test]
+    fn downstream_parsers_agree_on_chains_and_key_mismatches() {
+        let (ca, leaf, key) = make_edge_cert_material(10, "edge");
+        let (_, wrong_key) = issue_edge_cert(&ca, 11, "other");
+        let chain = format!("{leaf}\n{}", ca.cert_pem());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let server = |cert: &[u8], key: &[u8]| {
+            model::fs::atomic_write(&cert_path, cert, None).expect("cert");
+            model::fs::atomic_write(&key_path, key, Some(0o600)).expect("key");
+            build_downstream_rustls_server_config(&cert_path, &key_path)
+        };
+        let parsed = parse_cert_key_pem(chain.as_bytes(), key.as_bytes()).expect("chain");
+        assert_eq!(parsed.intermediates().len(), 1);
+        assert!(server(chain.as_bytes(), key.as_bytes()).is_ok());
+        for (cert, private_key, diagnostic) in [
+            (
+                "",
+                key.as_str(),
+                "client certificate PEM contains no certificates",
+            ),
+            (
+                "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+                key.as_str(),
+                "invalid client certificate PEM",
+            ),
+            (
+                chain.as_str(),
+                wrong_key.as_str(),
+                "invalid certificate/key pair",
+            ),
+        ] {
+            let err = parse_cert_key_pem(cert.as_bytes(), private_key.as_bytes())
+                .expect_err("invalid pair");
+            assert!(err.to_string().contains(diagnostic), "{err}");
+            assert!(server(cert.as_bytes(), private_key.as_bytes()).is_err());
+        }
     }
 
     #[test]

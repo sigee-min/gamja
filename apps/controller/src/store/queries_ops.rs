@@ -1,5 +1,5 @@
+use super::ControllerStore;
 use super::snapshot::PersistentMap;
-use super::{ControllerStore, commands::StoredExternalAuthConfig};
 use contracts::{
     events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{
@@ -147,7 +147,8 @@ impl ControllerStore {
         Arc::clone(&self.snapshot.load().topology.feature_gate)
     }
 
-    pub fn external_auth_internal(&self) -> Arc<StoredExternalAuthConfig> {
+    #[cfg(test)]
+    pub fn external_auth_internal(&self) -> Arc<super::commands::StoredExternalAuthConfig> {
         Arc::clone(&self.snapshot.load().security.external_auth)
     }
 

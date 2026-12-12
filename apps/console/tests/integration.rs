@@ -224,7 +224,10 @@ impl TenantClusterFixture {
         .to_string();
         adm.run_cases(&format!(
             r#"
-PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"custom","issuer_url":"{iss}","client_id":"console-client","client_secret":"s"}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"workload_oidc_issuers":[{{"name":"k8s-prod"}}]}}
+PUT /console/api/admin/auth/config | 200 | {{"replace_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"revision":0}}
+PUT /console/api/admin/auth/config | 400 | {{"settings":{{"expected_revision":0,"change":{{"scim":{{"enabled":true}}}}}},"replace_issuers":[]}}
+GET /console/api/admin/auth/config | 200 | - | {{"revision":0,"scim":{{"enabled":false}},"workload_oidc_issuers":[{{"name":"k8s-prod"}}]}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,"change":{{"oidc":{{"enabled":true,"preset":"custom","issuer_url":"{iss}","client_id":"console-client","client_secret":"s"}}}}}}}} | {{"workload_oidc_issuers":[{{"name":"k8s-prod"}}]}}
 GET /console/api/admin/auth/config | 200 | - | {{"workload_oidc_issuers":[{{"issuer_url":"{iss}"}}]}}
 POST /auth/v1/authz/roles | 200 | {}
 POST /auth/v1/authz/roles | 200 | {}
@@ -585,7 +588,7 @@ POST /console/api/admin/shield/worm/restore | 503 | {"lock_id":"worm-1","reason"
 POST /console/api/admin/shield/quarantine | 503 | {"principal_id":"alice","reason":"burst"}
 POST /console/api/admin/shield/unquarantine | 503 | {"principal_id":"alice"}
 GET /console/api/admin/auth/config | 503
-PUT /console/api/admin/auth/config | 503 | {}
+PUT /console/api/admin/auth/config | 503 | {"settings":{"expected_revision":0,"change":{"scim":{"enabled":false}}}}
 POST /console/api/admin/auth/scim/rotate | 503 | {}
 GET /console/api/ops/quotas | 503
 POST /console/api/ops/quotas | 503 | {"tenant_id":"bucket-a","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000,"warn_at_pct":80}
@@ -708,8 +711,12 @@ POST /auth/mapping | 404 | {{}}
 GET /console/api/admin/auth/config | 200 | - | {{"oidc":{{"enabled":false}},"scim":{{"scim_endpoint":"{}/scim/v2"}}}}
 POST /console/api/admin/auth/oidc/test | 400 | {{"issuer_url":"ftp://bad"}}
 POST /console/api/admin/auth/oidc/test | 200 | {{"issuer_url":"{iss}"}} | {{"jwks_uri":"{iss}/jwks"}}
-PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":"oidc-secret-9876"}},"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c1"}},"scim":{{"enabled":true}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"oidc":{{"client_secret_masked":"****9876"}}}}
-PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":null}},"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c2"}},"scim":{{"enabled":true}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"oidc":{{"client_secret_masked":"****9876"}},"saml":{{"sp_entity_id":"urn:gamja:c2"}}}}
+PUT /console/api/admin/auth/config | 200 | {{"replace_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"revision":0}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,"change":{{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":"oidc-secret-9876"}}}}}}}} | {{"revision":1}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":1,"change":{{"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c1"}}}}}}}} | {{"revision":2}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":2,"change":{{"scim":{{"enabled":true}}}}}}}} | {{"oidc":{{"client_secret_masked":"****9876"}}}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":3,"change":{{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":null}}}}}}}} | {{"revision":4}}
+PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":4,"change":{{"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c2"}}}}}}}} | {{"oidc":{{"client_secret_masked":"****9876"}},"saml":{{"sp_entity_id":"urn:gamja:c2"}}}}
 POST /auth/v1/authz/roles | 200 | {}
 POST /auth/v1/authz/roles | 200 | {}
 "#,
@@ -761,8 +768,8 @@ POST /auth/v1/authz/roles | 200 | {}
     let attacker_tok = "scim_attacker_supplied_token_0123456789";
     adm.run_cases(&format!(
         r#"
-PUT /console/api/admin/auth/config | 400 | {{"oidc":{{"enabled":false}},"saml":{{"enabled":false}},"scim":{{"enabled":true,"static_bearer_token":"{attacker_tok}"}}}}
-PUT /console/api/admin/auth/config | 400 | {{"oidc":{{"enabled":false}},"saml":{{"enabled":false}},"scim":{{"enabled":true}},"bootstrap_secrets":{{"scim_static_bearer_token":"{attacker_tok}"}}}}
+PUT /console/api/admin/auth/config | 400 | {{"settings":{{"expected_revision":6,"change":{{"scim":{{"enabled":true,"static_bearer_token":"{attacker_tok}"}}}}}}}}
+PUT /console/api/admin/auth/config | 400 | {{"settings":{{"expected_revision":6,"change":{{"scim":{{"enabled":true}}}},"bootstrap_secrets":{{"scim_static_bearer_token":"{attacker_tok}"}}}}}}
 "#
     ))
     .await;

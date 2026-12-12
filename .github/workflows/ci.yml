@@ -5,17 +5,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    types: [opened, reopened, synchronize]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
+  CI_BASE_SHA: ${{ github.event_name != 'pull_request' && github.sha || github.event.pull_request.base.sha }}
+  CI_HEAD_SHA: ${{ github.event_name != 'pull_request' && github.sha || github.event.pull_request.head.sha }}
   CARGO_TERM_COLOR: always
   # Compiler-cache write authority (#976): the single read/write switch for every cache save in
   # this workflow. Only a `push` to `main` writes; every other event restores `main`'s entries
@@ -33,38 +35,20 @@ env:
   SCCACHE_DIR: /home/runner/.cache/sccache
   SCCACHE_CACHE_SIZE: 3G
 
-# Exactly 12 checks per pull_request run (enforced by `pipeline.py check-workflow`):
-# review-signal-reset, fmt, web, lint, build, test (1..5), test-and-deploy, review-signal.
-# `fmt` computes the affected scope once. `build` compiles in-scope test binaries once and archives each test job's binaries into its own
-# shard (`test-archive-<N>`, cut from the one LPT plan it ships along); `test (N)` jobs download
-# only their shard and run it (#934, #976). Rust compilation in a test job is rejected
-# statically (check-workflow) and at runtime (run-job's failing RUSTC sentinel).
+# Lint owns scope and format. Build publishes one plan and one overlay per active shard.
 jobs:
-  review-signal-reset:
-    name: Review signal (reset)
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login == 'sigee-min' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(fromJSON('["opened","reopened","synchronize","ready_for_review","converted_to_draft"]'), github.event.action)
+  lint:
+    name: Lint (DAG + clippy)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      pull-requests: write
-    steps:
-      - name: Remove ready-for-review label
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: gh pr edit "$PR_NUMBER" -R "$REPO" --remove-label "ready-for-review" || true
-
-
-  fmt:
-    name: Format (cargo fmt)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 40
+    env:
+      RUSTC_WRAPPER: sccache
+      # The containerized Compose smoke build's own sccache local-disk dir (#976). It shares this
+      # job's single sccache key but not the live host SCCACHE_DIR, so the host and container
+      # sccache servers never trim one LRU directory concurrently.
+      GAMJA_SMOKE_SCCACHE_DIR: /home/runner/.cache/sccache-smoke
     outputs:
+      ui: ${{ steps.scope.outputs.ui }}
       scope: ${{ steps.scope.outputs.scope }}
       clippy_scope: ${{ steps.scope.outputs.clippy_scope }}
       active: ${{ steps.scope.outputs.active }}
@@ -82,7 +66,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - id: scope
         name: Compute shared affected scope (full on main pushes)
@@ -90,46 +74,237 @@ jobs:
           COMPILER_CACHE_FINGERPRINT: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/workspace-hack/Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}
         run: |
           set -euo pipefail
+          unset RUSTC_WRAPPER
           printf 'compiler_cache_fingerprint=%s\n' "$COMPILER_CACHE_FINGERPRINT" >>"$GITHUB_OUTPUT"
           if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
-            python3 scripts/ci/affected.py ci-scope --base HEAD^1 >>"$GITHUB_OUTPUT"
+            python3 scripts/ci/affected.py ci-scope --base "$CI_BASE_SHA" >>"$GITHUB_OUTPUT"
           else
             python3 scripts/ci/affected.py ci-scope --full >>"$GITHUB_OUTPUT"
           fi
 
       - name: Check Rust formatting
-        if: steps.scope.outputs.active == 'true'
-        run: cargo fmt --all --check
+        env:
+          RUSTC_WRAPPER: ""
+          FORMAT_SCOPE: ${{ steps.scope.outputs.clippy_scope }}
+        if: steps.scope.outputs.clippy_scope != ''
+        run: |
+          if [[ "$FORMAT_SCOPE" == --workspace ]]; then
+            cargo fmt --all --check
+          else
+            read -ra packages <<< "$FORMAT_SCOPE"
+            cargo fmt "${packages[@]}" --check
+          fi
 
-  web:
-    name: Console Web (typecheck, build, test)
-    needs: [fmt]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: No Console Web changes in scope
-        if: needs.fmt.outputs.web != 'true'
-        run: echo "Console Web not in scope"
+      - id: ui-cache
+        if: steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true'
+        name: Restore dashboard UI dist (cached)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/dashboard/ui/dist-user
+            crates/dashboard/ui/dist-admin
+          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
 
-      - id: checkout
-        if: needs.fmt.outputs.web == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - id: setup-node
-        if: needs.fmt.outputs.web == 'true'
+      - name: Setup Node.js (on UI dist cache miss)
+        if: ${{ steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: crates/dashboard/web/package-lock.json
+          package-manager-cache: false
+
+      - name: Build & verify dashboard UI dist (on cache miss)
+        if: ${{ steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+        run: |
+          npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
+          npm --prefix crates/dashboard/web run build:verify
+
+      - id: mold-cache
+        if: steps.scope.outputs.lint == 'true'
+        name: Cache pinned mold v3.0.0 release archive
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
+          key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Verify pinned mold archive and install linker
+        if: steps.scope.outputs.lint == 'true'
+        run: python3 scripts/ci/pipeline.py install-mold
+
+      - name: Install cargo-audit and cargo-deny
+        if: steps.scope.outputs.lint == 'true'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - id: cargo-cache
+        if: steps.scope.outputs.lint == 'true'
+        name: Restore Cargo registry and git dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      # Main writes an immutable snapshot per successful revision. PRs prefer their base
+      # revision and may restore only older snapshots with the identical compile fingerprint.
+      - id: compiler-cache-key
+        if: steps.scope.outputs.lint == 'true'
+        name: Resolve and log compiler cache restore keys
+        env:
+          CI_CACHE_FINGERPRINT: ${{ steps.scope.outputs.compiler_cache_fingerprint }}
+          CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/pipeline.py compiler-cache-key
+
+      - id: sccache-cache
+        if: steps.scope.outputs.lint == 'true'
+        name: Restore sccache (main scope, read-only off main)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.SCCACHE_DIR }}
+            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
+          key: ${{ steps.compiler-cache-key.outputs.key }}
+          restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
+
+      - name: Configure sccache
+        if: steps.scope.outputs.lint == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
+      # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
+      # using an isolated CARGO_HOME seeded before the fan-out so it never races with host cargo.
+      - name: Scoped clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
+        if: steps.scope.outputs.lint == 'true'
+        env:
+          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
+          CLIPPY_SCOPE: ${{ steps.scope.outputs.clippy_scope }}
+          RUN_DAG: ${{ steps.scope.outputs.dag }}
+          RUN_WORKFLOW: ${{ steps.scope.outputs.workflow }}
+          RUN_PIPELINE_TESTS: ${{ steps.scope.outputs.pipeline_tests }}
+          RUN_AFFECTED_TESTS: ${{ steps.scope.outputs.affected_tests }}
+          RUN_FULL: ${{ steps.scope.outputs.full }}
+          RUN_CONSOLE: ${{ steps.scope.outputs.console }}
+          RUN_SMOKE: ${{ steps.scope.outputs.smoke }}
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          if [[ "${RUN_SMOKE}" == true ]]; then
+            rm -rf "${GAMJA_SMOKE_CARGO_HOME}"
+            mkdir -p "${GAMJA_SMOKE_CARGO_HOME}/registry" "${GAMJA_SMOKE_CARGO_HOME}/git"
+            for sub in registry/index registry/cache git/db; do
+              if [[ -d "${HOME}/.cargo/${sub}" ]]; then
+                cp -a "${HOME}/.cargo/${sub}" "${GAMJA_SMOKE_CARGO_HOME}/${sub}"
+              fi
+            done
+          fi
+          dag_cmds=(
+            --cmd 'dag=bash scripts/ci/dag.sh'
+            --cmd 'workspace-hack=python3 -m unittest scripts/ci/test_workspace_hack.py'
+          )
+          cmds=()
+          if [[ "$RUN_DAG" == true ]]; then
+            cmds+=("${dag_cmds[@]}")
+          fi
+          if [[ "$RUN_WORKFLOW" == true ]]; then
+            cmds+=(--cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow')
+          fi
+          if [[ "$RUN_PIPELINE_TESTS" == true ]]; then
+            cmds+=(--cmd 'pipeline-tests=python3 -m unittest scripts/ci/test_pipeline.py')
+          fi
+          if [[ "$RUN_AFFECTED_TESTS" == true ]]; then
+            cmds+=(--cmd 'affected-tests=python3 -m unittest scripts/ci/test_affected.py')
+          fi
+          if [[ "$RUN_FULL" == true ]]; then
+            cmds+=(
+              --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
+              --cmd 'audit=cargo audit'
+              --cmd 'deny=cargo deny check advisories licenses bans sources'
+            )
+          fi
+          if [[ -n "${CLIPPY_SCOPE}" ]]; then
+            cmds+=(--cmd "clippy=cargo clippy --locked --profile ci ${CLIPPY_SCOPE} --all-targets -- -D warnings")
+          fi
+          if [[ "${RUN_CONSOLE}" == true ]]; then
+            cmds+=(--cmd 'console=bash scripts/ci/console_binary_audit.sh')
+          fi
+          if [[ "${RUN_SMOKE}" == true ]]; then
+            cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')
+          fi
+          python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
+
+      - name: Show sccache statistics
+        if: ${{ steps.scope.outputs.lint == 'true' && (always()) }}
+        env:
+          CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+          CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          CI_CACHE_HIT: ${{ steps.sccache-cache.outputs.cache-hit }}
+        run: |
+          python3 scripts/ci/pipeline.py compiler-cache-summary
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+            sccache --stop-server >/dev/null 2>&1 || true
+          fi
+
+      - &main-head
+        id: main-head
+        if: success() && env.CI_CACHE_WRITE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" == "$GITHUB_SHA" ]]; then echo "current=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save ui cache
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/dashboard/ui/dist-user
+            crates/dashboard/ui/dist-admin
+          key: ${{ steps.ui-cache.outputs.cache-primary-key }}
+
+      - name: Save mold cache
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.mold-cache.outcome == 'success' && steps.mold-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
+          key: ${{ steps.mold-cache.outputs.cache-primary-key }}
+
+      - name: Save sccache (main push only)
+        if: ${{ steps.scope.outputs.lint == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.SCCACHE_DIR }}
+            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+
+  web:
+    name: Console Web (typecheck, build, test)
+    needs: [lint]
+    if: needs.lint.outputs.web == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: setup-node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
 
       - id: install-web-deps
-        if: needs.fmt.outputs.web == 'true'
         name: Install dashboard web dependencies
         run: npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
 
       - name: Run Console Web checks (typecheck, build:verify, test, sticky-comment, audit)
-        if: ${{ needs.fmt.outputs.web == 'true' && (!cancelled() && steps.install-web-deps.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
         run: |
           set -euo pipefail
           npm --prefix crates/dashboard/web run typecheck &
@@ -152,196 +327,22 @@ jobs:
           exit "$fail"
 
       - name: Scan Console Web dist for cross-surface leaks
-        if: needs.fmt.outputs.web == 'true'
         run: bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui
 
 
-  lint:
-    name: Lint (DAG + clippy)
-    needs: [fmt]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      RUSTC_WRAPPER: sccache
-      # The containerized Compose smoke build's own sccache local-disk dir (#976). It shares this
-      # job's single sccache key but not the live host SCCACHE_DIR, so the host and container
-      # sccache servers never trim one LRU directory concurrently.
-      GAMJA_SMOKE_SCCACHE_DIR: /home/runner/.cache/sccache-smoke
-    steps:
-      - name: No lint work in scope
-        if: needs.fmt.outputs.lint != 'true'
-        run: echo "Lint not in scope"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.fmt.outputs.lint == 'true'
-        with:
-          fetch-depth: 1
-
-      - id: ui-cache
-        if: needs.fmt.outputs.lint == 'true'
-        name: Restore dashboard UI dist (cached)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            crates/dashboard/ui/dist-user
-            crates/dashboard/ui/dist-admin
-          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
-
-      - name: Setup Node.js (on UI dist cache miss)
-        if: ${{ needs.fmt.outputs.lint == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: crates/dashboard/web/package-lock.json
-
-      - name: Build & verify dashboard UI dist (on cache miss)
-        if: ${{ needs.fmt.outputs.lint == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
-        run: |
-          npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
-          npm --prefix crates/dashboard/web run build:verify
-
-      - id: mold-cache
-        if: needs.fmt.outputs.lint == 'true'
-        name: Cache pinned mold v3.0.0 release archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
-          key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Verify pinned mold archive and install linker
-        if: needs.fmt.outputs.lint == 'true'
-        run: python3 scripts/ci/pipeline.py install-mold
-
-      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        if: needs.fmt.outputs.lint == 'true'
-        with:
-          components: clippy
-
-      - name: Install cargo-audit and cargo-deny
-        if: needs.fmt.outputs.lint == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: cargo-audit,cargo-deny
-
-      - id: cargo-cache
-        if: needs.fmt.outputs.lint == 'true'
-        name: Restore Cargo registry and git dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-${{ runner.os }}-
-
-      # Main writes an immutable snapshot per successful revision. PRs prefer their base
-      # revision and may restore only older snapshots with the identical compile fingerprint.
-      - id: compiler-cache-key
-        if: needs.fmt.outputs.lint == 'true'
-        name: Resolve and log compiler cache restore keys
-        env:
-          CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}
-          CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/pipeline.py compiler-cache-key
-
-      - id: sccache-cache
-        if: needs.fmt.outputs.lint == 'true'
-        name: Restore sccache (main scope, read-only off main)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.SCCACHE_DIR }}
-            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
-          key: ${{ steps.compiler-cache-key.outputs.key }}
-          restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
-
-      - name: Configure sccache
-        if: needs.fmt.outputs.lint == 'true'
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-
-      # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
-      # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
-      # using an isolated CARGO_HOME seeded before the fan-out so it never races with host cargo.
-      - name: Scoped clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
-        if: needs.fmt.outputs.lint == 'true'
-        env:
-          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
-          CLIPPY_SCOPE: ${{ needs.fmt.outputs.clippy_scope }}
-          RUN_CONSOLE: ${{ needs.fmt.outputs.console }}
-          RUN_SMOKE: ${{ needs.fmt.outputs.smoke }}
-        run: |
-          set -euo pipefail
-          cargo fetch --locked
-          if [[ "${RUN_SMOKE}" == true ]]; then
-            rm -rf "${GAMJA_SMOKE_CARGO_HOME}"
-            mkdir -p "${GAMJA_SMOKE_CARGO_HOME}/registry" "${GAMJA_SMOKE_CARGO_HOME}/git"
-            for sub in registry/index registry/cache git/db; do
-              if [[ -d "${HOME}/.cargo/${sub}" ]]; then
-                cp -a "${HOME}/.cargo/${sub}" "${GAMJA_SMOKE_CARGO_HOME}/${sub}"
-              fi
-            done
-          fi
-          cmds=(
-            --cmd 'dag=bash scripts/ci/dag.sh'
-            --cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow'
-            --cmd 'workspace-hack=python3 -m unittest scripts/ci/test_workspace_hack.py'
-            --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
-            --cmd 'audit=cargo audit'
-            --cmd 'deny=cargo deny check advisories licenses bans sources'
-          )
-          if [[ -n "${CLIPPY_SCOPE}" ]]; then
-            cmds+=(--cmd "clippy=cargo clippy --locked --profile ci ${CLIPPY_SCOPE} --all-targets -- -D warnings")
-          fi
-          if [[ "${RUN_CONSOLE}" == true ]]; then
-            cmds+=(--cmd 'console=bash scripts/ci/console_binary_audit.sh')
-          fi
-          if [[ "${RUN_SMOKE}" == true ]]; then
-            cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')
-          fi
-          python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
-
-      - name: Show sccache statistics
-        if: ${{ needs.fmt.outputs.lint == 'true' && (always()) }}
-        env:
-          CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-          CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
-          CI_CACHE_HIT: ${{ steps.sccache-cache.outputs.cache-hit }}
-        run: |
-          python3 scripts/ci/pipeline.py compiler-cache-summary
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
-            sccache --stop-server >/dev/null 2>&1 || true
-          fi
-
-      - name: Save sccache (main push only)
-        if: ${{ needs.fmt.outputs.lint == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.SCCACHE_DIR }}
-            ${{ env.GAMJA_SMOKE_SCCACHE_DIR }}
-          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
-
   build:
     name: Build test archive (nextest)
-    needs: [fmt]
+    needs: [lint]
+    if: needs.lint.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
     outputs:
-      active_jobs: ${{ steps.build-archive.outputs.active_jobs || '[]' }}
-      metrics: ${{ needs.fmt.outputs.metrics }}
+      active_jobs: ${{ steps.build-archive.outputs.active_jobs }}
+      metrics: ${{ needs.lint.outputs.metrics }}
     steps:
-      - name: No build work in scope
-        if: needs.fmt.outputs.build != 'true'
-        run: echo "Build not in scope"
-
       - name: Free preinstalled runner disk space (conditional)
-        if: needs.fmt.outputs.build == 'true'
         run: |
           avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
           if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
@@ -351,12 +352,11 @@ jobs:
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.fmt.outputs.build == 'true'
 
       - id: ui-cache
-        if: needs.fmt.outputs.build == 'true'
+        if: needs.lint.outputs.ui == 'true'
         name: Restore dashboard UI dist (cached)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             crates/dashboard/ui/dist-user
@@ -364,42 +364,36 @@ jobs:
           key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
 
       - name: Setup Node.js (on UI dist cache miss)
-        if: ${{ needs.fmt.outputs.build == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.lint.outputs.ui == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: crates/dashboard/web/package-lock.json
+          package-manager-cache: false
 
       - name: Build & verify dashboard UI dist (on cache miss)
-        if: ${{ needs.fmt.outputs.build == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.lint.outputs.ui == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
         run: |
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
           npm --prefix crates/dashboard/web run build:verify
 
       - id: mold-cache
-        if: needs.fmt.outputs.build == 'true'
         name: Cache pinned mold v3.0.0 release archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
           key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
       - name: Verify pinned mold archive and install linker
-        if: needs.fmt.outputs.build == 'true'
         run: python3 scripts/ci/pipeline.py install-mold
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        if: needs.fmt.outputs.build == 'true'
 
       - name: Install cargo-nextest v0.9.152
-        if: needs.fmt.outputs.build == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.152
 
       - id: cargo-cache
-        if: needs.fmt.outputs.build == 'true'
         name: Restore Cargo registry and git dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -414,15 +408,13 @@ jobs:
       # Main writes an immutable snapshot per successful revision. PRs prefer their base
       # revision and may restore only older snapshots with the identical compile fingerprint.
       - id: compiler-cache-key
-        if: needs.fmt.outputs.build == 'true'
         name: Resolve and log compiler cache restore keys
         env:
-          CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}
+          CI_CACHE_FINGERPRINT: ${{ needs.lint.outputs.compiler_cache_fingerprint }}
           CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/ci/pipeline.py compiler-cache-key
 
       - id: sccache-cache
-        if: needs.fmt.outputs.build == 'true'
         name: Restore sccache (main scope, read-only off main)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -431,14 +423,12 @@ jobs:
           restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
 
       - name: Configure sccache
-        if: needs.fmt.outputs.build == 'true'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - id: build-archive
-        if: needs.fmt.outputs.build == 'true'
         name: Compile affected CI graph once (per-shard nextest archives)
         env:
-          CI_SCOPE: ${{ needs.fmt.outputs.scope }}
+          CI_SCOPE: ${{ needs.lint.outputs.scope }}
         run: |
           python3 scripts/ci/pipeline.py build-archive \
             --workspace "$GITHUB_WORKSPACE" \
@@ -448,7 +438,7 @@ jobs:
       # One workspace overlay per test job (`pipeline.py shard_stage_dir`): its archive, the plan it
       # was cut from and its runtime files; downloading it into the workspace restores them in place.
       - name: Upload test (1) shard archive
-        if: contains(fromJSON(steps.build-archive.outputs.active_jobs || '[]'), 1) && needs.fmt.outputs.build == 'true'
+        if: contains(fromJSON(steps.build-archive.outputs.active_jobs), 1)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-archive-1
@@ -459,7 +449,7 @@ jobs:
           retention-days: 1
 
       - name: Upload test (2) shard archive
-        if: contains(fromJSON(steps.build-archive.outputs.active_jobs || '[]'), 2) && needs.fmt.outputs.build == 'true'
+        if: contains(fromJSON(steps.build-archive.outputs.active_jobs), 2)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-archive-2
@@ -469,41 +459,8 @@ jobs:
           overwrite: true
           retention-days: 1
 
-      - name: Upload test (3) shard archive
-        if: contains(fromJSON(steps.build-archive.outputs.active_jobs || '[]'), 3) && needs.fmt.outputs.build == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: test-archive-3
-          path: target/ci-shards/test-3
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-          retention-days: 1
-
-      - name: Upload test (4) shard archive
-        if: contains(fromJSON(steps.build-archive.outputs.active_jobs || '[]'), 4) && needs.fmt.outputs.build == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: test-archive-4
-          path: target/ci-shards/test-4
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-          retention-days: 1
-
-      - name: Upload test (5) shard archive
-        if: contains(fromJSON(steps.build-archive.outputs.active_jobs || '[]'), 5) && needs.fmt.outputs.build == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: test-archive-5
-          path: target/ci-shards/test-5
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-          retention-days: 1
-
       - name: Upload build report
-        if: ${{ needs.fmt.outputs.build == 'true' && (always()) }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-report-${{ github.run_attempt }}
@@ -513,7 +470,7 @@ jobs:
           retention-days: 30
 
       - name: Show sccache statistics
-        if: ${{ needs.fmt.outputs.build == 'true' && (always()) }}
+        if: ${{ always() }}
         env:
           CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}
           CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
@@ -525,8 +482,26 @@ jobs:
             sccache --stop-server >/dev/null 2>&1 || true
           fi
 
+      - *main-head
+
+      - name: Save ui cache
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/dashboard/ui/dist-user
+            crates/dashboard/ui/dist-admin
+          key: ${{ steps.ui-cache.outputs.cache-primary-key }}
+
+      - name: Save mold cache
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.mold-cache.outcome == 'success' && steps.mold-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
+          key: ${{ steps.mold-cache.outputs.cache-primary-key }}
+
       - name: Save sccache (main push only)
-        if: ${{ needs.fmt.outputs.build == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
+        if: ${{ success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.sccache-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.SCCACHE_DIR }}
@@ -534,6 +509,7 @@ jobs:
 
   test:
     needs: [build]
+    if: needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
@@ -542,16 +518,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [1, 2, 3, 4, 5]
-    env:
-      RUN_SHARD: ${{ contains(fromJSON(needs.build.outputs.active_jobs), matrix.job) }}
+        job: ${{ fromJSON(needs.build.outputs.active_jobs) }}
     steps:
-      - name: No test units in scope
-        if: env.RUN_SHARD != 'true'
-        run: echo "Shard not in scope"
-
       - name: Free preinstalled runner disk space (conditional)
-        if: env.RUN_SHARD == 'true'
         run: |
           avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
           if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
@@ -561,50 +530,44 @@ jobs:
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.RUN_SHARD == 'true'
 
       - name: Download this job's shard archive, plan and runtime files
-        if: env.RUN_SHARD == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: test-archive-${{ matrix.job }}
           path: ${{ github.workspace }}
 
       - id: plan
-        if: env.RUN_SHARD == 'true'
         name: Resolve this job's units from the build's shard plan
         run: python3 scripts/ci/pipeline.py plan --job "${{ matrix.job }}" --plan-file target/ci-archive/plan.json --github-output
 
       - name: Install Function sandbox (Bubblewrap)
-        if: env.RUN_SHARD == 'true'
         run: |
           sudo apt-get update
           bash scripts/ci/setup-function-sandbox.sh
 
       # Toolchain only for `cargo metadata --no-deps` in the deploy unit; run-job fences rustc off.
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        if: env.RUN_SHARD == 'true'
 
       - name: Install cargo-nextest v0.9.152
-        if: env.RUN_SHARD == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.152
 
       - name: Install Ruby (deploy unit)
-        if: ${{ env.RUN_SHARD == 'true' && (steps.plan.outputs.has_deploy == 'true') }}
+        if: ${{ steps.plan.outputs.has_deploy == 'true' }}
         run: sudo apt-get install -y --no-install-recommends ruby
 
       - id: helm-cache
         name: Cache Helm v4.3.1 binary (deploy unit)
-        if: ${{ env.RUN_SHARD == 'true' && (steps.plan.outputs.has_deploy == 'true') }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ steps.plan.outputs.has_helm == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/bin/helm
           key: helm-v4.3.1-${{ runner.os }}
 
       - name: Install Helm v4.3.1 (deploy unit, on cache miss)
-        if: ${{ env.RUN_SHARD == 'true' && (steps.plan.outputs.has_deploy == 'true' && steps.helm-cache.outputs.cache-hit != 'true') }}
+        if: ${{ steps.plan.outputs.has_helm == 'true' && steps.helm-cache.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
@@ -617,7 +580,7 @@ jobs:
 
       - id: restore-metrics-baseline
         name: Restore main CI metrics baseline from cache
-        if: ${{ env.RUN_SHARD == 'true' && (steps.plan.outputs.has_metrics == 'true' && github.event_name == 'pull_request') }}
+        if: ${{ steps.plan.outputs.has_metrics == 'true' && github.event_name == 'pull_request' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/metrics-baseline
@@ -626,7 +589,6 @@ jobs:
             ci-metrics-baseline-${{ runner.os }}-
 
       - name: Run test (${{ matrix.job }}) units from the archive (fast + durability, deploy, metrics)
-        if: env.RUN_SHARD == 'true'
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
@@ -639,7 +601,7 @@ jobs:
 
       - id: metrics-ready
         name: Detect collected CI metrics (metrics unit)
-        if: ${{ env.RUN_SHARD == 'true' && (!cancelled() && steps.plan.outputs.has_metrics == 'true') }}
+        if: ${{ !cancelled() && steps.plan.outputs.has_metrics == 'true' }}
         run: |
           if [[ -f "$RUNNER_TEMP/gamja-ci/metrics-current.json" ]]; then
             echo "ready=true" >>"$GITHUB_OUTPUT"
@@ -648,7 +610,7 @@ jobs:
       # One artifact per attempt and job (`pipeline.py REPORT_ARTIFACT_YML`): JUnit, per-phase
       # wall/CPU/iowait and nextest lists that `pipeline.py measure` reads back per attempt.
       - name: Upload job report, JUnit and nextest lists
-        if: ${{ env.RUN_SHARD == 'true' && (always()) }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-report-${{ github.run_attempt }}-${{ matrix.job }}
@@ -661,23 +623,32 @@ jobs:
           overwrite: true
           retention-days: 30
 
+      - *main-head
+
+      - name: Save helm cache
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.helm-cache.outcome == 'success' && steps.helm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/helm
+          key: ${{ steps.helm-cache.outputs.cache-primary-key }}
+
       - id: stage-metrics-baseline
         name: Stage main CI metrics baseline
-        if: ${{ env.RUN_SHARD == 'true' && (!cancelled() && steps.metrics-ready.outputs.ready == 'true' && env.CI_CACHE_WRITE == 'true') }}
+        if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/metrics-baseline"
           cp "$RUNNER_TEMP/gamja-ci/metrics-current.json" "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"
 
       - name: Save main CI metrics baseline to cache
-        if: ${{ env.RUN_SHARD == 'true' && (!cancelled() && env.CI_CACHE_WRITE == 'true' && steps.stage-metrics-baseline.outcome == 'success') }}
+        if: ${{ !cancelled() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.stage-metrics-baseline.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/metrics-baseline
           key: ci-metrics-baseline-${{ runner.os }}-${{ github.sha }}
 
       - name: Upload main CI metrics baseline artifact
-        if: ${{ env.RUN_SHARD == 'true' && (!cancelled() && steps.stage-metrics-baseline.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.stage-metrics-baseline.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-metrics-baseline
@@ -688,7 +659,7 @@ jobs:
 
       - id: compare-ci-metrics
         name: Compare CI metrics against main baseline
-        if: ${{ env.RUN_SHARD == 'true' && (!cancelled() && steps.metrics-ready.outputs.ready == 'true' && github.event_name == 'pull_request') }}
+        if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && github.event_name == 'pull_request' }}
         run: |
           set -euo pipefail
           compare_args=(
@@ -765,63 +736,55 @@ jobs:
 
   test-and-deploy:
     name: Test & Deploy (fast, durability, helm, compose)
-    needs: [test]
+    needs: [lint, build, web, test]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Verify all five test jobs succeeded
+      - name: Verify scope and planned results
         env:
-          RES_TEST: ${{ needs.test.result }}
+          RESULTS: ${{ toJSON(needs) }}
+        shell: python
         run: |
-          set -euo pipefail
-          echo "test (1..5)=${RES_TEST}"
-          if [[ "${RES_TEST}" != "success" ]]; then
-            echo "::error::Required Test & Deploy gate failed: test matrix ended with '${RES_TEST}'"
-            exit 1
-          fi
-
-  review-signal:
-    name: Review signal (ready-for-review)
-    needs: [fmt, web, lint, test-and-deploy]
-    if: >-
-      always() &&
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login == 'sigee-min' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      needs.fmt.result == 'success' &&
-      needs.web.result == 'success' &&
-      needs.lint.result == 'success' &&
-      needs.test-and-deploy.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      # markPullRequestReadyForReview needs contents: write under GITHUB_TOKEN.
-      contents: write
-      pull-requests: write
-    steps:
-      - name: Mark PR ready and add ready-for-review label
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          pr_json="$(gh pr view "$PR_NUMBER" -R "$REPO" --json headRefOid,isDraft,labels)"
-          head_oid="$(printf '%s' "$pr_json" | jq -r '.headRefOid')"
-          if [[ "$head_oid" != "$EXPECTED_SHA" ]]; then
-            echo "Stale run: PR head is ${head_oid}, expected ${EXPECTED_SHA}; skipping."
-            exit 0
-          fi
-          is_draft="$(printf '%s' "$pr_json" | jq -r '.isDraft')"
-          if [[ "$is_draft" == "true" ]]; then
-            gh pr ready "$PR_NUMBER" -R "$REPO"
-          fi
-          has_label="$(printf '%s' "$pr_json" | jq -r '[.labels[].name] | index("ready-for-review") != null')"
-          if [[ "$has_label" == "true" ]]; then
-            echo "Label ready-for-review already present; skipping."
-            exit 0
-          fi
-          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "ready-for-review"
-
+          import json, os
+          jobs = json.loads(os.environ["RESULTS"])
+          outputs = jobs["lint"]["outputs"]
+          scope = json.loads(outputs["scope"])
+          for key, env in (("base_sha", "CI_BASE_SHA"), ("head_sha", "CI_HEAD_SHA"), ("revision", "GITHUB_SHA")):
+              if scope[key] != os.environ[env]:
+                  raise SystemExit(f"Stale plan for {key}")
+          if not outputs.get("compiler_cache_fingerprint"):
+              raise SystemExit("Missing compiler fingerprint")
+          for key in ("full", "web", "lint", "console", "smoke"):
+              if type(scope[key]) is not bool:
+                  raise SystemExit(f"Invalid flag for {key}")
+          for key in ("build_packages", "fixed_units", "test_packages"):
+              if not isinstance(scope[key], list):
+                  raise SystemExit(f"Invalid selection for {key}")
+          build = bool(scope["build_packages"] or scope["fixed_units"])
+          web = scope["web"]
+          if build != bool(scope["test_packages"] or scope["fixed_units"]):
+              raise SystemExit("Inconsistent build and test selection")
+          if scope["full"] and not (build and web and scope["lint"]):
+              raise SystemExit("Invalid scope")
+          flags = dict(build=build, web=web, lint=scope["lint"], active=build or web or scope["lint"],
+                       console=scope["console"], smoke=scope["smoke"], metrics="metrics" in scope["fixed_units"])
+          for key, flag in flags.items():
+              if outputs[key] != str(flag).lower():
+                  raise SystemExit(f"Inconsistent scope for {key}")
+          if not flags["active"]:
+              if not scope["empty_reason"] or not scope["changed_paths"]:
+                  raise SystemExit("Unverified empty plan")
+          if scope["clippy_packages"] and not outputs.get("clippy_scope"):
+              raise SystemExit("Missing clippy selection")
+          if build:
+              shards = jobs["build"]["outputs"]["active_jobs"]
+              if shards not in ("[1]", "[2]", "[1,2]") or (scope["full"] and shards != "[1,2]"):
+                  raise SystemExit("Missing or invalid shard plan")
+          for name, planned in dict(lint=True, build=build, web=web, test=build).items():
+              expected = "success" if planned else "skipped"
+              actual = jobs[name]["result"]
+              if actual != expected:
+                  raise SystemExit(f"{name} ended with {actual}, expected {expected}")
+          if not flags["active"]:
+              print(scope["empty_reason"])

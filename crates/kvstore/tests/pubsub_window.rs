@@ -574,3 +574,133 @@ async fn max_poll_interval_with_jitter_never_trips_window_gap() {
     assert_eq!(reader.counters().window_gaps, 0);
     reader.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
+    use kvstore::pubsub::{poll_pubsub_stripe, pubsub_pk};
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(T0));
+    let reader = broker("reader", &table, &clock);
+    let channel = "aurora-613.telemetry";
+    let names = [Bytes::from(channel)];
+    let patterns = [Bytes::from_static(b"aurora-*.telemetry")];
+    let mut original = subscribe(&reader, channel).await.unwrap();
+    let mut first = reader.register_subscriber(scope()).await.unwrap();
+    let mut second = reader.register_subscriber(scope()).await.unwrap();
+    let mut pattern = reader.register_subscriber(scope()).await.unwrap();
+
+    // Paused time keeps this entire first page visible but unpolled.
+    let limit = PUBSUB_QUERY_LIMIT;
+    put_rows(&table, channel, T0, limit as u32, "history");
+    let pk = pubsub_pk(
+        &scope().namespace,
+        &scope().cluster,
+        channel_stripe(channel.as_bytes()),
+    );
+    let visible = || {
+        poll_pubsub_stripe(
+            &*table,
+            TABLE_ID,
+            &pk,
+            &window_floor_sk(T0 - 2 * SKEW),
+            limit,
+        )
+        .unwrap()
+    };
+    assert_eq!(visible().len(), limit);
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let mut gate = Some((entered, resume));
+    table.set_query_observer(Box::new(move |_, req| {
+        if req.key_condition.expr_attr_values.get(":after")
+            == Some(&AttributeValue::S(pubsub_sk(T0, limit as u32, "history")))
+            && let Some((entered, resume)) = gate.take()
+        {
+            entered.send(()).unwrap();
+            let _ = resume.blocking_recv();
+        }
+    }));
+    let mut early = Box::pin(reader.subscribe(first.id(), &names));
+    tokio::select! {
+        biased;
+        result = &mut early => panic!("reused prior readiness {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    tokio::time::advance(Duration::from_millis(11)).await;
+    tokio::time::timeout(Duration::from_secs(2), paused)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.queued_frames(), limit);
+    assert_eq!(first.queued_frames(), 0);
+
+    // This publication races the first join but is history for both later
+    // commands. The in-flight pass cannot observe it behind the page boundary.
+    put_rows(&table, channel, T0 - 500, 1, "race");
+    let race = Bytes::from(format!("race-{}-1", T0 - 500));
+    assert_eq!(visible()[0].payload, race);
+    let mut exact = Box::pin(reader.subscribe(second.id(), &names));
+    let mut glob = Box::pin(reader.psubscribe(pattern.id(), &patterns));
+    tokio::select! {
+        biased;
+        result = &mut exact => panic!("early exact reply {result:?}"),
+        result = &mut glob => panic!("early pattern reply {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    release.send(()).unwrap();
+    tokio::try_join!(early, exact, glob).unwrap();
+    assert_eq!(collect(&mut original, limit + 1).await.last(), Some(&race));
+    assert_eq!(collect(&mut first, 1).await, vec![race]);
+    assert_eq!(second.queued_frames(), 0);
+    assert_eq!(pattern.queued_frames(), 0);
+
+    let polls = reader.ddb_poll_count();
+    reader.subscribe(second.id(), &names).await.unwrap();
+    reader.psubscribe(pattern.id(), &patterns).await.unwrap();
+    assert_eq!(reader.ddb_poll_count(), polls);
+    put_rows(&table, channel, T0 - 1500, 1, "fresh");
+    let fresh = Bytes::from(format!("fresh-{}-1", T0 - 1500));
+    for sub in [&mut original, &mut first, &mut second, &mut pattern] {
+        assert_eq!(collect(sub, 1).await, std::slice::from_ref(&fresh));
+    }
+    for sub in [&mut original, &mut first, &mut second, &mut pattern] {
+        assert_quiet(&reader, sub).await;
+    }
+    reader.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_and_cancellation_roll_back_only_new_active_stripe_names() {
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(T0));
+    let mut cfg = PubSubConfig::new("reader", TABLE_ID);
+    cfg.poll_interval = MAX_POLL_INTERVAL;
+    cfg.poll_jitter_bps = 0;
+    cfg.activation_timeout = MAX_POLL_INTERVAL / 2;
+    let reader = PubSubBroker::new(cfg, table.clone(), clock);
+    let channel = "quartz.847";
+    let mut original = subscribe(&reader, channel).await.unwrap();
+    let (mate, _) = stripe_mates(channel);
+    let names = [Bytes::from(channel), Bytes::from(mate.clone())];
+    let mut cancelled = Box::pin(reader.subscribe(original.id(), &names));
+    tokio::select! {
+        biased;
+        result = &mut cancelled => panic!("premature confirmation {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(reader.subscription_count(original.id()).await, Some(2));
+    drop(cancelled);
+    assert_eq!(reader.subscription_count(original.id()).await, Some(1));
+    let err = reader.subscribe(original.id(), &names).await.unwrap_err();
+    assert!(format!("{err:?}").contains("timed out"), "{err:?}");
+    assert_eq!(reader.subscription_count(original.id()).await, Some(1));
+    assert_eq!(reader.active_poller_count().await, 1);
+    put_rows(&table, channel, T0, 1, "retained");
+    put_rows(&table, &mate, T0, 1, "removed");
+    assert_eq!(
+        collect(&mut original, 1).await,
+        [Bytes::from(format!("retained-{T0}-1"))]
+    );
+    assert_quiet(&reader, &mut original).await;
+    reader.shutdown().await;
+}

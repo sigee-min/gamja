@@ -363,9 +363,9 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
     // Initially uninitialized runtime config for Console.
     assert!(console_cli.get_external_auth_runtime()?.is_uninitialized());
 
-    // Persist external auth with OIDC client_secret + SAML + SCIM + workload OIDC, then rotate SCIM token.
+    // Persist external auth with OIDC client_secret + SAML + SCIM, then rotate SCIM token.
     let upsert: contracts::ops::ControllerExternalAuthUpsertReq = de(
-        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.test","client_id":"gamja-console","client_secret":"oidc-runtime-secret-4242","admin_claim":"groups","admin_value":"admins"},"saml":{"enabled":true,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true},"workload_oidc_issuers":[{"name":"k8s","issuer_url":"https://k8s.example.test","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}]}"#,
+        r#"{"expected_revision":0,"change":{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.test","client_id":"gamja-console","client_secret":"oidc-runtime-secret-4242","admin_claim":"groups","admin_value":"admins"}}}"#,
     );
     let mut non_console_bootstrap = upsert.clone();
     non_console_bootstrap.bootstrap_secrets = Some(contracts::ops::ExternalAuthBootstrapSecrets {
@@ -383,6 +383,14 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
         masked_upsert.oidc.client_secret_masked.as_deref(),
         Some("****4242")
     );
+    assert!(matches!(
+        console_cli.upsert_external_auth(&upsert),
+        Err(Error::Conflict(_))
+    ));
+    console_cli.upsert_external_auth(&de(r#"{"expected_revision":1,"change":{"saml":{"enabled":true,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"}}}"#))?;
+    console_cli.upsert_external_auth(&de(
+        r#"{"expected_revision":2,"change":{"scim":{"enabled":true}}}"#,
+    ))?;
     let rotated = console_cli.rotate_scim_token()?;
     assert!(rotated.token.starts_with("scim_"));
 
@@ -403,7 +411,8 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
             && rt.config.oidc.enabled
             && rt.config.saml.enabled
             && rt.config.scim.enabled
-            && rt.config.workload_oidc_issuers.len() == 1
+            && rt.config.workload_oidc_issuers.is_empty()
+            && rt.config.revision == 4
             && rt.oidc_client_secret.as_ref().map(|s| s.expose_secret())
                 == Some("oidc-runtime-secret-4242")
             && rt

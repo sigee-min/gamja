@@ -78,23 +78,19 @@ impl fmt::Display for OidcPreset {
     }
 }
 
+// Snapshot keys are mandatory even when nullable. Explicit deserialization
+// distinguishes a present null from a missing Option field.
 /// Publicly inspectable OIDC configuration (client secret is always masked).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcExternalAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub preset: OidcPreset,
-    #[serde(default)]
     pub issuer_url: String,
-    #[serde(default)]
     pub client_id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub client_secret_masked: Option<String>,
-    #[serde(default)]
     pub admin_claim: String,
-    #[serde(default)]
     pub admin_value: String,
 }
 
@@ -102,15 +98,14 @@ pub struct OidcExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamlExternalAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub idp_metadata_url: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub idp_metadata_xml: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub sp_entity_id: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub acs_url: Option<String>,
 }
 
@@ -118,11 +113,10 @@ pub struct SamlExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScimExternalAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub token_masked: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub scim_endpoint: Option<String>,
 }
 
@@ -130,15 +124,11 @@ pub struct ScimExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalAuthConfig {
-    #[serde(default)]
+    pub revision: u64,
     pub oidc: OidcExternalAuthConfig,
-    #[serde(default)]
     pub saml: SamlExternalAuthConfig,
-    #[serde(default)]
     pub scim: ScimExternalAuthConfig,
-    #[serde(default)]
     pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
-    #[serde(default)]
     pub updated_at_ms: u64,
 }
 
@@ -151,7 +141,6 @@ pub struct ExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalAuthRuntimeConfig {
-    #[serde(default)]
     pub config: ExternalAuthConfig,
     #[serde(
         default,
@@ -176,7 +165,8 @@ impl ExternalAuthRuntimeConfig {
     /// Return `true` when Controller has never persisted an external-auth revision
     /// and carries no enabled providers or runtime secrets.
     pub fn is_uninitialized(&self) -> bool {
-        self.config.updated_at_ms == 0
+        self.config.revision == 0
+            && self.config.updated_at_ms == 0
             && !self.config.oidc.enabled
             && !self.config.saml.enabled
             && !self.config.scim.enabled
@@ -190,7 +180,6 @@ impl ExternalAuthRuntimeConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcExternalAuthUpsertReq {
-    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub preset: OidcPreset,
@@ -206,11 +195,25 @@ pub struct OidcExternalAuthUpsertReq {
     pub admin_value: String,
 }
 
+impl OidcExternalAuthUpsertReq {
+    fn into_config_and_secret(self) -> (OidcExternalAuthConfig, Option<SecretString>) {
+        let config = OidcExternalAuthConfig {
+            enabled: self.enabled,
+            preset: self.preset,
+            issuer_url: self.issuer_url.trim().into(),
+            client_id: self.client_id.trim().into(),
+            admin_claim: self.admin_claim.trim().into(),
+            admin_value: self.admin_value.trim().into(),
+            client_secret_masked: None,
+        };
+        (config, self.client_secret.filter(|s| !s.is_empty()))
+    }
+}
+
 /// Upsert payload for SAML 2.0 configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamlExternalAuthUpsertReq {
-    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub idp_metadata_url: Option<String>,
@@ -224,7 +227,6 @@ pub struct SamlExternalAuthUpsertReq {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScimExternalAuthUpsertReq {
-    #[serde(default)]
     pub enabled: bool,
 }
 
@@ -260,10 +262,10 @@ impl ExternalAuthBootstrapSecrets {
 
     pub fn validate(&self) -> Result<()> {
         if let Some(secret) = &self.oidc_client_secret
-            && secret.len() > 1024
+            && (secret.len() > 1024 || secret.expose_secret().trim().starts_with("****"))
         {
             return Err(Error::InvalidArgument(
-                "bootstrap OIDC client_secret exceeds 1024 bytes".into(),
+                "bootstrap invalid or masked OIDC client_secret".into(),
             ));
         }
         if let Some(tok) = &self.scim_static_bearer_token {
@@ -280,85 +282,23 @@ impl ExternalAuthBootstrapSecrets {
     }
 }
 
-/// Public upsert payload for `PUT /console/api/admin/auth/config`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalAuthUpsertReq {
-    #[serde(default)]
-    pub oidc: OidcExternalAuthUpsertReq,
-    #[serde(default)]
-    pub saml: SamlExternalAuthUpsertReq,
-    #[serde(default)]
-    pub scim: ScimExternalAuthUpsertReq,
-    #[serde(default)]
-    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
-}
-
-/// Internal Controller upsert payload for `POST /v1/ctrl/ops/auth/upsert`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControllerExternalAuthUpsertReq {
-    #[serde(default)]
-    pub oidc: OidcExternalAuthUpsertReq,
-    #[serde(default)]
-    pub saml: SamlExternalAuthUpsertReq,
-    #[serde(default)]
-    pub scim: ScimExternalAuthUpsertReq,
-    #[serde(default)]
-    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap_secrets: Option<ExternalAuthBootstrapSecrets>,
-}
-
-impl ControllerExternalAuthUpsertReq {
-    pub fn from_public(
-        req: ExternalAuthUpsertReq,
-        bootstrap_secrets: Option<ExternalAuthBootstrapSecrets>,
-    ) -> Self {
-        Self {
-            oidc: req.oidc,
-            saml: req.saml,
-            scim: req.scim,
-            workload_oidc_issuers: req.workload_oidc_issuers,
-            bootstrap_secrets: bootstrap_secrets.filter(|b| !b.is_empty()),
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_external_auth_fields(&self.oidc, &self.saml, &self.workload_oidc_issuers)?;
-        if let Some(bootstrap) = &self.bootstrap_secrets {
-            bootstrap.validate()?;
-        }
-        Ok(())
-    }
-}
-
-impl From<ExternalAuthUpsertReq> for ControllerExternalAuthUpsertReq {
-    fn from(req: ExternalAuthUpsertReq) -> Self {
-        Self::from_public(req, None)
-    }
-}
-
-impl ExternalAuthUpsertReq {
-    pub fn validate(&self) -> Result<()> {
-        validate_external_auth_fields(&self.oidc, &self.saml, &self.workload_oidc_issuers)
-    }
-}
+#[path = "auth_change.rs"]
+mod change;
+pub use change::{ControllerExternalAuthUpsertReq, ExternalAuthSection, ExternalAuthUpsertReq};
 
 fn validate_external_auth_fields(
     oidc: &OidcExternalAuthUpsertReq,
     saml: &SamlExternalAuthUpsertReq,
-    workload_oidc_issuers: &[WorkloadOidcIssuerConfig],
 ) -> Result<()> {
     validate_http_url_opt(&oidc.issuer_url, oidc.enabled, "OIDC issuer_url")?;
     if oidc.client_id.len() > 256 || (oidc.enabled && oidc.client_id.trim().is_empty()) {
         return Err(Error::InvalidArgument("invalid OIDC client_id".into()));
     }
     if let Some(secret) = &oidc.client_secret
-        && secret.len() > 1024
+        && (secret.len() > 1024 || secret.expose_secret().trim().starts_with("****"))
     {
         return Err(Error::InvalidArgument(
-            "OIDC client_secret exceeds 1024 bytes".into(),
+            "invalid or masked OIDC client_secret".into(),
         ));
     }
     if oidc.admin_claim.len() > 128
@@ -400,7 +340,6 @@ fn validate_external_auth_fields(
             ));
         }
     }
-    let _ = validate_workload_oidc_issuers(workload_oidc_issuers)?;
     Ok(())
 }
 
