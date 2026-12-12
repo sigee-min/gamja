@@ -32,12 +32,22 @@ pub struct RepoRecord {
     pub name: String,
     pub incarnation: String,
     pub dataset: u64,
+    #[serde(default)]
+    tag_index: TagIndex,
     #[serde(skip_serializing_if = "Option::is_none")]
     delete_operation: Option<String>,
     #[serde(default)]
     pub created_at_secs: u64,
     #[serde(default)]
     pub image_tag_mutability: ImageTagMutability,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum TagIndex {
+    #[default]
+    Start,
+    After(String),
+    Ready,
 }
 
 impl RepoRecord {
@@ -50,6 +60,7 @@ impl RepoRecord {
         Ok(Self {
             incarnation: wire::id()?,
             dataset: state.config.dataset.0,
+            tag_index: TagIndex::Ready,
             delete_operation: None,
             name: name.into(),
             created_at_secs,
@@ -96,7 +107,9 @@ fn repo_record_item(record: &RepoRecord) -> Result<Item> {
 mod lifecycle;
 pub(super) use lifecycle::guard;
 use lifecycle::resolve;
-pub(crate) use lifecycle::{active_repo, ensure_repo, load_repo, mark_repo, repo_exists};
+pub(crate) use lifecycle::{
+    active_repo, ensure_repo, indexed_repo, load_repo, mark_repo, repo_exists,
+};
 
 pub(crate) fn create_repo(
     state: &State,

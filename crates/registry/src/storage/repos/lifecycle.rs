@@ -137,3 +137,48 @@ pub(in crate::storage) fn guard(
         condition: rev_cond(active_repo(state, repo, incarnation)?),
     })
 }
+
+/// Upgrade a bounded page of existing tag projections. The marker and every
+/// rewritten row commit together. Concurrent retags invalidate the entire page.
+pub(crate) fn indexed_repo(state: &State, name: &str) -> Result<Option<RepoRecord>> {
+    let Some((mut repo, rev)) = load_repo(state, name)? else {
+        return Ok(None);
+    };
+    let after = match &repo.tag_index {
+        TagIndex::Ready => return Ok(Some(repo)),
+        TagIndex::Start => None,
+        TagIndex::After(t) => Some(t.as_str()),
+    };
+    let (tags, more) = crate::storage::list_tags(state, name, after, 16)?;
+    let mut items = Vec::with_capacity(tags.len() + 1);
+    for (tag, rev) in &tags {
+        items.push(TransactWriteAction::Put {
+            table_id: state.tables.tags().map_err(map_table_err)?,
+            item: crate::storage::tag_index::tag_item(&repo, tag)?,
+            condition: Some(rev_cond(*rev)),
+        });
+    }
+    repo.tag_index = if more {
+        TagIndex::After(tags.last().ok_or_else(invalid)?.0.name.clone())
+    } else {
+        TagIndex::Ready
+    };
+    items.push(TransactWriteAction::Put {
+        table_id: state.tables.repos().map_err(map_table_err)?,
+        item: repo_record_item(&repo)?,
+        condition: Some(rev_cond(rev)),
+    });
+    state
+        .tables
+        .client
+        .tables()
+        .transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items,
+        })
+        .map_err(map_table_err)?;
+    if more {
+        return Err(Error::busy());
+    }
+    Ok(Some(repo))
+}

@@ -408,19 +408,7 @@ pub(crate) fn put_manifest_bundle(
             incarnation: record.incarnation.clone(),
             name: tag_ref.to_owned(),
         };
-        let tbytes = encoded(&tag)?;
-        let trev = ChunkId::from_bytes(&tbytes);
-        let t_item = BTreeMap::from([
-            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
-            ("tag".to_owned(), AttributeValue::S(tag_sk(tag_ref))),
-            ("digest".to_owned(), AttributeValue::S(tag.digest)),
-            (
-                "repo_tag".to_owned(),
-                AttributeValue::S(format!("{repo}\0{tag_ref}")),
-            ),
-            ("val".to_owned(), AttributeValue::B(tbytes)),
-            ("rev".to_owned(), AttributeValue::B(trev.0.to_vec())),
-        ]);
+        let t_item = super::tag_index::tag_item(&marker, &tag)?;
         actions.push(TransactWriteAction::Put {
             table_id: tags_id,
             item: t_item,

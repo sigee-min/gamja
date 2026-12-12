@@ -326,7 +326,7 @@ pub(crate) mod tests {
     pub(crate) struct CountingTables {
         inner: MemTable,
         pub(crate) get_calls: Mutex<Vec<String>>,
-        query_calls: Mutex<usize>,
+        pub(crate) query_calls: Mutex<usize>,
         pub(crate) batch_calls: Mutex<Vec<usize>>,
         pub(crate) batch_keys: Mutex<Vec<TableKey>>,
         batch_fault: Mutex<BatchGetFault>,

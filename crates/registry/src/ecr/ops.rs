@@ -4,19 +4,19 @@ use super::{
     types::*,
 };
 use crate::{
-    manifest::{self, Record, Tag},
+    manifest::{self, Record},
     server::State,
     storage::{self, ImageTagMutability, RepoRecord},
     wire,
 };
-use std::collections::{BTreeMap, HashMap};
+mod images;
+pub(crate) use images::{describe_images, list_images};
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_PAGE_RESULTS: usize = 1000;
 const MAX_BATCH_IDS: usize = 100;
-const INTERNAL_QUERY_PAGE: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum TagStatus {
     Any,
     Tagged,
@@ -77,57 +77,6 @@ fn to_ecr_repo(ctx: &dyn EcrRequestContext, rec: &RepoRecord) -> EcrRepository {
     }
 }
 
-fn load_all_manifests(state: &State, repo: &str) -> Result<Vec<Record>, EcrError> {
-    let mut out = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let (batch, more) =
-            storage::list_manifests(state, repo, after.as_deref(), INTERNAL_QUERY_PAGE)?;
-        let last = batch.last().map(|(rec, _)| rec.digest.clone());
-        out.extend(batch.into_iter().map(|(rec, _)| rec));
-        if !more || last.is_none() {
-            break;
-        }
-        after = last;
-    }
-    Ok(out)
-}
-
-fn load_all_tags(state: &State, repo: &str) -> Result<Vec<Tag>, EcrError> {
-    let mut out = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let (batch, more) = storage::list_tags(state, repo, after.as_deref(), INTERNAL_QUERY_PAGE)?;
-        let last = batch.last().map(|(tag, _)| tag.name.clone());
-        out.extend(batch.into_iter().map(|(tag, _)| tag));
-        if !more || last.is_none() {
-            break;
-        }
-        after = last;
-    }
-    Ok(out)
-}
-
-fn live_tags_by_digest(manifests: &[Record], tags: Vec<Tag>) -> HashMap<String, Vec<String>> {
-    let incarnations: HashMap<&str, &str> = manifests
-        .iter()
-        .map(|rec| (rec.digest.as_str(), rec.incarnation.as_str()))
-        .collect();
-    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
-    for tag in tags {
-        if incarnations
-            .get(tag.digest.as_str())
-            .is_some_and(|inc| *inc == tag.incarnation)
-        {
-            grouped.entry(tag.digest).or_default().push(tag.name);
-        }
-    }
-    for names in grouped.values_mut() {
-        names.sort();
-    }
-    grouped
-}
-
 fn check_batch_len(len: usize, field: &str) -> Result<(), EcrError> {
     if len == 0 || len > MAX_BATCH_IDS {
         return Err(EcrError::invalid_parameter(format!(
@@ -143,12 +92,6 @@ fn image_failure(id: ImageIdentifier, code: &str, reason: &str) -> ImageFailure 
         failure_code: code.to_owned(),
         failure_reason: reason.to_owned(),
     }
-}
-
-fn image_id_cursor(id: &ImageIdentifier) -> String {
-    let digest = id.image_digest.as_deref().unwrap_or("");
-    let tag = id.image_tag.as_deref().unwrap_or("");
-    format!("{digest}\0{tag}")
 }
 
 pub(crate) fn create_repository(
@@ -216,141 +159,6 @@ pub(crate) fn delete_repository(
     Ok(DeleteRepositoryResp {
         repository: to_ecr_repo(ctx, &record),
     })
-}
-
-pub(crate) fn list_images(state: &State, req: ListImagesReq) -> Result<ListImagesResp, EcrError> {
-    let _repo = ensure_repo_exists(state, &req.repository_name)?;
-    let status = parse_tag_status(req.filter.as_ref())?;
-    let limit = parse_max_results(req.max_results)?;
-    let manifests = load_all_manifests(state, &req.repository_name)?;
-    let tags_by_digest =
-        live_tags_by_digest(&manifests, load_all_tags(state, &req.repository_name)?);
-
-    let mut entries: Vec<(String, ImageIdentifier)> = Vec::new();
-    let mut push_id = |digest: &str, tag: Option<String>| {
-        let id = ImageIdentifier {
-            image_digest: Some(digest.to_owned()),
-            image_tag: tag,
-        };
-        entries.push((image_id_cursor(&id), id));
-    };
-    for rec in &manifests {
-        let tags = tags_by_digest
-            .get(&rec.digest)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if status != TagStatus::Untagged {
-            for tag in tags {
-                push_id(&rec.digest, Some(tag.clone()));
-            }
-        }
-        if status != TagStatus::Tagged && tags.is_empty() {
-            push_id(&rec.digest, None);
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let filtered: Vec<(String, ImageIdentifier)> = match req.next_token.as_deref() {
-        Some(cursor) => entries
-            .into_iter()
-            .filter(|(k, _)| k.as_str() > cursor)
-            .collect(),
-        None => entries,
-    };
-    let more = filtered.len() > limit;
-    let page: Vec<(String, ImageIdentifier)> = filtered.into_iter().take(limit).collect();
-    let next_token = more.then(|| page.last().map(|(k, _)| k.clone())).flatten();
-    let image_ids = page.into_iter().map(|(_, id)| id).collect();
-    Ok(ListImagesResp {
-        image_ids,
-        next_token,
-    })
-}
-
-pub(crate) fn describe_images(
-    state: &State,
-    ctx: &dyn EcrRequestContext,
-    req: DescribeImagesReq,
-) -> Result<DescribeImagesResp, EcrError> {
-    let _repo = ensure_repo_exists(state, &req.repository_name)?;
-    let status = parse_tag_status(req.filter.as_ref())?;
-    let manifests = load_all_manifests(state, &req.repository_name)?;
-    let tags_by_digest =
-        live_tags_by_digest(&manifests, load_all_tags(state, &req.repository_name)?);
-
-    if let Some(ids) = req.image_ids.filter(|v| !v.is_empty()) {
-        if ids.len() > MAX_BATCH_IDS {
-            return Err(EcrError::invalid_parameter(format!(
-                "imageIds may contain at most {MAX_BATCH_IDS} entries"
-            )));
-        }
-        let mut by_digest: BTreeMap<String, Record> = BTreeMap::new();
-        for id in &ids {
-            let rec = resolve_requested_id(state, &req.repository_name, id)?;
-            by_digest.insert(rec.digest.clone(), rec);
-        }
-        let image_details = by_digest
-            .into_values()
-            .map(|rec| build_image_detail(ctx, &req.repository_name, rec, &tags_by_digest))
-            .collect();
-        return Ok(DescribeImagesResp {
-            image_details,
-            next_token: None,
-        });
-    }
-
-    let limit = parse_max_results(req.max_results)?;
-    let mut records: Vec<Record> = manifests
-        .into_iter()
-        .filter(|rec| {
-            let has_tags = tags_by_digest
-                .get(&rec.digest)
-                .is_some_and(|tags| !tags.is_empty());
-            match status {
-                TagStatus::Any => true,
-                TagStatus::Tagged => has_tags,
-                TagStatus::Untagged => !has_tags,
-            }
-        })
-        .collect();
-    records.sort_by(|a, b| a.digest.cmp(&b.digest));
-    if let Some(cursor) = req.next_token.as_deref() {
-        records.retain(|rec| rec.digest.as_str() > cursor);
-    }
-    let more = records.len() > limit;
-    let page: Vec<Record> = records.into_iter().take(limit).collect();
-    let next_token = more
-        .then(|| page.last().map(|r| r.digest.clone()))
-        .flatten();
-    let image_details = page
-        .into_iter()
-        .map(|rec| build_image_detail(ctx, &req.repository_name, rec, &tags_by_digest))
-        .collect();
-    Ok(DescribeImagesResp {
-        image_details,
-        next_token,
-    })
-}
-
-fn build_image_detail(
-    ctx: &dyn EcrRequestContext,
-    repo: &str,
-    rec: Record,
-    tags_by_digest: &HashMap<String, Vec<String>>,
-) -> ImageDetail {
-    let image_tags = tags_by_digest
-        .get(&rec.digest)
-        .filter(|tags| !tags.is_empty())
-        .cloned();
-    ImageDetail {
-        registry_id: ctx.registry_id().to_owned(),
-        repository_name: repo.to_owned(),
-        image_digest: rec.digest,
-        image_tags,
-        image_size_in_bytes: rec.size,
-        image_manifest_media_type: rec.media,
-        image_pushed_at: rec.pushed_at_secs,
-    }
 }
 
 fn resolve_requested_id(
@@ -470,7 +278,7 @@ pub(crate) fn batch_delete_image(
     state: &State,
     req: BatchDeleteImageReq,
 ) -> Result<BatchDeleteImageResp, EcrError> {
-    let _repo = ensure_repo_exists(state, &req.repository_name)?;
+    let repo = images::indexed_repo(state, &req.repository_name)?;
     check_batch_len(req.image_ids.len(), "imageIds")?;
     let mut deleted = Vec::new();
     let mut failures = Vec::new();
@@ -502,13 +310,26 @@ pub(crate) fn batch_delete_image(
                 ));
                 continue;
             };
-            for tag in load_all_tags(state, &req.repository_name)? {
-                if tag.digest == rec.digest && tag.incarnation == rec.incarnation {
-                    let _ = manifest::remove(state, &req.repository_name, &tag.name, None);
+            let mut after = None;
+            loop {
+                let tags = storage::digest_tags(state, &repo, &rec, after.as_deref(), 256)?;
+                after = tags.last().cloned();
+                let full = tags.len() == 256;
+                for tag in tags {
+                    let Some((current, rev)) = storage::load_tag(state, &repo.name, &tag)? else {
+                        continue;
+                    };
+                    if current.digest != rec.digest || current.incarnation != rec.incarnation {
+                        continue;
+                    }
+                    storage::delete_tag_if_rev(state, &repo.name, &tag, rev)?;
                     deleted.push(ImageIdentifier {
                         image_digest: Some(rec.digest.clone()),
-                        image_tag: Some(tag.name),
+                        image_tag: Some(tag),
                     });
+                }
+                if !full {
+                    break;
                 }
             }
             manifest::remove(state, &req.repository_name, digest, None)?;

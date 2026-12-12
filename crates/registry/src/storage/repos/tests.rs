@@ -468,3 +468,27 @@ fn registered_part_tracks_its_owner_and_a_prepared_guard_cannot_cross_recreation
     assert!(upload::finish(&state, name, &id, "api", &part.sha256).is_err());
     assert_eq!(ensure_repo(&state, name).unwrap(), replacement);
 }
+
+#[test]
+fn legacy_tag_projection_is_cut_over_only_on_final_page() {
+    use crate::console::tests::{CountingTables, seed_manifest_record, seed_tag_record};
+    let tables = Arc::new(CountingTables::default());
+    let mut state = test_state();
+    state.tables = storage::RegistryTables::ensure(tables.client()).unwrap();
+    let name = "legacy/app";
+    legacy(&state, name);
+    let digest = wire::sha(b"test");
+    seed_manifest_record(&tables, name, &digest, "live");
+    for i in 0..17 {
+        seed_tag_record(&tables, name, &format!("tag{i}"), &digest, "live");
+    }
+    assert!(indexed_repo(&state, name).is_err());
+    let marker = indexed_repo(&state, name).unwrap().unwrap();
+    let rec = crate::manifest::by_digest(&state, name, &digest).unwrap();
+    assert_eq!(
+        storage::digest_tags(&state, &marker, &rec, None, 20)
+            .unwrap()
+            .len(),
+        17
+    );
+}

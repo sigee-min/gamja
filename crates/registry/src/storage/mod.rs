@@ -2,7 +2,10 @@ mod gc;
 mod manifests;
 mod quota_stripes;
 mod repos;
+mod tag_index;
 mod uploads;
+pub(crate) use repos::indexed_repo;
+pub(crate) use tag_index::digest_tags;
 
 use crate::{
     server::State,
