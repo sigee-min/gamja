@@ -334,3 +334,78 @@ fn lost_seal_receipt_keeps_published_chunks_readable() -> Result<()> {
     assert_zero_residual_storage(&cluster.primary_stores, &[TABLE], &cluster.slab)?;
     assert_zero_residual_storage(&cluster.follower_stores, &[TABLE], &cluster.slab)
 }
+
+#[test]
+fn reopen_single_pointer_sparse_manifest_enumerate_thaw_and_drop() -> Result<()> {
+    use crate::{engine::visit_table_snapshot_extents, test_support::ReplicatedTableKvBridge};
+    use contracts::slab::TracedExtentRoot;
+    use model::binary::{Magic, seal_blake3_frame};
+    let mut cluster = K4TableCluster::new("single-pointer-sparse")?;
+    let index = keys::deterministic_index_id(INDEX);
+    let key = ColdSparseManifest::meta_key(TABLE, index)?;
+    let bucket = keys::sparse_bucket_id(TERM);
+    let magic = Magic::TableColdSparse.as_6();
+    for engine in &cluster.primary_engines {
+        engine.create_table(&hybrid_schema(TABLE, "single-pointer"))?;
+        write_doc(engine, 1, 1., None)?;
+        engine.seal_cold_sparse_lists(TABLE, INDEX, None)?;
+        let cold = load_cold_sparse_manifest_snap(
+            &engine.store.snapshot()?,
+            engine.slab_port().as_ref(),
+            TABLE,
+            index,
+        )?
+        .unwrap();
+        assert_eq!(cold.buckets[&bucket].len(), 1);
+        let ptr = cold.buckets[&bucket][0].encode()?;
+        // Original v2 layout, independent of the current writer.
+        let mut body = 2u16.to_le_bytes().to_vec();
+        body.extend_from_slice(&cold.manifest_epoch.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&bucket.to_le_bytes());
+        body.push(ptr.len() as u8);
+        body.extend_from_slice(&ptr);
+        let fixture = seal_blake3_frame(&magic, &body);
+        engine.execute_write_tx(
+            TABLE,
+            &WriteContext {
+                table_id: TABLE,
+                kind: WriteOpKind::BatchWrite,
+            },
+            |tx| tx.put_owned(key.clone(), fixture.clone()),
+        )?;
+    }
+    cluster.restart();
+    for s in 0..cluster.shard_count() {
+        let follower = cluster.follower_stores[s].clone();
+        let engine = TableEngine::with_bridge(
+            follower.clone(),
+            ReplicatedTableKvBridge::primary(follower, cluster.primary_stores[s].clone()),
+            cluster.slab.clone(),
+        );
+        check_postings(&engine, &[1.], true)?;
+        let snap = engine.store.snapshot()?;
+        let slab = engine.slab_port().as_ref();
+        let cold = load_cold_sparse_manifest_snap(&snap, slab, TABLE, index)?.unwrap();
+        let mut roots = Vec::new();
+        visit_table_snapshot_extents(&snap, slab, &mut |root: TracedExtentRoot| {
+            roots.push(root.ptr);
+            Ok(())
+        })?;
+        assert_eq!(roots, cold.buckets[&bucket]);
+        assert_eq!(roots.len(), 1);
+        drop(snap);
+        if s % 2 == 0 {
+            write_doc(&engine, 2, 2., None)?;
+            check_postings(&engine, &[1., 2.], false)?;
+            engine.seal_cold_sparse_lists(TABLE, INDEX, None)?;
+            let raw = engine.store.snapshot()?.get(&key)?.unwrap();
+            assert_eq!(&raw[6..8], &3u16.to_le_bytes());
+            check_postings(&engine, &[1., 2.], true)?;
+        }
+        engine.delete_table(TABLE)?;
+    }
+    cluster.restart();
+    assert_zero_residual_storage(&cluster.primary_stores, &[TABLE], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[TABLE], &cluster.slab)
+}

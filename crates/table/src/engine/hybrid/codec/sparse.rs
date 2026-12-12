@@ -219,13 +219,26 @@ impl ColdSparseManifest {
         mut r: ManifestReader<'_>,
         mut emit: impl FnMut(u32, ExtentPtr) -> Result<()>,
     ) -> Result<u64> {
-        let epoch = r.header(COLD_SPARSE_MAGIC, COLD_SPARSE_VERSION)?;
+        let (version, epoch) = r.header(COLD_SPARSE_MAGIC, 2..=COLD_SPARSE_VERSION)?;
         let mut previous = None;
         for _ in 0..r.count(MAX_COLD_BUCKETS, "buckets")? {
             let id = r.next_id(&mut previous)?;
+            if id as usize >= MAX_COLD_BUCKETS {
+                return Err(Error::corruption("invalid sparse bucket id"));
+            }
+            // V2 stored just the length-prefixed pointer after each id.
+            // Emit it through the same sequence visitor used by roots and drop.
+            if version == 2 {
+                let ptr = r.pointer()?;
+                if bucket_chunks(u64::from(ptr.raw_len))? != 1 {
+                    return Err(Error::corruption("invalid single sparse bucket"));
+                }
+                emit(id, ptr)?;
+                continue;
+            }
             let mut remaining = r.u64()?;
             let count = bucket_chunks(remaining)?;
-            if id as usize >= MAX_COLD_BUCKETS || r.u32()? as usize != count {
+            if r.u32()? as usize != count {
                 return Err(Error::corruption("invalid sparse bucket descriptor"));
             }
             for _ in 0..count {
