@@ -304,7 +304,7 @@ impl KvGatewayConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
-            plane_isolation: None,
+            plane_isolation: Some(&mut self.plane_isolation),
         }
     }
 
@@ -485,6 +485,46 @@ impl KvGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_environment_overrides_only_supplied_limits() {
+        let load = |limit: &str| {
+            KvGatewayConfig::from_env_with(|key| match key {
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => Some("127.0.0.1".into()),
+                "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => Some("6379".into()),
+                "GAMJA_DP_MAX_CONCURRENT" => Some(limit.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            load("4")
+                .unwrap()
+                .effective_plane_isolation()
+                .data
+                .max_concurrent,
+            4
+        );
+        assert!(load("0").is_err());
+        let mut config: KvGatewayConfig = toml::from_str(
+            r#"
+            public_endpoint_host = "edge.example.test"
+            public_endpoint_port = 6379
+            [plane_isolation.control]
+            max_concurrent = 3
+            [plane_isolation.data]
+            max_concurrent = 8
+            burst = 123
+        "#,
+        )
+        .unwrap();
+        let mut expected = config.effective_plane_isolation();
+        expected.data.max_concurrent = 4;
+        config
+            .apply_env_with(|key| (key == "GAMJA_DP_MAX_CONCURRENT").then(|| "4".into()))
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.effective_plane_isolation(), expected);
+    }
 
     #[test]
     fn plane_isolation_defaults_partial_toml_and_fail_closed_validation() {
