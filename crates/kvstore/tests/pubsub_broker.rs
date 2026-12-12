@@ -529,3 +529,29 @@ async fn shared_patterns_survive_partial_removal_and_cancelled_join_in_one_scope
     assert_eq!(broker.active_poller_count().await, 0);
     broker.shutdown().await;
 }
+
+#[test]
+fn scope_and_engine_share_tenant_byte_and_delimiter_checks() {
+    use kvstore::Keyspace;
+    for (value, valid) in [
+        ("", false),
+        ("x:y", false),
+        ("a/b", true),
+        ("a\n", true),
+        (&"é".repeat(64), true),
+        (&"x".repeat(129), false),
+    ] {
+        for (namespace, cluster) in [(value, "ok"), ("ok", value)] {
+            let scope = PubSubScope::new(namespace, cluster);
+            let mut keys = Keyspace {
+                namespace: namespace.into(),
+                cluster: cluster.into(),
+                db: 15,
+            };
+            assert_eq!(scope.validate().is_ok(), valid);
+            assert_eq!(keys.validate(), scope.validate());
+            keys.db = 16;
+            assert!(keys.validate().is_err());
+        }
+    }
+}

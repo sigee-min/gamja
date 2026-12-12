@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::ddb_fanout::{PUBSUB_STRIPES, channel_stripe};
 use super::poller::StripePollerHandle;
-use crate::engine::schema::MAX_TENANT_SEGMENT_BYTES;
+use crate::engine::schema::validate_tenant;
 use crate::resp::{RespValue, RespVersion, encoded_len};
 
 /// Tenant & cluster isolation scope for Pub/Sub channels and patterns.
@@ -29,19 +29,7 @@ impl PubSubScope {
     }
 
     pub fn validate(&self) -> Result<(), RespValue> {
-        if self.namespace.is_empty()
-            || self.namespace.len() > MAX_TENANT_SEGMENT_BYTES
-            || self.namespace.contains(':')
-        {
-            return Err(RespValue::error("ERR invalid namespace"));
-        }
-        if self.cluster.is_empty()
-            || self.cluster.len() > MAX_TENANT_SEGMENT_BYTES
-            || self.cluster.contains(':')
-        {
-            return Err(RespValue::error("ERR invalid cluster"));
-        }
-        Ok(())
+        validate_tenant(&self.namespace, &self.cluster)
     }
 }
 

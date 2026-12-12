@@ -70,21 +70,22 @@ pub struct Keyspace {
     pub db: u8,
 }
 
+pub(crate) fn validate_tenant(namespace: &str, cluster: &str) -> Result<(), RespValue> {
+    for (segment, error) in [
+        (namespace, "ERR invalid namespace"),
+        (cluster, "ERR invalid cluster"),
+    ] {
+        if segment.is_empty() || segment.len() > MAX_TENANT_SEGMENT_BYTES || segment.contains(':') {
+            return Err(RespValue::error(error));
+        }
+    }
+    Ok(())
+}
+
 impl Keyspace {
     /// Validate keyspace bounds and delimiter safety fail-closed.
     pub fn validate(&self) -> Result<(), RespValue> {
-        if self.namespace.is_empty()
-            || self.namespace.len() > MAX_TENANT_SEGMENT_BYTES
-            || self.namespace.contains(':')
-        {
-            return Err(RespValue::error("ERR invalid namespace"));
-        }
-        if self.cluster.is_empty()
-            || self.cluster.len() > MAX_TENANT_SEGMENT_BYTES
-            || self.cluster.contains(':')
-        {
-            return Err(RespValue::error("ERR invalid cluster"));
-        }
+        validate_tenant(&self.namespace, &self.cluster)?;
         if self.db > MAX_DB_INDEX {
             return Err(RespValue::error("ERR DB index is out of range"));
         }
