@@ -392,3 +392,61 @@ fn double_lengths_and_wire_spelling_match_for_both_protocols() {
         }
     }
 }
+
+#[test]
+fn all_bulk_kinds_resume_and_enforce_null_trailer_and_frame_rules() {
+    use kvstore::resp::MAX_FRAME_BYTES;
+    for (tag, expected) in [
+        ('$', RespValue::bulk("txt:x")),
+        ('!', RespValue::BulkError(Bytes::from_static(b"txt:x"))),
+        (
+            '=',
+            RespValue::VerbatimString {
+                format: *b"txt",
+                data: Bytes::from_static(b"x"),
+            },
+        ),
+    ] {
+        let mut decoder = RespDecoder::new();
+        let mut buf = BytesMut::new();
+        for byte in format!("{tag}5\r\ntxt:x\r").bytes() {
+            buf.extend_from_slice(&[byte]);
+            assert_eq!(decoder.decode(&mut buf), Ok(None));
+        }
+        buf.extend_from_slice(b"\n");
+        assert_eq!(decoder.decode(&mut buf), Ok(Some(expected)));
+        buf.extend_from_slice(format!("{tag}-1\r\n").as_bytes());
+        if tag == '$' {
+            assert_eq!(decoder.decode(&mut buf), Ok(Some(RespValue::Null)));
+        } else {
+            assert!(matches!(
+                decoder.decode(&mut buf),
+                Err(RespDecodeError::InvalidLength(_))
+            ));
+        }
+        buf.clear();
+        buf.extend_from_slice(format!("{tag}5\r\ntxt:x").as_bytes());
+        assert_eq!(decoder.decode(&mut buf), Ok(None));
+        buf.extend_from_slice(b"XX");
+        assert_eq!(decoder.decode(&mut buf), Err(RespDecodeError::InvalidCrlf));
+        buf.clear();
+        let header = format!("{tag}{MAX_BULK_BYTES}\r\n");
+        let prefix = MAX_FRAME_BYTES - MAX_BULK_BYTES - header.len() - 2;
+        for extra in [0, 1] {
+            buf.clear();
+            decoder.reset();
+            buf.extend_from_slice(b"*2\r\n+");
+            buf.resize(prefix - 2 + extra, b'x');
+            buf.extend_from_slice(b"\r\n");
+            buf.extend_from_slice(header.as_bytes());
+            let result = decoder.decode(&mut buf);
+            if extra == 0 {
+                assert_eq!(result, Ok(None));
+            } else {
+                assert!(
+                    matches!(result, Err(RespDecodeError::FrameTooLarge {len,..}) if len == MAX_FRAME_BYTES + 1)
+                );
+            }
+        }
+    }
+}
