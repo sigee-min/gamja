@@ -87,8 +87,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["log", "lo
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc", "ring", "std"] }
 schemars = { version = "1.2.1", features = ["derive", "schemars_derive", "std"] }
-serde = { version = "1.0.229", features = ["alloc", "derive", "serde_derive", "std"] }
-serde_core = { version = "1.0.229", features = ["alloc", "result", "std"] }
+serde = { version = "1.0.229", features = ["alloc", "derive", "rc", "serde_derive", "std"] }
+serde_core = { version = "1.0.229", features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1.0.157", features = ["alloc", "std"] }
 sha2 = { version = "0.11.1", features = ["alloc", "oid", "zeroize"] }
 signature = { version = "3.0.0", default-features = false, features = ["alloc", "digest", "rand_core"] }
