@@ -804,3 +804,71 @@ fn preflight_storage_size_limits_and_auth_debug_redaction() {
     assert!(!dbg.contains("super-secret-password-98765"));
     assert!(dbg.contains("REDACTED"));
 }
+
+#[test]
+fn batch_metadata_corruption_matches_get_even_with_absent_keys() {
+    use contracts::table::{PutItemReq, ReturnValues, TablePort};
+
+    let (engine, table, _) = make_engine(1_000);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+    assert_eq!(
+        exec(&engine, &mut sess, &["MSET", "live", "v", "bad", "x"]),
+        RespValue::ok()
+    );
+    let pk = schema::data_pk(&sess.keyspace(), b"bad").unwrap();
+    let mut item = table.get_raw_row(&pk, schema::META_SK).unwrap();
+    item.remove(schema::ATTR_INCARNATION).unwrap();
+    table
+        .put_item(&PutItemReq {
+            table_id: TableId(99),
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+
+    let error = exec(&engine, &mut sess, &["GET", "bad"]);
+    assert_eq!(
+        error,
+        RespValue::error("ERR corrupt key metadata: missing incarnation")
+    );
+    for cmd in ["MGET", "EXISTS"] {
+        assert_eq!(
+            exec(&engine, &mut sess, &[cmd, "missing", "live", "bad"]),
+            error,
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn batch_metadata_preserves_absence_expiry_types_and_duplicates() {
+    let (engine, _, clock) = make_engine(1_000);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "live", "v"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "old", "x", "PX", "1"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSET", "hash", "f", "v"]),
+        RespValue::integer(1)
+    );
+    clock.advance_ms(1);
+    let mut args = ["MGET", "live", "missing", "old", "hash", "live"];
+    assert_eq!(
+        exec(&engine, &mut sess, &args),
+        RespValue::Array(vec![
+            RespValue::bulk("v"),
+            RespValue::Null,
+            RespValue::Null,
+            RespValue::Null,
+            RespValue::bulk("v")
+        ])
+    );
+    args[0] = "EXISTS";
+    assert_eq!(exec(&engine, &mut sess, &args), RespValue::integer(3));
+}

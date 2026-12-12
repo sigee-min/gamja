@@ -156,10 +156,12 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
 
     let now = engine.now_ms();
     let mut live_pks = HashSet::with_capacity(items.len());
-    for mut item in items {
-        if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK)
-            && schema::parse_meta(item).is_ok_and(|m| m.is_live(now))
-        {
+    for item in items {
+        let (pk, meta) = match super::multi_get::parse_batch_meta(item) {
+            Ok(pair) => pair,
+            Err(e) => return e,
+        };
+        if meta.is_live(now) {
             live_pks.insert(pk);
         }
     }

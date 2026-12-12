@@ -218,11 +218,13 @@ pub(super) fn cmd_hmget(
             let sk = schema::hash_sk(meta.version, field)?;
             Ok((sk.clone(), schema::table_key(pk.clone(), sk)))
         },
-        |mut item| match (item.remove(ATTR_SK), item.remove(ATTR_VAL)) {
-            (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) => {
-                Some((sk, Bytes::from(val)))
-            }
-            _ => None,
+        |mut item| {
+            Ok(match (item.remove(ATTR_SK), item.remove(ATTR_VAL)) {
+                (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) => {
+                    Some((sk, Bytes::from(val)))
+                }
+                _ => None,
+            })
         },
     )
 }
