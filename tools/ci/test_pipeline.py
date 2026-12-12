@@ -14,7 +14,6 @@ import subprocess
 import sys
 import argparse
 import tempfile
-import textwrap
 import threading
 import time
 import unittest
@@ -36,6 +35,7 @@ import runner
 import tiers
 import timing
 import workflow_checks
+import web
 import components
 import deploy
 import deploy_compose
@@ -635,66 +635,73 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(runner.run_commands(selected), 1)
 
     def test_dashboard_artifacts_precede_smoke_independently_of_web_and_build(self) -> None:
-        metadata = pipeline.workspace_metadata(pipeline.REPO_ROOT)
+        metadata = _metadata()
         for paths, expected in (
             (["crates/kvstore/src/engine/hash.rs"], (True, True, False, False)),
-            (["scripts/ci/smoke_edge.sh"], (True, True, False, False)),
+            (["tools/ci/smoke_edge.sh"], (True, True, False, False)),
             (["README.md"], (False, False, False, False)),
             (["crates/dashboard/web/package-lock.json"], (False, False, True, True)),
             ([], (True, True, True, True)),
         ):
-            scope = pipeline.affected.ci_scope(paths, metadata, full=not paths)
-            outputs = dict(line.split("=", 1) for line in pipeline.affected.format_ci_scope(scope))
-            keys = ("smoke", "lint_ui", "web", "build_ui")
-            self.assertEqual(tuple(outputs[k] for k in keys), tuple(str(v).lower() for v in expected), paths)
+            scope = affected.ci_scope(paths, metadata, full=not paths)
+            outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
+            self.assertEqual(scope["smoke"], expected[0], paths)
+            keys = ("lint_ui", "web", "build_ui")
+            self.assertEqual(tuple(outputs[k] for k in keys), tuple(str(v).lower() for v in expected[1:]), paths)
 
-        jobs = pipeline.job_blocks(CI_YML)
+        jobs = workflow_checks.job_blocks(CI_YML)
         lint = jobs["lint"]
         order = [
+            "Log dashboard bundles before restore",
             "if: steps.scope.outputs.lint_ui == 'true'", "actions/cache/restore@",
-            "if: steps.ui-cache.outcome == 'success'", "check-ui-dist --probe",
+            "if: steps.ui-cache.outcome == 'success'", "web.py probe",
             "if: steps.ui-dist.outputs.ready == 'false'", 'node-version: "22"',
-            "if: steps.ui-dist.outputs.ready == 'false'", "run build:verify",
-            "python3 scripts/ci/pipeline.py check-ui-dist\n", "bash scripts/ci/smoke_edge.sh",
+            "if: steps.ui-dist.outputs.ready == 'false'", "python3 tools/ci/web.py build",
+            "run: python3 tools/ci/lint.py\n",
         ]
         pos = 0
         for marker in order:
             pos = lint.index(marker, pos) + len(marker)
         self.assertNotIn("continue-on-error", lint[:pos])
+        self.assertNotIn("npm", SMOKE_EDGE)
+        self.assertIn("with: &ui-restore-inputs", lint)
+        self.assertIn("key: ui-dist-v2-", lint)
+        self.assertIn("with: *ui-restore-inputs", jobs["build"])
         self.assertIn("if: needs.lint.outputs.build_ui == 'true'", jobs["build"])
         self.assertIn("if: needs.lint.outputs.web == 'true'", jobs["web"])
 
     def test_dashboard_cache_and_failed_prebuild(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            command = [sys.executable, pipeline.__file__, "check-ui-dist"]
+            command = [sys.executable, web.__file__]
 
             def probe(hit: bool) -> str:
                 return subprocess.check_output(
-                    [*command, "--probe"], cwd=tmp, text=True, env=dict(os.environ, CACHE_HIT=str(hit).lower()),
+                    [*command, "probe"], cwd=tmp, text=True, env=dict(os.environ, CACHE_HIT=str(hit).lower()),
                 ).strip()
 
             self.assertEqual(probe(False), "ready=false")
-            files = [pathlib.Path(tmp, directory, asset) for directory in pipeline.UI_DIST_DIRS
+            files = [pathlib.Path(tmp, directory, asset) for directory in ci_policy.UI_DIST_DIRS
                      for asset in ("index.html", "assets/console.js", "assets/console.css")]
             for path in files:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("asset")
             self.assertEqual(probe(True), "ready=true")
-            subprocess.run(command, cwd=tmp, check=True)
+            scope = affected.ci_scope(["tools/ci/smoke_edge.sh"], _metadata())
+            plan = planning.create_plan(scope)
+            with mock.patch.dict(os.environ, GITHUB_JOB="lint"), mock.patch.object(web.JobRunner, "phase", return_value=0), \
+                    mock.patch.object(web, "UI_DIST_DIRS", [pathlib.Path(tmp, d) for d in ci_policy.UI_DIST_DIRS]):
+                self.assertEqual(web.execute(plan, "build"), 0)
+                files[-1].write_text("")
+                self.assertEqual(web.execute(plan, "build"), 1)
+                files[-1].write_text("asset")
+            with mock.patch.dict(os.environ, GITHUB_JOB="build"), self.assertRaisesRegex(SystemExit, "unexpected dashboard"):
+                web.execute(plan, "build")
             for path in files:
                 path.unlink()
                 self.assertEqual(probe(True), "ready=false", path)
                 path.write_text("asset")
             files[-1].write_text("")
             self.assertEqual(probe(True), "ready=false")
-            failed = subprocess.run(command, cwd=tmp, text=True, capture_output=True)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn("dist-admin/assets/console.css", failed.stderr)
-
-        gate = pipeline.job_blocks(CI_YML)["test-and-deploy"]
-        results = {"lint": {"result": "failure", "outputs": {}}}
-        with mock.patch.dict(os.environ, RESULTS=json.dumps(results)), self.assertRaisesRegex(SystemExit, "lint"):
-            exec(textwrap.dedent(gate.split("        run: |\n")[1]), {})
 
     @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
     def test_scope_graph_and_gate(self) -> None:
@@ -739,7 +746,7 @@ class WorkflowTests(unittest.TestCase):
                         if status != results[job]["result"]:
                             with self.assertRaises(SystemExit):
                                 verify(results | {job: results[job] | {"result": status}})
-                for field in ("web", "build", "plan", "lint", "ui"):
+                for field in ("web", "build", "plan", "lint", "lint_ui", "build_ui"):
                     with self.assertRaises(KeyError):
                         verify(results | {"lint": {"result": "success", "outputs":
                                {k: v for k, v in outputs.items() if k != field}}})
@@ -791,7 +798,6 @@ class WorkflowTests(unittest.TestCase):
             publish.assert_called_once_with("current")
 
     def test_web_fails_when_selected_commands_fail(self):
-        import web
 
         scope = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], _metadata())
         plan = planning.create_plan(scope)

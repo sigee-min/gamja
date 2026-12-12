@@ -260,7 +260,7 @@ dispatch_check() {
       exec python3 tools/ci/affected.py lint --changed-only ${1+"$@"}
       ;;
     deny)
-      exec cargo deny check --config .config/deny.toml advisories licenses bans sources
+      exec cargo deny --config .config/deny.toml check advisories licenses bans sources
       ;;
     fmt)
       exec cargo fmt --all --check ${1+"$@"}

@@ -2,14 +2,35 @@
 import json
 import os
 import sys
+from pathlib import Path
 
+from ci_policy import UI_DIST_DIRS
 from planning import validate
 from runner import JobRunner, run_parallel
 
 
+def check_dist(*, probe=False):
+    missing = [
+        path for directory in UI_DIST_DIRS
+        for asset in ("index.html", "assets/console.js", "assets/console.css")
+        if not (path := Path(directory) / asset).is_file() or not path.stat().st_size
+    ]
+    if probe:
+        ready = os.environ.get("CACHE_HIT") == "true" and not missing
+        print(f"ready={str(ready).lower()}")
+    elif missing:
+        print("Missing or empty dashboard assets:", *missing, file=sys.stderr)
+        return 1
+    return 0
+
+
 def execute(plan, mode):
     validate(plan)
-    if mode not in ("build", "check") or not plan["scope"]["ui" if mode == "build" else "web"]:
+    gate = {
+        "check": "web",
+        "build": {"lint": "lint_ui", "build": "build_ui"}.get(os.getenv("GITHUB_JOB")),
+    }.get(mode)
+    if not gate or not plan["scope"][gate]:
         raise SystemExit("unexpected dashboard work")
     runner = JobRunner(plan["phase_seconds"])
     npm = ["npm", "--prefix", "crates/dashboard/web"]
@@ -20,7 +41,7 @@ def execute(plan, mode):
         return runner.phase("web-build", [*npm, "run", "build:verify"])
 
     if mode == "build":
-        return build()
+        return build() or check_dist()
     results = run_parallel([
         ("types", lambda: runner.phase("web-types", [*npm, "run", "typecheck"])),
         ("audit", lambda: runner.phase("web-audit", [*npm, "audit", "--audit-level=high"])),
@@ -33,4 +54,6 @@ def execute(plan, mode):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["probe"]:
+        raise SystemExit(check_dist(probe=True))
     raise SystemExit(execute(json.loads(os.environ["CI_PLAN"]), sys.argv[1]))

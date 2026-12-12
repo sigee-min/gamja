@@ -116,7 +116,7 @@ def job_outputs(plan):
         f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
         *(f"{key}={str(scope[key]).lower()}" for key in (
-            "web", "ui", "full", "pipeline_tests",
+            "web", "lint_ui", "build_ui", "full", "pipeline_tests",
         )),
     ]
 
@@ -193,7 +193,7 @@ def verify_results(jobs):
         raise SystemExit("Unverified empty scope")
     for line in job_outputs(plan):
         key, value = line.split("=", 1)
-        if key in ("build", "web", "ui", "lint", "metrics", "packed", "clippy_scope"):
+        if key in ("build", "web", "lint_ui", "build_ui", "lint", "metrics", "packed", "clippy_scope"):
             if outputs[key] != value:
                 raise SystemExit(f"Inconsistent selection for {key}")
     if outputs["local_test"] != ("success" if plan["packed"] else "skipped"):

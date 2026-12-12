@@ -40,7 +40,8 @@ jobs:
     env:
       RUSTC_WRAPPER: sccache
     outputs:
-      ui: ${{ steps.scope.outputs.ui }}
+      lint_ui: ${{ steps.scope.outputs.lint_ui }}
+      build_ui: ${{ steps.scope.outputs.build_ui }}
       plan: ${{ steps.scope.outputs.plan }}
       clippy_scope: ${{ steps.scope.outputs.clippy_scope }}
       lint: ${{ steps.scope.outputs.lint }}
@@ -71,25 +72,40 @@ jobs:
         if: steps.scope.outputs.clippy_scope != ''
         run: python3 tools/ci/lint.py format
 
+      - name: Log dashboard bundles before restore
+        run: |
+          for dir in crates/dashboard/ui/dist-{user,admin}; do
+            if [[ -d "$dir" ]]; then echo "$dir present"; else echo "$dir absent"; fi
+          done
+
       - id: ui-cache
-        if: steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true'
+        if: steps.scope.outputs.lint_ui == 'true'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        with: &ui-restore-inputs
           path: |
             crates/dashboard/ui/dist-user
             crates/dashboard/ui/dist-admin
-          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
+          key: ui-dist-v2-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
 
-      - name: Setup Node.js (on UI dist cache miss)
-        if: ${{ steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+      - &ui-probe
+        id: ui-dist
+        name: Validate restored dashboard bundles
+        if: steps.ui-cache.outcome == 'success'
+        env:
+          CACHE_HIT: ${{ steps.ui-cache.outputs.cache-hit }}
+        run: python3 tools/ci/web.py probe >> "$GITHUB_OUTPUT"
+
+      - &ui-node
+        name: Setup Node.js (on UI dist cache miss)
+        if: steps.ui-dist.outputs.ready == 'false'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           package-manager-cache: false
 
       - name: Build & verify dashboard UI dist (on cache miss)
-        if: ${{ steps.scope.outputs.lint == 'true' && steps.scope.outputs.ui == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+        if: steps.ui-dist.outputs.ready == 'false'
         env:
           CI_PLAN: ${{ steps.scope.outputs.plan }}
         run: python3 tools/ci/web.py build
@@ -228,24 +244,15 @@ jobs:
         run: python3 tools/ci/actions.py disk
 
       - id: ui-cache
-        if: needs.lint.outputs.ui == 'true'
+        if: needs.lint.outputs.build_ui == 'true'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            crates/dashboard/ui/dist-user
-            crates/dashboard/ui/dist-admin
-          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
+        with: *ui-restore-inputs
 
-      - name: Setup Node.js (on UI dist cache miss)
-        if: ${{ needs.lint.outputs.ui == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          package-manager-cache: false
-
+      - *ui-probe
+      - *ui-node
       - name: Build & verify dashboard UI dist (on cache miss)
-        if: ${{ needs.lint.outputs.ui == 'true' && steps.ui-cache.outputs.cache-hit != 'true' }}
+        if: steps.ui-dist.outputs.ready == 'false'
         env:
           CI_PLAN: ${{ needs.lint.outputs.plan }}
         run: python3 tools/ci/web.py build

@@ -371,6 +371,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     affected_tests = dag or "affected_tests" in units or bool(tests & SPAWN_BINARIES.keys())
     lint = bool(clippy_packages) or console or smoke or pipeline_tests or affected_tests
     web = full or "dashboard" in rust_packages or "web" in units
+    build_ui = web or console or bool(build & {"dashboard", CONSOLE_PACKAGE})
     selected = test_packages | fixed
     signals = {
         "lint": lint, "web": web, "console": console, "smoke": smoke,
@@ -397,7 +398,8 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "excluded": sorted((testable_all | FIXED_CONSUMERS) - selected),
         "deploy_checks": sorted(deploy),
         "dag": dag,
-        "ui": web or console or bool(build & {"dashboard", CONSOLE_PACKAGE}),
+        "lint_ui": lint and (smoke or build_ui),
+        "build_ui": build_ui,
         "full": full,
         "packages": sorted(packages),
         "test_packages": sorted(test_packages),
