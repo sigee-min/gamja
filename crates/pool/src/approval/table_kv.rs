@@ -2,7 +2,7 @@
 
 mod deadline;
 mod retirement;
-use super::TableKvProjectObserver;
+use super::{TableKvProjectObserver, acquisition};
 use bytes::Bytes;
 use contracts::{
     storage::{Tkv1Decoder, is_authoritative_kv_key},
@@ -10,6 +10,7 @@ use contracts::{
 };
 pub(super) use deadline::{commit_before, decide_batch, has_deadline};
 use model::{Error, Result};
+use replication::slab::SlabFabric;
 use std::{
     sync::{
         Arc, OnceLock,
@@ -108,6 +109,7 @@ pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
 
 pub(crate) struct ValidatedTableKvBatch {
     deadline: Option<deadline::DeadlinePhase>,
+    term: Option<contracts::replication::AuthorityTerm>,
     payload: Bytes,
     op_count: usize,
     max_pages: usize,
@@ -116,11 +118,25 @@ pub(crate) struct ValidatedTableKvBatch {
 
 impl ValidatedTableKvBatch {
     pub(crate) fn new(store: &Store, payload: Bytes) -> Result<Self> {
+        Self::validate(store, payload, is_allowed_tkv1_kv_key)
+    }
+
+    pub(super) fn acquisition(
+        store: &Store,
+        payload: Bytes,
+        term: contracts::replication::AuthorityTerm,
+    ) -> Result<Self> {
+        let mut batch = Self::validate(store, payload, acquisition::projection_key)?;
+        batch.term = Some(term);
+        Ok(batch)
+    }
+
+    fn validate(store: &Store, payload: Bytes, allowed: fn(&[u8]) -> bool) -> Result<Self> {
         let decoder = tkv1_decoder(store, &payload)?;
         let op_count = decoder.operation_count();
         let mut max_pages = 0usize;
         let mut transaction_bytes = 0usize;
-        decoder.visit(is_allowed_tkv1_kv_key, |op| {
+        decoder.visit(allowed, |op| {
             let (key, value) = match op {
                 TableKvOp::Put(key, value) => (key.len(), Some(value.len())),
                 TableKvOp::Delete(key) => (key.len(), None),
@@ -135,6 +151,7 @@ impl ValidatedTableKvBatch {
         })?;
         Ok(Self {
             deadline: None,
+            term: None,
             payload,
             op_count,
             max_pages,
@@ -166,7 +183,7 @@ pub(super) fn apply_tkv1_with_generation(store: &Store, bytes: &[u8]) -> Result<
         return store.generation().map(Some);
     }
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation, None, None, ApplyMode::Local)
+    apply_ops_to_store(store, decoder, &reservation, None, ApplyMode::Local, ProjectionSlabs::default())
 }
 
 fn project_tkv1_decoder<'a>(
@@ -252,14 +269,20 @@ impl ApplyReservation {
     }
 }
 
+#[derive(Default)]
+struct ProjectionSlabs<'a> {
+    replay: Option<&'a dyn contracts::slab::SlabPort>,
+    fabric: Option<&'a SlabFabric>,
+}
+
 fn project_ops(
     store: &Store,
     decoder: Tkv1Decoder<'_>,
     reservation: &ApplyReservation,
     observer: Option<&TableKvProjectObserver>,
-    replay_slab: Option<&dyn contracts::slab::SlabPort>,
     origin: Option<ProjectionOrigin>,
     mutation: &[u8],
+    slabs: ProjectionSlabs<'_>,
 ) -> Result<Option<u64>> {
     if mutation.len() == deadline::GUARDED_BYTES {
         return deadline::project(
@@ -275,19 +298,32 @@ fn project_ops(
         decoder,
         reservation,
         observer,
-        replay_slab,
         ApplyMode::Approved(origin),
+        slabs,
     )
 }
 
-type Edits<'a> = (Vec<KvGuard<'a>>, Vec<KvOp<'a>>, bool);
-fn decode_edits(decoder: Tkv1Decoder<'_>, extra: usize) -> Result<Edits<'_>> {
+struct Edits<'a> {
+    guards: Vec<KvGuard<'a>>,
+    ops: Vec<KvOp<'a>>,
+    needs_cow: bool,
+    receipt: Option<&'a [u8]>,
+}
+fn decode_edits(
+    decoder: Tkv1Decoder<'_>,
+    extra: usize,
+    allowed: fn(&[u8]) -> bool,
+) -> Result<Edits<'_>> {
+    let mut receipt = None;
     let count = decoder.operation_count();
     let mut needs_cow = false;
     let mut guards = Vec::with_capacity(count);
     let mut kv_ops = Vec::with_capacity(count + extra);
-    decoder.visit(is_allowed_tkv1_kv_key, |op| match op {
+    decoder.visit(allowed, |op| match op {
         TableKvOp::Put(k, v) => {
+            if acquisition::ledger_key(k) {
+                receipt = Some(k);
+            }
             needs_cow |= is_cow_gen_key(k);
             kv_ops.push(KvOp::Put(k, v));
         }
@@ -298,7 +334,12 @@ fn decode_edits(decoder: Tkv1Decoder<'_>, extra: usize) -> Result<Edits<'_>> {
         TableKvOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
         TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
     })?;
-    Ok((guards, kv_ops, needs_cow))
+    Ok(Edits {
+        guards,
+        ops: kv_ops,
+        needs_cow,
+        receipt,
+    })
 }
 
 fn apply_ops_to_store(
@@ -306,8 +347,8 @@ fn apply_ops_to_store(
     decoder: Tkv1Decoder<'_>,
     reservation: &ApplyReservation,
     observer: Option<&TableKvProjectObserver>,
-    replay_slab: Option<&dyn contracts::slab::SlabPort>,
     mode: ApplyMode,
+    slabs: ProjectionSlabs<'_>,
 ) -> Result<Option<u64>> {
     let count = decoder.operation_count();
     if count != reservation.count {
@@ -319,9 +360,18 @@ fn apply_ops_to_store(
         ApplyMode::Approved(origin) => origin.as_ref(),
         ApplyMode::Local => None,
     };
-    let (guards, mut kv_ops, needs_cow) = decode_edits(decoder, usize::from(origin.is_some()))?;
+    let allowed = match mode {
+        ApplyMode::Local => is_allowed_tkv1_kv_key,
+        ApplyMode::Approved(_) => acquisition::projection_key,
+    };
+    let Edits {
+        guards,
+        ops: mut kv_ops,
+        needs_cow,
+        receipt,
+    } = decode_edits(decoder, usize::from(origin.is_some()), allowed)?;
     let key = origin.map(ProjectionOrigin::key);
-    if let Some(slab) = replay_slab {
+    if let Some(slab) = slabs.replay {
         retirement::release_replayed_intents(store, slab, &kv_ops, &guards)?;
     }
     let user_edits = kv_ops.len();
@@ -358,6 +408,11 @@ fn apply_ops_to_store(
             }
         }?
     };
+    // A crash may have persisted the KV guard transition but not its
+    // MetaWal side effect. Replay the winning row even on a CAS miss.
+    if let Some(key) = receipt {
+        acquisition::project(store, slabs.fabric, key)?;
+    }
     if applied.is_some()
         && let Some(observer) = observer
     {
@@ -367,6 +422,7 @@ fn apply_ops_to_store(
 }
 
 pub(crate) struct TableKvPreparedStage {
+    pub(super) term: Option<contracts::replication::AuthorityTerm>,
     payload: Bytes,
     encoded: [u8; Decision::HEADER_BYTES + deadline::GUARDED_BYTES],
     encoded_len: usize,
@@ -399,6 +455,7 @@ impl TableKvPreparedContext {
         store: &Arc<Store>,
         payload: Payload<'_>,
         record: &Record,
+        fabric: Option<&SlabFabric>,
     ) -> Result<()> {
         if !payload.belongs_to(store) {
             return Err(Error::Corruption(
@@ -432,9 +489,9 @@ impl TableKvPreparedContext {
             decoder,
             &self.reservation,
             None,
-            None,
             origin,
             decision.mutation,
+            ProjectionSlabs { replay: None, fabric },
         )
         .map_err(approved_projection_error)?;
         self.applied
@@ -452,6 +509,7 @@ pub(crate) fn prepare_batch(
 ) -> Result<(TableKvPreparedStage, TableKvPreparedContext)> {
     let ValidatedTableKvBatch {
         deadline,
+        term,
         payload: encoded_ops,
         op_count,
         max_pages,
@@ -501,6 +559,7 @@ pub(crate) fn prepare_batch(
     let ctx_payload = Bytes::clone(&encoded_ops);
     Ok((
         TableKvPreparedStage {
+            term,
             payload: encoded_ops,
             encoded,
             encoded_len,
@@ -537,6 +596,7 @@ pub(crate) fn project(
     decision: Decision<'_>,
     observer: Option<&ProjectObserverSlot>,
     slab: Option<&dyn contracts::slab::SlabPort>,
+    fabric: Option<&SlabFabric>,
 ) -> Result<()> {
     if !payload.belongs_to(store) {
         return Err(Error::Corruption(
@@ -574,9 +634,9 @@ pub(crate) fn project(
         decoder,
         &reservation,
         observer.as_deref().and_then(Option::as_ref),
-        slab,
         origin,
         decision.mutation,
+        ProjectionSlabs { replay: slab, fabric },
     )
     .map_err(approved_projection_error)
     .map(drop)
@@ -801,7 +861,7 @@ mod tests {
                         let result = publication
                             .commit_batch(&mut records, |_, payload, record| {
                                 let wal_bytes = store.overlay_wal_used_bytes()?;
-                                assert_count_error(context.project(&store, payload, record));
+                                assert_count_error(context.project(&store, payload, record, None));
                                 assert!(applied.get().is_none());
                                 // Keep the inconsistent approval record for the recovery attempt.
                                 assert_unchanged(&store, wal_bytes)
@@ -831,7 +891,7 @@ mod tests {
                         Shard::open_embedded(container, Arc::clone(&store), 1, true)?,
                     ],
                     |payload, record, decision| {
-                        project(&store, payload, record, decision, None, None)
+                        project(&store, payload, record, decision, None, None, None)
                     },
                 )
                 .map(drop),

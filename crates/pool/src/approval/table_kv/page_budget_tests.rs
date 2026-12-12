@@ -713,7 +713,8 @@ mod exclusive_deadline {
             let unbridged = |deadline| -> Result<bool> {
                 let status = NoopKvDurabilityPort.commit_conditional_before(1, &batch, deadline)?;
                 assert_eq!(status, KvCommitStatus::Unbridged);
-                let (guards, ops, _) = decode_edits(tkv1_decoder(&store, &batch)?, 0)?;
+                let Edits { guards, ops, .. } =
+                    decode_edits(tkv1_decoder(&store, &batch)?, 0, is_allowed_tkv1_kv_key)?;
                 store.commit_kv_ops_before(1, deadline, &guards, &ops, Duration::from_secs(10))
             };
             for (id, now) in [(1, 100), (2, 101), (3, 0)] {
