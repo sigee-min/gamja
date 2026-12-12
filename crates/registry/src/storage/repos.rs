@@ -188,26 +188,23 @@ pub(crate) fn list_repo_records(
         return Ok((Vec::new(), false));
     };
     let req_limit = limit.saturating_add(1).min(MAX_QUERY_LIMIT);
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
+    let req = QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: expr,
             expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: req_limit,
-            exclusive_start_key: None,
-        })
+            expr_attr_values: vals,
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: true,
+        scan_index_forward: true,
+        limit: req_limit,
+        exclusive_start_key: None,
+    };
+    let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
         .map_err(map_table_err)?;
     let mut out = Vec::with_capacity(resp.items.len().min(limit));
     let mut more = resp.last_evaluated_key.is_some();

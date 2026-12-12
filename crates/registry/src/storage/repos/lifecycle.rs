@@ -4,17 +4,14 @@ pub(super) fn read_marker(state: &State, repo: &str) -> Result<Option<Item>> {
     let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
         return Ok(None);
     };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: repo_key(repo),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
+    let req = GetItemReq {
+        table_id: tid,
+        key: repo_key(repo),
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    };
+    let resp = super::super::retry_table_contention(|| state.tables.client.tables().get_item(&req))
         .map_err(map_table_err)?;
     Ok(resp.item)
 }

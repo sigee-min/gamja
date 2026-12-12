@@ -19,6 +19,19 @@ use std::collections::BTreeMap;
 
 const MAX_UPLOAD_ROW_BYTES: usize = 60 * 1024;
 
+impl super::RegistryTables {
+    // Even a read-only repository incarnation check takes an exclusive 2PC
+    // prepare lock. Retry only a rejected prepare, keeping every revision and
+    // quota condition intact. An unknown commit outcome must never be replayed.
+    pub(super) fn transact_upload(&self, items: Vec<TransactWriteAction>) -> model::Result<()> {
+        let req = TransactWriteReq {
+            client_request_token: None,
+            items,
+        };
+        super::retry_table_contention(|| self.client.tables().transact_write(&req)).map(drop)
+    }
+}
+
 #[inline]
 fn split_kind_key(key: &str) -> (&str, &str) {
     key.split_once('/').unwrap_or((key, ""))
@@ -70,17 +83,14 @@ pub(crate) fn load_upload_kv<T: DeserializeOwned>(
     key: &str,
 ) -> Result<Option<(T, ChunkId)>> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: upload_key(key),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
+    let req = GetItemReq {
+        table_id: tid,
+        key: upload_key(key),
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    };
+    let resp = super::retry_table_contention(|| state.tables.client.tables().get_item(&req))
         .map_err(map_table_err)?;
     resp.item.as_ref().map(extract_val::<T>).transpose()
 }
@@ -131,24 +141,19 @@ fn save_intent(
     }
     state
         .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: vec![
-                upload_guard(state, &upload)?,
-                TransactWriteAction::ConditionCheck {
-                    table_id: tid,
-                    key: upload_key(&upload_k),
-                    condition: rev_cond(upload_rev),
-                },
-                TransactWriteAction::Put {
-                    table_id: tid,
-                    item: upload_item(key, &bytes, Some(ttl_secs))?,
-                    condition: Some(condition),
-                },
-            ],
-        })
+        .transact_upload(vec![
+            upload_guard(state, &upload)?,
+            TransactWriteAction::ConditionCheck {
+                table_id: tid,
+                key: upload_key(&upload_k),
+                condition: rev_cond(upload_rev),
+            },
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: upload_item(key, &bytes, Some(ttl_secs))?,
+                condition: Some(condition),
+            },
+        ])
         .map_err(map_table_err)?;
     Ok(rev)
 }
@@ -181,19 +186,14 @@ pub(crate) fn put_upload_kv_rev(
     let rev = ChunkId::from_bytes(&bytes);
     state
         .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: vec![
-                upload_guard(state, value)?,
-                TransactWriteAction::Put {
-                    table_id: tid,
-                    item: upload_item(key, &bytes, ttl_secs)?,
-                    condition: Some(rev_cond(old_rev)),
-                },
-            ],
-        })
+        .transact_upload(vec![
+            upload_guard(state, value)?,
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: upload_item(key, &bytes, ttl_secs)?,
+                condition: Some(rev_cond(old_rev)),
+            },
+        ])
         .map_err(map_table_err)?;
     Ok(rev)
 }
@@ -243,12 +243,7 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
     ];
     state
         .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
+        .transact_upload(actions)
         .map_err(map_table_err)?;
     Ok(())
 }

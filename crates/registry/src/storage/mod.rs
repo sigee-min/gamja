@@ -11,7 +11,9 @@ use crate::{
     server::State,
     wire::{self, Error, Result},
 };
-use contracts::table::{AttributeValue, ConditionExpr, Item, PlatformTableClient, TableId};
+use contracts::table::{
+    AttributeValue, ConditionExpr, Item, PlatformTableClient, TableConflict, TableId,
+};
 use model::ChunkId;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -163,6 +165,28 @@ pub(crate) fn referrer_sk(subject: &str, digest: &str) -> String {
 
 pub(crate) fn tag_sk(tag: &str) -> String {
     format!("{}!{tag}", tag.to_ascii_lowercase())
+}
+
+/// Guarded uploads fan out to several RPC workers per prepare. Back off on
+/// lock contention or rejected admission, including for competing catalog reads.
+/// Never retry failed conditions or indeterminate outcomes.
+fn retry_table_contention<T>(operation: impl Fn() -> model::Result<T>) -> model::Result<T> {
+    let mut backoff = model::ExponentialBackoff::from_millis(8, 128);
+    loop {
+        match operation() {
+            Err(err)
+                if err.kind().is_backpressure()
+                    || TableConflict::of(&err) == Some(TableConflict::ItemLocked) =>
+            {
+                if backoff.attempt() >= 16 {
+                    return Err(model::Error::resource_exhausted("registry table busy"));
+                }
+                let mut jitter = model::JitterSchedule::new_random(backoff.next_delay(), 5_000);
+                std::thread::park_timeout(jitter.next_interval());
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) fn map_table_err(err: model::Error) -> Error {
