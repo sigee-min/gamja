@@ -1372,6 +1372,10 @@ fn checkpoint_budgets_pending_batch_head_deletions_across_tight_splits() -> Resu
         assert_eq!(batch_head_keys(&store)?, 4);
         assert_eq!((journal.last_order(), journal.projected_order()), (6, 2));
         assert_eq!(log_terms(&journal)?.len(), 4);
+        // Coalesce only the accepted prefix. The rejected third record must
+        // still project after restart even though it shares the same origin.
+        assert!(ProjectionOrigin::new([7; 16], 2, 2)?.persisted(&store)?);
+        assert!(!ProjectionOrigin::new([7; 16], 3, 3)?.persisted(&store)?);
 
         journal.project_through(6, |_, _, _| Ok(()))?;
         let mut drained = first.count();

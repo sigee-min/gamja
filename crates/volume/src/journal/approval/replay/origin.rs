@@ -9,15 +9,16 @@
 //! Neither retirement nor truncation of invisible entries can lower the cursor.
 
 use super::{ApprovalJournal, Decision};
-use crate::{Error, Result, Store, Transaction, budget::WriteCost, journal::SLOTS};
+use crate::{Error, Result, Store, Transaction, journal::SLOTS};
 
 const PREFIX: &[u8] = b"\x80volume/approval-origin/";
 const KEY_LEN: usize = PREFIX.len() + 16;
+const POSITION_BYTES: usize = 2 * size_of::<u64>();
 
 #[derive(Clone, Copy)]
 pub struct ProjectionOrigin {
-    lane: [u8; 16],
-    position: [u8; 16],
+    pub(super) lane: [u8; 16],
+    position: [u8; POSITION_BYTES],
 }
 
 impl ProjectionOrigin {
@@ -25,7 +26,7 @@ impl ProjectionOrigin {
         if lane == [0; 16] || sequence == 0 || term == 0 {
             return Err(Error::corruption("invalid approval origin"));
         }
-        let mut position = [0; 16];
+        let mut position = [0; POSITION_BYTES];
         position[..8].copy_from_slice(&term.to_be_bytes());
         position[8..].copy_from_slice(&sequence.to_be_bytes());
         Ok(Self { lane, position })
@@ -39,11 +40,11 @@ impl ProjectionOrigin {
     }
 
     pub(crate) fn is_cursor(op: &crate::KvOp<'_>) -> bool {
-        matches!(op, crate::KvOp::Put(key, value) if key.starts_with(PREFIX) && key.len() == KEY_LEN && value.len() == 16)
+        matches!(op, crate::KvOp::Put(key, value) if key.starts_with(PREFIX) && key.len() == KEY_LEN && value.len() == POSITION_BYTES)
     }
 
     pub fn max_pages() -> usize {
-        crate::tree::max_appended_pages([(KEY_LEN, Some(16))])
+        crate::tree::max_appended_pages([(KEY_LEN, Some(POSITION_BYTES))])
     }
 
     pub fn key(&self) -> [u8; KEY_LEN] {
@@ -53,13 +54,13 @@ impl ProjectionOrigin {
         key
     }
 
-    pub fn value(&self) -> &[u8; 16] {
+    pub fn value(&self) -> &[u8; POSITION_BYTES] {
         &self.position
     }
 
     fn covered(&self, value: &[u8]) -> Result<bool> {
-        let cursor: [u8; 16] = model::binary::read_bytes(value)?;
-        if value.len() != 16 || cursor[..8] == [0; 8] || cursor[8..] == [0; 8] {
+        let cursor: [u8; POSITION_BYTES] = model::binary::read_bytes(value)?;
+        if value.len() != POSITION_BYTES || cursor[..8] == [0; 8] || cursor[8..] == [0; 8] {
             return Err(Error::corruption("invalid approval origin cursor"));
         }
         Ok(cursor >= self.position)
@@ -67,24 +68,27 @@ impl ProjectionOrigin {
 
     pub fn persisted(&self, store: &Store) -> Result<bool> {
         Ok(store
-            .snapshot()?
-            .get_with(&self.key(), |v| self.covered(v))?
+            .read_projection_cursor(&self.key(), |v| self.covered(v))?
             .unwrap_or(false))
     }
 
-    pub(super) fn needs_checkpoint(&self, tx: &mut Transaction<'_>) -> Result<bool> {
+    pub(super) fn needs_checkpoint(
+        &self,
+        tx: &Transaction<'_>,
+        pending: Option<&Self>,
+    ) -> Result<bool> {
+        if let Some(previous) = pending {
+            return Ok(previous.position < self.position);
+        }
         Ok(!tx
-            .get(&self.key())?
+            .get_committed(&self.key())?
             .as_deref()
             .map(|v| self.covered(v))
             .transpose()?
             .unwrap_or(false))
     }
 
-    pub(super) const COST: WriteCost = WriteCost {
-        operations: 1,
-        bytes: KEY_LEN + 16,
-    };
+    pub(super) const ENCODED_BYTES: usize = KEY_LEN + POSITION_BYTES;
 }
 
 pub(super) type ProofIndex = [[Option<ProjectionOrigin>; SLOTS as usize]; 2];
