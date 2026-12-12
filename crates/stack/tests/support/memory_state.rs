@@ -201,7 +201,7 @@ impl StackStatePort for InMemoryStackState {
         })?;
         Self::verify_lease(state, lease, now_ms)?;
 
-        let unresolved = state.record.pending.len() + state.record.retiring.len();
+        let unresolved = state.record.pending().len() + state.record.retiring().len();
         if unresolved > 0 {
             return Err(StateError::PendingNotEmpty(unresolved));
         }

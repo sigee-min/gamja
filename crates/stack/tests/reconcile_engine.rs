@@ -280,8 +280,8 @@ async fn plan_rules_cover_create_drifted_deleted_update_adopt_not_owned_and_json
 
     // 3. Delete live queue out-of-band => Create with reason DriftedDeleted; mutate bucket => Update.
     let rec = state.load(&tgt).await.expect("load");
-    let queue_id = rec.inventory[&n_fresh.addr].id.clone();
-    let bucket_id = rec.inventory[&n_adopt.addr].id.clone();
+    let queue_id = rec.inventory()[&n_fresh.addr].id.clone();
+    let bucket_id = rec.inventory()[&n_adopt.addr].id.clone();
     assert!(cluster.delete_live(&queue_id));
     assert!(cluster.mutate_live(&bucket_id, json!({"versioning": false})));
 
@@ -459,7 +459,7 @@ async fn replace_create_before_delete_updates_dependents_before_deleting_old() {
             .expect("apply g1")
             .is_success()
     );
-    let old_fn_id = state.load(&tgt).await.expect("load").inventory[&fn_addr]
+    let old_fn_id = state.load(&tgt).await.expect("load").inventory()[&fn_addr]
         .id
         .clone();
     cluster.clear_events();
@@ -505,7 +505,7 @@ async fn replace_create_before_delete_updates_dependents_before_deleting_old() {
     assert!(create_new_fn < update_trig);
     assert!(update_trig < delete_old_fn);
 
-    let new_fn_id = state.load(&tgt).await.expect("load").inventory[&fn_addr]
+    let new_fn_id = state.load(&tgt).await.expect("load").inventory()[&fn_addr]
         .id
         .clone();
     assert_ne!(new_fn_id, old_fn_id);
@@ -727,7 +727,7 @@ async fn prune_orphans_retain_nodes_and_deletes_dependents_before_dependencies()
             .expect("apply g1")
             .is_success()
     );
-    let keep_id = state.load(&tgt).await.expect("load").inventory[&keep_addr]
+    let keep_id = state.load(&tgt).await.expect("load").inventory()[&keep_addr]
         .id
         .clone();
     cluster.clear_events();
@@ -772,7 +772,8 @@ async fn prune_orphans_retain_nodes_and_deletes_dependents_before_dependencies()
     // Retained node was NOT deleted live, yet was dropped from inventory.
     let live = cluster.live_resources();
     assert!(live.contains_key(&keep_id));
-    let inv = state.load(&tgt).await.expect("load").inventory;
+    let loaded = state.load(&tgt).await.expect("load");
+    let inv = loaded.inventory();
     assert_eq!(inv.keys().cloned().collect::<Vec<_>>(), vec![stay_addr]);
 
     // Deleted chain ran in strict reverse topological order: leaf -> mid -> root.
@@ -1131,9 +1132,9 @@ async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates()
 
         // Verify convergence and zero duplicate creates.
         let rec = state.load(&tgt).await.expect("load");
-        assert!(rec.pending.is_empty());
+        assert!(rec.pending().is_empty());
         assert_eq!(
-            rec.inventory.keys().collect::<BTreeSet<_>>(),
+            rec.inventory().keys().collect::<BTreeSet<_>>(),
             graph.nodes().keys().collect::<BTreeSet<_>>()
         );
         for addr in graph.nodes().keys() {
@@ -1269,9 +1270,9 @@ async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates()
         assert!(resumed.is_success());
 
         let rec = state.load(&tgt).await.expect("load");
-        assert!(rec.pending.is_empty());
+        assert!(rec.pending().is_empty());
         assert_eq!(
-            rec.inventory.keys().collect::<BTreeSet<_>>(),
+            rec.inventory().keys().collect::<BTreeSet<_>>(),
             g_next.nodes().keys().collect::<BTreeSet<_>>()
         );
         for (addr, count) in cluster.all_create_counts() {
@@ -1345,7 +1346,7 @@ async fn driver_failure_stops_new_work_preserves_completed_work_and_converges_on
     assert_eq!(cluster.create_count(&b), 0);
     assert_eq!(cluster.create_count(&c), 0);
     let rec1 = state.load(&tgt).await.expect("load");
-    assert!(rec1.inventory.contains_key(&a));
+    assert!(rec1.inventory().contains_key(&a));
 
     // Next apply converges cleanly without recreating `a`.
     let report2 = apply(&tgt, &graph, &state, &drivers, &ApplyOptions::default())
@@ -1400,7 +1401,7 @@ async fn driver_failure_stops_new_work_preserves_completed_work_and_converges_on
     );
 
     // Transient delete failure on `c` stops before deleting `b`, then converges on retry.
-    let c_id = state.load(&tgt).await.expect("load").inventory[&c]
+    let c_id = state.load(&tgt).await.expect("load").inventory()[&c]
         .id
         .clone();
     cluster.fail_next_delete(c_id);
@@ -1421,7 +1422,7 @@ async fn driver_failure_stops_new_work_preserves_completed_work_and_converges_on
             .load(&tgt)
             .await
             .expect("load")
-            .inventory
+            .inventory()
             .contains_key(&b)
     );
     assert!(
@@ -1487,7 +1488,8 @@ async fn drift_reports_all_non_noop_changes() {
     assert!(!clean.has_drift);
     assert!(clean.drifted.is_empty());
 
-    let inv = state.load(&tgt).await.expect("load").inventory;
+    let loaded = state.load(&tgt).await.expect("load");
+    let inv = loaded.inventory();
     cluster.mutate_live(&inv[&b].id, json!({"tag": "tampered"}));
     cluster.delete_live(&inv[&q].id);
 
@@ -1679,7 +1681,7 @@ async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
         // 4. Inventory equals graph.
         let rec1 = state.load(&tgt).await.expect("load rec1");
         assert_eq!(
-            rec1.inventory.keys().collect::<BTreeSet<_>>(),
+            rec1.inventory().keys().collect::<BTreeSet<_>>(),
             g1.nodes().keys().collect::<BTreeSet<_>>(),
             "iter {iter}: inventory mismatch after g1"
         );
@@ -1715,7 +1717,7 @@ async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
                         .expect("node"),
                     );
                 } else {
-                    let pid = rec1.inventory[&n.addr].id.clone();
+                    let pid = rec1.inventory()[&n.addr].id.clone();
                     match n.deletion {
                         DeletionPolicy::Retain => orphan_ids.push(pid),
                         DeletionPolicy::Delete => deleted_ids.push(pid),
@@ -1776,7 +1778,7 @@ async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
             // Inventory equals g2 (orphans dropped from inventory, still live; deleted gone live).
             let rec2 = state.load(&tgt).await.expect("load rec2");
             assert_eq!(
-                rec2.inventory.keys().collect::<BTreeSet<_>>(),
+                rec2.inventory().keys().collect::<BTreeSet<_>>(),
                 g2.nodes().keys().collect::<BTreeSet<_>>(),
                 "iter {iter}: inventory mismatch after g2"
             );
@@ -2264,7 +2266,7 @@ async fn failed_wide_create_update_and_prune_waves_drain_without_scheduling_queu
     let before = f.record().await;
     f.cluster.clear_events();
     f.cluster
-        .fail_next_delete(before.inventory[&nodes[0].addr].id.clone());
+        .fail_next_delete(before.inventory()[&nodes[0].addr].id.clone());
     let empty = graph_from(vec![]);
     let failed = apply(&target(), &empty, f.state.as_ref(), &f.drivers, &opts)
         .await
@@ -2315,7 +2317,7 @@ async fn failed_wide_detach_wave_stops_before_replacing_parent() {
     let g2 = graph_from(std::iter::once(changed).chain(children.clone()).collect());
     f.cluster.clear_events();
     f.cluster
-        .fail_next_delete(old.inventory[&children[0].addr].id.clone());
+        .fail_next_delete(old.inventory()[&children[0].addr].id.clone());
     let failed = apply(
         &target(),
         &g2,
@@ -2334,7 +2336,7 @@ async fn failed_wide_detach_wave_stops_before_replacing_parent() {
     assert!(
         f.cluster
             .live_resources()
-            .contains_key(&old.inventory[&parent.addr].id)
+            .contains_key(&old.inventory()[&parent.addr].id)
     );
     assert!(f.apply(&g2).await.is_success());
 }
@@ -2347,9 +2349,9 @@ async fn pending_replacement_and_prune_are_read_only_until_plan_validation() {
     let g1 = graph_from(vec![old.clone(), child.clone()]);
     let g2 = graph_from(vec![new.clone(), child.clone()]);
     assert!(f.apply(&g1).await.is_success());
-    let old_id = f.record().await.inventory[&old.addr].id.clone();
+    let old_id = f.record().await.inventory()[&old.addr].id.clone();
     f.crash(&g2, 1).await;
-    assert_eq!(f.record().await.pending.len(), 1);
+    assert_eq!(f.record().await.pending().len(), 1);
     assert!(f.cluster.live_resources().contains_key(&old_id));
 
     let unowned = node(
@@ -2369,20 +2371,26 @@ async fn pending_replacement_and_prune_are_read_only_until_plan_validation() {
     f.assert_rejected_without_mutations(&g2, &invalid).await;
     f.apply_pinned(&g2).await;
     assert!(!f.cluster.live_resources().contains_key(&old_id));
-    assert!(f.record().await.retiring.is_empty());
+    assert!(f.record().await.retiring().is_empty());
 
     let only_parent = graph_from(vec![new.clone()]);
     f.crash(&only_parent, 1).await;
     assert!(matches!(
-        f.record().await.pending[0].op,
+        f.record()
+            .await
+            .pending()
+            .values()
+            .next()
+            .expect("pending")
+            .op,
         PendingOp::Delete { .. }
     ));
     f.assert_rejected_without_mutations(&only_parent, &graph_from(vec![new, unowned]))
         .await;
     let report = f.apply_pinned(&only_parent).await;
     assert_eq!(report.resumed_pending, 1);
-    assert!(f.record().await.pending.is_empty());
-    assert_eq!(f.record().await.inventory.len(), 1);
+    assert!(f.record().await.pending().is_empty());
+    assert_eq!(f.record().await.inventory().len(), 1);
 }
 
 #[tokio::test]
@@ -2403,8 +2411,8 @@ async fn unchanged_and_removed_dependents_are_reconciled_before_old_identity_at_
         let g2 = graph_from(vec![new, child.clone()]);
         assert!(f.apply(&g1).await.is_success());
         let before = f.record().await;
-        let old_id = before.inventory[&old.addr].id.clone();
-        let removed_id = before.inventory[&removed.addr].id.clone();
+        let old_id = before.inventory()[&old.addr].id.clone();
+        let removed_id = before.inventory()[&removed.addr].id.clone();
         let plan = f.plan(&g2).await;
         assert!(
             plan.changes
@@ -2415,11 +2423,11 @@ async fn unchanged_and_removed_dependents_are_reconciled_before_old_identity_at_
         f.crash(&g2, step).await;
         f.apply_pinned(&g2).await;
         let after = f.record().await;
-        let new_id = &after.inventory[&old.addr].id;
+        let new_id = &after.inventory()[&old.addr].id;
         let live = f.cluster.live_resources();
         assert_ne!(new_id, &old_id);
         assert_eq!(
-            live[&after.inventory[&child.addr].id].bindings,
+            live[&after.inventory()[&child.addr].id].bindings,
             vec![stack::engine::DependencyBinding {
                 addr: old.addr.clone(),
                 id: new_id.clone()
@@ -2444,7 +2452,7 @@ async fn unchanged_and_removed_dependents_are_reconciled_before_old_identity_at_
             update < retire && prune < retire,
             "crash at {step}: {events:?}"
         );
-        assert!(after.pending.is_empty() && after.retiring.is_empty());
+        assert!(after.pending().is_empty() && after.retiring().is_empty());
     }
 }
 
@@ -2678,13 +2686,13 @@ async fn interrupted_drift_recreation_recovers_new_server_id_exactly_once() {
     let (old, _, _) = replacement_pair();
     let graph = graph_from(vec![old.clone()]);
     assert!(f.apply(&graph).await.is_success());
-    let old_id = f.record().await.inventory[&old.addr].id.clone();
+    let old_id = f.record().await.inventory()[&old.addr].id.clone();
     assert!(f.cluster.delete_live(&old_id));
     f.crash(&graph, 1).await;
-    assert_eq!(f.record().await.inventory[&old.addr].id, old_id);
+    assert_eq!(f.record().await.inventory()[&old.addr].id, old_id);
     f.apply_pinned(&graph).await;
     let recovered = f.record().await;
-    assert_ne!(recovered.inventory[&old.addr].id, old_id);
+    assert_ne!(recovered.inventory()[&old.addr].id, old_id);
     assert_eq!(f.cluster.create_count(&old.addr), 2);
     assert_eq!(f.cluster.live_resources().len(), 1);
     assert!(!f.plan(&graph).await.has_changes());
@@ -2717,7 +2725,7 @@ async fn takeover_resolves_journaled_physical_identity_not_incoming_name() {
     assert!(f.cluster.delete_live(&"unrelated-id".into()));
     f.apply_pinned(&incoming).await;
     let rec = f.record().await;
-    assert_eq!(rec.inventory[&old.addr].physical, renamed.physical);
+    assert_eq!(rec.inventory()[&old.addr].physical, renamed.physical);
     assert!(!f.cluster.live_resources().contains_key(&old_id));
     assert_eq!(f.cluster.create_count(&old.addr), 2);
 
@@ -2736,10 +2744,10 @@ async fn takeover_resolves_journaled_physical_identity_not_incoming_name() {
     f.apply_pinned(&graph_from(vec![renamed.clone(), child.clone()]))
         .await;
     let rec = f.record().await;
-    assert_eq!(rec.inventory[&old.addr].physical, renamed.physical);
+    assert_eq!(rec.inventory()[&old.addr].physical, renamed.physical);
     assert_eq!(f.cluster.create_count(&old.addr), 3);
     assert_eq!(f.cluster.live_resources().len(), 2);
-    assert!(rec.retiring.is_empty());
+    assert!(rec.retiring().is_empty());
 
     let f = RecoveryFixture::new();
     let mut retained = old;
@@ -2747,7 +2755,7 @@ async fn takeover_resolves_journaled_physical_identity_not_incoming_name() {
     f.crash(&graph_from(vec![retained.clone()]), 1).await;
     let retained_id = f.cluster.live_resources().into_keys().next().unwrap();
     f.apply_pinned(&graph_from(vec![])).await;
-    assert!(f.record().await.inventory.is_empty());
+    assert!(f.record().await.inventory().is_empty());
     assert!(f.cluster.live_resources().contains_key(&retained_id));
 }
 
@@ -2794,7 +2802,7 @@ async fn physical_aliases_and_logical_renames_cannot_claim_existing_owned_identi
         Err(EngineError::PlanErrors(_))
     ));
     assert_eq!(f.cluster.total_mutations(), 0);
-    assert!(f.record().await.inventory.is_empty());
+    assert!(f.record().await.inventory().is_empty());
 
     for policy in [DeletionPolicy::Delete, DeletionPolicy::Retain] {
         let f = RecoveryFixture::new();
@@ -2844,7 +2852,7 @@ async fn pending_orphan_recovers_without_a_registered_driver() {
             .await
             .is_success()
     );
-    let id = f.record().await.inventory[&retained.addr].id.clone();
+    let id = f.record().await.inventory()[&retained.addr].id.clone();
     let lease = f
         .state
         .acquire_lease(&target(), "crashed", DEFAULT_LEASE_TTL)
@@ -2893,7 +2901,7 @@ async fn pending_orphan_recovers_without_a_registered_driver() {
     assert!(report.is_success());
     assert_eq!(report.resumed_pending, 1);
     let record = f.record().await;
-    assert!(record.pending.is_empty() && record.inventory.is_empty());
+    assert!(record.pending().is_empty() && record.inventory().is_empty());
     assert!(f.cluster.live_resources().contains_key(&id));
 }
 
@@ -2966,8 +2974,8 @@ async fn delayed_remote_create_and_retirement_cannot_commit_after_lease_takeover
             f.cluster.create_count(&old.addr),
             if op == FakeOp::Delete { 2 } else { 1 }
         );
-        assert!(f.record().await.retiring.is_empty());
-        assert!(f.record().await.pending.is_empty());
+        assert!(f.record().await.retiring().is_empty());
+        assert!(f.record().await.pending().is_empty());
     }
 }
 
@@ -2984,8 +2992,8 @@ async fn retained_dependent_can_orphan_only_after_rebinding_to_successor() {
                 .is_success()
         );
         let original = f.record().await;
-        let child_id = original.inventory[&child.addr].id.clone();
-        let old_id = original.inventory[&old.addr].id.clone();
+        let child_id = original.inventory()[&child.addr].id.clone();
+        let old_id = original.inventory()[&old.addr].id.clone();
         f.crash(&graph_from(vec![new.clone(), child.clone()]), step)
             .await;
         let incoming = graph_from(vec![new.clone()]);
@@ -3022,9 +3030,9 @@ async fn retained_dependent_can_orphan_only_after_rebinding_to_successor() {
         assert!(!live.contains_key(&old_id));
         assert_eq!(
             live[&child_id].bindings[0].id,
-            record.inventory[&old.addr].id
+            record.inventory()[&old.addr].id
         );
-        assert!(!record.inventory.contains_key(&child.addr));
+        assert!(!record.inventory().contains_key(&child.addr));
     }
 }
 
@@ -3040,7 +3048,7 @@ async fn state_journal_rejects_duplicate_physical_identity_atomically() {
     );
     assert!(f.apply(&graph_from(vec![a.clone()])).await.is_success());
     let before = f.record().await;
-    let id = before.inventory[&a.addr].id.clone();
+    let id = before.inventory()[&a.addr].id.clone();
     let b = ResourceAddr::new(ResourceKind::Queue, "b");
     let lease = f
         .state
@@ -3085,7 +3093,7 @@ async fn deferred_cleanup_checks_current_lease_after_dependent_journal_commit() 
             .await
             .is_success()
     );
-    let old_id = f.record().await.inventory[&old.addr].id.clone();
+    let old_id = f.record().await.inventory()[&old.addr].id.clone();
     f.state
         .revoke_after_inventory_commit(&target(), child.addr.clone());
     let graph = graph_from(vec![new, child]);
@@ -3108,7 +3116,7 @@ async fn deferred_cleanup_checks_current_lease_after_dependent_journal_commit() 
         "only replacement create and rebind"
     );
     assert!(f.cluster.live_resources().contains_key(&old_id));
-    assert_eq!(f.record().await.retiring.len(), 1);
+    assert_eq!(f.record().await.retiring().len(), 1);
     f.apply_pinned(&graph).await;
     assert!(!f.cluster.live_resources().contains_key(&old_id));
     assert_eq!(f.cluster.total_mutations(), before + 3);
@@ -3136,7 +3144,7 @@ async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings
             DeletionPolicy::Delete,
         );
         assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
-        let old_q_id = f.record().await.inventory[&old_q.addr].id.clone();
+        let old_q_id = f.record().await.inventory()[&old_q.addr].id.clone();
 
         let mut trig = node(
             ResourceKind::Trigger,
@@ -3190,7 +3198,7 @@ async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings
         f.cluster.clear_events();
         f.apply_pinned(&incoming).await;
         let rec = f.record().await;
-        assert_eq!(rec.inventory[&trig.addr].id, live_trig_id);
+        assert_eq!(rec.inventory()[&trig.addr].id, live_trig_id);
         assert_eq!(f.cluster.create_count(&trig.addr), 0);
         assert!(
             !f.cluster
@@ -3204,12 +3212,12 @@ async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings
             live[&live_trig_id].bindings,
             vec![stack::engine::DependencyBinding {
                 addr: old_q.addr.clone(),
-                id: rec.inventory[&old_q.addr].id.clone(),
+                id: rec.inventory()[&old_q.addr].id.clone(),
             }]
         );
-        assert!(live.contains_key(&old_q_id) || rec.inventory[&old_q.addr].id != old_q_id);
+        assert!(live.contains_key(&old_q_id) || rec.inventory()[&old_q.addr].id != old_q_id);
         assert_eq!(
-            live[&rec.inventory[&old_q.addr].id].observed,
+            live[&rec.inventory()[&old_q.addr].id].observed,
             json!({"fifo": true})
         );
     }
@@ -3233,7 +3241,7 @@ async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings
         DeletionPolicy::Delete,
     );
     assert!(f.apply(&graph_from(vec![old_q.clone()])).await.is_success());
-    let old_q_id = f.record().await.inventory[&old_q.addr].id.clone();
+    let old_q_id = f.record().await.inventory()[&old_q.addr].id.clone();
 
     let mut trig = node(
         ResourceKind::Trigger,
@@ -3285,13 +3293,13 @@ async fn adopt_live_dependent_during_delete_before_create_uses_observed_bindings
         .expect("old queue deleted");
     assert!(del_trig < del_q);
     let rec = f.record().await;
-    assert_ne!(rec.inventory[&trig.addr].id, bound_trig_id);
+    assert_ne!(rec.inventory()[&trig.addr].id, bound_trig_id);
     assert!(!f.cluster.live_resources().contains_key(&bound_trig_id));
     assert_eq!(
-        f.cluster.live_resources()[&rec.inventory[&trig.addr].id].bindings,
+        f.cluster.live_resources()[&rec.inventory()[&trig.addr].id].bindings,
         vec![stack::engine::DependencyBinding {
             addr: old_q.addr.clone(),
-            id: rec.inventory[&old_q.addr].id.clone(),
+            id: rec.inventory()[&old_q.addr].id.clone(),
         }]
     );
 }
@@ -3337,8 +3345,8 @@ async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacemen
                 .is_success()
         );
         let orig = f.record().await;
-        let q_old_id = orig.inventory[&q_old.addr].id.clone();
-        let fn_v1_id = orig.inventory[&fn_v1.addr].id.clone();
+        let q_old_id = orig.inventory()[&q_old.addr].id.clone();
+        let fn_v1_id = orig.inventory()[&fn_v1.addr].id.clone();
 
         if crash_before_journal {
             f.crash(&graph_from(vec![q_old.clone(), fn_v2.clone()]), 1)
@@ -3349,7 +3357,7 @@ async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacemen
                 .apply(&graph_from(vec![q_old.clone(), fn_v2.clone()]))
                 .await;
             assert_eq!(partial.failed.expect("retirement failure").addr, fn_v1.addr);
-            assert_eq!(f.record().await.retiring.len(), 1);
+            assert_eq!(f.record().await.retiring().len(), 1);
         }
 
         // Next spec changes an immutable queue field while keeping fn_v2.
@@ -3372,20 +3380,20 @@ async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacemen
         assert!(del_fn_v1 < del_q);
 
         let rec = f.record().await;
-        assert!(rec.retiring.is_empty());
-        assert!(rec.pending.is_empty());
+        assert!(rec.retiring().is_empty());
+        assert!(rec.pending().is_empty());
         let live = f.cluster.live_resources();
         assert_eq!(live.len(), 2);
         assert!(!live.contains_key(&fn_v1_id));
         assert_eq!(
-            live[&rec.inventory[&q_new.addr].id].observed,
+            live[&rec.inventory()[&q_new.addr].id].observed,
             json!({"fifo": true})
         );
         assert_eq!(
-            live[&rec.inventory[&fn_v2.addr].id].bindings,
+            live[&rec.inventory()[&fn_v2.addr].id].bindings,
             vec![stack::engine::DependencyBinding {
                 addr: q_new.addr.clone(),
-                id: rec.inventory[&q_new.addr].id.clone(),
+                id: rec.inventory()[&q_new.addr].id.clone(),
             }]
         );
         let follow_up = f.plan(&takeover).await;
@@ -3429,13 +3437,15 @@ async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacemen
             .await
             .is_success()
     );
-    let fn_v1_id = f.record().await.inventory[&fn_v1.addr].id.clone();
+    let fn_v1_id = f.record().await.inventory()[&fn_v1.addr].id.clone();
     f.cluster.fail_next_delete(fn_v1_id.clone());
     let partial = f
         .apply(&graph_from(vec![q_old.clone(), fn_v2_detached.clone()]))
         .await;
     assert_eq!(partial.failed.expect("retirement failure").addr, fn_v1.addr);
-    let fn_v2_id = f.record().await.inventory[&fn_v2_detached.addr].id.clone();
+    let fn_v2_id = f.record().await.inventory()[&fn_v2_detached.addr]
+        .id
+        .clone();
     assert_ne!(fn_v2_id, fn_v1_id);
 
     let takeover = graph_from(vec![q_new.clone(), fn_v2_detached.clone()]);
@@ -3452,8 +3462,8 @@ async fn retiring_dependent_is_cleaned_up_before_delete_before_create_replacemen
     );
     f.apply_pinned(&takeover).await;
     let rec = f.record().await;
-    assert!(rec.retiring.is_empty());
-    assert_eq!(rec.inventory[&fn_v2_detached.addr].id, fn_v2_id);
+    assert!(rec.retiring().is_empty());
+    assert_eq!(rec.inventory()[&fn_v2_detached.addr].id, fn_v2_id);
     assert!(!f.cluster.live_resources().contains_key(&fn_v1_id));
 
     // A retained dependent still bound to the retiring function still blocks replacing the queue.
@@ -3510,8 +3520,8 @@ async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsa
             .is_success()
     );
     let initial = f.record().await;
-    let old_id = initial.inventory[&old.addr].id.clone();
-    let child_id = initial.inventory[&child.addr].id.clone();
+    let old_id = initial.inventory()[&old.addr].id.clone();
+    let child_id = initial.inventory()[&child.addr].id.clone();
 
     // Replace parent and rebind retained child to the successor, journaling both, then interrupt
     // before retiring the old parent identity.
@@ -3519,11 +3529,11 @@ async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsa
     let partial = f.apply(&graph_from(vec![new.clone(), child.clone()])).await;
     assert_eq!(partial.failed.expect("retire failure").addr, old.addr);
     let after_rebind = f.record().await;
-    let new_id = after_rebind.inventory[&old.addr].id.clone();
+    let new_id = after_rebind.inventory()[&old.addr].id.clone();
     assert_ne!(new_id, old_id);
-    assert!(after_rebind.pending.is_empty());
-    assert_eq!(after_rebind.retiring.len(), 1);
-    assert_eq!(after_rebind.inventory[&child.addr].bindings[0].id, new_id);
+    assert!(after_rebind.pending().is_empty());
+    assert_eq!(after_rebind.retiring().len(), 1);
+    assert_eq!(after_rebind.inventory()[&child.addr].bindings[0].id, new_id);
 
     // Out-of-band drift rebinds the retained child back to the retiring parent ID.
     f.cluster.bind_live(
@@ -3558,7 +3568,7 @@ async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsa
     ));
     assert_eq!(f.record().await, before);
     assert_eq!(f.cluster.total_mutations(), mutations);
-    assert!(f.record().await.inventory.contains_key(&child.addr));
+    assert!(f.record().await.inventory().contains_key(&child.addr));
 
     // Without a driver for the retained candidate's kind, safety cannot be established while
     // retirement is pending: fail closed and preserve inventory.
@@ -3602,17 +3612,346 @@ async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsa
     assert_eq!(failed_retire.failed.expect("retire failed").addr, old.addr);
     let mid = f.record().await;
     assert!(
-        mid.inventory.contains_key(&child.addr),
+        mid.inventory().contains_key(&child.addr),
         "retained inventory must be preserved when retirement fails"
     );
-    assert_eq!(mid.retiring.len(), 1);
+    assert_eq!(mid.retiring().len(), 1);
 
     // Final retry retires old_id first, then orphans child while keeping it live on new_id.
     f.apply_pinned(&incoming).await;
     let final_rec = f.record().await;
-    assert!(final_rec.retiring.is_empty());
-    assert!(!final_rec.inventory.contains_key(&child.addr));
+    assert!(final_rec.retiring().is_empty());
+    assert!(!final_rec.inventory().contains_key(&child.addr));
     let live = f.cluster.live_resources();
     assert!(!live.contains_key(&old_id));
     assert_eq!(live[&child_id].bindings[0].id, new_id);
+}
+
+#[test]
+fn canonical_digest_matches_sorted_wire_at_numeric_and_string_boundaries() {
+    use stack::engine::{canonical_json_bytes, canonical_json_digest};
+    let value = json!({"z":[{"z":u64::MAX,"a":"a\nb"},true,null], "a":-7});
+    let bytes = br#"{"a":-7,"z":[{"a":"a\nb","z":18446744073709551615},true,null]}"#;
+    assert_eq!(canonical_json_bytes(&value).expect("bytes"), bytes);
+    assert_eq!(
+        canonical_json_digest(&value).expect("digest").0,
+        model::hex::encode(&model::crypto::sha256(bytes))
+    );
+    let reordered = json!({"a":-7,"z":[{"a":"a\nb","z":u64::MAX},true,null]});
+    assert_eq!(
+        canonical_json_digest(&value).expect("digest"),
+        canonical_json_digest(&reordered).expect("digest")
+    );
+}
+
+#[tokio::test]
+async fn desired_observation_borrows_graph_at_each_concurrency() {
+    let f = RecoveryFixture::new();
+    let graph = graph_from(
+        (0..8)
+            .map(|i| {
+                node(
+                    ResourceKind::Function,
+                    &format!("node{i}"),
+                    json!({"payload":"a".repeat(16384)}),
+                    vec![],
+                    DeletionPolicy::Delete,
+                )
+            })
+            .collect(),
+    );
+    f.apply_pinned(&graph).await;
+    let expected: BTreeSet<_> = graph
+        .nodes()
+        .values()
+        .map(|node| std::ptr::from_ref(node).addr())
+        .collect();
+    f.cluster.set_describe_latency(Duration::from_millis(1));
+    let mut baseline = None;
+    for concurrency in [1, 4] {
+        *f.cluster.described_nodes.lock() = Some(Vec::new());
+        f.cluster.reset_peak_describes();
+        let planned = plan(
+            &target(),
+            &graph,
+            f.state.as_ref(),
+            &f.drivers,
+            &PlanOptions { concurrency },
+        )
+        .await
+        .expect("plan");
+        let nodes = f
+            .cluster
+            .described_nodes
+            .lock()
+            .take()
+            .expect("recorded probes");
+        assert_eq!(nodes.len(), expected.len());
+        assert_eq!(nodes.into_iter().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(f.cluster.peak_describes(), concurrency);
+        assert!(!planned.has_changes());
+        assert_eq!(&planned, baseline.get_or_insert_with(|| planned.clone()));
+    }
+}
+
+#[tokio::test]
+async fn drift_shares_nested_fields_and_apply_moves_driver_diff() {
+    let f = RecoveryFixture::new();
+    let graph = |value: &str| {
+        graph_from(vec![node(
+            ResourceKind::Function,
+            "worker",
+            json!({"data":{"nested":[value.repeat(8192)]}}),
+            vec![],
+            DeletionPolicy::Delete,
+        )])
+    };
+    f.apply_pinned(&graph("a")).await;
+    let changed = graph("b");
+    let report = drift(
+        &target(),
+        &changed,
+        f.state.as_ref(),
+        &f.drivers,
+        &PlanOptions::default(),
+    )
+    .await
+    .expect("drift");
+    let fields = &report.plan.changes[0].fields;
+    assert!(Arc::ptr_eq(fields, &report.drifted[0].fields));
+    assert_eq!(
+        fields.as_ptr().addr(),
+        f.cluster.diff_buffer.load(Ordering::Relaxed)
+    );
+    let wire = serde_json::to_value(&report).expect("report JSON");
+    assert_eq!(wire["plan"]["changes"], wire["drifted"]);
+    assert_eq!(
+        wire["drifted"][0]["fields"][0]["after"]["nested"][0],
+        "b".repeat(8192)
+    );
+    f.apply_pinned(&changed).await;
+    assert_eq!(
+        f.cluster.diff_buffer.load(Ordering::Relaxed),
+        f.cluster.update_buffer.load(Ordering::Relaxed)
+    );
+}
+
+fn replacement(addr: &ResourceAddr, old: &str, new: &str) -> JournalEntry {
+    let item = |id: &str| stack::engine::InventoryItem {
+        id: id.into(),
+        digest: Default::default(),
+        physical: id.into(),
+        deletion: DeletionPolicy::Delete,
+        deps: vec![],
+        bindings: vec![],
+    };
+    JournalEntry::ReplacementCreated {
+        addr: addr.clone(),
+        old: item(old),
+        item: item(new),
+    }
+}
+
+#[test]
+fn reload_rebuilds_ownership_and_conflicts_are_atomic() {
+    let a = ResourceAddr::new(ResourceKind::Function, "a");
+    let b = ResourceAddr::new(ResourceKind::Function, "b");
+    let mut record = DeploymentRecord::default();
+    record
+        .apply_journal(replacement(&a, "old", "current"))
+        .expect("publish");
+    let wire = serde_json::to_value(&record).expect("wire");
+    assert!(wire.get("owners").is_none());
+    assert!(
+        wire["inventory"].is_object() && wire["pending"].is_array() && wire["retiring"].is_array()
+    );
+    let mut invalid = wire.clone();
+    invalid["retiring"][0]["old"]["id"] = json!("current");
+    assert!(serde_json::from_value::<DeploymentRecord>(invalid).is_err());
+    let mut restored: DeploymentRecord = serde_json::from_value(wire.clone()).expect("reload");
+    for entry in [
+        replacement(&b, "other", "current"),
+        replacement(&b, "old", "free"),
+        replacement(&a, "current", "old"),
+    ] {
+        assert!(matches!(
+            restored.apply_journal(entry),
+            Err(StateError::PhysicalOwnershipConflict { .. })
+        ));
+        assert_eq!(restored, record);
+        assert_eq!(serde_json::to_value(&restored).expect("wire"), wire);
+    }
+    restored
+        .apply_journal(JournalEntry::Removed { addr: a.clone() })
+        .expect("remove current");
+    assert!(
+        restored
+            .apply_journal(replacement(&b, "old", "current"))
+            .is_err()
+    );
+    restored
+        .apply_journal(JournalEntry::Retired {
+            addr: a,
+            id: "old".into(),
+        })
+        .expect("retire");
+    restored
+        .apply_journal(replacement(&b, "old", "current"))
+        .expect("released");
+}
+
+#[tokio::test]
+async fn retirement_recovery_keeps_distinct_ids_and_sorted_wire_order() {
+    let f = RecoveryFixture::new();
+    let addr = ResourceAddr::new(ResourceKind::Function, "worker");
+    let lease = f
+        .state
+        .acquire_lease(&target(), "writer", DEFAULT_LEASE_TTL)
+        .await
+        .expect("lease");
+    for i in (1..=500).rev() {
+        let old = format!("id-{i:03}");
+        let new = format!("id-{:03}", i - 1);
+        f.state
+            .journal(&target(), &lease, replacement(&addr, &old, &new))
+            .await
+            .expect("journal");
+        if i != 250 {
+            f.cluster.seed_live(addr.kind, old.clone(), old, json!({}));
+        }
+    }
+    let record = f.record().await;
+    let wire = serde_json::to_value(&record).expect("wire");
+    assert_eq!(wire["retiring"][0]["old"]["id"], "id-001");
+    let mut reloaded: DeploymentRecord = serde_json::from_value(wire).expect("reload");
+    assert_eq!(record, reloaded);
+    reloaded
+        .apply_journal(JournalEntry::Retired {
+            addr: addr.clone(),
+            id: "id-250".into(),
+        })
+        .expect("remove");
+    let empty = graph_from(vec![]);
+    let planned = f.plan(&empty).await;
+    assert_eq!(planned.recovery_entries, 1);
+    assert_eq!(
+        planned.retire,
+        reloaded.retiring().values().cloned().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        planned
+            .retire
+            .iter()
+            .map(|row| row.old.id.as_str())
+            .collect::<Vec<_>>(),
+        (1..=500)
+            .filter(|i| *i != 250)
+            .map(|i| format!("id-{i:03}"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(planned.plan_digest, f.plan(&empty).await.plan_digest);
+    assert_eq!(record, f.record().await);
+}
+
+#[tokio::test]
+async fn overlapping_replacements_keep_all_blockers_and_reverse_waves() {
+    for kind in [ResourceKind::Queue, ResourceKind::Function] {
+        let f = RecoveryFixture::new();
+        let chain = |version: u32| {
+            let mut nodes = Vec::new();
+            let mut deps = vec![];
+            for i in 0..6 {
+                let n = node(
+                    kind,
+                    &format!("r{i}"),
+                    json!({"immutable":version}),
+                    deps,
+                    if i == 5 {
+                        DeletionPolicy::Retain
+                    } else {
+                        DeletionPolicy::Delete
+                    },
+                );
+                deps = vec![n.addr.clone()];
+                nodes.push(n);
+            }
+            graph_from(nodes)
+        };
+        f.apply_pinned(&chain(1)).await;
+        let mut next = chain(2).nodes().clone();
+        let leaf = ResourceAddr::new(kind, "r5");
+        next.remove(&leaf);
+        let planned = f.plan(&graph_from(next.into_values().collect())).await;
+        let roots: Vec<_> = (0..5)
+            .map(|i| ResourceAddr::new(kind, format!("r{i}")))
+            .collect();
+        assert_eq!(
+            planned.errors,
+            roots
+                .iter()
+                .map(|addr| PlanError::RetainedDependentDetach {
+                    addr: addr.clone(),
+                    dependent: leaf.clone()
+                })
+                .collect::<Vec<_>>()
+        );
+        if kind == ResourceKind::Queue {
+            assert_eq!(
+                planned.detach,
+                roots[1..]
+                    .iter()
+                    .rev()
+                    .map(|addr| vec![addr.clone()])
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert!(planned.detach.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_cycle_between_overlapping_delete_first_roots_fails_closed() {
+    let f = RecoveryFixture::new();
+    let pair = |version: u32| {
+        let root = node(
+            ResourceKind::Queue,
+            "root",
+            json!({"immutable":version}),
+            vec![],
+            DeletionPolicy::Delete,
+        );
+        let child = node(
+            ResourceKind::Queue,
+            "child",
+            json!({"immutable":version}),
+            vec![root.addr.clone()],
+            DeletionPolicy::Delete,
+        );
+        graph_from(vec![root, child])
+    };
+    f.apply_pinned(&pair(1)).await;
+    let record = f.record().await;
+    let root = ResourceAddr::new(ResourceKind::Queue, "root");
+    let child = ResourceAddr::new(ResourceKind::Queue, "child");
+    f.cluster.bind_live(
+        &record.inventory()[&root].id,
+        vec![stack::engine::DependencyBinding {
+            addr: child.clone(),
+            id: record.inventory()[&child].id.clone(),
+        }],
+    );
+    let result = plan(
+        &target(),
+        &pair(2),
+        f.state.as_ref(),
+        &f.drivers,
+        &PlanOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(EngineError::Graph(GraphError::Cycle(addrs)))
+        if addrs.iter().collect::<BTreeSet<_>>() == BTreeSet::from([&root,&child]))
+    );
+    assert_eq!(record, f.record().await);
 }

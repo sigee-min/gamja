@@ -409,7 +409,7 @@ pub struct Change {
     pub addr: ResourceAddr,
     pub physical: PhysicalName,
     pub action: ChangeAction,
-    pub fields: Vec<FieldChange>,
+    pub fields: std::sync::Arc<Vec<FieldChange>>,
     pub reason: ChangeReason,
 }
 

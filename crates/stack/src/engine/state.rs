@@ -1,6 +1,7 @@
 //! Deployment state port and lease-fenced write-ahead journal types.
 
 use crate::engine::error::StateError;
+use crate::engine::graph::PhysicalKey;
 use crate::engine::types::{
     DeletionPolicy, DependencyBinding, Digest, PhysicalId, PhysicalName, ReplaceStrategy,
     ResourceAddr, ResourceNode,
@@ -190,25 +191,130 @@ pub enum JournalEntry {
 
 /// Persisted deployment record for one [`StackTarget`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "RecordWire")]
 pub struct DeploymentRecord {
     pub generation: u64,
     pub spec_digest: Digest,
     pub applied_digest: Digest,
-    #[serde(with = "inventory_serde")]
-    pub inventory: BTreeMap<ResourceAddr, InventoryItem>,
-    pub pending: Vec<Pending>,
-    pub retiring: Vec<Retirement>,
+    #[serde(serialize_with = "inventory_serde::serialize")]
+    inventory: BTreeMap<ResourceAddr, InventoryItem>,
+    #[serde(serialize_with = "serialize_rows")]
+    pending: BTreeMap<ResourceAddr, Pending>,
+    #[serde(serialize_with = "serialize_rows")]
+    retiring: BTreeMap<(ResourceAddr, PhysicalId), Retirement>,
+    #[serde(skip)]
+    owners: BTreeMap<PhysicalKey, ResourceAddr>,
+}
+
+fn serialize_rows<K, V: Serialize, S: serde::Serializer>(
+    rows: &BTreeMap<K, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.values())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordWire {
+    generation: u64,
+    spec_digest: Digest,
+    applied_digest: Digest,
+    #[serde(deserialize_with = "inventory_serde::deserialize")]
+    inventory: BTreeMap<ResourceAddr, InventoryItem>,
+    pending: Vec<Pending>,
+    retiring: Vec<Retirement>,
+}
+
+impl TryFrom<RecordWire> for DeploymentRecord {
+    type Error = StateError;
+
+    fn try_from(wire: RecordWire) -> Result<Self, StateError> {
+        let mut record = Self {
+            generation: wire.generation,
+            spec_digest: wire.spec_digest,
+            applied_digest: wire.applied_digest,
+            inventory: wire.inventory,
+            ..Self::default()
+        };
+        // A reload has no update-in-place exception. Each physical
+        // identity must occur exactly once, even at the same address.
+        for (addr, item) in record
+            .inventory
+            .iter()
+            .chain(wire.retiring.iter().map(|row| (&row.addr, &row.old)))
+        {
+            if let Some(other) = record
+                .owners
+                .insert((addr.kind, item.id.clone()), addr.clone())
+            {
+                return Err(StateError::PhysicalOwnershipConflict {
+                    addr: addr.clone(),
+                    other,
+                    id: item.id.clone(),
+                });
+            }
+        }
+        for row in wire.retiring {
+            record.insert_retirement(row);
+        }
+        for row in wire.pending {
+            if record.pending.insert(row.addr.clone(), row).is_some() {
+                return Err(StateError::Storage("duplicate pending address".into()));
+            }
+        }
+        Ok(record)
+    }
 }
 
 impl DeploymentRecord {
+    pub fn inventory(&self) -> &BTreeMap<ResourceAddr, InventoryItem> {
+        &self.inventory
+    }
+
+    pub fn pending(&self) -> &BTreeMap<ResourceAddr, Pending> {
+        &self.pending
+    }
+
+    pub fn retiring(&self) -> &BTreeMap<(ResourceAddr, PhysicalId), Retirement> {
+        &self.retiring
+    }
+
+    pub(super) fn retirement_probes(
+        &mut self,
+    ) -> impl Iterator<Item = (ResourceNode, &PhysicalId, &mut Vec<DependencyBinding>)> {
+        self.retiring.values_mut().map(|row| {
+            (
+                row.old.probe(row.addr.clone()),
+                &row.old.id,
+                &mut row.old.bindings,
+            )
+        })
+    }
+
+    fn unpublish(&mut self, addr: &ResourceAddr) {
+        self.pending.remove(addr);
+        if let Some(item) = self.inventory.remove(addr) {
+            self.owners.remove(&(addr.kind, item.id));
+        }
+    }
+
+    fn publish(&mut self, addr: ResourceAddr, item: InventoryItem) {
+        self.unpublish(&addr);
+        self.owners
+            .insert((addr.kind, item.id.clone()), addr.clone());
+        self.inventory.insert(addr, item);
+    }
+
+    fn insert_retirement(&mut self, row: Retirement) {
+        self.retiring
+            .insert((row.addr.clone(), row.old.id.clone()), row);
+    }
+
     /// Canonical journal transition, used both by state stores and read-only recovery projection.
     pub fn apply_journal(&mut self, entry: JournalEntry) -> Result<(), StateError> {
         match entry {
             JournalEntry::Pending(pending) => {
-                self.pending.retain(|p| p.addr != pending.addr);
-                self.pending.push(pending);
-                self.pending.sort_by(|a, b| a.addr.cmp(&b.addr));
+                self.pending.insert(pending.addr.clone(), pending);
             }
             JournalEntry::Committed {
                 addr,
@@ -220,8 +326,7 @@ impl DeploymentRecord {
                 bindings,
             } => {
                 self.check_identity(&addr, &id)?;
-                self.pending.retain(|p| p.addr != addr);
-                self.inventory.insert(
+                self.publish(
                     addr,
                     InventoryItem {
                         id,
@@ -234,8 +339,7 @@ impl DeploymentRecord {
                 );
             }
             JournalEntry::Removed { addr } => {
-                self.pending.retain(|p| p.addr != addr);
-                self.inventory.remove(&addr);
+                self.unpublish(&addr);
             }
             JournalEntry::ReplacementCreated { addr, item, old } => {
                 self.check_identity(&addr, &item.id)?;
@@ -247,14 +351,15 @@ impl DeploymentRecord {
                         id: item.id,
                     });
                 }
-                self.pending.retain(|p| p.addr != addr);
-                self.inventory.insert(addr.clone(), item);
-                self.retiring.push(Retirement { addr, old });
-                self.retiring
-                    .sort_by(|a, b| a.addr.cmp(&b.addr).then_with(|| a.old.id.cmp(&b.old.id)));
+                self.publish(addr.clone(), item);
+                self.owners
+                    .insert((addr.kind, old.id.clone()), addr.clone());
+                self.insert_retirement(Retirement { addr, old });
             }
             JournalEntry::Retired { addr, id } => {
-                self.retiring.retain(|r| r.addr != addr || r.old.id != id);
+                if self.retiring.remove(&(addr.clone(), id.clone())).is_some() {
+                    self.owners.remove(&(addr.kind, id));
+                }
             }
         }
         Ok(())
@@ -263,18 +368,9 @@ impl DeploymentRecord {
     fn check_identity(&self, addr: &ResourceAddr, id: &PhysicalId) -> Result<(), StateError> {
         // A normal commit may update its own current inventory item, but cannot claim
         // anyone else's physical identity or reuse a superseded identity awaiting cleanup.
-        let other = self
-            .inventory
-            .iter()
-            .find(|(other, item)| *other != addr && other.kind == addr.kind && item.id == *id)
-            .map(|(other, _)| other)
-            .or_else(|| {
-                self.retiring
-                    .iter()
-                    .find(|r| r.addr.kind == addr.kind && r.old.id == *id)
-                    .map(|r| &r.addr)
-            });
-        if let Some(other) = other {
+        if let Some(other) = self.owners.get(&(addr.kind, id.clone()))
+            && (other != addr || self.inventory.get(addr).is_none_or(|item| item.id != *id))
+        {
             return Err(StateError::PhysicalOwnershipConflict {
                 addr: addr.clone(),
                 other: other.clone(),

@@ -33,7 +33,7 @@ pub fn to_toml(spec: &StackSpec) -> String {
     canonicalize_policies(&mut wire);
     for policy in wire.policies_mut() {
         if let PolicyDocument::Object(value) = policy {
-            sort_json(value);
+            value.sort_all_objects();
             *policy = PolicyDocument::JsonString(value.to_string());
         }
     }
@@ -71,28 +71,9 @@ impl fmt::Display for SpecDigest {
 /// SHA-256 over the canonical JSON wire representation (lexicographic keys
 /// at every depth, including embedded policy documents).
 pub fn digest(stack: &ValidatedStack) -> SpecDigest {
-    let mut value = match serde_json::to_value(stack.as_spec()) {
-        Ok(value) => value,
+    match crate::canonical::digest(stack.as_spec()) {
+        Ok(hash) => SpecDigest(hash),
         Err(_) => unreachable!("validated StackSpec is JSON-serializable"),
-    };
-    sort_json(&mut value);
-    SpecDigest(model::crypto::sha256(value.to_string().as_bytes()))
-}
-
-fn sort_json(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.sort_keys();
-            for child in map.values_mut() {
-                sort_json(child);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                sort_json(child);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -101,7 +82,7 @@ pub fn json_schema() -> Value {
     let schema = schemars::schema_for!(StackSpec);
     let mut value = schema.to_value();
     strip_defaults(&mut value);
-    sort_json(&mut value);
+    value.sort_all_objects();
     value
 }
 

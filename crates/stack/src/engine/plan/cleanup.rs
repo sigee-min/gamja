@@ -3,9 +3,7 @@
 use super::classify::Changes;
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{EngineError, GraphError, PlanError};
-use crate::engine::graph::{
-    PhysicalKey, ResourceGraph, dependent_closure, reverse_edges, reverse_waves,
-};
+use crate::engine::graph::{PhysicalKey, ResourceGraph, reachable, reverse_edges, reverse_waves};
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
     ChangeAction, ChangeReason, DeletionPolicy, ReplaceStrategy, ResourceAddr,
@@ -30,8 +28,31 @@ pub(super) fn validate_detach(
     drivers: &DriverRegistry,
     errors: &mut Vec<PlanError>,
 ) -> Result<Vec<Vec<Cleanup>>, EngineError> {
+    let mut roots = BTreeMap::new();
+    for change in changes
+        .values()
+        .filter(|c| c.action == ChangeAction::Replace)
+    {
+        let root = &change.addr;
+        if drivers.get(root.kind)?.replace_strategy() != ReplaceStrategy::DeleteBeforeCreate {
+            continue;
+        }
+        let Some(root_item) = existing.get(root) else {
+            continue;
+        };
+        // Even a conflicting live observation can have multiple logical
+        // roots. Preserve diagnostics for every address in that case.
+        roots
+            .entry((root.kind, root_item.id.clone()))
+            .or_insert_with(Vec::new)
+            .push(root);
+    }
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut owners = BTreeMap::<PhysicalKey, Cleanup>::new();
-    for retirement in &record.retiring {
+    for retirement in record.retiring().values() {
         owners.insert(
             (retirement.addr.kind, retirement.old.id.clone()),
             Cleanup {
@@ -56,42 +77,36 @@ pub(super) fn validate_detach(
     }
 
     let reverse = reverse_edges(old_edges);
-    let mut to_detach = BTreeSet::<PhysicalKey>::new();
-    for change in changes
-        .values()
-        .filter(|c| c.action == ChangeAction::Replace)
-    {
-        let root = &change.addr;
-        if drivers.get(root.kind)?.replace_strategy() != ReplaceStrategy::DeleteBeforeCreate {
-            continue;
-        }
-        let Some(root_item) = existing.get(root) else {
+    let mut to_detach = BTreeSet::new();
+    for key in reachable(roots.keys(), |key| reverse.get(key).into_iter().flatten()) {
+        let Some(task) = owners.get(key) else {
             continue;
         };
-        let root_key = (root.kind, root_item.id.clone());
-        for dependent_key in
-            dependent_closure(&root_key, |key| reverse.get(key).into_iter().flatten())
-        {
-            let Some(task) = owners.get(&dependent_key) else {
-                continue;
-            };
-            if task.addr.kind.is_data_kind() {
-                errors.push(PlanError::DataDependentDetach {
-                    addr: root.clone(),
-                    dependent: task.addr.clone(),
+        let data = task.addr.kind.is_data_kind();
+        let retained = task.prune.is_some()
+            && (task.item.deletion == DeletionPolicy::Retain
+                || graph
+                    .node(&task.addr)
+                    .is_some_and(|node| node.deletion == DeletionPolicy::Retain));
+        if !data && !retained {
+            to_detach.insert(key.clone());
+            continue;
+        }
+
+        // Walk back only from actual blockers to enumerate every affected root.
+        for ancestor in reachable([key], |id| old_edges.get(id).into_iter().flatten()) {
+            for &root in roots.get(ancestor).into_iter().flatten() {
+                errors.push(if data {
+                    PlanError::DataDependentDetach {
+                        addr: root.clone(),
+                        dependent: task.addr.clone(),
+                    }
+                } else {
+                    PlanError::RetainedDependentDetach {
+                        addr: root.clone(),
+                        dependent: task.addr.clone(),
+                    }
                 });
-            } else if task.prune.is_some()
-                && (task.item.deletion == DeletionPolicy::Retain
-                    || graph
-                        .node(&task.addr)
-                        .is_some_and(|node| node.deletion == DeletionPolicy::Retain))
-            {
-                errors.push(PlanError::RetainedDependentDetach {
-                    addr: root.clone(),
-                    dependent: task.addr.clone(),
-                });
-            } else {
-                to_detach.insert(dependent_key);
             }
         }
     }
@@ -149,7 +164,7 @@ pub(super) fn cleanup_waves(
     // Physical (kind, ID) keys allow a current pruned resource and one or more old
     // replaced resources at the same logical address to participate in one ordering.
     let mut tasks = BTreeMap::new();
-    for retirement in &record.retiring {
+    for retirement in record.retiring().values() {
         let key = (retirement.addr.kind, retirement.old.id.clone());
         if detached_keys.contains(&key) {
             continue;
@@ -201,39 +216,48 @@ pub(super) fn cleanup_waves(
             (key.clone(), deps)
         })
         .collect();
-    let reverse = reverse_edges(&edges);
-    // Only retained resources which still refer to a retiring physical identity
-    // (possibly through other cleanup tasks) prevent replacement cleanup. A
-    // dependent already rebound to its successor can safely be orphaned.
-    for (key, task) in tasks.iter().filter(|(_, task)| task.prune.is_none()) {
-        for dependent in dependent_closure(key, |id| reverse.get(id).into_iter().flatten()) {
-            if let Some(retained) = tasks.get(&dependent)
-                && retained.prune == Some(ChangeAction::Orphan)
-            {
-                errors.push(PlanError::RetainedDependentDetach {
-                    addr: task.addr.clone(),
-                    dependent: retained.addr.clone(),
-                });
+    let cycle = || {
+        EngineError::Graph(GraphError::Cycle(
+            tasks.values().map(|t| t.addr.clone()).collect(),
+        ))
+    };
+    let mut ordered = reverse_waves(&edges).ok_or_else(cycle)?;
+    if tasks
+        .values()
+        .any(|task| task.prune == Some(ChangeAction::Orphan))
+    {
+        // Restrict blocker searches to orphans downstream of a retirement.
+        // An orphan-only chain must not trigger one traversal per node.
+        let retiring = tasks
+            .iter()
+            .filter(|(_, task)| task.prune.is_none())
+            .map(|(key, _)| key);
+        let reverse = reverse_edges(&edges);
+        for key in reachable(retiring, |id| reverse.get(id).into_iter().flatten()) {
+            let retained = &tasks[key];
+            if retained.prune != Some(ChangeAction::Orphan) {
+                continue;
+            }
+            for ancestor in reachable([key], |id| edges.get(id).into_iter().flatten()) {
+                if let Some(task) = tasks.get(ancestor)
+                    && task.prune.is_none()
+                {
+                    errors.push(PlanError::RetainedDependentDetach {
+                        addr: task.addr.clone(),
+                        dependent: retained.addr.clone(),
+                    });
+                }
             }
         }
+        // Keep retained inventory until every delete has succeeded. Removing
+        // orphan vertices can change the grouping of the remaining waves.
+        let delete_edges = edges
+            .into_iter()
+            .filter(|(key, _)| tasks[key].prune != Some(ChangeAction::Orphan))
+            .collect();
+        ordered = reverse_waves(&delete_edges).ok_or_else(cycle)?;
     }
-    if reverse_waves(&edges).is_none() {
-        return Err(EngineError::Graph(GraphError::Cycle(
-            tasks.values().map(|t| t.addr.clone()).collect(),
-        )));
-    }
-    // Execute all live deletes and retirements before orphaning retained inventory entries
-    // so a failed delete never removes a retained dependent's inventory record prematurely.
-    let delete_edges: BTreeMap<_, _> = edges
-        .into_iter()
-        .filter(|(key, _)| tasks[key].prune != Some(ChangeAction::Orphan))
-        .collect();
-    let mut waves: Vec<Vec<Cleanup>> = reverse_waves(&delete_edges)
-        .ok_or_else(|| {
-            EngineError::Graph(GraphError::Cycle(
-                tasks.values().map(|t| t.addr.clone()).collect(),
-            ))
-        })?
+    let mut waves: Vec<Vec<Cleanup>> = ordered
         .into_iter()
         .map(|wave| {
             wave.into_iter()
