@@ -164,7 +164,7 @@ impl TableEngine {
                     enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
                     execute_lsi_query(&snap, slab, req, &prepared, lsi)?
                 }
-                ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, slab, req, &prepared, gsi)?,
+                ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, self, req, &prepared, gsi)?,
             };
             self.record_read(req.table_id);
             Ok(resp)

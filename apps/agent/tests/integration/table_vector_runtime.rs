@@ -506,6 +506,10 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
 
 struct GsiSink(Mutex<Vec<u64>>);
 impl GsiRecordSink for GsiSink {
+    fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver> {
+        Arc::new(table::engine::projection::LocalGsiResolver)
+    }
+
     fn apply_batch(&self, _: &TableSchema, records: &[TableStreamRecord]) -> Result<()> {
         self.0.lock().extend(records.iter().map(|r| r.sequence));
         Ok(())
@@ -1168,8 +1172,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         table::{
             AttributeType, DeleteItemReq, GlobalSecondaryIndex, KeyAttribute, KeyCondition,
             KeySchema, PartitionDirectorySnapshot, PartitionRange, Projection,
-            ProvisionedThroughput, QueryReq, StreamConsumerPort, UpdateExpr, UpdateItemReq,
-            gsi_partition_index,
+            ProvisionedThroughput, QueryReq, UpdateExpr, UpdateItemReq, gsi_partition_index,
         },
     };
     use gamja_agent::table_runtime::{GsiPartitionRouter, GsiPartitionTarget, RoutedGsiRecordSink};
@@ -1265,7 +1268,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             let client = self.peer_pool.table_client(addr, Duration::from_secs(5))?;
             Ok(GsiPartitionTarget::Remote {
                 partition_id: range.id,
-                client: Arc::new(client) as Arc<dyn StreamConsumerPort>,
+                client: Arc::new(client),
             })
         }
     }
@@ -1343,10 +1346,13 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         sparse_indexes: Vec::new(),
         payload_indexes: Vec::new(),
         multi_vector_indexes: Vec::new(),
-        ttl: None,
+        ttl: Some(contracts::table::TtlSpec {
+            attr_name: "until".into(),
+            enabled: true,
+        }),
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
+        incarnation: contracts::table::allocate_table_incarnation(),
         stream_specification: None,
         schema_version: 0,
     };
@@ -1536,6 +1542,8 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             ("pk".into(), AttributeValue::S("alpha".into())),
             ("sk".into(), AttributeValue::N("1".into())),
             ("tag".into(), AttributeValue::S(tag_for_b.clone())),
+            ("payload".into(), AttributeValue::S("p".repeat(5000))),
+            ("until".into(), AttributeValue::N("4102444800".into())),
         ]),
         condition: None,
         return_values: ReturnValues::None,
@@ -1546,6 +1554,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             ("pk".into(), AttributeValue::S("zeta".into())),
             ("sk".into(), AttributeValue::N("2".into())),
             ("tag".into(), AttributeValue::S(tag_for_a.clone())),
+            ("until".into(), AttributeValue::N("4102444800".into())),
         ]),
         condition: None,
         return_values: ReturnValues::None,
@@ -1591,6 +1600,10 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
     // Query tag_for_b: MUST hit ONLY Partition B (0 new RPCs on A, 1 RPC on B!) and find "alpha"!
     let res_b = client.query(&mk_q(&tag_for_b))?;
     assert_eq!(res_b.items.len(), 1);
+    assert_eq!(
+        res_b.items[0].get("payload"),
+        Some(&AttributeValue::S("p".repeat(5000)))
+    );
     assert_eq!(
         res_b.items[0].get("pk"),
         Some(&AttributeValue::S("alpha".into()))

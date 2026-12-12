@@ -29,6 +29,9 @@ struct GsiMaintenanceOutcome {
 
 /// Sink invoked by the background `GsiApplier` worker for tables defining GSIs.
 pub trait GsiRecordSink: Send + Sync {
+    /// Pair the materialization route with its base-row authority at composition time.
+    fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver>;
+
     /// Applies a chronological batch of CDC stream records for `schema`.
     fn apply_batch(&self, schema: &TableSchema, records: &[TableStreamRecord]) -> Result<()>;
 
@@ -50,6 +53,10 @@ pub struct NoopGsiRecordSink;
 
 #[cfg(test)]
 impl GsiRecordSink for NoopGsiRecordSink {
+    fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver> {
+        Arc::new(table::engine::projection::LocalGsiResolver)
+    }
+
     fn apply_batch(&self, _schema: &TableSchema, _records: &[TableStreamRecord]) -> Result<()> {
         Ok(())
     }
@@ -536,6 +543,10 @@ mod tests {
     fn gsi_apply_step_custom_sink_receives_entire_batch_in_single_call() -> Result<()> {
         struct RecordingSink(Mutex<Vec<Vec<u64>>>);
         impl GsiRecordSink for RecordingSink {
+            fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver> {
+                Arc::new(table::engine::projection::LocalGsiResolver)
+            }
+
             fn apply_batch(
                 &self,
                 _schema: &TableSchema,

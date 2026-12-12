@@ -1,3 +1,5 @@
+mod routed_gsi;
+
 use super::{item, key, user_schema};
 use crate::{
     lifecycle::ApprovalWorkers, runtime::microstore_routing::MicroStoreTableRouter,

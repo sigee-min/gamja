@@ -94,12 +94,18 @@ pub struct TableEngine {
     /// `engine/` (`workers::spfresh_maintainer` and crate-level tests).
     pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
+    gsi_resolver: Arc<dyn projection::GsiResolver>,
     pub(crate) schema_fences: Arc<[(TableId, u64)]>,
     #[cfg(test)]
     pub(crate) spfresh_indexes: SpfreshIndexCache,
 }
 
 impl TableEngine {
+    pub fn with_gsi_resolver(mut self, resolver: Arc<dyn projection::GsiResolver>) -> Self {
+        self.gsi_resolver = resolver;
+        self
+    }
+
     /// Opens a standalone local `TableEngine` atop `store` without a [`KvDurabilityPort`].
     pub fn new(store: Arc<Store>, slab_port: Arc<dyn SlabPort>) -> Self {
         Self::with_bridge_slot(store, BridgeSlot::none(), slab_port)
@@ -159,6 +165,7 @@ impl TableEngine {
             cold_runtime,
             vector_maint_lock,
             vector_perf,
+            gsi_resolver: Arc::new(projection::LocalGsiResolver),
             schema_fences: Arc::from([]),
             #[cfg(test)]
             spfresh_indexes,

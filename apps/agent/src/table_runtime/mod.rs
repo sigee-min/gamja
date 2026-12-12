@@ -23,7 +23,7 @@ pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;
 pub use gsi_router::{
     ClusterGsiPartitionRouter, DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget,
-    LocalPartitionRouter, RoutedGsiRecordSink,
+    GsiPeer, LocalPartitionRouter, RoutedGsiRecordSink,
 };
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::GsiRecordSink;
@@ -205,6 +205,7 @@ impl TableRuntime {
             .with_partition_id(config.partition_id)?
             .with_cdc_retention_ms(config.cdc_retention_ms);
         let gsi_sink = make_gsi_sink(engine.clone());
+        let engine = engine.with_gsi_resolver(gsi_sink.resolver());
         let auto_rag = Arc::new(
             AutoRagRuntime::new(engine.clone(), config.auto_rag_queue_capacity)
                 .with_bucket_providers(Arc::clone(&config.auto_rag_providers))
