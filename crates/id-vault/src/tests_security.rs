@@ -204,7 +204,17 @@ mod security_tests {
                 ],
             ),
         ] {
-            let defaults = post_option(svc, path, &admin, &body, StatusCode::OK).await;
+            let mut default_body = body.clone();
+            if field == "principal_tags" {
+                // Group creation is insert-only. Keep the default case on a separate key.
+                default_body["group_name"] = json!("granite");
+                for bad in invalid.iter().cloned().chain([Value::Null]) {
+                    body[field] = bad;
+                    post_option(svc, path, &admin, &body, StatusCode::BAD_REQUEST).await;
+                    assert!(svc.store.get_item(table, pk, sk)?.is_none(), "{body}");
+                }
+            }
+            let defaults = post_option(svc, path, &admin, &default_body, StatusCode::OK).await;
             body[field] = valid.clone();
             let saved = post_option(svc, path, &admin, &body, StatusCode::OK).await;
             match field {
