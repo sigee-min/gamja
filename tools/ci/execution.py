@@ -19,6 +19,7 @@ from ci_policy import (
     FIXED_UNITS,
     HOTPATH_BINARY,
     METRICS_UNIT,
+    METRICS_TEST_FILTER,
     PLAN_FILE,
     PROFILES,
     metrics_filter_expr,
@@ -265,13 +266,26 @@ def cmd_run_job(args: argparse.Namespace) -> int:
             collect_args += ["--hotpath", str(hotpath)]
             rc = runner.phase("metrics: hotpath", [str(bin_dir / HOTPATH_BINARY), "--json-out", str(hotpath)], env=base_env)
             if rc == 0:
-                inventory = temp / "metrics-list.json"
+                discovery = temp / "metrics-inventory.json"
                 rc = runner.phase(
+                    "inventory metrics", ["cargo-nextest", "nextest", "list", "--config-file", cfg,
+                                          "--profile", "default", *reuse, "--message-format", "json",
+                                          "--run-ignored", "all", "-E", METRICS_TEST_FILTER],
+                    env=base_env, cwd=str(workspace), stdout_path=str(discovery),
+                )
+                inventory = temp / "metrics-list.json"
+                rc = rc or runner.phase(
                     "list metrics", ["cargo-nextest", "nextest", "list", "--config-file", cfg,
                                      "--profile", "fast", *reuse, "--message-format", "json",
                                      "-E", metrics_filter_expr()],
                     env=base_env, cwd=str(workspace), stdout_path=str(inventory),
                 )
+                selected = set()
+                if not rc:
+                    selected = listed_test_ids(inventory)
+                    tiers.validate_inventory(json.loads(discovery.read_text()), [selected])
+                    if not selected:
+                        raise ValueError("empty metrics inventory")
                 junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
                 junit.unlink(missing_ok=True)
                 rc = rc or runner.phase(
@@ -283,8 +297,9 @@ def cmd_run_job(args: argparse.Namespace) -> int:
                 )
                 if junit.is_file():
                     shutil.copy2(junit, temp / "junit-metrics.xml")
-                    selected = listed_test_ids(inventory)
-                    if not selected or tiers.executed(junit, budgets["fast"]) != selected:
+                    actual = tiers.executed(junit, budgets["fast"])
+                    if actual != selected:
+                        print(f"metrics execution mismatch: {actual ^ selected}", file=sys.stderr)
                         rc = 1
                 else:
                     rc = 1

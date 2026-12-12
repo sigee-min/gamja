@@ -552,6 +552,9 @@ class ShardArchiveTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_real_plan_and_workflow_contract(self):
+        self.assertEqual(pipeline.main(["check-workflow"]), 0)
+
     def test_real_ci_yml_passes_and_expands_to_six_checks(self) -> None:
         self.assertEqual(workflow_checks.validate_workflow_ssot(CI_YML), [])
         counts = workflow_checks.expanded_job_counts(CI_YML)
@@ -737,7 +740,10 @@ class WorkflowTests(unittest.TestCase):
                         with self.subTest(failure=source), self.assertRaises(SystemExit):
                             verify(results | {job: results[job] | {"result": "failure"}})
                 if has_build:
-                    for bad in ("", "[]", "[3]", "[1,1]"):
+                    invalid = ["", "[]", "[3]", "[1,1]"]
+                    if len(active) > 1:
+                        invalid.extend(json.dumps([job]) for job in active)
+                    for bad in invalid:
                         with self.assertRaises(SystemExit):
                             verify(results | {"build": {"result": "success", "outputs": {"active_jobs": bad}}})
 
@@ -1644,11 +1650,22 @@ class ExecutionTests(unittest.TestCase):
                 active.add(name)
                 calls.append((name, list(cmd), dict(env or {})))
             if stdout_path:
-                pathlib.Path(stdout_path).write_text('{"rust-suites":{}}')
+                suites = {}
+                if name in ("inventory metrics", "list metrics"):
+                    suites["bench::ci_metrics"] = {"status": "listed", "testcases": {
+                        case: {"ignored": False, "filter-match": {"status": "matches"}}
+                        for case in ("first", "second")}}
+                pathlib.Path(stdout_path).write_text(json.dumps({"rust-suites": suites}))
             if cmd[:2] == ["cargo-nextest", "nextest"] and "run" in cmd:
                 junit = pathlib.Path(tmp) / "target/nextest" / cmd[cmd.index("--profile") + 1] / "junit.xml"
                 junit.parent.mkdir(parents=True, exist_ok=True)
-                junit.write_text("<testsuites/>")
+                cases = ""
+                if name == "metrics: ci_metrics tests":
+                    for case in ("first", "second"):
+                        if case == "second" and fail_phase == "omit metric":
+                            continue
+                        cases += f'<testcase classname="bench::ci_metrics" name="{case}" time="0.01"/>'
+                junit.write_text(f"<testsuites>{cases}</testsuites>")
             time.sleep(0.01)
             with lock:
                 active.discard(name)
@@ -1668,13 +1685,26 @@ class ExecutionTests(unittest.TestCase):
         sample = timing.scoped_timings(timing.load_timings(), scope)
         plan = dict(job=1, scope=scope, **costs.placement([units, ["big:2/2"] if not fixed_only else []], sample))
         plan.update(planning.expected(scope, plan))
+        read_ids = execution.listed_test_ids
+        read_junit = tiers.executed
+        validate = tiers.validate_inventory
+
+        def inventory(data, groups):
+            if "bench::ci_metrics" in data["rust-suites"]:
+                validate(data, groups)
+
+        def executed(path, budget):
+            if "bench::ci_metrics" in path.read_text():
+                return read_junit(path, budget)
+            return {"selected"}
+
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(costs, "plan_test_jobs", side_effect=AssertionError("test jobs run the shipped plan")), \
                 mock.patch.object(execution, "runner_cpus", return_value=4), \
-                mock.patch.object(tiers, "validate_inventory"), \
-                mock.patch.object(tiers, "executed", return_value={"selected"}), \
+                mock.patch.object(tiers, "validate_inventory", side_effect=inventory), \
+                mock.patch.object(tiers, "executed", side_effect=executed), \
                 mock.patch.object(execution, "partition_errors", return_value=[]), \
-                mock.patch.object(execution, "listed_test_ids", return_value={"selected"}), \
+                mock.patch.object(execution, "listed_test_ids", side_effect=lambda p: read_ids(p) if p.name == "metrics-list.json" else {"selected"}), \
                 mock.patch.object(runner.JobRunner, "phase", fake_phase), \
                 mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": "", "RUSTC_WRAPPER": "sccache"}):
             report_out = pathlib.Path(tmp) / "report.json"
@@ -1710,6 +1740,24 @@ class ExecutionTests(unittest.TestCase):
                 self.assertIn("--binaries-metadata", cmd, name)
                 self.assertNotIn("-p", cmd, name)
         self.assertEqual(names[-1], "metrics: collect")
+
+    def test_missing_second_metric_fails_required_gate(self):
+        rc, calls, _, report = self._run_job_with_fake_phases("omit metric")
+        inventory = next(cmd for name, cmd, _ in calls if name == "inventory metrics")
+        self.assertIn("--run-ignored", inventory)
+        self.assertIn("all", inventory)
+        self.assertIn("default", inventory)
+        self.assertEqual(report["failed"], ["metrics"])
+        scope = affected.ci_scope([], affected.load_workspace_metadata(), full=True)
+        plan = planning.create_plan(scope)
+        outputs = dict(line.split("=", 1) for line in planning.job_outputs(plan))
+        jobs = {job: {"result": "success"} for job in plan["expected"]}
+        jobs["lint"]["outputs"] = dict(outputs, local_test="skipped")
+        jobs["build"]["outputs"] = {"active_jobs": json.dumps(plan["active_jobs"], separators=(",", ":"))}
+        planning.verify_results(jobs)
+        jobs["test"]["result"] = "failure" if rc else "success"
+        with self.assertRaisesRegex(SystemExit, "test ended with failure"):
+            planning.verify_results(jobs)
 
     def test_run_job_without_hotpath_passes_binary_lists_and_baseline(self) -> None:
         rc, calls, _, report = self._run_job_with_fake_phases(hotpath=False)
