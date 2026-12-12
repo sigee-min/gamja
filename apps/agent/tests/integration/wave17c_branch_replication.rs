@@ -137,6 +137,7 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
             parent_branch: None,
             scope: BranchScope::Bucket(name.clone()),
             as_of: None,
+            owner: None,
         }))? {
             BranchRpcResp::CreatedBranch(_) => {}
             other => panic!("unexpected CreateBranch resp: {other:?}"),

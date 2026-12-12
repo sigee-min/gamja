@@ -13,6 +13,7 @@ use crate::{
 use gateway_kit::remaining_drain;
 use model::Result;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 fn build_uploads(
     config: &ConsoleConfig,
@@ -95,6 +96,7 @@ impl ConsoleUserNode {
         let (core, ()) = start_core(&config, None, |_| Ok(())).await?;
         let (uploads_engine, remote_uploads) = build_uploads(&config, &core.backends)?;
         let user_ops = Arc::new(build_user_ops(&config, &core)?);
+        let migration_metrics = user_ops.branch_migration_metrics();
         let backends = &core.backends;
         let console_http = Arc::new(ConsoleHttpHandler {
             authority: Arc::clone(&core.authority),
@@ -114,18 +116,39 @@ impl ConsoleUserNode {
             bind: config.bind,
             authority: Arc::clone(&core.authority),
             console_http,
-            user_ops,
+            user_ops: Arc::clone(&user_ops),
             cfg: core.router_cfg.clone(),
             function_region: config.function_region.clone(),
             drain_timeout: core.drain_timeout,
             tls: core.tls.clone(),
         })
         .await?;
-        let quiesce: Vec<QuiesceStep> = vec![Box::new(move |deadline| {
-            Box::pin(async move { uploads_engine.quiesce(remaining_drain(deadline)).await })
-        })];
+        let (migration_stop, migration_stopping) = watch::channel(false);
+        let migration = tokio::spawn(user_ops.retry_branch_owner_migration(migration_stopping));
+        let quiesce: Vec<QuiesceStep> = vec![
+            Box::new(move |deadline| {
+                Box::pin(async move {
+                    let _ = migration_stop.send(true);
+                    tokio::time::timeout(remaining_drain(deadline), migration)
+                        .await
+                        .map_err(|_| {
+                            model::Error::OutcomeUnknown("branch migration drain timed out".into())
+                        })?
+                        .map_err(model::Error::backend)
+                })
+            }),
+            Box::new(move |deadline| {
+                Box::pin(async move { uploads_engine.quiesce(remaining_drain(deadline)).await })
+            }),
+        ];
         Ok(Self {
-            runtime: ConsoleRuntime::launch(core, &config, router, quiesce)?,
+            runtime: ConsoleRuntime::launch_with_extra_metrics(
+                core,
+                &config,
+                router,
+                quiesce,
+                Some(Arc::new(move || migration_metrics.render_openmetrics())),
+            )?,
         })
     }
 

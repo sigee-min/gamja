@@ -64,6 +64,7 @@ impl Replica {
             }],
             32 << 20,
             Some(fabric.clone()),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), 4);
         router.install_shard_replication_router();
@@ -356,7 +357,11 @@ fn assert_ttl_drained(replica: &Replica, table_id: TableId) -> Result<()> {
 fn seed_legacy_sparse_ttl(replica: &Replica, table_id: TableId) -> Result<()> {
     let shard = replica.router.shard_by_id(3).unwrap();
     // Standalone writes reproduce the pre-guard state without relaxing replicated approval.
-    let engine = TableEngine::new(shard.raw_store(), replica.fabric.clone());
+    let engine = TableEngine::new(
+        shard.raw_store(),
+        replica.fabric.clone(),
+        replica.router.branch_frame_format().clone(),
+    );
     let mut schema = user_schema(table_id, "legacy-sparse-ttl");
     schema.ttl = Some(TtlSpec {
         attr_name: "expires".into(),
@@ -402,6 +407,7 @@ fn assert_legacy_visibility(replica: &Replica, table_id: TableId, visible: bool)
     let engine = TableEngine::new(
         replica.router.shard_by_id(3).unwrap().raw_store(),
         replica.fabric.clone(),
+        replica.router.branch_frame_format().clone(),
     );
     let legacy_key = key("legacy");
     let row = engine

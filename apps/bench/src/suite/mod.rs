@@ -85,7 +85,10 @@ pub(crate) fn summarize_metric(
     }
 }
 
-pub fn run(args: &Args) -> Result<SuiteReport> {
+pub fn run(
+    args: &Args,
+    branch_frame_format: contracts::branch::BranchFrameFormatSource,
+) -> Result<SuiteReport> {
     args.settings.validate()?;
     fs::create_dir(&args.directory)?;
 
@@ -96,10 +99,10 @@ pub fn run(args: &Args) -> Result<SuiteReport> {
         benchmarks.extend(vector_kernels::run(args)?);
     }
     if filter == "all" || filter == "storage" {
-        benchmarks.extend(storage::run(args)?);
+        benchmarks.extend(storage::run(args, branch_frame_format.clone())?);
     }
     if filter == "all" || filter == "table" {
-        benchmarks.extend(table_bench::run(args)?);
+        benchmarks.extend(table_bench::run(args, branch_frame_format)?);
     }
     if filter == "all" || filter == "s3" {
         benchmarks.extend(s3_bench::run(args)?);

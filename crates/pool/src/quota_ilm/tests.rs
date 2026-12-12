@@ -260,6 +260,7 @@ fn quota_and_ilm_operate_natively_over_microstore_router_and_shard_stores() -> R
         }],
         image_capacity: 64 << 20,
         fabric: None,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     })?;
 
     let shard0_cap = QuotaEnforcer::storage_capacity(&router.primary_shard().store)?.1;

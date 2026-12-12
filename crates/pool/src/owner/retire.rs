@@ -7,6 +7,23 @@ use std::time::Duration;
 
 const RETIRE_COMMIT_WAIT: Duration = Duration::from_secs(5);
 
+/// Typed deferral reason returned when a dataset cannot purge blobs because an independent
+/// root still holds a live receipt belonging to that dataset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireDeferred {
+    WormHold,
+    ProjectionHold,
+}
+
+/// Outcome of one bounded [`Pool::purge_dataset_blobs_batch`] step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobPurgeBatch {
+    /// Reclaimed `usize` blob manifest/stage/retired entries (`0` means no blobs remain).
+    Purged(usize),
+    /// Dataset blob reclamation is deferred by an independent live payload root.
+    Deferred(RetireDeferred),
+}
+
 /// Exact residual key counts for a dataset across metadata, blob, filesystem, catalogue,
 /// and quota counter layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,9 +103,41 @@ impl Pool {
 
     /// Purge up to `limit` remaining `NativeBlob` manifest/stage/retired entries for `dataset`,
     /// releasing any referenced slab `ExtentPtr`s.
-    pub fn purge_dataset_blobs_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+    ///
+    /// Returns [`BlobPurgeBatch::Deferred`] without mutating state when a WORM lock or mounted
+    /// projection still holds a live receipt belonging to `dataset`.
+    pub fn purge_dataset_blobs_batch(
+        &self,
+        dataset: DatasetId,
+        limit: usize,
+    ) -> Result<BlobPurgeBatch> {
         self.ensure_outbox_drained(dataset)?;
-        self.blob.purge_dataset_batch(dataset, limit)
+        let _retention = crate::backup::WormRetentionFence::enter();
+        let snap = self.store.snapshot()?;
+        let mut worm_held = false;
+        crate::backup::visit_worm_live_receipts(&snap, &mut |root| {
+            if root.receipt.dataset_id == dataset {
+                worm_held = true;
+            }
+            Ok(())
+        })?;
+        if worm_held {
+            return Ok(BlobPurgeBatch::Deferred(RetireDeferred::WormHold));
+        }
+        let mut projection_held = false;
+        crate::roots::visit_projection_live_receipts(&snap, &mut |root| {
+            if root.receipt.dataset_id == dataset {
+                projection_held = true;
+            }
+            Ok(())
+        })?;
+        if projection_held {
+            return Ok(BlobPurgeBatch::Deferred(RetireDeferred::ProjectionHold));
+        }
+        drop(snap);
+        self.blob
+            .purge_dataset_batch(dataset, limit)
+            .map(BlobPurgeBatch::Purged)
     }
 
     /// Purge up to `limit` remaining `MetadataStore` entries (including `OBJECTS`, `OPERATIONS`,
@@ -279,7 +328,10 @@ mod tests {
         assert_eq!(meta.scan_outbox(None, 16)?.len(), 1);
 
         assert_eq!(pool.drain_dataset_objects_batch(retiring_ds, 16)?, 3);
-        assert_eq!(pool.purge_dataset_blobs_batch(retiring_ds, 16)?, 0);
+        assert_eq!(
+            pool.purge_dataset_blobs_batch(retiring_ds, 16)?,
+            BlobPurgeBatch::Purged(0)
+        );
         assert_eq!(blob.dataset_key_count(retiring_ds)?, 0);
         assert!(meta.has_dataset_outbox_entries(live_ds)?);
         Ok(())

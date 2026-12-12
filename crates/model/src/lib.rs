@@ -53,6 +53,9 @@ pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 pub use error::{Error, ErrorKind, Message, Result};
 pub use exec::{FanoutPool, global_fanout_pool};
 
+/// Maximum encoded key length in the durable B+Tree, shared by key codecs and the tree.
+pub const MAX_TREE_KEY_BYTES: usize = 8192;
+
 /// Cache-friendly stripe chunk size (`64 KiB`) shared by erasure coding and replication streaming.
 pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;
 

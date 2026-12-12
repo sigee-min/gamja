@@ -360,7 +360,10 @@ impl MtlsAgentFixture {
             volume::Limits::default(),
         )?);
         let (sid, vid, ep) = (ShardId(7), VolumeId(id16(5)), OwnerEpoch(3));
-        let bo = Arc::new(pool.offline_block_owner(sid));
+        let bo = Arc::new(pool.offline_block_owner(
+            sid,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         bo.create(vid, ep, (SECTOR_BYTES * 8) as u64)?;
 
         let cat = Arc::new(MockCatalog::new(vec![

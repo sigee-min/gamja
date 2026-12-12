@@ -268,6 +268,7 @@ impl K4RdbCluster {
         let tbl_engine = Arc::new(TableEngine::new(
             Arc::clone(&cat_store),
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> =
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
@@ -281,6 +282,7 @@ impl K4RdbCluster {
             platform,
             None,
             config,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         (stores, cat_store, engine)
     }

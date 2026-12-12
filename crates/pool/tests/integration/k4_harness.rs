@@ -67,6 +67,7 @@ impl K4PoolReplica {
             disks,
             32 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), DEFAULT_TEST_SHARD_COUNT);
         router.project_secondary_tails()?;
@@ -450,6 +451,7 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
                 parent_branch: None,
                 scope: BranchScope::Bucket(format!("w18c-pool-s{s}")),
                 as_of: None,
+                owner: None,
             })?;
             let mut branch_key = b"\x82tbl/w18c/s".to_vec();
             branch_key.extend_from_slice(format!("{s}/k").as_bytes());
@@ -536,6 +538,7 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
                 parent_branch: None,
                 scope: BranchScope::Bucket(format!("w18c-gc-s{s}")),
                 as_of: None,
+                owner: None,
             })?;
             shard
                 .branch_store()

@@ -3,6 +3,7 @@ pub(crate) mod publication;
 mod roots;
 pub use roots::{visit_snapshot_datasets, visit_snapshot_receipts};
 
+use contracts::branch_cow::HistoryChangeKind;
 use contracts::{MAX_OBJECT_BATCH, NamespacePort};
 use model::*;
 
@@ -200,13 +201,27 @@ impl NamespacePort for MetadataStore {
     ) -> Result<()> {
         let encoded = object_key(dataset, key)?;
         for _ in 0..crate::database::COUNTER_CAS_RETRIES {
-            let tx = self.database.begin_write_for(dataset.0)?;
-            let removed_bytes = {
+            let (tx, capture_cow) = self.begin_object_mutation_tx(dataset)?;
+            let (removed_bytes, preimage) = {
                 let mut objects = tx.open_table(OBJECTS)?;
-                let current = objects
-                    .get(encoded.as_slice())?
-                    .map(|v| decode_object(v.value(), dataset, key))
-                    .transpose()?;
+                let (current, preimage) = match objects.get(encoded.as_slice())? {
+                    Some(value) => {
+                        let raw = value.value();
+                        let decoded = decode_object(raw, dataset, key)?;
+                        let pre = if capture_cow {
+                            Some(crate::cow::ObjectPreimage::from_raw(
+                                dataset,
+                                key,
+                                Some(raw),
+                                HistoryChangeKind::Delete,
+                            )?)
+                        } else {
+                            None
+                        };
+                        (Some(decoded), pre)
+                    }
+                    None => (None, None),
+                };
                 match condition {
                     ObjectCondition::Any => {}
                     ObjectCondition::Missing => {
@@ -215,26 +230,24 @@ impl NamespacePort for MetadataStore {
                         }
                     }
                     ObjectCondition::Version(expected) => {
-                        let object =
-                            current.ok_or_else(|| Error::conflict("object no longer exists"))?;
+                        let object = current
+                            .as_ref()
+                            .ok_or_else(|| Error::conflict("object no longer exists"))?;
                         if ObjectInfo::from_blob(object.clone(), Vec::new())?.version != expected {
                             return Err(Error::conflict("object version changed"));
                         }
-                        objects.remove(encoded.as_slice())?;
-                        drop(objects);
-                        let delta =
-                            contracts::ops::signed_usage_delta(0, object.receipt.logical_bytes);
-                        self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
-                        if tx.commit_checked()? {
-                            return Ok(());
-                        }
-                        continue;
                     }
                 }
-                let removed = current.as_ref().map_or(0, |o| o.receipt.logical_bytes);
+                let Some(existing) = current else {
+                    return Ok(());
+                };
+                let removed = existing.receipt.logical_bytes;
                 objects.remove(encoded.as_slice())?;
-                removed
+                (removed, preimage)
             };
+            if let Some(pre) = preimage {
+                self.stage_cow_preimages(&tx, &[pre])?;
+            }
             if removed_bytes > 0 {
                 let delta = contracts::ops::signed_usage_delta(0, removed_bytes);
                 self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
@@ -262,22 +275,59 @@ impl NamespacePort for MetadataStore {
         let source_key = object_key(dataset, source)?;
         let destination_key = object_key(dataset, destination)?;
         for _ in 0..crate::database::COUNTER_CAS_RETRIES {
-            let tx = self.database.begin_write_for(dataset.0)?;
-            let replaced_bytes = {
+            let (tx, capture_cow) = self.begin_object_mutation_tx(dataset)?;
+            let (replaced_bytes, preimages) = {
                 let mut table = tx.open_table(OBJECTS)?;
-                let mut record = {
+                let (mut record, source_preimage) = {
                     let value = table.get(source_key.as_slice())?.ok_or(Error::NotFound)?;
-                    let record = OperationRecord::decode(value.value())?;
-                    decode_object(value.value(), dataset, source)?;
-                    record
+                    let raw = value.value();
+                    let record = OperationRecord::decode(raw)?;
+                    decode_object(raw, dataset, source)?;
+                    let pre = if capture_cow {
+                        Some(crate::cow::ObjectPreimage::from_raw(
+                            dataset,
+                            source,
+                            Some(raw),
+                            HistoryChangeKind::Delete,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (record, pre)
                 };
                 if source == destination {
                     return Ok(());
                 }
-                let existing_dest = table
-                    .get(destination_key.as_slice())?
-                    .map(|v| decode_object(v.value(), dataset, destination))
-                    .transpose()?;
+                let (existing_dest, dest_preimage) = match table.get(destination_key.as_slice())? {
+                    Some(value) => {
+                        let raw = value.value();
+                        let decoded = decode_object(raw, dataset, destination)?;
+                        let pre = if capture_cow {
+                            Some(crate::cow::ObjectPreimage::from_raw(
+                                dataset,
+                                destination,
+                                Some(raw),
+                                HistoryChangeKind::Put,
+                            )?)
+                        } else {
+                            None
+                        };
+                        (Some(decoded), pre)
+                    }
+                    None => {
+                        let pre = if capture_cow {
+                            Some(crate::cow::ObjectPreimage::from_raw(
+                                dataset,
+                                destination,
+                                None,
+                                HistoryChangeKind::Put,
+                            )?)
+                        } else {
+                            None
+                        };
+                        (None, pre)
+                    }
+                };
                 let replaced = existing_dest
                     .as_ref()
                     .map_or(0, |v| v.receipt.logical_bytes);
@@ -296,8 +346,18 @@ impl NamespacePort for MetadataStore {
                 let bytes = record.encode()?;
                 table.insert(destination_key.as_slice(), bytes.as_slice())?;
                 table.remove(source_key.as_slice())?;
-                replaced
+                let mut preimages = Vec::new();
+                if let Some(pre) = source_preimage {
+                    preimages.push(pre);
+                }
+                if let Some(pre) = dest_preimage {
+                    preimages.push(pre);
+                }
+                (replaced, preimages)
             };
+            if !preimages.is_empty() {
+                self.stage_cow_preimages(&tx, &preimages)?;
+            }
             if replaced_bytes > 0 {
                 let delta = contracts::ops::signed_usage_delta(0, replaced_bytes);
                 self.stage_dataset_bytes_delta(&tx, dataset, delta)?;

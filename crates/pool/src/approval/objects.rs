@@ -50,6 +50,19 @@ impl SharedObjects {
         crate::storage::check_condition(condition, current.as_ref())
     }
 
+    fn branch_cow_active(&self) -> Result<bool> {
+        let store = &self.runtime.bound.pool.store;
+        let pin_cache = crate::branch::pin_cache_for_store(store.id());
+        if pin_cache.is_present() {
+            return Ok(true);
+        }
+        let snap = store.snapshot()?;
+        if pin_cache.has_any_pins_snap(&snap)? {
+            return Ok(true);
+        }
+        Ok(branch::min_active_pin_generation(&snap)?.is_some())
+    }
+
     fn put_approved(
         &self,
         dataset: DatasetId,
@@ -71,7 +84,29 @@ impl SharedObjects {
                 )?
                 .submit(&body, || Ok(1))?;
             match completion.blocking_wait_object() {
-                Ok(object) => return Ok(object),
+                Ok(object) => {
+                    // The approval is already durable. Materialize its COW pre-image through
+                    // the normal checkpoint, which the follower can replay after promotion.
+                    self.branch_cow_active()
+                        .and_then(|active| {
+                            if active {
+                                self.runtime.settle_pending(|| {
+                                    self.runtime
+                                        .bound
+                                        .shared
+                                        .objects
+                                        .has_pending_key(dataset, key)
+                                })?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(|err| {
+                            Error::OutcomeUnknown(
+                                format!("approved PUT checkpoint failed: {err}").into(),
+                            )
+                        })?;
+                    return Ok(object);
+                }
                 Err(ref error) if attempt < 2 && crate::blob::gc::is_chunk_retired(error) => {
                     continue;
                 }

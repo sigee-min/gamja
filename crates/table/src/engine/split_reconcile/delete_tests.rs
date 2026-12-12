@@ -49,7 +49,12 @@ fn exercise_shard(cluster: &K4TableCluster, shard: usize, round: u64) -> Result<
         ),
         events: Default::default(),
     });
-    let engine = TableEngine::with_bridge(store.clone(), trace.clone(), cluster.slab.clone());
+    let engine = TableEngine::with_bridge(
+        store.clone(),
+        trace.clone(),
+        cluster.slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     for pk in ["a", "b", "c"] {
         let mut item = make_item(pk, 1, 1, "tag", "split", None, None);
         item.insert(
@@ -285,6 +290,7 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
             cluster.primary_stores[shard].clone(),
             trace.clone(),
             cluster.slab.clone(),
+            engine.branch_frame_format.clone(),
         );
         assert_eq!(traced.import_range_snapshot_for_op(&catch_up, 47)?, 2);
         if shard == 0 {

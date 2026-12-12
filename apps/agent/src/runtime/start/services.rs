@@ -12,7 +12,10 @@ use super::super::{
 };
 use super::storage::StoragePlane;
 use crate::{
-    catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
+    catalog::{
+        AdmittedObjects, AgentBranchRpc, Catalog, MicroStoreBranchRouter, StackBranchDeps,
+        StackBranchService, TableUploadActivity, UserObjectRouter,
+    },
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, TableRuntimeConfig},
@@ -58,6 +61,8 @@ pub(super) struct DataServices {
     pub(super) telemetry_engine: Arc<AgentTelemetryEngine>,
     pub(super) rdb_engine: Arc<rdb::RdbEngine>,
     pub(super) live_events_ring: Arc<contracts::events::LiveEventRing>,
+    branch_router: Arc<MicroStoreBranchRouter>,
+    pub(super) stack_branch: Arc<StackBranchService>,
 }
 
 pub(super) struct ReplicationAndShield {
@@ -147,8 +152,8 @@ pub(super) fn init_data_services(
         crate::runtime::rdb::build_rdb_extension(crate::runtime::rdb::RdbExtensionDeps {
             microstore_router: Arc::clone(router),
             slab: Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-            table: opened_tables.table_port,
-            ensure: opened_tables.ensure_port,
+            table: Arc::clone(&opened_tables.table_port),
+            ensure: Arc::clone(&opened_tables.ensure_port),
             sqs: Arc::clone(sqs_extension.engine()) as Arc<dyn contracts::sqs::SqsPort>,
         });
     let projection_rpc = Arc::new(AgentProjectionRpc::new(Arc::clone(router), catalog.clone()));
@@ -167,6 +172,18 @@ pub(super) fn init_data_services(
     let has_tls = storage.tls_tuple().is_some();
     let (block_admin, block_router, services) =
         attach_block_services(config, storage.pool_id, router, has_tls, services)?;
+    let branch_router = Arc::new(MicroStoreBranchRouter::new(
+        Arc::clone(router),
+        catalog.clone(),
+        Arc::clone(&table_router),
+    ));
+    let stack_branch = Arc::new(StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&branch_router),
+        catalog: catalog.clone(),
+        table_router: Arc::clone(&table_router),
+        table_port: opened_tables.table_port,
+        ensure_port: opened_tables.ensure_port,
+    }));
 
     Ok((
         DataServices {
@@ -188,6 +205,8 @@ pub(super) fn init_data_services(
             telemetry_engine: housekeeping.telemetry_engine,
             rdb_engine,
             live_events_ring,
+            branch_router,
+            stack_branch,
         },
         services,
     ))
@@ -209,20 +228,22 @@ pub(in crate::runtime) fn build_user_object_router(
             Ok((files.dataset_id(), svc))
         })
         .transpose()?;
+    // Object COW history encodes native Blob receipts. Filesystem-backed shares have
+    // a separate namespace owner and must not enter that history path.
+    let branched: Arc<dyn ObjectService> =
+        Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
+            local_objects,
+            Arc::clone(microstore_router),
+        ));
     let user_router: Arc<dyn ObjectService> = Arc::new(UserObjectRouter {
-        ordinary: local_objects,
+        ordinary: branched,
         shared: shared_root,
     });
     let admitted_user: Arc<dyn ObjectService> = Arc::new(AdmittedObjects {
         catalog: catalog.clone(),
         inner: user_router,
     });
-    let branched: Arc<dyn ObjectService> =
-        Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
-            admitted_user,
-            Arc::clone(microstore_router),
-        ));
-    Ok(quota.wrap_objects(branched))
+    Ok(quota.wrap_objects(admitted_user))
 }
 
 struct OpenedTableServices {
@@ -494,12 +515,12 @@ pub(super) fn init_replication_and_shield(
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
     let auto_rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
     let branch_rpc = Arc::new(AgentBranchRpc::new(
-        Arc::clone(&storage.microstore_router),
-        Arc::clone(&data.catalog),
+        Arc::clone(&data.branch_router),
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Arc::clone(&data.table_router),
         Arc::clone(&auto_rag_rpc),
         data.block_router.clone(),
+        Arc::clone(&data.stack_branch),
     ));
     if storage.bootstrap_handle.is_none() {
         let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();

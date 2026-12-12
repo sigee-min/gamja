@@ -45,6 +45,7 @@ fn create_child(branches: BranchStore, parent: &BlockBranchVolume) -> Result<Blo
         parent_branch: Some(parent.branch_id().clone()),
         scope: BranchScope::Volume(VOLUME.to_hex()),
         as_of: None,
+        owner: None,
     })?;
     let owner = NativeBlockShard::new_for_test(Arc::clone(branches.store()), SHARD);
     open_volume_cow_branch(
@@ -69,7 +70,11 @@ const REPLACEMENT: [[u8; SECTOR_BYTES]; 2] = [[8; SECTOR_BYTES], [9; SECTOR_BYTE
 
 fn seed_cold_and_hot(store: Arc<Store>, branch: &BlockBranchVolume) -> Result<()> {
     let scope = Scope::new(SHARD, VOLUME)?;
-    let overlay = BranchStore::new(store).open_view(branch.branch_id(), None)?;
+    let overlay = BranchStore::new(
+        store,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
+    .open_view(branch.branch_id(), None)?;
     overlay.write_batch(&[
         (&scope.sector(0), Some(&0u64.to_be_bytes())),
         (
@@ -184,7 +189,13 @@ fn branch_mutations_count_catalog_and_child_history_operations() -> Result<()> {
     let initial = [7; 3 * SECTOR_BYTES];
     assert!(max_io_bytes_for(store.limits()) >= initial.len());
     branch.write(0, &initial)?;
-    let child = create_child(BranchStore::new(store), &branch)?;
+    let child = create_child(
+        BranchStore::new(
+            store,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ),
+        &branch,
+    )?;
 
     // Three sectors fit the native transfer cap but require eight branch operations.
     assert!(matches!(
@@ -228,7 +239,11 @@ fn branch_mutations_charge_encoded_values_and_previous_sector_bytes() -> Result<
         visits.set(visits.get() + 1);
         (scope.sector(index as u64), Some(live.as_slice()))
     });
-    let overlay = BranchStore::new(Arc::clone(&store)).open_view(branch.branch_id(), None)?;
+    let overlay = BranchStore::new(
+        Arc::clone(&store),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
+    .open_view(branch.branch_id(), None)?;
     assert!(matches!(
         overlay.write_distinct_batch(ops),
         Err(Error::ResourceExhausted(_))
@@ -243,7 +258,13 @@ fn branch_mutations_charge_encoded_values_and_previous_sector_bytes() -> Result<
     branch.write(0, &mixed)?;
     assert_contents(&branch, &mixed)?;
     branch.write(last_sector_offset as u64, &live)?;
-    let child = create_child(BranchStore::new(store), &branch)?;
+    let child = create_child(
+        BranchStore::new(
+            store,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ),
+        &branch,
+    )?;
 
     // Tombstones are small, but discarding the range would save full live pre-images.
     assert!(matches!(
@@ -269,7 +290,11 @@ fn runtime_backed_branch_preflights_encoded_transfer_before_materialization() ->
     let store = runtime.pool().raw_store();
     let owner = NativeBlockShard::new_for_test(Arc::clone(&store), SHARD);
     owner.create_volume(VOLUME, OwnerEpoch(1), CAPACITY as u64)?;
-    let branches = BranchStore::with_runtime(store, runtime);
+    let branches = BranchStore::with_runtime(
+        store,
+        runtime,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let branch = clone_volume_cow_branch(
         branches.clone(),
         SHARD,
@@ -319,7 +344,10 @@ fn clone_rejects_staging_volume_during_incomplete_import() -> Result<()> {
         Limits::default(),
     )?);
     let owner = NativeBlockShard::new_for_test(Arc::clone(&store), SHARD);
-    let branches = BranchStore::new(Arc::clone(&store));
+    let branches = BranchStore::new(
+        Arc::clone(&store),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let import = RelocationImport {
         volume: VOLUME,
         epoch: OwnerEpoch(2),

@@ -269,7 +269,12 @@ fn open_test_runtime_at(
         group_id: ReplicaGroupId([9; 16]),
         ..TableRuntimeConfig::default()
     };
-    let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    let tr = TableRuntime::open(
+        owner.raw_store(),
+        owner.runtime().clone(),
+        cfg,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     Ok((owner, tr))
 }
 
@@ -606,6 +611,7 @@ fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
         owner.raw_store(),
         bridge.clone(),
         Arc::clone(tr.engine().slab_port()),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let rag = AutoRagRuntime::new(engine, 2);
     let policy = mk_policy("pol-dlq-retry", "docs/", "rag_dlq_retry", None);

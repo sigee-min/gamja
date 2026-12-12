@@ -573,6 +573,7 @@ mod tests {
                 make_disks(),
                 cap,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?;
             assert!(!router.is_key_pinned(key));
             assert_eq!(router.pinned_route_count(), 0);
@@ -602,6 +603,7 @@ mod tests {
                 make_disks(),
                 cap,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?;
             assert!(reopened.is_key_pinned(key));
             let (shard_after_reopen, newly_pinned_after_reopen) =
@@ -618,6 +620,7 @@ mod tests {
             make_disks(),
             cap,
             None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         assert!(!reopened_after_unpin.is_key_pinned(key));
         assert_eq!(reopened_after_unpin.pinned_route_count(), 0);
@@ -661,6 +664,7 @@ mod tests {
                 make_disks(),
                 cap,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?;
             let rendezvous_proj = router.shard_for_key_healthy(&proj_rk)?.shard_id;
             let non_rendezvous_proj = (rendezvous_proj + 1) % 4;
@@ -687,6 +691,7 @@ mod tests {
             make_disks(),
             cap,
             None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         assert!(reopened.is_key_pinned(&proj_rk));
         assert_eq!(
@@ -732,6 +737,7 @@ mod tests {
                     .collect(),
                 32 << 20,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )
         };
         let owner = 2;
@@ -867,6 +873,7 @@ mod tests {
                     .collect(),
                 64 << 20,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )
         };
         // Every legacy pin is a valid 8-byte projection ID and a possible raw table reservation.
@@ -893,7 +900,7 @@ mod tests {
                 let projection_id = ProjectionId::parse(raw_id(first))?;
                 shard
                     .pool()
-                    .projection_store()
+                    .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
                     .create_projection(&CreateProjectionReq::new(MountProjectionSpec {
                         export_path: format!("/exports/{projection_id}"),
                         projection_id,

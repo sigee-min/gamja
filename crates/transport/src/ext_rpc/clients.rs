@@ -1,8 +1,8 @@
-//! Multi-`ReplicaGroup` sharded binary RPC clients for Branch, Projection, and Auto-RAG.
+//! Multi-`ReplicaGroup` sharded binary RPC clients for Projection and Auto-RAG.
 
 use super::{
-    PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, RpcTarget, binary_call,
-    binary_call_keyed, binary_call_on, fanout_binary_call, keyed_bytes, unexpected_rpc_reply,
+    PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, RpcTarget, binary_call_keyed,
+    binary_call_on, fanout_binary_call, keyed_bytes, unexpected_rpc_reply,
 };
 use crate::client::Connection;
 use contracts::{
@@ -14,10 +14,6 @@ use contracts::{
         },
         validate_policy_id,
     },
-    branch_rpc::{
-        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_resp,
-        encode_branch_rpc_req,
-    },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
         decode_projection_rpc_resp, encode_projection_rpc_req,
@@ -25,115 +21,6 @@ use contracts::{
 };
 use model::Result;
 use std::collections::BTreeMap;
-
-/// Keep-alive binary RPC client for `/v1/branch/call`.
-#[derive(Clone)]
-pub struct BranchClient {
-    target: RpcTarget,
-}
-
-impl BranchClient {
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self {
-            target: RpcTarget::Direct(connection),
-        }
-    }
-
-    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
-        Self {
-            target: RpcTarget::Pooled(pool),
-        }
-    }
-
-    pub fn shares_connection(&self, other: &Self) -> bool {
-        self.target.shares_connection(&other.target)
-    }
-
-    pub fn call(&self, req: &BranchRpcReq) -> Result<BranchRpcResp> {
-        match req {
-            BranchRpcReq::ListBranches { .. } => {
-                let pages = fanout_binary_call(
-                    &self.target,
-                    PATH_BRANCH_CALL,
-                    req,
-                    encode_branch_rpc_req,
-                    decode_branch_rpc_resp,
-                )?;
-                let mut by_id = BTreeMap::new();
-                for page in pages {
-                    match page {
-                        BranchRpcResp::Branches(items) => {
-                            for item in items {
-                                by_id.entry(item.branch_id.clone()).or_insert(item);
-                            }
-                        }
-                        _ => return Err(unexpected_rpc_reply("Branches")),
-                    }
-                }
-                Ok(BranchRpcResp::Branches(by_id.into_values().collect()))
-            }
-            BranchRpcReq::ListBlockVolumes => {
-                let pages = fanout_binary_call(
-                    &self.target,
-                    PATH_BRANCH_CALL,
-                    req,
-                    encode_branch_rpc_req,
-                    decode_branch_rpc_resp,
-                )?;
-                let mut by_key = BTreeMap::new();
-                for page in pages {
-                    match page {
-                        BranchRpcResp::BlockVolumes(items) => {
-                            for item in items {
-                                by_key
-                                    .entry((item.volume_id.clone(), item.shard.0))
-                                    .or_insert(item);
-                            }
-                        }
-                        _ => return Err(unexpected_rpc_reply("BlockVolumes")),
-                    }
-                }
-                Ok(BranchRpcResp::BlockVolumes(by_key.into_values().collect()))
-            }
-            BranchRpcReq::ResolveAsOf(_) => binary_call(
-                &self.target,
-                PATH_BRANCH_CALL,
-                req,
-                encode_branch_rpc_req,
-                decode_branch_rpc_resp,
-            ),
-            other => {
-                let key = branch_shard_key(other);
-                binary_call_keyed(
-                    &self.target,
-                    &key,
-                    PATH_BRANCH_CALL,
-                    req,
-                    encode_branch_rpc_req,
-                    decode_branch_rpc_resp,
-                )
-            }
-        }
-    }
-}
-
-fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
-    match req {
-        BranchRpcReq::GetBranch(id) => keyed_bytes(b"branch\0", id.as_bytes()),
-        BranchRpcReq::CreateBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
-        BranchRpcReq::DiffBranches(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
-        BranchRpcReq::MergeBranch(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
-        BranchRpcReq::DeleteBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
-        BranchRpcReq::GetBlockVolume(vol) => keyed_bytes(b"block\0", vol.to_hex().as_bytes()),
-        BranchRpcReq::CreateBlockSnapshot(r) => {
-            keyed_bytes(b"block\0", r.source_volume.to_hex().as_bytes())
-        }
-        BranchRpcReq::RestoreBlockSnapshot(r) => keyed_bytes(b"block\0", r.volume_id.as_bytes()),
-        BranchRpcReq::ListBranches { .. }
-        | BranchRpcReq::ListBlockVolumes
-        | BranchRpcReq::ResolveAsOf(_) => Vec::new(),
-    }
-}
 
 /// Keep-alive binary RPC client for `/v1/projection/{read,write}`.
 #[derive(Clone)]

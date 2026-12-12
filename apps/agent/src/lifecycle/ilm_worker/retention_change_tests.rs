@@ -186,8 +186,14 @@ fn learn_catches_up_withheld_order_three_before_committing() -> Result<()> {
     assert_eq!(c.applier.last_log().order, 0);
     assert_eq!(c.applier.replicated_log().committed_floor()?, 0);
 
-    let router_a = pool::MicroStoreRouter::for_primary_owner(a.owner.clone())?;
-    let router_c = pool::MicroStoreRouter::for_primary_owner(c.owner.clone())?;
+    let router_a = pool::MicroStoreRouter::for_primary_owner(
+        a.owner.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
+    let router_c = pool::MicroStoreRouter::for_primary_owner(
+        c.owner.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let now_ms = model::time::now_ms();
     for id in ["worm-1", "worm-2"] {
         seal_on(&router_a, id, now_ms)?;
@@ -244,9 +250,10 @@ fn expiry_decided_before_failover_rechecks_locks_replicated_while_following() ->
     // A is partitioned. B wins term 2 with C and seals a lock over the bucket; A, still holding
     // its term-1 authority, has not seen it.
     b.promote(2, vec![c.peer()])?;
-    let router_b = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
-        &b.owner,
-    ))?);
+    let router_b = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+        Arc::clone(&b.owner),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?);
     router_b
         .primary_shard()
         .worm_lock_store()
@@ -362,7 +369,10 @@ fn expiry_fails_closed_while_a_sibling_shard_follows_and_projects_retention() ->
     b.promote(2, vec![c.peer()])?;
     let mut req = seal_req("worm-mixed-term-2", now_ms);
     req.target.scope = "*".into();
-    let router_b = pool::MicroStoreRouter::for_primary_owner(Arc::clone(&b.owner))?;
+    let router_b = pool::MicroStoreRouter::for_primary_owner(
+        Arc::clone(&b.owner),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     router_b
         .primary_shard()
         .worm_lock_store()

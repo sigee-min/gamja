@@ -62,6 +62,7 @@ fn verify_read_phase(cluster: &K4TableCluster, follower: bool, title: &str) -> R
                 replacement: replacement.clone(),
             }),
             cluster.slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
         .with_schema_fences(&[(id, old)]);
         let result = get(&racing, id, key.clone(), true);

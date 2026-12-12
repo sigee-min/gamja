@@ -19,7 +19,8 @@ use contracts::{ObjectService, files::FilesPort};
 use gateway_kit::{
     capture_error,
     http::{ClusterTlsReloader, ClusterTlsSlot},
-    remaining_drain, shutdown_runtime_async, start_gateway_metrics,
+    lifecycle::ExtraMetricsProvider,
+    remaining_drain, shutdown_runtime_async, start_gateway_metrics_with_extra,
 };
 use model::{DatasetId, Error, Result};
 use std::{
@@ -255,11 +256,22 @@ impl ConsoleRuntime {
     /// Both binaries hold their own `Authority`, so quarantine, revocation, and authz epochs
     /// come from the shared controller-backed state through
     /// `gateway_kit::security::spawn_authority_security_sync`, exactly as every gateway does.
+    #[cfg(feature = "admin")]
     pub(crate) fn launch(
         core: ConsoleCore,
         config: &ConsoleConfig,
         router: ConsoleHttpServer,
         quiesce: Vec<QuiesceStep>,
+    ) -> Result<Self> {
+        Self::launch_with_extra_metrics(core, config, router, quiesce, None)
+    }
+
+    pub(crate) fn launch_with_extra_metrics(
+        core: ConsoleCore,
+        config: &ConsoleConfig,
+        router: ConsoleHttpServer,
+        quiesce: Vec<QuiesceStep>,
+        extra_metrics: Option<ExtraMetricsProvider>,
     ) -> Result<Self> {
         let auth_sync = core
             .controller
@@ -275,8 +287,12 @@ impl ConsoleRuntime {
             auth::Authority::replace_quarantine_list,
         );
         let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), core.pool)?;
+        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
+            config.metrics_bind,
+            Arc::clone(&ready),
+            core.pool,
+            extra_metrics,
+        )?;
         Ok(Self {
             http_addr: router.local_addr(),
             metrics_addr,

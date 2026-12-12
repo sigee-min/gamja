@@ -413,6 +413,95 @@ fn mtls_dynamic_extension_dispatch_rbac_framing_and_error_mapping() -> Result<()
 }
 
 #[test]
+fn stack_branch_rpc_accepts_only_console_and_cli_admin_peers() -> Result<()> {
+    use crate::{BranchRpcExtension, BranchRpcHandler};
+    use contracts::{
+        branch_rpc::{
+            BranchRpcReq, BranchRpcResp, PATH_BRANCH_STACK, StackBranchRpcReq, StackBranchRpcResp,
+            encode_stack_branch_rpc_req,
+        },
+        branch_stack::{ListStackReq, Page, StackAuthContext},
+        table::{BranchTableRpcReq, BranchTableRpcResp},
+    };
+
+    #[derive(Default)]
+    struct StackHandler(AtomicUsize);
+
+    impl BranchRpcHandler for StackHandler {
+        fn handle_branch(&self, _: BranchRpcReq) -> Result<BranchRpcResp> {
+            Err(Error::NotFound)
+        }
+
+        fn handle_table_branch(&self, _: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
+            Err(Error::NotFound)
+        }
+
+        fn handle_stack_branch(&self, _: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(StackBranchRpcResp::Page(Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            })))
+        }
+    }
+
+    let (mat, ca) = CaAuthority::generate("Gamja-Stack-RPC-Test-CA", now_secs())?;
+    let ca_pem = mat.cert_pem.into_bytes();
+    let (cert, key) = issue_cert(&ca, 1, PeerRole::Agent, "stack-agent")?;
+    let handler = Arc::new(StackHandler::default());
+    let ext = BranchRpcExtension::new(handler.clone());
+    let services = MultiplexServices::builder().with_extension(&ext)?.build();
+    let config = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let server = start_multiplex_tls(config, services, &cert, &key, &ca_pem)?;
+    let body = encode_stack_branch_rpc_req(&StackBranchRpcReq::List {
+        ctx: StackAuthContext::new("alice", "root", "us-east-1"),
+        req: ListStackReq::default(),
+    })?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-gamja-rpc"),
+    );
+
+    for (index, (role, status)) in [
+        (PeerRole::Agent, 401),
+        (PeerRole::Controller, 401),
+        (PeerRole::GatewayS3, 401),
+        (PeerRole::GatewayTable, 401),
+        (PeerRole::Console, 200),
+        (PeerRole::CliAdmin, 200),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (cert, key) = issue_cert(&ca, index as u64 + 2, role, role.as_str())?;
+        let tls = pki::tls::client(&ca_pem, &cert, &key)?;
+        let client = RpcClient::new(
+            server.address(),
+            "localhost".into(),
+            Some(tls),
+            Duration::from_secs(5),
+        );
+        let response = client.send(
+            PATH_BRANCH_STACK,
+            &headers,
+            RpcRequestBody::Bytes(&body),
+            Some(body.len() as u64),
+        )?;
+        assert_eq!(response.status, status, "{}", role.as_str());
+        if status == 401 {
+            assert!(matches!(
+                wire::Decoder::response(&read_response_body(response)),
+                Err(Error::Unauthorized)
+            ));
+            assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        }
+    }
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    server.shutdown()
+}
+
+#[test]
 fn loopback_dynamic_extension_enforces_bearer_and_dispatches() -> Result<()> {
     let token = "0123456789abcdef0123456789abcdef";
     let mut router = MultiplexRouter::new();

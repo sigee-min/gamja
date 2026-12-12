@@ -320,6 +320,7 @@ pub struct MockBranchState {
 
 pub struct MockBranchStateHandler {
     inner: Mutex<MockBranchState>,
+    pub stack_calls: AtomicU64,
 }
 
 impl MockBranchStateHandler {
@@ -327,6 +328,7 @@ impl MockBranchStateHandler {
         let mut timestamps = BTreeMap::new();
         timestamps.insert(1_700_000_000_000, 1);
         Self {
+            stack_calls: AtomicU64::new(0),
             inner: Mutex::new(MockBranchState {
                 next_gen: 1,
                 branches: BTreeMap::new(),
@@ -384,6 +386,7 @@ impl MockBranchStateHandler {
                         created_at_ms: 0,
                         overlay_key_count: 0,
                         status: BranchStatus::Active,
+                        owner: None,
                     })));
                 }
                 Ok(BranchRpcResp::Branch(g.branches.get(id.as_str()).cloned()))
@@ -421,6 +424,7 @@ impl MockBranchStateHandler {
                     created_at_ms: now,
                     overlay_key_count: 0,
                     status: BranchStatus::Active,
+                    owner: req.owner,
                 };
                 g.branches
                     .insert(req.branch_id.as_str().to_owned(), b.clone());
@@ -539,6 +543,7 @@ impl MockBranchStateHandler {
                         created_at_ms: now,
                         overlay_key_count: 0,
                         status: BranchStatus::Active,
+                        owner: None,
                     },
                 );
                 Ok(BranchRpcResp::BlockSnapshot(
@@ -582,6 +587,25 @@ impl MockBranchStateHandler {
                     },
                 ))
             }
+            BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
+                let b = g
+                    .branches
+                    .get_mut(branch_id.as_str())
+                    .ok_or(Error::NotFound)?;
+                match &b.owner {
+                    None => {
+                        b.owner = Some(owner);
+                        Ok(BranchRpcResp::Unit)
+                    }
+                    Some(existing) if existing == &owner => Ok(BranchRpcResp::Unit),
+                    Some(_) => Err(Error::Conflict(
+                        "branch already has a different owner".into(),
+                    )),
+                }
+            }
+            BranchRpcReq::GetFrameFormat => Ok(BranchRpcResp::FrameFormat(
+                contracts::branch::BranchFrameFormat::Gjbr02,
+            )),
         }
     }
 }
@@ -963,6 +987,73 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
     }
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         self.table.handle_table_branch(req)
+    }
+    fn handle_stack_branch(
+        &self,
+        req: contracts::branch_rpc::StackBranchRpcReq,
+    ) -> Result<contracts::branch_rpc::StackBranchRpcResp> {
+        use contracts::{
+            branch::{BranchScope, CreateBranchReq},
+            branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
+            branch_stack::{
+                StackBranchError, StackMember, StackRef, StackState, generate_stack_ulid,
+                stack_arn, stack_member_branch_id,
+            },
+        };
+
+        self.branch.stack_calls.fetch_add(1, Ordering::SeqCst);
+        let StackBranchRpcReq::Create { ctx, req } = req else {
+            return Err(Error::NotFound);
+        };
+        let now = model::time::now_ms();
+        let stack_id = generate_stack_ulid(now).map_err(Error::from)?;
+        let mut members = Vec::new();
+        for (idx, spec) in req.members.into_iter().enumerate() {
+            if spec.service != contracts::branch_stack::MemberService::S3 {
+                return Err(Error::from(StackBranchError::UnsupportedService(
+                    spec.service,
+                )));
+            }
+            let branch_id =
+                stack_member_branch_id(&stack_id, spec.service, idx).map_err(Error::from)?;
+            let owner = contracts::branch::BranchOwner::parse(&ctx.principal)?;
+            let resp = self
+                .branch
+                .handle_branch(BranchRpcReq::CreateBranch(CreateBranchReq {
+                    branch_id,
+                    scope: BranchScope::Bucket(spec.resource.clone()),
+                    parent_branch: None,
+                    as_of: Some(req.as_of),
+                    owner: Some(owner),
+                }))?;
+            let BranchRpcResp::CreatedBranch(branch) = resp else {
+                unreachable!("create branch reply");
+            };
+            members.push(StackMember {
+                service: spec.service,
+                resource: spec.resource,
+                branch_id: branch.branch_id,
+                shard_id: 0,
+                resource_id: String::new(),
+                base_generation: branch.base_generation,
+                base_timestamp_ms: branch.base_timestamp_ms,
+            });
+        }
+        Ok(StackBranchRpcResp::Stack(Ok(StackRef {
+            arn: stack_arn(&ctx.region, &ctx.account, &req.name),
+            stack_id,
+            name: req.name,
+            account: ctx.account,
+            region: ctx.region,
+            as_of_ms: now,
+            state: StackState::Ready,
+            step: members.len() as u32,
+            members,
+            created_at_ms: now,
+            updated_at_ms: now,
+            owner_principal: ctx.principal,
+            error: None,
+        })))
     }
 }
 

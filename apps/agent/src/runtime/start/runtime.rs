@@ -277,6 +277,18 @@ pub(super) fn spawn_background_workers(
         Ok(())
     })?;
 
+    // Supervised stack branch saga reconciler: resumes stuck `Creating`/`Deleting` stack rows
+    // whose 15s saga lease elapsed (crash recovery).
+    let stack_reconcile = Arc::clone(&data.stack_branch);
+    workers.spawn_periodic(
+        "gamja-stack-branch-reconcile",
+        Duration::from_secs(5),
+        move || {
+            let _ = stack_reconcile.reconcile_once();
+            Ok(())
+        },
+    )?;
+
     // Background 5s heartbeat thread + k=32 tree topology & quota sync when enrolled with gamja-controller.
     if let Some((ctrl, cluster_map)) = storage.bootstrap_handle.as_ref().and_then(|h| {
         h.controller()

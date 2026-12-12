@@ -137,11 +137,7 @@ pub async fn authorize_http_caller(
             return Err(contracts::QuarantineSet::denied_error());
         }
         let principal_obj = sess.authz_principal().cloned().ok_or(Error::Unauthorized)?;
-        let display_principal = principal_obj
-            .sub()
-            .or_else(|| principal_obj.role_session_name())
-            .unwrap_or_else(|| principal_obj.userid())
-            .to_owned();
+        let display_principal = contracts::branch::BranchOwner::from(&principal_obj).into_inner();
         return Ok(ConsoleHttpAuth {
             principal: display_principal,
             cookie: String::new(),

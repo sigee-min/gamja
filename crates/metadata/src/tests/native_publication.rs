@@ -417,3 +417,80 @@ fn commit_native_publication_preserves_committed_aborted_and_fingerprint_conflic
     assert!(matches!(err, Err(Error::Conflict(_))));
     Ok(())
 }
+
+#[test]
+fn checkpoint_settles_only_matching_committed_operation_after_an_overwrite() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(&dir.path().join("checkpoint-replay.img"))?;
+    let raw_store = store.database.raw_store();
+    let dataset = DatasetId(7);
+    let first_receipt = rcpt(&req(dataset.0, 11, "item", 0), b"first");
+    let second_receipt = rcpt(&req(dataset.0, 12, "item", 1), b"second version");
+    let publish = |receipt: &PreparedReceipt| -> Result<ObjectInfo> {
+        let NativeCommit::Published(object) = store.commit_native_object(
+            raw_store.id(),
+            dataset,
+            "item",
+            ObjectCondition::Any,
+            b"metadata",
+            |_| Ok(receipt.clone()),
+        )?
+        else {
+            panic!("fresh operation should publish");
+        };
+        ObjectInfo::from_blob(object, b"metadata".to_vec())
+    };
+    let first = publish(&first_receipt)?;
+    let second = publish(&second_receipt)?;
+    assert_eq!((first.generation, second.generation), (1, 2));
+
+    let checkpoint = |object: &ObjectInfo| {
+        store.stage_native_object(raw_store.begin_write()?, object, |_| {
+            panic!("replay must not prepare or publish Blob data")
+        })
+    };
+    checkpoint(&first)?.commit()?;
+    let head = store.head(dataset, "item")?;
+    assert_eq!(head.receipt, second_receipt);
+    assert_eq!(head.generation, 2);
+    assert_eq!(
+        store.object_metadata(dataset, first_receipt.operation_id)?,
+        b"metadata"
+    );
+
+    let wrong_key = ObjectInfo {
+        key: "different".into(),
+        ..first.clone()
+    };
+    let wrong_generation = ObjectInfo {
+        generation: 3,
+        ..first.clone()
+    };
+    let wrong_receipt = PreparedReceipt {
+        content_hash: ChunkId::from_bytes(b"wrong receipt"),
+        ..first_receipt.clone()
+    };
+    let wrong_reference = ObjectInfo {
+        reference: ObjectReference::Blob(wrong_receipt),
+        ..first.clone()
+    };
+    for object in [&wrong_key, &wrong_generation, &wrong_reference] {
+        assert!(matches!(
+            checkpoint(object),
+            Err(Error::Corruption(message)) if message == "checkpoint has an occupied operation identity"
+        ));
+    }
+
+    let unknown = ObjectInfo {
+        reference: ObjectReference::Blob(PreparedReceipt {
+            operation_id: OperationId(13),
+            ..first_receipt
+        }),
+        ..first
+    };
+    assert!(matches!(
+        checkpoint(&unknown),
+        Err(Error::Corruption(message)) if message == "checkpoint changed an acknowledged generation"
+    ));
+    Ok(())
+}

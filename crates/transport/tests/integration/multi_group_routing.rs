@@ -650,6 +650,7 @@ impl RpcServiceExtension for GroupMockExtension {
                             created_at_ms: 1,
                             overlay_key_count: 0,
                             status: BranchStatus::Active,
+                            owner: r.owner,
                         };
                         st_br.branches.lock().insert(r.branch_id, bref.clone());
                         BranchRpcResp::CreatedBranch(bref)
@@ -1069,6 +1070,7 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
             parent_branch: None,
             scope: BranchScope::Bucket("photos".into()),
             as_of: None,
+            owner: None,
         }))?;
         let fetched = branch_cli.call(&BranchRpcReq::GetBranch(id))?;
         assert!(matches!(fetched, BranchRpcResp::Branch(Some(_))));

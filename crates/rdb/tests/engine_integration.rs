@@ -295,6 +295,7 @@ fn new_harness() -> TestHarness {
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
     let table_port: Arc<dyn TablePort> = tbl_engine;
@@ -307,6 +308,7 @@ fn new_harness() -> TestHarness {
         platform,
         Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
         RdbConfig::default(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     TestHarness {
         _dir: dir,
@@ -1087,6 +1089,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
         let tbl_engine = Arc::new(TableEngine::new(
             Arc::clone(&store),
             Arc::clone(&slab) as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> =
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
@@ -1099,6 +1102,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
             platform,
             Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
             RdbConfig::default(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
     };
 
@@ -1443,6 +1447,7 @@ async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards
         let tbl_engine = Arc::new(TableEngine::new(
             Arc::clone(&stores[0]),
             Arc::clone(&slab) as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> =
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
@@ -1454,6 +1459,7 @@ async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards
             platform,
             Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
             RdbConfig::default(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
     };
 
@@ -1531,6 +1537,7 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
@@ -1547,6 +1554,7 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
         None,
         cfg,
         Arc::clone(&clock) as Arc<dyn model::time::Clock>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
 
     let s = RdbSessionContext::default();
@@ -1654,6 +1662,7 @@ async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_
         let tbl_engine = Arc::new(TableEngine::new(
             Arc::clone(&store),
             Arc::clone(&slab) as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> =
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
@@ -1664,6 +1673,7 @@ async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_
             platform,
             Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
             RdbConfig::default(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         (store, engine)
     };
@@ -1739,6 +1749,7 @@ fn rdb_catalog_cas_alloc_oid_concurrent_and_cross_node_epoch_invalidation() {
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
@@ -1848,6 +1859,7 @@ async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() 
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
@@ -1863,6 +1875,7 @@ async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() 
         platform,
         None,
         cfg,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let info = engine
         .get_role_auth_info("default", "postgres")

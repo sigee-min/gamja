@@ -541,6 +541,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
         owner.runtime().clone(),
         cfg,
         sink.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let tid = TableId(902);
     tr.create_table(&base_schema(902, "workers-table", true))?;
@@ -626,6 +627,7 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
                 ))
             },
             None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
     };
     let (tbl_p, tbl_f1, tbl_f2) = (open_tr(&c.rt_p)?, open_tr(&c.rt_f1)?, open_tr(&c.rt_f2)?);
@@ -894,7 +896,11 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         Arc::clone(&local_slab) as Arc<dyn ShardTransport>,
     )?);
 
-    let engine = TableEngine::new(store.clone(), Arc::clone(&fabric) as Arc<dyn SlabPort>);
+    let engine = TableEngine::new(
+        store.clone(),
+        Arc::clone(&fabric) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let (t_dense, t_sp) = (TableId(950), TableId(961));
     engine.create_table(&hybrid_schema(950, "cold-dense", 16))?;
     let mut ds0 = Vec::new();
@@ -1029,9 +1035,19 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         )?;
     }
     let repairs_before_sparse = fabric.stats().reads.hedged_ec_repairs;
-    let q = TableEngine::new(store, Arc::clone(&fabric) as Arc<dyn SlabPort>).hybrid_query(
-        &hyb_req(t_sp, None, "bm25_idx", Some("quantum 서울역"), None, false),
-    )?;
+    let q = TableEngine::new(
+        store,
+        Arc::clone(&fabric) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
+    .hybrid_query(&hyb_req(
+        t_sp,
+        None,
+        "bm25_idx",
+        Some("quantum 서울역"),
+        None,
+        false,
+    ))?;
     assert_eq!(q.items[0].key.sk, Some(KeyScalar::Number("17".into())));
     assert!(fabric.stats().reads.hedged_ec_repairs > repairs_before_sparse);
     Ok(())
@@ -1050,7 +1066,12 @@ fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
         auto_rag_poll_interval: Duration::ZERO,
         ..TableRuntimeConfig::default()
     };
-    let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    let tr = TableRuntime::open(
+        owner.raw_store(),
+        owner.runtime().clone(),
+        cfg,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let tid = TableId(970);
     let schema: TableSchema = j(r#"{
         "id": 970,
@@ -1388,6 +1409,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             }
         },
         None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let rt_b = TableRuntime::open_with_maintenance(
         owner_b.raw_store(),
@@ -1411,6 +1433,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             }
         },
         None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     rt_a.create_table(&schema)?;
     rt_b.create_table(&schema)?;

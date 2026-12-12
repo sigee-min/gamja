@@ -1176,7 +1176,11 @@ fn cold_bytes_reopen_and_dense_prune_preserve_other_index() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    let engine = TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert_eq!(
         engine.vector_perf_metrics().cold_lrc_segment_bytes,
         a.segment_bytes
@@ -1249,7 +1253,11 @@ fn cold_bytes_reopen_and_sparse_prune_and_table_delete() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    let engine = TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert_eq!(
         engine.vector_perf_metrics().cold_lrc_segment_bytes,
         seal.segment_bytes

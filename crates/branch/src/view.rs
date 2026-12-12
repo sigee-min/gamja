@@ -3,13 +3,13 @@
 //! [`OverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
 
 use crate::{
-    codec::{State, decode_ref},
+    codec::{State, decode_ref_with_format},
     iter::{ScanRange, scan_merged_layers},
     keys::{self, OverlayEntry, OverlayHistoryEntry},
 };
 use bytes::Bytes;
 use contracts::branch::{
-    AsOfPoint, BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus,
+    AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus,
 };
 use model::{Error, Result};
 use std::borrow::Cow;
@@ -87,10 +87,20 @@ pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result
             created_at_ms: 0,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: None,
         });
     }
+    stored_branch_from_snapshot(snap, branch_id).map(|(meta, _)| meta)
+}
+
+/// Read a persisted catalog entry with its original format for a guarded rewrite.
+pub fn stored_branch_from_snapshot(
+    snap: &Snapshot,
+    branch_id: &BranchId,
+) -> Result<(BranchRef, BranchFrameFormat)> {
     let key = keys::branch_meta_key(branch_id);
-    snap.get_with(&key, decode_ref)?.ok_or(Error::NotFound)
+    snap.get_with(&key, decode_ref_with_format)?
+        .ok_or(Error::NotFound)
 }
 
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
@@ -616,6 +626,7 @@ mod tests {
             created_at_ms: 1_234,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: None,
         };
         let encoded_meta = encode_ref(&meta).expect("encode meta");
         let meta_key = keys::branch_meta_key(&bid);
@@ -681,6 +692,7 @@ mod tests {
             created_at_ms: 1_000,
             overlay_key_count: 4,
             status: BranchStatus::Active,
+            owner: None,
         };
         let meta_key = keys::branch_meta_key(&bid);
         let encoded_meta = encode_ref(&meta).expect("encode meta");

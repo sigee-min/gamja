@@ -161,6 +161,7 @@ pub struct NativeBlockShard {
     pairing: Option<CoalescePairing>,
     cold: Option<tier::Runtime>,
     standalone_attachment_recovery: CachePadded<AtomicBool>,
+    frame_format: contracts::branch::BranchFrameFormatSource,
 }
 
 impl NativeBlockShard {
@@ -168,6 +169,7 @@ impl NativeBlockShard {
         store: Arc<Store>,
         shard: ShardId,
         slab: Arc<dyn contracts::slab::SlabPort>,
+        frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Self {
         let pin_cache = crate::branch::pin_cache_for_store(store.id());
         let volume_locks = volume_locks_for_store(store.id());
@@ -181,13 +183,27 @@ impl NativeBlockShard {
             pairing: None,
             cold: None,
             standalone_attachment_recovery: CachePadded::new(AtomicBool::new(false)),
+            frame_format,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(store: Arc<Store>, shard: ShardId) -> Self {
+        Self::new_for_test_with_format(
+            store,
+            shard,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_format(
+        store: Arc<Store>,
+        shard: ShardId,
+        frame_format: contracts::branch::BranchFrameFormatSource,
+    ) -> Self {
         let slab = tier::test_slab_port_for_store(&store);
-        Self::new(store, shard, slab)
+        Self::new(store, shard, slab, frame_format)
     }
 
     pub fn with_slab_port(mut self, slab: Arc<dyn contracts::slab::SlabPort>) -> Self {

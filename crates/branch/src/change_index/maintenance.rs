@@ -124,17 +124,14 @@ pub fn history_maintenance_lock(store: &Store) -> HistoryMaintenanceLock {
     HistoryMaintenanceLock { store_id, entry }
 }
 
-/// Return the lowest `base_generation` pinned by any active branch (`\x82branch_pin/`) in `O(1)`.
+/// Return the lowest generation retained by a live history pin.
 pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
-    if !snap.may_contain_prefix(keys::PIN) {
-        return Ok(None);
-    }
-    let page = snap.scan_prefix(keys::PIN, None, 1)?;
-    let Some((key, _)) = page.entries.first() else {
-        return Ok(None);
-    };
-    let (gen_num, _) = keys::decode_branch_pin_key(key)?;
-    Ok(Some(gen_num))
+    let mut min: Option<u64> = None;
+    crate::history_pins::visit_history_pins(snap, model::time::now_ms(), |generation| {
+        min = Some(min.map_or(generation, |current| current.min(generation)));
+        Ok(())
+    })?;
+    Ok(min)
 }
 
 /// Return the lowest generation referenced by any retained timestamp (`\x82branch_ts/`).
@@ -161,8 +158,7 @@ pub fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>>
     Ok(min_gen)
 }
 
-/// Return the lowest generation that must be retained to satisfy both active branch pins
-/// (`\x82branch_pin/`) and retained timestamps (`\x82branch_ts/`), or `None` when neither exists.
+/// Return the lowest generation retained by a live history pin or a recorded timestamp.
 pub fn min_retained_history_generation(snap: &Snapshot) -> Result<Option<u64>> {
     let min_pin = min_active_pin_generation(snap)?;
     let min_ts = min_retained_timestamp_generation(snap)?;

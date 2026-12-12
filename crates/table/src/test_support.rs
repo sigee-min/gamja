@@ -1,10 +1,12 @@
 use crate::engine::TableEngine;
 use branch::{
-    codec::encode_ref,
+    codec::encode_branch_ref,
     keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
 };
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
+    branch::{
+        BranchFrameFormat, BranchFrameFormatSource, BranchId, BranchRef, BranchScope, BranchStatus,
+    },
     table::{
         AttributeType, AttributeValue, DeleteItemReq, DistanceMetric, FusionStrategy, GetItemReq,
         HybridQueryReq, Item, KeyAttribute, KeyScalar, KeySchema, LocalSecondaryIndex,
@@ -399,8 +401,12 @@ pub fn create_branch_meta(
                 created_at_ms: now_ms,
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
+                owner: None,
             };
-            tx.put(&branch_meta_key(&bid), &encode_ref(&meta)?)?;
+            tx.put(
+                &branch_meta_key(&bid),
+                &encode_branch_ref(&meta, BranchFrameFormat::Gjbr02)?,
+            )?;
             tx.put(
                 &branch_pin_key(base_generation, &bid),
                 &base_generation.to_be_bytes(),
@@ -612,15 +618,18 @@ impl K4TableCluster {
             let f_bridge =
                 ReplicatedTableKvBridge::follower(Arc::clone(&p_store), Arc::clone(&f_store));
             let slab_port = Arc::clone(slab) as Arc<dyn contracts::slab::SlabPort>;
+            let fmt = BranchFrameFormatSource::new_gjbr02();
             p_engines.push(TableEngine::with_bridge(
                 Arc::clone(&p_store),
                 p_bridge,
                 Arc::clone(&slab_port),
+                fmt.clone(),
             ));
             f_engines.push(TableEngine::with_bridge(
                 Arc::clone(&f_store),
                 f_bridge,
                 slab_port,
+                fmt,
             ));
             p_stores.push(p_store);
             f_stores.push(f_store);

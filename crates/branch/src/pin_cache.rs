@@ -127,6 +127,13 @@ impl BranchPinPresenceCache {
         }
     }
 
+    /// Returns `true` when the cache is currently marked [`STATE_PRESENT`] (including during an
+    /// in-flight `note_pin_created` transition before the pin transaction finishes committing).
+    #[inline]
+    pub fn is_present(&self) -> bool {
+        unpack_state(self.packed.load(Ordering::Acquire)) == STATE_PRESENT
+    }
+
     /// Return whether any `\x82branch_pin/` entries exist in `tx`, hitting an O(1) atomic
     /// fast path when cached as [`STATE_ABSENT`].
     pub fn has_any_pins_tx(&self, tx: &mut Transaction<'_>) -> Result<bool> {

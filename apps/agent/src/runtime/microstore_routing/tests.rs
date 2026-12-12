@@ -85,6 +85,7 @@ impl MultiDiskFixture {
             disks,
             16 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), shard_count);
         let shards_guard = router.shards();
@@ -403,9 +404,21 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
 
     // Verify tid1 lives strictly on shard[1] and NOT on shard[0] or Disk 0 primary!
     let shards = fx.router.shards();
-    let shard0_eng = TableEngine::new(shards[0].raw_store(), Arc::clone(&fx.slab));
-    let shard1_eng = TableEngine::new(shards[1].raw_store(), Arc::clone(&fx.slab));
-    let primary_eng = TableEngine::new(fx.owner.raw_store(), Arc::clone(&fx.slab));
+    let shard0_eng = TableEngine::new(
+        shards[0].raw_store(),
+        Arc::clone(&fx.slab),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let shard1_eng = TableEngine::new(
+        shards[1].raw_store(),
+        Arc::clone(&fx.slab),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let primary_eng = TableEngine::new(
+        fx.owner.raw_store(),
+        Arc::clone(&fx.slab),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert!(matches!(
         shard0_eng.get_table_schema(tid1),
         Err(Error::NotFound)
@@ -822,6 +835,7 @@ fn multidisk_s3_cow_branch_object_router_resolves_per_dataset_shard() -> Result<
         parent_branch: None,
         scope: BranchScope::Bucket("test-bucket".into()),
         as_of: None,
+        owner: None,
     })?;
 
     let sel = BranchSelector {
@@ -867,6 +881,7 @@ fn s3_cow_rename_requires_matching_branch_selectors() -> Result<()> {
             parent_branch: None,
             scope: BranchScope::Bucket("test-bucket".into()),
             as_of: None,
+            owner: None,
         })?;
     }
 
@@ -1744,6 +1759,7 @@ fn object_router_preserves_existing_objects_across_add_disk_and_reopen_while_new
             (0..4).map(make_disk).collect(),
             16 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards_guard = router.shards();
         let specs: Vec<_> = shards_guard
@@ -1858,6 +1874,7 @@ fn object_router_preserves_existing_objects_across_add_disk_and_reopen_while_new
             (0..6).map(make_disk).collect(),
             16 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards_guard = reopened.shards();
         let specs: Vec<_> = shards_guard
@@ -1938,6 +1955,7 @@ fn table_router_preserves_existing_tables_across_add_disk_and_reopen() -> Result
             (0..4).map(make_disk).collect(),
             16 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards_guard = router.shards();
         let specs: Vec<_> = shards_guard
@@ -2014,6 +2032,7 @@ fn table_router_preserves_existing_tables_across_add_disk_and_reopen() -> Result
             (0..5).map(make_disk).collect(),
             16 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards_guard = reopened.shards();
         let specs: Vec<_> = shards_guard

@@ -42,6 +42,7 @@ pub struct LiveRdbStack {
     pub _dir: TempDir,
     pub agent: AgentNode,
     pub gw: RdbGatewayNode,
+    pub console_pool: AgentPool,
     pub sqs_pool: AgentPool,
     pub id_pool: AgentPool,
     pub id_authority: Arc<Authority>,
@@ -206,6 +207,11 @@ impl LiveRdbStack {
             _dir: dir,
             agent,
             gw,
+            console_pool: AgentPool::direct(
+                AgentEndpoint::direct(rpc_addr),
+                AgentPoolConfig::mtls(&ca_pem, &cc, &ck).unwrap(),
+            )
+            .unwrap(),
             sqs_pool,
             id_pool,
             id_authority,
@@ -344,6 +350,7 @@ impl LiveRdbStack {
             .await
             .unwrap();
         self.gw.shutdown().await.unwrap();
+        drop(self.console_pool);
         drop(self.id_pool);
         drop(self.sqs_pool);
         self.agent.shutdown().unwrap();

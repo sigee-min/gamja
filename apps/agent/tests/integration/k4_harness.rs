@@ -140,6 +140,7 @@ fn analyze_capacity_rpc_reports_exact_totals_with_multiple_manifest_runs() -> Re
         cfg.storage.build_microstore_config(limits, profile),
         disks,
         512 << 20,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?);
     let node = AgentNode::start(cfg)?;
     assert_eq!(
@@ -625,6 +626,7 @@ fn wave18c_k4_agent_object_branch_retire_failover_and_zero_residual() -> Result<
                 parent_branch: None,
                 scope: BranchScope::Bucket(name.clone()),
                 as_of: None,
+                owner: None,
             }))? {
                 BranchRpcResp::CreatedBranch(_) => {}
                 other => panic!("unexpected CreateBranch resp: {other:?}"),

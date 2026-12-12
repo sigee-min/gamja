@@ -67,7 +67,12 @@ fn live_overlay_receipt_ops(
     inode_id: u64,
 ) -> Result<Vec<u128>> {
     let inc = mount_incarnation(pool, projection_id)?;
-    let view = BranchOverlayView::open(pool.raw_store(), branch_id, None)?;
+    let view = BranchOverlayView::open(
+        pool.raw_store(),
+        branch_id,
+        None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let prefix = keys::proj_overlay_receipt_prefix(projection_id, inc, inode_id);
     let rows = view.scan_merged(&prefix, None, 1024)?;
     let mut ops = Vec::new();
@@ -94,14 +99,15 @@ fn branch_gc_root_ops(pool: &Pool) -> Result<HashSet<u128>> {
 
 fn read_all(pool: &Pool, projection_id: &ProjectionId, inode_id: u64, len: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    pool.projection_store().read_range(
-        projection_id,
-        inode_id,
-        0,
-        len,
-        ProjectionActor::new("alice", &[]),
-        &mut out,
-    )?;
+    pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        .read_range(
+            projection_id,
+            inode_id,
+            0,
+            len,
+            ProjectionActor::new("alice", &[]),
+            &mut out,
+        )?;
     Ok(out)
 }
 
@@ -120,7 +126,7 @@ fn full_overwrites_retire_superseded_receipts_and_allow_unlink_and_replace_acros
     let (target_inode, victim_inode, replacement_payload);
     {
         let pool = Pool::create_image(&img, 64 << 20, limits.clone())?;
-        let proj = pool.projection_store();
+        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
         proj.create_projection(&cow_projection_req(pid.as_str(), branch_id.as_str())?)?;
 
         target_inode = proj
@@ -175,7 +181,7 @@ fn full_overwrites_retire_superseded_receipts_and_allow_unlink_and_replace_acros
     }
 
     let pool = Pool::open(std::slice::from_ref(&img), limits)?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     proj.unlink_overlay(&pid, ROOT_INODE, "target.bin", "alice", &[])?;
     assert!(matches!(
         proj.lookup(&pid, ROOT_INODE, "target.bin", "alice", &[]),
@@ -224,7 +230,7 @@ fn multi_span_overwrite_unlink_and_replace_succeed_under_small_op_cap_across_res
     let (overwrite_inode, unlink_inode, replace_inode);
     {
         let pool = Pool::create_image(&img, 64 << 20, limits.clone())?;
-        let proj = pool.projection_store();
+        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
         proj.create_projection(&cow_projection_req(pid.as_str(), branch_id.as_str())?)?;
 
         overwrite_inode = proj
@@ -273,7 +279,7 @@ fn multi_span_overwrite_unlink_and_replace_succeed_under_small_op_cap_across_res
     }
 
     let pool = Pool::open(std::slice::from_ref(&img), limits)?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     proj.unlink_overlay(&pid, ROOT_INODE, "unlink.bin", "alice", &[])?;
     assert!(live_overlay_receipt_ops(&pool, &branch_id, &pid, unlink_inode)?.is_empty());
 
@@ -299,7 +305,7 @@ fn partial_overwrite_keeps_split_receipt_live_until_last_span_is_replaced() -> R
         64 << 20,
         Limits::default(),
     )?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     let pid = ProjectionId::parse("split-span")?;
     let branch_id = BranchId::parse("split-span-b1")?;
     proj.create_projection(&cow_projection_req(pid.as_str(), branch_id.as_str())?)?;
@@ -377,7 +383,7 @@ fn child_branch_preserves_historical_overlay_receipt_roots_across_parent_overwri
         ..Limits::default()
     };
     let pool = Pool::create_image(dir.path().join("child-history.img"), 64 << 20, limits)?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     let pid = ProjectionId::parse("child-history")?;
     let parent_branch = BranchId::parse("parent-b")?;
     let child_branch = BranchId::parse("child-b")?;
@@ -395,11 +401,16 @@ fn child_branch_preserves_historical_overlay_receipt_roots_across_parent_overwri
     )?;
     let historical_op = live_overlay_receipt_ops(&pool, &parent_branch, &pid, inode)?[0];
 
-    BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+    BranchStore::new(
+        pool.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
+    .create_branch(&CreateBranchReq {
         branch_id: child_branch.clone(),
         parent_branch: Some(parent_branch.clone()),
         scope: BranchScope::Namespace("history".into()),
         as_of: None,
+        owner: None,
     })?;
 
     for round in 0u8..16 {
@@ -492,7 +503,7 @@ fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
     let (inode, source, expected);
     {
         let pool = Pool::create_image(&image, 64 << 20, limits.clone())?;
-        let proj = pool.projection_store();
+        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
         proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
         inode = proj
             .create_overlay_file(&pid, ROOT_INODE, "target", 0o644, "alice", &[])?
@@ -512,7 +523,9 @@ fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
             fail_after: Some(1),
             ..Default::default()
         });
-        let interrupted = pool.projection_store().with_durability(bridge.clone());
+        let interrupted = pool
+            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .with_durability(bridge.clone());
         match kind {
             RetirementKind::Overwrite => {
                 assert_eq!(
@@ -531,7 +544,12 @@ fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
         assert_eq!(bridge.committed.load(Ordering::SeqCst), 1);
 
         let inc = mount_incarnation(&pool, &pid)?;
-        let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+        let view = BranchOverlayView::open(
+            pool.raw_store(),
+            &branch,
+            None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?;
         assert_eq!(
             view.get(&keys::proj_retirement_key(&pid, inc, inode))?,
             Some(vec![])
@@ -561,17 +579,27 @@ fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
     // A child created AFTER the interrupted overwrite must not pin the already-retired
     // receipt rows that are still physically visible in its parent's index.
     if matches!(kind, RetirementKind::Overwrite) {
-        BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+        BranchStore::new(
+            pool.raw_store(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+        .create_branch(&CreateBranchReq {
             branch_id: BranchId::parse("post-interruption-child")?,
             parent_branch: Some(branch.clone()),
             scope: BranchScope::Namespace("interrupted".into()),
             as_of: None,
+            owner: None,
         })?;
     }
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     proj.get_projection(&pid)?; // Reopen the projection; no retry by the former entry name.
     let inc = mount_incarnation(&pool, &pid)?;
-    let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+    let view = BranchOverlayView::open(
+        pool.raw_store(),
+        &branch,
+        None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     assert_eq!(
         view.get(&keys::proj_retirement_key(&pid, inc, inode))?,
         None
@@ -635,7 +663,8 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
         let (inode, historical);
         {
             let pool = Pool::create_image(&image, 64 << 20, Limits::default())?;
-            let proj = pool.projection_store();
+            let proj =
+                pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
             proj.create_projection(&cow_projection_req(pid.as_str(), parent.as_str())?)?;
             inode = proj
                 .create_overlay_file(&pid, ROOT_INODE, "history", 0o644, "alice", &[])?
@@ -651,7 +680,12 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
             }
             historical = live_overlay_receipt_ops(&pool, &parent, &pid, inode)?;
             let inc = mount_incarnation(&pool, &pid)?;
-            let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+            let view = BranchOverlayView::open(
+                pool.raw_store(),
+                &parent,
+                None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )?;
             let ikey = keys::proj_inode_key(&pid, inc, inode);
             let node = keys::decode_inode(&view.get(&ikey)?.ok_or(Error::NotFound)?)?;
             // Vary pre-image sizes without changing the live spans or operation count.
@@ -661,11 +695,16 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
                 let key = keys::proj_overlay_receipt_key(&pid, inc, inode, receipt.operation_id.0);
                 view.put_receipt(&key, &receipt, &vec![0xA5; 18 * 1024 + i * 1024])?;
             }
-            BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+            BranchStore::new(
+                pool.raw_store(),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
+            .create_branch(&CreateBranchReq {
                 branch_id: child.clone(),
                 parent_branch: Some(parent.clone()),
                 scope: BranchScope::Namespace("budget".into()),
                 as_of: None,
+                owner: None,
             })?;
         }
         let limits = Limits {
@@ -682,7 +721,9 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
             transfer_limit: transfer_limited.then_some(CAP),
             ..Default::default()
         });
-        let proj = pool.projection_store().with_durability(bridge.clone());
+        let proj = pool
+            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .with_durability(bridge.clone());
         let data = [b'Z'; 48];
         assert_eq!(
             proj.write_overlay(&pid, inode, 0, &data, ProjectionActor::new("alice", &[]))?,
@@ -702,7 +743,12 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
         assert_eq!(branch_gc_root_ops(&pool)?, roots);
         assert_eq!(read_all(&pool, &pid, inode, data.len() as u64)?, data);
         let inc = mount_incarnation(&pool, &pid)?;
-        let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+        let view = BranchOverlayView::open(
+            pool.raw_store(),
+            &parent,
+            None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?;
         assert_eq!(
             view.get(&keys::proj_retirement_key(&pid, inc, inode))?,
             None
@@ -721,7 +767,7 @@ fn append_across_receipt_pages_publishes_once_without_retirement() -> Result<()>
     )?;
     let pid = ProjectionId::parse("paged-append")?;
     let branch = BranchId::parse("paged-append-b1")?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
     let inode = proj
         .create_overlay_file(&pid, ROOT_INODE, "append", 0o644, "alice", &[])?
@@ -733,7 +779,9 @@ fn append_across_receipt_pages_publishes_once_without_retirement() -> Result<()>
     let before = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
     assert_eq!(before.len(), crate::SCAN_PAGE + 1);
     let bridge = Arc::new(RetirementBridge::default());
-    let proj = pool.projection_store().with_durability(bridge.clone());
+    let proj = pool
+        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        .with_durability(bridge.clone());
     proj.write_overlay(&pid, inode, before.len() as u64, &[0x5A], actor)?;
     assert_eq!(bridge.committed.load(Ordering::SeqCst), 1);
     let after = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
@@ -760,7 +808,7 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
     let (unlink_inode, overwrite_inode, unlink_hist, overwrite_hist);
     {
         let pool = Pool::create_image(&image, 64 << 20, Limits::default())?;
-        let proj = pool.projection_store();
+        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
         proj.create_projection(&cow_projection_req(pid.as_str(), parent.as_str())?)?;
         unlink_inode = proj
             .create_overlay_file(&pid, ROOT_INODE, "target.bin", 0o644, "alice", &[])?
@@ -774,11 +822,16 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
         }
         unlink_hist = live_overlay_receipt_ops(&pool, &parent, &pid, unlink_inode)?;
         overwrite_hist = live_overlay_receipt_ops(&pool, &parent, &pid, overwrite_inode)?;
-        BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+        BranchStore::new(
+            pool.raw_store(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+        .create_branch(&CreateBranchReq {
             branch_id: child.clone(),
             parent_branch: Some(parent.clone()),
             scope: BranchScope::Namespace("exact-op".into()),
             as_of: None,
+            owner: None,
         })?;
     }
 
@@ -787,7 +840,7 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
         let pool = Pool::open(std::slice::from_ref(&image), exact_limits.clone())?;
         // Overwrite at exact 6-op cap with child history succeeds and retires all stale receipts.
         let full = [b'R'; 20];
-        let proj = pool.projection_store();
+        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
         assert_eq!(
             proj.write_overlay(&pid, overwrite_inode, 0, &full, actor)?,
             full.len() as u64
@@ -807,7 +860,9 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
             fail_after: Some(2),
             ..Default::default()
         });
-        let interrupted = pool.projection_store().with_durability(bridge.clone());
+        let interrupted = pool
+            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .with_durability(bridge.clone());
         interrupted.unlink_overlay(&pid, ROOT_INODE, "target.bin", "alice", &[])?;
         assert_eq!(bridge.committed.load(Ordering::SeqCst), 2);
         assert!(matches!(
@@ -815,7 +870,12 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
             Err(Error::NotFound)
         ));
         let inc = mount_incarnation(&pool, &pid)?;
-        let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+        let view = BranchOverlayView::open(
+            pool.raw_store(),
+            &parent,
+            None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?;
         assert_eq!(
             view.get(&keys::proj_retirement_key(&pid, inc, unlink_inode))?,
             Some(vec![])
@@ -827,10 +887,15 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
     }
 
     let pool = Pool::open(std::slice::from_ref(&image), exact_limits)?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     proj.get_projection(&pid)?;
     let inc = mount_incarnation(&pool, &pid)?;
-    let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+    let view = BranchOverlayView::open(
+        pool.raw_store(),
+        &parent,
+        None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     assert_eq!(
         view.get(&keys::proj_retirement_key(&pid, inc, unlink_inode))?,
         None
@@ -863,7 +928,8 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
         let (probe_inode, target_inode, probe_hist, target_hist);
         {
             let pool = Pool::create_image(&image, 64 << 20, Limits::default())?;
-            let proj = pool.projection_store();
+            let proj =
+                pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
             proj.create_projection(&cow_projection_req(pid.as_str(), parent.as_str())?)?;
             probe_inode = proj
                 .create_overlay_file(&pid, ROOT_INODE, "probe1", 0o644, "alice", &[])?
@@ -877,11 +943,16 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
             }
             probe_hist = live_overlay_receipt_ops(&pool, &parent, &pid, probe_inode)?;
             target_hist = live_overlay_receipt_ops(&pool, &parent, &pid, target_inode)?;
-            BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
+            BranchStore::new(
+                pool.raw_store(),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
+            .create_branch(&CreateBranchReq {
                 branch_id: child.clone(),
                 parent_branch: Some(parent.clone()),
                 scope: BranchScope::Namespace("exact-byte".into()),
                 as_of: None,
+                owner: None,
             })?;
         }
 
@@ -899,7 +970,7 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
                 fail_after: Some(2),
                 ..Default::default()
             });
-            pool.projection_store()
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
                 .with_durability(measure.clone())
                 .unlink_overlay(&pid, ROOT_INODE, "probe1", "alice", &[])?;
             assert_eq!(measure.committed.load(Ordering::SeqCst), 2);
@@ -910,7 +981,8 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
         // Drain probe1's intent cleanly before enforcing the exact byte/transfer cap on target.
         {
             let pool = Pool::open(std::slice::from_ref(&image), Limits::default())?;
-            pool.projection_store().get_projection(&pid)?;
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+                .get_projection(&pid)?;
             assert!(live_overlay_receipt_ops(&pool, &parent, &pid, probe_inode)?.is_empty());
         }
 
@@ -932,7 +1004,9 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
                 transfer_limit: transfer_limited.then_some(exact_tkv1_bytes),
                 ..Default::default()
             });
-            let interrupted = pool.projection_store().with_durability(bridge.clone());
+            let interrupted = pool
+                .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+                .with_durability(bridge.clone());
             interrupted.unlink_overlay(&pid, ROOT_INODE, "target", "alice", &[])?;
             assert_eq!(bridge.committed.load(Ordering::SeqCst), 2);
             assert!(matches!(
@@ -940,7 +1014,12 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
                 Err(Error::NotFound)
             ));
             let inc = mount_incarnation(&pool, &pid)?;
-            let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+            let view = BranchOverlayView::open(
+                pool.raw_store(),
+                &parent,
+                None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )?;
             assert_eq!(
                 view.get(&keys::proj_retirement_key(&pid, inc, target_inode))?,
                 Some(vec![])
@@ -956,11 +1035,16 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
             transfer_limit: transfer_limited.then_some(exact_tkv1_bytes),
             ..Default::default()
         });
-        pool.projection_store()
+        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
             .with_durability(resume_bridge)
             .get_projection(&pid)?;
         let inc = mount_incarnation(&pool, &pid)?;
-        let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
+        let view = BranchOverlayView::open(
+            pool.raw_store(),
+            &parent,
+            None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?;
         assert_eq!(
             view.get(&keys::proj_retirement_key(&pid, inc, target_inode))?,
             None
@@ -984,7 +1068,7 @@ fn branch_history_gc_refuses_pre_incarnation_projection_inode_roots() -> Result<
         128 << 20,
         Limits::default(),
     )?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     let pid = ProjectionId::parse("legacy-branch")?;
     let branch = BranchId::parse("legacy-b")?;
     proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
@@ -1003,7 +1087,12 @@ fn branch_history_gc_refuses_pre_incarnation_projection_inode_roots() -> Result<
 
     // Reproduce a pre-incarnation `<id>\0i<inode>` overlay row holding the receipt root.
     let inc = mount_incarnation(&pool, &pid)?;
-    let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+    let view = BranchOverlayView::open(
+        pool.raw_store(),
+        &branch,
+        None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let current = keys::proj_inode_key(&pid, inc, inode);
     let value = view.get(&current)?.ok_or(Error::NotFound)?;
     let mut legacy = keys::proj_inode_prefix(&pid);

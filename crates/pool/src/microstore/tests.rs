@@ -41,6 +41,7 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
             ..Default::default()
         },
         vec![spec("hdd-0", p.join("hdd0.img"), MediaClass::Hdd, Some(4))],
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     assert_eq!(
         (
@@ -57,7 +58,11 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
         devices: vec![single_path.clone()],
         ..spec("nvme-1x", single_path.clone(), MediaClass::Nvme, Some(1))
     };
-    let single = MicroStoreRouter::open(MicroStoreConfig::default(), vec![make_single()])?;
+    let single = MicroStoreRouter::open(
+        MicroStoreConfig::default(),
+        vec![make_single()],
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     assert_eq!(single.shards().len(), 1);
     let w = DispatchWorkers::start(single.shards()[0].runtime(), 1);
     put(
@@ -68,7 +73,11 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
     )?;
     w.shutdown()?;
     drop(single);
-    let reopened = MicroStoreRouter::open(MicroStoreConfig::default(), vec![make_single()])?;
+    let reopened = MicroStoreRouter::open(
+        MicroStoreConfig::default(),
+        vec![make_single()],
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     assert_eq!(reopened.shards().len(), 1);
     check_obj(
         &reopened.shards()[0],
@@ -89,6 +98,7 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
             MediaClass::Nvme,
             Some(3),
         )],
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let shards = multi.shards();
     assert_eq!(shards.len(), 3);
@@ -125,7 +135,11 @@ fn every_microstore_uses_runtime_profile_on_provision_and_reopen() -> Result<()>
     )];
 
     for _ in 0..2 {
-        let router = MicroStoreRouter::open(config.clone(), disks.clone())?;
+        let router = MicroStoreRouter::open(
+            config.clone(),
+            disks.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?;
         let shards = router.shards();
         assert_eq!(shards.len(), 4);
         for shard in shards.iter() {
@@ -157,7 +171,11 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
             )
         })
         .collect();
-    let router = Arc::new(MicroStoreRouter::open(MicroStoreConfig::default(), disks)?);
+    let router = Arc::new(MicroStoreRouter::open(
+        MicroStoreConfig::default(),
+        disks,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?);
     assert_eq!(router.shards().len(), 4);
 
     let start = Instant::now();
@@ -317,6 +335,7 @@ fn self_contained_microstores_have_zero_sidecars_and_share_fabric_and_fence_isol
         ],
         DEFAULT_SHARD_IMAGE_CAPACITY,
         Some(Arc::clone(&shared_fabric)),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     assert_eq!(router.shards().len(), 2);
     for shard in router.shards().iter() {
@@ -366,6 +385,7 @@ fn self_contained_microstores_have_zero_sidecars_and_share_fabric_and_fence_isol
             spec("disk-0", img0, MediaClass::Nvme, Some(1)),
             spec("disk-1", img1, MediaClass::Nvme, Some(1)),
         ],
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     assert_eq!(reopened.shards().len(), 2);
     Ok(())
@@ -448,6 +468,7 @@ fn add_disk_preserves_existing_datasets_and_keys_across_expansion_and_reopen() -
         let router = Arc::new(MicroStoreRouter::open(
             MicroStoreConfig::default(),
             initial_disks(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let workers: Vec<_> = router
             .shards()
@@ -531,7 +552,11 @@ fn add_disk_preserves_existing_datasets_and_keys_across_expansion_and_reopen() -
     // 5. Reopen with all 6 shards: durable route pins survive restart cleanly.
     let mut all_disks = initial_disks();
     all_disks.push(hot_disk());
-    let reopened = MicroStoreRouter::open(MicroStoreConfig::default(), all_disks)?;
+    let reopened = MicroStoreRouter::open(
+        MicroStoreConfig::default(),
+        all_disks,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     assert_eq!(reopened.shards().len(), 6);
     let r_pinned = reopened.shard_for_dataset_healthy(pinned_ds)?;
     assert_eq!(r_pinned.shard_id, pinned_old);

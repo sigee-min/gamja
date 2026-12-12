@@ -26,13 +26,18 @@ pub enum RetireKind {
 }
 
 impl RetireKind {
-    pub fn record_key(self, dataset: u64) -> String {
-        let kind = match self {
+    pub const ALL: [Self; 3] = [Self::Bucket, Self::Registry, Self::Share];
+
+    pub fn prefix(self) -> &'static str {
+        match self {
             Self::Bucket => Kind::Bucket.prefix(),
             Self::Registry => "registry",
             Self::Share => Kind::Share.prefix(),
-        };
-        format!("{RETIRE_RECORD_PREFIX}{kind}/{dataset}")
+        }
+    }
+
+    pub fn record_key(self, dataset: u64) -> String {
+        format!("{RETIRE_RECORD_PREFIX}{}/{dataset}", self.prefix())
     }
 
     pub fn decode_record_key(key: &str) -> Result<DatasetId> {

@@ -153,7 +153,10 @@ fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
     let geom = layout();
     let (mut owners, mut listeners) = (vec![], vec![]);
     for (i, &id) in ids.iter().enumerate() {
-        let owner = Arc::new(mk_pool(&paths[i]).offline_block_owner(id));
+        let owner = Arc::new(
+            mk_pool(&paths[i])
+                .offline_block_owner(id, contracts::branch::BranchFrameFormatSource::new_gjbr02()),
+        );
         owner
             .create_volume(vol, epoch, geom.shard_bytes(id).unwrap())
             .unwrap();
@@ -198,7 +201,7 @@ fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
         let mut local = vec![0; SECTOR_BYTES * 2];
         Pool::open(&[paths[i].clone()], volume::Limits::default())
             .unwrap()
-            .offline_block_owner(id)
+            .offline_block_owner(id, contracts::branch::BranchFrameFormatSource::new_gjbr02())
             .read(
                 Access {
                     volume: vol,

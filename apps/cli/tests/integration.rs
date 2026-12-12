@@ -237,6 +237,7 @@ impl BranchRpcHandler for MockClusterRpc {
                     created_at_ms: 1_700_000_000_000,
                     overlay_key_count: 2,
                     status: BranchStatus::Active,
+                    owner: r.owner,
                 };
                 self.branches
                     .lock()
@@ -272,6 +273,13 @@ impl BranchRpcHandler for MockClusterRpc {
     }
 
     fn handle_table_branch(&self, _req: BranchTableRpcReq) -> model::Result<BranchTableRpcResp> {
+        Err(model::Error::InvalidArgument("unsupported".into()))
+    }
+
+    fn handle_stack_branch(
+        &self,
+        _req: contracts::branch_rpc::StackBranchRpcReq,
+    ) -> model::Result<contracts::branch_rpc::StackBranchRpcResp> {
         Err(model::Error::InvalidArgument("unsupported".into()))
     }
 }

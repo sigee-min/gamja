@@ -248,7 +248,11 @@ impl MultiShardFixture {
             .unwrap(),
         );
         let cat_slab = Arc::new(CompactingCountingSlab::default());
-        let tbl_engine = Arc::new(TableEngine::new(cat_store, cat_slab as Arc<dyn SlabPort>));
+        let tbl_engine = Arc::new(TableEngine::new(
+            cat_store,
+            cat_slab as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         let ensure: Arc<dyn PlatformTableEnsurePort> =
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
@@ -263,6 +267,7 @@ impl MultiShardFixture {
             platform,
             None,
             RdbConfig::default(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         Self {
             _dir: dir,

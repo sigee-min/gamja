@@ -616,6 +616,7 @@ fn sample_branch_contracts() -> Result<(BranchRef, BranchDiffReplyWire, MergeRep
         created_at_ms: SAMPLE_TS_MS - 120_000,
         overlay_key_count: 14,
         status: BranchStatus::Active,
+        owner: None,
     };
     let diff = BranchDiffReplyWire {
         source_branch: "exp-rerank-v2".to_owned(),

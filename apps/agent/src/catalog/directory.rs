@@ -329,7 +329,9 @@ impl Directory for Catalog {
                     kind: retire_kind,
                     dataset: c.dataset,
                     container_key: Some(k.clone()),
-                    phase: RetirePhase::DrainPayload,
+                    phase: RetirePhase::FenceHistory,
+                    history_fenced: false,
+                    owner_shard: None,
                 })?,
             ));
         }
@@ -380,7 +382,10 @@ mod tests {
             }
         }
         let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
-        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+            owner.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?);
         let catalog = Catalog::open(
             owner,
             router,

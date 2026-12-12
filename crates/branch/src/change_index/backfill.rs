@@ -1,7 +1,8 @@
 use super::{is_history_index_ready, maintenance::history_maintenance_lock};
 use crate::keys::{self, HistoryChangeKind, OverlayEntry};
-use model::Result;
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store, tree::MAX_SCAN};
+use contracts::branch_cow::BRANCH_OBJ_PREFIX;
+use model::{Error, Result};
+use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvGuard, KvOp, Snapshot, Store, tree::MAX_SCAN};
 
 /// Default batch size for resumable `_hist` -> `hist_gen/` backfill commits.
 pub const DEFAULT_BACKFILL_BATCH: usize = 512;
@@ -159,8 +160,8 @@ fn finish_empty_backfill(cursor: Option<Vec<u8>>) -> BackfillPlan {
 /// Plan one bounded, crash-resumable backfill batch from `\x82branch_hist/` to `\x82branch_hgen/`.
 ///
 /// - Returns `Ok(None)` when [`keys::HIST_GEN_MARKER`] is already set.
-/// - Reconstructs the exact `Put | Delete` mutation kind for each `(user_key, write_gen)` from the
-///   post-write state (next pre-image for the same key or live snapshot state).
+/// - Reconstructs missing legacy entries from the next pre-image or live snapshot state.
+/// - Requires object entries to already exist because object writers stage the pair atomically.
 /// - Persists [`keys::HIST_GEN_CURSOR`] atomically with intermediate batches, and deletes the
 ///   cursor while setting [`keys::HIST_GEN_MARKER`] atomically in the final batch.
 pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<BackfillPlan>> {
@@ -203,13 +204,21 @@ pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<
     for i in 0..process_count {
         let (hk, _) = &page.entries[i];
         let (user_key, write_gen) = keys::decode_branch_hist_key(hk)?;
+        let hgk = keys::branch_hist_gen_key(write_gen, user_key)?;
+        if snap.get_with(&hgk, |_| Ok(()))?.is_some() {
+            continue;
+        }
+        if user_key.starts_with(BRANCH_OBJ_PREFIX) {
+            return Err(Error::corruption(
+                "object history pre-image is missing its generation index entry",
+            ));
+        }
         let next_entry = if i + 1 < process_count {
             Some(&page.entries[i + 1])
         } else {
             peek_entry
         };
         let change = infer_change_kind(snap, user_key, next_entry)?;
-        let hgk = keys::branch_hist_gen_key(write_gen, user_key)?;
         ops.push(BackfillOp::Put(hgk, change.encode().to_vec()));
     }
 
@@ -235,14 +244,16 @@ pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<
 }
 
 fn clamp_backfill_batch_for_store(store: &Store, requested: usize) -> usize {
-    let max_ops = store.limits().max_write_operations.saturating_sub(2).max(1);
-    requested.clamp(1, max_ops.min(MAX_SCAN.saturating_sub(1)))
+    // Conditional TKV1 counts both the absence assertion and the index put.
+    let max_entries = store.limits().max_write_operations.saturating_sub(2) / 2;
+    requested.clamp(1, max_entries.max(1).min(MAX_SCAN.saturating_sub(1)))
 }
 
 /// Execute a single resumable backfill batch against `store`, committing via `commit`.
 ///
 /// Serialized with all history GC owners on `store` via [`history_maintenance_lock`] so concurrent
 /// GC cannot delete a planned pre-image before backfill commits its index entry or ready marker.
+/// The commit callback must use [`commit_backfill_ops_with`] to preserve live index entries.
 pub fn backfill_history_index_step_with(
     store: &Store,
     batch_limit: usize,
@@ -292,15 +303,57 @@ pub fn backfill_history_index_with(
     Ok(report)
 }
 
-fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
-    let kv_ops: Vec<KvOp<'_>> = ops
+/// Commit a planned batch using the caller's atomic guarded KV route. After a live writer
+/// wins a guard, remove its entries and retry the remaining puts and cursor change together.
+pub fn commit_backfill_ops_with(
+    store: &Store,
+    ops: &[BackfillOp],
+    mut commit: impl FnMut(&[KvGuard<'_>], &[KvOp<'_>]) -> Result<bool>,
+) -> Result<()> {
+    let mut kv_ops: Vec<KvOp<'_>> = ops
         .iter()
         .map(|op| match op {
             BackfillOp::Put(k, v) => KvOp::Put(k.as_slice(), v.as_slice()),
             BackfillOp::Delete(k) => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    store.commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
+    loop {
+        let guards: Vec<_> = kv_ops
+            .iter()
+            .filter_map(|op| match *op {
+                KvOp::Put(key, _) if key.starts_with(keys::HIST_GEN) => Some(KvGuard::Absent(key)),
+                _ => None,
+            })
+            .collect();
+        if commit(&guards, &kv_ops)? {
+            return Ok(());
+        }
+
+        let snap = store.snapshot()?;
+        let previous_len = kv_ops.len();
+        let mut remaining = Vec::with_capacity(previous_len);
+        for op in kv_ops {
+            if let KvOp::Put(key, _) = op
+                && key.starts_with(keys::HIST_GEN)
+                && snap.get_with(key, |_| Ok(()))?.is_some()
+            {
+                continue;
+            }
+            remaining.push(op);
+        }
+        if remaining.len() == previous_len {
+            return Err(Error::conflict(
+                "backfill absence assertion failed without a visible index entry",
+            ));
+        }
+        kv_ops = remaining;
+    }
+}
+
+fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
+    commit_backfill_ops_with(store, ops, |guards, kv_ops| {
+        store.commit_kv_ops_checked(guards, kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
+    })
 }
 
 /// Execute a single resumable backfill batch directly against a local `volume::Store`.

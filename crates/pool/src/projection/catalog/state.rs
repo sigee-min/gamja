@@ -7,6 +7,7 @@ use super::{
 use crate::blob::NativeBlob;
 use contracts::{
     BlobPort, OperationAllocator,
+    branch::BranchFrameFormatSource,
     files::FilesError,
     frames::FrameSink,
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
@@ -85,11 +86,16 @@ pub struct ProjectionStore {
     pub(super) allocator: Arc<dyn OperationAllocator + Send + Sync>,
     pub(super) durability: Arc<dyn KvDurabilityPort>,
     pub(super) clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(super) frame_format: BranchFrameFormatSource,
 }
 
 impl ProjectionStore {
     /// Open a projection store backed by `volume::Store` and [`NativeBlob`].
-    pub fn new(store: Arc<Store>, blob: Arc<NativeBlob>) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        blob: Arc<NativeBlob>,
+        frame_format: BranchFrameFormatSource,
+    ) -> Self {
         let allocator: Arc<dyn OperationAllocator + Send + Sync> =
             Arc::clone(&blob) as Arc<dyn OperationAllocator + Send + Sync>;
         let blob_port: Arc<dyn BlobPort + Send + Sync> = blob;
@@ -99,6 +105,7 @@ impl ProjectionStore {
             allocator,
             durability: Arc::new(NoopKvDurabilityPort),
             clock_ms: Arc::new(now_ms),
+            frame_format,
         }
     }
 
@@ -107,6 +114,7 @@ impl ProjectionStore {
         store: Arc<Store>,
         blob: Arc<dyn BlobPort + Send + Sync>,
         allocator: Arc<dyn OperationAllocator + Send + Sync>,
+        frame_format: BranchFrameFormatSource,
     ) -> Self {
         Self {
             store,
@@ -114,6 +122,7 @@ impl ProjectionStore {
             allocator,
             durability: Arc::new(NoopKvDurabilityPort),
             clock_ms: Arc::new(now_ms),
+            frame_format,
         }
     }
 
@@ -227,6 +236,7 @@ impl ProjectionStore {
             overlay::OverlayStoreContext {
                 store: &self.store,
                 durability: &self.durability,
+                frame_format: &self.frame_format,
             },
             &record,
         );
@@ -422,6 +432,7 @@ impl ProjectionPort for ProjectionStore {
                 durability: &self.durability,
                 blob: self.blob.as_ref(),
                 allocator: self.allocator.as_ref(),
+                frame_format: &self.frame_format,
             },
             &mounted,
             inode,
@@ -447,6 +458,7 @@ impl ProjectionPort for ProjectionStore {
             overlay::OverlayStoreContext {
                 store: &self.store,
                 durability: &self.durability,
+                frame_format: &self.frame_format,
             },
             &mounted,
             parent_inode,
@@ -473,6 +485,7 @@ impl ProjectionPort for ProjectionStore {
             overlay::OverlayStoreContext {
                 store: &self.store,
                 durability: &self.durability,
+                frame_format: &self.frame_format,
             },
             &mounted,
             parent_inode,
@@ -498,6 +511,7 @@ impl ProjectionPort for ProjectionStore {
             overlay::OverlayStoreContext {
                 store: &self.store,
                 durability: &self.durability,
+                frame_format: &self.frame_format,
             },
             &mounted,
             parent_inode,
@@ -524,6 +538,7 @@ impl ProjectionPort for ProjectionStore {
             overlay::OverlayStoreContext {
                 store: &self.store,
                 durability: &self.durability,
+                frame_format: &self.frame_format,
             },
             &mounted,
             overlay::OverlayRename {

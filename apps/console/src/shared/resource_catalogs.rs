@@ -13,10 +13,7 @@ use crate::{
     projection_ops::ProjectionCatalogService,
     shared::owner_state::{OwnerStateBackend, TableOwnerStateBackend},
 };
-use contracts::{
-    auto_rag::{AutoRagStatusReply, CreateAutoRagPolicyReq},
-    branch::{BranchRef, CreateBranchReq, DeleteBranchReq},
-};
+use contracts::auto_rag::{AutoRagStatusReply, CreateAutoRagPolicyReq};
 use model::{Error, Result};
 use std::sync::Arc;
 use transport::AgentPool;
@@ -36,32 +33,6 @@ impl ResourceCatalogs {
             autorag: AutoRagCatalogService::new(pool.autorag_client().ok()),
             owners: Arc::new(TableOwnerStateBackend::new(pool.platform_tables())),
         }
-    }
-
-    /// Create `req` upstream and register `owner`; owner persistence failure is `OutcomeUnknown`.
-    pub(crate) fn create_owned_branch(
-        &self,
-        req: &CreateBranchReq,
-        owner: &str,
-    ) -> Result<BranchRef> {
-        let created = self.branches.create_branch(req)?;
-        self.owners
-            .save_branch_owner(created.branch_id.as_str(), owner)
-            .map_err(|err| {
-                owner_registration_failed("branch", created.branch_id.as_str(), owner, err)
-            })?;
-        Ok(created)
-    }
-
-    /// Delete `req` upstream, then release its owner record (tolerating release failure).
-    pub(crate) fn delete_owned_branch(&self, req: &DeleteBranchReq) -> Result<()> {
-        self.branches.delete_branch(req)?;
-        release_owner(
-            "branch",
-            req.branch_id.as_str(),
-            self.owners.remove_branch_owner(req.branch_id.as_str()),
-        );
-        Ok(())
     }
 
     /// Upsert `req` upstream and, when `owner` is set, register it; owner persistence failure
@@ -136,7 +107,7 @@ pub(crate) mod tests {
             tests::{test_failing_write_tables, test_tables},
         },
     };
-    use contracts::{branch::BranchId, table::PlatformTableClient};
+    use contracts::table::PlatformTableClient;
 
     pub(crate) fn in_memory_catalogs(tables: PlatformTableClient) -> ResourceCatalogs {
         ResourceCatalogs {
@@ -153,53 +124,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn branch_req() -> CreateBranchReq {
-        serde_json::from_slice(
-            br#"{"branch_id":"admin/owner-err","scope":{"kind":"namespace","target":"global"}}"#,
-        )
-        .unwrap()
-    }
-
     fn autorag_req() -> CreateAutoRagPolicyReq {
         serde_json::from_slice(
             br#"{"policy_id":"rag-owner-test","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
         )
         .unwrap()
-    }
-
-    #[test]
-    fn owned_branch_create_fails_closed_and_delete_tolerates_owner_release_error() {
-        let branch_id = BranchId::parse("admin/owner-err").unwrap();
-        let failing = in_memory_catalogs(test_failing_write_tables());
-        let err = failing
-            .create_owned_branch(&branch_req(), "admin")
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::OutcomeUnknown(ref msg) if msg.contains("admin/owner-err")),
-            "owner persistence failure must be OutcomeUnknown, got {err:?}"
-        );
-        assert!(failing.branches.get_branch(&branch_id).is_ok());
-        let delete = DeleteBranchReq {
-            branch_id: branch_id.clone(),
-        };
-        failing.delete_owned_branch(&delete).unwrap();
-        assert!(matches!(
-            failing.branches.get_branch(&branch_id),
-            Err(Error::NotFound)
-        ));
-
-        let ok = in_memory_catalogs(test_tables());
-        ok.create_owned_branch(&branch_req(), "admin").unwrap();
-        assert_eq!(
-            ok.owners
-                .load_branch_owners()
-                .unwrap()
-                .get("admin/owner-err")
-                .map(String::as_str),
-            Some("admin")
-        );
-        ok.delete_owned_branch(&delete).unwrap();
-        assert!(ok.owners.load_branch_owners().unwrap().is_empty());
     }
 
     #[test]

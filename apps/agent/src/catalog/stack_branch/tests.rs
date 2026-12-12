@@ -1,0 +1,1710 @@
+use super::{
+    ReconcileReport, SagaFaultAction, SagaFaultPoint, StackBranchDeps, StackBranchService,
+};
+use crate::{
+    catalog::{AgentBranchRpc, BranchObjectRouter, Catalog, MicroStoreBranchRouter},
+    runtime::microstore_routing::{MicroStoreObjectRouter, MicroStoreTableRouter},
+    table_runtime::TableRuntimeConfig,
+};
+use contracts::{
+    ObjectService,
+    branch::{AsOfPoint, BranchSelector},
+    branch_cow::{
+        BRANCH_ANCHOR_PREFIX, BRANCH_HIST_PREFIX, BRANCH_META_PREFIX, BRANCH_OBJ_PREFIX,
+        BRANCH_OVERLAY_PREFIX, BRANCH_PIN_PREFIX, BRANCH_STATE_PREFIX, BRANCH_TS_PREFIX,
+    },
+    branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
+    branch_stack::{
+        CreateStackReq, ListStackReq, MemberService, MemberSpec, PageReq, STACK_SAGA_LEASE_MS,
+        StackAuthContext, StackBranchError, StackBranchPort, StackState,
+    },
+    containers::{Create as CreateContainer, Directory, Kind as ContainerKind, UploadActivity},
+    slab::SlabPort,
+    table::{
+        AttributeType, AttributeValue, DistanceMetric, GetItemReq, Item, KeyAttribute, KeyScalar,
+        KeySchema, PlatformTableEnsurePort, ProvisionedThroughput, PutItemReq, QuantizationKind,
+        ReturnValues, TableBranchContext, TableKey, TablePort, TableSpec, VectorIndexSpec,
+        VectorQueryReq,
+    },
+};
+use model::{DatasetId, Error, ObjectCondition, Result, time::Clock};
+use placement::MediaClass;
+use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+};
+use transport::BranchRpcHandler;
+
+struct NoUploads;
+impl UploadActivity for NoUploads {
+    fn has_pending(&self, _: DatasetId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+struct FakeClock(AtomicU64);
+impl FakeClock {
+    fn new(start_ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(start_ms)))
+    }
+    fn advance(&self, delta_ms: u64) -> u64 {
+        self.0.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
+    }
+}
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn now_secs(&self) -> u64 {
+        self.now_ms() / 1000
+    }
+}
+
+struct K4Parts {
+    workers: crate::lifecycle::ApprovalWorkers,
+    router: Arc<MicroStoreRouter>,
+    catalog: Arc<Catalog>,
+    table_router: Arc<MicroStoreTableRouter>,
+    branch_router: Arc<MicroStoreBranchRouter>,
+    objects: Arc<BranchObjectRouter>,
+    slab: Arc<dyn SlabPort>,
+    stack: Arc<StackBranchService>,
+}
+
+struct K4Fixture {
+    parts: Option<K4Parts>,
+    root: std::path::PathBuf,
+    clock: Arc<FakeClock>,
+    _dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for K4Fixture {
+    type Target = K4Parts;
+
+    fn deref(&self) -> &Self::Target {
+        self.parts
+            .as_ref()
+            .expect("K4Fixture parts must be initialized")
+    }
+}
+
+impl K4Fixture {
+    fn open_new(start_ms: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let clock = FakeClock::new(start_ms);
+        let parts = Self::open_at(&root, Arc::clone(&clock), None);
+        Self {
+            parts: Some(parts),
+            root,
+            clock,
+            _dir: dir,
+        }
+    }
+
+    fn open_at(
+        root: &Path,
+        clock: Arc<FakeClock>,
+        fault_hook: Option<super::SagaFaultHook>,
+    ) -> K4Parts {
+        let fabric = Arc::new(
+            replication::slab::SlabFabric::open_embedded_image(
+                root.join("slabs.img"),
+                volume::block_container::MIN_CONTAINER_CAPACITY,
+                None,
+            )
+            .unwrap(),
+        );
+        let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
+        let disks: Vec<DiskSpec> = (0..4)
+            .map(|i| DiskSpec {
+                disk_id: format!("disk-{i}"),
+                control_path: root.join(format!("disk-{i}")),
+                devices: Vec::new(),
+                media_class: MediaClass::Nvme,
+                shards_override: Some(1),
+            })
+            .collect();
+        let router = Arc::new(
+            MicroStoreRouter::open_with_fabric(
+                MicroStoreConfig::default(),
+                disks,
+                16 << 20,
+                Some(fabric),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(router.shards().len(), 4);
+        let workers = {
+            let shards_guard = router.shards();
+            let owner_specs: Vec<(&pool::approval::Owner, usize)> = shards_guard
+                .iter()
+                .map(|shard| (shard.owner.as_ref(), 1))
+                .collect();
+            crate::lifecycle::ApprovalWorkers::start(&owner_specs).unwrap()
+        };
+        let config = toml::from_str("devices = []").unwrap();
+        let catalog = Catalog::open(
+            Arc::clone(&router.primary_shard().owner),
+            Arc::clone(&router),
+            &config,
+            None,
+            Arc::new(NoUploads),
+        )
+        .unwrap();
+        let table_router = Arc::new(MicroStoreTableRouter::new(
+            Arc::clone(&router),
+            TableRuntimeConfig::default(),
+            Arc::clone(&slab),
+            None,
+        ));
+        let branch_router = Arc::new(MicroStoreBranchRouter::new(
+            Arc::clone(&router),
+            Arc::clone(&catalog),
+            Arc::clone(&table_router),
+        ));
+        let local_objects: Arc<dyn ObjectService> =
+            Arc::new(MicroStoreObjectRouter::new(Arc::clone(&router)));
+        let objects = Arc::new(BranchObjectRouter::with_microstore(
+            local_objects,
+            Arc::clone(&router),
+        ));
+        let table_port: Arc<dyn TablePort> = Arc::clone(&table_router) as Arc<dyn TablePort>;
+        let ensure_port: Arc<dyn PlatformTableEnsurePort> =
+            Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>;
+        let mut svc = StackBranchService::new(StackBranchDeps {
+            branch_router: Arc::clone(&branch_router),
+            catalog: Arc::clone(&catalog),
+            table_router: Arc::clone(&table_router),
+            table_port,
+            ensure_port,
+        })
+        .with_clock(clock as Arc<dyn Clock>);
+        if let Some(hook) = fault_hook {
+            svc = svc.with_fault_hook(hook);
+        }
+        K4Parts {
+            workers,
+            router,
+            catalog,
+            table_router,
+            branch_router,
+            objects,
+            slab,
+            stack: Arc::new(svc),
+        }
+    }
+
+    fn reopen_clean(&mut self) {
+        let root = self.root.clone();
+        let clock = Arc::clone(&self.clock);
+        // Shut down approval workers & drop every pre-crash storage owner before reopening
+        // on-disk images, matching a freshly restarted process.
+        if let Some(mut parts) = self.parts.take() {
+            let slab_weak = Arc::downgrade(&parts.slab);
+            let router_weak = Arc::downgrade(&parts.router);
+            let table_router_weak = Arc::downgrade(&parts.table_router);
+            // Match node shutdown: detach cached table runtimes before joining approval workers.
+            parts.table_router.shutdown();
+            parts
+                .workers
+                .shutdown()
+                .expect("pre-crash approval workers must stop cleanly");
+            drop(parts);
+            assert!(
+                slab_weak.strong_count() == 0
+                    && router_weak.strong_count() == 0
+                    && table_router_weak.strong_count() == 0,
+                "reopen_clean requires all pre-crash handles to be dropped (slab={}, router={}, table_router={})",
+                slab_weak.strong_count(),
+                router_weak.strong_count(),
+                table_router_weak.strong_count(),
+            );
+        }
+
+        self.parts = Some(Self::open_at(&root, clock, None));
+    }
+
+    fn create_bucket(&self, name: &str) -> DatasetId {
+        self.catalog
+            .create(CreateContainer {
+                kind: ContainerKind::Bucket,
+                name: name.to_owned(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: None,
+            })
+            .unwrap();
+        self.catalog.bucket(name).unwrap()
+    }
+
+    fn create_kv_table(&self, name: &str) -> contracts::table::TableId {
+        self.table_router
+            .create_table(&TableSpec {
+                name: name.to_owned(),
+                ownership: Default::default(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "pk".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                lsis: Vec::new(),
+                gsis: Vec::new(),
+                vector_indexes: Vec::new(),
+                sparse_indexes: Vec::new(),
+                payload_indexes: Vec::new(),
+                multi_vector_indexes: Vec::new(),
+                ttl: None,
+                throughput: ProvisionedThroughput {
+                    read_capacity_units: 0,
+                    write_capacity_units: 0,
+                },
+                created_at_ms: 0,
+                incarnation: 0,
+                stream_specification: None,
+            })
+            .unwrap()
+            .id
+    }
+
+    fn create_vector_table(&self, name: &str) -> contracts::table::TableId {
+        self.table_router
+            .create_table(&TableSpec {
+                name: name.to_owned(),
+                ownership: Default::default(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "pk".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                lsis: Vec::new(),
+                gsis: Vec::new(),
+                vector_indexes: vec![VectorIndexSpec {
+                    name: "emb_idx".into(),
+                    vector_attr: "emb".into(),
+                    dimension: 4,
+                    metric: DistanceMetric::Cosine,
+                    quantization: QuantizationKind::Float32,
+                    nlist: 1,
+                }],
+                sparse_indexes: Vec::new(),
+                payload_indexes: Vec::new(),
+                multi_vector_indexes: Vec::new(),
+                ttl: None,
+                throughput: ProvisionedThroughput {
+                    read_capacity_units: 0,
+                    write_capacity_units: 0,
+                },
+                created_at_ms: 0,
+                incarnation: 0,
+                stream_specification: None,
+            })
+            .unwrap()
+            .id
+    }
+
+    fn put_table_str(&self, table_id: contracts::table::TableId, pk: &str, val: &str) {
+        let mut item = Item::new();
+        item.insert("pk".into(), AttributeValue::S(pk.to_owned()));
+        item.insert("val".into(), AttributeValue::S(val.to_owned()));
+        self.table_router
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    fn put_vector_item(&self, table_id: contracts::table::TableId, pk: &str, emb: Vec<f32>) {
+        let mut item = Item::new();
+        item.insert("pk".into(), AttributeValue::S(pk.to_owned()));
+        item.insert("emb".into(), AttributeValue::V(emb));
+        self.table_router
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    fn read_object_bytes(&self, ds: DatasetId, key: &str) -> Result<Vec<u8>> {
+        let reply = self.objects.open_read(ds, key).ok_or(Error::NotFound)??;
+        let mut buf = Vec::new();
+        reply.body.copy(0, reply.object.size, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn kv_key_set_across_all_shards(&self) -> BTreeSet<Vec<u8>> {
+        let mut keys = BTreeSet::new();
+        for shard in self.router.shards().iter() {
+            let snap = shard.raw_store().snapshot().unwrap();
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let page = snap.scan_prefix(b"", cursor.as_deref(), 128).unwrap();
+                for (k, _) in &page.entries {
+                    keys.insert(k.clone());
+                }
+                let Some(next) = page.next_cursor.clone() else {
+                    break;
+                };
+                cursor = Some(next);
+            }
+        }
+        keys
+    }
+}
+
+fn alice_ctx() -> StackAuthContext {
+    StackAuthContext::new("alice", "root", "us-east-1")
+}
+
+#[test]
+fn reconcile_unprovisioned_registry_is_read_only() {
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let name =
+        contracts::table::TableName::parse(contracts::table::platform_specs::BRANCH_STACKS_TABLE)
+            .unwrap();
+    assert!(matches!(
+        fx.table_router.get_table_schema_by_name(&name),
+        Err(Error::NotFound)
+    ));
+    let before = fx.kv_key_set_across_all_shards();
+
+    assert_eq!(
+        fx.stack.reconcile_once().unwrap(),
+        ReconcileReport::default()
+    );
+    assert!(matches!(
+        fx.table_router.get_table_schema_by_name(&name),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(fx.kv_key_set_across_all_shards(), before);
+}
+
+#[test]
+fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let bucket_ds = fx.create_bucket("photos");
+    let orders_tid = fx.create_kv_table("orders");
+    let vec_tid = fx.create_vector_table("embeddings");
+
+    // Pre-branch writes on `main`.
+    fx.objects
+        .put_object_bytes(
+            bucket_ds,
+            "doc.txt",
+            b"v1-before",
+            ObjectCondition::Any,
+            &[],
+        )
+        .unwrap();
+    fx.put_table_str(orders_tid, "ord-1", "v1-before");
+    fx.put_vector_item(vec_tid, "vec-1", vec![1.0, 0.0, 0.0, 0.0]);
+
+    fx.clock.advance(1_000);
+    let ctx = alice_ctx();
+    let created = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "snap-1".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "photos"),
+                    MemberSpec::new(MemberService::Table, "orders"),
+                    MemberSpec::new(MemberService::Vector, "embeddings"),
+                ],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(created.state, StackState::Ready);
+    assert_eq!(created.members.len(), 3);
+    assert_eq!(created.arn, "arn:gamja:branch:us-east-1:root:stack/snap-1");
+    for member in &created.members {
+        assert_eq!(
+            member.base_timestamp_ms, created.as_of_ms,
+            "every member base_timestamp_ms must equal stack.as_of_ms"
+        );
+    }
+
+    // Post-as_of writes to `main` across all three services.
+    fx.clock.advance(2_000);
+    fx.objects
+        .put_object_bytes(bucket_ds, "after.txt", b"v2-new", ObjectCondition::Any, &[])
+        .unwrap();
+    fx.objects
+        .put_object_bytes(
+            bucket_ds,
+            "doc.txt",
+            b"v2-overwritten",
+            ObjectCondition::Any,
+            &[],
+        )
+        .unwrap();
+    fx.put_table_str(orders_tid, "ord-2", "v2-new");
+    fx.put_table_str(orders_tid, "ord-1", "v2-overwritten");
+    fx.put_vector_item(vec_tid, "vec-2", vec![0.0, 1.0, 0.0, 0.0]);
+
+    // Verify S3 member branch isolation.
+    let s3_member = created
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::S3)
+        .unwrap();
+    let s3_sel = BranchSelector {
+        branch_name: Some(s3_member.branch_id.to_string()),
+        as_of_ms: None,
+    };
+    let br_doc = objects::encode_branch_object_key(&s3_sel, "doc.txt").unwrap();
+    let br_after = objects::encode_branch_object_key(&s3_sel, "after.txt").unwrap();
+    assert_eq!(
+        fx.read_object_bytes(bucket_ds, &br_doc).unwrap(),
+        b"v1-before"
+    );
+    assert!(matches!(
+        fx.objects.head_object(bucket_ds, &br_after),
+        Err(Error::NotFound)
+    ));
+    let br_prefix = objects::encode_branch_object_key(&s3_sel, "").unwrap();
+    let br_list = fx
+        .objects
+        .list_objects(bucket_ds, &br_prefix, None, 32)
+        .unwrap();
+    assert_eq!(br_list.objects.len(), 1);
+    assert!(br_list.objects[0].key.ends_with("doc.txt"));
+
+    // Verify Table member branch isolation.
+    let tbl_member = created
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::Table)
+        .unwrap();
+    let tbl_rt = fx.table_router.engine_for_table(orders_tid).unwrap();
+    let tbl_ctx = TableBranchContext {
+        branch_name: Some(tbl_member.branch_id.to_string()),
+        as_of_ms: None,
+    };
+    let ord1 = tbl_rt
+        .get_item_branch(
+            &GetItemReq {
+                table_id: orders_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("ord-1".into()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&tbl_ctx),
+        )
+        .unwrap()
+        .item
+        .expect("ord-1 must exist on branch");
+    assert_eq!(
+        ord1.get("val"),
+        Some(&AttributeValue::S("v1-before".into()))
+    );
+    let ord2 = tbl_rt
+        .get_item_branch(
+            &GetItemReq {
+                table_id: orders_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("ord-2".into()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&tbl_ctx),
+        )
+        .unwrap()
+        .item;
+    assert!(
+        ord2.is_none(),
+        "post-as_of table write must be invisible on branch"
+    );
+
+    // Verify Vector table member branch isolation (point get + vector search).
+    let vec_member = created
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::Vector)
+        .unwrap();
+    let vec_rt = fx.table_router.engine_for_table(vec_tid).unwrap();
+    let vec_ctx = TableBranchContext {
+        branch_name: Some(vec_member.branch_id.to_string()),
+        as_of_ms: None,
+    };
+    let v2 = vec_rt
+        .get_item_branch(
+            &GetItemReq {
+                table_id: vec_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("vec-2".into()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&vec_ctx),
+        )
+        .unwrap()
+        .item;
+    assert!(
+        v2.is_none(),
+        "post-as_of vector item must be invisible on branch"
+    );
+    let vq = vec_rt
+        .vector_query_branch(
+            &VectorQueryReq {
+                table_id: vec_tid,
+                index_name: "emb_idx".into(),
+                partition_key: None,
+                vector: vec![0.0, 1.0, 0.0, 0.0],
+                top_k: 5,
+                nprobe: None,
+                oversample: None,
+                filter: None,
+                consistent_read: true,
+                include_vector: false,
+                include_item: true,
+            },
+            Some(&vec_ctx),
+        )
+        .unwrap();
+    assert!(
+        vq.hits.iter().all(|h| {
+            h.item.as_ref().and_then(|item| item.get("pk"))
+                != Some(&AttributeValue::S("vec-2".into()))
+        }),
+        "post-as_of vector must not appear in branch vector_query"
+    );
+
+    // List with prefix & cursor pagination + /v1/branch/stack RPC round-trip.
+    fx.stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "snap-2".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "photos")],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap();
+    let page1 = fx
+        .stack
+        .list(
+            &ctx,
+            ListStackReq {
+                prefix: Some("snap-".into()),
+                page: PageReq {
+                    limit: Some(1),
+                    cursor: None,
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].name, "snap-1");
+    assert!(page1.next_cursor.is_some());
+    let page2 = fx
+        .stack
+        .list(
+            &ctx,
+            ListStackReq {
+                prefix: Some("snap-".into()),
+                page: PageReq {
+                    limit: Some(1),
+                    cursor: page1.next_cursor,
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].name, "snap-2");
+
+    // Verify AgentBranchRpc::handle_stack_branch delegates cleanly.
+    let rpc = AgentBranchRpc::new(
+        Arc::clone(&fx.branch_router),
+        Arc::clone(&fx.slab),
+        Arc::clone(&fx.table_router),
+        Arc::new(crate::table_runtime::AgentAutoRagRpc::new(Arc::clone(
+            &fx.table_router,
+        ))),
+        None,
+        Arc::clone(&fx.stack),
+    );
+    match rpc
+        .handle_stack_branch(StackBranchRpcReq::Get {
+            ctx: ctx.clone(),
+            name: "snap-1".into(),
+        })
+        .unwrap()
+    {
+        StackBranchRpcResp::Stack(Ok(s)) => assert_eq!(s.name, "snap-1"),
+        other => panic!("unexpected RPC reply: {other:?}"),
+    }
+
+    // Delete both stacks -> zero leftover rows and zero leftover member branches.
+    fx.stack.delete(&ctx, "snap-1").unwrap();
+    fx.stack.delete(&ctx, "snap-2").unwrap();
+    assert!(matches!(
+        fx.stack.get(&ctx, "snap-1"),
+        Err(StackBranchError::StackNotFound(_))
+    ));
+    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+}
+
+#[test]
+fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
+    let mut fx = K4Fixture::open_new(1_700_000_010_000);
+    fx.create_bucket("photos");
+    let orders_tid = fx.create_kv_table("orders");
+    fx.create_vector_table("embeddings");
+    fx.put_table_str(orders_tid, "k1", "before-crash");
+
+    let ctx = alice_ctx();
+    let members = vec![
+        MemberSpec::new(MemberService::S3, "photos"),
+        MemberSpec::new(MemberService::Table, "orders"),
+        MemberSpec::new(MemberService::Vector, "embeddings"),
+    ];
+
+    // Part A: failure injected at step 2 leaves no member branches behind and stack is Failed.
+    let failing_svc = StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&fx.branch_router),
+        catalog: Arc::clone(&fx.catalog),
+        table_router: Arc::clone(&fx.table_router),
+        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+    })
+    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+    .with_fault_hook(Arc::new(|point| match point {
+        SagaFaultPoint::CreateMember(2, _) => {
+            SagaFaultAction::Fail("injected disk fault at step 2".into())
+        }
+        _ => SagaFaultAction::Continue,
+    }));
+
+    let err = failing_svc
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "fault-step2".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StackBranchError::MemberCreateFailed { .. }));
+
+    drop(failing_svc);
+    let failed = fx.stack.get(&ctx, "fault-step2").unwrap();
+    assert_eq!(failed.state, StackState::Failed);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("injected disk fault at step 2")),
+        "Failed stack must preserve error: {:?}",
+        failed.error
+    );
+    assert!(
+        fx.branch_router.list_branches(None).unwrap().is_empty(),
+        "step-2 failure compensation must leave 0 member branches"
+    );
+    fx.stack.delete(&ctx, "fault-step2").unwrap();
+
+    // Part B1: crash after step 1 -> process restart -> resumed to Ready by next `get` after 15s lease.
+    let crashing_svc = StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&fx.branch_router),
+        catalog: Arc::clone(&fx.catalog),
+        table_router: Arc::clone(&fx.table_router),
+        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+    })
+    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+    .with_fault_hook(Arc::new(|point| match point {
+        SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
+        _ => SagaFaultAction::Continue,
+    }));
+    let crash_err = crashing_svc
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "crash-get".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(crash_err, StackBranchError::Internal(_)));
+    drop(crashing_svc);
+
+    // Simulate process restart on the same disk directory.
+    fx.reopen_clean();
+    // Mutate `orders` on `main` during the crash window (after `as_of_ms`).
+    let orders_after_reopen = fx
+        .table_router
+        .get_table_schema_by_name(&contracts::table::TableName::parse("orders").unwrap())
+        .unwrap()
+        .id;
+    fx.put_table_str(orders_after_reopen, "k-during-crash", "must-not-appear");
+
+    // Before 15s lease expires, `get` observes `Creating` at step 1.
+    fx.clock.advance(5_000);
+    let mid = fx.stack.get(&ctx, "crash-get").unwrap();
+    assert_eq!(mid.state, StackState::Creating);
+    assert_eq!(mid.step, 1);
+
+    // After 15s lease expires, next `get` resumes saga to Ready!
+    fx.clock.advance(STACK_SAGA_LEASE_MS);
+    let resumed = fx.stack.get(&ctx, "crash-get").unwrap();
+    assert_eq!(resumed.state, StackState::Ready);
+    assert_eq!(resumed.members.len(), 3);
+    for m in &resumed.members {
+        assert_eq!(m.base_timestamp_ms, resumed.as_of_ms);
+    }
+    // Even member 1 (created AFTER the crash) must not see writes made during the crash window.
+    let tbl_member = resumed
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::Table)
+        .unwrap();
+    let leak = fx
+        .table_router
+        .engine_for_table(orders_after_reopen)
+        .unwrap()
+        .get_item_branch(
+            &GetItemReq {
+                table_id: orders_after_reopen,
+                key: TableKey {
+                    pk: KeyScalar::String("k-during-crash".into()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            },
+            Some(&TableBranchContext {
+                branch_name: Some(tbl_member.branch_id.to_string()),
+                as_of_ms: None,
+            }),
+        )
+        .unwrap()
+        .item;
+    assert!(
+        leak.is_none(),
+        "write during crash window must remain invisible to resumed member"
+    );
+
+    // Part B2: crash after step 1 -> resumed to Ready by `reconcile_once()` after 15s lease.
+    let crashing_svc2 = StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&fx.branch_router),
+        catalog: Arc::clone(&fx.catalog),
+        table_router: Arc::clone(&fx.table_router),
+        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+    })
+    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+    .with_fault_hook(Arc::new(|point| match point {
+        SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
+        _ => SagaFaultAction::Continue,
+    }));
+    let _ = crashing_svc2
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "crash-tick".into(),
+                members,
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap_err();
+    drop(crashing_svc2);
+
+    // The worker must recover the existing registry without an in-memory table id.
+    fx.reopen_clean();
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
+    let report = fx.stack.reconcile_once().unwrap();
+    assert_eq!(
+        report,
+        ReconcileReport {
+            resumed_creating: 1,
+            resumed_compensating: 0,
+            resumed_deleting: 0,
+            errors: 0,
+        }
+    );
+    let ready = fx.stack.get(&ctx, "crash-tick").unwrap();
+    assert_eq!(ready.state, StackState::Ready);
+}
+
+#[test]
+fn ac3_concurrent_creates_same_name_exactly_one_succeeds() {
+    let fx = K4Fixture::open_new(1_700_000_020_000);
+    fx.create_bucket("photos");
+    fx.create_kv_table("orders");
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let svc = Arc::clone(&fx.stack);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let ctx = alice_ctx();
+            let req = CreateStackReq {
+                name: "race-stack".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "photos"),
+                    MemberSpec::new(MemberService::Table, "orders"),
+                ],
+                as_of: AsOfPoint::Latest,
+            };
+            b.wait();
+            svc.create(&ctx, req)
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let exists_count = results
+        .iter()
+        .filter(|r| matches!(r, Err(StackBranchError::StackExists(n)) if n == "race-stack"))
+        .count();
+    assert_eq!(ok_count, 1, "expected exactly 1 winner, got {results:?}");
+    assert_eq!(
+        exists_count, 1,
+        "expected exactly 1 StackExists loser, got {results:?}"
+    );
+}
+
+#[test]
+fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
+    let measure = |items_per_member: usize| -> (usize, usize, usize, usize, usize) {
+        let fx = K4Fixture::open_new(1_700_000_040_000);
+        let b1 = fx.create_bucket("bucket-1");
+        let b2 = fx.create_bucket("bucket-2");
+        let t1 = fx.create_kv_table("table-1");
+        let t2 = fx.create_kv_table("table-2");
+        let v1 = fx.create_vector_table("vector-1");
+
+        let payload = vec![b'X'; 4096];
+        for i in 0..items_per_member {
+            let k = format!("item-{i:03}");
+            fx.objects
+                .put_object_bytes(b1, &k, &payload, ObjectCondition::Any, &[])
+                .unwrap();
+            fx.objects
+                .put_object_bytes(b2, &k, &payload, ObjectCondition::Any, &[])
+                .unwrap();
+            fx.put_table_str(t1, &k, "payload-data");
+            fx.put_table_str(t2, &k, "payload-data");
+            fx.put_vector_item(v1, &k, vec![1.0, i as f32 * 0.01, 0.0, 0.0]);
+        }
+
+        // Warm up `_gamja.branch.stacks` table schema so we measure stack creation itself.
+        let ctx = alice_ctx();
+        let _ = fx.stack.list(&ctx, ListStackReq::default()).unwrap();
+        let stacks_tid = fx
+            .table_router
+            .get_table_schema_by_name(
+                &contracts::table::TableName::parse(
+                    contracts::table::platform_specs::BRANCH_STACKS_TABLE,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .id;
+
+        let p_stacks = table::keys::table_prefix(stacks_tid).unwrap();
+        let p_t1 = table::keys::table_prefix(t1).unwrap();
+        let p_t2 = table::keys::table_prefix(t2).unwrap();
+        let p_v1 = table::keys::table_prefix(v1).unwrap();
+
+        // Settle fixture object writes before measuring. Stack creation also drains
+        // the approval journal, and checkpointing can add pre-images under active retention.
+        for shard in fx.router.shards().iter() {
+            shard.owner.runtime().settle_all_pending_objects().unwrap();
+        }
+
+        let before = fx.kv_key_set_across_all_shards();
+        let created = fx
+            .stack
+            .create(
+                &ctx,
+                CreateStackReq {
+                    name: "five-members".into(),
+                    members: vec![
+                        MemberSpec::new(MemberService::S3, "bucket-1"),
+                        MemberSpec::new(MemberService::S3, "bucket-2"),
+                        MemberSpec::new(MemberService::Table, "table-1"),
+                        MemberSpec::new(MemberService::Table, "table-2"),
+                        MemberSpec::new(MemberService::Vector, "vector-1"),
+                    ],
+                    as_of: AsOfPoint::Latest,
+                },
+            )
+            .unwrap();
+        let after = fx.kv_key_set_across_all_shards();
+        assert_eq!(created.state, StackState::Ready);
+        assert_eq!(created.members.len(), 5);
+
+        let mut branch_meta = 0usize;
+        let mut stack_rows = 0usize;
+        let mut branch_hist = 0usize;
+        let mut member_data_copies = 0usize;
+        for k in after.difference(&before) {
+            if k.starts_with(BRANCH_META_PREFIX)
+                || k.starts_with(BRANCH_PIN_PREFIX)
+                || k.starts_with(BRANCH_STATE_PREFIX)
+                || k.starts_with(BRANCH_TS_PREFIX)
+                || k.starts_with(BRANCH_ANCHOR_PREFIX)
+            {
+                branch_meta += 1;
+            } else if k.starts_with(&p_stacks) {
+                stack_rows += 1;
+            } else if let Some(history_key) = k.strip_prefix(BRANCH_HIST_PREFIX) {
+                assert!(
+                    history_key.starts_with(&p_stacks),
+                    "stack creation wrote history outside the registry: {k:?}"
+                );
+                branch_hist += 1;
+            } else if k.starts_with(BRANCH_OVERLAY_PREFIX)
+                || k.starts_with(BRANCH_OBJ_PREFIX)
+                || k.starts_with(&p_t1)
+                || k.starts_with(&p_t2)
+                || k.starts_with(&p_v1)
+            {
+                member_data_copies += 1;
+            }
+        }
+        let branch_core = after
+            .difference(&before)
+            .filter(|k| k.starts_with(BRANCH_META_PREFIX))
+            .count();
+        (
+            branch_core,
+            branch_meta,
+            stack_rows,
+            branch_hist,
+            member_data_copies,
+        )
+    };
+
+    // Compare 2 items/member (10 items) vs 40 items/member (200 items, 20x data):
+    // stack creation must copy 0 data keys and touch only O(members) metadata keys.
+    let (core_s, meta_s, rows_s, hist_s, copies_s) = measure(2);
+    let (core_l, meta_l, rows_l, hist_l, copies_l) = measure(40);
+    assert_eq!(core_s, 5, "expected exactly 1 branch meta key per member");
+    assert_eq!(core_l, 5, "expected exactly 1 branch meta key per member");
+    assert_eq!(rows_s, 3, "expected 1 stack base row + 2 GSI rows");
+    assert_eq!(rows_l, 3, "expected 1 stack base row + 2 GSI rows");
+    assert_eq!(copies_s, 0, "stack create must copy zero member data keys");
+    assert_eq!(copies_l, 0, "stack create must copy zero member data keys");
+    assert!(
+        meta_s <= 35 && meta_l <= 35,
+        "branch metadata keys must be O(members) <= 35 (small={meta_s}, large={meta_l})"
+    );
+    // Retention on the registry shard preserves saga row, index, and counter pre-images.
+    assert_eq!(
+        hist_s, hist_l,
+        "history must be independent of member data volume"
+    );
+    assert!(
+        hist_l <= 45,
+        "stack-row history must stay bounded for five members"
+    );
+}
+
+#[test]
+fn finding2_all_production_object_publication_paths_isolated_on_stack_branch() {
+    let fx = K4Fixture::open_new(1_700_000_050_000);
+    let ds = fx.create_bucket("pub-paths");
+
+    // Seed pre-stack objects across every publication path.
+    let put = |key: &str, bytes: &[u8]| {
+        fx.objects
+            .put_object_bytes(ds, key, bytes, ObjectCondition::Any, &[])
+            .unwrap()
+            .into_info()
+    };
+    let _ = put("prep.txt", b"prep-v1");
+    let _ = put("once.txt", b"once-v1");
+    let _ = put("clone.txt", b"clone-v1");
+    let _ = put("compose.txt", b"compose-v1");
+    let _ = put("del.txt", b"del-v1");
+    let _ = put("ren-src.txt", b"ren-src-v1");
+    let _ = put("ren-dst.txt", b"ren-dst-v1");
+    let src_a = put("src-a.txt", b"AAAA");
+    let src_b = put("src-b.txt", b"BBBB");
+
+    // Create stack branch across `pub-paths`.
+    let ctx = alice_ctx();
+    let created = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "pub-snap".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "pub-paths")],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap();
+    assert_eq!(created.state, StackState::Ready);
+    let s3_member = &created.members[0];
+    assert!(!s3_member.resource_id.is_empty());
+
+    // Mutate `main` via EVERY production publication path AFTER stack creation.
+    // 1. Prepared put (`prepare_put` + `put_verified_buffered`).
+    let prep_v2 = b"prep-v2-streaming";
+    let obj_arc: Arc<dyn ObjectService> = Arc::clone(&fx.objects) as Arc<dyn ObjectService>;
+    match Arc::clone(&obj_arc)
+        .prepare_put(ds, "prep.txt", prep_v2.len())
+        .unwrap()
+    {
+        Some(contracts::puts::PutPreparation::Buffered(buf)) => {
+            buf.publish(prep_v2.to_vec(), ObjectCondition::Any, &[])
+                .unwrap();
+        }
+        _ => {
+            fx.objects
+                .put_object_bytes(ds, "prep.txt", prep_v2, ObjectCondition::Any, &[])
+                .unwrap();
+        }
+    }
+
+    // 2. Idempotent `put_object_once` + replay.
+    let pub_svc = fx
+        .objects
+        .publication()
+        .expect("BranchObjectRouter must expose ObjectPublication");
+    let pub_req = model::PublicationRequest {
+        dataset_id: ds,
+        request_id: model::ChunkId(*blake3::hash(b"once-req-9001").as_bytes()),
+        signature: model::ChunkId(*blake3::hash(b"once-sig-9001").as_bytes()),
+        key: "once.txt".into(),
+        condition: ObjectCondition::Any,
+        application_metadata: Vec::new(),
+    };
+    let mut c1 = std::io::Cursor::new(b"once-v2");
+    pub_svc.put_object_once(&pub_req, &mut c1).unwrap();
+    let mut c2 = std::io::Cursor::new(b"once-v2");
+    assert_eq!(
+        pub_svc
+            .put_object_once(&pub_req, &mut c2)
+            .unwrap()
+            .info()
+            .mutation,
+        Some(model::ObjectMutation::Replayed)
+    );
+
+    // 3. Zero-copy `clone_object` and `compose_objects`.
+    let clone_svc = fx
+        .objects
+        .cloning()
+        .expect("BranchObjectRouter must expose ObjectCloning");
+    let domain = clone_svc.domain_id();
+    clone_svc
+        .clone_object(domain, &src_a, "clone.txt", ObjectCondition::Any, &[])
+        .unwrap();
+    clone_svc
+        .compose_objects(
+            domain,
+            &[src_a, src_b],
+            "compose.txt",
+            ObjectCondition::Any,
+            &[],
+        )
+        .unwrap();
+
+    // 4. `delete_object` & `rename_object`.
+    fx.objects
+        .delete_object(ds, "del.txt", ObjectCondition::Any)
+        .unwrap();
+    fx.objects
+        .rename_object(ds, "ren-src.txt", "ren-dst.txt")
+        .unwrap();
+
+    // Verify `main` reflects all mutations while the stack branch sees exact pre-stack bytes!
+    assert_eq!(fx.read_object_bytes(ds, "prep.txt").unwrap(), prep_v2);
+    assert_eq!(fx.read_object_bytes(ds, "once.txt").unwrap(), b"once-v2");
+    assert_eq!(fx.read_object_bytes(ds, "clone.txt").unwrap(), b"AAAA");
+    assert_eq!(
+        fx.read_object_bytes(ds, "compose.txt").unwrap(),
+        b"AAAABBBB"
+    );
+    assert!(matches!(
+        fx.objects.head_object(ds, "del.txt"),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        fx.objects.head_object(ds, "ren-src.txt"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        fx.read_object_bytes(ds, "ren-dst.txt").unwrap(),
+        b"ren-src-v1"
+    );
+
+    let sel = BranchSelector {
+        branch_name: Some(s3_member.branch_id.to_string()),
+        as_of_ms: None,
+    };
+    let read_branch = |key: &str| {
+        let env = objects::encode_branch_object_key(&sel, key).unwrap();
+        fx.read_object_bytes(ds, &env).unwrap()
+    };
+    assert_eq!(read_branch("prep.txt"), b"prep-v1");
+    assert_eq!(read_branch("once.txt"), b"once-v1");
+    assert_eq!(read_branch("clone.txt"), b"clone-v1");
+    assert_eq!(read_branch("compose.txt"), b"compose-v1");
+    assert_eq!(read_branch("del.txt"), b"del-v1");
+    assert_eq!(read_branch("ren-src.txt"), b"ren-src-v1");
+    assert_eq!(read_branch("ren-dst.txt"), b"ren-dst-v1");
+}
+
+#[test]
+fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_cut() {
+    let mut fx = K4Fixture::open_new(1_700_000_060_000);
+    let b_ds = fx.create_bucket("cut-bucket");
+    let t1_id = fx.create_kv_table("cut-orders");
+    let t2_id = fx.create_kv_table("cut-ledger");
+    fx.objects
+        .put_object_bytes(b_ds, "obj", b"v1-pre-anchor", ObjectCondition::Any, &[])
+        .unwrap();
+    fx.put_table_str(t1_id, "k1", "v1-pre-anchor");
+    fx.put_table_str(t2_id, "k1", "v1-pre-anchor");
+
+    // Inject crash on the SECOND shard anchor call (before ANY member branch is created).
+    let anchor_calls = Arc::new(AtomicU64::new(0));
+    let anchor_calls_hook = Arc::clone(&anchor_calls);
+    let crashing_svc = StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&fx.branch_router),
+        catalog: Arc::clone(&fx.catalog),
+        table_router: Arc::clone(&fx.table_router),
+        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+    })
+    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+    .with_fault_hook(Arc::new(move |point| match point {
+        SagaFaultPoint::AnchorShard(_) => {
+            if anchor_calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                SagaFaultAction::SimulateCrash
+            } else {
+                SagaFaultAction::Continue
+            }
+        }
+        _ => SagaFaultAction::Continue,
+    }));
+
+    let ctx = alice_ctx();
+    let err = crashing_svc
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "partial-anchor".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "cut-bucket"),
+                    MemberSpec::new(MemberService::Table, "cut-orders"),
+                    MemberSpec::new(MemberService::Table, "cut-ledger"),
+                ],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StackBranchError::Internal(_)));
+    drop(crashing_svc);
+
+    // Record the first anchored shard's persisted `base_generation` before restart.
+    let pre_restart_anchors: Vec<(u32, u64)> = fx
+        .router
+        .shards()
+        .iter()
+        .filter_map(|s| {
+            let stack = fx.stack.get(&ctx, "partial-anchor").unwrap();
+            s.branch_store()
+                .get_snapshot_anchor(&stack.stack_id)
+                .unwrap()
+                .map(|a| (s.shard_id, a.base_generation))
+        })
+        .collect();
+    assert_eq!(
+        pre_restart_anchors.len(),
+        1,
+        "exactly one shard must be anchored before the partial-anchor crash"
+    );
+    let (anchored_shard_id, anchored_gen) = pre_restart_anchors[0];
+
+    let shard = fx.router.shard_for_dataset_healthy(b_ds).unwrap();
+    let snapshot = shard.read_snapshot().snapshot().unwrap();
+    let rows = snapshot
+        .scan_prefix(contracts::branch_cow::pins::PREFIX, None, 16)
+        .unwrap();
+    assert!(
+        rows.entries.iter().any(|(key, value)| {
+            let pin = contracts::branch_cow::pins::decode(key, value).unwrap();
+            pin.dataset == b_ds && pin.kind == contracts::branch_cow::pins::HistoryPinKind::PitSaga
+        }),
+        "the S3 dataset must have a durable pin before resume"
+    );
+    drop((snapshot, shard));
+
+    // Simulate process restart, then mutate `main` across ALL members BEFORE resume.
+    fx.reopen_clean();
+    let b_ds_reopen = fx.catalog.bucket("cut-bucket").unwrap();
+    let t1_reopen = fx
+        .table_router
+        .get_table_schema_by_name(&contracts::table::TableName::parse("cut-orders").unwrap())
+        .unwrap()
+        .id;
+    let t2_reopen = fx
+        .table_router
+        .get_table_schema_by_name(&contracts::table::TableName::parse("cut-ledger").unwrap())
+        .unwrap()
+        .id;
+    fx.objects
+        .put_object_bytes(
+            b_ds_reopen,
+            "obj",
+            b"v2-during-crash",
+            ObjectCondition::Any,
+            &[],
+        )
+        .unwrap();
+    fx.put_table_str(t1_reopen, "k1", "v2-during-crash");
+    fx.put_table_str(t2_reopen, "k1", "v2-during-crash");
+
+    // Advance lease and resume via `reconcile_once()`.
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
+    let report = fx.stack.reconcile_once().unwrap();
+    assert_eq!(report.resumed_creating, 1);
+    assert_eq!(report.errors, 0);
+
+    let ready = fx.stack.get(&ctx, "partial-anchor").unwrap();
+    assert_eq!(ready.state, StackState::Ready);
+    // Every member on `anchored_shard_id` MUST have kept the exact pre-crash `anchored_gen`!
+    for m in ready
+        .members
+        .iter()
+        .filter(|m| m.shard_id == anchored_shard_id)
+    {
+        assert_eq!(
+            m.base_generation, anchored_gen,
+            "recovery must never substitute a later generation on an already-anchored shard"
+        );
+    }
+    let mut checked_unanchored = false;
+    for member in &ready.members {
+        checked_unanchored |= member.shard_id != anchored_shard_id;
+        match member.service {
+            MemberService::S3 => {
+                let key = objects::encode_branch_object_key(
+                    &BranchSelector {
+                        branch_name: Some(member.branch_id.to_string()),
+                        as_of_ms: None,
+                    },
+                    "obj",
+                )
+                .unwrap();
+                assert_eq!(
+                    fx.read_object_bytes(b_ds_reopen, &key).unwrap(),
+                    b"v1-pre-anchor"
+                );
+            }
+            MemberService::Table => {
+                let table_id = if member.resource == "cut-orders" {
+                    t1_reopen
+                } else {
+                    t2_reopen
+                };
+                let item = fx
+                    .table_router
+                    .engine_for_table(table_id)
+                    .unwrap()
+                    .get_item_branch(
+                        &GetItemReq {
+                            table_id,
+                            key: TableKey {
+                                pk: KeyScalar::String("k1".into()),
+                                sk: None,
+                            },
+                            consistent_read: true,
+                            projection_expr: None,
+                            expr_attr_names: BTreeMap::new(),
+                        },
+                        Some(&TableBranchContext {
+                            branch_name: Some(member.branch_id.to_string()),
+                            as_of_ms: None,
+                        }),
+                    )
+                    .unwrap()
+                    .item
+                    .unwrap();
+                assert_eq!(
+                    item.get("val"),
+                    Some(&AttributeValue::S("v1-pre-anchor".into()))
+                );
+            }
+            service => panic!("unexpected member service {service:?}"),
+        }
+    }
+    assert!(
+        checked_unanchored,
+        "fixture must exercise a previously unanchored shard"
+    );
+
+    // Verify anchor keys were released cleanly upon Ready.
+    for shard in fx.router.shards().iter() {
+        assert!(
+            shard
+                .branch_store()
+                .get_snapshot_anchor(&ready.stack_id)
+                .unwrap()
+                .is_none(),
+            "anchor must be released once stack reaches Ready"
+        );
+    }
+}
+
+#[test]
+fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation() {
+    assert_lease_takeover_fences_worker(false);
+}
+
+#[test]
+fn lease_takeover_fences_a_worker_before_its_first_anchor() {
+    assert_lease_takeover_fences_worker(true);
+}
+
+fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
+    let fx = K4Fixture::open_new(1_700_000_070_000);
+    fx.create_bucket("fence-photos");
+    fx.create_kv_table("fence-orders");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Arc::new(parking_lot::Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+
+    // Pause the stale worker either before its initial anchor or after its first member.
+    let slow_svc = Arc::new(
+        StackBranchService::new(StackBranchDeps {
+            branch_router: Arc::clone(&fx.branch_router),
+            catalog: Arc::clone(&fx.catalog),
+            table_router: Arc::clone(&fx.table_router),
+            table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+            ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+        })
+        .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+        .with_fault_hook(Arc::new(move |point| {
+            let pause = if pause_before_anchor {
+                matches!(point, SagaFaultPoint::AnchorShard(_))
+            } else {
+                matches!(point, SagaFaultPoint::CreateMember(1, _))
+            };
+            if pause && let Some(tx) = entered_tx.lock().take() {
+                tx.send(()).unwrap();
+                release_rx.lock().recv().unwrap();
+            }
+            SagaFaultAction::Continue
+        })),
+    );
+
+    let ctx = alice_ctx();
+    let slow_handle = {
+        let svc = Arc::clone(&slow_svc);
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            svc.create(
+                &ctx_c,
+                CreateStackReq {
+                    name: "fenced-stack".into(),
+                    members: vec![
+                        MemberSpec::new(MemberService::S3, "fence-photos"),
+                        MemberSpec::new(MemberService::Table, "fence-orders"),
+                    ],
+                    as_of: AsOfPoint::Latest,
+                },
+            )
+        })
+    };
+
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .unwrap();
+
+    // Advance clock past lease expiry and let the healthy worker take over and finish!
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
+    let winner = fx.stack.get(&ctx, "fenced-stack").unwrap();
+    assert_eq!(winner.state, StackState::Ready);
+    assert_eq!(winner.members.len(), 2);
+
+    // Release slow worker -> it MUST be fenced (`StackBusy`), leaving the Ready stack intact.
+    release_tx.send(()).unwrap();
+    let stale_res = slow_handle.join().unwrap();
+    assert!(
+        matches!(stale_res, Err(StackBranchError::StackBusy { .. })),
+        "stale worker after lease takeover must be fenced with StackBusy, got {stale_res:?}"
+    );
+    let after = fx.stack.get(&ctx, "fenced-stack").unwrap();
+    assert_eq!(after.stack_id, winner.stack_id);
+    assert_eq!(after.state, StackState::Ready);
+    assert_eq!(fx.branch_router.list_branches(None).unwrap().len(), 2);
+
+    for shard in fx.router.shards().iter() {
+        assert!(
+            shard
+                .branch_store()
+                .get_snapshot_anchor(&winner.stack_id)
+                .unwrap()
+                .is_none()
+        );
+        let expected_pins = winner
+            .members
+            .iter()
+            .filter(|member| member.shard_id == shard.shard_id)
+            .count();
+        assert_eq!(
+            pool::branch::active_pin_count(&shard.snapshot().unwrap()).unwrap(),
+            expected_pins as u64
+        );
+    }
+
+    // Part B: delete + recreate same name -> new `stack_id`, fresh `row_etag = 1`;
+    // stale registry CAS with the OLD `stack_id` and `etag = 1` MUST be rejected!
+    let old_stack_id = after.stack_id.clone();
+    fx.stack.delete(&ctx, "fenced-stack").unwrap();
+    let recreated = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "fenced-stack".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "fence-photos")],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap();
+    assert_ne!(recreated.stack_id, old_stack_id);
+
+    let reg = super::registry::StackRegistry::new(
+        Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+        Arc::clone(&fx.table_router) as Arc<dyn contracts::table::PartitionDirectoryPort>,
+    );
+    let current_row = reg.get(&ctx.account, "fenced-stack").unwrap().unwrap();
+    let mut forged_old = current_row.clone();
+    forged_old.stack.stack_id = old_stack_id;
+    assert!(
+        matches!(
+            reg.cas_update(&forged_old, current_row.row_etag),
+            Err(StackBranchError::StackBusy { .. })
+        ),
+        "CAS update with stale stack_id incarnation must fail closed"
+    );
+    assert!(
+        matches!(
+            reg.cas_delete(
+                &ctx.account,
+                "fenced-stack",
+                &forged_old.stack.stack_id,
+                current_row.row_etag,
+            ),
+            Err(StackBranchError::StackBusy { .. })
+        ),
+        "CAS delete with stale stack_id incarnation must fail closed"
+    );
+    assert_eq!(
+        fx.stack.get(&ctx, "fenced-stack").unwrap().stack_id,
+        recreated.stack_id
+    );
+}
+
+#[test]
+fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after_restart() {
+    let mut fx = K4Fixture::open_new(1_700_000_080_000);
+    fx.create_bucket("comp-photos");
+    fx.create_kv_table("comp-orders");
+    fx.create_vector_table("comp-vecs");
+
+    // Step 2 fails AND compensation delete of step 0 transiently fails!
+    let fault_svc = StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&fx.branch_router),
+        catalog: Arc::clone(&fx.catalog),
+        table_router: Arc::clone(&fx.table_router),
+        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+    })
+    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+    .with_fault_hook(Arc::new(|point| match point {
+        SagaFaultPoint::CreateMember(2, _) => SagaFaultAction::Fail("step-2 write error".into()),
+        SagaFaultPoint::CompensateDelete(0, _) => {
+            SagaFaultAction::Fail("transient cleanup I/O error".into())
+        }
+        _ => SagaFaultAction::Continue,
+    }));
+
+    let ctx = alice_ctx();
+    let err = fault_svc
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "comp-retry".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "comp-photos"),
+                    MemberSpec::new(MemberService::Table, "comp-orders"),
+                    MemberSpec::new(MemberService::Vector, "comp-vecs"),
+                ],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StackBranchError::Internal(_)));
+    drop(fault_svc);
+
+    // Stack MUST be durably persisted in `Compensating` (NOT `Failed` with residual branches!).
+    let mid = fx.stack.get(&ctx, "comp-retry").unwrap();
+    assert_eq!(mid.state, StackState::Compensating);
+    assert!(
+        !fx.branch_router.list_branches(None).unwrap().is_empty(),
+        "step 0 member branch still awaits retryable compensation"
+    );
+
+    // Simulate process restart, advance lease, and run `reconcile_once()`.
+    fx.reopen_clean();
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
+    let report = fx.stack.reconcile_once().unwrap();
+    assert_eq!(
+        report,
+        ReconcileReport {
+            resumed_creating: 0,
+            resumed_compensating: 1,
+            resumed_deleting: 0,
+            errors: 0,
+        }
+    );
+
+    // Now compensation completed cleanly: stack is Failed with ZERO residual member branches & anchors.
+    let done = fx.stack.get(&ctx, "comp-retry").unwrap();
+    assert_eq!(done.state, StackState::Failed);
+    assert!(
+        done.error
+            .as_deref()
+            .is_some_and(|e| e.contains("step-2 write error")),
+        "original failure reason must be preserved across compensation retries: {:?}",
+        done.error
+    );
+    assert!(
+        fx.branch_router.list_branches(None).unwrap().is_empty(),
+        "zero residual member branches after compensation completes"
+    );
+    for shard in fx.router.shards().iter() {
+        assert!(
+            shard
+                .branch_store()
+                .get_snapshot_anchor(&done.stack_id)
+                .unwrap()
+                .is_none(),
+            "zero residual shard anchors after compensation completes"
+        );
+    }
+}
+
+#[test]
+fn finding8_member_identity_persisted_and_verified_across_recovery() {
+    let mut fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("id-photos");
+    let orig_tid = fx.create_kv_table("id-orders");
+
+    // Crash after step 0 (bucket created), before step 1 (`id-orders` table).
+    let crashing_svc = StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&fx.branch_router),
+        catalog: Arc::clone(&fx.catalog),
+        table_router: Arc::clone(&fx.table_router),
+        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
+        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
+    })
+    .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
+    .with_fault_hook(Arc::new(|point| match point {
+        SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
+        _ => SagaFaultAction::Continue,
+    }));
+
+    let ctx = alice_ctx();
+    let _ = crashing_svc
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "id-check".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "id-photos"),
+                    MemberSpec::new(MemberService::Table, "id-orders"),
+                ],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .unwrap_err();
+    drop(crashing_svc);
+
+    // Verify stable `(shard_id, resource_id)` was persisted in registry before crash.
+    let mid = fx.stack.get(&ctx, "id-check").unwrap();
+    assert_eq!(mid.state, StackState::Creating);
+    let tbl_member = mid
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::Table)
+        .unwrap();
+    assert_eq!(tbl_member.resource_id, format!("table:{}", orig_tid.0));
+
+    // Drop & recreate `id-orders` so the name now resolves to a DIFFERENT `TableId` incarnation!
+    fx.table_router.delete_table(orig_tid).unwrap();
+    let new_tid = fx.create_kv_table("id-orders");
+    assert_ne!(new_tid, orig_tid);
+
+    // Reopen, expire lease, and run `reconcile_once()` -> MUST detect identity drift and compensate!
+    fx.reopen_clean();
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
+    let _ = fx.stack.reconcile_once().unwrap();
+    let after = fx.stack.get(&ctx, "id-check").unwrap();
+    assert_eq!(
+        after.state,
+        StackState::Failed,
+        "resumed saga must fail closed & compensate when member identity changes"
+    );
+    assert!(
+        after
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("identity changed")),
+        "expected identity mismatch error, got {:?}",
+        after.error
+    );
+    assert!(
+        fx.branch_router.list_branches(None).unwrap().is_empty(),
+        "compensation after identity mismatch must leave 0 member branches"
+    );
+}

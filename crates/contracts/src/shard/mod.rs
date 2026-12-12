@@ -100,17 +100,27 @@ pub fn open_local(
         Some(result) => result?,
         None => {
             let object = objects.head_object(request.dataset, request.key)?;
-            let frames = objects.verified_frames(&object).is_some();
-            let body = Box::new(RangeFallbackBody {
-                objects: objects.clone(),
-                object: object.clone(),
-                frames,
-            });
-            ReadReply { object, body }
+            range_reply(objects, object)
         }
     };
     validate_reply(reply, request)
 }
+/// Build a read reply for an already resolved immutable object reference.
+/// The owning object service resolves the receipt through its approval journal
+/// or durable Blob state without looking up the current namespace version.
+pub fn range_reply(
+    objects: &std::sync::Arc<dyn crate::ObjectService>,
+    object: ObjectInfo,
+) -> ReadReply {
+    let frames = objects.verified_frames(&object).is_some();
+    let body = Box::new(RangeFallbackBody {
+        objects: objects.clone(),
+        object: object.clone(),
+        frames,
+    });
+    ReadReply { object, body }
+}
+
 fn validate_reply(reply: ReadReply, request: ReadRequest<'_>) -> Result<ReadReply> {
     if reply.object.dataset_id != request.dataset || reply.object.key != request.key {
         return Err(model::Error::Corruption(

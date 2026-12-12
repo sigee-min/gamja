@@ -96,9 +96,6 @@ impl UserOpsService {
             branch_name: Some(branch_name),
             as_of_ms: None,
         })?;
-        self.catalogs
-            .owners
-            .save_branch_owner(&cloned.branch_id, &auth.principal)?;
         Ok(VolumeSnapshot {
             snap_id: cloned.branch_id,
             volume_id: vol.info.volume_id,
@@ -431,6 +428,7 @@ mod tests {
                 created_at_ms: 1_700_000_000_000,
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
+                owner: None,
             });
             Ok(BlockBranchCloneResp {
                 branch_id: bid,
@@ -497,6 +495,16 @@ mod tests {
         }
         fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
             Ok(0)
+        }
+        fn adopt_legacy_owner(
+            &self,
+            _branch_id: &BranchId,
+            _owner: &contracts::branch::BranchOwner,
+        ) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn branch_frame_format(&self) -> Result<contracts::branch::BranchFrameFormat> {
+            Ok(contracts::branch::BranchFrameFormat::Gjbr02)
         }
     }
 

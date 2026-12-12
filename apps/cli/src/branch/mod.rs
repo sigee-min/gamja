@@ -106,6 +106,7 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         parent_branch,
         scope,
         as_of,
+        owner: None,
     };
     req.validate()?;
 

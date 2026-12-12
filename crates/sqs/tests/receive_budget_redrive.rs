@@ -143,7 +143,11 @@ fn start_real_sqs_rpc_harness() -> (
     let group = Group::create_image(dir.path().join("sqs.img"), 64 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
     let slab: Arc<dyn SlabPort> = Arc::new(MemSlab::default());
-    let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+    let tables = Arc::new(TableEngine::new(
+        store.clone(),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let engine = SqsEngine::open_with_clock(
         store,

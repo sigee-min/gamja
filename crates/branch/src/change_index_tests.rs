@@ -1010,10 +1010,10 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 }
 
 #[test]
-fn min_retained_history_generation_honors_pins_and_out_of_order_timestamps() {
+fn min_active_pin_generation_requires_live_pins() {
     let (_dir, store) = temp_store("retention-watermark.img", 16 << 20);
     assert_eq!(
-        min_retained_history_generation(&store.snapshot().unwrap()).unwrap(),
+        min_active_pin_generation(&store.snapshot().unwrap()).unwrap(),
         None
     );
 
@@ -1031,8 +1031,6 @@ fn min_retained_history_generation_honors_pins_and_out_of_order_timestamps() {
         .unwrap();
     let snap = store.snapshot().unwrap();
     assert_eq!(min_active_pin_generation(&snap).unwrap(), None);
-    assert_eq!(min_retained_timestamp_generation(&snap).unwrap(), Some(5));
-    assert_eq!(min_retained_history_generation(&snap).unwrap(), Some(5));
     drop(snap);
 
     // Adding a lower active pin tightens the retention watermark further to gen 3.
@@ -1051,5 +1049,4 @@ fn min_retained_history_generation_honors_pins_and_out_of_order_timestamps() {
         .unwrap();
     let snap = store.snapshot().unwrap();
     assert_eq!(min_active_pin_generation(&snap).unwrap(), Some(3));
-    assert_eq!(min_retained_history_generation(&snap).unwrap(), Some(3));
 }

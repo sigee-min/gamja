@@ -476,7 +476,11 @@ mod tests {
             .unwrap(),
         );
         let slab = Arc::new(CountingSlab::default());
-        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+        let engine = TableEngine::new(
+            Arc::clone(&store),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
 
         let schema = TableSchema {
             id: TableId(1),

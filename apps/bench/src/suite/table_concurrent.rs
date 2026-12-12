@@ -201,7 +201,11 @@ fn run_hot_get_16t(
     )
 }
 
-pub(super) fn table_concurrent_put_get(args: &Args, parent_dir: &Path) -> Result<Vec<BenchMetric>> {
+pub(super) fn table_concurrent_put_get(
+    args: &Args,
+    parent_dir: &Path,
+    branch_frame_format: contracts::branch::BranchFrameFormatSource,
+) -> Result<Vec<BenchMetric>> {
     let work_dir = parent_dir.join("table_concurrent_put_get");
     fs::create_dir(&work_dir)?;
     let _cleanup = TempDirGuard(work_dir.clone());
@@ -216,7 +220,7 @@ pub(super) fn table_concurrent_put_get(args: &Args, parent_dir: &Path) -> Result
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(store, slab));
+    let engine = Arc::new(TableEngine::new(store, slab, branch_frame_format));
 
     let tid_seq = TableId(401);
     let tid_hot = TableId(402);

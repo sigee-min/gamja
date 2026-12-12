@@ -364,7 +364,14 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec("storage:ProjectionManage", "projection", false, &[]),
     spec("storage:AutoRagList", "autorag", true, &[]),
     spec("storage:AutoRagManage", "autorag", false, &[]),
-    spec("storage:BranchManage", "branch", false, &[]),
+    // branch (stack branch control plane)
+    spec(branch::CREATE_BRANCH, "stack", false, &[]),
+    spec(branch::GET_BRANCH, "stack", true, &[]),
+    spec(branch::LIST_BRANCHES, "stack", true, &[]),
+    spec(branch::DELETE_BRANCH, "stack", false, &[]),
+    spec(branch::DIFF_BRANCH, "stack", true, &[]),
+    spec(branch::MERGE_BRANCH, "stack", false, &[]),
+    spec(branch::ROLLBACK_BRANCH, "stack", false, &[]),
     // system
     spec("system:Status", "system", true, &[]),
     spec("system:Health", "system", true, &[]),

@@ -16,8 +16,8 @@ use contracts::{
     ObjectService,
     agent::{AgentAdmin, NodeState},
     branch::{
-        BranchDiffKind, BranchId, BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq,
-        DiffBranchReq, MergeBranchReq, MergeStrategy,
+        AsOfPoint, BranchDiffKind, BranchId, BranchScope, BranchSelector, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeStrategy,
     },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::{Create, Directory, Kind as ContainerKind},
@@ -357,14 +357,20 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
     // Seed baseline object on `main`.
     objs.put_object_bytes(ds, "base.txt", b"main-v1", ObjectCondition::Missing, b"")?;
 
+    // #1481 settles approval-journal writes before pinning the snapshot. Establish a settled
+    // baseline so the exact generation assertion measures the owner shard's snapshot cut.
+    owner_shard.runtime().settle_all_pending_objects()?;
     // Create COW branch scoped to `bucket_name`; must land on `owner_shard` (NOT Shard 0!).
-    let pre_branch_gen = owner_shard.raw_store().generation()?;
+    let pre_branch_gen = owner_shard
+        .branch_store()
+        .resolve_as_of(AsOfPoint::Latest)?;
     let branch_id = BranchId::parse("feat/k4-cow-e2e")?;
     let created = match br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
         branch_id: branch_id.clone(),
         parent_branch: None,
         scope: BranchScope::Bucket(bucket_name),
         as_of: None,
+        owner: None,
     }))? {
         BranchRpcResp::CreatedBranch(b) => b,
         other => panic!("unexpected CreateBranch resp: {other:?}"),
@@ -385,6 +391,10 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
         branch_name: Some(branch_id.as_str().to_owned()),
         as_of_ms: None,
     };
+    let base = objs.head_object(ds, &sel.encode_envelope("base.txt")?)?;
+    let mut base_got = Vec::new();
+    objs.get_range(&base, 0, base.size, &mut base_got)?;
+    assert_eq!(base_got, b"main-v1");
     let br_key = sel.encode_envelope("delta.txt")?;
     objs.put_object_bytes(
         ds,

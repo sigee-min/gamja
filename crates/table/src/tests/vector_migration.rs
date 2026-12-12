@@ -59,8 +59,9 @@ impl RecordingMigration {
         replica: &Arc<Store>,
         slab: Arc<dyn SlabPort>,
         fault: Option<Fault>,
+        format: contracts::branch::BranchFrameFormatSource,
     ) -> (TableEngine, Arc<Self>) {
-        let mut engine = TableEngine::new(owner.clone(), slab);
+        let mut engine = TableEngine::new(owner.clone(), slab, format);
         let bridge = Arc::new(Self {
             probe: engine.clone(),
             inner: ReplicatedTableKvBridge::primary(owner.clone(), replica.clone()),
@@ -253,8 +254,13 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             Err(Error::Corruption(_))
         ));
 
-        let (interrupted, bridge) =
-            RecordingMigration::attach(&primary, &follower, slab, Some(*fault));
+        let (interrupted, bridge) = RecordingMigration::attach(
+            &primary,
+            &follower,
+            slab,
+            Some(*fault),
+            cluster.primary_engines[shard].branch_frame_format.clone(),
+        );
         let result = interrupted.activate_vector_directory_format();
         match fault {
             Fault::AppliedUnknown | Fault::UnappliedUnknown => {
@@ -304,7 +310,13 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             )
         };
         let slab: Arc<dyn SlabPort> = cluster.slab.clone();
-        let (engine, bridge) = RecordingMigration::attach(owner, replica, slab, None);
+        let (engine, bridge) = RecordingMigration::attach(
+            owner,
+            replica,
+            slab,
+            None,
+            cluster.primary_engines[shard].branch_frame_format.clone(),
+        );
         let refs_before = slab_live_extent_count(&cluster.slab);
         engine.activate_vector_directory_format()?;
         engine.activate_vector_directory_format()?;
@@ -333,8 +345,12 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             assert_eq!(dir.encode()?, encoded);
         }
         // Limit the recording probe to activation. Maintenance has its own lock protocol.
-        let engine =
-            TableEngine::with_bridge(owner.clone(), bridge.inner.clone(), cluster.slab.clone());
+        let engine = TableEngine::with_bridge(
+            owner.clone(),
+            bridge.inner.clone(),
+            cluster.slab.clone(),
+            engine.branch_frame_format.clone(),
+        );
         let cas = cluster.slab.cas_index();
         let hit = engine.vector_query(&query)?.hits.remove(0);
         assert_eq!((hit.key, hit.score.to_bits()), (key, distance));

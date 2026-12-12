@@ -239,7 +239,11 @@ fn open_disk_engine(dir: &tempfile::TempDir, slab: Arc<TrackingSlab>) -> TableEn
     } else {
         Arc::new(Store::new(Group::create_image(img, 32 << 20).unwrap(), limits).unwrap())
     };
-    TableEngine::new(store, slab)
+    TableEngine::new(
+        store,
+        slab,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
 }
 
 fn seed_legacy_sqs_tables(engine: &TableEngine) -> (TableId, TableId) {
@@ -1396,7 +1400,11 @@ fn sqs_tables_migration_fails_closed_without_decrement_on_unsupported_slab_adapt
         )
         .unwrap(),
     );
-    let engine = TableEngine::new(store, adapter.clone());
+    let engine = TableEngine::new(
+        store,
+        adapter.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let (queues_id, _move_id) = seed_legacy_sqs_tables(&engine);
     let _shared_ptr = TrackingSlab::pin_row_extent(
         &engine,

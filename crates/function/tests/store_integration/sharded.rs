@@ -69,6 +69,7 @@ pub(super) struct ShardedTables {
 
 impl ShardedTables {
     pub(super) fn open(dir: &Path) -> Arc<Self> {
+        let branch_frame_format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
         let shards = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -79,6 +80,7 @@ impl ShardedTables {
             TableEngine::new(
                 Arc::new(Store::new(group, Limits::default()).unwrap()),
                 Arc::new(InlineOnly),
+                branch_frame_format.clone(),
             )
         });
         let tables = Arc::new(Self {

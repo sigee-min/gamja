@@ -172,7 +172,11 @@ fn open_harness(
             .unwrap(),
         )
     };
-    let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+    let table = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
     let engine = SqsEngine::open(
@@ -1038,7 +1042,11 @@ async fn check_legacy_sqs_upgrade(composite: bool) {
             )
             .unwrap(),
         );
-        let table = TableEngine::new(Arc::clone(&store), slab.clone());
+        let table = TableEngine::new(
+            Arc::clone(&store),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
 
         let mut legacy_queues = EnsurePlatformTableSpec {
             name: contracts::table::platform_specs::SQS_QUEUES_TABLE.to_owned(),
@@ -1410,7 +1418,11 @@ async fn check_legacy_sqs_upgrade(composite: bool) {
 
         engine.shutdown().await;
         drop(engine);
-        let table = TableEngine::new(store, slab.clone());
+        let table = TableEngine::new(
+            store,
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let src = read_queue_catalog_row(&table, "orders-src");
         let dlq = read_queue_catalog_row(&table, "orders-dlq");
         assert_eq!(
@@ -1476,7 +1488,11 @@ fn open_shared_engines(
         )
         .unwrap(),
     );
-    let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+    let table = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table.clone();
     let engines = (0..count)
@@ -2119,7 +2135,11 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
         writable: Arc::clone(&writable),
         commit_order_lock: Mutex::new(()),
     });
-    let table = Arc::new(TableEngine::new(Arc::clone(&primary), slab.clone()));
+    let table = Arc::new(TableEngine::new(
+        Arc::clone(&primary),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
 
@@ -2241,7 +2261,11 @@ async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
         let group = Group::create_image(dir.path().join("sqs-det.img"), 16 << 20).unwrap();
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
         let slab = TestSlab::new();
-        let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+        let table = Arc::new(TableEngine::new(
+            Arc::clone(&store),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
         let table_port: Arc<dyn TablePort> = table;
         let clock: Arc<dyn model::time::Clock> = Arc::new(FixedClock(FIXED_MS));

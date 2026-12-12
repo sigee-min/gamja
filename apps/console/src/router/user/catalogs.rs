@@ -82,12 +82,12 @@ impl UserRouterState {
             (true, false, "/console/api/user/branches/resolve-as-of") => {
                 let params = parse_query(query);
                 let pt = parse_as_of_from_query(&params)?;
-                let generation = self.user_ops.catalogs.branches.resolve_as_of(pt)?;
+                let generation = self.user_ops.user_resolve_as_of(auth, pt).await?;
                 Ok(serde_json::json!({ "generation": generation }))
             }
             (false, true, "/console/api/user/branches/resolve-as-of") => {
                 let pt = parse_as_of_from_body(body_bytes)?;
-                let generation = self.user_ops.catalogs.branches.resolve_as_of(pt)?;
+                let generation = self.user_ops.user_resolve_as_of(auth, pt).await?;
                 Ok(serde_json::json!({ "generation": generation }))
             }
             _ => Err(Error::NotFound.into()),

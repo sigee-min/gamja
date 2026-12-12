@@ -219,9 +219,8 @@ pub fn prune_unpinned_history_with(
     prune_history_loop(store, owner, batch_limit, min_active_pin_generation, commit)
 }
 
-/// Prune `owner`-owned history entries not retained by either active branch pins
-/// (`\x82branch_pin/`) or retained timestamps (`\x82branch_ts/`), removing `_hist` and `hist_gen/`
-/// atomically together via `commit`.
+/// Prune `owner`-owned history entries not retained by live pins or recorded timestamps,
+/// removing pre-image and index pairs atomically.
 pub fn prune_unretained_history_with(
     store: &Store,
     owner: PruneOwner,
@@ -265,7 +264,7 @@ pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize>
     })
 }
 
-/// Prune all `owner`-owned history entries not retained by active pins or timestamps directly on a
+/// Prune all `owner`-owned history entries not retained by live pins or timestamps directly on a
 /// local `Store`.
 pub fn prune_unretained_history(store: &Store, owner: PruneOwner) -> Result<usize> {
     prune_unretained_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {

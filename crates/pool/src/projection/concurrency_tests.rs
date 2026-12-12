@@ -50,13 +50,20 @@ fn alice() -> ProjectionActor<'static> {
 }
 
 fn mount_incarnation(pool: &Pool, pid: &ProjectionId) -> Result<u128> {
-    let (_, mounted, _) = pool.projection_store().read_projection(pid)?;
+    let (_, mounted, _) = pool
+        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        .read_projection(pid)?;
     Ok(mounted.incarnation)
 }
 
 fn next_inode_counter(pool: &Pool, branch: &BranchId, pid: &ProjectionId) -> Result<u64> {
     let inc = mount_incarnation(pool, pid)?;
-    let view = BranchOverlayView::open(pool.raw_store(), branch, None)?;
+    let view = BranchOverlayView::open(
+        pool.raw_store(),
+        branch,
+        None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let raw = view
         .get(&keys::proj_next_inode_key(pid, inc))?
         .ok_or(Error::NotFound)?;
@@ -78,7 +85,10 @@ fn independent_handles_create_unique_ids_and_keep_disjoint_writes_across_reopen(
     let total = THREADS * CREATES_PER_THREAD;
     let (file_inode, created) = {
         let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
-        let handles: [ProjectionStore; 2] = [pool.projection_store(), pool.projection_store()];
+        let handles: [ProjectionStore; 2] = [
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()),
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()),
+        ];
         handles[0].create_projection(&mount("race-proj", &branch))?;
         let file = handles[1].create_overlay_file(&pid, 1, "shared.bin", 0o644, "alice", &[])?;
         let counter_before = next_inode_counter(&pool, &branch, &pid)?;
@@ -129,7 +139,7 @@ fn independent_handles_create_unique_ids_and_keep_disjoint_writes_across_reopen(
     };
 
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let proj = pool.projection_store();
+    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
     for t in 0..THREADS {
         for i in 0..CREATES_PER_THREAD {
             let node = proj.lookup(&pid, 1, &format!("f-{t}-{i}"), "alice", &[])?;
@@ -162,11 +172,16 @@ fn create_waits_for_branch_mutation_section_and_never_reuses_reserved_id() -> Re
     let pool = Pool::create_image(dir.path().join("order.img"), 64 << 20, Limits::default())?;
     let branch = BranchId::parse("order-cow")?;
     let pid = ProjectionId::parse("order-proj")?;
-    pool.projection_store()
+    pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
         .create_projection(&mount("order-proj", &branch))?;
-    let contender = pool.projection_store();
+    let contender = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
 
-    let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+    let view = BranchOverlayView::open(
+        pool.raw_store(),
+        &branch,
+        None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let inc = mount_incarnation(&pool, &pid)?;
     let nkey = keys::proj_next_inode_key(&pid, inc);
     let reserved = next_inode_counter(&pool, &branch, &pid)?;
@@ -192,7 +207,7 @@ fn create_waits_for_branch_mutation_section_and_never_reuses_reserved_id() -> Re
 
     // Failure path: a same-name create through another handle observes the published dentry.
     let duplicate = pool
-        .projection_store()
+        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
         .create_overlay_file(&pid, 1, "late.txt", 0o644, "alice", &[])
         .expect_err("duplicate create must fail");
     assert_eq!(FilesError::from(duplicate), FilesError::Exists);
@@ -208,10 +223,12 @@ fn racing_same_name_creates_through_independent_handles_admit_exactly_one() -> R
     let pool = Pool::create_image(dir.path().join("dup.img"), 64 << 20, Limits::default())?;
     let branch = BranchId::parse("dup-cow")?;
     let pid = ProjectionId::parse("dup-proj")?;
-    pool.projection_store()
+    pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
         .create_projection(&mount("dup-proj", &branch))?;
     let before = next_inode_counter(&pool, &branch, &pid)?;
-    let handles: Vec<ProjectionStore> = (0..THREADS).map(|_| pool.projection_store()).collect();
+    let handles: Vec<ProjectionStore> = (0..THREADS)
+        .map(|_| pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()))
+        .collect();
     let barrier = Arc::new(Barrier::new(THREADS));
     let outcomes = thread::scope(|scope| {
         let workers: Vec<_> = handles

@@ -329,7 +329,11 @@ mod tests {
     fn test_engine_from_group(group: Group) -> (Arc<SqsEngine>, SqsRouteHandler) {
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
         let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
-        let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+        let tables = Arc::new(TableEngine::new(
+            store.clone(),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         let engine = SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default());
         let handler = SqsRouteHandler {
             engine: Arc::clone(&engine),

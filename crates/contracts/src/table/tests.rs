@@ -1157,6 +1157,8 @@ fn platform_service_wire_tags_are_unique_and_stable() {
     assert_eq!(PlatformService::Console.to_tag(), 14);
     assert_eq!(PlatformService::Function.to_tag(), 15);
     assert_eq!(PlatformService::Kvstore.to_tag(), 16);
+    assert_eq!(PlatformService::Table.to_tag(), 17);
+    assert_eq!(PlatformService::Branch.to_tag(), 18);
     for &service in PlatformService::ALL {
         assert_eq!(
             PlatformService::from_tag(service.to_tag()).unwrap(),
@@ -1190,6 +1192,21 @@ fn kvstore_platform_table_specs_validate_cleanly() {
         assert_eq!(sk.kind, AttributeType::String);
         spec.validate().expect("kvstore spec must validate");
     }
+}
+
+#[test]
+fn branch_platform_table_specs_validate_cleanly() {
+    let specs = crate::table::platform_specs::branch_platform_table_specs();
+    assert_eq!(specs.len(), 1);
+    let spec = &specs[0];
+    assert_eq!(spec.name, "_gamja.branch.stacks");
+    assert_eq!(spec.service, PlatformService::Branch);
+    assert_eq!(spec.key_schema.partition_key.name, "pk");
+    assert!(spec.key_schema.sort_key.is_none());
+    assert_eq!(spec.gsis.len(), 2);
+    assert_eq!(spec.gsis[0].name, "by_account");
+    assert_eq!(spec.gsis[1].name, "by_state");
+    spec.validate().expect("branch stacks spec must validate");
 }
 
 #[test]

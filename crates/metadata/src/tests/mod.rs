@@ -1,3 +1,4 @@
+mod cow_history;
 mod native_publication;
 mod publication_rejection;
 

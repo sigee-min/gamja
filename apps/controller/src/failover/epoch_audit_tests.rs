@@ -1,4 +1,4 @@
-use super::reconcile_once;
+use super::reconcile_once_at;
 use crate::{
     audit::AuditInput,
     config::{ControllerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES},
@@ -127,7 +127,7 @@ fn epoch_failover_audit_reports_zero_changed_groups() {
     register_group(&consensus, 1, &[1, 2, 3], 1);
     register_group(&consensus, 2, &[4, 5, 6], 4);
 
-    reconcile_once(&consensus).unwrap();
+    reconcile_once_at(&consensus, fresh_ms).unwrap();
 
     let (entries, _, _, _) = store.list_audit(0, 16).unwrap();
     let entry = entries
@@ -170,7 +170,7 @@ fn epoch_failover_audit_reports_one_changed_group_and_excludes_unchanged() {
     register_group(&consensus, 1, &[1, 2, 3], 1);
     register_group(&consensus, 2, &[4, 5, 6], 4);
 
-    reconcile_once(&consensus).unwrap();
+    reconcile_once_at(&consensus, fresh_ms).unwrap();
 
     let (entries, _, _, _) = store.list_audit(0, 16).unwrap();
     let entry = entries
@@ -235,7 +235,7 @@ fn epoch_failover_audit_reports_several_changed_groups_and_excludes_unchanged() 
     register_agent(&consensus, 10, ReplicaRole::Standalone, 1);
     register_group(&consensus, 4, &[10], 10);
 
-    reconcile_once(&consensus).unwrap();
+    reconcile_once_at(&consensus, fresh_ms).unwrap();
 
     let (entries, _, _, _) = store.list_audit(0, 16).unwrap();
     let entry = entries
