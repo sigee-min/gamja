@@ -8,10 +8,11 @@ pub(super) fn route_data_by_host(
     cfg: &RouterConfig,
     host: Option<&str>,
     req: &RequestMeta<'_>,
+    signals: &RoutingSignals<'_>,
 ) -> Option<RouteTarget> {
     let h = host?;
     if host_matches(Some(h), cfg.console_host.as_deref()) {
-        if req.path == "/" && is_unsigned(req) {
+        if req.path == "/" && signals.unsigned {
             return Some(RouteTarget::Redirect {
                 status: 302,
                 location: "/console/",
@@ -57,10 +58,7 @@ pub(super) fn route_data_by_host(
         && is_access_denial_path(req.path)
         && req.authorization.is_none()
         && req.amz_target.and_then(route_amz_target).is_none()
-        && !req.query.is_some_and(|query| {
-            model::encoding::parse_urlencoded_pairs(query.as_bytes())
-                .any(|(name, _)| matches!(name.as_str(), "X-Amz-Signature" | "X-Amz-Credential"))
-        })
+        && !signals.presign_marker
     {
         return Some(RouteTarget::Proxy(UpstreamService::ConsoleUser));
     }
@@ -293,8 +291,51 @@ pub(super) fn is_console_static_asset(path: &str) -> bool {
     path.starts_with("/assets/") || path == "/favicon.ico" || path == "/favicon.svg"
 }
 
-pub(super) fn is_unsigned(req: &RequestMeta<'_>) -> bool {
-    req.authorization.is_none() && extract_presign_service(req.query).is_none()
+#[cfg(test)]
+thread_local! { pub(super) static DECODED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+pub(super) struct RoutingSignals<'a> {
+    pub service: Option<Cow<'a, str>>,
+    pub unsigned: bool,
+    presign_marker: bool,
+}
+
+impl<'a> RoutingSignals<'a> {
+    pub(super) fn new(authorization: Option<&'a str>, query: Option<&str>) -> Self {
+        // A valid header also rules out unsigned and cookie-only denial routing.
+        if let Some(service) = authorization.and_then(extract_auth_header_sigv4_service) {
+            return Self {
+                service: Some(Cow::Borrowed(service)),
+                unsigned: false,
+                presign_marker: false,
+            };
+        }
+        let mut algorithm = false;
+        let mut credential = None;
+        let mut signature = false;
+        if let Some(query) = query {
+            for (key, value) in model::encoding::parse_urlencoded_pairs(query.as_bytes()) {
+                #[cfg(test)]
+                DECODED_PAIRS.set(DECODED_PAIRS.get() + 1);
+                match key.as_str() {
+                    "X-Amz-Algorithm" if value == "AWS4-HMAC-SHA256" => algorithm = true,
+                    "X-Amz-Credential" => credential = Some(value),
+                    "X-Amz-Signature" => signature = true,
+                    _ => {}
+                }
+            }
+        }
+        let service = credential
+            .as_deref()
+            .filter(|_| algorithm)
+            .and_then(parse_credential_service)
+            .map(|s| Cow::Owned(s.to_owned()));
+        Self {
+            unsigned: authorization.is_none() && service.is_none(),
+            service,
+            presign_marker: signature || credential.is_some(),
+        }
+    }
 }
 
 /// Extract AWS SigV4 service scope from either `Authorization: AWS4-HMAC-SHA256 ...`
@@ -306,12 +347,7 @@ pub fn extract_sigv4_service<'a>(
     authorization: Option<&'a str>,
     query: Option<&'a str>,
 ) -> Option<Cow<'a, str>> {
-    if let Some(auth) = authorization
-        && let Some(svc) = extract_auth_header_sigv4_service(auth)
-    {
-        return Some(Cow::Borrowed(svc));
-    }
-    extract_presign_service(query).map(Cow::Owned)
+    RoutingSignals::new(authorization, query).service
 }
 
 fn extract_auth_header_sigv4_service(auth: &str) -> Option<&str> {
@@ -323,24 +359,6 @@ fn extract_auth_header_sigv4_service(auth: &str) -> Option<&str> {
     let rest = &trimmed[cred_idx + "Credential=".len()..];
     let cred = rest.split([',', ' ']).next()?;
     parse_credential_service(cred)
-}
-
-fn extract_presign_service(query: Option<&str>) -> Option<String> {
-    let q = query?;
-    let mut has_algo = false;
-    let mut cred_val: Option<String> = None;
-    for (k, v) in model::encoding::parse_urlencoded_pairs(q.as_bytes()) {
-        if k == "X-Amz-Algorithm" && v == "AWS4-HMAC-SHA256" {
-            has_algo = true;
-        } else if k == "X-Amz-Credential" {
-            cred_val = Some(v);
-        }
-    }
-    if !has_algo {
-        return None;
-    }
-    let cred = cred_val?;
-    parse_credential_service(&cred).map(str::to_string)
 }
 
 /// Parse decoded `<access_key>/<date>/<region>/<service>/aws4_request`.

@@ -23,7 +23,21 @@ use super::common::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
     install_rustls_ring_provider();
+    exercise_console(
+        EdgeRole::Control,
+        "/console/api/events/stream",
+        "/console/api/snapshot",
+    )
+    .await;
+    exercise_console(
+        EdgeRole::Data,
+        "/console/api/user/events/stream",
+        "/console/api/user/profile",
+    )
+    .await;
+}
 
+async fn exercise_console(role: EdgeRole, events: &'static str, api: &'static str) {
     let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(4);
     let chunk_rx = Arc::new(tokio::sync::Mutex::new(Some(chunk_rx)));
     let upstream_listener = TcpListener::bind("127.0.0.1:0")
@@ -44,7 +58,7 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let chunk_rx = Arc::clone(&chunk_rx);
                             async move {
-                                if req.uri().path() == "/console/api/events/stream" {
+                                if req.uri().path() == events {
                                     let mut rx = chunk_rx
                                         .lock()
                                         .await
@@ -63,6 +77,10 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
                                         .expect("sse resp");
                                     Ok::<_, Infallible>(resp)
                                 } else {
+                                    assert_eq!(req.uri().path(), api);
+                                    if req.uri().query() == Some("slow") {
+                                        tokio::time::sleep(Duration::from_secs(4)).await;
+                                    }
                                     let resp = Response::builder()
                                         .status(StatusCode::OK)
                                         .body(
@@ -85,19 +103,20 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
     });
 
     let edge_addr = free_loopback_addr();
-    let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
+    let mut cfg = EdgeConfig::for_role(role);
+    cfg.limits.api_timeout_secs = 1;
     cfg.bind = edge_addr;
     cfg.metrics_bind = None;
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = false;
     cfg.upstreams = loopback_upstreams(upstream_addr);
-    let metrics = EdgeMetrics::new(true, 0);
+    let metrics = EdgeMetrics::new(true, None);
     let edge = RunningEdge::start(cfg, None, metrics).await;
 
     // 1. Both HTTP/1.1 and HTTP/2 (h2c) work on the plaintext listener.
     let h1_req = Request::builder()
         .method(Method::GET)
-        .uri("/console/api/snapshot")
+        .uri(api)
         .header(header::HOST, "edge.gamja.local")
         .body(Empty::<Bytes>::new())
         .expect("h1 req");
@@ -110,7 +129,7 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
 
     let h2_req = Request::builder()
         .method(Method::GET)
-        .uri("http://edge.gamja.local/console/api/snapshot")
+        .uri(format!("http://edge.gamja.local{api}"))
         .body(Empty::<Bytes>::new())
         .expect("h2 req");
     let h2_resp = send_h2c_request(edge.addr, h2_req).await;
@@ -123,7 +142,7 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
     // 2. SSE keepalive + event frames flush immediately before EOF over HTTP/2 (h2c).
     let sse_req = Request::builder()
         .method(Method::GET)
-        .uri("http://edge.gamja.local/console/api/events/stream")
+        .uri(format!("http://edge.gamja.local{events}"))
         .body(Empty::<Bytes>::new())
         .expect("sse req");
     let sse_resp = send_h2c_request(edge.addr, sse_req).await;
@@ -146,6 +165,19 @@ async fn downstream_h1_and_h2c_with_sse_flush_before_eof() {
         .into_data()
         .expect("data frame");
     assert_eq!(frame1, Bytes::from_static(b": keepalive\n\n"));
+
+    // Leave the stream idle past the API deadline while an ordinary peer times out.
+    let slow = Request::get(format!("http://edge.gamja.local{api}?slow"))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let (response, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), send_h2c_request(edge.addr, slow)),
+        tokio::time::sleep(Duration::from_millis(1600))
+    );
+    assert_eq!(
+        response.expect("ordinary API deadline").status(),
+        StatusCode::BAD_GATEWAY
+    );
 
     chunk_tx
         .send(Bytes::from_static(b"data: event-1\n\n"))
