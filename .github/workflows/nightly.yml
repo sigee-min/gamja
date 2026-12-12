@@ -47,7 +47,7 @@ jobs:
       - name: Install lld and Bubblewrap
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-function-sandbox.sh lld
+          bash tools/ci/setup-function-sandbox.sh lld
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
@@ -77,11 +77,11 @@ jobs:
 
       - name: Run heavy soak & throughput stress suite
         run: |
-          python3 scripts/ci/tiers.py discover
+          python3 tools/ci/tiers.py discover
           rm -rf "$RUNNER_TEMP/gamja-heavy" && mkdir -p "$RUNNER_TEMP/gamja-heavy"
           GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy" \
             cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only
-          python3 scripts/ci/tiers.py executed
+          python3 tools/ci/tiers.py executed
           rm -rf "$RUNNER_TEMP/gamja-heavy"
 
       - name: Run real-disk durability soak suite

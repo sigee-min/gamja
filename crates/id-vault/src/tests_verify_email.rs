@@ -191,7 +191,7 @@ fn extract_otp(mail_body: &str) -> String {
         .to_owned()
 }
 
-/// Parse `(path, pathType)` pairs from the `idVaultHost` rule in `deploy/helm/templates/ingress.yaml`.
+/// Parse `(path, pathType)` pairs from the `idVaultHost` rule in `tools/deploy/helm/templates/ingress.yaml`.
 fn parse_helm_id_vault_ingress_paths(yaml: &str) -> Vec<(String, String)> {
     let section = yaml
         .split("idVaultHost")
@@ -520,7 +520,7 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
         .and_then(Path::parent)
         .expect("workspace root");
     let ingress_yaml = model::fs::read_text(
-        &repo_root.join("deploy/helm/templates/ingress.yaml"),
+        &repo_root.join("tools/deploy/helm/templates/ingress.yaml"),
         256 * 1024,
     )?;
     let ingress_rules = parse_helm_id_vault_ingress_paths(&ingress_yaml);

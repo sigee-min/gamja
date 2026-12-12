@@ -11,7 +11,7 @@ const INSTALL_TARGETS: Record<
   docker: {
     label: "Docker Compose",
     title: "Docker Compose (2-Zone MSA)",
-    code: `cd deploy/docker
+    code: `cd tools/deploy/docker
 cp .env.example .env
 install -d -m 0700 secrets
 openssl rand -base64 32 > secrets/admin-password
@@ -39,21 +39,21 @@ docker compose --env-file .env exec gamja-agent /usr/local/bin/gamja-agent probe
     label: "Kubernetes Helm",
     title: "Kubernetes Helm (Control + Storage Charts)",
     code: `# 1. Install 3-node quorum controller (:7443 internal mTLS)
-helm upgrade --install gamja-ctrl ./deploy/controller \\
+helm upgrade --install gamja-ctrl ./tools/deploy/controller \\
   --namespace gamja-control --create-namespace \\
   --set replicas=3 \\
   --set 'networkPolicy.ingressClients[0].namespace=storage' \\
   --set 'networkPolicy.ingressClients[0].podLabels.app\\.kubernetes\\.io/part-of=gamja'
 
 # 2. Run explicit one-off PVC initialization job (never auto-formats)
-helm upgrade --install gamja ./deploy/helm -n storage --create-namespace \\
-  -f deploy/helm/profiles/filesystem.yaml -f site.yaml \\
+helm upgrade --install gamja ./tools/deploy/helm -n storage --create-namespace \\
+  -f tools/deploy/helm/profiles/filesystem.yaml -f site.yaml \\
   --set daemon.enabled=false --set formatJob.enabled=true \\
   --set formatJob.acknowledgeDataDestruction=true --set formatJob.operationId=init01
 
 # 3. Start storage agents, Console (:8080), and enabled gateways
-helm upgrade gamja ./deploy/helm -n storage --reset-values \\
-  -f deploy/helm/profiles/filesystem.yaml -f site.yaml`,
+helm upgrade gamja ./tools/deploy/helm -n storage --reset-values \\
+  -f tools/deploy/helm/profiles/filesystem.yaml -f site.yaml`,
   },
   linux: {
     label: "Linux Binary",
@@ -85,8 +85,8 @@ docker compose --env-file .env exec gamja-controller \\
 docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml up -d
 
 # Or on Kubernetes Helm:
-helm upgrade gamja ./deploy/helm -n storage \\
-  -f deploy/helm/profiles/filesystem.yaml -f site.yaml \\
+helm upgrade gamja ./tools/deploy/helm -n storage \\
+  -f tools/deploy/helm/profiles/filesystem.yaml -f site.yaml \\
   --set autopilot.enabled=true`,
   },
 };

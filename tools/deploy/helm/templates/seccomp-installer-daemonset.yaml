@@ -1,0 +1,67 @@
+{{- if eq .Values.seccomp.ioUring.provisioner "daemonset" }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $cfg := .Values.seccomp.ioUring }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ printf "%s-seccomp" $fullname }}
+  labels:
+    {{- include "gamja.componentLabels" (list . "seccomp-installer") | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "seccomp-installer") | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        {{- include "gamja.componentLabels" (list . "seccomp-installer") | nindent 8 }}
+      annotations:
+        checksum/seccomp: {{ include (print $.Template.BasePath "/seccomp-profile-configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      # Root without capabilities or privilege: it only writes one root-owned file under
+      # <kubeletRootDir>/seccomp/gamja so kubelet can load the io_uring Localhost profile.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        runAsNonRoot: false
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cfg.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cfg.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: install
+          image: {{ include "gamja.imageRef" (list $ .Values.images.cli) | quote }}
+          imagePullPolicy: {{ .Values.images.cli.pullPolicy }}
+          # tools/deploy/seccomp/install-io_uring-profile.sh, shared by both charts.
+          command: [/bin/sh, /profile/install-io_uring-profile.sh]
+          securityContext:
+            {{- include "gamja.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml $cfg.resources | nindent 12 }}
+          volumeMounts:
+            - {name: profile, mountPath: /profile, readOnly: true}
+            - {name: host-seccomp, mountPath: /host-seccomp}
+      volumes:
+        - name: profile
+          configMap:
+            name: {{ printf "%s-seccomp" $fullname }}
+        - name: host-seccomp
+          hostPath:
+            path: {{ printf "%s/seccomp/gamja" (trimSuffix "/" $cfg.kubeletRootDir) }}
+            type: DirectoryOrCreate
+{{- end }}

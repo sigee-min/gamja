@@ -67,9 +67,9 @@ jobs:
           set -euo pipefail
           unset RUSTC_WRAPPER
           if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
-            python3 scripts/ci/affected.py ci-scope --base "$CI_BASE_SHA" >>"$GITHUB_OUTPUT"
+            python3 tools/ci/affected.py ci-scope --base "$CI_BASE_SHA" >>"$GITHUB_OUTPUT"
           else
-            python3 scripts/ci/affected.py ci-scope --full >>"$GITHUB_OUTPUT"
+            python3 tools/ci/affected.py ci-scope --full >>"$GITHUB_OUTPUT"
           fi
 
       - name: Check Rust formatting
@@ -135,7 +135,7 @@ jobs:
 
       - name: Verify pinned mold archive and install linker
         if: steps.scope.outputs.lint == 'true'
-        run: python3 scripts/ci/pipeline.py install-mold
+        run: python3 tools/ci/pipeline.py install-mold
 
       - name: Install cargo-audit and cargo-deny
         if: steps.scope.outputs.full == 'true'
@@ -159,7 +159,7 @@ jobs:
       - id: placement
         env:
           CI_SCOPE: ${{ steps.scope.outputs.scope }}
-        run: python3 scripts/ci/pipeline.py placement
+        run: python3 tools/ci/pipeline.py placement
 
       - name: Install nextest for a local shard or harness self-test
         if: steps.placement.outputs.packed == 'true' || steps.scope.outputs.pipeline_tests == 'true'
@@ -175,7 +175,7 @@ jobs:
             const {execFileSync} = require('node:child_process')
             const {PATH, HOME, RUNNER_TEMP, ACTIONS_RUNTIME_TOKEN, ACTIONS_RESULTS_URL} = process.env
             const env = {PATH, HOME, RUNNER_TEMP}
-            const bin = execFileSync('python3', ['scripts/ci/compiler.py', 'install'], {env, encoding: 'utf8'}).trim()
+            const bin = execFileSync('python3', ['tools/ci/compiler.py', 'install'], {env, encoding: 'utf8'}).trim()
             core.addPath(require('node:path').dirname(bin))
             if (!ACTIONS_RUNTIME_TOKEN || !ACTIONS_RESULTS_URL) {
               core.exportVariable('RUSTC_WRAPPER', '')
@@ -221,39 +221,39 @@ jobs:
             done
           fi
           dag_cmds=(
-            --cmd 'dag=bash scripts/ci/dag.sh'
-            --cmd 'workspace-hack=python3 -m unittest scripts/ci/test_workspace_hack.py'
+            --cmd 'dag=bash tools/ci/dag.sh'
+            --cmd 'workspace-hack=python3 -m unittest tools/ci/test_workspace_hack.py'
           )
           cmds=()
           if [[ "$RUN_DAG" == true ]]; then
             cmds+=("${dag_cmds[@]}")
           fi
           if [[ "$RUN_WORKFLOW" == true ]]; then
-            cmds+=(--cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow')
+            cmds+=(--cmd 'workflow=python3 tools/ci/pipeline.py check-workflow')
           fi
           if [[ "$RUN_PIPELINE_TESTS" == true ]]; then
-            cmds+=(--cmd 'pipeline-tests=python3 -m unittest scripts/ci/test_pipeline.py')
+            cmds+=(--cmd 'pipeline-tests=python3 -m unittest tools/ci/test_pipeline.py')
           fi
           if [[ "$RUN_AFFECTED_TESTS" == true ]]; then
-            cmds+=(--cmd 'affected-tests=python3 -m unittest scripts/ci/test_affected.py')
+            cmds+=(--cmd 'affected-tests=python3 -m unittest tools/ci/test_affected.py')
           fi
           if [[ "$RUN_FULL" == true ]]; then
             cmds+=(
-              --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
+              --cmd 'filters=bash tools/ci/sync_nextest_filters.sh --check'
               --cmd 'audit=cargo audit'
-              --cmd 'deny=cargo deny check advisories licenses bans sources'
+              --cmd 'deny=cargo deny check --config .config/deny.toml advisories licenses bans sources'
             )
           fi
           if [[ -n "${CLIPPY_SCOPE}" ]]; then
             cmds+=(--cmd "clippy=cargo clippy --locked --profile ci ${CLIPPY_SCOPE} --all-targets -- -D warnings")
           fi
           if [[ "${RUN_CONSOLE}" == true ]]; then
-            cmds+=(--cmd 'console=bash scripts/ci/console_binary_audit.sh')
+            cmds+=(--cmd 'console=bash tools/ci/console_binary_audit.sh')
           fi
           if [[ "${RUN_SMOKE}" == true ]]; then
-            cmds+=(--cmd 'smoke=bash scripts/ci/smoke_edge.sh')
+            cmds+=(--cmd 'smoke=bash tools/ci/smoke_edge.sh')
           fi
-          python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
+          python3 tools/ci/pipeline.py parallel "${cmds[@]}"
 
       - id: local-build
         if: steps.placement.outputs.packed == 'true'
@@ -261,13 +261,13 @@ jobs:
           CI_SCOPE: ${{ steps.scope.outputs.scope }}
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-function-sandbox.sh
-          python3 scripts/ci/pipeline.py build-archive --workspace "$GITHUB_WORKSPACE" \
+          bash tools/ci/setup-function-sandbox.sh
+          python3 tools/ci/pipeline.py build-archive --workspace "$GITHUB_WORKSPACE" \
             --scope "$CI_SCOPE" --report-out "$RUNNER_TEMP/gamja-ci/build-report.json"
 
       - name: Show sccache statistics
         if: ${{ steps.scope.outputs.lint == 'true' && (always()) }}
-        run: python3 scripts/ci/compiler.py report
+        run: python3 tools/ci/compiler.py report
 
       - id: local-test
         if: steps.placement.outputs.packed == 'true'
@@ -277,7 +277,7 @@ jobs:
           test "$ACTIVE" = '[1]'
           cp -R target/ci-shards/test-1/. .
           unset RUSTC_WRAPPER
-          python3 scripts/ci/pipeline.py run-job --job 1 --workspace "$GITHUB_WORKSPACE" \
+          python3 tools/ci/pipeline.py run-job --job 1 --workspace "$GITHUB_WORKSPACE" \
             --temp-dir "$RUNNER_TEMP/gamja-ci" --report-out "$RUNNER_TEMP/gamja-ci/job-report.json"
 
       - &main-head
@@ -333,7 +333,7 @@ jobs:
           pid_tc=$!
           npm --prefix crates/dashboard/web run build:verify &
           pid_build=$!
-          node --test scripts/ci/test_sticky_comment.mjs &
+          node --test tools/ci/test_sticky_comment.mjs &
           pid_sticky=$!
           npm --prefix crates/dashboard/web audit --audit-level=high &
           pid_audit=$!
@@ -349,7 +349,7 @@ jobs:
           exit "$fail"
 
       - name: Scan Console Web dist for cross-surface leaks
-        run: bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui
+        run: bash tools/ci/console_binary_audit.sh --dist crates/dashboard/ui
 
 
   build:
@@ -393,7 +393,7 @@ jobs:
           key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
       - name: Verify pinned mold archive and install linker
-        run: python3 scripts/ci/pipeline.py install-mold
+        run: python3 tools/ci/pipeline.py install-mold
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
@@ -423,7 +423,7 @@ jobs:
         env:
           CI_SCOPE: ${{ needs.lint.outputs.scope }}
         run: |
-          python3 scripts/ci/pipeline.py build-archive \
+          python3 tools/ci/pipeline.py build-archive \
             --workspace "$GITHUB_WORKSPACE" \
             --scope "$CI_SCOPE" \
             --report-out "$RUNNER_TEMP/gamja-ci/build-report.json"
@@ -464,7 +464,7 @@ jobs:
 
       - name: Show sccache statistics
         if: ${{ always() }}
-        run: python3 scripts/ci/compiler.py report
+        run: python3 tools/ci/compiler.py report
 
       - *main-head
 
@@ -516,12 +516,12 @@ jobs:
 
       - id: plan
         name: Resolve this job's units from the build's shard plan
-        run: python3 scripts/ci/pipeline.py plan --job "${{ matrix.job }}" --plan-file target/ci-archive/plan.json --github-output
+        run: python3 tools/ci/pipeline.py plan --job "${{ matrix.job }}" --plan-file target/ci-archive/plan.json --github-output
 
       - name: Install Function sandbox (Bubblewrap)
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-function-sandbox.sh
+          bash tools/ci/setup-function-sandbox.sh
 
       # Toolchain only for `cargo metadata --no-deps` in the deploy unit; run-job fences rustc off.
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
@@ -569,7 +569,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
-          python3 scripts/ci/pipeline.py run-job \
+          python3 tools/ci/pipeline.py run-job \
             --job "${{ matrix.job }}" \
             --workspace "$GITHUB_WORKSPACE" \
             --temp-dir "$RUNNER_TEMP/gamja-ci" \
@@ -646,7 +646,7 @@ jobs:
           if [[ -f "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json" ]]; then
             compare_args+=(--baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json")
           fi
-          python3 scripts/ci/metrics.py compare "${compare_args[@]}"
+          python3 tools/ci/metrics.py compare "${compare_args[@]}"
           cat "$RUNNER_TEMP/metrics-report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - id: metrics-out-of-scope

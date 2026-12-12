@@ -1,0 +1,13 @@
+{{- if eq .Values.seccomp.ioUring.provisioner "daemonset" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-seccomp" (include "gamja.fullname" .) }}
+  labels:
+    {{- include "gamja.componentLabels" (list . "seccomp-installer") | nindent 4 }}
+data:
+  # Byte-identical to tools/deploy/seccomp/gamja-io_uring.json (checked by tools/deploy/helm/tests/check.py).
+  gamja-io_uring.json: {{ include "gamja.ioUringSeccompJson" . | toJson }}
+  # Byte-identical to tools/deploy/seccomp/install-io_uring-profile.sh, shared by both charts.
+  install-io_uring-profile.sh: {{ include "gamja.seccompInstallerScript" . | toJson }}
+{{- end }}

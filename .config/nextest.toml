@@ -6,12 +6,12 @@
 #   - durability: crash, SIGKILL, flush-barrier, commit-metrics, recovery, and MSA E2E suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
 #   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
 #
-# Partition Invariant (enforced by `scripts/ci/sync_nextest_filters.sh --check`, `scripts/ci/dag.sh`,
+# Partition Invariant (enforced by `tools/ci/sync_nextest_filters.sh --check`, `tools/ci/dag.sh`,
 # and `crates/contracts/tests/architecture/parity_guards.rs`):
 #   tests(profile.fast) ∩ tests(profile.durability) == ∅
 #   tests(profile.fast) ∪ tests(profile.durability) == tests(profile.default)
 # Single Source of Truth (SSOT): `.config/nextest.durability.filter`
-# Edit `.config/nextest.durability.filter` and run `bash scripts/ci/sync_nextest_filters.sh --write`
+# Edit `.config/nextest.durability.filter` and run `bash tools/ci/sync_nextest_filters.sh --write`
 # to regenerate both `profile.fast.default-filter` and `profile.durability.default-filter`.
 
 [store]
@@ -102,7 +102,7 @@ threads-required = 2
 [profile.fast]
 slow-timeout = { period = "10s", terminate-after = 9 }
 junit.path = "junit.xml"
-# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
+# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash tools/ci/sync_nextest_filters.sh --write)
 default-filter = """
 all() - (
   (package(volume) & binary(integration) & (
@@ -186,7 +186,7 @@ default-filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | t
 [profile.durability]
 slow-timeout = { period = "10s", terminate-after = 6 }
 junit.path = "junit.xml"
-# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
+# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash tools/ci/sync_nextest_filters.sh --write)
 default-filter = """
 (package(volume) & binary(integration) & (
     test(/^commit_metrics::/)

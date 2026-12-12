@@ -49,7 +49,7 @@ jobs:
           elif [[ "${REF_TYPE}" == "tag" ]]; then
             raw="${REF_NAME}"
           else
-            raw="$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' deploy/helm/Chart.yaml | head -n1)"
+            raw="$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' tools/deploy/helm/Chart.yaml | head -n1)"
           fi
 
           semver="${raw#v}"
@@ -66,19 +66,19 @@ jobs:
           owner="${REPO_OWNER,,}"
           components_json="$(jq -c '
             (.components // [])
-            | if length == 0 then error("deploy/components.json has no components") else . end
+            | if length == 0 then error("tools/deploy/components.json has no components") else . end
             | map(
                 if (.id | type) != "string" or (.id | length) == 0
                   or (.image | type) != "string" or (.image | length) == 0
                   or (.dockerfile | type) != "string" or (.dockerfile | length) == 0
-                then error("invalid component entry in deploy/components.json")
+                then error("invalid component entry in tools/deploy/components.json")
                 else {id, image, dockerfile}
                 end
               )
-          ' deploy/components.json)"
+          ' tools/deploy/components.json)"
           while IFS= read -r df; do
             if [[ ! -f "${df}" ]]; then
-              echo "Missing Dockerfile referenced by deploy/components.json: ${df}" >&2
+              echo "Missing Dockerfile referenced by tools/deploy/components.json: ${df}" >&2
               exit 1
             fi
           done < <(jq -r '.[].dockerfile' <<< "${components_json}")
@@ -259,7 +259,7 @@ jobs:
         run: |
           set -euo pipefail
           chart_out="${RUNNER_TEMP}/charts"
-          bash scripts/ci/package-helm.sh "${SEMVER}" "${chart_out}"
+          bash tools/ci/package-helm.sh "${SEMVER}" "${chart_out}"
 
           helm push "${chart_out}/gamja-controller-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
           helm push "${chart_out}/gamja-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"

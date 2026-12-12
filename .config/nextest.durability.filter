@@ -3,7 +3,7 @@
 # Both `profile.durability.default-filter` and `profile.fast.default-filter` (`all() - (<this>)`)
 # in `.config/nextest.toml` are generated mechanically from this file.
 # After editing this file, regenerate `.config/nextest.toml` with:
-#   bash scripts/ci/sync_nextest_filters.sh --write
+#   bash tools/ci/sync_nextest_filters.sh --write
 (package(volume) & binary(integration) & (
     test(/^commit_metrics::/)
   | test(/^device_faults::/)

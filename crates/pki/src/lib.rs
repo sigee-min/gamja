@@ -4,7 +4,7 @@
 //!
 //! Every leaf certificate issued for Gamja cluster mTLS carries:
 //! - ECDSA P-256 (`prime256v1`) key and `ecdsa-with-SHA256` signature (compatible with
-//!   both Rust `rustls` TLS 1.2/1.3 and Linux `drivers/block/connect.c` TLS 1.2 kTLS),
+//!   both Rust `rustls` TLS 1.2/1.3 and Linux `apps/csi/drivers/block/connect.c` TLS 1.2 kTLS),
 //! - `BasicConstraints(critical, cA=FALSE)`, `KeyUsage(critical, digitalSignature|keyEncipherment)`,
 //!   `ExtendedKeyUsage`, `SKI`, `AKI`, and `SubjectAltName` containing all requested `dNSName`,
 //!   `iPAddress` (required by `X509_VERIFY_PARAM_set1_ip_asc`), and the canonical SPIFFE URI:

@@ -21,7 +21,7 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 - **S3 + DynamoDB-Compatible Table & Vector**: `gamja-gw-s3` (SigV4, multipart, checksums) and `gamja-gw-table` (DynamoDB JSON 1.0, 2PC, `SPFresh` + `RaBitQ4` dense ANN, `Block-Max WAND` BM25/SPLADE sparse, ColBERT `MaxSim`, Storage-Native Auto-RAG, `O(1)` COW branching & `as_of` time-travel).
 - **OCI Container Registry**: `gamja-gw-registry` implements OCI Distribution v1.1.1 with FastCDC Gear chunk deduplication and HTTP `206` `Range` lazy-pull for large model and container layers.
 - **NFSv4.0 & WebDAV**: `gamja-gw-nfs` (`:2049` TCP, CIDR allowlisted) and `gamja-gw-webdav` (`/dav/*`, persistent locks) share a unified `crates/filesystem` inode namespace and zero-copy S3/OCI unified projections.
-- **Kubernetes Block CSI**: `gamja-csi` pairs with the Linux `drivers/block` (`blk-mq` + kTLS) driver for direct `:7000` striped block I/O, Redfish BMC fencing, and `O(1)` COW volume cloning.
+- **Kubernetes Block CSI**: `gamja-csi` pairs with the Linux `apps/csi/drivers/block` (`blk-mq` + kTLS) driver for direct `:7000` striped block I/O, Redfish BMC fencing, and `O(1)` COW volume cloning.
 - **Pure Role-Only Multi-Tenant IAM, STS & OIDC**: `crates/auth` enforces pure Role-Only AWS-compatible IAM (`auth::authz` namespaces, policies, trust policies, variable-templated Role policies with `aws:PrincipalTag/*`, permission boundaries), OIDC, SAML 2.0, SCIM 2.0, AWS IRSA-compatible `AssumeRoleWithWebIdentity`, managed `GJSA...` service accounts, declarative `gamja authz {apply,explain}`, and fail-closed ransomware quarantine (`gamja shield`).
 - **Web Console & Optional AI Ops**: `gamja-console-user` and `gamja-console-admin` (`:8080` each) embed the React 19 + shadcn/ui User Portal and Admin Console under strict CSP, with optional proxying to the isolated 2-plane `gamja-autopilot` (`:8082`) daemon.
 
@@ -29,11 +29,11 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 
 ### Docker Compose (Local 2-Zone MSA Stack)
 
-Run from `deploy/docker` (`deploy/docker/compose.yaml` isolates `gamja-internal` on `:7000`/`:7443` behind `gamja-edge-data` on `:443`, `:5432`, and `:6379` and `gamja-edge-control` on `:8445`):
+Run from `tools/deploy/docker` (`tools/deploy/docker/compose.yaml` isolates `gamja-internal` on `:7000`/`:7443` behind `gamja-edge-data` on `:443`, `:5432`, and `:6379` and `gamja-edge-control` on `:8445`):
 
 ```sh
 mise run build docker
-cd deploy/docker
+cd tools/deploy/docker
 cp .env.example .env
 install -d -m 0700 secrets && openssl rand -base64 32 > secrets/admin-password && chmod 0444 secrets/admin-password
 
@@ -42,7 +42,7 @@ docker compose --env-file .env --profile init run --rm init-controller
 docker compose --env-file .env up -d gamja-controller
 ```
 
-Issue one-time join tokens for `agent`, `console`, and `gateway-s3` (`gamja-controller join-token issue ...`), add them to `.env`, and run `docker compose --env-file .env up -d`. See [deploy/docker/README.md](deploy/docker/README.md) for optional `--profile` gateways (`nfs`, `registry`, `webdav`, `table`), `compose.direct.yaml`, and `compose.ha.yaml`.
+Issue one-time join tokens for `agent`, `console`, and `gateway-s3` (`gamja-controller join-token issue ...`), add them to `.env`, and run `docker compose --env-file .env up -d`. See [tools/deploy/docker/README.md](tools/deploy/docker/README.md) for optional `--profile` gateways (`nfs`, `registry`, `webdav`, `table`), `compose.direct.yaml`, and `compose.ha.yaml`.
 
 ### Kubernetes (OCI Helm Charts)
 
@@ -56,7 +56,7 @@ helm upgrade --install gamja oci://ghcr.io/gldscc/charts/gamja \
   --namespace storage --create-namespace
 ```
 
-See [deploy/controller/README.md](deploy/controller/README.md) and [deploy/helm/README.md](deploy/helm/README.md) for PKI bootstrap, `formatJob` storage initialization, `gamja-csi`, and IRSA workload OIDC configuration.
+See [tools/deploy/controller/README.md](tools/deploy/controller/README.md) and [tools/deploy/helm/README.md](tools/deploy/helm/README.md) for PKI bootstrap, `formatJob` storage initialization, `gamja-csi`, and IRSA workload OIDC configuration.
 
 ## Architecture & Components
 
@@ -75,7 +75,7 @@ Gamja splits into a **2-Zone** microservice architecture: Zone 1 (`gamja-public`
 | `apps/gw-webdav` | `gamja-gw-webdav` | WebDAV (`/dav/*`) gateway sharing NFS filesystems (`:8081`, `:9090`) |
 | `apps/console` | `gamja-console-user`, `gamja-console-admin` | Feature-isolated React 19 + shadcn/ui User Portal and Admin Console binaries (`:8080`, `:9090` each) |
 | `apps/autopilot` | `gamja-autopilot` | Optional 2-plane Decision AI & LLM Admin Pilot daemon (`:8082`, `:9090`) |
-| `apps/csi` | `gamja-csi` | Kubernetes Raw Block CSI Controller & Node (`drivers/block` kernel driver, `:9090`) |
+| `apps/csi` | `gamja-csi` | Kubernetes Raw Block CSI Controller & Node (`apps/csi/drivers/block` kernel driver, `:9090`) |
 | `apps/cli` | `gamja` | Operator CLI (`status`, `branch`, `mount`, `rag`, `shield`, `table`, `storage`, `diag`) |
 | `apps/bench`, `apps/website` | `gamja-bench`, docs site | Storage/vector closed-loop benchmark suite and Next.js documentation site |
 
@@ -90,7 +90,7 @@ Gamja splits into a **2-Zone** microservice architecture: Zone 1 (`gamja-public`
 
 ## Development & Verification
 
-Use `mise` and the repository verification harness documented in [scripts/ci/README.md](scripts/ci/README.md):
+Use `mise` and the repository verification harness documented in [tools/ci/README.md](tools/ci/README.md):
 
 ```sh
 mise install
@@ -100,9 +100,9 @@ mise run test:fast       # Workspace fast suite (GAMJA_TEST_FAST_SYNC=1)
 mise run test:durability # Crash, SIGKILL, and flush-barrier suite with real OS sync
 ```
 
-Additional guides: [Console OpenAPI Spec](docs/openapi/gamja-console.yaml) · [Deployment Overview](deploy/README.md) · [Observability & Alerts](deploy/observability/README.md) · [CI & Verification](scripts/ci/README.md) · [RAG SDK Examples](examples/rag/README.md).
+Additional guides: [Console OpenAPI Spec](docs/openapi/gamja-console.yaml) · [Deployment Overview](tools/deploy/README.md) · [Observability & Alerts](tools/deploy/observability/README.md) · [CI & Verification](tools/ci/README.md) · [RAG SDK Examples](docs/examples/rag/README.md).
 
 ## Security & License
 
-- **Security**: Report vulnerabilities via [SECURITY.md](SECURITY.md). Zone 2 ports (`:7000`, `:7443`, `:9090`) must never be exposed externally.
+- **Security**: Report vulnerabilities via [.github/SECURITY.md](.github/SECURITY.md). Zone 2 ports (`:7000`, `:7443`, `:9090`) must never be exposed externally.
 - **License**: Licensed under the [MIT License](LICENSE).

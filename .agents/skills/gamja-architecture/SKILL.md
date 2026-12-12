@@ -34,7 +34,7 @@ Every workspace member is explicitly classified in `crates/contracts/tests/archi
 
 Before writing new helper code, check the canonical SSOT in `AGENTS.md`:
 
-- **Workspace dependencies**: Every external dependency in every member `Cargo.toml` must use `workspace = true` (no inline version literals). `reqwest` and `percent-encoding` are banned workspace-wide (`deny.toml` + `architecture.rs`).
+- **Workspace dependencies**: Every external dependency in every member `Cargo.toml` must use `workspace = true` (no inline version literals). `reqwest` and `percent-encoding` are banned workspace-wide (`.config/deny.toml` + `architecture.rs`).
 - **Crash-safe & bounded I/O (`clippy.toml`)**:
   - Use `model::fs::read_bounded` / `model::fs::read_text` instead of `std::fs::read` / `std::fs::read_to_string`.
   - Use `model::fs::atomic_write` instead of `std::fs::write`.
@@ -85,7 +85,7 @@ Run these checks before opening or updating a PR:
 
 ```bash
 cargo fmt --all -- --check
-bash scripts/ci/dag.sh
+bash tools/ci/dag.sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
 GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p contracts --test architecture --profile fast
 GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p <modified-crates> --profile fast --status-level fail

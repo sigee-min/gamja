@@ -3081,12 +3081,12 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         "{framing_rel} must allowlist `\"/v1/ctrl/enroll-k8s\"` for unauthenticated first-boot K8s enrollment"
     );
 
-    // 2. Ban purged `legacyApprovalPvc`, `existingApprovalClaim`, and `joinTokenSecrets` across `deploy/`.
+    // 2. Ban purged `legacyApprovalPvc`, `existingApprovalClaim`, and `joinTokenSecrets` across `tools/deploy/`.
     let mut deploy_files = Vec::new();
-    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    collect_deploy_files(&root.join("tools/deploy"), &root, &mut deploy_files);
     assert!(
         deploy_files.len() > 20,
-        "expected >20 files under deploy/, found {}",
+        "expected >20 files under tools/deploy/, found {}",
         deploy_files.len()
     );
     let forbidden_deploy_tokens = [
@@ -3096,8 +3096,8 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
     ];
     let mut violations = Vec::new();
     for (rel, path) in &deploy_files {
-        // `deploy/helm/tests/check.py` explicitly tests that schema validation rejects these keys.
-        if rel == "deploy/helm/tests/check.py" {
+        // `tools/deploy/helm/tests/check.py` explicitly tests that schema validation rejects these keys.
+        if rel == "tools/deploy/helm/tests/check.py" {
             continue;
         }
         let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
@@ -3121,14 +3121,14 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         violations.join("\n  - ")
     );
 
-    // 3. #648 hard-cut: `deploy/docker/proxy/` is physically deleted and Docker Compose terminates
+    // 3. #648 hard-cut: `tools/deploy/docker/proxy/` is physically deleted and Docker Compose terminates
     // external TLS directly on `gamja-edge-data` (`--role data`) and `gamja-edge-control`
     // (`--role control`) without any legacy reverse-proxy layer.
     assert!(
-        !root.join("deploy/docker/proxy").exists(),
-        "deploy/docker/proxy must remain physically deleted (#648 hard-cut)"
+        !root.join("tools/deploy/docker/proxy").exists(),
+        "tools/deploy/docker/proxy must remain physically deleted (#648 hard-cut)"
     );
-    let compose_rel = "deploy/docker/compose.yaml";
+    let compose_rel = "tools/deploy/docker/compose.yaml";
     let compose = model::fs::read_text(&root.join(compose_rel), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {compose_rel}: {e}"));
     assert!(
@@ -3148,14 +3148,14 @@ fn edge_deployment_env_keys_are_registered_in_model() {
     let mut files = Vec::new();
     // Check the checked-in templates, not an operator's private .env or TLS directories.
     for rel in [
-        "deploy/docker/.env.example",
-        "deploy/docker/compose.yaml",
-        "deploy/docker/compose.direct.yaml",
-        "deploy/docker/compose.ha.yaml",
-        "deploy/docker/compose.autopilot.yaml",
-        "scripts/ci/deploy.py",
-        "scripts/ci/deploy_edge.py",
-        "scripts/ci/smoke_edge.sh",
+        "tools/deploy/docker/.env.example",
+        "tools/deploy/docker/compose.yaml",
+        "tools/deploy/docker/compose.direct.yaml",
+        "tools/deploy/docker/compose.ha.yaml",
+        "tools/deploy/docker/compose.autopilot.yaml",
+        "tools/ci/deploy.py",
+        "tools/ci/deploy_edge.py",
+        "tools/ci/smoke_edge.sh",
     ] {
         files.push(root.join(rel));
     }
@@ -3942,11 +3942,11 @@ fn wave10b_gateways_spool_auth_guards() {
     }
 
     let mut deploy_files = Vec::new();
-    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    collect_deploy_files(&root.join("tools/deploy"), &root, &mut deploy_files);
     assert!(deploy_files.len() > 20);
     for (rel, path) in &deploy_files {
-        // `deploy/helm/tests/check.py` explicitly tests that schema validation rejects purged keys.
-        if rel == "deploy/helm/tests/check.py" {
+        // `tools/deploy/helm/tests/check.py` explicitly tests that schema validation rejects purged keys.
+        if rel == "tools/deploy/helm/tests/check.py" {
             continue;
         }
         let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
@@ -3986,7 +3986,7 @@ fn wave10b_gateways_spool_auth_guards() {
     );
 
     let deploy_sample = "allowDirectAdmin: true\nwork_directory: /var/spool/gamja/s3\n";
-    let deploy_hits = scan_wave10b_deploy_tokens("deploy/helm/values.yaml", deploy_sample);
+    let deploy_hits = scan_wave10b_deploy_tokens("tools/deploy/helm/values.yaml", deploy_sample);
     assert_eq!(
         deploy_hits.len(),
         2,
@@ -4145,7 +4145,7 @@ fn wave10c_cluster_mtls_cli_guards() {
     }
 
     let mut doc_files = Vec::new();
-    collect_deploy_files(&root.join("deploy"), &root, &mut doc_files);
+    collect_deploy_files(&root.join("tools/deploy"), &root, &mut doc_files);
     collect_deploy_files(
         &root.join("apps/website/content/docs"),
         &root,
@@ -4153,7 +4153,7 @@ fn wave10c_cluster_mtls_cli_guards() {
     );
     assert!(
         doc_files.len() > 25,
-        "expected >25 files under deploy/ and apps/website/content/docs/, found {}",
+        "expected >25 files under tools/deploy/ and apps/website/content/docs/, found {}",
         doc_files.len()
     );
     for (rel, path) in &doc_files {
@@ -4194,7 +4194,10 @@ fn wave10c_guard_detector_catches_violations_and_allows_cli_storage() {
     );
     let bad_doc =
         "Use GJSA or GJAS via /auth/service-accounts with GAMJA_AGENT_TOKEN (MtlsAndBearer)";
-    assert_eq!(scan_wave10c_doc_text("deploy/README.md", bad_doc).len(), 5);
+    assert_eq!(
+        scan_wave10c_doc_text("tools/deploy/README.md", bad_doc).len(),
+        5
+    );
 }
 
 // ============================================================================
@@ -4656,13 +4659,13 @@ fn wave11a_csi_autopilot_rdb_guards() {
 
     let mut csi_helm_files = Vec::new();
     collect_deploy_files(
-        &root.join("deploy/helm/charts/csi"),
+        &root.join("tools/deploy/helm/charts/csi"),
         &root,
         &mut csi_helm_files,
     );
     assert!(
         csi_helm_files.len() >= 8,
-        "expected >=8 files under deploy/helm/charts/csi/, found {}",
+        "expected >=8 files under tools/deploy/helm/charts/csi/, found {}",
         csi_helm_files.len()
     );
     for (rel, path) in &csi_helm_files {
@@ -4701,7 +4704,7 @@ fn wave11a_csi_autopilot_rdb_guards() {
     );
     let bad_helm = "stateClaim: old\ncredentialsSecret: static-secret\n";
     assert_eq!(
-        scan_wave11a_csi_helm_text("deploy/helm/charts/csi/values.yaml", bad_helm).len(),
+        scan_wave11a_csi_helm_text("tools/deploy/helm/charts/csi/values.yaml", bad_helm).len(),
         2
     );
 }
@@ -5023,10 +5026,10 @@ fn wave12a_controller_autopilot_guards() {
     }
 
     let mut deploy_files = Vec::new();
-    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    collect_deploy_files(&root.join("tools/deploy"), &root, &mut deploy_files);
     assert!(
         deploy_files.len() >= 15,
-        "expected >=15 files under deploy/, found {}",
+        "expected >=15 files under tools/deploy/, found {}",
         deploy_files.len()
     );
     for (rel, path) in &deploy_files {
@@ -5074,7 +5077,7 @@ fn wave12a_controller_autopilot_guards() {
     );
     let bad_deploy = "ingestTokenSecret:\n  name: x\nGAMJA_AUTOPILOT_OPERATOR_TOKEN: y\n";
     assert_eq!(
-        scan_wave12a_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        scan_wave12a_deploy_text("tools/deploy/helm/values.yaml", bad_deploy).len(),
         2
     );
 }
@@ -5515,7 +5518,7 @@ fn scan_wave13c_rust_source(rel: &str, content: &str) -> Vec<String> {
 
 fn scan_wave13c_deploy_text(rel: &str, content: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    let is_configmap = rel == "deploy/helm/templates/configmap.yaml";
+    let is_configmap = rel == "tools/deploy/helm/templates/configmap.yaml";
     for (idx, line) in content.lines().enumerate() {
         for token in WAVE13C_DEPLOY_FORBIDDEN_TOKENS {
             if line.contains(token) {
@@ -5569,10 +5572,10 @@ fn wave13c_cli_mtls_guards() {
     }
 
     let mut deploy_files = Vec::new();
-    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    collect_deploy_files(&root.join("tools/deploy"), &root, &mut deploy_files);
     for (rel, path) in &deploy_files {
-        // `deploy/helm/tests/check.py` explicitly verifies schema rejection of purged `spoolSizeLimit`.
-        if rel == "deploy/helm/tests/check.py" {
+        // `tools/deploy/helm/tests/check.py` explicitly verifies schema rejection of purged `spoolSizeLimit`.
+        if rel == "tools/deploy/helm/tests/check.py" {
             continue;
         }
         let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
@@ -5611,12 +5614,12 @@ fn wave13c_cli_mtls_guards() {
     );
     let bad_deploy = "spoolSizeLimit: 20Gi\nmountPath: /var/spool/gamja/registry\n";
     assert_eq!(
-        scan_wave13c_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        scan_wave13c_deploy_text("tools/deploy/helm/values.yaml", bad_deploy).len(),
         2
     );
     let bad_cm = "work_directory = \"/var/spool/gamja/registry\"\nembedded_sts = true\nservice_account = \"sa\"\n";
     assert_eq!(
-        scan_wave13c_deploy_text("deploy/helm/templates/configmap.yaml", bad_cm).len(),
+        scan_wave13c_deploy_text("tools/deploy/helm/templates/configmap.yaml", bad_cm).len(),
         5
     );
 }
@@ -6153,13 +6156,13 @@ fn wave15a_volume_qos_consensus_guards() {
         violations.extend(scan_wave15a_rust_source(rel, &content));
     }
 
-    // Scan all deploy/ manifests, schemas, and templates.
+    // Scan all tools/deploy/ manifests, schemas, and templates.
     let mut deploy_files = Vec::new();
-    collect_deploy_text_files(&root.join("deploy"), &mut deploy_files);
+    collect_deploy_text_files(&root.join("tools/deploy"), &mut deploy_files);
     deploy_files.sort();
     assert!(
         !deploy_files.is_empty(),
-        "expected deploy files under `deploy/`"
+        "expected deploy files under `tools/deploy/`"
     );
     for path in &deploy_files {
         let rel = path
@@ -6220,7 +6223,7 @@ fn wave15a_volume_qos_consensus_guards() {
 
     let bad_deploy = "storageSettings:\n  coordinatedIo: false\n  coordinated_io = true\n";
     assert_eq!(
-        scan_wave15a_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        scan_wave15a_deploy_text("tools/deploy/helm/values.yaml", bad_deploy).len(),
         2
     );
 }
