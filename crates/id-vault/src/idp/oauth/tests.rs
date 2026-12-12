@@ -96,6 +96,10 @@ const CLIENT: &str = "aurora-lab-724";
 const CALLBACK: &str = "https://aurora.example/callback";
 
 async fn identity_fixture() -> Result<crate::tests::TestVaultHandle> {
+    fixture_with_scopes(&["openid", "lab.read", "openid.extra"]).await
+}
+
+async fn fixture_with_scopes(scopes: &[&str]) -> Result<crate::tests::TestVaultHandle> {
     let h = replay_fixture().await?;
     h.svc.bootstrap_auto_unseal()?;
     let dir = &h.svc.idp.dir;
@@ -114,7 +118,7 @@ async fn identity_fixture() -> Result<crate::tests::TestVaultHandle> {
             client_id: CLIENT.into(),
             client_secret_hash: None,
             redirect_uris: vec![CALLBACK.into()],
-            allowed_scopes: vec!["openid".into(), "lab.read".into(), "openid.extra".into()],
+            allowed_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
             confidential: false,
             principal_tags: BTreeMap::new(),
             transitive_tag_keys: vec![],
@@ -241,5 +245,71 @@ async fn device_assertions_require_openid() -> Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_scope_policy_limits_code_and_device_grants() -> Result<()> {
+    let h = fixture_with_scopes(&["lab.read"]).await?;
+    let idp = &h.svc.idp;
+    let requested = "openid lab.read";
+    let code_tokens = redeem(idp, requested, Some("challenge"))?;
+    let device = idp.start_device_authorization("acme", CLIENT, requested)?;
+    let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
+    assert_eq!(preview.scope, "lab.read");
+    idp.approve_device_code(&preview.confirmation, "acme", "kim", true)?;
+    let device_tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
+    for tokens in [code_tokens, device_tokens] {
+        assert!(tokens.id_token.is_none());
+        assert_eq!(tokens.scope.as_deref(), Some("lab.read"));
+        let access = idp.verify_access_token(&tokens.access_token)?;
+        assert_eq!(access.scope.as_deref(), Some("lab.read"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_device_redemption_preserves_authentication_time() -> Result<()> {
+    let h = identity_fixture().await?;
+    let idp = &h.svc.idp;
+    let device = idp.start_device_authorization("acme", CLIENT, "openid")?;
+    let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
+    let authenticated_at = 1_700_000_000;
+    device::approve_device_code(
+        &idp.store,
+        &preview.confirmation,
+        "acme",
+        "kim",
+        true,
+        authenticated_at,
+    )?;
+    let tokens = idp.exchange_device_code(&device.device_code, CLIENT)?;
+    let jwt = tokens.id_token.as_deref().expect("openid assertion");
+    let identity = jwks::verify_id_token(&idp.store, &idp.issuer, jwt, "acme", CLIENT, None)?;
+    assert_eq!(identity.auth_time, Some(authenticated_at));
+    assert!(identity.iat > authenticated_at);
+    Ok(())
+}
+
+#[tokio::test]
+async fn approved_openid_device_without_auth_time_is_rejected() -> Result<()> {
+    let h = identity_fixture().await?;
+    let idp = &h.svc.idp;
+    let mut code = device::StoredDeviceCode {
+        poll_hash: *blake3::hash(b"secret").as_bytes(),
+        confirmation_key: [0; 32],
+        tenant: "acme".into(),
+        client_id: CLIENT.into(),
+        user_code: "1234-5678".into(),
+        scope: "openid".into(),
+        authorized_user_id: Some("kim".into()),
+        denied: false,
+        expires_at_sec: now_secs() + 300,
+    };
+    device::reserve(&idp.store, &mut code, || Err(Error::Unauthorized))?;
+    assert!(matches!(
+        idp.exchange_device_code("1234-5678.secret", CLIENT),
+        Err(Error::Unauthorized)
+    ));
     Ok(())
 }

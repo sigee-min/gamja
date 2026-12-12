@@ -51,6 +51,13 @@ pub(crate) struct StoredDeviceCode {
     pub expires_at_sec: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct DeviceDecision {
+    #[serde(flatten)]
+    code: StoredDeviceCode,
+    auth_time: Option<u64>,
+}
+
 pub(crate) fn start_device_authorization(
     store: &VaultStore,
     dir: &DirectoryService,
@@ -59,7 +66,7 @@ pub(crate) fn start_device_authorization(
     client_id: &str,
     scope: &str,
 ) -> Result<DeviceAuthReply> {
-    let _ = dir
+    let client = dir
         .get_client(tenant, client_id)?
         .filter(|c| c.enabled)
         .ok_or(Error::Unauthorized)?;
@@ -76,7 +83,7 @@ pub(crate) fn start_device_authorization(
         tenant: tenant.to_owned(),
         client_id: client_id.to_owned(),
         user_code: user_code.clone(),
-        scope: scope.to_owned(),
+        scope: super::oauth::granted_scope(scope, &client.allowed_scopes),
         authorized_user_id: None,
         denied: false,
         expires_at_sec: exp,
@@ -186,6 +193,7 @@ pub(crate) fn approve_device_code(
     tenant: &str,
     user_id: &str,
     approve: bool,
+    auth_time: u64,
 ) -> Result<()> {
     let (code, _) = confirmation.split_once('.').ok_or(Error::Unauthorized)?;
     let (mut rec, raw) = pending(store, code, tenant)?;
@@ -197,30 +205,42 @@ pub(crate) fn approve_device_code(
     }
     rec.authorized_user_id = approve.then(|| user_id.to_owned());
     rec.denied = !approve;
+    let decision = DeviceDecision {
+        code: rec,
+        auth_time: approve.then_some(auth_time),
+    };
     store
         .put_json_if(
             store.ids.idp_tokens,
             &device_key(code)?,
             SK_META,
-            &rec,
+            &decision,
             unchanged(raw),
             |item| {
-                set_ttl(item, Some(rec.expires_at_sec));
+                set_ttl(item, Some(decision.code.expires_at_sec));
             },
         )
         .map_err(reject_race)
 }
 
-pub(crate) fn consume_device_code(
+pub(super) struct DeviceGrant {
+    pub tenant: String,
+    pub user_id: String,
+    pub scope: String,
+    pub auth_time: Option<u64>,
+}
+
+pub(super) fn consume_device_code(
     store: &VaultStore,
     device_code: &str,
     client_id: &str,
-) -> Result<(String, String, String)> {
+) -> Result<DeviceGrant> {
     let (code, secret) = device_code.split_once('.').ok_or(Error::Unauthorized)?;
     let pk = device_key(code)?;
-    let (rec, raw) = store
-        .get_json_with_raw::<StoredDeviceCode>(store.ids.idp_tokens, &pk, SK_META)?
+    let (decision, raw) = store
+        .get_json_with_raw::<DeviceDecision>(store.ids.idp_tokens, &pk, SK_META)?
         .ok_or(Error::Unauthorized)?;
+    let rec = decision.code;
     if rec.expires_at_sec <= now_secs()
         || rec.client_id != client_id
         || rec.denied
@@ -243,5 +263,10 @@ pub(crate) fn consume_device_code(
     if rec.expires_at_sec <= now_secs() {
         return Err(Error::Unauthorized);
     }
-    Ok((rec.tenant, user_id, rec.scope))
+    Ok(DeviceGrant {
+        tenant: rec.tenant,
+        user_id,
+        scope: rec.scope,
+        auth_time: decision.auth_time,
+    })
 }
