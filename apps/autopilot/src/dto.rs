@@ -122,10 +122,8 @@ pub enum TicketIngestPayload {
     Alert(AlertEvent),
     CloudEventWrapper {
         event: CloudEvent,
-        #[serde(default = "default_cluster")]
-        cluster: String,
-        #[serde(default = "default_zone")]
-        zone: String,
+        cluster: Option<String>,
+        zone: Option<String>,
     },
     CloudEventDirect(CloudEvent),
     Simplified {
@@ -166,7 +164,7 @@ impl TicketIngestPayload {
                 event,
                 cluster,
                 zone,
-            } => AlertEvent::from_cloud_event(&event, cluster, zone),
+            } => normalize_cloud_event(&event, cluster, zone),
             Self::CloudEventDirect(event) => alert_from_cloud_event(&event),
             Self::Simplified {
                 cluster,
@@ -196,20 +194,28 @@ impl TicketIngestPayload {
 }
 
 pub fn alert_from_cloud_event(event: &CloudEvent) -> AlertEvent {
-    let cluster = event
-        .data
-        .get("cluster")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("default")
-        .to_owned();
-    let zone = event
-        .data
-        .get("zone")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("default")
-        .to_owned();
+    normalize_cloud_event(event, None, None)
+}
+
+fn normalize_cloud_event(
+    event: &CloudEvent,
+    cluster: Option<String>,
+    zone: Option<String>,
+) -> AlertEvent {
+    let embedded = |key: &str| {
+        event
+            .data
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let cluster = cluster
+        .or_else(|| embedded("cluster"))
+        .unwrap_or_else(default_cluster);
+    let zone = zone
+        .or_else(|| embedded("zone"))
+        .unwrap_or_else(default_zone);
     AlertEvent::from_cloud_event(event, cluster, zone)
 }
 
