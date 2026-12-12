@@ -189,10 +189,12 @@ impl TableEngine {
             }
         })()
         .inspect_err(|err| {
-            if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
-                && matches!(err, Error::OutcomeUnknown(_))
+            if matches!(
+                ctx.kind,
+                WriteOpKind::VectorDirectoryMigration | WriteOpKind::VectorCompact
+            ) && matches!(err, Error::OutcomeUnknown(_))
             {
-                // Replay may publish the staged directory and its old-extent release intent.
+                // Replay may publish a staged directory or cold manifest and its old-extent release intent.
                 // An unapplied commit leaves a staged reference on retry until
                 // https://github.com/sigee-hub/gamja/issues/1612.
                 let _ = wtx.staged_extents.disarm_after_kv_commit();

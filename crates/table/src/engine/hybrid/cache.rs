@@ -524,6 +524,7 @@ mod tests {
             self.0.get(ptr)
         }
         fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+            self.1.fetch_add(ptrs.len(), Ordering::Relaxed);
             self.0.get_batch(ptrs)
         }
         fn release(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
@@ -633,7 +634,7 @@ mod tests {
         let ptr = local_slab.put(&enc)?;
         let cm = Arc::new(ColdSparseManifest {
             manifest_epoch: 1,
-            buckets: BTreeMap::from([(bid, ptr)]),
+            buckets: BTreeMap::from([(bid, vec![ptr])]),
         });
         let tier = Arc::new(CountingSlab(
             local_slab,
@@ -644,16 +645,15 @@ mod tests {
         let c1 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
             .unwrap();
+        assert_eq!(tier.1.load(Ordering::Relaxed), 1);
         let c2 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
             .unwrap();
         let perf = ceng.vector_perf_metrics();
-        assert!(
-            tier.1.load(std::sync::atomic::Ordering::Relaxed) == 1
-                && Arc::ptr_eq(&c1, &c2)
-                && perf.cold_cache_misses_total == 1
-                && perf.cold_cache_hits_total == 1
-        );
+        assert_eq!(tier.1.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&c1, &c2));
+        assert_eq!(perf.cold_cache_misses_total, 1);
+        assert_eq!(perf.cold_cache_hits_total, 1);
         Ok(())
     }
 }

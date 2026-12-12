@@ -2,7 +2,7 @@
 
 use crate::engine::codec::cold_manifest::ManifestReader;
 use contracts::{
-    slab::{ExtentPtr, PTR_DELTA_BYTES, PTR_INLINE_BYTES},
+    slab::{ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES},
     table::TableId,
 };
 use model::{
@@ -17,8 +17,22 @@ const SPARSE_META_MAGIC: &[u8; 6] = &Magic::TableSparseMeta.as_6();
 const SPARSE_DOC_MAGIC: &[u8; 6] = &Magic::TableSparseDoc.as_6();
 const SPARSE_BUCKET_MAGIC: &[u8; 6] = &Magic::TableSparseBucket.as_6();
 pub(super) const COLD_SPARSE_MAGIC: &[u8; 6] = &Magic::TableColdSparse.as_6();
-const COLD_SPARSE_VERSION: u16 = 2;
-const MAX_COLD_BUCKETS: usize = 1_000_000;
+const COLD_SPARSE_VERSION: u16 = 3;
+const MAX_COLD_BUCKETS: usize = crate::keys::SPARSE_EXTENT_BUCKETS as usize;
+pub(crate) fn bucket_chunks(total: u64) -> Result<usize> {
+    if !(1..=crate::engine::codec::MAX_SLAB_PAYLOAD_BYTES as u64).contains(&total) {
+        return Err(Error::corruption("invalid sparse bucket size"));
+    }
+    Ok(total.div_ceil(u64::from(MAX_CHUNK_BYTES)) as usize)
+}
+
+fn check_chunk(remaining: &mut u64, ptr: &ExtentPtr) -> Result<()> {
+    if u64::from(ptr.raw_len) != (*remaining).min(u64::from(MAX_CHUNK_BYTES)) {
+        return Err(Error::corruption("invalid sparse bucket chunk length"));
+    }
+    *remaining -= u64::from(ptr.raw_len);
+    Ok(())
+}
 
 /// Persisted corpus statistics and monotonic version for one sparse index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,7 +150,7 @@ pub fn decode_sparse_bucket(bytes: &[u8]) -> Result<BTreeMap<u32, PostingList>> 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColdSparseManifest {
     pub manifest_epoch: u64,
-    pub buckets: BTreeMap<u32, ExtentPtr>,
+    pub buckets: BTreeMap<u32, Vec<ExtentPtr>>,
 }
 
 impl ColdSparseManifest {
@@ -144,6 +158,7 @@ impl ColdSparseManifest {
     pub(crate) fn total_logical_bytes(&self) -> u64 {
         self.buckets
             .values()
+            .flatten()
             .map(|ptr| u64::from(ptr.raw_len))
             .sum()
     }
@@ -153,7 +168,7 @@ impl ColdSparseManifest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let entry_hint = 4 + PTR_INLINE_BYTES;
+        let entry_hint = 4 + 8 + 4 + 1 + PTR_INLINE_BYTES;
         let body_hint = 2 + 8 + 4 + self.buckets.len().saturating_mul(entry_hint);
         seal_blake3_frame_with(COLD_SPARSE_MAGIC, body_hint, |out| {
             let mut w = BinaryWriter::from_vec(std::mem::take(out));
@@ -166,9 +181,20 @@ impl ColdSparseManifest {
                     "cold_sparse_buckets",
                     Endian::Little,
                 )?;
-                for (&bucket_id, extent) in &self.buckets {
+                for (&bucket_id, chunks) in &self.buckets {
+                    let mut remaining = crate::engine::codec::declared_bytes(chunks)? as u64;
+                    if bucket_id as usize >= MAX_COLD_BUCKETS
+                        || chunks.len() != bucket_chunks(remaining)?
+                    {
+                        return Err(Error::corruption("invalid sparse bucket descriptor"));
+                    }
                     w.write_u32_le(bucket_id);
-                    w.write_bytes_u8(&extent.encode()?, PTR_DELTA_BYTES, "bucket_ptr")?;
+                    w.write_u64_le(remaining);
+                    w.write_u32_le(chunks.len() as u32);
+                    for ptr in chunks {
+                        check_chunk(&mut remaining, ptr)?;
+                        w.write_bytes_u8(&ptr.encode()?, PTR_DELTA_BYTES, "bucket_ptr")?;
+                    }
                 }
                 Ok(())
             })();
@@ -180,7 +206,7 @@ impl ColdSparseManifest {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut buckets = BTreeMap::new();
         let manifest_epoch = Self::visit(ManifestReader::inline(bytes), |id, ptr| {
-            buckets.insert(id, ptr);
+            buckets.entry(id).or_insert_with(Vec::new).push(ptr);
             Ok(())
         })?;
         Ok(Self {
@@ -196,7 +222,17 @@ impl ColdSparseManifest {
         let epoch = r.header(COLD_SPARSE_MAGIC, COLD_SPARSE_VERSION)?;
         let mut previous = None;
         for _ in 0..r.count(MAX_COLD_BUCKETS, "buckets")? {
-            emit(r.next_id(&mut previous)?, r.pointer()?)?;
+            let id = r.next_id(&mut previous)?;
+            let mut remaining = r.u64()?;
+            let count = bucket_chunks(remaining)?;
+            if id as usize >= MAX_COLD_BUCKETS || r.u32()? as usize != count {
+                return Err(Error::corruption("invalid sparse bucket descriptor"));
+            }
+            for _ in 0..count {
+                let ptr = r.pointer()?;
+                check_chunk(&mut remaining, &ptr)?;
+                emit(id, ptr)?;
+            }
         }
         r.finish()?;
         Ok(epoch)

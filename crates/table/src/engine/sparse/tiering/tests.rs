@@ -122,3 +122,215 @@ fn sparse_seal_conflicts_preserve_postings_and_release_staging() -> Result<()> {
     assert_zero_residual_storage(&cluster.primary_stores, &[TABLE], &cluster.slab)?;
     assert_zero_residual_storage(&cluster.follower_stores, &[TABLE], &cluster.slab)
 }
+
+#[test]
+fn chunk_boundaries_repeated_pins_and_partial_failure() -> Result<()> {
+    use crate::engine::codec::read_slab_sequence;
+    let cluster = K4TableCluster::new("chunk-edges")?;
+    let slab = cluster.slab.as_ref();
+    let cap = MAX_CHUNK_BYTES as usize;
+    for len in [cap - 1, cap, cap + 1, cap * 2] {
+        let mut bytes = vec![71; len];
+        if len == cap + 1 {
+            bytes[cap] = 93;
+        }
+        {
+            let mut guard = ScopedSlabWrite::new(slab);
+            let (chunks, _) = stage_bucket(slab, &bytes, |part| guard.put(part))?;
+            assert_eq!(chunks.len(), len.div_ceil(cap));
+            if len == cap * 2 {
+                assert_eq!(chunks[0], chunks[1]);
+            }
+            let manifest = ColdSparseManifest {
+                manifest_epoch: 7,
+                buckets: [(3, chunks)].into(),
+            };
+            let decoded = ColdSparseManifest::decode(&manifest.encode()?)?;
+            assert_eq!(decoded.total_logical_bytes(), len as u64);
+            assert_eq!(read_slab_sequence(slab, &decoded.buckets[&3])?, bytes);
+        }
+        assert_eq!(slab_live_extent_count(slab), 0);
+    }
+    {
+        let mut guard = ScopedSlabWrite::new(slab);
+        let result = stage_bucket(slab, &vec![27; cap + 1], |part| {
+            if !guard.is_empty() {
+                return Err(Error::Conflict("second put failed".into()));
+            }
+            guard.put(part)
+        });
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        assert_eq!(guard.len(), 1);
+    }
+    assert_eq!(slab_live_extent_count(slab), 0);
+    assert_eq!(slab.cas_index().live_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn rejects_inconsistent_sparse_sequences_with_valid_checksums() -> Result<()> {
+    use model::binary::{Magic, seal_blake3_frame};
+    let manifest = ColdSparseManifest {
+        manifest_epoch: 1,
+        buckets: [(
+            0,
+            vec![ExtentPtr::zero(MAX_CHUNK_BYTES), ExtentPtr::zero(1)],
+        )]
+        .into(),
+    };
+    let frame = manifest.encode()?;
+    let magic = Magic::TableColdSparse.as_6();
+    // After version, epoch, bucket count and id come the total and chunk count.
+    let body = &frame[magic.len()..frame.len() - 32];
+    for (offset, field) in [
+        (18, 0u64.to_le_bytes().to_vec()),
+        (18, u64::MAX.to_le_bytes().to_vec()),
+        (18, (u64::from(MAX_CHUNK_BYTES) + 2).to_le_bytes().to_vec()),
+        (26, 0u32.to_le_bytes().to_vec()),
+        (26, u32::MAX.to_le_bytes().to_vec()),
+    ] {
+        let mut invalid = body.to_vec();
+        invalid[offset..offset + field.len()].copy_from_slice(&field);
+        assert!(matches!(
+            ColdSparseManifest::decode(&seal_blake3_frame(&magic, &invalid)),
+            Err(Error::Corruption(_))
+        ));
+    }
+    let mut invalid = manifest;
+    invalid.buckets.get_mut(&0).unwrap().reverse();
+    assert!(invalid.encode().is_err());
+    Ok(())
+}
+
+#[test]
+fn large_sparse_seal_restart_failover_thaw_and_drop() -> Result<()> {
+    use crate::{
+        engine::{
+            codec::encode_raw_or_slab_owned_tx, hybrid::codec::encode_sparse_bucket,
+            visit_table_snapshot_extents,
+        },
+        test_support::ReplicatedTableKvBridge,
+    };
+    use contracts::slab::TracedExtentRoot;
+    use vector::sparse::{BLOCK_SIZE, PostingBlock};
+    let mut cluster = K4TableCluster::new("chunked-postings")?;
+    let name = "quartz_terms_71";
+    let mut schema = hybrid_schema(TABLE, "quartz");
+    schema.sparse_indexes[1].name = name.into();
+    let index = keys::deterministic_index_id(name);
+    let bucket = keys::sparse_bucket_id(TERM);
+    let key = keys::sparse_extent_key(TABLE, index, bucket)?;
+    let mut list = PostingList::new();
+    while list.doc_freq < 90_000 {
+        let first = list.doc_freq + 10;
+        list.doc_freq += BLOCK_SIZE as u64;
+        list.blocks.push(PostingBlock {
+            max_doc_id: list.doc_freq + 9,
+            block_max_score: 1.,
+            built_avg_dl: 1.,
+            max_tf: 1.,
+            min_doc_len: 1,
+            doc_ids: (first..first + BLOCK_SIZE as u64).collect(),
+            weights: vec![1.; BLOCK_SIZE],
+        });
+    }
+    let lists = BTreeMap::from([(TERM, list)]);
+    let bytes = encode_sparse_bucket(&lists)?;
+    assert!(bytes.len() > MAX_CHUNK_BYTES as usize);
+    for engine in &cluster.primary_engines {
+        engine.create_table(&schema)?;
+        engine.execute_write_tx(
+            TABLE,
+            &WriteContext {
+                table_id: TABLE,
+                kind: WriteOpKind::BatchWrite,
+            },
+            |tx| {
+                let stored = encode_raw_or_slab_owned_tx(tx, bytes.clone(), None)?;
+                tx.put_owned(key.clone(), stored)
+            },
+        )?;
+        let report = engine.seal_cold_sparse_lists(TABLE, name, Some(&[TERM]))?;
+        assert_eq!(report.segment_bytes, bytes.len() as u64);
+        assert_eq!(report.deleted_hot_bytes, report.segment_bytes);
+    }
+    cluster.restart();
+    for s in 0..cluster.shard_count() {
+        let follower = cluster.follower_stores[s].clone();
+        let primary = cluster.primary_stores[s].clone();
+        let engine = TableEngine::with_bridge(
+            follower.clone(),
+            ReplicatedTableKvBridge::primary(follower, primary),
+            cluster.slab.clone(),
+        );
+        let slab = engine.slab_port().as_ref();
+        let snap = engine.store.snapshot()?;
+        assert!(snap.get(&key)?.is_none());
+        let cold = load_cold_sparse_manifest_snap(&snap, slab, TABLE, index)?.unwrap();
+        assert_eq!(cold.buckets[&bucket].len(), 2);
+        assert_eq!(
+            engine.vector_perf_metrics().cold_lrc_segment_bytes,
+            bytes.len() as u64
+        );
+        assert_eq!(
+            load_cold_sparse_bucket_direct(slab, &cold, bucket)?.0,
+            lists
+        );
+        let mut roots = Vec::new();
+        visit_table_snapshot_extents(&snap, slab, &mut |root: TracedExtentRoot| {
+            roots.push(root.ptr);
+            Ok(())
+        })?;
+        assert_eq!(roots, cold.buckets[&bucket]);
+        drop(snap);
+        if s % 2 == 0 {
+            write_doc(&engine, 1, 2., None)?;
+            let snap = engine.store.snapshot()?;
+            assert!(load_cold_sparse_manifest_snap(&snap, slab, TABLE, index)?.is_none());
+            let hot = snap.get(&key)?.unwrap();
+            let thawed = decode_sparse_bucket(&decode_raw_or_slab(slab, &hot)?)?;
+            assert_eq!(thawed[&TERM].doc_freq, lists[&TERM].doc_freq + 1);
+            assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+        }
+        engine.delete_table(TABLE)?;
+    }
+    cluster.restart();
+    assert_zero_residual_storage(&cluster.primary_stores, &[TABLE], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[TABLE], &cluster.slab)
+}
+
+#[test]
+fn lost_seal_receipt_keeps_published_chunks_readable() -> Result<()> {
+    use crate::{engine::KvDurabilityPort, test_support::ReplicatedTableKvBridge};
+    struct LostReceipt(Arc<ReplicatedTableKvBridge>);
+    impl KvDurabilityPort for LostReceipt {
+        fn before_write(&self, scope: u64) -> Result<()> {
+            self.0.before_write(scope)
+        }
+        fn commit_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<bool> {
+            assert!(self.0.commit_kv_ops(scope, encoded)?);
+            Err(Error::outcome_unknown("lost seal receipt"))
+        }
+    }
+    let mut cluster = K4TableCluster::new("lost-seal")?;
+    for (s, primary) in cluster.primary_engines.iter().enumerate() {
+        primary.create_table(&hybrid_schema(TABLE, "lost-seal"))?;
+        write_doc(primary, 1, 1., None)?;
+        let store = cluster.primary_stores[s].clone();
+        let bridge =
+            ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[s].clone());
+        let engine =
+            TableEngine::with_bridge(store, Arc::new(LostReceipt(bridge)), cluster.slab.clone());
+        assert!(matches!(
+            engine.seal_cold_sparse_lists(TABLE, INDEX, None),
+            Err(Error::OutcomeUnknown(_))
+        ));
+    }
+    cluster.restart();
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        check_postings(&cluster.follower_engines[s], &[1.], true)?;
+        engine.delete_table(TABLE)?;
+    }
+    assert_zero_residual_storage(&cluster.primary_stores, &[TABLE], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[TABLE], &cluster.slab)
+}

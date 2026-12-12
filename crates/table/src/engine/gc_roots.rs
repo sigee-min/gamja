@@ -168,7 +168,7 @@ fn emit_cold_vector_manifest(bytes: &[u8], sink: &mut dyn ExtentRootSink) -> Res
 
 fn emit_cold_sparse_manifest(bytes: &[u8], sink: &mut dyn ExtentRootSink) -> Result<()> {
     let manifest = ColdSparseManifest::decode(bytes)?;
-    for &ptr in manifest.buckets.values() {
+    for &ptr in manifest.buckets.values().flatten() {
         emit_table_ptr(sink, ptr)?;
     }
     Ok(())
@@ -306,7 +306,7 @@ mod tests {
         let child = slab.put(b"bucket")?;
         let manifest = ColdSparseManifest {
             manifest_epoch: 1,
-            buckets: BTreeMap::from([(1, child)]),
+            buckets: BTreeMap::from([(1, vec![child])]),
         }
         .encode()?;
         let (a, b) = manifest.split_at(manifest.len() / 2);
@@ -371,7 +371,7 @@ mod tests {
             .encode()?;
             let sparse = ColdSparseManifest {
                 manifest_epoch: 1,
-                buckets: BTreeMap::from([(1, staged.put(b"bucket")?)]),
+                buckets: BTreeMap::from([(1, vec![staged.put(b"bucket")?])]),
             }
             .encode()?;
             let branch = BranchId::parse("feature")?;

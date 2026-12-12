@@ -1056,7 +1056,7 @@ mod tests {
             survivors.push(survivor);
             let encoded = ColdSparseManifest {
                 manifest_epoch: 1,
-                buckets: [(1, ptr)].into(),
+                buckets: [(1, vec![ptr])].into(),
             }
             .encode()?;
             let ctx = WriteContext {
@@ -1344,7 +1344,12 @@ mod tests {
             let mut cluster = K4TableCluster::new("drop-manifests")?;
             let primary = &cluster.primary_engines[s];
             primary.create_table(&simple_schema(tid, "manifest", "id", false))?;
-            let ptr = cluster.slab.put(&[42; 512])?;
+            let len = if s % 2 == 0 {
+                512
+            } else {
+                contracts::slab::MAX_CHUNK_BYTES as usize
+            };
+            let ptr = cluster.slab.put(&vec![42; len])?;
             let count = if s < 2 { 4352 } else { 5120 };
             let mut pins = vec![ptr];
             while pins.len() < count {
@@ -1371,7 +1376,7 @@ mod tests {
             } else {
                 let manifest = ColdSparseManifest {
                     manifest_epoch: 1,
-                    buckets: (0u32..).zip(pins).collect(),
+                    buckets: (0u32..).zip(pins.chunks(256).map(<[_]>::to_vec)).collect(),
                 };
                 (ColdSparseManifest::meta_key(tid, 1)?, manifest.encode()?)
             };

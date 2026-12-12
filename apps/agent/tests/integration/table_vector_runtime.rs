@@ -1003,30 +1003,26 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         )?)?
         .unwrap();
     let csm = ColdSparseManifest::decode(&decode_raw_or_slab(fabric.as_ref(), &raw_csm)?)?;
-    for fb in csm.buckets.values() {
-        let sparse_loc = fabric.directory().locate(fb.slab_id).unwrap();
+    assert!(!csm.buckets.is_empty());
+    assert!(csm.buckets.values().all(|chunks| !chunks.is_empty()));
+    for chunk in csm.buckets.values().flatten() {
+        let sparse_loc = fabric.directory().locate(chunk.slab_id).unwrap();
         let sparse_rec = fabric
             .directory()
-            .lookup_stripe(fb.slab_id, fb.byte_offset)?;
-        let sparse_rel = fb.byte_offset - sparse_rec.header.logical_offset;
+            .lookup_stripe(chunk.slab_id, chunk.byte_offset)?;
+        let sparse_rel = chunk.byte_offset - sparse_rec.header.logical_offset;
         let sparse_shard = (sparse_rel / sparse_rec.header.shard_bytes) as usize;
         let sparse_off = sparse_rec.shard_disk_offsets[sparse_shard].unwrap()
             + u64::from(sparse_rel % sparse_rec.header.shard_bytes);
-        let mut b = local_slab.read_range(
-            ReplicaId(sparse_loc.shards[sparse_shard].replica),
-            fb.slab_id,
-            sparse_shard as u8,
-            sparse_off,
-            1,
-        )?;
+        let replica = ReplicaId(sparse_loc.shards[sparse_shard].replica);
+        let mut b =
+            local_slab.read_range(replica, chunk.slab_id, sparse_shard as u8, sparse_off, 1)?;
         b[0] ^= 0xFF;
-        local_slab.repair_range(
-            ReplicaId(sparse_loc.shards[sparse_shard].replica),
-            fb.slab_id,
-            sparse_shard as u8,
-            sparse_off,
-            &b,
-        )?;
+        local_slab.repair_range(replica, chunk.slab_id, sparse_shard as u8, sparse_off, &b)?;
+        assert_eq!(
+            local_slab.read_range(replica, chunk.slab_id, sparse_shard as u8, sparse_off, 1)?,
+            b
+        );
     }
     let repairs_before_sparse = fabric.stats().reads.hedged_ec_repairs;
     let q = TableEngine::new(store, Arc::clone(&fabric) as Arc<dyn SlabPort>).hybrid_query(

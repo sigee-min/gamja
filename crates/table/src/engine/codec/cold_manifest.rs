@@ -79,7 +79,7 @@ impl<'a> ManifestReader<'a> {
         if self.read::<6>()? != *magic || u16::from_le_bytes(self.read()?) != version {
             return Err(Error::corruption("invalid cold manifest header"));
         }
-        Ok(u64::from_le_bytes(self.read()?))
+        self.u64()
     }
 
     pub(crate) fn count(&mut self, max: usize, label: &'static str) -> Result<usize> {
@@ -88,6 +88,10 @@ impl<'a> ManifestReader<'a> {
             label,
             Endian::Little,
         )
+    }
+
+    pub(crate) fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read()?))
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32> {
