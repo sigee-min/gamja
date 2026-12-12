@@ -64,7 +64,7 @@ pub(crate) fn start_device_authorization(
     issuer: &str,
     tenant: &str,
     client_id: &str,
-    scope: &str,
+    scope: Option<&str>,
 ) -> Result<DeviceAuthReply> {
     let client = dir
         .get_client(tenant, client_id)?
@@ -83,7 +83,12 @@ pub(crate) fn start_device_authorization(
         tenant: tenant.to_owned(),
         client_id: client_id.to_owned(),
         user_code: user_code.clone(),
-        scope: super::oauth::granted_scope(scope, &client.allowed_scopes),
+        scope: client.granted_scope(
+            scope,
+            super::OAuthClientRecord::INTERACTIVE_DEFAULT,
+            None,
+            None,
+        )?,
         authorized_user_id: None,
         denied: false,
         expires_at_sec: exp,
