@@ -26,11 +26,11 @@ fn assert_valid(output: Output) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("valid"));
 }
 
-#[test]
-fn check_config_toml_with_helm_shape() {
+fn check_toml(sqs: &str, table: &str) -> Output {
     let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(
-        br#"
+    write!(
+        file,
+        r#"
 bind = "0.0.0.0:8087"
 metrics_bind = "0.0.0.0:9090"
 region = "us-east-1"
@@ -56,8 +56,8 @@ max_response_bytes = 4194304
 
 [internal_gateways]
 s3_endpoint = "http://gamja-gw-s3:9000"
-sqs_endpoint = "http://gamja-gw-sqs:8085"
-table_endpoint = "http://gamja-gw-table:8000"
+sqs_endpoint = "{sqs}"
+table_endpoint = "{table}"
 
 [auth]
 public_origin = "https://localhost"
@@ -75,11 +75,10 @@ node_id = "gamja-gw-function"
 "#,
     )
     .unwrap();
-    assert_valid(cli().arg(file.path()).output().unwrap());
+    cli().arg(file.path()).output().unwrap()
 }
 
-#[test]
-fn check_config_env_with_compose_shape() {
+fn check_env(sqs: &str, table: &str) -> Output {
     let mut command = cli();
     command.envs([
         ("GAMJA_NODE_ID", "gamja-gw-function-1"),
@@ -89,11 +88,8 @@ fn check_config_env_with_compose_shape() {
         ("GAMJA_PUBLIC_ORIGIN", "https://localhost"),
         ("GAMJA_FUNCTION_MAX_CONNECTIONS", "64"),
         ("GAMJA_FUNCTION_S3_ENDPOINT", "http://gamja-gw-s3:9000"),
-        ("GAMJA_FUNCTION_SQS_ENDPOINT", "http://gamja-gw-sqs:8085"),
-        (
-            "GAMJA_FUNCTION_TABLE_ENDPOINT",
-            "http://gamja-gw-table:8000",
-        ),
+        ("GAMJA_FUNCTION_SQS_ENDPOINT", sqs),
+        ("GAMJA_FUNCTION_TABLE_ENDPOINT", table),
         ("GAMJA_CONTROLLER", "https://gamja-controller:7443"),
         ("GAMJA_JOIN_TOKEN", ""),
         ("GAMJA_PKI_DIR", "/run/gamja/pki"),
@@ -101,5 +97,26 @@ fn check_config_env_with_compose_shape() {
         ("GAMJA_SECURITY_MAX_STALENESS_SECS", "120"),
         ("GAMJA_AUTHZ_BOOTSTRAP_FILE", ""),
     ]);
-    assert_valid(command.output().unwrap());
+    command.output().unwrap()
+}
+
+#[test]
+fn cluster_endpoint_policy_for_toml_and_env() {
+    for check in [check_toml, check_env] {
+        // Both fixtures keep the S3 HTTP origin on a remote host.
+        assert_valid(check(
+            "https://gamja-gw-sqs:8085",
+            "https://gamja-gw-table:8000",
+        ));
+        assert_valid(check("http://127.0.0.1:8085", "http://[::1]:8000"));
+        for (sqs, table) in [
+            ("http://gamja-gw-sqs:8085", "https://gamja-gw-table:8000"),
+            ("https://gamja-gw-sqs:8085", "http://gamja-gw-table:8000"),
+        ] {
+            let output = check(sqs, table);
+            assert!(!output.status.success(), "{sqs} {table}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("loopback-only"), "{error}");
+        }
+    }
 }

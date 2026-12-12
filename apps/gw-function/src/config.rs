@@ -187,6 +187,31 @@ pub struct InternalGateways {
     pub table_endpoint: Option<String>,
 }
 
+impl InternalGateways {
+    /// Bootstrap determines the cluster TLS mode after static configuration checks.
+    pub(crate) fn validate(&self, mtls: Option<bool>) -> Result<()> {
+        let origin = |url: &str| {
+            parse_internal_endpoint(url)
+                .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))
+        };
+        // S3 uses its own HTTP transport, independent of cluster TLS.
+        if let Some(url) = &self.s3_endpoint {
+            origin(url)?;
+        }
+        for url in [&self.sqs_endpoint, &self.table_endpoint]
+            .into_iter()
+            .flatten()
+        {
+            let uri = origin(url)?
+                .origin
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid internal gateway URL".into()))?;
+            gateway_kit::http::validate_cluster_endpoint(&uri, mtls)?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for FunctionGatewayConfig {
     fn default() -> Self {
         let mut base = BaseConfig::with_bind(default_function_bind());
@@ -354,17 +379,7 @@ impl FunctionGatewayConfig {
                 BaseSpec::FUNCTION.invalid_limits_err.into(),
             ));
         }
-        for url in [
-            &self.internal_gateways.s3_endpoint,
-            &self.internal_gateways.sqs_endpoint,
-            &self.internal_gateways.table_endpoint,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            parse_internal_endpoint(url)
-                .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))?;
-        }
+        self.internal_gateways.validate(None)?;
         if let Some(url) = &self.id_vault_url {
             gateway_kit::http::IdVaultStsClient::validate_endpoint(url)?;
         }

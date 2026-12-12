@@ -597,3 +597,55 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     let _ = stop.send(true);
     server.abort();
 }
+
+#[tokio::test]
+async fn create_metadata_limits_guard_signed_s3_requests() {
+    let fixture =
+        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
+    fixture.register_bucket_owner("deploy-bucket", "root");
+    fixture
+        .put_s3_plaintext(
+            "deploy-bucket",
+            "fn.zip",
+            zip_bytes(&[("index.js", "exports.handler = () => true;")]),
+        )
+        .await;
+
+    for (count, bytes, status) in [
+        (51, 4096, StatusCode::BAD_REQUEST),
+        (4096, 4096, StatusCode::BAD_REQUEST),
+        (50, 4097, StatusCode::BAD_REQUEST),
+        (50, 4096, StatusCode::CREATED),
+    ] {
+        let tags: serde_json::Map<_, _> = (0..count)
+            .map(|i| (format!("tag{i}"), json!("ok")))
+            .collect();
+        let response = fixture
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(json!({
+                    "FunctionName": "s3-metadata",
+                    "Runtime": "nodejs22.x",
+                    "Handler": "index.handler",
+                    "Role": ROLE,
+                    "Code": {"S3Bucket":"deploy-bucket","S3Key":"fn.zip"},
+                    "Tags": tags,
+                    "Environment": {"Variables": {"AA": "x".repeat(bytes-2)}},
+                })),
+                &[],
+            )
+            .await;
+        assert_status(&response, status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                response.headers[X_AMZN_ERROR_TYPE],
+                "InvalidParameterValueException"
+            );
+            assert_eq!(fixture.s3_get_count(), 0);
+            fixture.assert_no_lambda_rows_or_blobs();
+        } else {
+            assert_eq!(fixture.s3_get_count(), 1);
+        }
+    }
+}

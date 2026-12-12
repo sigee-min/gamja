@@ -3,6 +3,8 @@
 //! Requests deny unknown members so an unsupported Lambda feature (VPC, layers, image code
 //! sources, ...) fails with a 400 instead of being silently dropped.
 
+mod metadata;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -104,7 +106,9 @@ pub struct CreateFunctionRequest {
     pub publish: bool,
     #[serde(default)]
     pub package_type: PackageType,
+    #[serde(default, deserialize_with = "metadata::architectures")]
     pub architectures: Option<Vec<Architecture>>,
+    #[serde(default, deserialize_with = "metadata::tags")]
     pub tags: Option<BTreeMap<String, String>>,
 }
 
@@ -189,13 +193,14 @@ pub struct AliasRoutingConfiguration {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct TagResourceRequest {
+    #[serde(default, deserialize_with = "metadata::tags")]
     pub tags: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Environment {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "metadata::variables")]
     pub variables: BTreeMap<String, String>,
 }
 
