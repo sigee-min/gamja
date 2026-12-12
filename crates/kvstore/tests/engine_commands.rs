@@ -392,6 +392,12 @@ fn string_commands_and_batch_chunking() {
         exec(&engine, &mut sess, &del),
         RespValue::SimpleError(_)
     ));
+    // One absent root still needs a condition in the full transaction.
+    del[limit + 1] = "missing";
+    assert!(matches!(
+        exec(&engine, &mut sess, &del),
+        RespValue::SimpleError(_)
+    ));
     let invalid = "k".repeat(MAX_KEY_BYTES + 1);
     del[limit + 1] = &invalid;
     assert!(matches!(
@@ -1133,4 +1139,129 @@ fn zset_replans_shared_node_after_sibling_update_and_preserves_prefix_score() {
         RespValue::integer(2)
     );
     assert_eq!(table.row_count(), 0);
+}
+
+#[test]
+fn del_replans_after_creation_or_resurrection_before_commit() {
+    for resurrection in [false, true] {
+        let (engine, table, clock) = make_engine(1000, None);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        assert_eq!(
+            exec(&engine, &mut session, &["SET", "a", "live"]),
+            RespValue::ok()
+        );
+        let reader = KvEngine::new(TableId(7), table.clone(), clock.clone(), None);
+        let writer = KvEngine::new(TableId(7), table.clone(), clock, None);
+        let hooks = table.clone();
+        let race = move || {
+            hooks.set_before_write_hook(Box::new(move || {
+                let mut peer = SessionState::new(3, "ns", "cl", false);
+                assert_eq!(
+                    exec(&writer, &mut peer, &["SET", "b", "new"]),
+                    RespValue::ok()
+                );
+                assert_eq!(
+                    exec(&writer, &mut peer, &["GET", "a"]),
+                    RespValue::bulk("live")
+                );
+            }));
+            let mut client = SessionState::new(2, "ns", "cl", false);
+            assert_eq!(
+                exec(&reader, &mut client, &["DEL", "a", "b"]),
+                RespValue::integer(2)
+            );
+        };
+        if resurrection {
+            assert_eq!(
+                exec(&engine, &mut session, &["SET", "b", "old"]),
+                RespValue::ok()
+            );
+            // Run the race while the first DEL has published B's tombstone but not reclaimed it.
+            table.set_before_query_hook(Box::new(race));
+            assert_eq!(
+                exec(&engine, &mut session, &["DEL", "b"]),
+                RespValue::integer(1)
+            );
+        } else {
+            race();
+        }
+        assert_eq!(table.row_count(), 0);
+    }
+}
+
+fn membership_args(cmd: &str, members: &[String]) -> Vec<String> {
+    let mut args = vec![cmd.to_owned(), "members".to_owned()];
+    for member in members {
+        if cmd == "ZADD" {
+            args.push("1".into());
+        }
+        args.push(member.clone());
+        if cmd == "HSET" {
+            args.push("value".into());
+        }
+    }
+    args
+}
+
+#[test]
+fn collection_noops_replan_when_membership_moves_between_batches() {
+    // Fixed-width, distinct ZM parents keep the endpoints in different batches.
+    let members: Vec<_> = (0..=contracts::table::MAX_BATCH_GET_ITEMS)
+        .map(|i| format!("{i:04}."))
+        .collect();
+    let last = members.len() - 1;
+    for (add, remove, adding) in [
+        ("HSET", "HDEL", false),
+        ("SADD", "SREM", false),
+        ("SADD", "SREM", true),
+        ("ZADD", "ZREM", false),
+        ("ZADD", "ZREM", true),
+    ] {
+        let (engine, table, clock) = make_engine(1000, None);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        let (command, inverse, initial) = if adding {
+            (add, remove, &members[..last])
+        } else {
+            (remove, add, &members[last..])
+        };
+        for chunk in initial.chunks((MAX_TRANSACT_WRITE_ITEMS - 2) / 2) {
+            assert_eq!(
+                run_args(&engine, &mut session, &membership_args(add, chunk)),
+                RespValue::integer(chunk.len() as i64)
+            );
+        }
+
+        // Move the only hit (or only hole) from the unread end to the already read start.
+        let first_change = membership_args(inverse, &members[..1]);
+        let last_change = membership_args(command, &members[last..]);
+        let peer = KvEngine::new(TableId(7), table.clone(), clock, None);
+        let hooks = table.clone();
+        *table.before_batch_get_hook.lock() = Some(Box::new(move || {
+            *hooks.before_batch_get_hook.lock() = Some(Box::new(move || {
+                let mut other = SessionState::new(2, "ns", "cl", false);
+                for change in [first_change, last_change] {
+                    assert_eq!(run_args(&peer, &mut other, &change), RespValue::integer(1));
+                }
+            }));
+        }));
+        let request = membership_args(command, &members);
+        assert_eq!(
+            run_args(&engine, &mut session, &request),
+            RespValue::integer(1),
+            "{command}"
+        );
+        let writes = table.transact_write_calls.load(SeqCst);
+        assert_eq!(
+            run_args(&engine, &mut session, &request),
+            RespValue::integer(0)
+        );
+        assert_eq!(table.transact_write_calls.load(SeqCst), writes);
+        if adding {
+            assert_eq!(
+                exec(&engine, &mut session, &["DEL", "members"]),
+                RespValue::integer(1)
+            );
+        }
+        assert_eq!(table.row_count(), 0);
+    }
 }

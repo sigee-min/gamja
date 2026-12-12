@@ -107,12 +107,22 @@ impl KvEngine {
         self.table.put_item(req).map(|_| ()).map_err(map_write_err)
     }
 
-    /// Hash operations need the length and CAS fence even on a wrong-type string.
-    pub(super) fn get_hash_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
+    /// Read the collection length and CAS fence without fetching a string payload.
+    pub(super) fn get_collection_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
         let projection = format!("{},{}", fence_columns(), schema::ATTR_LEN);
         self.read_item(schema::table_key(pk, META_SK), Some(projection))?
             .map(schema::parse_meta)
             .transpose()
+    }
+
+    /// Batch reads can span multiple snapshots. A no-op has no write CAS, so
+    /// validate the original root with a consistent read before returning zero.
+    pub(super) fn collection_unchanged(
+        &self,
+        pk: &str,
+        original: Option<&KeyMeta>,
+    ) -> Result<bool, RespValue> {
+        Ok(self.get_collection_meta(pk)?.as_ref() == original)
     }
 
     pub(crate) fn get_raw_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {

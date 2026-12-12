@@ -103,7 +103,7 @@ fn hset_atomic(
     operands: &[(&[u8], &[u8])],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = engine.get_hash_meta(pk)?;
+        let raw_meta = engine.get_collection_meta(pk)?;
         let now = engine.now_ms();
         let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
             Some(m) => {
@@ -326,7 +326,7 @@ fn hdel_atomic(
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let Some(prev) = engine
-            .get_hash_meta(pk)?
+            .get_collection_meta(pk)?
             .filter(|m| m.is_live(engine.now_ms()))
         else {
             return Ok(0);
@@ -342,6 +342,9 @@ fn hdel_atomic(
         }
         let existing = engine.batch_get_field_keys(&keys)?;
         if existing.is_empty() {
+            if !engine.collection_unchanged(pk, Some(&prev))? {
+                continue;
+            }
             return Ok(0);
         }
 
@@ -411,7 +414,7 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
     };
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = match engine.get_hash_meta(&pk) {
+        let raw_meta = match engine.get_collection_meta(&pk) {
             Ok(m) => m,
             Err(e) => return e,
         };

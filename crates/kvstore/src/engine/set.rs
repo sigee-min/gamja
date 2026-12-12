@@ -125,6 +125,9 @@ fn sadd_atomic(
             }
         }
         if added == 0 && !is_new {
+            if !engine.collection_unchanged(pk, raw_meta.as_ref())? {
+                continue;
+            }
             return Ok(0);
         }
 
@@ -205,6 +208,9 @@ fn srem_atomic(
         }
         let existing = engine.batch_get_chunked(&keys)?;
         if existing.is_empty() {
+            if !engine.collection_unchanged(pk, Some(&prev))? {
+                continue;
+            }
             return Ok(0);
         }
 

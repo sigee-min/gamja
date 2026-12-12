@@ -129,6 +129,9 @@ fn zadd_atomic(
         )?;
         meta.len = meta.len.saturating_add(added);
         if actions.is_empty() {
+            if !engine.collection_unchanged(pk, current)? {
+                continue;
+            }
             return Ok(0);
         }
 
@@ -209,6 +212,9 @@ fn zrem_atomic(
             operands.iter().map(|&member| (member, None)),
         )?;
         if removed == 0 {
+            if !engine.collection_unchanged(pk, Some(&prev))? {
+                continue;
+            }
             return Ok(0);
         }
 

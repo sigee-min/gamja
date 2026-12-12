@@ -67,16 +67,20 @@ fn del_atomic(
         }
 
         let mut deleted: i64 = 0;
-        let mut actions = Vec::with_capacity(existing.len() * 2);
+        let mut actions = Vec::with_capacity(operands.len() + existing.len());
         let mut reclaim_targets: Vec<(String, KeyMeta)> = Vec::new();
 
         for &(raw_key, ref pk) in operands {
-            let Some(meta) = existing.get(pk) else {
+            let observed = existing.get(pk);
+            // Even skipped operands must still be absent or tombstoned at commit.
+            let Some(meta) = observed.filter(|m| m.kind != KeyType::Deleted) else {
+                actions.push(TransactWriteAction::ConditionCheck {
+                    table_id: engine.table_id(),
+                    key: schema::table_key(pk.clone(), META_SK),
+                    condition: schema::meta_cas_condition(observed),
+                });
                 continue;
             };
-            if matches!(meta.kind, KeyType::Deleted) {
-                continue;
-            }
             if meta.is_live(now) {
                 deleted += 1;
             }
@@ -93,10 +97,6 @@ fn del_atomic(
                 condition: None,
             });
             reclaim_targets.push((pk.clone(), tombstone));
-        }
-
-        if actions.is_empty() {
-            return Ok(0);
         }
 
         match engine.transact_write_cond(actions) {
