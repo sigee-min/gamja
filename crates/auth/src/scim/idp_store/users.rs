@@ -262,13 +262,9 @@ impl IdpDirectoryStore {
             ("payload".to_owned(), AttributeValue::S(payload)),
         ]);
         if !row.email.is_empty() {
-            let email_key = match row.email.split_once('@') {
-                Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
-                None => row.email.clone(),
-            };
             item.insert(
                 "gsi_email_pk".to_owned(),
-                AttributeValue::S(format!("{}#{email_key}", row.tenant)),
+                AttributeValue::S(format!("{}#{}", row.tenant, row.email)),
             );
         }
         let check_req = PutItemReq {

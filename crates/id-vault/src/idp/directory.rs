@@ -63,6 +63,18 @@ pub struct DirectoryService {
     lookup_index_ready: Arc<AtomicBool>,
 }
 
+impl UserRecord {
+    fn directory_email(&mut self) -> contracts::directory::DirectoryEmail<'_> {
+        contracts::directory::DirectoryEmail {
+            address: &mut self.email,
+            verified: &mut self.email_verified,
+            verified_at_ms: &mut self.email_verified_at_ms,
+            pending: &mut self.pending_email,
+            challenge: &mut self.email_challenge,
+        }
+    }
+}
+
 impl DirectoryService {
     pub fn new(
         store: VaultStore,
@@ -148,6 +160,7 @@ impl DirectoryService {
             email_verified: req.email_verified,
             email_verified_at_ms: req.email_verified.then_some(now),
             pending_email: None,
+            email_challenge: None,
             password_hash,
             totp_sealed_b64: None,
             passkeys: Vec::new(),
@@ -353,6 +366,39 @@ impl DirectoryService {
     where
         F: FnMut(&mut UserRecord) -> Result<()>,
     {
+        self.mutate_user(tenant, user_id, |user, prev| {
+            f(user)?;
+            if user.email_verified != prev.email_verified
+                || user.email_verified_at_ms != prev.email_verified_at_ms
+                || user.pending_email != prev.pending_email
+                || user.email_challenge != prev.email_challenge
+            {
+                return Err(Error::Unauthorized);
+            }
+            if user.email != prev.email {
+                let next = std::mem::replace(&mut user.email, prev.email.clone());
+                user.directory_email().replace(&next)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn update_email<F>(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        mut f: F,
+    ) -> Result<UserRecord>
+    where
+        F: FnMut(contracts::directory::DirectoryEmail<'_>) -> Result<()>,
+    {
+        self.mutate_user(tenant, user_id, |user, _| f(user.directory_email()))
+    }
+
+    fn mutate_user<F>(&self, tenant: &str, user_id: &str, mut f: F) -> Result<UserRecord>
+    where
+        F: FnMut(&mut UserRecord, &UserRecord) -> Result<()>,
+    {
         let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
         for _ in 0..8 {
             let (mut user, raw_prev): (UserRecord, String) = self
@@ -360,7 +406,7 @@ impl DirectoryService {
                 .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
                 .ok_or(Error::NotFound)?;
             let prev_snapshot = user.clone();
-            f(&mut user)?;
+            f(&mut user, &prev_snapshot)?;
             if user.tenant != prev_snapshot.tenant || user.user_id != prev_snapshot.user_id {
                 return Err(Error::InvalidArgument("user identity is immutable".into()));
             }

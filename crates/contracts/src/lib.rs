@@ -28,6 +28,7 @@ pub mod containers;
 pub mod controller;
 #[cfg(feature = "object")]
 pub mod delegate;
+pub mod directory;
 #[cfg(feature = "control")]
 pub mod events;
 #[cfg(feature = "files")]

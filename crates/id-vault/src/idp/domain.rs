@@ -4,70 +4,8 @@
 //! domain (`company.com`) or wildcard subdomain (`*.corp.kr`) matching on the canonicalized
 //! ASCII domain after the single `@`, rejecting punycode tricks, CRLF/NUL, and multi-`@`.
 
-use model::{Error, Result};
-
-/// Parse and canonicalize an email address (`local@domain`).
-///
-/// Rejects whitespace, control chars, CRLF, missing/multiple `@`, non-ASCII domains,
-/// trailing dots, and invalid DNS labels.
-pub fn canonicalize_email(raw: &str) -> Result<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 320 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
-        return Err(Error::InvalidArgument(
-            "email address contains invalid length or control characters".into(),
-        ));
-    }
-    let (local, domain) = trimmed
-        .split_once('@')
-        .ok_or_else(|| Error::InvalidArgument("email address must contain '@'".into()))?;
-    if local.is_empty() || local.len() > 64 || domain.contains('@') {
-        return Err(Error::InvalidArgument(
-            "invalid email local part or multiple '@' characters".into(),
-        ));
-    }
-    let canon_domain = canonicalize_domain(domain)?;
-    let canon_email = format!("{local}@{canon_domain}");
-    Ok((canon_email, canon_domain))
-}
-
-fn validate_domain_label(label: &str) -> Result<()> {
-    let bytes = label.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > 63
-        || bytes[0] == b'-'
-        || bytes[bytes.len() - 1] == b'-'
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-    {
-        return Err(Error::InvalidArgument("invalid email domain label".into()));
-    }
-    Ok(())
-}
-
-/// Canonicalize a concrete DNS domain (lowercase ASCII, no punycode `xn--`, no trailing dot).
-pub fn canonicalize_domain(raw: &str) -> Result<String> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty()
-        || lower.len() > 253
-        || lower.starts_with('.')
-        || lower.ends_with('.')
-        || !lower.is_ascii()
-        || !lower.contains('.')
-    {
-        return Err(Error::InvalidArgument("invalid email domain".into()));
-    }
-    for label in lower.split('.') {
-        if label.starts_with("xn--") {
-            return Err(Error::InvalidArgument(
-                "punycode email domains are disallowed".into(),
-            ));
-        }
-        validate_domain_label(label)?;
-    }
-    Ok(lower)
-}
+pub use contracts::directory::{canonicalize_domain, canonicalize_email};
+use model::Result;
 
 /// Canonicalize an allowlist domain pattern (`company.com` or `*.corp.kr`).
 pub fn canonicalize_domain_pattern(raw: &str) -> Result<String> {
