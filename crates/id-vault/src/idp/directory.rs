@@ -1,13 +1,15 @@
 //! Directory CRUD over `_gamja.idp.directory` (Tenants, Users, Groups, JIT memberships, M2M Clients).
 
+mod groups;
+
 use crate::{
     crypto::{KeyHierarchy, open_aead, seal_aead},
     idp::{
         crypto_auth::{hash_password, verify_totp_code},
         domain::{canonicalize_email, is_email_allowed},
         types::{
-            EmailDomainPolicy, GroupMembership, GroupRecord, OAuthClientRecord, PasskeyCredential,
-            TenantRecord, UserRecord, UserStatus, validate_principal_tags,
+            EmailDomainPolicy, OAuthClientRecord, PasskeyCredential, TenantRecord, UserRecord,
+            UserStatus, validate_principal_tags,
         },
     },
     tables::{VaultStore, decode_payload, encode_json_item, set_ttl},
@@ -33,8 +35,6 @@ use std::{
 
 const PK_TENANT_PREFIX: &str = "TENANT#";
 const PK_USER_PREFIX: &str = "USER#";
-const PK_GROUP_PREFIX: &str = "GROUP#";
-const PK_MEMBER_PREFIX: &str = "MEMBER#";
 const PK_CLIENT_PREFIX: &str = "CLIENT#";
 const SK_META: &str = "META";
 use crate::tables::SYSTEM_TENANT;
@@ -61,6 +61,18 @@ pub struct DirectoryService {
     pub authority: Arc<Authority>,
     pub issuer: String,
     lookup_index_ready: Arc<AtomicBool>,
+}
+
+impl UserRecord {
+    fn directory_email(&mut self) -> contracts::directory::DirectoryEmail<'_> {
+        contracts::directory::DirectoryEmail {
+            address: &mut self.email,
+            verified: &mut self.email_verified,
+            verified_at_ms: &mut self.email_verified_at_ms,
+            pending: &mut self.pending_email,
+            challenge: &mut self.email_challenge,
+        }
+    }
 }
 
 impl DirectoryService {
@@ -148,6 +160,7 @@ impl DirectoryService {
             email_verified: req.email_verified,
             email_verified_at_ms: req.email_verified.then_some(now),
             pending_email: None,
+            email_challenge: None,
             password_hash,
             totp_sealed_b64: None,
             passkeys: Vec::new(),
@@ -171,6 +184,7 @@ impl DirectoryService {
         &self,
         user: &UserRecord,
         prev: Option<(&UserRecord, &str)>,
+        verification_token: Option<Item>,
     ) -> Result<()> {
         let condition = auth::scim::user_row_condition(prev.map(|(_, raw)| raw));
         validate_principal_tags(&user.principal_tags)?;
@@ -215,6 +229,16 @@ impl DirectoryService {
             &old_pks,
             &mut actions,
         );
+        // A competing send that loses the USER CAS must also lose its token write.
+        if let Some(item) = verification_token {
+            let token_put = TransactWriteAction::Put {
+                table_id: self.store.ids.idp_tokens,
+                item,
+                condition: None,
+            };
+            token_put.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+            actions.push(token_put);
+        }
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,
             items: actions,
@@ -231,7 +255,7 @@ impl DirectoryService {
                 "reserved local IdP client subject namespace".into(),
             ));
         }
-        self.put_user_transact(user, None)
+        self.put_user_transact(user, None, None)
     }
 
     pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
@@ -353,6 +377,39 @@ impl DirectoryService {
     where
         F: FnMut(&mut UserRecord) -> Result<()>,
     {
+        self.mutate_user(tenant, user_id, |user, prev| {
+            f(user)?;
+            if user.email_verified != prev.email_verified
+                || user.email_verified_at_ms != prev.email_verified_at_ms
+                || user.pending_email != prev.pending_email
+                || user.email_challenge != prev.email_challenge
+            {
+                return Err(Error::Unauthorized);
+            }
+            if user.email != prev.email {
+                let next = std::mem::replace(&mut user.email, prev.email.clone());
+                user.directory_email().replace(&next)?;
+            }
+            Ok(None)
+        })
+    }
+
+    pub(super) fn update_email<F>(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        mut f: F,
+    ) -> Result<UserRecord>
+    where
+        F: FnMut(contracts::directory::DirectoryEmail<'_>) -> Result<Option<Item>>,
+    {
+        self.mutate_user(tenant, user_id, |user, _| f(user.directory_email()))
+    }
+
+    fn mutate_user<F>(&self, tenant: &str, user_id: &str, mut f: F) -> Result<UserRecord>
+    where
+        F: FnMut(&mut UserRecord, &UserRecord) -> Result<Option<Item>>,
+    {
         let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
         for _ in 0..8 {
             let (mut user, raw_prev): (UserRecord, String) = self
@@ -360,7 +417,7 @@ impl DirectoryService {
                 .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
                 .ok_or(Error::NotFound)?;
             let prev_snapshot = user.clone();
-            f(&mut user)?;
+            let verification_token = f(&mut user, &prev_snapshot)?;
             if user.tenant != prev_snapshot.tenant || user.user_id != prev_snapshot.user_id {
                 return Err(Error::InvalidArgument("user identity is immutable".into()));
             }
@@ -375,7 +432,11 @@ impl DirectoryService {
                     .checked_add(1)
                     .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
             );
-            match self.put_user_transact(&user, Some((&prev_snapshot, &raw_prev))) {
+            match self.put_user_transact(
+                &user,
+                Some((&prev_snapshot, &raw_prev)),
+                verification_token,
+            ) {
                 Ok(()) => return Ok(user),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
@@ -431,112 +492,6 @@ impl DirectoryService {
             )?;
         }
         Ok(updated)
-    }
-
-    pub fn create_group(
-        &self,
-        tenant: &str,
-        group_name: &str,
-        principal_tags: BTreeMap<String, String>,
-    ) -> Result<GroupRecord> {
-        validate_principal_tags(&principal_tags)?;
-        let now = now_ms();
-        let rec = GroupRecord {
-            tenant: tenant.to_owned(),
-            group_name: group_name.to_owned(),
-            principal_tags,
-            created_at_ms: now,
-            group_id: None,
-            external_id: None,
-            updated_at_ms: now,
-        };
-        let pk = format!("{PK_GROUP_PREFIX}{tenant}#{group_name}");
-        let entity_sk = format!("{tenant}#{group_name}");
-        self.store
-            .put_json(self.store.ids.idp_directory, &pk, SK_META, &rec, |item| {
-                item.insert("entity_kind".to_owned(), AttributeValue::S("GROUP".into()));
-                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
-                item.insert(
-                    "gsi_tenant_group_pk".to_owned(),
-                    AttributeValue::S(format!("{tenant}#{group_name}")),
-                );
-            })?;
-        Ok(rec)
-    }
-
-    pub fn add_group_membership(
-        &self,
-        tenant: &str,
-        user_id: &str,
-        group_name: &str,
-        ttl_secs: Option<u64>,
-    ) -> Result<GroupMembership> {
-        let expires_at_sec = ttl_secs
-            .map(|ttl| {
-                now_secs()
-                    .checked_add(ttl)
-                    .filter(|_| ttl > 0)
-                    .ok_or_else(|| {
-                        Error::InvalidArgument(
-                            "ttl_secs must be positive and fit the expiration timestamp".into(),
-                        )
-                    })
-            })
-            .transpose()?;
-        let mem = GroupMembership {
-            tenant: tenant.to_owned(),
-            user_id: user_id.to_owned(),
-            group_name: group_name.to_owned(),
-            expires_at_sec,
-            granted_at_ms: now_ms(),
-        };
-        let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
-        self.store.put_json(
-            self.store.ids.idp_directory,
-            &pk,
-            group_name,
-            &mem,
-            |item| {
-                set_ttl(item, expires_at_sec);
-                item.insert(
-                    "gsi_tenant_group_pk".to_owned(),
-                    AttributeValue::S(format!("{tenant}#{group_name}")),
-                );
-            },
-        )?;
-        Ok(mem)
-    }
-
-    /// Resolve active (non-expired JIT) group memberships and merged group PrincipalTags for a user.
-    pub fn effective_groups_and_tags(
-        &self,
-        tenant: &str,
-        user_id: &str,
-    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-        let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
-        let items = self
-            .store
-            .query_pk(self.store.ids.idp_directory, &pk, None, true, 256)?;
-        let now = now_secs();
-        let mut groups = Vec::new();
-        let mut tags = BTreeMap::new();
-        for item in items {
-            let mem: GroupMembership = decode_payload(&item)?;
-            if mem.expires_at_sec.is_some_and(|exp| exp <= now) {
-                continue;
-            }
-            let gpk = format!("{PK_GROUP_PREFIX}{tenant}#{}", mem.group_name);
-            if let Some(grp) =
-                self.store
-                    .get_json::<GroupRecord>(self.store.ids.idp_directory, &gpk, SK_META)?
-            {
-                for (k, v) in grp.principal_tags {
-                    tags.insert(k, v);
-                }
-            }
-            groups.push(mem.group_name);
-        }
-        Ok((groups, tags))
     }
 
     pub fn upsert_client(

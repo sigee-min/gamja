@@ -7,7 +7,7 @@ use crate::{
         domain::{canonicalize_email, is_email_allowed},
         mail::{MailMessage, MailSender, load_email_settings, send_with_settings},
     },
-    tables::{VaultStore, set_ttl},
+    tables::{VaultStore, encode_json_item, set_ttl},
 };
 use model::{
     Error, Result,
@@ -142,16 +142,6 @@ impl EmailVerifier {
         self.check_rate_limit(&format!("addr:{}:{target_email}", req.tenant))?;
         self.check_rate_limit(&format!("ip:{source_ip}"))?;
 
-        if req.email.is_some() && target_email != user.email {
-            let pending = target_email.clone();
-            self.dir.update_user_cas(&req.tenant, &req.user_id, |u| {
-                if pending != u.email {
-                    u.pending_email = Some(pending.clone());
-                }
-                Ok(())
-            })?;
-        }
-
         let mut rand_bytes = [0u8; 32];
         getrandom::fill(&mut rand_bytes).map_err(|_| Error::backend_message("CSPRNG failure"))?;
         let mut salt = [0u8; 16];
@@ -178,13 +168,22 @@ impl EmailVerifier {
             consumed: false,
         };
         let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
-        self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-                set_ttl(item, Some(exp));
-                item.insert(
-                    "consumed".to_owned(),
-                    contracts::table::AttributeValue::Bool(false),
-                );
+        self.dir
+            .update_email(&req.tenant, &req.user_id, |mut email| {
+                if *email.address != user.email || *email.challenge != user.email_challenge {
+                    return Err(Error::Conflict(
+                        "email changed during verification request".into(),
+                    ));
+                }
+                email.issue(&target_email, salt);
+                encode_json_item(&pk, SK_META, &rec, |item| {
+                    set_ttl(item, Some(exp));
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(false),
+                    );
+                })
+                .map(Some)
             })?;
 
         let settings = load_email_settings(&self.store, &req.tenant)?;
@@ -270,18 +269,6 @@ impl EmailVerifier {
             return Err(Error::Unauthorized);
         }
 
-        let user = self
-            .dir
-            .get_user(&req.tenant, &req.user_id)?
-            .ok_or(Error::NotFound)?;
-        // Enforce strict binding between the verification token and the account's current or
-        // pending email address.
-        if rec.target_email != user.email
-            && user.pending_email.as_deref() != Some(rec.target_email.as_str())
-        {
-            return Err(Error::Unauthorized);
-        }
-
         rec.consumed = true;
         let exp = Some(rec.expires_at_sec);
         let cond = exact_unconsumed_condition(&raw_prev);
@@ -306,20 +293,12 @@ impl EmailVerifier {
             })?;
 
         let verified_at = now_ms();
-        let target_email = rec.target_email.clone();
-        let updated = self.dir.update_user_cas(&req.tenant, &req.user_id, |u| {
-            if target_email != u.email && u.pending_email.as_deref() != Some(target_email.as_str())
-            {
-                return Err(Error::Unauthorized);
-            }
-            if u.pending_email.as_deref() == Some(target_email.as_str()) {
-                u.email = target_email.clone();
-                u.pending_email = None;
-            }
-            u.email_verified = true;
-            u.email_verified_at_ms = Some(verified_at);
-            Ok(())
-        })?;
+        let updated = self
+            .dir
+            .update_email(&req.tenant, &req.user_id, |mut email| {
+                email.confirm(&rec.target_email, rec.salt, verified_at)?;
+                Ok(None)
+            })?;
 
         self.audit.record(AuditInput {
             tenant: &req.tenant,

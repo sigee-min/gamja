@@ -97,6 +97,8 @@ pub struct UserRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) email_challenge: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_sealed_b64: Option<String>,

@@ -41,6 +41,10 @@ pub(super) struct IdpUserRow {
     pub(super) email_verified: bool,
     #[serde(default)]
     pub(super) email_verified_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email_challenge: Option<[u8; 16]>,
     #[serde(default = "default_status")]
     pub(super) status: String,
     #[serde(default)]
@@ -67,8 +71,7 @@ impl IdpUserRow {
     pub(super) fn from_scim(user: &ScimUserRecord, existing: Option<Self>) -> Result<Self> {
         let updated_at_ms = user.updated_at.saturating_mul(1_000);
         let status = if user.active { "active" } else { "suspended" }.to_owned();
-        let email = user.email.clone().unwrap_or_default();
-        Ok(match existing {
+        let mut row = match existing {
             Some(mut prev) => {
                 prev.revocation_gen = next_user_revocation_gen(
                     prev.revocation_gen,
@@ -76,7 +79,6 @@ impl IdpUserRow {
                     user.active,
                 )?;
                 prev.user_id = user.id.clone();
-                prev.email = email;
                 prev.status = status;
                 prev.updated_at_ms = updated_at_ms.max(
                     prev.updated_at_ms
@@ -93,7 +95,9 @@ impl IdpUserRow {
             None => Self {
                 tenant: SCIM_TENANT.to_owned(),
                 user_id: user.id.clone(),
-                email,
+                email: String::new(),
+                pending_email: None,
+                email_challenge: None,
                 email_verified: false,
                 email_verified_at_ms: None,
                 status,
@@ -107,7 +111,16 @@ impl IdpUserRow {
                 revocation_gen: u64::from(!user.active),
                 extra: BTreeMap::new(),
             },
-        })
+        };
+        contracts::directory::DirectoryEmail {
+            address: &mut row.email,
+            verified: &mut row.email_verified,
+            verified_at_ms: &mut row.email_verified_at_ms,
+            pending: &mut row.pending_email,
+            challenge: &mut row.email_challenge,
+        }
+        .replace(user.email.as_deref().unwrap_or_default())?;
+        Ok(row)
     }
 
     pub(super) fn into_scim(self) -> ScimUserRecord {

@@ -31,6 +31,7 @@ use std::{
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
 };
 
@@ -47,6 +48,7 @@ struct BarrierTablePort {
     inner: Arc<dyn TablePort>,
     target_table: TableId,
     get_barrier: Mutex<Option<GetBarrier>>,
+    before_write: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     put_conflicts: AtomicUsize,
 }
 
@@ -56,6 +58,7 @@ impl BarrierTablePort {
             inner,
             target_table,
             get_barrier: Mutex::new(None),
+            before_write: Mutex::new(None),
             put_conflicts: AtomicUsize::new(0),
         }
     }
@@ -80,6 +83,14 @@ impl BarrierTablePort {
         (read_done, release)
     }
 
+    fn pause_before_write(&self) {
+        let pause = self.before_write.lock().take();
+        if let Some((ready, resume)) = pause {
+            ready.send(()).expect("signal paused send");
+            resume.recv().expect("resume send");
+        }
+    }
+
     fn put_conflicts(&self) -> usize {
         self.put_conflicts.load(Ordering::SeqCst)
     }
@@ -87,6 +98,9 @@ impl BarrierTablePort {
 
 impl TablePort for BarrierTablePort {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        if req.table_id == self.target_table {
+            self.pause_before_write();
+        }
         let res = self.inner.put_item(req);
         if req.table_id == self.target_table && matches!(res, Err(Error::Conflict(_))) {
             self.put_conflicts.fetch_add(1, Ordering::SeqCst);
@@ -141,6 +155,13 @@ impl TablePort for BarrierTablePort {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        if req
+            .items
+            .iter()
+            .any(|action| action.table_id() == self.target_table)
+        {
+            self.pause_before_write();
+        }
         self.inner.transact_write(req)
     }
 
@@ -582,5 +603,259 @@ async fn emailed_confirmation_flow_passes_public_ingress_routing_boundary() -> R
     let u = h.svc.dir.get_user("acme", "carol")?.expect("user");
     assert!(u.email_verified);
     assert_eq!(u.email, "new-carol@acme.test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_send_cannot_overwrite_a_newer_challenge() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x47; 32]))).await?;
+    h.svc.bootstrap_auto_unseal()?;
+    h.svc.dir.create_user(&CreateUserReq {
+        tenant: "root".into(),
+        user_id: "alice".into(),
+        email: "alice@acme.test".into(),
+        password: None,
+        email_verified: false,
+        principal_tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+    })?;
+
+    // Intercept both standalone and transactional token writes from A only.
+    let port = Arc::new(BarrierTablePort::new(
+        h.engine.clone(),
+        h.svc.store.ids.idp_tokens,
+    ));
+    let (ready, paused) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    *port.before_write.lock() = Some((ready, release));
+    let store = VaultStore::new(port, h.svc.store.ids);
+    let mut dir = h.svc.dir.clone();
+    dir.store = store.clone();
+    let verifier = EmailVerifier::new(
+        store,
+        dir,
+        Arc::clone(&h.svc.audit),
+        "https://id.gamja.test".into(),
+        Some(h.mail.clone()),
+    );
+    let keys = Arc::clone(&h.svc.keys);
+    let first = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(verifier.send_verification(
+            &keys,
+            &SendVerificationReq {
+                tenant: "root".into(),
+                user_id: "alice".into(),
+                email: Some("first@acme.test".into()),
+            },
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        ))
+    });
+    paused
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("A reached token write");
+    let second = issue_email(&h, Some("second@acme.test")).await;
+    resume.send(()).expect("release A");
+    assert!(matches!(
+        first.await.expect("join A"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        h.mail.sent.lock().is_empty(),
+        "A must not deliver a stale code"
+    );
+    let verified = h.svc.email_verifier.verify_code(&second?)?;
+    assert!(verified.verified);
+    assert_eq!(verified.email, "second@acme.test");
+    Ok(())
+}
+
+async fn issue_email(
+    h: &crate::tests::TestVaultHandle,
+    target: Option<&str>,
+) -> Result<VerifyEmailReq> {
+    h.svc
+        .email_verifier
+        .send_verification(
+            &h.svc.keys,
+            &SendVerificationReq {
+                tenant: "root".into(),
+                user_id: "alice".into(),
+                email: target.map(str::to_owned),
+            },
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        )
+        .await?;
+    let mail = h.mail.sent.lock().pop().expect("sent challenge");
+    Ok(VerifyEmailReq {
+        tenant: "root".into(),
+        user_id: "alice".into(),
+        otp: Some(extract_otp(&mail.text_body)),
+        magic_token: None,
+    })
+}
+
+async fn replace_address(
+    h: &crate::tests::TestVaultHandle,
+    scim: bool,
+    address: Option<&str>,
+) -> Result<()> {
+    if scim {
+        let emails: Vec<_> = address
+            .into_iter()
+            .map(|value| json!({"value":value,"primary":true}))
+            .collect();
+        let request = hyper::Request::put("/scim/v2/Users/alice")
+            .header("authorization", "Bearer test-static-scim-bearer")
+            .header("content-type", "application/scim+json")
+            .body(http_body_util::Full::new(Bytes::from(
+                json!({"userName":"alice","active":true,"emails":emails}).to_string(),
+            )))
+            .expect("SCIM replacement");
+        let response = h
+            .svc
+            .authority
+            .handle_buffered_http_request(
+                request,
+                auth::http::front_door::FrontDoorTransport::direct_plaintext(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                ),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    } else {
+        h.svc.dir.update_user_cas("root", "alice", |user| {
+            user.email = address.unwrap_or_default().to_owned();
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn restart_directory(h: &mut crate::tests::TestVaultHandle) -> Result<()> {
+    h.svc = crate::IdVaultService::new(
+        h.svc.store.clone(),
+        h.svc.authority.clone(),
+        Arc::new(StaticAutoUnseal::from_bytes([0x46; 32])),
+        crate::IdVaultConfig {
+            issuer: "https://id.gamja.test".into(),
+            ..Default::default()
+        },
+        Some(h.mail.clone()),
+    );
+    h.svc.bootstrap_auto_unseal()?;
+    Ok(())
+}
+
+fn check_minted_email(svc: &crate::IdVaultService, address: &str, verified: bool) -> Result<()> {
+    let verifier = "verifier-12345678901234567890123456789012345678901234";
+    let code = svc
+        .idp
+        .issue_auth_code(&crate::idp::oauth::IssueAuthCodeReq {
+            tenant: "root".into(),
+            user_id: "alice".into(),
+            client_id: "web".into(),
+            redirect_uri: "https://app.example/cb".into(),
+            scope: "openid email".into(),
+            code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+            code_challenge_method: "S256".into(),
+            nonce: None,
+            session_tags: BTreeMap::new(),
+        })?;
+    let tokens = svc
+        .idp
+        .exchange_auth_code(&code, "web", "https://app.example/cb", verifier)?;
+    let claims = svc.idp.verify_access_token(&tokens.access_token)?;
+    assert_eq!(claims.email.as_deref(), Some(address));
+    assert_eq!(claims.email_verified, Some(verified));
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_email_proof_is_bound_across_scim_and_idp_restarts() -> Result<()> {
+    for scim in [true, false] {
+        let mut h = crate::tests::open_test_vault_with_auth(
+            Arc::new(StaticAutoUnseal::from_bytes([0x46; 32])),
+            |cfg| {
+                cfg.network.allow_insecure_loopback = true;
+                cfg.providers.scim = auth::ScimConfig {
+                    enabled: true,
+                    static_bearer_token: Some(zeroize::Zeroizing::new(
+                        "test-static-scim-bearer".into(),
+                    )),
+                    ..auth::ScimConfig::new()
+                };
+            },
+        )
+        .await?;
+        h.svc.bootstrap_auto_unseal()?;
+        h.svc.dir.create_user(&CreateUserReq {
+            tenant: "root".into(),
+            user_id: "alice".into(),
+            email: "alice@acme.test".into(),
+            password: None,
+            email_verified: false,
+            principal_tags: BTreeMap::new(),
+            transitive_tag_keys: vec![],
+        })?;
+        h.svc.dir.upsert_client(
+            OAuthClientRecord {
+                tenant: "root".into(),
+                client_id: "web".into(),
+                confidential: false,
+                client_secret_hash: None,
+                redirect_uris: vec!["https://app.example/cb".into()],
+                allowed_scopes: vec!["openid".into(), "email".into()],
+                principal_tags: BTreeMap::new(),
+                transitive_tag_keys: vec![],
+                revocation_webhook_url: None,
+                enabled: true,
+                created_at_ms: model::time::now_ms(),
+            },
+            None,
+        )?;
+        let initial = issue_email(&h, None).await?;
+        let proof = h.svc.email_verifier.verify_code(&initial)?;
+        let next = "Alice@acme.test";
+        let stale = issue_email(&h, Some(next)).await?;
+        replace_address(&h, scim, Some("alice@ACME.TEST")).await?;
+        restart_directory(&mut h)?;
+        let same = h.svc.dir.get_user("root", "alice")?.expect("user");
+        assert!(same.email_verified);
+        assert_eq!(same.email_verified_at_ms, Some(proof.email_verified_at_ms));
+        assert_eq!(same.pending_email.as_deref(), Some(next));
+        check_minted_email(&h.svc, "alice@acme.test", true)?;
+
+        // Replacing with the pending target must not authorize its old code.
+        replace_address(&h, scim, Some(next)).await?;
+        restart_directory(&mut h)?;
+        let replaced = h.svc.dir.get_user("root", "alice")?.expect("user");
+        assert!(!replaced.email_verified);
+        assert_eq!(replaced.email_verified_at_ms, None);
+        assert_eq!(replaced.pending_email, None);
+        assert_eq!(replaced.email_challenge, None);
+        assert!(matches!(
+            h.svc.email_verifier.verify_code(&stale),
+            Err(Error::Unauthorized)
+        ));
+        check_minted_email(&h.svc, next, false)?;
+        let fresh = issue_email(&h, None).await?;
+        h.svc.email_verifier.verify_code(&fresh)?;
+        check_minted_email(&h.svc, next, true)?;
+
+        let old = issue_email(&h, None).await?;
+        replace_address(&h, scim, None).await?;
+        restart_directory(&mut h)?;
+        let removed = h.svc.dir.get_user("root", "alice")?.expect("user");
+        assert!(removed.email.is_empty());
+        assert!(!removed.email_verified);
+        assert_eq!(removed.email_verified_at_ms, None);
+        assert_eq!(removed.pending_email, None);
+        assert_eq!(removed.email_challenge, None);
+        replace_address(&h, scim, Some(next)).await?;
+        assert!(matches!(
+            h.svc.email_verifier.verify_code(&old),
+            Err(Error::Unauthorized)
+        ));
+    }
     Ok(())
 }
