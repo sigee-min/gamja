@@ -2,7 +2,7 @@
 
 use super::{
     SIGV4_ALGORITHM, SigV4Credentials, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD,
-    canonical::{CanonicalRequestPrefix, canonical_uri, normalize_header_value, parse_amz_date},
+    canonical::{CanonicalHeaders, CanonicalRequestPrefix, canonical_uri, parse_amz_date},
     crypto::sha256_hex,
     derive_signing_key,
 };
@@ -14,7 +14,7 @@ use model::{
     encoding::{uri_encode, uri_encode_bytes},
     hex::decode_array_exact,
 };
-use std::{collections::BTreeMap, fmt};
+use std::fmt;
 
 /// SHA-256 hex digest of an empty request payload (`""`).
 pub const EMPTY_BODY_SHA256: &str =
@@ -254,11 +254,9 @@ fn build_presign_headers(
     extra_headers: &[(&str, &str)],
     default_host: &str,
 ) -> Result<(String, String)> {
-    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, value) in extra_headers {
-        let lower = name.to_ascii_lowercase();
-        if lower.is_empty()
-            || !lower
+    for (name, _) in extra_headers {
+        if name.is_empty()
+            || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
@@ -266,30 +264,10 @@ fn build_presign_headers(
                 "invalid SigV4 signed header name".into(),
             ));
         }
-        grouped
-            .entry(lower)
-            .or_default()
-            .push(normalize_header_value(value));
     }
-    grouped
-        .entry("host".to_owned())
-        .or_insert_with(|| vec![normalize_header_value(default_host)]);
-
-    let mut canonical_headers = String::new();
-    let mut signed_names = Vec::with_capacity(grouped.len());
-    for (name, values) in &grouped {
-        canonical_headers.push_str(name);
-        canonical_headers.push(':');
-        for (idx, value) in values.iter().enumerate() {
-            if idx > 0 {
-                canonical_headers.push(',');
-            }
-            canonical_headers.push_str(value);
-        }
-        canonical_headers.push('\n');
-        signed_names.push(name.as_str());
-    }
-    Ok((canonical_headers, signed_names.join(";")))
+    let mut headers = CanonicalHeaders::from_pairs(extra_headers);
+    headers.ensure_host(default_host);
+    Ok(headers.render())
 }
 
 fn join_encoded_query(pairs: &[(String, String)]) -> String {
