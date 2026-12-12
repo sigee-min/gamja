@@ -11,12 +11,17 @@ use crate::{
 };
 use model::{
     Error, Result,
-    cache::ShardedTtlClockCache,
+    cache::{DEFAULT_SHARDS, TtlCache},
     crypto::ct_eq_32,
     time::{now_ms, now_secs},
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const VERIFICATION_TTL_SECS: u64 = 15 * 60;
 const MAX_VERIFY_ATTEMPTS: u32 = 5;
@@ -82,12 +87,46 @@ fn salted_hash(salt: &[u8; 16], secret: &str) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+struct SendLimits {
+    hash: RandomState,
+    shards: [Mutex<TtlCache<String, u32>>; DEFAULT_SHARDS],
+}
+
+impl SendLimits {
+    fn new() -> Self {
+        Self {
+            hash: RandomState::new(),
+            shards: std::array::from_fn(|_| {
+                Mutex::new(TtlCache::new(
+                    RATE_LIMIT_CAP / DEFAULT_SHARDS,
+                    RATE_LIMIT_WINDOW,
+                ))
+            }),
+        }
+    }
+
+    fn admit(&self, key: &str, now: impl FnOnce() -> Instant) -> Result<()> {
+        let index = self.hash.hash_one(key) as usize % self.shards.len();
+        let mut shard = self.shards[index].lock();
+        // Sample monotonic time after locking. Only accepted sends refresh the window.
+        let now = now();
+        let count = shard.get_at(key, now).copied().unwrap_or(0);
+        if count >= MAX_SENDS_PER_WINDOW {
+            return Err(Error::ResourceExhausted(
+                "email verification rate limit exceeded".into(),
+            ));
+        }
+        shard.insert_with_ttl_at(key.to_owned(), count + 1, RATE_LIMIT_WINDOW, now);
+        Ok(())
+    }
+}
+
 pub struct EmailVerifier {
     store: VaultStore,
     dir: DirectoryService,
     audit: Arc<AuditLog>,
     issuer: String,
-    rate_limits: ShardedTtlClockCache<String, u32>,
+    rate_limits: SendLimits,
     override_sender: Option<Arc<dyn MailSender>>,
 }
 
@@ -104,20 +143,13 @@ impl EmailVerifier {
             dir,
             audit,
             issuer,
-            rate_limits: ShardedTtlClockCache::new(RATE_LIMIT_CAP, RATE_LIMIT_WINDOW),
+            rate_limits: SendLimits::new(),
             override_sender,
         }
     }
 
     fn check_rate_limit(&self, key: &str) -> Result<()> {
-        let count = self.rate_limits.get(key).unwrap_or(0);
-        if count >= MAX_SENDS_PER_WINDOW {
-            return Err(Error::ResourceExhausted(
-                "email verification rate limit exceeded".into(),
-            ));
-        }
-        self.rate_limits.insert(key.to_owned(), count + 1);
-        Ok(())
+        self.rate_limits.admit(key, Instant::now)
     }
 
     pub async fn send_verification(
@@ -397,5 +429,70 @@ fn exact_unconsumed_condition(prev_payload: &str) -> contracts::table::Condition
         expression: "attribute_exists(pk) AND consumed = :false AND payload = :prev".to_owned(),
         expr_attr_names: std::collections::BTreeMap::new(),
         expr_attr_values,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    const BUCKETS: [&str; 2] = ["addr:tenant:user@example.org", "ip:192.0.2.1"];
+
+    #[test]
+    fn only_one_caller_gets_the_last_send_per_bucket() {
+        let limits = SendLimits::new();
+        let now = Instant::now();
+        for key in BUCKETS {
+            for _ in 1..MAX_SENDS_PER_WINDOW {
+                limits.admit(key, || now).unwrap();
+            }
+            const CALLERS: usize = 8;
+            let start = Barrier::new(CALLERS);
+            std::thread::scope(|scope| {
+                let callers = (0..CALLERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            limits.admit(key, || now)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut admitted = 0;
+                for caller in callers {
+                    match caller.join().unwrap() {
+                        Ok(()) => admitted += 1,
+                        Err(Error::ResourceExhausted(_)) => {}
+                        Err(err) => panic!("unexpected admission error {err}"),
+                    }
+                }
+                assert_eq!(admitted, 1, "{key}");
+            });
+        }
+    }
+
+    #[test]
+    fn only_accepted_sends_extend_each_bucket_window() {
+        let limits = SendLimits::new();
+        let first = Instant::now();
+        let last = first + Duration::from_secs(1);
+        let expiry = last + RATE_LIMIT_WINDOW;
+        for key in BUCKETS {
+            limits.admit(key, || first).unwrap();
+            for _ in 1..MAX_SENDS_PER_WINDOW {
+                limits.admit(key, || last).unwrap();
+            }
+            assert!(matches!(
+                limits.admit(key, || expiry - Duration::from_nanos(1)),
+                Err(Error::ResourceExhausted(_))
+            ));
+            for _ in 0..MAX_SENDS_PER_WINDOW {
+                limits.admit(key, || expiry).unwrap();
+            }
+            assert!(matches!(
+                limits.admit(key, || expiry),
+                Err(Error::ResourceExhausted(_))
+            ));
+        }
     }
 }
