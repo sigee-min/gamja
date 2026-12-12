@@ -50,8 +50,9 @@ pub(super) fn setup_roles(
             ]}),
         ];
         if ns == "tenant-a" {
+            // Projection branches use the namespace projection:<id> as the stack account.
             statements.push(serde_json::json!({
-                "Effect":"Allow", "Action":branch::GET_BRANCH, "Resource":stack_arn("*", "projection", "*")
+                "Effect":"Allow", "Action":branch::GET_BRANCH, "Resource":stack_arn("*", "projection:*", "*")
             }));
         }
         let policy = serde_json::json!({"Version":"2012-10-17", "Statement":statements});
