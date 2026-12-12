@@ -412,13 +412,13 @@ pub(crate) async fn read_smtp_reply_with_timeout<R: AsyncRead + Unpin>(
 }
 
 async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
-    mut reader: BufReader<TlsStream<S>>,
+    reader: &mut BufReader<TlsStream<S>>,
     sender: &SmtpTlsSender,
     msg: &MailMessage,
 ) -> Result<()> {
     let ehlo = format!("EHLO {}\r\n", sender.host);
     reader.get_mut().write_all(ehlo.as_bytes()).await?;
-    read_smtp_reply(&mut reader, "250").await?;
+    read_smtp_reply(reader, "250").await?;
 
     if let (Some(user), Some(pass)) = (&sender.username, &sender.password) {
         reject_header_injection(user, "smtp_username")?;
@@ -430,24 +430,23 @@ async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
         let b64 = Zeroizing::new(STANDARD.encode(plain.as_slice()));
         let auth_cmd = Zeroizing::new(format!("AUTH PLAIN {}\r\n", b64.as_str()));
         reader.get_mut().write_all(auth_cmd.as_bytes()).await?;
-        read_smtp_reply(&mut reader, "235").await?;
+        read_smtp_reply(reader, "235").await?;
     }
 
     let mail_from = format!("MAIL FROM:<{}>\r\n", msg.from);
     reader.get_mut().write_all(mail_from.as_bytes()).await?;
-    read_smtp_reply(&mut reader, "250").await?;
+    read_smtp_reply(reader, "250").await?;
 
     let rcpt_to = format!("RCPT TO:<{}>\r\n", msg.to);
     reader.get_mut().write_all(rcpt_to.as_bytes()).await?;
-    read_smtp_reply(&mut reader, "250").await?;
+    read_smtp_reply(reader, "250").await?;
 
     reader.get_mut().write_all(b"DATA\r\n").await?;
-    read_smtp_reply(&mut reader, "354").await?;
+    read_smtp_reply(reader, "354").await?;
 
     data::write_data(reader.get_mut(), msg).await?;
-    read_smtp_reply(&mut reader, "250").await?;
+    read_smtp_reply(reader, "250").await?;
 
-    let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
     Ok(())
 }
 
@@ -455,31 +454,55 @@ async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
 impl MailSender for SmtpTlsSender {
     async fn send(&self, msg: &MailMessage) -> Result<()> {
         validate_mail_message(msg)?;
-        let addr = resolve_smtp_addr(&self.host, self.port, self.allow_loopback).await?;
-        if !is_loopback_ip(addr.ip()) && !(self.implicit_tls || self.port != 25) {
-            return Err(Error::Unauthorized);
-        }
-        let tcp = tokio::time::timeout(SMTP_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "SMTP connect",
-                ))
-            })?
-            .map_err(Error::Io)?;
-        self.deliver(tcp, &TlsConnector::from(webpki_tls_config()?), msg)
-            .await
+        self.deliver(
+            self.connect(),
+            &TlsConnector::from(webpki_tls_config()?),
+            msg,
+        )
+        .await
     }
 }
 
 impl SmtpTlsSender {
+    async fn connect(&self) -> Result<TcpStream> {
+        let addr = resolve_smtp_addr(&self.host, self.port, self.allow_loopback).await?;
+        if !is_loopback_ip(addr.ip()) && !(self.implicit_tls || self.port != 25) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(TcpStream::connect(addr).await?)
+    }
+
     async fn deliver<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: S,
+        connect: impl Future<Output = Result<S>>,
         connector: &TlsConnector,
         msg: &MailMessage,
     ) -> Result<()> {
+        // DNS, TCP, TLS and every command share the same budget.
+        let deadline = tokio::time::Instant::now() + SMTP_TIMEOUT;
+        let mut tls = tokio::time::timeout_at(deadline, async {
+            let mut tls = self.negotiate(connect.await?, connector).await?;
+            send_smtp_commands(&mut tls, self, msg).await?;
+            Ok::<_, Error>(tls)
+        })
+        .await
+        .map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "SMTP delivery",
+            ))
+        })??;
+
+        // DATA was accepted. A stalled QUIT must not trigger a duplicate delivery.
+        let _ = tokio::time::timeout_at(deadline, tls.get_mut().write_all(b"QUIT\r\n")).await;
+        Ok(())
+    }
+
+    async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        connector: &TlsConnector,
+    ) -> Result<BufReader<TlsStream<S>>> {
         let server_name = ServerName::try_from(self.host.clone())
             .map_err(|_| Error::InvalidArgument("invalid SMTP TLS server name".into()))?;
 
@@ -503,7 +526,7 @@ impl SmtpTlsSender {
         if self.implicit_tls {
             read_smtp_reply(&mut tls, "220").await?;
         }
-        send_smtp_commands(tls, self, msg).await
+        Ok(tls)
     }
 }
 

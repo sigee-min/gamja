@@ -310,7 +310,54 @@ async fn one_greeting_and_encrypted_commands_in_both_modes() {
         };
         let sender = sender(implicit);
         let msg = message("test");
-        let (result, ()) = tokio::join!(sender.deliver(client, &tls.connector, &msg), peer);
+        let (result, ()) = tokio::join!(
+            sender.deliver(async { Ok(client) }, &tls.connector, &msg),
+            peer
+        );
         result.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivery_deadline_covers_connection_handshake_and_blocked_data_in_both_modes() {
+    use tokio::{io::AsyncReadExt, time::Instant};
+    let slot = ClusterTestPki::new().slot(PeerRole::IdVault, "smtp");
+    let tls = slot.load();
+    let msg = message(&"x".repeat(256 * 1024));
+    for implicit in [true, false] {
+        for block_data in [false, true] {
+            let sender = sender(implicit);
+            let (client, server) = tokio::io::duplex(4096);
+            let start = Instant::now();
+            let connect = async {
+                tokio::time::sleep(super::SMTP_TIMEOUT / 2).await;
+                Ok(client)
+            };
+            let mut stalled = false;
+            let peer = async {
+                let mut stream = before_tls(server, implicit).await;
+                if block_data {
+                    let mut peer = BufReader::new(tls.acceptor.accept(stream).await.unwrap());
+                    until_data(&mut peer, implicit).await;
+                    assert_eq!(peer.read_u8().await.unwrap(), b'F');
+                    stalled = true;
+                    std::future::pending::<()>().await;
+                } else {
+                    // The peer receives ClientHello but never answers it.
+                    assert_eq!(stream.read_u8().await.unwrap(), 0x16);
+                    stalled = true;
+                    std::future::pending::<()>().await;
+                }
+            };
+            let result = tokio::select! {
+                result = sender.deliver(connect, &tls.connector, &msg) => result,
+                () = peer => unreachable!(),
+            };
+            assert!(stalled);
+            assert!(
+                matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+            );
+            assert_eq!(start.elapsed(), super::SMTP_TIMEOUT);
+        }
     }
 }
