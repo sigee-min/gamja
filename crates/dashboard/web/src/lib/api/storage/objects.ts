@@ -8,7 +8,7 @@ import type {
   UserCatalogResponse,
   UserUsageResponse,
 } from '../../types';
-import { fetchJson, jsonPost, type RequestOptions, withNotFoundFallback } from '../client';
+import { fetchJson, jsonPost, type RequestOptions } from '../client';
 
 // Both console list handlers accept 1..=64. The API boundary owns the
 // browser page size; callers select only the listing and its opaque cursor.
@@ -87,23 +87,7 @@ export const copyUserObject = (
   csrf: string,
   options?: RequestOptions,
 ): Promise<unknown> =>
-  withNotFoundFallback(
-    () => jsonPost<unknown>('/console/api/user/objects/copy', req, csrf, options),
-    () =>
-      storageCommand(
-        {
-          operation: 'copy',
-          share: req.source_bucket,
-          path: req.source_key,
-          version: req.version ?? '',
-          target_share: req.dest_bucket,
-          target: req.dest_key,
-        },
-        csrf,
-        'objects',
-        options,
-      ),
-  );
+  jsonPost<unknown>('/console/api/user/objects/copy', req, csrf, options);
 
 export const presignUserObject = (
   req: PresignObjectRequest,
@@ -122,19 +106,4 @@ export const renameUserFile = (
   csrf: string,
   options?: RequestOptions,
 ): Promise<unknown> =>
-  withNotFoundFallback(
-    () => jsonPost<unknown>('/console/api/user/files/rename', req, csrf, options),
-    () =>
-      storageCommand(
-        {
-          operation: 'move',
-          share: req.share,
-          path: req.path,
-          version: req.version ?? '',
-          target: req.target,
-        },
-        csrf,
-        'files',
-        options,
-      ),
-  );
+  jsonPost<unknown>('/console/api/user/files/rename', req, csrf, options);

@@ -185,20 +185,6 @@ export function jsonPut<T>(
   return jsonRequest<T>('PUT', path, body, csrf, options);
 }
 
-export async function withNotFoundFallback<T>(
-  primary: () => Promise<T>,
-  fallback: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await primary();
-  } catch (err) {
-    if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
-      return fallback();
-    }
-    throw err;
-  }
-}
-
 /** Outcome of a request whose failure must stay observable instead of collapsing to `null`. */
 export type Settled<T> = { ok: true; value: T } | { ok: false; error: Error };
 
