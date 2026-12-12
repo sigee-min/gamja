@@ -41,6 +41,9 @@ impl<'a> Client<'a> {
         .await;
         let value: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(status, expected, "{op} {value}");
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(value["__type"], "InvalidParameterException", "{op} {value}");
+        }
         value
     }
 }
@@ -105,6 +108,7 @@ async fn keys_cross_storage_limit_and_alias_markers_are_scoped() -> Result<()> {
         json!({"Limit":0}),
         json!({"Limit":1001}),
         json!({"Marker":42}),
+        json!({"Marker":"!"}),
         json!({"Marker":format!("{marker}A")}),
     ] {
         c.request("ListKeys", body, "", bad).await;
