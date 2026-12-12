@@ -59,11 +59,20 @@ impl Tx2pcResolver for PooledTableClient {
             let range = dir.locate(&pk_bytes).map_err(Tx2pcError::Request)?;
             let client = self.client_for_range(range).map_err(Tx2pcError::Request)?;
             let port: Arc<dyn TablePort> = client;
+            // Platform peers may submit TransactWrite but cannot issue decision RPCs.
+            // Let the group's agent authorize the whole request and coordinate its
+            // local shards, even when the actions span multiple platform tables.
+            let participant_key = if self.is_platform() {
+                let group = u128::from_be_bytes(range.group_id.0);
+                ((group >> 64) as u64, group as u64)
+            } else {
+                (table_id.get(), range.id.get())
+            };
             out.push(ResolvedTxAction {
                 index,
                 table_id,
                 partition_id: range.id,
-                participant_key: (table_id.get(), range.id.get()),
+                participant_key,
                 port,
             });
         }
