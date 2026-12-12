@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, Item, KeyCondition, MAX_ITEM_BYTES, PutItemReq, QueryReq, ReturnValues,
-    TableId, TablePort, validated_item_bytes,
+    AttributeValue, Item, KeyCondition, MAX_ITEM_BYTES, MAX_PARTITION_KEY_BYTES,
+    MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_SORT_KEY_BYTES, PutItemReq, QueryReq, ReturnValues, TableId,
+    TablePort, validated_item_bytes,
 };
 
 use super::state::PubSubScope;
@@ -19,8 +20,23 @@ pub const PUBSUB_STRIPES: u8 = 16;
 /// Short TTL (seconds) for cross-pod Pub/Sub fan-out rows in `_gamja.kvstore.pubsub`.
 pub const PUBSUB_TTL_SECS: u64 = 30;
 
-/// Maximum rows returned per cross-pod Pub/Sub `QueryReq` page.
+/// Maximum logical row count requested through `poll_pubsub_stripe`.
 pub const PUBSUB_QUERY_LIMIT: usize = 256;
+
+/// Rows per physical Query RPC. Each of the five flat attributes needs two
+/// u32 lengths and a tag in addition to validated name/value bytes. Reserve
+/// both continuation scalars and 64 bytes for frame tags, counts and lengths.
+pub const PUBSUB_PAGE_ROWS: usize = {
+    let row = MAX_ITEM_BYTES + 4 + 5 * (4 + 1 + 4);
+    let page = MAX_PARTITION_KEY_BYTES + MAX_SORT_KEY_BYTES + 64;
+    let rows = (MAX_PLATFORM_WIRE_FRAME_BYTES - page) / row;
+    assert!(rows > 0);
+    if rows < PUBSUB_QUERY_LIMIT {
+        rows
+    } else {
+        PUBSUB_QUERY_LIMIT
+    }
+};
 
 /// Default base interval for active-stripe DDB polling (jittered via `JitterSchedule`).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -170,7 +186,33 @@ pub fn poll_pubsub_stripe(
     after_sk: &str,
     limit: usize,
 ) -> model::Result<Vec<DdbPubSubEvent>> {
-    let bounded_limit = limit.clamp(1, PUBSUB_QUERY_LIMIT);
+    let mut remaining = limit.clamp(1, PUBSUB_QUERY_LIMIT);
+    let mut after = after_sk.to_owned();
+    let mut events = Vec::new();
+    while remaining > 0 {
+        let page = poll_page(table, table_id, pk, &after, remaining)?;
+        events.extend(page.events);
+        let Some(next) = page.next else { break };
+        after = next;
+        remaining -= page.rows;
+    }
+    Ok(events)
+}
+
+pub(super) struct StripePage {
+    pub events: Vec<DdbPubSubEvent>,
+    pub next: Option<String>,
+    rows: usize,
+}
+
+pub(super) fn poll_page(
+    table: &dyn TablePort,
+    table_id: TableId,
+    pk: &str,
+    after_sk: &str,
+    limit: usize,
+) -> model::Result<StripePage> {
+    let bounded_limit = limit.min(PUBSUB_PAGE_ROWS);
     let mut expr_attr_values = BTreeMap::new();
     expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
     expr_attr_values.insert(":after".to_owned(), AttributeValue::S(after_sk.to_owned()));
@@ -192,7 +234,21 @@ pub fn poll_pubsub_stripe(
         exclusive_start_key: None,
     };
     let resp = table.query(&req)?;
-    let mut events = Vec::with_capacity(resp.items.len());
+    // Count physical rows before filtering malformed events. An exact page
+    // still needs a follow-up probe when no continuation key is supplied.
+    let rows = resp.items.len();
+    if rows > bounded_limit {
+        return Err(model::Error::corruption("oversized Pub/Sub query page"));
+    }
+    let next = if rows == bounded_limit || resp.last_evaluated_key.is_some() {
+        match resp.items.last().and_then(|item| item.get(ATTR_SK)) {
+            Some(AttributeValue::S(sk)) if sk.as_str() > after_sk => Some(sk.clone()),
+            _ => return Err(model::Error::corruption("non-advancing Pub/Sub page")),
+        }
+    } else {
+        None
+    };
+    let mut events = Vec::with_capacity(rows);
     for mut item in resp.items {
         let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
             continue;
@@ -216,5 +272,5 @@ pub fn poll_pubsub_stripe(
             payload,
         });
     }
-    Ok(events)
+    Ok(StripePage { events, next, rows })
 }
