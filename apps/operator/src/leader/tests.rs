@@ -196,3 +196,51 @@ async fn delayed_commit_with_matching_timestamps_cannot_inherit_retry_deadline()
     );
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn delayed_snapshot_dates_each_resource_version_from_completion() -> TestResult<()> {
+    for ttl in [2, 10] {
+        let (elector, mut api) = setup();
+        let (tx, leader) = watch::channel(None);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut election = std::pin::pin!(elector.run(tx, shutdown));
+        let started = Instant::now();
+        let (_, reply) = next_request(&mut api, election.as_mut(), Method::GET).await?;
+        advance(Duration::from_millis(1700)).await;
+        let lease = Lease {
+            metadata: ObjectMeta {
+                resource_version: Some("1".into()),
+                ..Default::default()
+            },
+            spec: Some(LeaseSpec {
+                holder_identity: Some("replica-b".into()),
+                lease_duration_seconds: Some(ttl),
+                ..Default::default()
+            }),
+        };
+        advance(Duration::from_millis(100)).await;
+        let expires = Instant::now() + Duration::from_secs(ttl.cast_unsigned().into());
+        reply.send_response(response(StatusCode::OK, &lease)?);
+        loop {
+            let (request, reply) = next_request(&mut api, election.as_mut(), Method::GET).await?;
+            assert!(leader.borrow().is_none());
+            assert!(request.uri().path().ends_with("/gamja-operator-leader"));
+            reply.send_response(response(StatusCode::OK, &lease)?);
+            if Instant::now() >= expires {
+                break;
+            }
+        }
+        let (request, _reply) = next_request(&mut api, election.as_mut(), Method::PUT).await?;
+        assert_eq!(Instant::now(), expires);
+        assert!(Instant::now() <= started + Duration::from_secs(15));
+        assert_eq!(
+            written_lease(request)
+                .await?
+                .metadata
+                .resource_version
+                .as_deref(),
+            Some("1")
+        );
+    }
+    Ok(())
+}

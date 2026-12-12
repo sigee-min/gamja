@@ -77,8 +77,7 @@ impl LeaseTiming {
         let renew_period = config.renew_period.min(lease_ttl / 2);
         let follower_period = renew_period / 2;
         let api_budget = follower_period;
-        // A follower dates a version from its GET start, at most api_budget before
-        // the write could have committed. Revoke local authority by that earliest expiry.
+        // Fence the incumbent early to leave time for a stalled renewal.
         let renewal_window = lease_ttl - api_budget;
         Self {
             lease_seconds,
@@ -197,7 +196,7 @@ impl LeaseElector {
                 _ = shutdown.changed() => break,
                 result = timeout_at(
                     api_deadline,
-                    self.try_claim(timing, started, api_deadline, has_active_term),
+                    self.try_claim(timing, api_deadline, has_active_term),
                 ) => result,
             };
 
@@ -281,7 +280,6 @@ impl LeaseElector {
     async fn try_claim(
         &mut self,
         timing: LeaseTiming,
-        started: Instant,
         api_deadline: Instant,
         has_active_term: bool,
     ) -> kube::Result<ClaimOutcome> {
@@ -354,12 +352,7 @@ impl LeaseElector {
             // holder_identity matches this replica (e.g. an unadoptable ambiguous write
             // or a restarted pod), wait for the Lease to expire before acquiring.
             if !holder.is_empty()
-                && !self.observed_expired(
-                    version,
-                    spec.lease_duration_seconds,
-                    timing.lease_ttl,
-                    started,
-                )
+                && !self.observed_expired(version, spec.lease_duration_seconds, timing.lease_ttl)
             {
                 return Ok(ClaimOutcome::NotLeader);
             }
@@ -370,12 +363,7 @@ impl LeaseElector {
             }
             spec.acquire_time = Some(now_ts.clone());
         } else if holder != self.config.holder_identity {
-            self.observed_expired(
-                version,
-                spec.lease_duration_seconds,
-                timing.lease_ttl,
-                started,
-            );
+            self.observed_expired(version, spec.lease_duration_seconds, timing.lease_ttl);
             return Ok(ClaimOutcome::NotLeader);
         }
 
@@ -496,7 +484,6 @@ impl LeaseElector {
         version: &str,
         lease_seconds: Option<i32>,
         fallback: Duration,
-        started: Instant,
     ) -> bool {
         let now = Instant::now();
         if let Some(observed) = &self.observed
@@ -511,7 +498,9 @@ impl LeaseElector {
             });
         self.observed = Some(ObservedLease {
             resource_version: version.to_owned(),
-            expires_at: started + ttl,
+            // The write can commit during our GET. Only completion bounds the
+            // snapshot across replicas with independent API budgets.
+            expires_at: now + ttl,
         });
         false
     }

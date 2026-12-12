@@ -1264,3 +1264,76 @@ async fn http_failure_revokes_term_and_normal_shutdown_drains() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn delayed_follower_snapshot_cannot_preempt_a_renewing_leader() -> Result<()> {
+    for (lease_duration_s, renew_period_s) in [(3, 1), (15, 5)] {
+        let store = MockLeaseStore::new();
+        let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+        let (service, mut api) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+        let client_b = Client::new(service, "gamja-system");
+        let config = OperatorConfig::from_toml_str(
+            r#"
+gamja_endpoint = "https://sts.gamja.example.com"
+lease_namespace = "gamja-system"
+holder_identity = "replica-b"
+bind = "127.0.0.1:0"
+"#,
+        )?;
+        let a = OperatorRuntime::new(
+            client_a,
+            OperatorConfig {
+                lease_duration_s,
+                renew_period_s,
+                holder_identity: "replica-a".into(),
+                ..config.clone()
+            },
+            HttpClient::new(HttpClientConfig::default())?,
+        );
+        let b = OperatorRuntime::new(
+            client_b,
+            config,
+            HttpClient::new(HttpClientConfig::default())?,
+        );
+        let (stop, shutdown) = watch::channel(false);
+        let (tx_a, mut events_a) = mpsc::unbounded_channel();
+        let (tx_b, mut events_b) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let run_b =
+            tokio::spawn(b.run_until(vec![Box::new(PendingController(tx_b))], shutdown.clone()));
+        let (get, reply) = api.next_request().await.unwrap();
+        assert_eq!(get.method(), Method::GET);
+        sleep_until(start + Duration::from_millis(1700)).await;
+        let run_a = tokio::spawn(a.run_until(vec![Box::new(PendingController(tx_a))], shutdown));
+        assert_eq!(events_a.recv().await, Some(true));
+        sleep_until(start + Duration::from_millis(1800)).await;
+        assert_eq!(store.lock().version, 1);
+        reply.send_response(handle_lease_request(
+            &store,
+            get.method(),
+            get.uri().path(),
+            &[],
+        ));
+        let (get, reply) = api.next_request().await.unwrap();
+        assert_eq!(get.method(), Method::GET);
+        assert_eq!(store.lock().version, 1);
+        reply.send_response(handle_lease_request(
+            &store,
+            get.method(),
+            get.uri().path(),
+            &[],
+        ));
+        // A replacement before the incumbent's first renewal would overlap its term.
+        assert!(
+            timeout_at(start + Duration::from_millis(2700), api.next_request())
+                .await
+                .is_err()
+        );
+        assert!(events_a.try_recv().is_err() && events_b.try_recv().is_err());
+        stop.send(true).unwrap();
+        run_a.await.unwrap()?;
+        run_b.await.unwrap()?;
+        task_a.abort();
+    }
+    Ok(())
+}
