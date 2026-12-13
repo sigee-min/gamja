@@ -446,18 +446,22 @@ impl contracts::branch::TableMergePort for TableEngine {
             condition: None,
             return_values: contracts::table::ReturnValues::None,
         };
-        let prepared_put_key = if let Some(req) = &put {
+        let (prepared_schema, prepared_put_key) = if let Some(req) = &put {
             let prepared = self.prepare_put_item(req)?;
             if keys::row_key(table_id, &prepared.key)? != row_key {
                 return Err(Error::InvalidArgument(
                     "table merge item has different primary key".into(),
                 ));
             }
-            Some(prepared.key)
+            (prepared.schema, Some(prepared.key))
         } else {
-            self.prepare_delete_item(&delete)?;
-            None
+            (self.prepare_delete_item(&delete)?.schema, None)
         };
+        if prepared_schema != schema {
+            return Err(Error::Conflict(
+                "table schema changed during merge preparation".into(),
+            ));
+        }
         let ctx = WriteContext {
             table_id,
             kind: if put.is_some() {
@@ -502,10 +506,10 @@ impl contracts::branch::TableMergePort for TableEngine {
                 } else {
                     match (&put, &prepared_put_key) {
                         (Some(req), Some(put_key)) => {
-                            self.apply_put_item_tx(tx, req, put_key, None)?;
+                            self.apply_put_item_tx(tx, &prepared_schema, req, put_key, None)?;
                         }
                         _ => {
-                            self.apply_delete_item_tx(tx, &delete, None)?;
+                            self.apply_delete_item_tx(tx, &prepared_schema, &delete, None)?;
                         }
                     }
                     ApplyReport {

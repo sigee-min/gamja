@@ -1198,13 +1198,13 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
             )?;
         }
 
-        // A schema lookup reads the schema and, on a positive Bloom hint, checks
-        // the absent DDL drop marker. Measure that optional point read outside
-        // the operation counters without depending on the filter's capacity.
+        // Visibility checks probe the absent DDL drop marker and (since #2036)
+        // migration checkpoint on positive Bloom hints. Measure those optional
+        // point reads separately from the one required schema read.
         let before = store.logical_key_reads();
         rt.engine().get_table_schema(tid)?;
         let schema_reads = store.logical_key_reads() - before;
-        assert!((1..=2).contains(&schema_reads));
+        assert!((1..=3).contains(&schema_reads));
         let marker_reads = (schema_reads - 1) * changed_rows as u64;
 
         let bs = rt.branch_store();
@@ -1232,10 +1232,19 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         let diff = diff_stats.total_data_reads();
         let merge = merge_stats.total_data_reads();
         assert_eq!(diff, 4 + 4 * changed_rows as u64 + marker_reads);
-        assert_eq!(merge, 12 + 26 * changed_rows as u64 + 7 * marker_reads);
+        // Since #1910, main_history_active confirms the Bloom hint before
+        // staging preimages. The source branch stays pinned throughout merge,
+        // so each row transaction reads exactly one PIN (scan limit 1) and
+        // returns before probing TS, regardless of the base table size.
+        let pin_reads = report.applied;
+        assert_eq!(
+            merge,
+            12 + 26 * changed_rows as u64 + 7 * marker_reads + pin_reads
+        );
         Ok((diff, merge))
     }
 
+    measure_for_table_size(50, 3)?;
     measure_for_table_size(50, 10)?;
     let (diff_large, merge_large) = measure_for_table_size(1_000_000, 10)?;
 
