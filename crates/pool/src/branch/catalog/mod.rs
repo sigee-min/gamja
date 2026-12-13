@@ -2,6 +2,7 @@
 //! O(1) COW Branch Catalog backed by `volume::Store`.
 
 mod anchor;
+mod history_index;
 mod history_pins;
 pub(super) use history_pins::matching_history_pin_keys;
 mod merge;

@@ -9,7 +9,7 @@ use contracts::{
     branch::*,
     rdb::{RdbIsolationLevel, RdbSessionContext},
 };
-use model::{Error, Result, hex, time::now_ms};
+use model::{Error, Result, time::now_ms};
 
 fn report(p: MergeProgress, conflicts: Vec<BranchDiffEntry>) -> MergeReport {
     MergeReport {
@@ -94,7 +94,7 @@ impl RdbBranchAdapter<'_> {
                         .ok_or_else(|| Error::corruption("short SQL merge cursor"))?;
                     Ok((
                         model::binary::read_u64_be(revision)?,
-                        hex::encode(&keys::branch_overlay_key(&req.source_branch, raw)?),
+                        model::hex::encode(&keys::branch_overlay_key(&req.source_branch, raw)?),
                     ))
                 })
                 .transpose()?;
@@ -134,7 +134,7 @@ impl RdbBranchAdapter<'_> {
                 .next_cursor
                 .as_deref()
                 .map(|cursor| -> Result<_> {
-                    let key = hex::decode_vec(cursor)?;
+                    let key = model::hex::decode_vec(cursor)?;
                     let (_, raw) = keys::decode_branch_overlay_key(&key)?;
                     Ok([delta.source_revision.to_be_bytes().as_slice(), raw].concat())
                 })
