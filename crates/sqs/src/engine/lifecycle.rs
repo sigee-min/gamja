@@ -10,15 +10,41 @@ use crate::{
     },
 };
 use contracts::sqs::{SqsError, SqsResult};
-use parking_lot::Mutex;
-use std::sync::Arc;
+use parking_lot::{Condvar, Mutex};
+use std::{collections::BTreeMap, sync::Arc};
 
-// Engines sharing a route owner have independent lifecycle gates. Serialize
-// the final catalog check, pin and activation with durable revocation.
-// Only cold paths touch these bounded stripes. Never hold one during purge.
-fn route_gate(key: &str) -> &'static Mutex<()> {
-    static GATES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
-    &GATES[usize::from(queue_hash(key)[0])]
+// Cold open takes lifecycle state then the route stripe for validation and pinning.
+// An activation may block on quorum. Track only outstanding opens per generation
+// so retirement can drain them without holding either lock over the write.
+struct RouteGate {
+    opening: Mutex<BTreeMap<[u8; 8], usize>>,
+    drained: Condvar,
+}
+
+fn route_gate(hash: &[u8; 8]) -> &'static RouteGate {
+    static GATES: [RouteGate; 256] = [const {
+        RouteGate {
+            opening: Mutex::new(BTreeMap::new()),
+            drained: Condvar::new(),
+        }
+    }; 256];
+    &GATES[usize::from(hash[0])]
+}
+
+struct Activation([u8; 8]);
+
+impl Drop for Activation {
+    fn drop(&mut self) {
+        let gate = route_gate(&self.0);
+        let mut opening = gate.opening.lock();
+        if let Some(count) = opening.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                opening.remove(&self.0);
+                gate.drained.notify_all();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,26 +98,25 @@ impl SqsEngine {
         Ok(self.catalog.get_queue_by_pk(pk)?.storage_key)
     }
 
-    pub(crate) fn get_or_open_runtime(&self, queue: &QueueRecord) -> SqsResult<Arc<QueueRuntime>> {
-        if let Some(rt) = self.runtimes.lock().get(&queue.pk)
-            && rt.generation == queue.generation
-            && !rt.is_fenced()
-        {
-            return Ok(Arc::clone(rt));
-        }
-        // The caller's initial resolution can race a peer deletion. Do
-        // this cold-path probe outside the installation critical section.
-        let active = self.catalog.get_queue_by_pk(&queue.pk)?;
-        if active.generation != queue.generation || active.storage_key != queue.storage_key {
-            return Err(SqsError::non_existent_queue());
-        }
-        let lifecycle = self.queue_lifecycle_lock(&queue.pk);
+    fn resident_runtime(&self, queue: &QueueRecord) -> Option<Arc<QueueRuntime>> {
+        self.runtimes
+            .lock()
+            .get(&queue.pk)
+            .filter(|rt| rt.generation == queue.generation && !rt.is_fenced())
+            .cloned()
+    }
+
+    fn lock_for_install<'a>(
+        &self,
+        active: &QueueRecord,
+        lifecycle: &'a Arc<QueueLifecycleGate>,
+    ) -> SqsResult<parking_lot::RwLockWriteGuard<'a, QueueLifecycle>> {
         let mut lc_guard = lifecycle.state.write();
         if !self
             .queue_locks
             .lock()
-            .get(&queue.pk)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &lifecycle))
+            .get(&active.pk)
+            .is_some_and(|cur| Arc::ptr_eq(cur, lifecycle))
         {
             return Err(SqsError::non_existent_queue());
         }
@@ -107,14 +132,27 @@ impl SqsEngine {
             // A peer completed the old deletion. Its gate cannot fence this generation.
             *lc_guard = QueueLifecycle::Active;
         }
-        if let Some(rt) = self.runtimes.lock().get(&active.pk)
-            && rt.generation == active.generation
-            && !rt.is_fenced()
-        {
-            return Ok(Arc::clone(rt));
+        Ok(lc_guard)
+    }
+
+    pub(crate) fn get_or_open_runtime(&self, queue: &QueueRecord) -> SqsResult<Arc<QueueRuntime>> {
+        if let Some(rt) = self.resident_runtime(queue) {
+            return Ok(rt);
         }
-        let (durable, live) = {
-            let _route = route_gate(&active.storage_key).lock();
+        // The caller's initial resolution can race a peer deletion. Do
+        // this cold-path probe outside the installation critical section.
+        let active = self.catalog.get_queue_by_pk(&queue.pk)?;
+        if active.generation != queue.generation || active.storage_key != queue.storage_key {
+            return Err(SqsError::non_existent_queue());
+        }
+        let lifecycle = self.queue_lifecycle_lock(&queue.pk);
+        let lc_guard = self.lock_for_install(&active, &lifecycle)?;
+        if let Some(rt) = self.resident_runtime(&active) {
+            return Ok(rt);
+        }
+        let qhash = queue_hash(&active.storage_key);
+        let (durable, activation) = {
+            let mut opening = route_gate(&qhash).opening.lock();
             if self.catalog.get_queue_by_pk(&active.pk)?.generation != active.generation {
                 return Err(SqsError::non_existent_queue());
             }
@@ -124,9 +162,19 @@ impl SqsEngine {
                 .map_err(SqsError::from_model_error)?;
             let durable =
                 CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
-            let live = durable.open_generation(queue_hash(&active.storage_key))?;
-            (durable, live)
+            *opening.entry(qhash).or_default() += 1;
+            (durable, Activation(qhash))
         };
+        drop(lc_guard);
+        let live = durable.open_generation(qhash)?;
+        drop(activation);
+
+        // Another opener may have installed the runtime, or deletion may have
+        // detached this lifecycle while the conditional activation was in flight.
+        let lc_guard = self.lock_for_install(&active, &lifecycle)?;
+        if let Some(rt) = self.resident_runtime(&active) {
+            return Ok(rt);
+        }
         let rt = Arc::new(QueueRuntime::recover(
             &active,
             durable,
@@ -257,8 +305,14 @@ impl SqsEngine {
         }
         let qhash = queue_hash(&queue.storage_key);
         let durable = {
-            let _route = route_gate(&queue.storage_key).lock();
-            let durable = if let Some(rt) = &resident {
+            let gate = route_gate(&qhash);
+            let mut opening = gate.opening.lock();
+            // The committed tombstone excludes new admissions. Wait only for
+            // this generation, releasing the stripe during the wait.
+            while opening.contains_key(&qhash) {
+                gate.drained.wait(&mut opening);
+            }
+            if let Some(rt) = &resident {
                 rt.durable.clone()
             } else {
                 let (store, durability) = self
@@ -266,15 +320,14 @@ impl SqsEngine {
                     .open_queue_handles(queue.storage_key.as_bytes())
                     .map_err(SqsError::from_model_error)?;
                 CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability)
-            };
-            durable.retire_generation(&qhash)?;
-            durable
+            }
         };
+        durable.retire_generation(&qhash)?;
         durable.purge_queue_records(&qhash)?;
 
         // 3. Release the durable route pin ONLY after every writer is fenced/drained and purged.
         {
-            let _route = route_gate(&queue.storage_key).lock();
+            let _route = route_gate(&qhash).opening.lock();
             self.store_router
                 .unpin_queue(queue.storage_key.as_bytes())
                 .map_err(SqsError::from_model_error)?;

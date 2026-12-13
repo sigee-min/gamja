@@ -32,7 +32,7 @@ impl CellDurableStore {
             .map_err(SqsError::from_model_error)
     }
 
-    /// Only activate on cold open under the route gate after catalog validation.
+    /// Activate after catalog validation and route admission, outside engine locks.
     /// Concurrent openers share the winner's token. Sends never mint tokens.
     pub fn open_generation(&self, qhash: [u8; 8]) -> SqsResult<LiveGeneration> {
         let key = live_key(&qhash);
@@ -58,8 +58,8 @@ impl CellDurableStore {
         Ok(LiveGeneration { qhash, token })
     }
 
-    /// The catalog tombstone already exists. Serialize revocation with cold
-    /// admission, then release the route gate before scanning any payloads.
+    /// The catalog tombstone already exists. All admitted cold opens have
+    /// drained, so revocation precedes cleanup without holding a route lock.
     pub(crate) fn retire_generation(&self, qhash: &[u8; 8]) -> SqsResult<()> {
         self.commit_durable_kv_ops(
             u64::from_be_bytes(*qhash),
