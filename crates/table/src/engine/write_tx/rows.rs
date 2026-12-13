@@ -160,21 +160,18 @@ impl TableWriteTx {
                 return Ok(());
             }
         }
-        if !self.sizing_only {
-            self.staged_extents.open()?;
-            if self.staged_extents.groups.is_empty() {
-                if row::owned(old) {
-                    return Err(Error::Conflict(
-                        "missing table acquisition authority".into(),
-                    ));
-                }
-                return Ok(());
+        // Prepare must prove the same ownership as commit. Opening the group
+        // selects the authority without putting chunks or pinning extents.
+        self.staged_extents.open()?;
+        if self.staged_extents.groups.is_empty() {
+            if row::owned(old) {
+                return Err(Error::Conflict(
+                    "missing table acquisition authority".into(),
+                ));
             }
+            return Ok(());
         }
         if !row::owned(old) {
-            if self.sizing_only {
-                return Ok(());
-            }
             return Err(Error::Conflict(
                 "unresolved legacy slab row acquisition".into(),
             ));

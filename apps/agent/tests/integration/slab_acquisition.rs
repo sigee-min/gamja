@@ -1448,6 +1448,100 @@ fn offline_owner_applies_retirement_on_catchup() -> Result<()> {
     pair.shutdown()
 }
 
+fn assert_legacy_delete_rejected_at_prepare(
+    pair: &K4ReplicatedAgentPair,
+    delete: &DeleteItemReq,
+    legacy: &[u8],
+    original: &[(Acquisition, ExtentPtr)],
+) -> Result<()> {
+    use contracts::table::{
+        AbortTransactReq, PartitionId, PrepareTransactReq, TransactId, TransactWriteAction,
+        TransactWriteReq, decision::*, hash_transact_write_req,
+    };
+    use table::engine::codec::PreparedTxRecord;
+
+    let node = pair.primary();
+    let rt = node
+        .table_router()
+        .unwrap()
+        .engine_for_table(delete.table_id)?;
+    let client = node
+        .peer_pool()
+        .table_client(node.rpc_addr(), std::time::Duration::from_secs(3))?;
+    let token = "legacy-delete";
+    let id = DecisionId::table(TransactId::from_client_token(token));
+    let participant = Participant {
+        table: delete.table_id,
+        partition: PartitionId(1),
+        action: id.action(1, 0),
+    };
+    let request = TransactWriteReq {
+        client_request_token: Some(token.into()),
+        items: vec![
+            TransactWriteAction::Delete {
+                table_id: delete.table_id,
+                key: delete.key.clone(),
+                condition: None,
+            }
+            .into(),
+        ],
+    };
+    let DecisionReply::Record(record) =
+        client.decision(&DecisionRequest::Reserve(Reservation {
+            id,
+            digest: hash_transact_write_req(&request)?,
+            attempt: 1,
+            participants: vec![participant],
+            groups: vec![],
+            commit_before_ms: None,
+        }))?
+    else {
+        panic!("expected a pending reservation");
+    };
+    assert_eq!(record.decision, None);
+    let result = rt.engine().prepare_transact_item(&PrepareTransactReq {
+        decision_id: record.reservation.id,
+        tx_id: participant.action,
+        partition_id: participant.partition,
+        action: request.items[0].clone(),
+    });
+    assert!(
+        matches!(&result, Err(model::Error::Conflict(reason))
+        if reason == "unresolved legacy slab row acquisition"),
+        "{result:?}"
+    );
+
+    rt.pool_runtime().read_fence()?;
+    let key = table::keys::row_key(delete.table_id, &delete.key)?;
+    let lock = PreparedTxRecord::global_lock_key(&key)?;
+    let prepare = PreparedTxRecord::global_record_key(participant.action, participant.partition)?;
+    for replica in [node, pair.follower()] {
+        super::replicated_pair::assert_zero_residual_kv(replica, &[&lock, &prepare])?;
+        let shard = replica
+            .microstore_router()
+            .shard_by_id(rt.pool_runtime().shard_id())
+            .unwrap();
+        assert_eq!(shard.snapshot()?.get(&key)?.as_deref(), Some(legacy));
+    }
+    for (_, ptr) in original {
+        counts(pair, ptr.content_id, 1, 1);
+    }
+    let decision_id = record.reservation.id;
+    client.decision(&DecisionRequest::Decide {
+        reservation: record.reservation,
+        revision: record.revision,
+        outcome: Outcome::Abort,
+        votes: vec![],
+    })?;
+    rt.engine().abort_transact(&AbortTransactReq {
+        decision_id,
+        table_id: participant.table,
+        tx_id: participant.action,
+        partition_id: participant.partition,
+    })?;
+    Ok(())
+}
+
 #[test]
 fn mixed_publications_and_unproven_legacy_row() -> Result<()> {
     let mut pair = K4ReplicatedAgentPair::start("mixed-release", 94)?;
@@ -1474,6 +1568,7 @@ fn mixed_publications_and_unproven_legacy_row() -> Result<()> {
         lane.read_fence()
     };
     replace(&owned, &legacy)?;
+    assert_legacy_delete_rejected_at_prepare(&pair, &delete, &legacy, &original)?;
     assert!(matches!(
         rt.engine().delete_item(&delete),
         Err(model::Error::Conflict(_))
