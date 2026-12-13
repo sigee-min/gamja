@@ -176,6 +176,8 @@ impl Db<'_> {
                 actions.push(self.write(sk, value, None));
             }
         }
+        #[cfg(test)]
+        tests::pause(tests::Stage::Claims);
         self.verify_claims(claims)?;
         Ok(actions)
     }

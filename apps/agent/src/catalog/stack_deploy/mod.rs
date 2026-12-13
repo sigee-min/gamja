@@ -113,7 +113,31 @@ struct Header {
     candidate: Option<String>,
     spec: Option<spec::Manifest>,
 }
+enum Receipt {
+    Journal(stack::engine::Digest),
+    Release,
+    None,
+}
+
 impl Header {
+    // Release consumes the lease. All other receipts require a live fence,
+    // even when the ordered batch matches a previous writer's digest.
+    fn check_receipt(&self, lease: &Lease, now: u64, receipt: &Receipt) -> Result<bool> {
+        if matches!(receipt, Receipt::Release)
+            && self.lease.is_none()
+            && self
+                .released
+                .as_ref()
+                .is_some_and(|r| r.token == lease.token && r.holder == lease.holder)
+        {
+            return Ok(true);
+        }
+        self.check(lease, now)?;
+        Ok(
+            matches!(receipt, Receipt::Journal(digest) if self.last_journal.as_ref() == Some(digest)),
+        )
+    }
+
     fn activate(&mut self) {
         self.summary.state = if self.destroy {
             Status::Destroying
@@ -211,14 +235,14 @@ impl Db<'_> {
         let mut h = initial.unwrap_or_default();
         let now = clock.now_ms();
         let renewal = matches!(op, RenewLease { .. });
-        if let ReleaseLease { lease } = &op
-            && h.lease.is_none()
-            && h.released
-                .as_ref()
-                .is_some_and(|r| r.token == lease.token && r.holder == lease.holder)
-        {
-            return Ok(Response::Unit);
-        }
+        let receipt = match &op {
+            ReleaseLease { .. } => Receipt::Release,
+            Journal { entries, .. } => {
+                // Hash the ordered batch directly without buffering pending values.
+                Receipt::Journal(stack::engine::canonical_json_digest(entries).map_err(storage)?)
+            }
+            _ => Receipt::None,
+        };
         let mut actions = vec![];
         let mut response = Response::Unit;
         let mut remove = false;
@@ -232,8 +256,10 @@ impl Db<'_> {
             | ReleaseLease { lease } => Some(lease.clone()),
             _ => None,
         };
-        if let Some(l) = &fence {
-            h.check(l, now)?;
+        if let Some(l) = &fence
+            && h.check_receipt(l, now, &receipt)?
+        {
+            return Ok(Response::Unit);
         }
         if h.blockers.is_none()
             && matches!(
@@ -300,15 +326,23 @@ impl Db<'_> {
                 }
             }
             CheckLease { .. } => return Ok(Response::Unit),
-            Journal { entries, .. } => {
-                // The live lease scopes the receipt. Hash the ordered batch
-                // directly so large pending values need no second buffer.
-                let intent = stack::engine::canonical_json_digest(&entries).map_err(storage)?;
-                if h.last_journal.as_ref() == Some(&intent) {
-                    return Ok(Response::Unit);
+            Journal { lease, entries } => {
+                // Planning reads rows separately from the initial header. An
+                // overlapping publish can already have changed those rows.
+                actions = match self.journal(entries, &mut claims, &mut h) {
+                    Ok(actions) => actions,
+                    Err(error) => {
+                        if let Some(current) = self.header()?
+                            && current.check_receipt(&lease, clock.now_ms(), &receipt)?
+                        {
+                            return Ok(Response::Unit);
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Receipt::Journal(intent) = &receipt {
+                    h.last_journal = Some(intent.clone());
                 }
-                actions = self.journal(entries, &mut claims, &mut h)?;
-                h.last_journal = Some(intent);
             }
             FinalizeUnchanged {
                 generation,
@@ -380,6 +414,8 @@ impl Db<'_> {
         let mut req = self.prepare(previous.clone(), (!remove).then_some(&h), actions)?;
         // A renewal is still subject to the OLD lease. Release must also
         // serialize at the writer with takeover and outstanding publications.
+        #[cfg(test)]
+        tests::pause(tests::Stage::Write);
         let result = if fence.is_some() {
             req.client_request_token = Some(h.etag.clone());
             self.table.transact_write_before(
@@ -402,7 +438,9 @@ impl Db<'_> {
                 && Some(&current.etag) != previous.as_ref()
             {
                 if let Some(l) = fence {
-                    current.check(&l, clock.now_ms())?
+                    if current.check_receipt(&l, clock.now_ms(), &receipt)? {
+                        return Ok(Response::Unit);
+                    }
                 } else {
                     current.busy(clock.now_ms())?
                 }

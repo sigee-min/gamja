@@ -615,6 +615,120 @@ fn renewal_preserves_pages_but_journal_and_takeover_invalidate_them() {
     assert!(invoke(&svc, &t, page(next, Some(etag))).is_err());
 }
 
+#[derive(PartialEq)]
+pub(super) enum Stage {
+    Claims,
+    Write,
+}
+
+struct Pause {
+    stage: Stage,
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+thread_local! {
+    static PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pause(stage: Stage) {
+    if let Some(gate) = PAUSE.take() {
+        if gate.stage == stage {
+            gate.reached.send(()).unwrap();
+            gate.resume.recv().unwrap();
+        } else {
+            PAUSE.set(Some(gate));
+        }
+    }
+}
+
+fn overlap(svc: &Service, t: &StackTarget, op: Operation<JournalEntry>, retry_stage: Stage) {
+    let id = svc.table_id().unwrap();
+    let table = svc.router.engine_for_table(id).unwrap();
+    let db = Db {
+        table: table.as_ref(),
+        id,
+        t,
+    };
+    let etag = || db.header().unwrap().unwrap().etag;
+    let initial = etag();
+    std::thread::scope(|scope| {
+        let start = |stage, request| {
+            let (reached, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let call = scope.spawn(move || {
+                PAUSE.set(Some(Pause {
+                    stage,
+                    reached,
+                    resume: wait,
+                }));
+                invoke(svc, t, request)
+            });
+            ready.recv().unwrap();
+            (resume, call)
+        };
+        // Both requests have planned against the same pre-publication rows.
+        let (publish, first) = start(Stage::Write, op.clone());
+        let (resume, retry) = start(retry_stage, op);
+        publish.send(()).unwrap();
+        assert!(matches!(first.join().unwrap().unwrap(), Response::Unit));
+        let committed = etag();
+        assert_ne!(initial, committed);
+        resume.send(()).unwrap();
+        assert!(matches!(retry.join().unwrap().unwrap(), Response::Unit));
+        assert_eq!(etag(), committed);
+    });
+}
+
+#[test]
+fn overlapping_journals_and_releases_share_one_transition() {
+    let f = K4Fixture::open_new(1000);
+    let svc = Service::new(f.tables());
+    let t = target("overlap");
+    let lease = acquire(&svc, &t, false);
+    let journal = |lease: &Lease, n| Operation::Journal {
+        lease: lease.clone(),
+        entries: vec![publish(n, format!("id{n}"))],
+    };
+    overlap(&svc, &t, journal(&lease, 0), Stage::Claims);
+    overlap(&svc, &t, journal(&lease, 1), Stage::Write);
+    let mut rival = lease.clone();
+    rival.holder = "rival".into();
+    assert!(matches!(
+        invoke(&svc, &t, journal(&rival, 1)),
+        Err(StateError::LeaseLost { .. })
+    ));
+    let other = target("other");
+    let other_lease = acquire(&svc, &other, false);
+    assert!(matches!(
+        invoke(&svc, &other, journal(&other_lease, 1)),
+        Err(StateError::OwnedByOther { .. })
+    ));
+    let release = Operation::ReleaseLease {
+        lease: lease.clone(),
+    };
+    overlap(&svc, &t, release.clone(), Stage::Write);
+    assert!(matches!(
+        invoke(&svc, &t, Operation::ReleaseLease { lease: rival }),
+        Err(StateError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        invoke(&svc, &t, journal(&lease, 1)),
+        Err(StateError::LeaseLost { .. })
+    ));
+    let next = acquire(&svc, &t, false);
+    invoke(&svc, &t, journal(&next, 1)).unwrap();
+    assert!(matches!(
+        invoke(&svc, &t, journal(&lease, 1)),
+        Err(StateError::LeaseLost { .. })
+    ));
+    invoke(&svc, &t, Operation::ReleaseLease { lease: next }).unwrap();
+    assert!(matches!(
+        invoke(&svc, &t, release),
+        Err(StateError::LeaseLost { .. })
+    ));
+}
+
 #[test]
 fn committed_journal_replies_survive_promotion() {
     use crate::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
