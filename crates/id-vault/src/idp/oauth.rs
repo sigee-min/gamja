@@ -512,11 +512,10 @@ impl OidcIdp {
             session_tags: req.session_tags,
             transitive_tag_keys: &user.transitive_tag_keys,
         };
-        let sign = jwks::jwt_signer(&self.store, &self.keys)?;
-        let access_token = sign(&build_claims_struct(&access)?)?;
+        let access_claims = build_claims_struct(&access)?;
         // Only an initial user authentication can assert identity. A refresh
         // family may originate from token exchange and carries no request nonce.
-        let id_token = if req.existing_family.is_none()
+        let id_claims = if req.existing_family.is_none()
             && req.token_purpose == TOKEN_PURPOSE_INTERACTIVE
             && req.scope.split(' ').any(|scope| scope == "openid")
         {
@@ -534,10 +533,14 @@ impl OidcIdp {
                 email_verified: None,
                 ..access
             };
-            Some(sign(&build_claims_struct(&identity)?)?)
+            Some(build_claims_struct(&identity)?)
         } else {
             None
         };
+
+        let sign = jwks::jwt_signer(&self.store, &self.keys)?;
+        let access_token = sign(&access_claims)?;
+        let id_token = id_claims.as_ref().map(sign).transpose()?;
 
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
