@@ -96,6 +96,7 @@ pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
 pub(crate) struct ValidatedTableKvBatch {
     deadline: Option<deadline::DeadlinePhase>,
     term: Option<contracts::replication::AuthorityTerm>,
+    pub(super) cut_guard: Option<contracts::branch_stack::StackCutProof>,
     payload: Bytes,
     op_count: usize,
     max_pages: usize,
@@ -148,6 +149,7 @@ impl ValidatedTableKvBatch {
         Ok(Self {
             deadline: None,
             term: None,
+            cut_guard: None,
             payload,
             op_count,
             max_pages,
@@ -379,6 +381,7 @@ impl TableKvPreparedStage {
 }
 
 pub(crate) struct TableKvPreparedContext {
+    pub(super) cut_guard: Option<contracts::branch_stack::StackCutProof>,
     payload: Bytes,
     applied: Arc<OnceLock<Option<u64>>>,
     reservation: ApplyReservation,
@@ -450,6 +453,7 @@ pub(crate) fn prepare_batch(
     let ValidatedTableKvBatch {
         deadline,
         term,
+        cut_guard,
         payload: encoded_ops,
         op_count,
         max_pages,
@@ -506,6 +510,7 @@ pub(crate) fn prepare_batch(
             _memory: memory,
         },
         TableKvPreparedContext {
+            cut_guard,
             payload: ctx_payload,
             applied,
             reservation,

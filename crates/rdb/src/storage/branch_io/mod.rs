@@ -77,7 +77,7 @@ pub(super) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
     .map(|opt| opt.unwrap_or(0))
 }
 
-pub(super) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
+pub(crate) fn read_main_last_gen_snap(snap: &Snapshot) -> Result<u64> {
     snap.get_with(bkeys::MAIN_LAST_GEN, |raw| {
         if raw.len() != 8 {
             return Err(Error::corruption("corrupt branch main last_write_gen"));

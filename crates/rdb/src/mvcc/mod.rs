@@ -7,6 +7,7 @@
 mod conflicts;
 mod ddl;
 pub mod outbox;
+mod sequence;
 mod tx_state;
 
 use conflicts::{
@@ -26,7 +27,7 @@ pub use tx_state::{
 };
 
 use crate::{
-    storage::branch_io::{read_persisted_commit_seq, store_commit_lock, superseded_intra_tx_toast},
+    storage::branch_io::{store_commit_lock, superseded_intra_tx_toast},
     vector_idx::VectorIndexRegistry,
 };
 use contracts::{
@@ -45,7 +46,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use volume::Store;
 
 const MAX_COMMIT_HISTORY: usize = 512;
 const OBSERVED_STORES_CAP: usize = 1024;
@@ -149,31 +149,6 @@ impl TxManager {
 
     pub fn active_unique_reservation_count(&self) -> usize {
         self.inner.lock().unique_reservations.len()
-    }
-
-    /// Monotonically recover `commit_seq` from the persisted system metadata key across `stores`.
-    pub fn recover_from_stores(&self, stores: &[Arc<Store>]) -> RdbResult<u64> {
-        for store in stores {
-            let persisted = read_persisted_commit_seq(store).map_err(RdbError::from_model_error)?;
-            if persisted > 0 {
-                self.commit_seq.fetch_max(persisted, Ordering::AcqRel);
-            }
-            self.observed_stores.insert(Arc::as_ptr(store) as usize, ());
-        }
-        Ok(self.current_commit_seq())
-    }
-
-    fn ensure_store_seq_recovered(&self, store: &Arc<Store>) -> RdbResult<()> {
-        let ptr_key = Arc::as_ptr(store) as usize;
-        if self.observed_stores.get(&ptr_key).is_some() {
-            return Ok(());
-        }
-        let persisted = read_persisted_commit_seq(store).map_err(RdbError::from_model_error)?;
-        if persisted > 0 {
-            self.commit_seq.fetch_max(persisted, Ordering::AcqRel);
-        }
-        self.observed_stores.insert(ptr_key, ());
-        Ok(())
     }
 
     /// Roll back all active transactions idle for at least `idle_timeout_ms`, releasing their
@@ -432,6 +407,7 @@ impl TxManager {
             let store_lock = store_commit_lock(&store);
             let store_guard = store_lock.lock();
 
+            let floor = Self::history_floor(&store)?;
             let (tx, new_seq, reservation_guard) = {
                 let mut guard = self.inner.lock();
                 let tx = guard.active.remove(&tx_id).ok_or_else(|| {
@@ -469,7 +445,20 @@ impl TxManager {
                 {
                     self.commit_seq.load(Ordering::Acquire)
                 } else {
-                    self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1
+                    match self.allocate_commit_seq(floor) {
+                        Ok(seq) => seq,
+                        Err(err) => {
+                            release_unique_reservations_keys(
+                                &mut guard.unique_reservations,
+                                tx_id,
+                                tx.unique_reservations.keys(),
+                            );
+                            drop(guard);
+                            drop(store_guard);
+                            drop(tx);
+                            return Err(err);
+                        }
+                    }
                 };
 
                 if !tx.writes.is_empty() || tx.isolation == RdbIsolationLevel::Serializable {

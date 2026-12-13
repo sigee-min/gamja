@@ -24,13 +24,15 @@ const REGISTRY_SHARDS: usize = 16;
 const REGISTRY_SHARD_MASK: usize = REGISTRY_SHARDS - 1;
 
 struct StoreLockEntry {
+    pins: Arc<branch::BranchPinPresenceCache>,
     mutex: Mutex<()>,
     contended_waiters: AtomicU64,
 }
 
 impl StoreLockEntry {
-    fn new() -> Self {
+    fn new(store_id: [u8; 16]) -> Self {
         Self {
+            pins: branch::pin_cache_for_store(store_id),
             mutex: Mutex::new(()),
             contended_waiters: AtomicU64::new(0),
         }
@@ -82,6 +84,9 @@ impl StoreCommitLock {
         };
         StoreCommitGuard {
             store_id: self.store_id,
+            // Sequence allocation, MVCC history and outbox keys must all
+            // refer to the same side of a published stack cut.
+            _frontier: self.entry.pins.history_writer(),
             _guard: guard,
         }
     }
@@ -96,6 +101,7 @@ impl StoreCommitLock {
 /// Type-level capability proof that the caller holds the exclusive per-store commit lock.
 pub struct StoreCommitGuard<'a> {
     store_id: [u8; 16],
+    _frontier: parking_lot::RwLockWriteGuard<'a, ()>,
     _guard: MutexGuard<'a, ()>,
 }
 
@@ -126,7 +132,7 @@ pub fn store_commit_lock(store: &Store) -> StoreCommitLock {
         };
     }
     guard.retain(|_, weak| weak.strong_count() > 0);
-    let entry = Arc::new(StoreLockEntry::new());
+    let entry = Arc::new(StoreLockEntry::new(store_id));
     guard.insert(store_id, Arc::downgrade(&entry));
     StoreCommitLock { store_id, entry }
 }

@@ -11,7 +11,10 @@ use branch::{codec::State, keys, view::resolve_as_of_snapshot};
 use contracts::{branch::AsOfPoint, branch_cow::pins::HistoryPinKind};
 use model::{DatasetId, Error, Result};
 
-struct Capture {
+use contracts::branch_stack::StackShardCut;
+
+struct Capture<'a> {
+    published: Option<&'a StackShardCut>,
     as_of: AsOfPoint,
     timestamp_ms: Option<u64>,
     lease_epoch: u64,
@@ -55,8 +58,33 @@ impl BranchStore {
         self.capture_stack_cut(
             stack_id,
             Capture {
+                published: None,
                 as_of,
                 timestamp_ms: cut_timestamp_ms,
+                lease_epoch,
+                phase: AnchorPhase::Active,
+            },
+            datasets,
+            pin_non_dataset_members,
+        )
+    }
+
+    /// Activate an exact published cut. The new holder fences the original
+    /// sampler without changing the epoch covered by its proof.
+    pub fn activate_stack_cut(
+        &self,
+        stack_id: &str,
+        cut: &StackShardCut,
+        lease_epoch: u64,
+        datasets: &[DatasetId],
+        pin_non_dataset_members: bool,
+    ) -> Result<ShardSnapshotAnchor> {
+        self.capture_stack_cut(
+            stack_id,
+            Capture {
+                published: Some(cut),
+                as_of: AsOfPoint::Generation(cut.base_generation),
+                timestamp_ms: Some(cut.base_timestamp_ms),
                 lease_epoch,
                 phase: AnchorPhase::Active,
             },
@@ -76,6 +104,7 @@ impl BranchStore {
         self.capture_stack_cut(
             stack_id,
             Capture {
+                published: None,
                 as_of: AsOfPoint::Latest,
                 timestamp_ms: None,
                 lease_epoch,
@@ -90,11 +119,12 @@ impl BranchStore {
     fn capture_stack_cut(
         &self,
         stack_id: &str,
-        capture: Capture,
+        capture: Capture<'_>,
         datasets: &[DatasetId],
         pin_non_dataset_members: bool,
     ) -> Result<ShardSnapshotAnchor> {
         let Capture {
+            published,
             as_of,
             timestamp_ms,
             lease_epoch,
@@ -113,11 +143,38 @@ impl BranchStore {
 
         let now_ms = timestamp_ms.unwrap_or_else(|| self.now_ms());
         let _catalog_guard = lock_catalog();
+        let _frontier = self.pin_cache.exclusive_frontier();
         let snap = self.store.snapshot()?;
         let anchor_key = keys::branch_anchor_key(stack_id);
 
         let existing = snap.get_with(&anchor_key, ShardSnapshotAnchor::decode)?;
+        if let Some(cut) = published {
+            if cut.latest {
+                self.verify_cut(&snap, stack_id, cut, lease_epoch, existing)?;
+            } else if cut.proof.is_some()
+                || existing.is_some_and(|a| a.phase == AnchorPhase::Sampling)
+                || snap.get(&super::frontier::proof_key(stack_id))?.is_some()
+            {
+                return Err(Error::Conflict("invalid timestamp cut".into()));
+            }
+        } else if phase == AnchorPhase::Active
+            && (existing.is_some_and(|a| a.phase == AnchorPhase::Sampling)
+                || snap.get(&super::frontier::proof_key(stack_id))?.is_some())
+        {
+            return Err(Error::Conflict(
+                "sampled stack cut requires a published proof".into(),
+            ));
+        }
         if let Some(existing) = existing {
+            if (existing.phase == AnchorPhase::Active && phase == AnchorPhase::Sampling)
+                || published.is_some_and(|cut| {
+                    existing.phase == AnchorPhase::Active
+                        && (existing.base_generation != cut.base_generation
+                            || existing.base_timestamp_ms != cut.base_timestamp_ms)
+                })
+            {
+                return Err(Error::Conflict("immutable stack cut mismatch".into()));
+            }
             if lease_epoch < existing.lease_epoch
                 || !matches!(existing.phase, AnchorPhase::Sampling | AnchorPhase::Active)
             {
@@ -129,10 +186,12 @@ impl BranchStore {
                     .into(),
                 ));
             }
-            if existing.phase == phase || existing.phase == AnchorPhase::Active {
-                if lease_epoch == existing.lease_epoch {
-                    return Ok(existing);
-                }
+            if existing.phase == phase && lease_epoch == existing.lease_epoch {
+                return Ok(existing);
+            }
+            // A fresh sampling lease replaces the abandoned retention pin below.
+            // Its old local generation may be unreachable on the new primary.
+            if existing.phase == AnchorPhase::Active {
                 let updated = ShardSnapshotAnchor {
                     lease_epoch,
                     ..existing
@@ -170,6 +229,9 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let mut ops = vec![OwnedKvOp::Put(anchor_key, anchor.encode().to_vec())];
+        if phase == AnchorPhase::Sampling && existing.is_some() {
+            ops.push(OwnedKvOp::Delete(super::frontier::proof_key(stack_id)));
+        }
         if pin_non_dataset_members {
             ops.push(scoped_branch_pin(
                 base_generation,

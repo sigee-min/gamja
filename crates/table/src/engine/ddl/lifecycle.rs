@@ -180,7 +180,7 @@ impl TableEngine {
         &self,
         ctx: &WriteContext,
         tx: &mut write_tx::TableWriteTx,
-    ) -> Result<()> {
+    ) -> Result<Snapshot> {
         let before = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         if ctx.kind == WriteOpKind::DeleteTable {
             let now = self.store.snapshot()?;
@@ -230,7 +230,7 @@ impl TableEngine {
                 unchanged(before, &now, &global_table_name_key(&schema.name)?)?;
             }
             tx.drop_snapshot();
-            return Ok(());
+            return Ok(now);
         }
         // Overlay commits can change schemas without advancing the tree generation.
         // Keep only fixed-size fingerprints so publication needs one read permit
@@ -295,7 +295,7 @@ impl TableEngine {
                 ));
             }
         }
-        Ok(())
+        Ok(now)
     }
 }
 

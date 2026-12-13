@@ -8,7 +8,7 @@ use contracts::{
     rdb::{RdbError, RdbResult},
     storage::KvDurabilityPort,
 };
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 use volume::Store;
 
 impl TxManager {
@@ -47,7 +47,7 @@ impl TxManager {
         mutations: &[LogicalMutation],
     ) -> RdbResult<CommitOutcome> {
         self.ensure_store_seq_recovered(store)?;
-        let seq = self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.allocate_commit_seq(Self::history_floor(store)?)?;
         commit_branch_mutations_locked(
             store_guard,
             BranchCommitRequest {

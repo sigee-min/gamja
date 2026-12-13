@@ -167,10 +167,24 @@ impl MemberSpec {
     }
 }
 
+/// Evidence committed on the owning shard before a latest-cut vector becomes visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackCutProof {
+    pub sampling_epoch: u64,
+    pub leadership_term: u64,
+    pub approval_order: u64,
+    pub approval_sequences: [u64; 2],
+    pub store_generation: u64,
+}
+
 /// Durable per-shard snapshot cut persisted during stack anchoring so recovery never
 /// substitutes a later generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackShardCut {
+    /// Timestamp cuts resolve through the timestamp index. Latest cuts require a proof.
+    #[serde(default)]
+    pub latest: bool,
+    pub proof: Option<StackCutProof>,
     pub shard_id: u32,
     pub anchored: bool,
     pub base_generation: u64,

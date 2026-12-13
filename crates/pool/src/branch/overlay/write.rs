@@ -213,10 +213,10 @@ impl OverlayMutation<'_> {
         let inspected = inspect(&overlay_snap)?;
         let state_key = keys::branch_state_key(&branch_id);
         let mut state = read_internal_state_snap(snap, &branch_id, meta.base_generation)?;
-        let write_gen = state
-            .last_overlay_gen
-            .saturating_add(1)
-            .max(snap.generation().saturating_add(1));
+        let write_gen = contracts::branch_cow::next_history_generation(
+            branch::view::effective_latest_gen(snap)?,
+            state.last_overlay_gen,
+        )?;
 
         let has_children = has_live_child(snap, &branch_id)?;
         let meta_key = keys::branch_meta_key(&branch_id);

@@ -15,7 +15,6 @@ use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_ove
 use branch::{
     codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys,
-    view::resolve_as_of_snapshot,
 };
 use contracts::{
     branch::{AsOfPoint, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq},
@@ -94,47 +93,10 @@ fn validate_stack_id(stack_id: &str) -> Result<contracts::branch::BranchId> {
         .map_err(|e| Error::InvalidArgument(format!("invalid stack anchor id: {e}").into()))
 }
 
-/// One observation of a settled shard during a stack cut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StackCutSample {
-    pub generation: u64,
-    store_generation: u64,
-    approval_sequences: [u64; 2],
-    approval_term: u64,
-}
+mod frontier;
+pub use frontier::StackCutSample;
 
 impl BranchStore {
-    /// Sample a settled generation and its approval watermark for a double-collect cut.
-    /// A caller must reject a vector if either sample is unsettled or the two samples disagree.
-    pub fn sample_stack_cut(&self) -> Result<Option<StackCutSample>> {
-        let (sequences, term) = if let Some(runtime) = &self.runtime {
-            runtime.require_writable()?;
-            let sequences = runtime.visible_sequences();
-            let term = runtime.last_term();
-            if !runtime.pending_status()?.is_empty() {
-                return Ok(None);
-            }
-            (sequences, term)
-        } else {
-            ([0; 2], 0)
-        };
-        let snap = self.store.snapshot()?;
-        let generation = resolve_as_of_snapshot(&snap, AsOfPoint::Latest)?;
-        if self
-            .runtime
-            .as_ref()
-            .is_some_and(|rt| rt.visible_sequences() != sequences || rt.last_term() != term)
-        {
-            return Ok(None);
-        }
-        Ok(Some(StackCutSample {
-            generation,
-            store_generation: snap.generation(),
-            approval_sequences: sequences,
-            approval_term: term,
-        }))
-    }
-
     /// Advance the durable shard fence epoch/phase for `stack_id` so any stale worker holding
     /// an earlier `lease_epoch` (or attempting creation during compensation/deletion) is rejected
     /// atomically inside `lock_catalog()`.
@@ -435,7 +397,10 @@ impl BranchStore {
             lease_epoch: expected_epoch,
             phase: AnchorPhase::Released,
         };
-        let mut ops = vec![OwnedKvOp::Put(anchor_key, released.encode().to_vec())];
+        let mut ops = vec![
+            OwnedKvOp::Put(anchor_key, released.encode().to_vec()),
+            OwnedKvOp::Delete(frontier::proof_key(stack_id)),
+        ];
         if let Some(existing) = existing.filter(|anchor| anchor.phase != AnchorPhase::Released) {
             ops.push(OwnedKvOp::Delete(keys::branch_pin_key(
                 existing.base_generation,

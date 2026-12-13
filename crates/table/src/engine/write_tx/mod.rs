@@ -73,6 +73,8 @@ impl StagedValue {
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
     guarded: Option<codec::GuardedCommit>,
+    // One immutable row shared by the merge conflict check, projection and COW history.
+    merge_preimage: Option<(Vec<u8>, Option<volume::Value>)>,
     slab_port: Arc<dyn SlabPort>,
     pub(super) staged: BTreeMap<Vec<u8>, StagedValue>,
     pub(super) estimated_bytes: usize,
@@ -120,6 +122,7 @@ impl TableWriteTx {
         Self {
             snapshot: Some(snapshot),
             guarded: None,
+            merge_preimage: None,
             slab_port,
             staged: BTreeMap::new(),
             estimated_bytes: 8,
@@ -278,6 +281,35 @@ impl TableWriteTx {
         res
     }
 
+    pub(crate) fn retain_merge_preimage(&mut self, key: Vec<u8>) -> Result<()> {
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        let value = snap.get(&key)?;
+        self.merge_preimage = Some((key, value));
+        Ok(())
+    }
+
+    pub(crate) fn with_snapshot_value<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        if let Some((row, value)) = &self.merge_preimage
+            && row == key
+        {
+            return value.as_deref().map(f).transpose();
+        }
+        #[cfg(test)]
+        preimage_tests::record_read(key);
+        snap.get_with(key, f)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.with_value(key, |raw| {
             #[cfg(test)]
@@ -298,13 +330,7 @@ impl TableWriteTx {
                 None => Ok(None),
             };
         }
-        let snap = self
-            .snapshot
-            .as_ref()
-            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        #[cfg(test)]
-        preimage_tests::record_read(key);
-        snap.get_with(key, f)
+        self.with_snapshot_value(key, f)
     }
 
     /// Checks whether `key` currently has a live value (staged or snapshot) without copying it.
@@ -508,6 +534,7 @@ impl TableWriteTx {
     }
 
     pub fn drop_snapshot(&mut self) {
+        self.merge_preimage = None;
         self.snapshot.take();
     }
 

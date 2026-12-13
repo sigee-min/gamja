@@ -266,7 +266,8 @@ pub(crate) fn commit_at(
         ));
     }
     let pre_snap = req.store.snapshot()?;
-    let prev_seq = read_persisted_commit_seq_snap(&pre_snap)?;
+    let prev_seq =
+        read_persisted_commit_seq_snap(&pre_snap)?.max(read_main_last_gen_snap(&pre_snap)?);
     if req.commit_seq <= prev_seq {
         return Err(Error::conflict(format!(
             "non-monotonic RDB commit_seq {} <= persisted {}",
@@ -288,7 +289,9 @@ pub(crate) fn commit_at(
         }
         let has_child = branch::view::has_live_child(&pre_snap, &bid)?;
         let mut state = read_branch_state_snap(&pre_snap, &bid)?;
-        let overlay_gen = state.last_overlay_gen.saturating_add(1).max(req.commit_seq);
+        let overlay_gen =
+            contracts::branch_cow::next_history_generation(0, state.last_overlay_gen)?
+                .max(req.commit_seq);
         for m in req.mutations {
             let key = match m {
                 LogicalMutation::Put(k, _) | LogicalMutation::Delete(k) => k,

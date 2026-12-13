@@ -72,7 +72,7 @@ impl TableEngine {
             let snap = tx
                 .snapshot_ref()
                 .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-            let gen_num = snap.generation();
+            let gen_num = branch::view::effective_latest_gen(snap)?;
             let stamp_marker = branch::should_stamp_ready_marker(snap)?;
             tx.put_branch_kv(
                 &branch_ts_key(timestamp_ms, gen_num),
@@ -222,6 +222,13 @@ impl TableEngine {
         self.bridge.after_commit(&ctx, self.store.generation()?)
     }
 
+    /// Timestamp and MAIN_LAST_GEN are shared by all keys in a history commit.
+    pub(in crate::engine) const fn history_key_limit(raw_limit: usize, stamp_ready: bool) -> usize {
+        const HISTORY_OPS_PER_COMMIT: usize = 2;
+        let overhead = HISTORY_OPS_PER_COMMIT + stamp_ready as usize;
+        raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
+    }
+
     /// Reserve history operations before admitting table mutations into the write overlay.
     pub(crate) fn limit_table_write_ops(&self, tx: &mut TableWriteTx) -> Result<()> {
         let snap = tx
@@ -229,8 +236,7 @@ impl TableEngine {
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let raw_limit = self.store.limits().write_limit().operations;
         let table_limit = if main_history_active(snap)? {
-            let overhead = 1 + usize::from(branch::should_stamp_ready_marker(snap)?);
-            raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
+            Self::history_key_limit(raw_limit, branch::should_stamp_ready_marker(snap)?)
         } else {
             raw_limit
         };
@@ -279,6 +285,7 @@ impl TableEngine {
         }
         if capture_history {
             // Both the timestamp and generation have fixed-width encodings.
+            charge(branch::keys::MAIN_LAST_GEN.len(), size_of::<u64>())?;
             charge(branch_ts_key(0, 0).len(), size_of::<u64>())?;
             if branch::should_stamp_ready_marker(snap)? {
                 charge(HIST_GEN_MARKER.len(), HIST_GEN_MARKER_VALUE.len())?;
@@ -321,20 +328,14 @@ impl TableEngine {
     /// Stage COW pre-images and generation-ordered change index entries into `wtx` for mutated
     /// `main` keys when active branches or timestamps exist.
     pub(crate) fn stage_main_preimages_if_branched(&self, wtx: &mut TableWriteTx) -> Result<()> {
-        let Some(snap) = wtx.snapshot_ref() else {
-            return Ok(());
-        };
+        let snap = wtx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         if !main_history_active(snap)? {
             return Ok(());
         }
-        let snap_gen = snap.generation();
         let stamp_marker = branch::should_stamp_ready_marker(snap)?;
         let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>, HistoryChangeKind)> = Vec::new();
         for (key, is_put) in wtx.staged_table_ops() {
-            let encoded = match snap.get(key)? {
-                Some(v) => Some(encode_live_value(&v)?),
-                None => None,
-            };
+            let encoded = wtx.with_snapshot_value(key, encode_live_value)?;
             let change = if is_put {
                 HistoryChangeKind::Put
             } else {
@@ -346,8 +347,11 @@ impl TableEngine {
             return Ok(());
         }
         let now_ms = (self.now_ms)();
-        let cur_gen = self.store.generation().unwrap_or(snap_gen).max(snap_gen);
-        let write_gen = cur_gen.saturating_add(1);
+        let write_gen = contracts::branch_cow::next_history_generation(
+            branch::view::effective_latest_gen(snap)?,
+            0,
+        )?;
+        wtx.put_branch_kv(branch::keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
         for (k, encoded_opt, change) in &keys_to_capture {
             let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;
             let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);
@@ -357,7 +361,9 @@ impl TableEngine {
         if stamp_marker {
             wtx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
         }
-        wtx.put_branch_kv(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())
+        wtx.put_branch_kv(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())?;
+        branch::pin_cache::history_staged(write_gen);
+        Ok(())
     }
 
     fn execute_branch_item_write<T>(

@@ -31,6 +31,7 @@ impl Runtime {
             batch_class: Class::Block,
         };
 
+        let grouped = items.len() > 1;
         for (idx, (receipt, job)) in items.into_iter().enumerate() {
             prepared.receipts[idx] = Some(receipt);
             replies[idx] = Some(job.reply);
@@ -38,6 +39,13 @@ impl Runtime {
             let class = job.action.class();
             let result = io::with_class(class, || {
                 trace::with_trace(job.trace, || {
+                    if grouped
+                        && matches!(&job.action, Action::TableKvBatch(_, batch, _) if batch.cut_guard.is_some())
+                    {
+                        return Err(Error::Conflict(
+                            "stack cut requires a settled approval batch".into(),
+                        ));
+                    }
                     self.prepare_mutation_action(job.action, publication, prepared.survivor_count)
                 })
             });

@@ -46,6 +46,14 @@ pub const BRANCH_ANCHOR_PREFIX: &[u8] = b"\x82branch_anchor/";
 /// Main trunk mutation tracker key.
 pub const BRANCH_MAIN_LAST_GEN: &[u8] = b"\x82branch_main/last_write_gen";
 
+/// Allocate strictly after both the local snapshot and the protected history frontier.
+pub fn next_history_generation(local: u64, frontier: u64) -> Result<u64> {
+    local
+        .max(frontier)
+        .checked_add(1)
+        .ok_or_else(|| Error::ResourceExhausted("branch history generation exhausted".into()))
+}
+
 /// Per-object branch overlay/history key prefix: `\x82obj/<dataset_be8>/<key>`.
 pub const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 /// Magic header for encoded object branch tombstone/non-receipt entries (`GJBO0001`).

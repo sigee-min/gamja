@@ -5,6 +5,7 @@ use super::{
     BranchStore,
     history_pins::{matching_history_pin_keys, scoped_branch_pin},
     query::{read_internal_state_snap, read_main_last_write_gen_snap},
+    record_main_preimage_ops,
 };
 use crate::{
     SCAN_PAGE,
@@ -24,7 +25,7 @@ use contracts::{
     branch_cow::pins::HistoryPinKind,
 };
 use model::{DatasetId, Error, Result};
-use volume::{Snapshot, Transaction};
+use volume::Snapshot;
 
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
@@ -74,8 +75,12 @@ impl BranchStore {
         }
         let now_ms = self.now_ms();
         let _catalog_guard = lock_catalog();
+        let _frontier = self.pin_cache.history_writer();
         let snap = self.store.snapshot()?;
-        let write_gen = snap.generation().saturating_add(1);
+        let write_gen = contracts::branch_cow::next_history_generation(
+            snap.generation(),
+            read_main_last_write_gen_snap(&snap)?,
+        )?;
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         let change = if value.is_some() {
             HistoryChangeKind::Put
@@ -464,40 +469,6 @@ impl BranchStore {
         }
         Ok(())
     }
-}
-
-pub(crate) fn record_main_preimage(
-    tx: &mut Transaction<'_>,
-    user_key: &[u8],
-    write_gen: u64,
-    change: HistoryChangeKind,
-) -> Result<()> {
-    let old = tx.get(user_key)?;
-    let encoded = match old {
-        Some(bytes) => keys::encode_live_value(&bytes)?,
-        None => keys::encode_tombstone().to_vec(),
-    };
-    let (hist_key, hist_gen_key) = keys::branch_hist_pair_keys(user_key, write_gen)?;
-    tx.put(&hist_key, &encoded)?;
-    tx.put(&hist_gen_key, &change.encode())
-}
-
-pub(crate) fn record_main_preimage_ops(
-    snap: &Snapshot,
-    user_key: &[u8],
-    write_gen: u64,
-    change: HistoryChangeKind,
-) -> Result<[OwnedKvOp; 2]> {
-    let old = snap.get(user_key)?;
-    let encoded = match old {
-        Some(bytes) => keys::encode_live_value(&bytes)?,
-        None => keys::encode_tombstone().to_vec(),
-    };
-    let (hist_key, hist_gen_key) = keys::branch_hist_pair_keys(user_key, write_gen)?;
-    Ok([
-        OwnedKvOp::Put(hist_key, encoded),
-        OwnedKvOp::Put(hist_gen_key, change.encode().to_vec()),
-    ])
 }
 
 fn validate_parent_chain_in_snap(

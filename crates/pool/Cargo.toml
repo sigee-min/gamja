@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-test-raw-store = []
+test-raw-store = ["branch/test-frontier"]
 
 [dependencies]
 model = { path = "../model" }

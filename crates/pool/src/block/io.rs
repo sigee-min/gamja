@@ -147,7 +147,7 @@ impl BlockOwner for NativeBlockShard {
             }
             WriteRoute::Pinned(scope, _guard) => {
                 self.mutate_locked(&scope, access, offset, input.len(), |tx| {
-                    let write_gen = tx.generation().saturating_add(1);
+                    let write_gen = crate::branch::allocate_main_generation(tx)?;
                     let first = offset / SECTOR_BYTES as u64;
                     for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
                         let key = scope.sector(first + index as u64);
@@ -183,7 +183,7 @@ impl BlockOwner for NativeBlockShard {
             }
             WriteRoute::Pinned(scope, _guard) => {
                 self.mutate_locked(&scope, access, offset, bytes, |tx| {
-                    let write_gen = tx.generation().saturating_add(1);
+                    let write_gen = crate::branch::allocate_main_generation(tx)?;
                     let first = offset / SECTOR_BYTES as u64;
                     for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
                         let key = scope.sector(sector);
