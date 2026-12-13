@@ -169,16 +169,14 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
 
 pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
     for entry in storage::cleanup_page(state, storage::CleanupQueue::Intent, limit)? {
-        let expiry = entry
-            .split('/')
-            .nth(1)
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| Error::new(500, "UNKNOWN", "invalid intent expiry"))?;
+        let expiry = Intent::expiry(&entry)?;
         if expiry > storage::now() {
             continue;
         }
         if let Some((intent, rev)) = storage::load_upload_kv::<Intent>(state, &entry)? {
-            if intent.binding.verify(state).is_err() {
+            if intent.binding.verify(state).is_err()
+                || intent.verify_location(&entry, expiry).is_err()
+            {
                 continue;
             }
             let Some(_guard) = state.try_lock_upload(&intent.binding.id) else {
@@ -194,7 +192,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             continue;
         };
         if let Some((mut value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? {
-            if value.binding.verify(state).is_err() {
+            if value.binding.id != id || value.binding.verify(state).is_err() {
                 continue;
             }
             cleanup_parts(state, &mut value, 32)?;
@@ -223,7 +221,8 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             storage::clear_gc_marker(state, &entry)?;
             continue;
         };
-        if value.binding.verify(state).is_err() {
+        if value.expires != expiry || value.binding.id != id || value.binding.verify(state).is_err()
+        {
             continue;
         }
         if matches!(value.phase.as_str(), "active" | "finalizing") {
@@ -254,8 +253,9 @@ mod tests {
     #[test]
     fn background_cleanup_skips_locked_upload_without_blocking_worker() {
         let state = Arc::new(crate::server::test_state());
-        let id = "active-cleanup-upload";
-        let intent_key = format!("intent/{:020}/{id}/nonce", 0u64);
+        let id = "00000000-0000-4000-8000-000000000000";
+        let nonce = wire::id().unwrap();
+        let intent_key = format!("intent/{:020}/{id}/{nonce}", 0u64);
         let marker = storage::ensure_repo(&state, "shared").unwrap();
         let binding = Binding {
             repo: marker.name,
@@ -265,7 +265,7 @@ mod tests {
         };
         let intent = Intent {
             claimed: false,
-            key: format!("upload-data/{id}/00000000-nonce"),
+            key: format!("upload-data/{id}/00000000-{nonce}"),
             bytes: 0,
             binding: binding.clone(),
         };
@@ -296,7 +296,7 @@ mod tests {
             .unwrap()
             .unwrap();
         completed.parts = 0;
-        storage::put_upload_kv_rev(&state, &key(id), rev, &completed, Some(0)).unwrap();
+        storage::put_upload_kv_rev(&state, &key(id), rev, &completed).unwrap();
 
         // Hold the upload lock on this thread: blocking `lock_upload` would self-deadlock
         // immediately, simulating a background worker stalling behind foreground cleanup.
@@ -345,11 +345,12 @@ mod tests {
             let mut value = create(&state, "race/app", "writer").unwrap();
             let id = value.binding.id.clone();
             let (_, rev) = get(&state, "race/app", &id, "writer").unwrap();
-            let ik = format!("intent/{:020}/{id}/nonce", value.expires);
+            let nonce = wire::id().unwrap();
+            let ik = format!("intent/{:020}/{id}/{nonce}", value.expires);
             let intent = Intent {
                 claimed: false,
                 binding: value.binding.clone(),
-                key: format!("upload-data/{id}/nonce"),
+                key: format!("upload-data/{id}/{nonce}"),
                 bytes: 3,
             };
             state.reserve_spool_quota(3).unwrap();
@@ -423,6 +424,10 @@ mod tests {
         }
     }
 
+    fn ordered_id(index: usize) -> String {
+        format!("00000000-0000-4000-8000-{index:012}")
+    }
+
     fn expired(state: &State, name: &str, id: &str) -> Upload {
         let marker = storage::ensure_repo(state, name).unwrap();
         let value = Upload {
@@ -449,18 +454,24 @@ mod tests {
     fn retained_page_does_not_starve_unrelated_upload() {
         let state = Arc::new(crate::server::test_state());
         let mut guards = Vec::new();
+        let nonce = wire::id().unwrap();
         for i in 0..17 {
-            let id = format!("{i:032}");
+            let id = ordered_id(i);
             let name = if i < 16 { "retained" } else { "live" };
             let mut value = expired(&state, name, &id);
             let intent = Intent {
                 claimed: false,
-                key: format!("upload-data/{id}/nonce"),
+                key: format!("upload-data/{id}/{nonce}"),
                 bytes: 0,
                 binding: value.binding.clone(),
             };
-            storage::put_intent(&state, &format!("intent/{:020}/{id}/nonce", 0), &intent, 0)
-                .unwrap();
+            storage::put_intent(
+                &state,
+                &format!("intent/{:020}/{id}/{nonce}", 0),
+                &intent,
+                0,
+            )
+            .unwrap();
             if i < 16 {
                 let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(&id))
                     .unwrap()
@@ -472,8 +483,8 @@ mod tests {
             }
         }
         // A GC row beyond the locked page whose upload has already gone.
-        let garbage = "gc/zzzz";
-        let orphan_id = "zzzz";
+        let garbage = "gc/ffffffff-ffff-4fff-8fff-ffffffffffff";
+        let orphan_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
         let mut orphan = expired(&state, "live", orphan_id);
         let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(orphan_id))
             .unwrap()
@@ -494,14 +505,14 @@ mod tests {
         let gc = storage::cleanup_page(&state, storage::CleanupQueue::Gc, 32).unwrap();
         assert_eq!(gc.len(), 16);
         assert!(!gc.iter().any(|entry| entry == garbage));
-        let last = format!("{:032}", 16);
+        let last = ordered_id(16);
         assert!(
             storage::load_upload_kv::<Upload>(&state, &key(&last))
                 .unwrap()
                 .is_none()
         );
         assert!(
-            storage::load_upload_kv::<Intent>(&state, &format!("intent/{:020}/{last}/nonce", 0))
+            storage::load_upload_kv::<Intent>(&state, &format!("intent/{:020}/{last}/{nonce}", 0))
                 .unwrap()
                 .is_none()
         );
@@ -517,7 +528,7 @@ mod tests {
     fn stale_expiry_page_does_not_block_quota_release() {
         let state = Arc::new(crate::server::test_state());
         for i in 0..17 {
-            let id = format!("{i:032}");
+            let id = ordered_id(i);
             let name = if i < 16 { "stale" } else { "live" };
             expired(&state, name, &id);
         }
@@ -528,7 +539,7 @@ mod tests {
         cleanup(&state, 16).unwrap();
         assert_eq!(storage::counters(&state).unwrap().uploads, 16);
         assert!(
-            storage::load_upload_kv::<Upload>(&state, &key(&format!("{:032}", 16)))
+            storage::load_upload_kv::<Upload>(&state, &key(&ordered_id(16)))
                 .unwrap()
                 .is_none()
         );

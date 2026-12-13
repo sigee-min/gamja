@@ -31,6 +31,150 @@ fn payload(i: usize) -> Vec<u8> {
     .unwrap()
 }
 
+fn stage_interrupted_upload(state: &State, shard: usize) -> String {
+    let name = "test/staging";
+    let old = shard.is_multiple_of(2).then(|| legacy(state, name));
+    let start = std::sync::Barrier::new(3);
+    let upload = std::thread::scope(|scope| {
+        let explicit = scope.spawn(|| {
+            start.wait();
+            create_repo(state, name, ImageTagMutability::Mutable)
+        });
+        let implicit = scope.spawn(|| {
+            start.wait();
+            upload::create(state, name, "writer").unwrap()
+        });
+        start.wait();
+        let marker = match old {
+            Some(item) => resolve(state, item).unwrap().unwrap().0,
+            None => ensure_repo(state, name).unwrap(),
+        };
+        match explicit.join().unwrap() {
+            Ok(created) => assert_eq!(created, marker),
+            Err(RepoError::AlreadyExists) => {}
+            result => panic!("unexpected create result {result:?}"),
+        }
+        if shard.is_multiple_of(2) {
+            assert_eq!(marker.created_at_secs, 42);
+        }
+        let upload = implicit.join().unwrap();
+        assert_eq!(upload.binding.incarnation, marker.incarnation);
+        upload
+    });
+    let id = &upload.binding.id;
+    let nonce = wire::id().unwrap();
+    let intent = Intent {
+        binding: upload.binding.clone(),
+        key: format!("upload-data/{id}/{nonce}"),
+        claimed: false,
+        bytes: 0,
+    };
+    let entry = format!("intent/{:020}/{id}/{nonce}", upload.expires);
+    storage::put_intent(state, &entry, &intent, upload.expires).unwrap();
+    if shard >= 2 {
+        state
+            .objects
+            .put_object_bytes(
+                state.config.dataset,
+                &intent.key,
+                b"private",
+                model::ObjectCondition::Missing,
+                &[],
+            )
+            .unwrap();
+    }
+    wire::sha(&serde_json::to_vec(&(&upload, entry, intent)).unwrap())
+}
+
+fn check_interrupted_upload(state: &Arc<State>, shard: usize, proof: &str) {
+    let entries = storage::cleanup_page(state, storage::CleanupQueue::Intent, 2).unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("missing or duplicate intent")
+    };
+    let (intent, _) = storage::load_upload_kv::<Intent>(state, entry)
+        .unwrap()
+        .unwrap();
+    let key = upload::key(&intent.binding.id);
+    let (upload, _) = storage::load_upload_kv::<Upload>(state, &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wire::sha(&serde_json::to_vec(&(&upload, entry, &intent)).unwrap()),
+        proof
+    );
+    // No independent table TTL may race the registry's own expiry pass.
+    let expiry = format!("expiry/{:020}/{}", upload.expires, upload.binding.id);
+    for address in [entry, &key, &expiry] {
+        let (kind, item) = address.split_once('/').unwrap();
+        let row = state
+            .tables
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: state.tables.uploads().unwrap(),
+                key: TableKey {
+                    pk: KeyScalar::String(kind.into()),
+                    sk: Some(KeyScalar::String(item.into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .unwrap();
+        assert!(!row.contains_key("ttl_secs"));
+    }
+    assert_eq!(upload.binding, intent.binding);
+    upload.binding.active(state).unwrap();
+    let ds = state.config.dataset;
+    if shard >= 2 {
+        assert_eq!(state.objects.head_object(ds, &intent.key).unwrap().size, 7);
+    } else {
+        assert!(matches!(
+            state.objects.head_object(ds, &intent.key),
+            Err(model::Error::NotFound)
+        ));
+    }
+    assert!(
+        state
+            .objects
+            .list_objects(ds, &wire::repo_key(&upload.binding.repo), None, 10)
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    upload::cleanup(state, 8).unwrap();
+    assert!(
+        storage::load_upload_kv::<Intent>(state, entry)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage::load_upload_kv::<Upload>(state, &key)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage::cleanup_page(state, storage::CleanupQueue::Expiry, 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(storage::counters(state).unwrap().uploads, 0);
+    assert!(matches!(
+        state.objects.head_object(ds, &intent.key),
+        Err(model::Error::NotFound)
+    ));
+    delete_repo(
+        state,
+        &upload.binding.repo,
+        false,
+        Some(&upload.binding.incarnation),
+        None,
+    )
+    .unwrap();
+}
+
 #[test]
 fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<()> {
     const ROOT: &str = "REGISTRY_RETIREMENT_CRASH_ROOT";
@@ -59,7 +203,9 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
         follower.router.set_all_follower_mode();
         let workers = primary.start();
         for (i, shard) in primary.router.shards().iter().enumerate() {
-            let state = registry(shard)?;
+            let mut state = registry(shard)?;
+            state.config.upload_ttl = Duration::ZERO;
+            let staged = stage_interrupted_upload(&state, i);
             let repo = ensure_repo(&state, "test/app").unwrap();
             let rec = push(&state, &repo.name, &payload(i));
             let (_, rev) = storage::load_manifest(&state, &repo.name, &rec.digest)
@@ -98,8 +244,11 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
             }
             let rev = active_repo(&state, &pending.name, &pending.incarnation).unwrap();
             deletion::fence(&state, pending, rev, false, None).unwrap();
-            evidence.push(wire::sha(
-                &serde_json::to_vec(&(&repo, &rows[0].0, &rows[0].1, rows[0].2.0)).unwrap(),
+            evidence.push((
+                staged,
+                wire::sha(
+                    &serde_json::to_vec(&(&repo, &rows[0].0, &rows[0].1, rows[0].2.0)).unwrap(),
+                ),
             ));
         }
         assert!(fabric.cas_index().live_bytes() > 0);
@@ -142,7 +291,7 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
         .lines()
         .next()
         .unwrap();
-    let (order, evidence): (u64, Vec<String>) = serde_json::from_str(proof).unwrap();
+    let (order, evidence): (u64, Vec<(String, String)>) = serde_json::from_str(proof).unwrap();
     let backing = pool::Pool::open(&[path.join("fabric.img")], volume::Limits::default())?;
     let fabric = backing.blob().fabric().unwrap().clone();
     assert!(fabric.cas_index().live_bytes() > 0);
@@ -167,7 +316,8 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
     promoted.router.attach_quorum_all(&coord)?;
     let workers = promoted.start();
     for (i, shard) in promoted.router.shards().iter().enumerate() {
-        let state = registry(shard)?;
+        let state = Arc::new(registry(shard)?);
+        check_interrupted_upload(&state, i, &evidence[i].0);
         let (repo, _) = load_repo(&state, "test/app").unwrap().unwrap();
         let digest = wire::sha(&payload(i));
         assert!(
@@ -180,7 +330,7 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
         let (entry, task, task_rev) = &rows[0];
         assert_eq!(
             wire::sha(&serde_json::to_vec(&(&repo, entry, task, task_rev.0)).unwrap()),
-            evidence[i]
+            evidence[i].1
         );
         assert_eq!(task.digest, digest);
         objects.push(task.key.clone());
@@ -389,4 +539,66 @@ fn force_delete_during_stage_keeps_evidence_for_delayed_put() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn mismatched_staging_addresses_cannot_move_ownership() {
+    let state = test_state();
+    let name = "group/sub/one";
+    let mut value = upload::create(&state, name, "writer").unwrap();
+    let sibling = upload::create(&state, "group/sub/one-more", "writer").unwrap();
+    let id = &value.binding.id;
+    let other = &sibling.binding.id;
+    let (_, rev) = upload::get(&state, name, id, "writer").unwrap();
+    let nonce = wire::id().unwrap();
+    let intent = Intent {
+        binding: value.binding.clone(),
+        key: format!("upload-data/{id}/{nonce}"),
+        claimed: false,
+        bytes: 1,
+    };
+    let entry = format!("intent/{:020}/{id}/{nonce}", value.expires);
+    let wrong = format!("intent/{:020}/{other}/{nonce}", value.expires);
+    assert!(storage::put_intent(&state, &wrong, &intent, value.expires).is_err());
+    let ir = storage::put_intent(&state, &entry, &intent, value.expires).unwrap();
+    let part = upload::Part {
+        binding: value.binding.clone(),
+        key: intent.key.clone(),
+        bytes: 1,
+        object_version: "01".repeat(32),
+        sha256: wire::sha(b"x"),
+    };
+    value.parts = 1;
+    value.bytes = 1;
+    let commit = |pk: &str| {
+        storage::commit_append_part(
+            &state,
+            &storage::AppendPartCommit {
+                upload_k: &upload::key(id),
+                upload_rev: rev,
+                next: &value,
+                part_k: pk,
+                part: &part,
+                intent_k: &entry,
+                intent_rev: ir,
+            },
+        )
+    };
+    for pk in [upload::part_key(other, 0), upload::part_key(id, 1)] {
+        assert!(commit(&pk).is_err());
+        assert!(
+            storage::load_upload_kv::<upload::Part>(&state, &pk)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(upload::get(&state, name, id, "writer").unwrap().1, rev);
+    assert_eq!(
+        storage::load_upload_kv::<Intent>(&state, &entry)
+            .unwrap()
+            .unwrap()
+            .1,
+        ir
+    );
+    assert!(upload::get(&state, &sibling.binding.repo, other, "writer").is_ok());
 }

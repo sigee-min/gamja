@@ -89,7 +89,11 @@ pub(crate) struct Binding {
 
 impl Binding {
     pub fn verify(&self, state: &State) -> Result<()> {
-        if self.dataset != Some(state.config.dataset.0) || !wire::valid_id(&self.incarnation) {
+        if self.dataset != Some(state.config.dataset.0)
+            || !wire::valid_id(&self.incarnation)
+            || wire::repository(&self.repo).is_err()
+            || !wire::valid_id(&self.id)
+        {
             return Err(Error::unknown());
         }
         Ok(())
@@ -98,11 +102,18 @@ impl Binding {
         self.verify(state)?;
         storage::active_repo(state, &self.repo, &self.incarnation).map(drop)
     }
+    fn private_leaf<'a>(&self, key: &'a str) -> Result<&'a str> {
+        key.strip_prefix("upload-data/")
+            .and_then(|tail| tail.split_once('/'))
+            .filter(|(id, leaf)| *id == self.id && !leaf.is_empty() && !leaf.contains('/'))
+            .map(|(_, leaf)| leaf)
+            .ok_or_else(Error::unknown)
+    }
     pub fn owns(&self, other: &Binding, key: &str) -> Result<()> {
-        if self != other || !key.starts_with(&format!("upload-data/{}/", self.id)) {
+        if self != other {
             return Err(Error::unknown());
         }
-        Ok(())
+        self.private_leaf(key).map(drop)
     }
 }
 
@@ -114,10 +125,10 @@ pub(crate) struct Part {
     pub sha256: String,
     pub object_version: String,
 }
-fn key(id: &str) -> String {
+pub(crate) fn key(id: &str) -> String {
     format!("upload/{id}")
 }
-fn part_key(id: &str, part: u32) -> String {
+pub(crate) fn part_key(id: &str, part: u32) -> String {
     format!("part/{id}/{part:08}")
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +139,38 @@ pub(crate) struct Intent {
     pub bytes: u64,
     #[serde(flatten)]
     pub binding: Binding,
+}
+
+impl Intent {
+    pub(crate) fn expiry(entry: &str) -> Result<u64> {
+        entry
+            .split('/')
+            .nth(1)
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| Error::new(500, "UNKNOWN", "invalid intent expiry"))
+    }
+
+    // The revision covers only the payload. Bind its private object to the
+    // queue nonce before consuming a reservation or deleting any bytes.
+    pub(crate) fn verify_location(&self, entry: &str, expires: u64) -> Result<()> {
+        let prefix = format!("intent/{expires:020}/{}/", self.binding.id);
+        let nonce = entry
+            .strip_prefix(&prefix)
+            .filter(|n| wire::valid_id(n))
+            .ok_or_else(Error::unknown)?;
+        let leaf = self.binding.private_leaf(&self.key)?;
+        if leaf == nonce {
+            return Ok(());
+        }
+        // Inline writes prepend a zero-padded u32 part index. Match the
+        // entire nonce, including its internal UUID separators.
+        let (index, suffix) = leaf.split_once('-').ok_or_else(Error::unknown)?;
+        let part = index.parse::<u32>().map_err(|_| Error::unknown())?;
+        if suffix != nonce || index != format!("{part:08}") {
+            return Err(Error::unknown());
+        }
+        Ok(())
+    }
 }
 
 mod append;
