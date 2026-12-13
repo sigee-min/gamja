@@ -57,6 +57,16 @@ pub const MAX_ACTIVE_TXS: usize = 4096;
 /// Default idle-in-transaction session timeout (5 minutes).
 pub const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 
+impl Committed {
+    pub(crate) async fn dispatch(self, outbox: Option<&OutboxDelivery>) {
+        if let Some(delivery) = outbox.filter(|_| !self.keys.is_empty()) {
+            let _ = delivery
+                .claim_and_dispatch(&self.store, self.durability.as_ref(), &self.keys)
+                .await;
+        }
+    }
+}
+
 struct TxManagerInner {
     active: BTreeMap<RdbTxId, TxState>,
     history: VecDeque<CommittedTxRecord>,

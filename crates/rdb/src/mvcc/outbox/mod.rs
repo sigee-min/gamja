@@ -22,24 +22,12 @@ use model::{
 use volume::Store;
 
 /// Only delivery remains asynchronous once store and reservation guards are released.
+/// Delivery failures leave the durable entries for the periodic drain.
 pub(crate) struct Committed {
     pub(super) seq: u64,
     pub(super) store: std::sync::Arc<Store>,
     pub(super) durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort>,
     pub(super) keys: Vec<Vec<u8>>,
-}
-
-impl Committed {
-    pub(crate) async fn dispatch(self, outbox: Option<&OutboxDelivery>) {
-        if let Some(delivery) = outbox
-            && !self.keys.is_empty()
-        {
-            // Delivery failures leave the durable entries for the periodic drain.
-            let _ = delivery
-                .claim_and_dispatch(&self.store, self.durability.as_ref(), &self.keys)
-                .await;
-        }
-    }
 }
 
 /// Reserved shard KV prefix for committed, pending-delivery RDB SQS outbox records.
