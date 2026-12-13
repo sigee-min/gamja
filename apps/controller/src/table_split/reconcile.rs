@@ -109,6 +109,11 @@ pub(crate) fn abort_and_unfence_split(
         abort_outcome.into_result()?;
     }
 
+    restore_source(op, source_client)?;
+    complete_split(consensus, op)
+}
+
+fn restore_source(op: &TableSplitOp, source_client: &TableClient) -> Result<()> {
     // Only unfence if source is still owned by `op.owner_token` (or unfenced on the same range),
     // advancing `retired_op_watermark` to `op.op_id` so delayed first seals from a former leader
     // are rejected fail-closed.
@@ -119,7 +124,13 @@ pub(crate) fn abort_and_unfence_split(
         op.owner_token,
         op.op_id,
     ))?;
+    Ok(())
+}
 
+fn complete_split(
+    consensus: &ConsensusEngine,
+    op: &TableSplitOp,
+) -> std::result::Result<(), ProposeError> {
     let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
         table_id: op.table_id,
         op_id: op.op_id,
@@ -170,12 +181,7 @@ pub(crate) fn finalize_committed_split(
     ))?;
 
     check()?;
-    let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
-        table_id: op.table_id,
-        op_id: op.op_id,
-    })?;
-    complete_outcome.into_result()?;
-    Ok(())
+    complete_split(consensus, op)
 }
 
 /// Deterministically reconcile an in-flight [`TableSplitOp`] for `table_id` after `OutcomeUnknown`
@@ -188,7 +194,7 @@ pub fn reconcile_table_split(
 ) -> std::result::Result<bool, ProposeError> {
     let term = consensus.require_leader()?;
     let store = consensus.store();
-    let Some(op) = store.get_table_split_op(table_id) else {
+    let Some(mut op) = store.get_table_split_op(table_id) else {
         return Ok(false);
     };
 
@@ -198,18 +204,64 @@ pub fn reconcile_table_split(
             TableSplitPhase::Preparing | TableSplitPhase::Sealing
         )
     {
-        super::drive_split(consensus, term, op, None)?;
-        return Ok(true);
+        let target = store
+            .find_replica_group(op.target_group.group_id)?
+            .ok_or(Error::NotFound)?;
+        if crate::store::same_membership(&op.target_group.members, &target.members) {
+            super::drive_split(consensus, term, op, None)?;
+            return Ok(true);
+        }
+        consensus
+            .propose(ControllerCommand::AbortTableSplit {
+                table_id,
+                op_id: op.op_id,
+            })?
+            .into_result()?;
+        op.phase = TableSplitPhase::Aborting;
     }
     let source = store
         .find_replica_group(op.source_group.group_id)?
         .ok_or(Error::NotFound)?;
-    let binding = binding::resolve(consensus, term, &op, source.clone())?;
     let source_agent = store
         .find_agent_by_replica_id(source.leader_replica)?
         .ok_or(Error::NotFound)?;
     let source_client = binding::client(consensus, &source, &source_agent)?;
 
+    if op.phase == TableSplitPhase::Aborting && op.target_group.members.len() > 1 {
+        // Restore service even while the replacement group is still converging.
+        // Keep Aborting until the live target acknowledges idempotent cleanup.
+        op.validate()?;
+        if !binding::successor(&op.source_group, &source)
+            || store.get_table_split_op(table_id).as_ref() != Some(&op)
+            || !store.get_partition_directory(table_id)?.is_some_and(|d| {
+                d.epoch == op.expected_epoch && d.partitions.contains(&op.source_partition)
+            })
+        {
+            return Err(Error::conflict("stale split abort").into());
+        }
+        binding::probe(consensus, &source)?;
+        consensus.require_leader_term(term)?;
+        restore_source(&op, &source_client)?;
+        #[cfg(feature = "test-support")]
+        super::test_support::interrupt(super::test_support::Stop::Restored)?;
+        let active = binding::resolve(consensus, term, &op, source)?.ok_or(Error::NotFound)?;
+        let client = resolve_target_primary(
+            consensus,
+            store,
+            &active.target,
+            active.source.leader_replica,
+        )?;
+        client.seal_split_range(&SplitSealReq::target_abort(
+            table_id,
+            op.split_key.clone(),
+            op.source_partition.end_key.clone(),
+            op.op_id,
+        ))?;
+        active.check(&op)?;
+        complete_split(consensus, &op)?;
+        return Ok(true);
+    }
+    let binding = binding::resolve(consensus, term, &op, source.clone())?;
     match op.phase {
         TableSplitPhase::Purging => {
             let target_client = resolve_target_primary(

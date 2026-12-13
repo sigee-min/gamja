@@ -679,9 +679,12 @@ dependencies = [
  "bytes",
  "contracts",
  "futures-util",
+ "gamja-agent",
+ "gamja-controller",
  "http",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "pool",
  "rdb",
  "replication",
@@ -693,8 +696,11 @@ dependencies = [
  "table",
  "tempfile",
  "tokio",
+ "toml",
+ "transport",
  "vector",
  "volume",
+ "zeroize",
 ]
 
 [[package]]

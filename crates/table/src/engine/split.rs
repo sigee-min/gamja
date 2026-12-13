@@ -27,7 +27,8 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    SplitPurgePage, SplitPurgeReq, SplitSealReq, TableConflict, TableId, TableKey, TableSchema,
+    SplitPurgePage, SplitPurgeReq, SplitSealReq, SplitSealRole, TableConflict, TableId, TableKey,
+    TableSchema,
 };
 use model::{Error, Result};
 #[cfg(test)]
@@ -555,18 +556,29 @@ impl TableEngine {
             kind: WriteOpKind::SplitSeal,
         };
         self.bridge.before_write(&ctx)?;
-        let new_epoch = self.execute_write_tx(req.table_id, &ctx, |tx| {
-            let _schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        let (new_epoch, discard) = self.execute_write_tx(req.table_id, &ctx, |tx| {
+            if req.role != SplitSealRole::TargetAbort {
+                self.get_table_schema_for_write(tx, req.table_id)?;
+            }
             let mut fence = load_split_state_tx(tx, req.table_id)?;
             if apply_split_seal_transition(&mut fence, req)? {
                 self.ensure_no_prepared_rows(req.table_id)?;
                 let key = keys::meta_key(req.table_id, b"split_state")?;
                 tx.put(&key, &fence.encode()?)?;
             }
-            Ok(fence.epoch)
+            Ok((
+                fence.epoch,
+                fence.role == SplitSealRole::TargetAbort && req.role == SplitSealRole::TargetAbort,
+            ))
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        if req.role == contracts::table::SplitSealRole::TargetComplete {
+        if discard {
+            self.discard_split_target(&ctx, req)?;
+        }
+        if matches!(
+            req.role,
+            SplitSealRole::TargetComplete | SplitSealRole::TargetAbort
+        ) {
             self.prune_split_receipts(&ctx, req.op_id)?;
         }
         Ok(new_epoch)

@@ -17,6 +17,8 @@
 pub(crate) mod binding;
 mod reconcile;
 mod stream;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 use stream::stream_range_snapshot;
 
 pub(crate) use reconcile::{InFlightSplitGuard, abort_and_unfence_split, resolve_target_primary};
@@ -428,6 +430,8 @@ fn drive_split(
         return Err(err);
     }
 
+    #[cfg(feature = "test-support")]
+    test_support::interrupt(test_support::Stop::Sealed)?;
     // 4. Construct new PartitionDirectorySnapshot at expected_epoch + 1 and propose atomic flip.
     let (new_directory, lower_partition, upper_partition) =
         build_split_directory(&current_dir, part_idx, &split_op)?;

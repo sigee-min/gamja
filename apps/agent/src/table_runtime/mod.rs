@@ -567,6 +567,9 @@ impl TableRuntime {
     fn local_partition(&self, table_id: TableId) -> Result<PartitionRange> {
         self.timed_read(|| {
             let fence = self.engine.split_state(table_id)?;
+            if fence.role == contracts::table::SplitSealRole::TargetAbort {
+                return Err(model::Error::NotFound);
+            }
             let part = PartitionRange {
                 id: self.config.partition_id,
                 table_id,

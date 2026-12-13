@@ -201,12 +201,20 @@ pub(super) fn apply_split_transition(
             [op.source_group, op.target_group] = expected;
             op.phase = TableSplitPhase::Sealing;
         }
-        None if op.target_group.members.len() == 1
-            && matches!(
-                op.phase,
-                TableSplitPhase::Preparing | TableSplitPhase::Aborting
-            ) =>
-        {
+        None if op.phase != TableSplitPhase::Purging => {
+            // Serialize the decision with FlipPartitionDirectory. A promotion alone
+            // is resumable and cannot authorize abandoning a replicated transfer.
+            if op.target_group.members.len() > 1 && op.phase != TableSplitPhase::Aborting {
+                let groups = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+                let target = REPLICA_GROUPS_TABLE
+                    .get_from(&groups, op.target_group.group_id.as_bytes().as_slice())?
+                    .ok_or_else(|| ApplyRejection::conflict("missing split target"))?;
+                if crate::store::same_membership(&op.target_group.members, &target.members) {
+                    return Err(
+                        ApplyRejection::conflict("split target membership unchanged").into(),
+                    );
+                }
+            }
             op.phase = TableSplitPhase::Aborting;
         }
         _ => return Err(ApplyRejection::conflict("invalid split transition").into()),

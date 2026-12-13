@@ -28,8 +28,12 @@ pub(crate) fn independent(
 }
 
 pub(crate) fn successor(original: &ReplicaGroupRecord, current: &ReplicaGroupRecord) -> bool {
+    crate::store::same_membership(&original.members, &current.members)
+        && current_authority(original, current)
+}
+
+fn current_authority(original: &ReplicaGroupRecord, current: &ReplicaGroupRecord) -> bool {
     original.group_id == current.group_id
-        && crate::store::same_membership(&original.members, &current.members)
         && (current.term > original.term
             || (current.term == original.term && current.leader_replica == original.leader_replica))
 }
@@ -163,7 +167,7 @@ pub(super) fn client(
     Ok(client.with_split_primary(group.group_id, group.leader_replica, group.term))
 }
 
-fn probe(consensus: &ConsensusEngine, group: &ReplicaGroupRecord) -> Result<()> {
+pub(super) fn probe(consensus: &ConsensusEngine, group: &ReplicaGroupRecord) -> Result<()> {
     live(
         group,
         |id| {
@@ -311,7 +315,11 @@ pub(super) fn resolve<'a>(
         .store()
         .find_replica_group(op.target_group.group_id)?
         .ok_or(Error::NotFound)?;
-    if !successor(&op.target_group, &target)
+    // A replacement voter can help retire this exact operation on the
+    // original group, never receive a resumed import or authorize publication.
+    let cleanup =
+        op.phase == TableSplitPhase::Aborting && current_authority(&op.target_group, &target);
+    if !(cleanup || successor(&op.target_group, &target))
         || source.members.iter().any(|id| target.members.contains(id))
     {
         return Err(Error::conflict("split group changed membership").into());
