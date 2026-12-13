@@ -47,7 +47,7 @@ COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-co
   console-user:gamja-console:gamja-console-user:gamja-console-user:local
   console-admin:gamja-console:gamja-console-admin:gamja-console-admin:local
   gw-s3:gamja-gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:gamja-edge:local
-  gw-nfs:gamja-gw-nfs:gamja-gw-nfs:local
+  gw-nfs:gamja-gw-nfs:gamja-gw-nfs:gamja-gw-nfs:local
   gw-registry:gamja-gw-registry:gamja-gw-registry:gamja-gw-registry:local
   gw-webdav:gamja-gw-webdav:gamja-gw-webdav:gamja-gw-webdav:local
   gw-table:gamja-gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
