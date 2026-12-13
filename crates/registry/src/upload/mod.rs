@@ -144,6 +144,18 @@ pub(crate) struct Intent {
 }
 
 impl Intent {
+    // The initial intent travels atomically with the PUT, including when it
+    // arrives after retirement. A stream starts with an unknown length (0).
+    // Keep the queue address independent of the object key so a copied proof
+    // cannot authorize a different nonce or inline index.
+    pub(crate) fn put_metadata(&self, entry: &str, rev: model::ChunkId) -> Result<Vec<u8>> {
+        self.verify_location(entry, Self::expiry(entry)?)?;
+        if self.claimed || model::ChunkId::from_bytes(&storage::encoded(self)?) != rev {
+            return Err(Error::unknown());
+        }
+        storage::encoded(&(entry, self))
+    }
+
     pub(crate) fn expiry(entry: &str) -> Result<u64> {
         entry
             .split('/')

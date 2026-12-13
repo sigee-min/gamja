@@ -175,20 +175,21 @@ fn sweep_late_parts(state: &State, limit: usize) -> Result<()> {
     )?;
     *cursor.lock() = page.next_cursor;
     for info in page.objects {
-        let Some((id, leaf)) = info
-            .key
-            .strip_prefix("upload-data/")
-            .and_then(|s| s.split_once('/'))
+        let Ok((entry, intent)) =
+            serde_json::from_slice::<(String, Intent)>(&info.application_metadata)
         else {
             continue;
         };
-        let valid = wire::valid_id(leaf)
-            || leaf.split_once('-').is_some_and(|(index, n)| {
-                index.len() == 8 && index.bytes().all(|v| v.is_ascii_digit()) && wire::valid_id(n)
-            });
+        let Ok(expires) = Intent::expiry(&entry) else {
+            continue;
+        };
+        let id = &intent.binding.id;
         if info.dataset_id == state.config.dataset
-            && wire::valid_id(id)
-            && valid
+            && !intent.claimed
+            && intent.key == info.key
+            && (intent.bytes == 0 || intent.bytes == info.size)
+            && intent.binding.verify(state).is_ok()
+            && intent.verify_location(&entry, expires).is_ok()
             && storage::load_upload_kv::<Upload>(state, &key(id))?.is_none()
             && !storage::quota_stripes::tracked(state, id, &info.key)?
         {

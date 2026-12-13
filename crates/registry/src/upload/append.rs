@@ -105,7 +105,7 @@ pub(crate) fn append_inline(
         &object_key,
         bytes,
         ObjectCondition::Missing,
-        &[],
+        &intent.put_metadata(&intent_key, intent_rev)?,
     ) {
         Ok(info) => info.into_info(),
         Err(error) => {

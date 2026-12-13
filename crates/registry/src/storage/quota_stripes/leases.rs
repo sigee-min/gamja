@@ -25,7 +25,7 @@ pub(super) struct Lease {
 pub(super) fn address(i: usize) -> String {
     format!("lease#{i:02}/balance")
 }
-fn bucket(id: &str) -> usize {
+pub(crate) fn bucket(id: &str) -> usize {
     usize::from(ChunkId::from_bytes(id.as_bytes()).0[0]) % COUNT
 }
 fn charge_key(id: &str, key: &str) -> String {
@@ -165,11 +165,18 @@ pub(crate) fn charge(state: &State, intent: &Intent, bind: bool, base: Vec<Actio
                 hook();
             }
         }
-        match state.tables.transact_upload(actions) {
+        let outcome = state.tables.transact_upload(actions);
+        #[cfg(test)]
+        if matches!(&outcome, Err(model::Error::Conflict(_))) {
+            state.tables.quota_conflicts.fetch_add(1, Ordering::Relaxed);
+        }
+        match outcome {
             Ok(()) => return Ok(()),
             Err(model::Error::Conflict(_))
                 if intent.bytes > 0 && attempt + 1 < MAX_QUOTA_CAS_RETRIES =>
             {
+                #[cfg(test)]
+                state.tables.quota_retries.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             Err(e) => return Err(e.into()),

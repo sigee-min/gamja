@@ -339,6 +339,7 @@ impl ActiveStream {
             .work(move |state| storage::put_intent(&state, &ikey, &intent_c, expires))
             .await?;
 
+        let metadata = intent.put_metadata(&intent_key, intent_rev)?;
         let pending = PendingStage {
             object_key: object_key.clone(),
             intent_key,
@@ -391,7 +392,7 @@ impl ActiveStream {
                 &object_key,
                 &mut reader,
                 ObjectCondition::Missing,
-                &[],
+                &metadata,
             )?;
             let (sha256, bytes_read, cumulative_sha256) = reader.finish_hash();
             Ok(StagedPutResult {

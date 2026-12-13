@@ -57,6 +57,10 @@ pub(crate) struct RegistryTables {
     pub before_charge: Hook,
     #[cfg(test)]
     pub quota_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub quota_conflicts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub quota_retries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub client: PlatformTableClient,
     pub(crate) part_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     blob_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -79,6 +83,10 @@ impl RegistryTables {
 
     pub fn lazy(client: PlatformTableClient) -> Self {
         Self {
+            #[cfg(test)]
+            quota_conflicts: Default::default(),
+            #[cfg(test)]
+            quota_retries: Default::default(),
             client,
             part_after: Default::default(),
             blob_after: Default::default(),
