@@ -152,6 +152,7 @@ impl NamespacePort for MetadataStore {
                 return Ok(OperationId(allocated));
             }
             let tx = self.database.begin_write_for(dataset.0)?;
+            Self::check_active(&tx, dataset)?;
             let batch_start;
             let batch_end;
             {

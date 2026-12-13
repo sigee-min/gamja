@@ -259,8 +259,19 @@ impl Catalog {
             retired.phase,
             RetirePhase::FenceHistory | RetirePhase::DropHistoryPins
         ) {
+            let fence = contracts::branch_cow::pins::retire_fence_key(ds, retired.kind);
             for shard in &*shards {
                 shard.check_healthy()?;
+                // A restart can mount a new shard after the old set was fenced.
+                // Repeat the history barrier before accepting any purge there.
+                if retired.phase != RetirePhase::ReleaseRoute
+                    && shard.snapshot()?.get(&fence)?.is_none()
+                {
+                    retired.phase = RetirePhase::DropHistoryPins;
+                    retired.history_fenced = false;
+                    self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?)])?;
+                    return Ok(RecordStep::Advanced(None));
+                }
                 if !shard.runtime().checkpoint_for_retirement(ds)? {
                     self.save_retire_cursor(key, cursor)?;
                     return Ok(RecordStep::Advanced(None));
@@ -392,7 +403,7 @@ impl Catalog {
                 };
                 self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
-            RetirePhase::PurgeBlobs => match self.purge_retired_payload_step(&shards, ds)? {
+            RetirePhase::PurgeBlobs => match self.purge_retired_payload_step(ds)? {
                 PayloadPurgeStep::Complete => {
                     retired.phase = RetirePhase::Finalize;
                     self.commit_retire(vec![
@@ -468,7 +479,7 @@ impl Catalog {
                         .branch_store()
                         .fence_dataset_history(ds, retired.kind)?;
                 }
-                match self.purge_retired_payload_step(&shards, ds)? {
+                match self.purge_retired_payload_step(ds)? {
                     PayloadPurgeStep::Complete => {}
                     PayloadPurgeStep::MoreWork => {
                         self.save_retire_cursor(key, cursor)?;
@@ -511,12 +522,12 @@ impl Catalog {
         Ok(RecordStep::Advanced(None))
     }
 
-    fn purge_retired_payload_step(
-        &self,
-        shards: &[Arc<pool::MicroStoreShard>],
-        dataset: DatasetId,
-    ) -> Result<PayloadPurgeStep> {
+    fn purge_retired_payload_step(&self, dataset: DatasetId) -> Result<PayloadPurgeStep> {
         let fence = pool::WormRetentionFence::enter();
+        // Shard publication takes the exclusive side. Capture the topology
+        // under the fence so a newly mounted root cannot escape inspection.
+        let mounted = self.microstore_router.shards();
+        let shards = &*mounted;
         for shard in shards {
             shard.runtime().require_writable()?;
             let pool = shard.pool();

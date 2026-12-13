@@ -126,11 +126,11 @@ impl View {
         dataset: DatasetId,
         inode: u64,
     ) -> Result<(Snapshot, Option<ApprovedView>)> {
-        self.capture_matching(|row| row.dataset == dataset && row.inode == inode)
+        self.capture_matching(dataset, |row| row.dataset == dataset && row.inode == inode)
     }
 
     pub fn capture_dataset(&self, dataset: DatasetId) -> Result<(Snapshot, Option<ApprovedView>)> {
-        self.capture_matching(|row| row.dataset == dataset)
+        self.capture_matching(dataset, |row| row.dataset == dataset)
     }
 
     /// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
@@ -153,7 +153,11 @@ impl View {
                 Ok((readers, entries, len))
             },
         )?;
-        if len == 0 {
+        if len == 0
+            || snapshot
+                .get(&metadata::MetadataStore::retired_key(dataset))?
+                .is_some()
+        {
             return Ok((snapshot, 0));
         }
         let cuts = resolve_lane_cuts(&self.store, &snapshot, readers)?;
@@ -211,7 +215,11 @@ impl View {
         let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
         let mut seen = BTreeSet::new();
         for &(lane, sequence, dataset, inode, end) in &entries[..len] {
-            if sequence <= cuts[lane] {
+            if sequence <= cuts[lane]
+                || snapshot
+                    .get(&metadata::MetadataStore::retired_key(dataset))?
+                    .is_some()
+            {
                 continue;
             }
             seen.insert(dataset);
@@ -239,6 +247,7 @@ impl View {
 
     fn capture_matching(
         &self,
+        dataset: DatasetId,
         predicate: impl Fn(&Installed) -> bool,
     ) -> Result<(Snapshot, Option<ApprovedView>)> {
         type Batch = (usize, u64, u64, ApprovedBatch);
@@ -269,6 +278,12 @@ impl View {
                 Ok(Some((readers, pending, memory)))
             },
         )?;
+        if snapshot
+            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .is_some()
+        {
+            return Err(Error::NotFound);
+        }
         let Some((readers, mut pending, mut memory)) = captured else {
             return Ok((snapshot, None));
         };

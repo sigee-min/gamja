@@ -147,6 +147,16 @@ impl NativeBlob {
                 break;
             }
             let block = Block::decode(v)?;
+            // A full page of delta manifests can exceed a single KV value.
+            // Use the same extent budget as aborted-manifest cleanup, while
+            // allowing sparse blocks to share a batch. Keep headers until all
+            // their blocks have been consumed.
+            if released_ptrs.len() + block.ptrs.len()
+                > super::stage::MAX_CLEANUP_BLOCKS * super::format::MAX_BLOCK_CHUNKS
+            {
+                remaining = 0;
+                break;
+            }
             released_ptrs.extend(block.ptrs);
             del_keys.push(k.clone());
         }

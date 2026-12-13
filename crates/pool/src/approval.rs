@@ -127,7 +127,6 @@ pub struct Shared<D, const SLOTS: usize> {
     pub objects: object_approval::View,
     merges: object_merge::View,
     pub executor: Executor<Footprint, D, SLOTS>,
-
     table_kv_observer: table_kv::ProjectObserverSlot,
 }
 
@@ -146,7 +145,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 decision,
                 ProjectionOptions {
                     router: None,
-
                     table_kv_observer: None,
                 },
             )
@@ -162,7 +160,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             objects,
             merges,
             executor: Executor::new(journal)?,
-
             table_kv_observer: parking_lot::RwLock::new(None),
         })
     }
@@ -184,7 +181,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             decision,
             ProjectionOptions {
                 router,
-
                 table_kv_observer: Some(&self.table_kv_observer),
             },
         )

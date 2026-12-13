@@ -128,6 +128,13 @@ pub(super) fn project(
         ));
     }
     fenced(pool, ds)?;
+    // A terminal marker is installed on the first metadata batch. Its
+    // presence alone does not prove that the last live root is gone.
+    if matches!(cmd.stage, Stage::Filesystem | Stage::Blobs)
+        && (!pool.metadata.is_retired(ds)? || pool.metadata.dataset_key_count(ds)? != 0)
+    {
+        return Err(Error::Conflict("dataset metadata purge incomplete".into()));
+    }
     let marker = MetadataStore::retired_key(ds);
     let destination = if cmd.stage == Stage::Outbox {
         key
@@ -174,7 +181,7 @@ pub(super) fn project(
         Stage::Metadata => pool.metadata.purge_dataset_batch(ds, LIMIT, stage)?,
         Stage::Filesystem => pool.apply_filesystem_purge(ds, LIMIT, ack)?,
         Stage::Blobs => {
-            if !pool.metadata.is_retired(ds)? || pool.dataset_payload_hold(ds)?.is_some() {
+            if pool.contains_filesystem(ds)? || pool.dataset_payload_hold(ds)?.is_some() {
                 return Err(Error::Conflict(
                     "dataset still has live payload roots".into(),
                 ));
@@ -319,6 +326,13 @@ mod tests {
         assert!(left > 0);
         project(&pool, &key, &value, None)?;
         assert_eq!(pool.metadata.dataset_key_count(ds)?, left);
+        let early = Cursor {
+            sequence: 2,
+            stage: Stage::Blobs,
+            ..batch
+        };
+        assert!(project(&pool, &key, &early.encode(&key), None).is_err());
+        assert_eq!(current(&pool, ds, &key)?.unwrap().sequence, 1);
         for (sequence, stage) in [
             (2, Stage::Metadata),
             (3, Stage::Metadata),

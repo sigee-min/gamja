@@ -1619,6 +1619,7 @@ fn promoted_follower_discovers_counter_only_retirement_on_old_owner() -> Result<
             Ok(retired)
         },
         |follower, retired| {
+            follower.router.reconcile_routes()?;
             assert_eq!(
                 follower.router.shard_for_dataset_healthy(retired)?.shard_id,
                 0
@@ -1699,7 +1700,6 @@ fn retirement_promotion(
     )?;
     f_applier.attach_coordinator(&next);
     follower.router.replace_quorum_all(&next);
-    follower.router.reconcile_routes()?;
     assert!(
         primary
             .owner
@@ -1708,10 +1708,20 @@ fn retirement_promotion(
             .is_err()
     );
     after(&follower, retired)?;
+    if pause_checkpoint {
+        follower.owner.runtime().read_fence()?;
+        assert_retired_storage(&primary, retired)?;
+    }
     next.shutdown();
     drop((next, coord, p_applier, f_applier));
     primary.shutdown()?;
     follower.shutdown()?;
+    if pause_checkpoint {
+        let reopened = MultiShardEnv::open_in(follower_dir.path(), 4, false)?;
+        assert_retired_storage(&reopened, retired)?;
+        assert!(!reopened.catalog.retire_step_once()?);
+        reopened.shutdown()?;
+    }
     Ok(())
 }
 
@@ -2095,34 +2105,22 @@ fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
                             .is_retired(ds)?
                     );
                 }
-                for _ in 0..16 {
-                    if rt.checkpoint_for_retirement(ds)? {
-                        break;
-                    }
+                // Route discovery synchronously checkpoints every writable shard.
+                // Observe the promoted journal before that drain, then exercise it.
+                let dropped = retired_dropped();
+                node.router.reconcile_routes()?;
+                if cut > 0 {
+                    assert!(retired_dropped() > dropped + rt.checkpoint_batch_limit() as u64);
                 }
+                assert!(rt.pending_status()?.is_empty());
                 assert!(rt.checkpoint_for_retirement(ds)?);
                 for shard in &*node.router.shards() {
                     node.workers.attach_owner(&shard.owner, 1)?;
                 }
                 assert_eq!(node.catalog.retire_all_with_finalized(128)?.1, vec![ds]);
                 node.checkpoint_all()?;
+                assert_retired_storage(node, ds)?;
                 for shard in &*node.router.shards() {
-                    assert!(shard.pool().metadata().is_retired(ds)?);
-                    assert!(shard.pool().dataset_residual_counts(ds)?.is_zero());
-                    assert_eq!(
-                        shard
-                            .pool()
-                            .blob()
-                            .fabric()
-                            .unwrap()
-                            .cas_index()
-                            .live_bytes(),
-                        0
-                    );
-                    assert!(matches!(
-                        shard.runtime().head_object(ds, "journal-0"),
-                        Err(Error::NotFound)
-                    ));
                     assert!(matches!(
                         shard.user_objects().put_object_bytes(
                             ds,
@@ -2143,4 +2141,99 @@ fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn assert_retired_storage(node: &MultiShardEnv, ds: DatasetId) -> Result<()> {
+    for shard in &*node.router.shards() {
+        assert!(shard.pool().metadata().is_retired(ds)?);
+        let counts = shard.pool().dataset_residual_counts(ds)?;
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(
+                    contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+                    None,
+                    1
+                )?
+                .entries
+                .is_empty()
+        );
+        assert!(counts.is_zero(), "{counts:?}");
+        assert_eq!(
+            shard
+                .pool()
+                .blob()
+                .fabric()
+                .unwrap()
+                .cas_index()
+                .live_bytes(),
+            0
+        );
+        assert!(matches!(
+            shard.runtime().head_object(ds, "journal-0"),
+            Err(Error::NotFound)
+        ));
+    }
+    Ok(())
+}
+
+fn retired_dropped() -> u64 {
+    pool::approval::Runtime::table_kv_projection_openmetrics()
+        .lines()
+        .find_map(|line| line.strip_prefix("gamja_approval_retired_dropped_total "))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn retirement_reopens_between_partial_metadata_and_blob_batches() -> Result<()> {
+    let (env, dir) = MultiShardEnv::create(4)?;
+    let ds = DatasetId(641);
+    let shard = env.router.shard_for_dataset_healthy(ds)?;
+    let objects = shard.pool().offline_user_objects();
+    for i in 0..36 {
+        objects.put_object_bytes(
+            ds,
+            &format!("restart-{i}"),
+            &[i + 1; 4096],
+            ObjectCondition::Missing,
+            b"",
+        )?;
+    }
+    let initial = shard.pool().dataset_residual_counts(ds)?;
+    assert!(initial.metadata_keys > 64 && initial.blob_keys > 64);
+    drop((objects, shard));
+    env.catalog.retire_registry_dataset(ds)?;
+    let mut node = env;
+    for metadata in [true, false] {
+        let shard = node.router.shard_for_dataset_healthy(ds)?;
+        let mut partial = None;
+        for _ in 0..32 {
+            assert!(node.catalog.retire_step_once()?);
+            let counts = shard.pool().dataset_residual_counts(ds)?;
+            if metadata && counts.metadata_keys < initial.metadata_keys {
+                assert!(counts.metadata_keys > 0);
+                assert_eq!(counts.blob_keys, initial.blob_keys);
+            } else if !metadata && counts.blob_keys < initial.blob_keys {
+                assert_eq!(counts.metadata_keys, 0);
+                assert!(counts.blob_keys > 0);
+            } else {
+                continue;
+            }
+            partial = Some(counts);
+            break;
+        }
+        let partial = partial.expect("expected an interrupted purge batch");
+        assert!(shard.pool().metadata().is_retired(ds)?);
+        drop(shard);
+        node.shutdown()?;
+        node = MultiShardEnv::open_in(dir.path(), 4, false)?;
+        let shard = node.router.shard_for_dataset_healthy(ds)?;
+        assert!(shard.pool().metadata().is_retired(ds)?);
+        assert_eq!(shard.pool().dataset_residual_counts(ds)?, partial);
+    }
+    assert_eq!(node.catalog.retire_all_with_finalized(128)?.1, vec![ds]);
+    assert_retired_storage(&node, ds)?;
+    node.shutdown()
 }
