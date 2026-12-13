@@ -99,7 +99,7 @@ fn acquire(destroy: bool) -> Call<Registry> {
         op: Operation::AcquireLease {
             holder: "owner".into(),
             manager: "cli".into(),
-            ttl_ms: 60000,
+            ttl_ms: MAX_LEASE_TTL_MS,
             takeover: false,
             destroy,
         },
@@ -206,7 +206,7 @@ async fn every_typed_error_round_trips_with_its_status() {
 struct Routed {
     cluster: K4TableCluster,
     id: contracts::table::TableId,
-    calls: Arc<parking_lot::Mutex<Vec<usize>>>,
+    calls: JournalCalls,
 }
 impl Handler for Routed {
     type Api = Registry;
@@ -244,11 +244,15 @@ fn namespace(svc: &IdVaultService, name: &str) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn signed_registry_boundary() -> Result<()> {
+type JournalCalls = Arc<parking_lot::Mutex<Vec<usize>>>;
+
+async fn with_registry(
+    ns: &str,
+    run: impl AsyncFnOnce(Arc<IdVaultService>, String, Key, JournalCalls) -> Result<()>,
+) -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([45; 32]))).await?;
     h.svc.bootstrap_auto_unseal()?;
-    namespace(&h.svc, TENANT)?;
+    namespace(&h.svc, ns)?;
     let spec = stack_registry_spec();
     let id = h.platform_tables.ensure_table(&spec)?;
     let cluster = K4TableCluster::new("stack-http")?;
@@ -286,11 +290,47 @@ async fn signed_registry_boundary() -> Result<()> {
     let svc = h.svc.clone().with_stack_pool(vault);
     let full = Key::new(
         &svc,
-        TENANT,
+        ns,
         "all",
         serde_json::json!([allow(actions::ALL, "*")]),
     )
     .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let http_svc = svc.clone();
+    let http = tokio::spawn(serve_api_http(
+        listener,
+        None,
+        HttpServerConfig::api(8, Duration::from_secs(5), Duration::from_millis(200)),
+        stopping,
+        move |request, peer| {
+            crate::http::handle_hyper_request(
+                http_svc.clone(),
+                request,
+                peer.map(|addr| addr.ip()),
+                None,
+            )
+        },
+    ));
+    let result = Box::pin(run(svc, endpoint, full, calls)).await;
+    stop.send(true).expect("stop HTTP listener");
+    http.await.unwrap()?;
+    server.shutdown()?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_registry_boundary() -> Result<()> {
+    with_registry(TENANT, check_boundary).await
+}
+
+async fn check_boundary(
+    svc: Arc<IdVaultService>,
+    endpoint: String,
+    full: Key,
+    calls: JournalCalls,
+) -> Result<()> {
     let arn = Arn::stack(REGION, TENANT, "secure", None).to_gamja_arn();
     let read = Key::new(
         &svc,
@@ -333,11 +373,44 @@ async fn signed_registry_boundary() -> Result<()> {
     let mut foreign = acquire(false);
     foreign.target.account = "other".into();
     send(&svc, full.signed(&foreign, service, now), deny).await;
+    let mut excessive = acquire(false);
+    let Operation::AcquireLease { ttl_ms, .. } = &mut excessive.op else {
+        unreachable!()
+    };
+    *ttl_ms += 1;
+    send(
+        &svc,
+        apply.signed(&excessive, service, now),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
     let signed = apply.signed(&req, service, now);
     let body = send(&svc, signed.clone(), StatusCode::OK).await;
     send(&svc, signed, deny).await;
     let Ok(Response::Lease(lease)) = stack_rpc::decode::<Reply<Registry>>(&body)? else {
         panic!("lease")
+    };
+    let renew = |ttl_ms| Request {
+        target: target("secure"),
+        op: Operation::RenewLease {
+            lease: lease.clone(),
+            ttl_ms,
+        },
+    };
+    send(
+        &svc,
+        apply.signed(&renew(MAX_LEASE_TTL_MS + 1), service, now),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let body = send(
+        &svc,
+        apply.signed(&renew(MAX_LEASE_TTL_MS), service, now),
+        StatusCode::OK,
+    )
+    .await;
+    let Ok(Response::Lease(lease)) = stack_rpc::decode::<Reply<Registry>>(&body)? else {
+        panic!("renewed lease")
     };
     for op in [
         Operation::Journal {
@@ -359,24 +432,6 @@ async fn signed_registry_boundary() -> Result<()> {
         r.target = target("other");
         send(&svc, apply.signed(&r, service, now), deny).await;
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let (stop, stopping) = tokio::sync::watch::channel(false);
-    let http_svc = svc.clone();
-    let http = tokio::spawn(serve_api_http(
-        listener,
-        None,
-        HttpServerConfig::api(8, Duration::from_secs(5), Duration::from_millis(200)),
-        stopping,
-        move |request, peer| {
-            crate::http::handle_hyper_request(
-                http_svc.clone(),
-                request,
-                peer.map(|addr| addr.ip()),
-                None,
-            )
-        },
-    ));
     let client = full.client(&endpoint);
     conformance::lifecycle(&client).await.unwrap();
     let reader = read.client(&endpoint);
@@ -413,21 +468,54 @@ async fn signed_registry_boundary() -> Result<()> {
         .await
         .unwrap();
     }
-    // Seed 56 includes a graph transition with a small deterministic inventory.
-    namespace(&svc, "prop-56")?;
-    let graph = Key::new(
-        &svc,
-        "prop-56",
-        "graph",
-        serde_json::json!([allow(actions::ALL, "*")]),
-    )
-    .await?
-    .client(&endpoint);
-    conformance::property::run_range(|| graph.clone(), 56..57)
-        .await
-        .unwrap();
-    stop.send(true).expect("stop HTTP listener");
-    http.await.unwrap()?;
-    server.shutdown()?;
     Ok(())
+}
+
+async fn check_graphs(start: usize) -> Result<()> {
+    for seed in start..start + 10 {
+        // Keep all transitions on one registry, then discard its inventory.
+        with_registry(&format!("prop-{seed}"), async |_, endpoint, key, _| {
+            let graph = key.client(&endpoint);
+            conformance::property::run_range(|| graph.clone(), seed..seed + 1)
+                .await
+                .unwrap_or_else(|e| panic!("HTTP graph {seed}: {e:?}"));
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+// Ten independent tests per hundred keep each under the normal timeout.
+macro_rules! graph_tests {
+    ($base:literal, $($name:ident => $offset:literal),+ $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $name() -> model::Result<()> {
+                super::check_graphs($base + $offset).await
+            }
+        )+
+    };
+}
+
+macro_rules! graph_groups {
+    ($($group:ident => $base:literal),+ $(,)?) => {
+        $(
+            mod $group {
+                graph_tests!($base,
+                    seeds_00_09 => 0, seeds_10_19 => 10, seeds_20_29 => 20,
+                    seeds_30_39 => 30, seeds_40_49 => 40, seeds_50_59 => 50,
+                    seeds_60_69 => 60, seeds_70_79 => 70, seeds_80_89 => 80,
+                    seeds_90_99 => 90,
+                );
+            }
+        )+
+    };
+}
+
+graph_groups! {
+    graphs_000_099 => 0, graphs_100_199 => 100, graphs_200_299 => 200,
+    graphs_300_399 => 300, graphs_400_499 => 400, graphs_500_599 => 500,
+    graphs_600_699 => 600, graphs_700_799 => 700, graphs_800_899 => 800,
+    graphs_900_999 => 900,
 }

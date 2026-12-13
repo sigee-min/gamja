@@ -25,6 +25,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use stack::registry::Registry;
 use transport::ext_rpc::stack::{REQUEST_LIMIT, delegated_call};
 
+// Bound abandoned public leases even if the signing key expires.
+// Longer deployments can renew while their credentials remain valid.
+const MAX_LEASE_TTL_MS: u64 = 60_000;
+
 type HttpReply = http::Response<Full<Bytes>>;
 
 pub(super) async fn handle(svc: &IdVaultService, ctx: HttpReqCtx<'_>) -> HttpReply {
@@ -242,6 +246,13 @@ impl Boundary<'_> {
                 ListDeployments { .. } => return Err(Error::Unauthorized),
             };
             self.authorize(action, &resource)?;
+            if let AcquireLease { ttl_ms, .. } | RenewLease { ttl_ms, .. } = &req.op
+                && !(1..=MAX_LEASE_TTL_MS).contains(ttl_ms)
+            {
+                return Err(Error::InvalidArgument(
+                    format!("stack lease TTL must be between 1 and {MAX_LEASE_TTL_MS} ms").into(),
+                ));
+            }
         }
         let pool = self
             .svc
