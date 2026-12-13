@@ -11,19 +11,21 @@ pub(crate) fn get(
     }
     let (value, rev) =
         storage::load_upload_kv::<Upload>(state, &key(id))?.ok_or_else(Error::unknown)?;
-    if value.repo != repo
+    if value.binding.repo != repo
         || value.owner != owner
-        || value.id != id
+        || value.binding.id != id
         || value.parts > 4096
         || value.bytes > state.config.max_blob_bytes
         || value.expires < storage::now()
     {
         return Err(Error::unknown());
     }
+    value.binding.active(state)?;
     Ok((value, rev))
 }
 
 pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
+    let marker = storage::ensure_repo(state, repo)?;
     let _counter = state.lock_counter();
     for _ in 0..8 {
         let counters = storage::counters(state)?;
@@ -32,8 +34,12 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
         }
         let id = wire::id()?;
         let value = Upload {
-            id: id.clone(),
-            repo: repo.into(),
+            binding: Binding {
+                id: id.clone(),
+                repo: repo.into(),
+                incarnation: marker.incarnation.clone(),
+                dataset: Some(marker.dataset),
+            },
             owner: owner.into(),
             bytes: 0,
             parts: 0,

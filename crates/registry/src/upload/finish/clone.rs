@@ -35,8 +35,9 @@ pub(super) fn verified_source(
             "upload exceeds cloning limit",
         ));
     }
-    let (part, _) = storage::load_upload_kv::<Part>(state, &part_key(&value.id, 0))?
+    let (part, _) = storage::load_upload_kv::<Part>(state, &part_key(&value.binding.id, 0))?
         .ok_or_else(|| Error::new(500, "UNKNOWN", "clone part metadata missing"))?;
+    value.binding.owns(&part.binding, &part.key)?;
     let source = state.objects.head_object(state.config.dataset, &part.key)?;
     if source.size != part.bytes || source.size != value.bytes {
         return Err(Error::new(500, "UNKNOWN", "clone part length differs"));

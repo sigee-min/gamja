@@ -1,24 +1,36 @@
 use super::{
     encoded, extract_val, map_table_err,
     quota_stripes::{transact_with_upload_slot_dec, transact_with_upload_slot_inc},
-    repos::repo_marker_item_preserving,
+    repos::guard,
     rev_cond,
 };
 use crate::{
     server::State,
-    upload::{Intent, Upload},
+    upload::{Intent, Part, Upload},
     wire::{Error, Result},
 };
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
-    MAX_QUERY_LIMIT, PutItemReq, QueryReq, ReturnValues, TableKey, TransactWriteAction,
-    TransactWriteReq,
+    MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey, TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 
 const MAX_UPLOAD_ROW_BYTES: usize = 60 * 1024;
+
+impl super::RegistryTables {
+    // Even a read-only repository incarnation check takes an exclusive 2PC
+    // prepare lock. Retry only a rejected prepare, keeping every revision and
+    // quota condition intact. An unknown commit outcome must never be replayed.
+    pub(super) fn transact_upload(&self, items: Vec<TransactWriteAction>) -> model::Result<()> {
+        let req = TransactWriteReq {
+            client_request_token: None,
+            items,
+        };
+        super::retry_table_contention(|| self.client.tables().transact_write(&req)).map(drop)
+    }
+}
 
 #[inline]
 fn split_kind_key(key: &str) -> (&str, &str) {
@@ -71,19 +83,22 @@ pub(crate) fn load_upload_kv<T: DeserializeOwned>(
     key: &str,
 ) -> Result<Option<(T, ChunkId)>> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: upload_key(key),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
+    let req = GetItemReq {
+        table_id: tid,
+        key: upload_key(key),
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    };
+    let resp = super::retry_table_contention(|| state.tables.client.tables().get_item(&req))
         .map_err(map_table_err)?;
     resp.item.as_ref().map(extract_val::<T>).transpose()
+}
+
+fn upload_guard(state: &State, upload: &Upload) -> Result<TransactWriteAction> {
+    let owner = &upload.binding;
+    owner.verify(state)?;
+    guard(state, &owner.repo, &owner.incarnation)
 }
 
 pub(crate) fn put_intent(
@@ -92,21 +107,93 @@ pub(crate) fn put_intent(
     intent: &Intent,
     ttl_secs: u64,
 ) -> Result<ChunkId> {
+    save_intent(state, key, intent, ttl_secs, absent_cond())
+}
+
+/// Record the actual reservation once streamed length is known. The original
+/// zero-byte intent remains authoritative until the guarded update commits.
+pub(crate) fn bind_reservation(
+    state: &State,
+    key: &str,
+    intent: &Intent,
+    ttl_secs: u64,
+    rev: ChunkId,
+) -> Result<ChunkId> {
+    let original = Intent {
+        claimed: false,
+        bytes: 0,
+        ..intent.clone()
+    };
+    if ChunkId::from_bytes(&encoded(&original)?) != rev {
+        return Err(Error::unknown());
+    }
+    save_intent(state, key, intent, ttl_secs, rev_cond(rev))
+}
+
+fn save_intent(
+    state: &State,
+    key: &str,
+    intent: &Intent,
+    ttl_secs: u64,
+    condition: ConditionExpr,
+) -> Result<ChunkId> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(intent)?;
     let rev = ChunkId::from_bytes(&bytes);
+    let upload_k = format!("upload/{}", intent.binding.id);
+    let (upload, upload_rev) =
+        load_upload_kv::<Upload>(state, &upload_k)?.ok_or_else(Error::unknown)?;
+    upload.binding.owns(&intent.binding, &intent.key)?;
+    if intent.claimed || upload.phase != "active" || upload.expires != ttl_secs {
+        return Err(Error::unknown());
+    }
     state
         .tables
-        .client
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: upload_item(key, &bytes, Some(ttl_secs))?,
-            condition: Some(absent_cond()),
-            return_values: ReturnValues::None,
-        })
+        .transact_upload(vec![
+            upload_guard(state, &upload)?,
+            TransactWriteAction::ConditionCheck {
+                table_id: tid,
+                key: upload_key(&upload_k),
+                condition: rev_cond(upload_rev),
+            },
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: upload_item(key, &bytes, Some(ttl_secs))?,
+                condition: Some(condition),
+            },
+        ])
         .map_err(map_table_err)?;
     Ok(rev)
+}
+
+/// Win the reservation revision against registration before touching bytes.
+/// Claimed rows have no TTL and remain retryable across unknown outcomes.
+pub(crate) fn claim_intent(
+    state: &State,
+    key: &str,
+    intent: &Intent,
+    rev: ChunkId,
+) -> Result<ChunkId> {
+    if ChunkId::from_bytes(&encoded(intent)?) != rev {
+        return Err(Error::unknown());
+    }
+    if intent.claimed {
+        return Ok(rev);
+    }
+    let claimed = Intent {
+        claimed: true,
+        ..intent.clone()
+    };
+    let bytes = encoded(&claimed)?;
+    state
+        .tables
+        .transact_upload(vec![TransactWriteAction::Put {
+            table_id: state.tables.uploads().map_err(map_table_err)?,
+            item: upload_item(key, &bytes, None)?,
+            condition: Some(rev_cond(rev)),
+        }])
+        .map_err(map_table_err)?;
+    Ok(ChunkId::from_bytes(&bytes))
 }
 
 pub(crate) fn delete_intent(state: &State, key: &str, rev: ChunkId) -> Result<()> {
@@ -129,7 +216,7 @@ pub(crate) fn put_upload_kv_rev(
     state: &State,
     key: &str,
     old_rev: ChunkId,
-    value: &impl Serialize,
+    value: &Upload,
     ttl_secs: Option<u64>,
 ) -> Result<ChunkId> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
@@ -137,14 +224,14 @@ pub(crate) fn put_upload_kv_rev(
     let rev = ChunkId::from_bytes(&bytes);
     state
         .tables
-        .client
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: upload_item(key, &bytes, ttl_secs)?,
-            condition: Some(rev_cond(old_rev)),
-            return_values: ReturnValues::None,
-        })
+        .transact_upload(vec![
+            upload_guard(state, value)?,
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: upload_item(key, &bytes, ttl_secs)?,
+                condition: Some(rev_cond(old_rev)),
+            },
+        ])
         .map_err(map_table_err)?;
     Ok(rev)
 }
@@ -154,15 +241,29 @@ pub(crate) struct AppendPartCommit<'a> {
     pub upload_rev: ChunkId,
     pub next: &'a Upload,
     pub part_k: &'a str,
-    pub part_bytes: &'a [u8],
+    pub part: &'a Part,
     pub intent_k: &'a str,
     pub intent_rev: ChunkId,
 }
 
 pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -> Result<()> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
+    let part = commit.part;
+    commit.next.binding.owns(&part.binding, &part.key)?;
+    let intent = Intent {
+        claimed: false,
+        key: part.key.clone(),
+        bytes: part.bytes,
+        binding: part.binding.clone(),
+    };
+    // The transactional delete must consume the exact reservation for this part.
+    if ChunkId::from_bytes(&encoded(&intent)?) != commit.intent_rev {
+        return Err(Error::unknown());
+    }
+    let part_bytes = encoded(part)?;
     let next_bytes = encoded(commit.next)?;
     let actions = vec![
+        upload_guard(state, commit.next)?,
         TransactWriteAction::Put {
             table_id: tid,
             item: upload_item(commit.upload_k, &next_bytes, Some(commit.next.expires))?,
@@ -170,7 +271,7 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
         },
         TransactWriteAction::Put {
             table_id: tid,
-            item: upload_item(commit.part_k, commit.part_bytes, Some(commit.next.expires))?,
+            item: upload_item(commit.part_k, &part_bytes, Some(commit.next.expires))?,
             condition: Some(absent_cond()),
         },
         TransactWriteAction::Delete {
@@ -181,12 +282,7 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
     ];
     state
         .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
+        .transact_upload(actions)
         .map_err(map_table_err)?;
     Ok(())
 }
@@ -198,20 +294,15 @@ pub(crate) fn create_upload_tx(
     max_uploads: u64,
 ) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
-    let repos_id = state.tables.repos().map_err(map_table_err)?;
     let bytes = encoded(value)?;
-    let exp_key = format!("expiry/{:020}/{}", value.expires, value.id);
+    let exp_key = format!("expiry/{:020}/{}", value.expires, value.binding.id);
     let actions = vec![
         TransactWriteAction::Put {
             table_id: uploads_id,
             item: upload_item(upload_k, &bytes, Some(value.expires))?,
             condition: Some(absent_cond()),
         },
-        TransactWriteAction::Put {
-            table_id: repos_id,
-            item: repo_marker_item_preserving(state, &value.repo)?,
-            condition: None,
-        },
+        upload_guard(state, value)?,
         TransactWriteAction::Put {
             table_id: uploads_id,
             item: upload_item(&exp_key, &[1], Some(value.expires))?,
@@ -229,7 +320,6 @@ pub(crate) fn terminal_upload_tx(
     value: &Upload,
 ) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
-    let repos_id = state.tables.repos().map_err(map_table_err)?;
     let bytes = encoded(value)?;
     let mut actions = vec![
         TransactWriteAction::Put {
@@ -237,13 +327,9 @@ pub(crate) fn terminal_upload_tx(
             item: upload_item(upload_k, &bytes, Some(value.expires))?,
             condition: Some(rev_cond(old_rev)),
         },
-        TransactWriteAction::Put {
-            table_id: repos_id,
-            item: repo_marker_item_preserving(state, &value.repo)?,
-            condition: None,
-        },
+        upload_guard(state, value)?,
     ];
-    let gc_key = format!("gc/{}", value.id);
+    let gc_key = format!("gc/{}", value.binding.id);
     if value.cleanup < value.parts {
         actions.push(TransactWriteAction::Put {
             table_id: uploads_id,
@@ -286,7 +372,7 @@ pub(crate) fn cleanup_part_tx(
     if remove_gc {
         actions.push(TransactWriteAction::Delete {
             table_id: tid,
-            key: upload_key(&format!("gc/{}", next.id)),
+            key: upload_key(&format!("gc/{}", next.binding.id)),
             condition: None,
         });
     }
@@ -343,117 +429,71 @@ pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &st
     Ok(())
 }
 
-/// `O(log N + K)` composite-key `QueryReq` listing all rows under `record_kind` (and optional
-/// `item_key` prefix). Zero `ScanReq`s.
-pub(crate) fn list_uploads_prefix(
+#[derive(Clone, Copy)]
+pub(crate) enum CleanupQueue {
+    Intent,
+    Gc,
+    Expiry,
+}
+
+/// A deleted boundary is still a valid lower bound. Advance before processing
+/// so quarantined rows and transient failures cannot monopolize the worker.
+pub(crate) fn cleanup_page(
     state: &State,
-    prefix: &str,
+    queue: CleanupQueue,
     limit: usize,
 ) -> Result<Vec<String>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let tid = state.tables.uploads().map_err(map_table_err)?;
-    let (kind, sk_prefix) = split_kind_key(prefix);
+    let kind = match queue {
+        CleanupQueue::Intent => "intent",
+        CleanupQueue::Gc => "gc",
+        CleanupQueue::Expiry => "expiry",
+    };
+    let cursor = &state.tables.upload_after[queue as usize];
+    let after = cursor.lock().clone();
     let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
-    let expression = if sk_prefix.is_empty() {
-        "record_kind = :k".to_owned()
+    let expression = if let Some(sk) = after {
+        vals.insert(":a".into(), AttributeValue::S(sk));
+        "record_kind = :k AND item_key > :a"
     } else {
-        vals.insert(":p".to_owned(), AttributeValue::S(sk_prefix.to_owned()));
-        "record_kind = :k AND begins_with(item_key, :p)".to_owned()
+        "record_kind = :k"
     };
-    let mut keys = Vec::new();
-    let mut cursor = None;
-    loop {
-        let remaining = limit - keys.len();
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: expression.clone(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: vals.clone(),
-                },
-                filter: None,
-                projection_expr: None,
+    let resp = state
+        .tables
+        .client
+        .tables()
+        .query(&QueryReq {
+            table_id: state.tables.uploads().map_err(map_table_err)?,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: expression.into(),
                 expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: remaining.clamp(1, MAX_QUERY_LIMIT),
-                exclusive_start_key: cursor,
-            })
-            .map_err(map_table_err)?;
-        for item in &resp.items {
-            if let Some(AttributeValue::S(sk)) = item.get("item_key") {
-                keys.push(format!("{kind}/{sk}"));
-                if keys.len() >= limit {
-                    return Ok(keys);
-                }
-            }
-        }
-        if resp.last_evaluated_key.is_none() {
-            break;
-        }
-        cursor = resp.last_evaluated_key;
-    }
-    Ok(keys)
-}
-
-/// Streams every `(full_key, item)` under `record_kind` (and optional `item_key` prefix) across
-/// all `QueryReq` pages using `last_evaluated_key` pagination. Zero `ScanReq`s and bounded
-/// per-page memory (`<= MAX_QUERY_LIMIT` rows per page).
-pub(crate) fn for_each_upload_prefix(
-    state: &State,
-    prefix: &str,
-    mut visit: impl FnMut(String, &Item) -> Result<()>,
-) -> Result<()> {
-    let Some(tid) = state.tables.uploads_opt().map_err(map_table_err)? else {
-        return Ok(());
+                expr_attr_values: vals,
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: limit.min(MAX_QUERY_LIMIT),
+            exclusive_start_key: None,
+        })
+        .map_err(map_table_err)?;
+    *cursor.lock() = match resp.last_evaluated_key {
+        Some(TableKey {
+            sk: Some(KeyScalar::String(sk)),
+            ..
+        }) => Some(sk),
+        Some(_) => return Err(Error::unknown()),
+        None => None,
     };
-    let (kind, sk_prefix) = split_kind_key(prefix);
-    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
-    let expression = if sk_prefix.is_empty() {
-        "record_kind = :k".to_owned()
-    } else {
-        vals.insert(":p".to_owned(), AttributeValue::S(sk_prefix.to_owned()));
-        "record_kind = :k AND begins_with(item_key, :p)".to_owned()
-    };
-    let mut cursor = None;
-    loop {
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: expression.clone(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: vals.clone(),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: MAX_QUERY_LIMIT,
-                exclusive_start_key: cursor,
-            })
-            .map_err(map_table_err)?;
-        for item in &resp.items {
-            if let Some(AttributeValue::S(sk)) = item.get("item_key") {
-                visit(format!("{kind}/{sk}"), item)?;
-            }
-        }
-        if resp.last_evaluated_key.is_none() {
-            break;
-        }
-        cursor = resp.last_evaluated_key;
-    }
-    Ok(())
+    resp.items
+        .into_iter()
+        .map(|item| match item.get("item_key") {
+            Some(AttributeValue::S(sk)) => Ok(format!("{kind}/{sk}")),
+            _ => Err(Error::unknown()),
+        })
+        .collect()
 }

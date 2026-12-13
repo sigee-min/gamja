@@ -171,8 +171,9 @@ mod tests {
             format!(
                 r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir}}}"#
             ),
-            // Ops (14)
+            // Ops (16)
             format!(r#"{{"cmd":"record_outbox_event","event":{cloud_evt},"created_at_ms":1}}"#),
+            r#"{"cmd":"pin_hook_batch","first":1}"#.into(),
             r#"{"cmd":"set_outbox_dispatch_cursor","seq":1}"#.into(),
             format!(
                 r#"{{"cmd":"upsert_hook","hook":{{"id":"h1","name":"n","url":"https://example.com/hook"}},"audit":{audit}}}"#
@@ -181,6 +182,7 @@ mod tests {
             format!(
                 r#"{{"cmd":"upsert_hook_dlq","entry":{{"entry_id":"d1","hook_id":"h1","event":{cloud_evt},"attempts":1,"last_error":"err","last_http_status":500,"failed_at_ms":1}}}}"#
             ),
+            r#"{"cmd":"complete_hook_target","target":{"seq":1,"hook_id":"h1","incarnation":1,"source":"ctrl"},"entry":null}"#.into(),
             r#"{"cmd":"remove_hook_dlq","entry_id":"d1"}"#.into(),
             format!(
                 r#"{{"cmd":"upsert_tenant_quota","quota":{{"tenant_id":"t1","soft_bytes":512,"hard_bytes":1024,"max_iops":100,"max_bandwidth_bps":1000,"warn_at_pct":80}},"audit":{audit}}}"#
@@ -235,7 +237,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 52);
+        assert_eq!(ControllerCommand::METADATA.len(), 54);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
