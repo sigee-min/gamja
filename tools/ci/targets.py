@@ -7,6 +7,9 @@ CONSOLE_PACKAGE = "gamja-console"
 METRICS_PACKAGE = "bench"
 UI_PACKAGES = {"dashboard", CONSOLE_PACKAGE, "gamja-gw-rdb"}
 SANDBOX = {"function": "test:runtime_v8", "gamja-gw-function": "test:e2e_function"}
+# Console runs a sandbox worker inside its ordinary library tests. It needs
+# Bubblewrap whenever selected, without the opt-in filtering above for dedicated suites.
+SANDBOX_TARGETS = {**SANDBOX, CONSOLE_PACKAGE: "lib"}
 # CLI process harness needs all sibling executables. Metrics and crash suites
 # have their own inventory on main. Mixed binaries use the nextest fast profile.
 MAIN_ONLY = {
@@ -153,4 +156,4 @@ def shard_units(scope, units, packages):
 
 def needs_sandbox(scope, units):
     packages = {unit.split(":")[0] for unit in units}
-    return any(key in scope["targets"].get(pkg, ()) for pkg, key in SANDBOX.items() if pkg in packages)
+    return any(key in scope["targets"].get(pkg, ()) for pkg, key in SANDBOX_TARGETS.items() if pkg in packages)
