@@ -1,5 +1,6 @@
 "use client";
 
+import { retrieval } from "../../../../lib/retrieval";
 import { CycleFrame } from "./CycleFrame";
 
 const steps = [
@@ -21,7 +22,7 @@ const steps = [
   },
   {
     title: "4-Bit + BM25",
-    summary: "Top-K IDs cross wire (-61.85%)",
+    summary: "Pushdown · " + retrieval.pushdown.latency,
     id: "rank",
     barWidth: 24,
     barText: "Top-K IDs",
@@ -29,7 +30,7 @@ const steps = [
   },
   {
     title: "Exact Rerank",
-    summary: "100% recall in 25.0 us p99",
+    summary: "Hybrid · " + retrieval.hybrid.latency,
     id: "rerank",
     barWidth: 24,
     barText: "Top-K IDs",
@@ -162,7 +163,7 @@ function renderDiagram(step: (typeof steps)[number]) {
         textAnchor="middle"
       >
         {step.id === "rerank"
-          ? "25.0 us · 100% recall"
+          ? retrieval.hybrid.latency
           : step.id === "rank"
             ? "Selective BatchGet"
             : "Waiting for shards"}

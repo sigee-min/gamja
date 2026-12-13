@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { DocsBody, DocsDescription, DocsPage, DocsTitle } from "fumadocs-ui/page";
 import defaultComponents from "fumadocs-ui/mdx";
+import { retrieval } from "../../../lib/retrieval";
 import { source } from "../../../lib/source";
 import {
   AutoRagPipelineDiagram,
@@ -30,7 +31,17 @@ export async function generateMetadata({ params }: Props) {
   return { title: page.data.title, description: page.data.description };
 }
 
+function RetrievalMetric({ workload, field }: {
+  workload: keyof typeof retrieval;
+  field: keyof (typeof retrieval)[keyof typeof retrieval];
+}) {
+  const value = retrieval[workload][field];
+  if (field === "label") return value;
+  return <code>{value.toLocaleString("en-US")}</code>;
+}
+
 const docsComponents = {
+  RetrievalMetric,
   ...defaultComponents,
   StoragePlatformOverviewDiagram,
   ZoneTopologyDiagram,

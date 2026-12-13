@@ -48,12 +48,12 @@ Measured on a deterministic seeded `TableEngine` corpus (`2,048` 128-d dense + B
 | --- | ---: | ---: | ---: | ---: |
 | Dense `SPFresh + FWHT + RaBitQ4 + FastScan32` | `7,890` QPS / `110.1 us` p50 / `304.0 us` p99 | `17,195` QPS / `46.0 us` p50 / `179.9 us` p99 | `2.39x` p50 (`2.18x` QPS) | `1.0` |
 | Dense Cascade + Early-Stop Rerank | `7,890` QPS / `110.1 us` p50 / `304.0 us` p99 | `22,830` QPS / `42.7 us` p50 / `49.8 us` p99 | `6.10x` p99 (`87.56%` S1 pruned) | `1.0` |
-| Hybrid Dense + BM25 `Block-Max WAND` (`RRF k=60`) | `1,278` QPS / `740.4 us` p50 / `1,228.1 us` p99 | `5,983` QPS / `163.5 us` p50 / `242.9 us` p99 | `4.53x` p50 (`5.06x` p99) | `1.0` |
-| Selective Payload Pre-Filter (`< 1%`, `include_item: false`) | `9,242` QPS / `104.2 us` p50 / `173.6 us` p99 | `42,438` QPS / `23.3 us` p50 / `25.0 us` p99 | `4.47x` p50 (`6.94x` p99) | `1.0` |
+| <RetrievalMetric workload="hybrid" field="label" /> `Block-Max WAND` (`RRF k=60`) | <RetrievalMetric workload="hybrid" field="before" /> QPS / `740.4 us` p50 / `1,228.1 us` p99 | <RetrievalMetric workload="hybrid" field="after" /> QPS / `163.5 us` p50 / <RetrievalMetric workload="hybrid" field="latency" /> | `4.53x` p50 (`5.06x` p99) | `1.0` |
+| <RetrievalMetric workload="prefilter" field="label" /> (`< 1%`, `include_item: false`) | <RetrievalMetric workload="prefilter" field="before" /> QPS / `104.2 us` p50 / `173.6 us` p99 | <RetrievalMetric workload="prefilter" field="after" /> QPS / `23.3 us` p50 / <RetrievalMetric workload="prefilter" field="latency" /> | `4.47x` p50 (`6.94x` p99) | `1.0` |
 | Multi-Vector `MaxSim` (`ExactF32`) | `5,786` QPS / `160.3 us` p50 / `361.0 us` p99 | `5,632` QPS / `176.8 us` p50 / `220.3 us` p99 | `1.64x` p99 | `1.0` |
 | Multi-Vector `MaxSim` (`RaBitQ4`) | `7,513` QPS / `120.5 us` p50 / `288.8 us` p99 | `9,861` QPS / `98.7 us` p50 / `162.0 us` p99 | `1.31x` QPS (`1.78x` p99) | `1.0` |
 | Micro-Batch GEMM (`32T x 100q`) | Serial `22,875` QPS (`0 us` bypass) | `13,517` QPS (`106` batches / `3,139` fused) | `29.61` avg queries/batch | `1.0` |
-| Multi-Partition Pushdown (`4` shards, `include_item=true`) | `2,113` QPS / `841.8 us` p99 (`4,650,448 B`) | `4,341` QPS / `330.8 us` p99 (`1,774,317 B`) | `2.05x` QPS (`-61.85%` wire bytes) | `1.0` |
+| <RetrievalMetric workload="pushdown" field="label" /> (`4` shards, `include_item=true`) | <RetrievalMetric workload="pushdown" field="before" /> QPS / `841.8 us` p99 (`4,650,448 B`) | <RetrievalMetric workload="pushdown" field="after" /> QPS / <RetrievalMetric workload="pushdown" field="latency" /> (`1,774,317 B`) | `2.05x` QPS (`-61.85%` wire bytes) | `1.0` |
 
 ### Store, Placement, SIMD & Transport Baselines
 

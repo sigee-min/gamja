@@ -1,3 +1,4 @@
+import { retrieval } from "../../../lib/retrieval";
 export function ProofBand() {
   return (
     <section className="g-keynote-band">
@@ -31,9 +32,9 @@ export function ProofBand() {
             </span>
           </div>
           <div className="g-hero-num-cell reveal d3">
-            <strong>25 µs</strong>
+            <strong>{retrieval.prefilter.latency}</strong>
             <span>
-              Filtered vector search p99 at 42,400+ QPS, 100% Recall@10, and a 32 MiB Store budget.
+              {retrieval.prefilter.label} at {retrieval.prefilter.after.toLocaleString("en-US")} QPS, 100% Recall@10, and a 32 MiB Store budget.
             </span>
           </div>
         </div>
