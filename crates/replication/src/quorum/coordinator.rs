@@ -84,7 +84,10 @@ impl QuorumCoordinator {
                     node: peer.node.clone(),
                     reachable: AtomicBool::new(true),
                     durable_order: AtomicU64::new(0),
-                    queue: PeerQueue::new(),
+                    queue: PeerQueue::new(
+                        #[cfg(any(test, feature = "test-diagnostics"))]
+                        peer.replica,
+                    ),
                 })
             })
             .collect();

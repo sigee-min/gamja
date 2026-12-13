@@ -178,6 +178,8 @@ fn write_and_sync_frames(
         let _ = file.set_len(start_offset);
         return Err(err);
     }
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    let _stage = crate::trace::start(crate::trace::Stage::ArchiveSync);
     if let Err(err) = file.sync_data() {
         let _ = file.set_len(start_offset);
         return Err(Error::Io(err));
