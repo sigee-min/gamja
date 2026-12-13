@@ -26,6 +26,7 @@ const UserTablesView = lazyView(() =>
 const UserRdbView = lazyView(() =>
   import('@/views/user/UserRdbView').then((m) => ({ default: m.UserRdbView })),
 );
+const AccessDenialsView = lazyView(() => import('@/views/user/AccessDenialsView'));
 const FilesView = lazyView(() =>
   import('@/views/user/FilesView').then((m) => ({ default: m.FilesView })),
 );
@@ -191,6 +192,7 @@ function UserConsoleApp() {
             {activePage === 'webhooks' && (
               <UserWebhooksView csrfToken={session.csrf_token} locale={sessionState.locale} />
             )}
+            {activePage === 'denials' && <AccessDenialsView csrf={session.csrf_token} />}
             {activePage === 'credentials' && (
               <CredentialsView session={session} locale={sessionState.locale} />
             )}

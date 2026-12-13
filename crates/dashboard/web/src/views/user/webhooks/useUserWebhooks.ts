@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
@@ -92,11 +92,12 @@ export function useUserWebhooks(csrfToken: string) {
         await loadAll();
         return true;
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError
             ? t('webhooks.save_failed_status', { status: err.status })
             : t('webhooks.save_failed'),
-          'error',
+          err,
         );
         return false;
       } finally {
@@ -130,11 +131,12 @@ export function useUserWebhooks(csrfToken: string) {
           'success',
         );
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError
             ? t('webhooks.update_failed_status', { status: err.status })
             : t('webhooks.update_failed'),
-          'error',
+          err,
         );
       } finally {
         setBusyHookId(null);
@@ -156,11 +158,12 @@ export function useUserWebhooks(csrfToken: string) {
         );
         await loadAll();
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError
             ? t('webhooks.test_failed_status', { status: err.status })
             : t('webhooks.test_failed'),
-          'error',
+          err,
         );
       } finally {
         setBusyHookId(null);
@@ -177,11 +180,12 @@ export function useUserWebhooks(csrfToken: string) {
         toast(t('webhooks.deleted', { name: hook.name }), 'success');
         await loadAll();
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError
             ? t('webhooks.delete_failed_status', { status: err.status })
             : t('webhooks.delete_failed'),
-          'error',
+          err,
         );
       } finally {
         setBusyHookId(null);
@@ -198,11 +202,12 @@ export function useUserWebhooks(csrfToken: string) {
         toast(t('webhooks.replayed', { id: entryId }), 'success');
         await loadAll();
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError
             ? t('webhooks.replay_failed_status', { status: err.status })
             : t('webhooks.replay_failed'),
-          'error',
+          err,
         );
       } finally {
         setBusyDlqId(null);

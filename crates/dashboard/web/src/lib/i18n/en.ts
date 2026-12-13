@@ -13,6 +13,7 @@ export const en = {
   'nav.registry': 'Registry',
   'nav.block_volumes': 'Block volumes',
   'nav.webhooks': 'Webhooks & CDC',
+  'nav.denials': 'Access denials',
   'nav.credentials': 'Credentials',
   'nav.account': 'Credentials',
   'nav.admin': 'Admin',

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { ApiError, createUserTable } from '@/lib/api';
 import { t } from '@/lib/i18n';
 
@@ -104,11 +104,12 @@ export function useCreateTableForm({
       setNewName('');
       await onCreated();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('tables.create_failed_status', { status: err.status })
           : t('tables.create_failed'),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);

@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { t } from '@/lib/i18n';
+import { denialRoute } from '@/lib/denialRoute';
 import { cn } from '@/lib/utils';
 import {
   DOCK_CLASS,
@@ -21,7 +22,7 @@ interface NotificationContextValue {
   /** Structured notification for user-action results and system events. */
   notify: (input: NotifyInput) => void;
   /** Shorthand for a title-only notification. */
-  toast: (message: string, tone?: ToastTone) => void;
+  toast: (message: string, tone?: ToastTone, id?: string) => void;
   /** Remove by notification id or dedup key. */
   dismiss: (idOrKey: string) => void;
   dismissAll: () => void;
@@ -73,7 +74,16 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     setItems((prev) => pushNotification(prev, input, newId));
   }, []);
   const toast = React.useCallback(
-    (message: string, tone: ToastTone = 'default') => notify({ title: message, tone: toneFromToast(tone) }),
+    (message: string, tone: ToastTone = 'default', id?: string) => {
+      notify({
+        title: message,
+        tone: toneFromToast(tone),
+        ...(id && {
+          detail: `Request ID: ${id}`,
+          action: { label: t('nav.denials'), onClick: () => { window.location.hash = denialRoute(id); } },
+        }),
+      });
+    },
     [notify],
   );
   const dismiss = React.useCallback((idOrKey: string) => {
