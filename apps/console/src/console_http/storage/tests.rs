@@ -291,7 +291,7 @@ impl MockIdp {
     }
 }
 
-fn oidc_trust(issuer: &str, group: &str) -> String {
+pub(crate) fn oidc_trust(issuer: &str, group: &str) -> String {
     json!({
         "Version": "2012-10-17",
         "Statement": [{
@@ -302,7 +302,12 @@ fn oidc_trust(issuer: &str, group: &str) -> String {
     .to_string()
 }
 
-fn upsert_role(auth: &Authority, name: &str, trust_json: &str, policy_json: &str) -> String {
+pub(crate) fn upsert_role(
+    auth: &Authority,
+    name: &str,
+    trust_json: &str,
+    policy_json: &str,
+) -> String {
     let actor = ActorAuthority::root();
     if auth.authz_store().get_namespace("root").unwrap().is_none() {
         auth.authz_store()
