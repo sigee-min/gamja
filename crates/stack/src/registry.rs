@@ -166,7 +166,14 @@ impl Changes {
         let retired: Vec<_> = ids.iter().map(|id| held(r, id)).collect();
         let pending = matches!(e, JournalEntry::Pending(_));
         let retire = matches!(e, JournalEntry::Retired { .. });
+        let replacement_retry =
+            matches!(&e, JournalEntry::ReplacementCreated { old, .. } if held(r, &old.id));
         r.apply_journal(e)?;
+        // Only an exact replay can succeed with an already retired old ID.
+        // Emitting a pending delete here could erase newer work at this address.
+        if replacement_retry {
+            return Ok(());
+        }
         if !retire {
             self.rows.entry(Key::Pending(addr.clone())).or_default();
             if !pending {

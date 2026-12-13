@@ -210,6 +210,15 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
             )
             .await?;
         report.generation = committed.generation;
+    } else {
+        ctx.state
+            .finalize_unchanged(
+                ctx.target,
+                &ctx.lease(),
+                record.generation,
+                graph.spec_digest(),
+            )
+            .await?;
     }
     Ok(report)
 }

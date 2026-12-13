@@ -233,6 +233,7 @@ impl Boundary<'_> {
                 | CheckLease { lease }
                 | ReleaseLease { lease }
                 | Journal { lease, .. }
+                | FinalizeUnchanged { lease, .. }
                 | Commit { lease, .. } => {
                     let scope = self.scope("stack-lease", target, &lease.holder)?;
                     // Only a successful acquisition can issue this pair. The agent

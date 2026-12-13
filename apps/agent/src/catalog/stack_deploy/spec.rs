@@ -70,10 +70,14 @@ impl Db<'_> {
         let Some(m) = &h.spec else { return Ok(vec![]) };
         let mut bytes = Vec::new();
         for n in 0..m.chunks {
-            bytes.extend(
-                self.get(&self.chunk(m.generation, n))?
-                    .ok_or_else(|| storage("missing spec chunk"))?,
-            );
+            let chunk = self
+                .get(&self.chunk(m.generation, n))?
+                .ok_or_else(|| storage("missing spec chunk"))?;
+            if n == 0 {
+                bytes = chunk;
+            } else {
+                bytes.extend(chunk);
+            }
         }
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != m.sha256 {
             return Err(storage("spec checksum mismatch"));

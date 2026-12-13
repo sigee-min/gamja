@@ -130,6 +130,8 @@ pub struct Request<J> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation<J> {
     GetDeployment {
+        #[serde(default)]
+        state_only: bool,
         cursor: Option<String>,
         etag: Option<String>,
     },
@@ -157,6 +159,11 @@ pub enum Operation<J> {
     Journal {
         lease: Lease,
         entries: Vec<J>,
+    },
+    FinalizeUnchanged {
+        lease: Lease,
+        generation: u64,
+        spec_digest: String,
     },
     Commit {
         lease: Lease,

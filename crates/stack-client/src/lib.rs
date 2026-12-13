@@ -128,6 +128,14 @@ impl StackRegistryClient {
         }
     }
     pub async fn get(&self, t: &StackTarget) -> Result<(Summary, DeploymentRecord, Vec<u8>)> {
+        self.read(t, false).await
+    }
+
+    async fn read(
+        &self,
+        t: &StackTarget,
+        state_only: bool,
+    ) -> Result<(Summary, DeploymentRecord, Vec<u8>)> {
         let mut rows = Rows::default();
         let mut cursor = None;
         let mut etag = None;
@@ -140,7 +148,14 @@ impl StackRegistryClient {
                 next,
                 spec_toml_gz,
             } = self
-                .call(t, Operation::GetDeployment { cursor, etag })
+                .call(
+                    t,
+                    Operation::GetDeployment {
+                        cursor,
+                        etag,
+                        state_only,
+                    },
+                )
                 .await?
             else {
                 return Err(storage("expected deployment"));
@@ -251,7 +266,7 @@ impl StackRegistryClient {
 #[async_trait]
 impl StackStatePort for StackRegistryClient {
     async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
-        Ok(self.get(t).await?.1)
+        Ok(self.read(t, true).await?.1)
     }
     async fn acquire_lease(&self, t: &StackTarget, holder: &str, ttl: Duration) -> Result<Lease> {
         lease_reply(
@@ -297,6 +312,26 @@ impl StackStatePort for StackRegistryClient {
     async fn journal(&self, t: &StackTarget, l: &Lease, entry: JournalEntry) -> Result<()> {
         let _guard = self.writes.lock().await;
         self.send_entries(t, l, vec![entry]).await
+    }
+    async fn finalize_unchanged(
+        &self,
+        t: &StackTarget,
+        l: &Lease,
+        generation: u64,
+        d: &Digest,
+    ) -> Result<()> {
+        let _guard = self.writes.lock().await;
+        unit(
+            self.call(
+                t,
+                Operation::FinalizeUnchanged {
+                    lease: l.clone(),
+                    generation,
+                    spec_digest: d.0.clone(),
+                },
+            )
+            .await?,
+        )
     }
     async fn commit(
         &self,
