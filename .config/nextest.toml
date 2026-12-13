@@ -6,12 +6,12 @@
 #   - durability: crash, SIGKILL, flush-barrier, commit-metrics, recovery, and MSA E2E suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
 #   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
 #
-# Partition Invariant (enforced by `scripts/ci/sync_nextest_filters.sh --check`, `scripts/ci/dag.sh`,
+# Partition Invariant (enforced by `tools/ci/sync_nextest_filters.sh --check`, `tools/ci/dag.sh`,
 # and `crates/contracts/tests/architecture/parity_guards.rs`):
 #   tests(profile.fast) ∩ tests(profile.durability) == ∅
 #   tests(profile.fast) ∪ tests(profile.durability) == tests(profile.default)
 # Single Source of Truth (SSOT): `.config/nextest.durability.filter`
-# Edit `.config/nextest.durability.filter` and run `bash scripts/ci/sync_nextest_filters.sh --write`
+# Edit `.config/nextest.durability.filter` and run `bash tools/ci/sync_nextest_filters.sh --write`
 # to regenerate both `profile.fast.default-filter` and `profile.durability.default-filter`.
 
 [store]
@@ -50,7 +50,7 @@ final-status-level = "slow"
 failure-output = "immediate-final"
 slow-timeout = { period = "5s", terminate-after = 12 }
 # CI archives (`pipeline.py build-archive`, #934/#976) take their `archive.include` per test-job
-# shard from `pipeline.py ARCHIVE_INCLUDES`, derived from the CI Cargo profile directory;
+# shard from `ci_policy.py ARCHIVE_INCLUDES`, derived from the CI Cargo profile directory;
 # this file must not set one (`check-workflow`).
 
 [[profile.default.overrides]]
@@ -100,9 +100,9 @@ test-group = 'ci-metrics-serial'
 threads-required = 2
 
 [profile.fast]
-slow-timeout = { period = "5s", terminate-after = 20 }
+slow-timeout = { period = "10s", terminate-after = 9 }
 junit.path = "junit.xml"
-# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
+# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash tools/ci/sync_nextest_filters.sh --write)
 default-filter = """
 all() - (
   (package(volume) & binary(integration) & (
@@ -173,26 +173,20 @@ all() - (
     | test(/^shared_approval::/)
     | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
   ))
-  | (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds))
+  | (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_restart_zero_reembeds))
   | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 )
 """
 # END GENERATED: fast.default-filter
 
-[[profile.fast.overrides]]
-# The five-million-row live COPY fixture took 171s with fast sync on macOS.
-filter = "package(gamja-gw-rdb) & binary(data_api_result_cap) & test(=data_api_max_rows_and_max_bytes_cap_five_million_row_select)"
-slow-timeout = { period = "30s", terminate-after = 10 }
-
-
 [profile.e2e]
-slow-timeout = { period = "15s", terminate-after = 12 }
+slow-timeout = { period = "10s", terminate-after = 6 }
 default-filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/))"
 
 [profile.durability]
-slow-timeout = { period = "15s", terminate-after = 12 }
+slow-timeout = { period = "10s", terminate-after = 6 }
 junit.path = "junit.xml"
-# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
+# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash tools/ci/sync_nextest_filters.sh --write)
 default-filter = """
 (package(volume) & binary(integration) & (
     test(/^commit_metrics::/)
@@ -262,23 +256,18 @@ default-filter = """
   | test(/^shared_approval::/)
   | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
 ))
-| (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds))
+| (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_restart_zero_reembeds))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 """
 # END GENERATED: durability.default-filter
 
-[[profile.durability.overrides]]
-# Sustained 20k real-fsync WAL commit test takes ~267s on macOS APFS F_FULLFSYNC under
-# GAMJA_TEST_FAST_SYNC=0. Give it a dedicated 420s ceiling and 2 thread slots so it does
-# not time out at 180s or contend heavily on disk sync I/O, without loosening other tests.
-filter = "package(volume) & binary(integration) & test(=transaction_store::delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery)"
-threads-required = 2
-slow-timeout = { period = "30s", terminate-after = 14 }
-
 [profile.heavy]
 slow-timeout = { period = "30s", terminate-after = 10 }
+junit.path = "junit.xml"
 default-filter = """
-test(/heavy/)
-| (package(registry) & binary(integration) & test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget))
+test(=tree_random::heavy_deterministic_random_mutations_2400_steps)
+| test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget)
+| test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds)
+| test(=data_api_max_rows_and_max_bytes_cap_five_million_row_select)
+| test(=transaction_store::delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery)
 """
-

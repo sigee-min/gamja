@@ -15,6 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CI_BASE_SHA: ${{ github.sha }}
+  CI_HEAD_SHA: ${{ github.sha }}
 
 jobs:
   heavy-nightly:
@@ -23,22 +25,12 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Free preinstalled runner disk space (conditional)
-        run: |
-          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
-          if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
-            sudo rm -rf /usr/local/lib/android
-          else
-            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (>= 16 GiB); skipping disk cleanup"
-          fi
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free preinstalled runner disk space (conditional)
+        run: python3 tools/ci/actions.py disk
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -49,7 +41,7 @@ jobs:
       - name: Install lld and Bubblewrap
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-function-sandbox.sh lld
+          bash tools/ci/setup-function-sandbox.sh lld
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
@@ -69,9 +61,6 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
-      - name: Configure sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-
       - name: Build dashboard web dist
         run: |
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
@@ -80,23 +69,8 @@ jobs:
       - name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
-      - name: Run heavy soak & throughput stress suite
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-heavy" && mkdir -p "$RUNNER_TEMP/gamja-heavy"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy" \
-            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only
-          rm -rf "$RUNNER_TEMP/gamja-heavy"
+      - name: Plan scheduled workspace coverage
+        run: python3 tools/ci/pipeline.py plan --nightly > "$RUNNER_TEMP/nightly.json"
 
-      - name: Run real-disk durability soak suite
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-heavy-durability" && mkdir -p "$RUNNER_TEMP/gamja-heavy-durability"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy-durability" \
-            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability
-          rm -rf "$RUNNER_TEMP/gamja-heavy-durability"
-
-      - name: Show sccache statistics
-        if: always()
-        run: |
-          if command -v sccache >/dev/null 2>&1; then
-            sccache --show-stats
-          fi
+      - name: Run and verify scheduled coverage
+        run: python3 tools/ci/nightly.py "$RUNNER_TEMP/nightly.json"

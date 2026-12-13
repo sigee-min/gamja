@@ -1,0 +1,58 @@
+# Optional standalone AI Ops Autopilot overlay (`gamja-autopilot`, :8082 mTLS API + :9090 probes/metrics).
+# Sole component holding GAMJA_AI_API_KEY and outbound LLM API egress; gamja-console-admin remains
+# strictly internal for AI Ops and proxies to https://gamja-autopilot:8082 over cluster mTLS.
+# Usage: docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml up -d
+
+services:
+  gamja-autopilot:
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: ${GAMJA_PIDS_LIMIT:-64}
+    image: ${GAMJA_AUTOPILOT_IMAGE:-gamja-autopilot:local}
+    build:
+      context: ../../..
+      dockerfile: tools/deploy/docker/autopilot/Dockerfile
+    mem_limit: ${GAMJA_AUTOPILOT_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_AUTOPILOT_NODE_ID:-gamja-autopilot-1}
+      GAMJA_CERT_DNS: ${GAMJA_AUTOPILOT_CERT_DNS:-gamja-autopilot}
+      GAMJA_AUTOPILOT_BIND: 0.0.0.0:8082
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_AUTOPILOT_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS: ${GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS:-2000}
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_AI_PROVIDER: ${GAMJA_AI_PROVIDER:-openrouter}
+      GAMJA_AI_BASE_URL: ${GAMJA_AI_BASE_URL:-https://openrouter.ai/api/v1}
+      GAMJA_AI_FAST_MODEL: ${GAMJA_AI_FAST_MODEL:-google/gemini-2.5-flash}
+      GAMJA_AI_DEEP_MODEL: ${GAMJA_AI_DEEP_MODEL:-anthropic/claude-sonnet-4}
+      GAMJA_AI_API_KEY: ${GAMJA_AI_API_KEY:-}
+      GAMJA_AI_ALLOW_KEYLESS_LOCAL: ${GAMJA_AI_ALLOW_KEYLESS_LOCAL:-false}
+    volumes:
+      - autopilot-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_AUTOPILOT_PUBLIC_IP:-172.30.94.16}
+      gamja-internal:
+        ipv4_address: ${GAMJA_AUTOPILOT_INTERNAL_IP:-172.30.95.46}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-autopilot, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Only the Admin Console proxies /console/api/autopilot/*; gamja-console-user has no autopilot path.
+  gamja-console-admin:
+    environment:
+      GAMJA_AUTOPILOT_URL: https://gamja-autopilot:8082
+
+volumes:
+  autopilot-pki:

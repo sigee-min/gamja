@@ -116,11 +116,11 @@ fn detect_content_format_is_case_insensitive_for_mime_and_extensions() {
         ContentFormat::Code
     );
     assert_eq!(
-        ContentFormat::detect(None, "deploy/Values.YAML"),
+        ContentFormat::detect(None, "tools/deploy/Values.YAML"),
         ContentFormat::Code
     );
     assert_eq!(
-        ContentFormat::detect(None, "scripts/Run.SH"),
+        ContentFormat::detect(None, "tools/Run.SH"),
         ContentFormat::Code
     );
     assert_eq!(
