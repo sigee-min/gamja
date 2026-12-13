@@ -25,6 +25,7 @@ struct CachedTableSchema {
     schema: Arc<TableSchema>,
     digest: Option<blake3::Hash>,
     verified_snap_gen: u64,
+    tree_verified: bool,
     ddl_epoch: u64,
 }
 
@@ -127,6 +128,8 @@ impl SchemaCatalog {
                 schema: arc,
                 digest: schema_digest(schema),
                 verified_snap_gen: commit_gen,
+                // A replicated commit may still be in the overlay.
+                tree_verified: false,
                 ddl_epoch,
             },
         );
@@ -234,23 +237,31 @@ impl SchemaCatalog {
         snap_gen: u64,
         ddl_epoch: u64,
         schema: &Arc<TableSchema>,
+        tree_verified: bool,
     ) {
         let digest = schema_digest(schema);
-        // Abort under the shard lock so a racing refill cannot overwrite a winner
-        // or republish an equal generation. Decoding stays outside the lock.
+        // At equal generation only certify the existing Arc, never replace a winner.
         let _ = self.schemas.try_update_entry(table_id, |slot| {
-            if !self.is_live_epoch(snap_gen, ddl_epoch)
-                || slot.as_ref().is_some_and(|cur| {
-                    cur.verified_snap_gen > snap_gen
-                        || (cur.ddl_epoch == ddl_epoch && cur.verified_snap_gen == snap_gen)
-                })
-            {
+            if !self.is_live_epoch(snap_gen, ddl_epoch) {
                 return Err(());
+            }
+            if let Some(cur) = slot.as_mut() {
+                if cur.verified_snap_gen > snap_gen {
+                    return Err(());
+                }
+                if cur.ddl_epoch == ddl_epoch && cur.verified_snap_gen == snap_gen {
+                    if tree_verified && Arc::ptr_eq(&cur.schema, schema) {
+                        cur.tree_verified = true;
+                        return Ok(());
+                    }
+                    return Err(());
+                }
             }
             *slot = Some(CachedTableSchema {
                 digest,
                 schema: Arc::clone(schema),
                 verified_snap_gen: snap_gen,
+                tree_verified,
                 ddl_epoch,
             });
             Ok(())
@@ -286,11 +297,29 @@ impl SchemaCatalog {
         let snap_gen = snap.generation();
         let (ddl_epoch, cached, hit) = self.lookup_entry(snap_gen, table_id);
         let key = keys::meta_key(table_id, b"schema")?;
-        // Validate and, on a peer revision, decode the very same frame.
+        let hit = hit.filter(|entry| !entry.schema.is_platform_managed());
+        let from_tree =
+            tx.is_none_or(|tx| !tx.staged.contains_key(&key)) && snap.key_uses_tree(&key)?;
+        // Only a frame verified in this immutable tree can bypass the point read.
+        // Older snapshots can predate an overlay revision at the same generation.
+        if let Some(entry) = &hit
+            && from_tree
+            && entry.tree_verified
+            && entry.verified_snap_gen == snap_gen
+        {
+            #[cfg(test)]
+            if tx.is_some() {
+                self.write_hits.fetch_add(1, Ordering::AcqRel);
+            }
+            return Ok(Arc::clone(&entry.schema));
+        }
         let resolve = |raw: &[u8]| -> Result<_> {
-            if let Some(entry) = hit.filter(|e| !e.schema.is_platform_managed())
+            if let Some(entry) = hit
                 && entry.digest == Some(blake3::hash(raw))
             {
+                if from_tree {
+                    self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &entry.schema, true);
+                }
                 #[cfg(test)]
                 if tx.is_some() {
                     self.write_hits.fetch_add(1, Ordering::AcqRel);
@@ -298,17 +327,13 @@ impl SchemaCatalog {
                 return Ok(entry.schema);
             }
             #[cfg(test)]
-            if tx.is_some() {
-                self.write_lookups.fetch_add(1, Ordering::AcqRel);
-            } else {
-                self.snap_lookups.fetch_add(1, Ordering::AcqRel);
-            }
+            self.record_lookup(tx.is_some());
             let schema = Arc::new(decode_table_schema(raw)?);
             // Only platform-owned tables participate in checkpointed migrations.
             if schema.is_platform_managed() {
                 super::platform_migration::check_migration(snap, table_id, tx.is_some())?;
             }
-            self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema);
+            self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema, from_tree);
             Ok(schema)
         };
         let schema = match tx {
@@ -316,9 +341,22 @@ impl SchemaCatalog {
             None => snap.get_with(&key, resolve)?,
         };
         schema.ok_or_else(|| {
+            // Absent keys never invoke the value callback.
+            #[cfg(test)]
+            self.record_lookup(tx.is_some());
             self.evict_on_not_found(table_id, snap_gen, cached);
             Error::NotFound
         })
+    }
+
+    #[cfg(test)]
+    fn record_lookup(&self, write: bool) {
+        let counter = if write {
+            &self.write_lookups
+        } else {
+            &self.snap_lookups
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(test)]
@@ -606,6 +644,7 @@ mod tests {
                 schema: Arc::clone(&self.schema),
                 digest: self.digest,
                 verified_snap_gen: self.verified_snap_gen,
+                tree_verified: self.tree_verified,
                 ddl_epoch: self.ddl_epoch,
             }
         }
@@ -627,7 +666,7 @@ mod tests {
                 .collect();
             let epoch = catalog.current_ddl_epoch();
             for schema in &schemas {
-                catalog.populate_live_epoch(schema.id, 1, epoch, schema);
+                catalog.populate_live_epoch(schema.id, 1, epoch, schema, true);
                 assert!(catalog.lookup_cached(1, schema.id).2.is_some());
             }
 
@@ -639,7 +678,7 @@ mod tests {
                 let (epoch, _, hit) = catalog.lookup_cached(2, schema.id);
                 if hit.is_none() {
                     misses += 1;
-                    catalog.populate_live_epoch(schema.id, 2, epoch, schema);
+                    catalog.populate_live_epoch(schema.id, 2, epoch, schema, true);
                 }
             }
             let copies = ENTRY_COPIES.get();
@@ -794,10 +833,10 @@ mod tests {
         let id = TableId(1);
         let schema = Arc::new(simple_schema(id, "orders", "pk", false));
         let epoch = catalog.current_ddl_epoch();
-        catalog.populate_live_epoch(id, 2, epoch, &schema);
+        catalog.populate_live_epoch(id, 2, epoch, &schema, true);
         catalog.note_local_cow_commit(4, 5);
         assert!(catalog.lookup_cached(5, id).2.is_none());
-        catalog.populate_live_epoch(id, 5, epoch, &schema);
+        catalog.populate_live_epoch(id, 5, epoch, &schema, true);
         catalog.note_local_cow_commit(5, 6);
         catalog.note_local_cow_commit(5, 7);
         assert!(Arc::ptr_eq(
@@ -808,7 +847,7 @@ mod tests {
         assert!(catalog.lookup_cached(9, id).2.is_none());
         catalog.note_local_cow_commit(9, 10);
         assert!(catalog.lookup_cached(10, id).2.is_none());
-        catalog.populate_live_epoch(id, 9, epoch, &schema);
+        catalog.populate_live_epoch(id, 9, epoch, &schema, true);
         assert!(catalog.lookup_cached(10, id).2.is_some());
         catalog.note_local_cow_commit(u64::MAX, u64::MAX);
         assert!(catalog.lookup_cached(u64::MAX, id).2.is_none());
@@ -947,10 +986,10 @@ mod tests {
         let epoch = catalog.current_ddl_epoch();
         let (_, stale, _) = catalog.lookup_cached(3, id);
         let winner = Arc::new(simple_schema(id, "orders", "new_pk", false));
-        catalog.populate_live_epoch(id, 4, epoch, &winner);
-        catalog.populate_live_epoch(id, 5, prior_epoch, &old);
-        catalog.populate_live_epoch(id, 4, epoch, &old);
-        catalog.populate_live_epoch(id, 3, epoch, &old);
+        catalog.populate_live_epoch(id, 4, epoch, &winner, true);
+        catalog.populate_live_epoch(id, 5, prior_epoch, &old, true);
+        catalog.populate_live_epoch(id, 4, epoch, &old, true);
+        catalog.populate_live_epoch(id, 3, epoch, &old, true);
         catalog.evict_on_not_found(id, 3, stale);
         assert!(Arc::ptr_eq(
             &catalog.lookup_cached(4, id).2.unwrap(),
@@ -959,7 +998,7 @@ mod tests {
         let (_, cached, hit) = catalog.lookup_cached(5, id);
         assert!(hit.is_none());
         catalog.evict_on_not_found(id, 5, cached);
-        catalog.populate_live_epoch(id, 1, epoch, &old);
+        catalog.populate_live_epoch(id, 1, epoch, &old, true);
         assert!(catalog.lookup_cached(1, id).2.is_none());
     }
 
