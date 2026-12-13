@@ -101,6 +101,21 @@ pub(crate) fn ensure_security_fresh(security_sync: &SecuritySyncTracker) -> Resu
     Ok(())
 }
 
+// Preserve the Console label even when the selected branch identity is invalid.
+// This best-effort display value must never authorize branch access.
+pub(crate) fn display_principal(principal: &Principal) -> String {
+    [
+        principal.sub(),
+        principal.role_session_name(),
+        Some(principal.userid()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| contracts::branch::BranchOwner::validate_str(value).is_ok())
+    .unwrap_or_else(|| principal.userid().trim())
+    .to_owned()
+}
+
 /// Authenticate a console HTTP request via either STS Bearer `RoleSession` (`Authorization: Bearer`)
 /// or signed `gamja_session` cookie + Origin/CSRF validation.
 ///
@@ -135,7 +150,7 @@ pub async fn authorize_http_caller(
             return Err(contracts::QuarantineSet::denied_error());
         }
         let principal_obj = sess.authz_principal().cloned().ok_or(Error::Unauthorized)?;
-        let display_principal = contracts::branch::BranchOwner::from(&principal_obj).into_inner();
+        let display_principal = display_principal(&principal_obj);
         return Ok(ConsoleHttpAuth {
             principal: display_principal,
             cookie: String::new(),

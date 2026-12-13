@@ -79,21 +79,20 @@ impl BranchOwner {
     }
 }
 
-impl From<&Principal> for BranchOwner {
-    fn from(principal: &Principal) -> Self {
-        for candidate in [
-            principal.sub(),
-            principal.role_session_name(),
-            Some(principal.userid()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok(owner) = Self::parse(candidate) {
-                return owner;
-            }
+impl TryFrom<&Principal> for BranchOwner {
+    type Error = Error;
+
+    fn try_from(principal: &Principal) -> Result<Self> {
+        if !principal.is_authenticated() {
+            return Err(Error::Unauthorized);
         }
-        Self(principal.userid().trim().to_owned())
+        // Only absence permits fallback. A malformed claim cannot select another owner.
+        Self::parse(
+            principal
+                .sub()
+                .or_else(|| principal.role_session_name())
+                .unwrap_or_else(|| principal.userid()),
+        )
     }
 }
 
@@ -224,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_owner_validation_and_principal_conversion() -> Result<()> {
+    fn branch_owner_validation() -> Result<()> {
         assert_eq!(BranchOwner::parse("alice")?.as_str(), "alice");
         assert_eq!(
             BranchOwner::parse("arn:gamja:iam::root:user/alice")?.as_str(),
@@ -254,7 +253,11 @@ mod tests {
             assert!(serde_json::from_str::<BranchOwner>(&json).is_err());
         }
 
-        let spec = AuthenticatedPrincipalSpec {
+        Ok(())
+    }
+
+    fn role_spec() -> AuthenticatedPrincipalSpec {
+        AuthenticatedPrincipalSpec {
             kind: PrincipalKind::RoleSession,
             arn: "arn:gamja:sts::root:assumed-role/dev/sess-1".into(),
             namespace: "root".into(),
@@ -275,20 +278,93 @@ mod tests {
             access_key_id: None,
             service_account_id: None,
             peer_node_id: None,
-        };
-        let p_sub = Principal::authenticated(spec.clone())?;
-        assert_eq!(BranchOwner::from(&p_sub).as_str(), "sub-alice");
+        }
+    }
 
-        let mut spec_sess = spec.clone();
-        spec_sess.sub = None;
-        let p_sess = Principal::authenticated(spec_sess)?;
-        assert_eq!(BranchOwner::from(&p_sess).as_str(), "sess-1");
+    #[test]
+    fn principal_owner_preserves_first_present_identity() -> Result<()> {
+        let max = "é".repeat(MAX_BRANCH_OWNER_BYTES / 2);
+        for (sub, session, expected) in [
+            (Some(max.as_str()), Some("session"), max.as_str()),
+            (Some("Sub"), None, "Sub"),
+            (None, Some("Session"), "Session"),
+            (None, None, "uid-fallback"),
+        ] {
+            let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+                sub: sub.map(str::to_owned),
+                role_session_name: session.map(str::to_owned),
+                ..role_spec()
+            })?;
+            let owner = BranchOwner::try_from(&principal)?;
+            assert_eq!(owner.as_str(), expected);
+            let json = serde_json::to_vec(&owner).unwrap();
+            assert_eq!(json, serde_json::to_vec(expected).unwrap());
+            assert_eq!(serde_json::from_slice::<BranchOwner>(&json).unwrap(), owner);
+            #[cfg(feature = "block")]
+            {
+                use crate::branch_rpc::{
+                    BranchRpcReq, decode_branch_rpc_req, encode_branch_rpc_req,
+                };
+                let req = BranchRpcReq::AdoptLegacyOwner {
+                    branch_id: crate::branch::BranchId::parse("feature")?,
+                    owner,
+                };
+                assert_eq!(decode_branch_rpc_req(&encode_branch_rpc_req(&req)?)?, req);
+            }
+        }
+        Ok(())
+    }
 
-        let mut spec_uid = spec;
-        spec_uid.sub = None;
-        spec_uid.role_session_name = None;
-        let p_uid = Principal::authenticated(spec_uid)?;
-        assert_eq!(BranchOwner::from(&p_uid).as_str(), "uid-fallback");
+    #[test]
+    fn invalid_present_claim_never_falls_back() -> Result<()> {
+        assert!(BranchOwner::try_from(&Principal::anonymous()).is_err());
+        let oversized = format!("{}x", "é".repeat(MAX_BRANCH_OWNER_BYTES / 2));
+        for bad in [
+            "anonymous",
+            "AnOnYmOuS",
+            "",
+            " alice",
+            "alice ",
+            "ali ce",
+            "a\0b",
+            "a\nb",
+            &oversized,
+        ] {
+            for (sub, session) in [
+                (Some(bad), Some("valid")),
+                (Some(bad), None),
+                (None, Some(bad)),
+            ] {
+                let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+                    sub: sub.map(str::to_owned),
+                    role_session_name: session.map(str::to_owned),
+                    ..role_spec()
+                })?;
+                assert!(BranchOwner::try_from(&principal).is_err(), "{bad:?}");
+            }
+            let json = serde_json::to_vec(bad).unwrap();
+            assert!(serde_json::from_slice::<BranchOwner>(&json).is_err());
+            #[cfg(feature = "block")]
+            {
+                let raw =
+                    serde_json::json!({"AdoptLegacyOwner":{"branch_id":"feature","owner":bad}});
+                let wire =
+                    crate::rpc_wire::encode_rpc_wire(model::binary::Magic::BranchRpcWire, &raw)?;
+                assert!(matches!(
+                    crate::branch_rpc::decode_branch_rpc_req(&wire),
+                    Err(Error::Corruption(_))
+                ));
+            }
+        }
+        for bad in ["AnOnYmOuS", " alice", "alice ", "ali ce"] {
+            let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+                sub: None,
+                role_session_name: None,
+                userid: bad.into(),
+                ..role_spec()
+            })?;
+            assert!(BranchOwner::try_from(&principal).is_err());
+        }
         Ok(())
     }
 

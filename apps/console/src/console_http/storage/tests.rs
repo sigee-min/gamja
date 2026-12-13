@@ -360,6 +360,59 @@ fn post_json(uri: &str, payload: Value) -> Request<Full<Bytes>> {
 }
 
 #[tokio::test]
+async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Result<()> {
+    use crate::{
+        branch_ops::InMemoryBranchBackend,
+        shared::auth_gate::authorize_http_caller,
+        user_ops::{UserApiError, tests::test_user_ops_with_authority},
+    };
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
+    use gateway_kit::security::SecuritySyncTracker;
+
+    let idp = MockIdp::start("AnOnYmOuS", &["operators"], "console").await;
+    let auth = Authority::new(test_tables(), idp.config("console")).await?;
+    upsert_role(
+        &auth,
+        "operator",
+        &oidc_trust(&idp.issuer, "operators"),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#,
+    );
+    let session = idp.login(&auth).await;
+    let req = Request::get("/console/api/user/branches")
+        .header("cookie", format!("gamja_session={}", session.cookie))
+        .body(())
+        .unwrap();
+    let caller = authorize_http_caller(
+        &auth,
+        &SecuritySyncTracker::default(),
+        req.method(),
+        req.headers(),
+        ORIGIN,
+    )
+    .await?;
+    assert_eq!(caller.principal, "AnOnYmOuS");
+    assert!(caller.authz_principal.is_none());
+
+    let ops = test_user_ops_with_authority(auth)
+        .with_branch_catalog(Arc::new(InMemoryBranchBackend::default()));
+    let create = CreateBranchReq {
+        branch_id: BranchId::parse("feature")?,
+        parent_branch: None,
+        scope: BranchScope::Bucket("shared-bucket".into()),
+        as_of: None,
+        owner: None,
+    };
+    assert!(matches!(
+        ops.user_create_branch(&caller, create).await,
+        Err(UserApiError::Forbidden(
+            "invalid authenticated principal for branch authorization"
+        ))
+    ));
+    assert!(ops.catalogs.branches.list_branches(None)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn file_command_move_requires_source_read_and_leaves_source_unchanged_on_denial() {
     let idp = MockIdp::start("move-user", &["operators"], "console").await;
     let auth = Authority::new(test_tables(), idp.config("console"))
