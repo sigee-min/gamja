@@ -52,9 +52,15 @@ impl TransactId {
         Ok(Self(raw))
     }
 
-    /// Derives a deterministic, nonzero 128-bit `base_tx` from `(client_request_token, req_digest)`
-    /// via domain-separated BLAKE3 so idempotent retries across stateless gateways converge on
-    /// the exact same transaction identity.
+    /// The token selects one decision row regardless of payload or placement.
+    pub fn from_client_token(token: &str) -> Self {
+        Self::from_token_and_digest(
+            "client-token",
+            model::ChunkId::from_bytes(token.as_bytes()).0,
+        )
+    }
+
+    /// Domain-separated derivation for internal transaction namespaces.
     pub fn from_token_and_digest(token: &str, req_digest: [u8; 32]) -> Self {
         const DOMAIN: &[u8] = b"gamja/table/2pc/base_tx/v1";
         let token_bytes = token.as_bytes();
@@ -323,6 +329,14 @@ pub struct TransactWriteReq {
 }
 
 impl TransactWriteReq {
+    /// Check a live binding after its owner has evaluated retention.
+    pub fn check_token_digest(stored: &[u8; 32], requested: &[u8; 32]) -> Result<()> {
+        if stored != requested {
+            return Err(super::TableConflict::ClientRequestTokenReused.into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_with_limit(MAX_ITEM_BYTES)
     }

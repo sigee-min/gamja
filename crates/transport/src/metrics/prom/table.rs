@@ -27,7 +27,7 @@ fn render_table_core_metrics(enc: &mut PrometheusEncoder, tm: &TableTelemetrySum
 
     enc.gauge(
         "gamja_table_items",
-        "Total live items stored across local table partitions.",
+        "Total live items across local table partitions, excluding 2PC decision records.",
     )
     .value(tm.items_total);
 

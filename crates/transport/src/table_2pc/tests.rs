@@ -1,5 +1,5 @@
 use super::{ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver};
-use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
+use contracts::table::decision::*;
 use contracts::table::{
     AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PartitionId,
@@ -38,6 +38,7 @@ struct MockState {
     prepare_calls: usize,
     commit_calls: usize,
     abort_calls: usize,
+    prepared: Vec<(DecisionId, TransactId)>,
     held_locks: BTreeSet<(TransactId, PartitionId)>,
 }
 
@@ -96,6 +97,7 @@ impl TablePort for MockParticipant {
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         let mut st = self.state.lock();
         st.prepare_calls += 1;
+        st.prepared.push((req.decision_id, req.tx_id));
         match self.prepare_behavior {
             PrepareBehavior::Ok => {
                 st.held_locks.insert((req.tx_id, req.partition_id));
@@ -104,8 +106,9 @@ impl TablePort for MockParticipant {
             PrepareBehavior::ConditionFailed => {
                 Err(Error::Conflict("ConditionalCheckFailed".into()))
             }
-            PrepareBehavior::PartitionMoved => Err(Error::Conflict(
-                "partition epoch mismatch: range split".into(),
+            PrepareBehavior::PartitionMoved => Err(contracts::table::partition_out_of_split_range(
+                req.action.table_id(),
+                2,
             )),
             PrepareBehavior::IndeterminateAfterLock => {
                 st.held_locks.insert((req.tx_id, req.partition_id));
@@ -143,17 +146,23 @@ impl TablePort for MockParticipant {
     }
 }
 
+type Routes = Vec<(PartitionId, Arc<dyn TablePort>)>;
+
 struct StaticResolver {
+    attempts: Mutex<Vec<u64>>,
     lose_decision_reply: std::sync::atomic::AtomicBool,
-    decisions: contracts::table::decision::TestDecisions,
-    ports: Vec<(PartitionId, Arc<dyn TablePort>)>,
+    decisions: Arc<TestDecisions>,
+    refreshed: Option<Routes>,
+    ports: Routes,
     refreshes: AtomicUsize,
 }
 
 impl StaticResolver {
-    fn new(ports: Vec<(PartitionId, Arc<dyn TablePort>)>) -> Self {
+    fn new(ports: Routes) -> Self {
         Self {
             ports,
+            refreshed: None,
+            attempts: Default::default(),
             decisions: Default::default(),
             lose_decision_reply: Default::default(),
             refreshes: AtomicUsize::new(0),
@@ -167,6 +176,9 @@ impl StaticResolver {
 
 impl DecisionPort for StaticResolver {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        if let DecisionRequest::Reserve(r) = request {
+            self.attempts.lock().push(r.attempt);
+        }
         let reply = self.decisions.decision(request)?;
         if matches!(request, DecisionRequest::Decide { .. })
             && self.lose_decision_reply.swap(false, Ordering::SeqCst)
@@ -181,9 +193,13 @@ impl Tx2pcResolver for StaticResolver {
         &self,
         req: &TransactWriteReq,
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
-        assert_eq!(req.items.len(), self.ports.len());
-        Ok(self
-            .ports
+        let ports = if self.refresh_count() == 0 {
+            &self.ports
+        } else {
+            self.refreshed.as_ref().unwrap_or(&self.ports)
+        };
+        assert_eq!(req.items.len(), ports.len());
+        Ok(ports
             .iter()
             .enumerate()
             .map(|(index, (pid, port))| ResolvedTxAction {
@@ -328,5 +344,137 @@ fn lost_decision_reply_defers_all_delivery_and_replay_skips_prepare() {
     Table2pcCoordinator::execute(&resolver, &req).unwrap();
     for p in &peers {
         assert_eq!(p.snapshot(), (1, 1, 0, 0));
+    }
+}
+
+#[test]
+fn automatic_refresh_preserves_identity_and_advances_each_action() {
+    for tokenized in [true, false] {
+        let peers: Vec<_> = (0..4)
+            .map(|_| MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok))
+            .collect();
+        let moved = MockParticipant::new(PrepareBehavior::PartitionMoved, AbortBehavior::Ok);
+        let routes: Vec<_> = peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (PartitionId(i as u64 + 1), p.clone() as Arc<dyn TablePort>))
+            .collect();
+        let mut resolver = StaticResolver::new(routes.clone());
+        resolver.ports[3] = (PartitionId(5), moved.clone());
+        resolver.refreshed = Some(routes);
+        let mut req = three_item_req("split");
+        req.items.push(put_action("d"));
+        if !tokenized {
+            req.client_request_token = None;
+        }
+        Table2pcCoordinator::execute(&resolver, &req).unwrap();
+        assert_eq!(resolver.refresh_count(), 1);
+        assert_eq!(*resolver.attempts.lock(), [1, 2]);
+        assert_eq!(moved.snapshot(), (1, 0, 1, 0));
+        let id = peers[0].state.lock().prepared[0].0;
+        let DecisionReply::Record(record) =
+            resolver.decision(&DecisionRequest::Lookup(id)).unwrap()
+        else {
+            panic!("missing decision")
+        };
+        assert_eq!(record.reservation.attempt, 2);
+        assert_eq!(record.decision, Some(Outcome::Commit));
+        assert!(record.settled());
+        for (i, peer) in peers.iter().enumerate() {
+            let prepared = peer.state.lock().prepared.clone();
+            assert_eq!(prepared.last(), Some(&(id, id.action(2, i))));
+            if i < 3 {
+                assert_eq!(prepared[0], (id, id.action(1, i)));
+                assert_eq!(peer.snapshot(), (2, 1, 1, 0));
+            } else {
+                assert_eq!(peer.snapshot(), (1, 1, 0, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn competing_gateways_bind_one_payload_across_single_and_distributed_routes() {
+    let peers: Vec<_> = (0..4)
+        .map(|_| MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok))
+        .collect();
+    let mut single = StaticResolver::new(vec![(PartitionId(1), peers[0].clone()); 4]);
+    let distributed = StaticResolver::new(
+        peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (PartitionId(i as u64 + 1), p.clone() as Arc<dyn TablePort>))
+            .collect(),
+    );
+    single.decisions = distributed.decisions.clone();
+    let mut original = three_item_req("compete");
+    original.items.push(put_action("d"));
+    let mut changed = original.clone();
+    changed.items[2] = put_action("changed");
+    let start = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let local = scope.spawn(|| {
+            start.wait();
+            Table2pcCoordinator::execute(&single, &original)
+        });
+        start.wait();
+        let remote = Table2pcCoordinator::execute(&distributed, &changed);
+        (local.join().unwrap(), remote)
+    });
+    let (winner, loser, response, error, other) = match (a, b) {
+        (Ok(r), Err(e)) => (&original, &changed, r, e, &distributed),
+        (Err(e), Ok(r)) => (&changed, &original, r, e, &single),
+        result => panic!("expected exactly one winner: {result:?}"),
+    };
+    for err in [
+        error,
+        Table2pcCoordinator::execute(other, loser).unwrap_err(),
+    ] {
+        assert_eq!(
+            contracts::table::TableConflict::of(&err.into_model_error()),
+            Some(contracts::table::TableConflict::ClientRequestTokenReused)
+        );
+    }
+    assert_eq!(
+        Table2pcCoordinator::execute(other, winner).unwrap(),
+        response
+    );
+    assert_eq!(peers.iter().map(|p| p.snapshot().0).sum::<usize>(), 4);
+    assert_eq!(peers.iter().map(|p| p.snapshot().1).sum::<usize>(), 4);
+    assert!(peers.iter().all(|p| p.snapshot().3 == 0));
+}
+
+#[test]
+fn changed_digest_can_advance_only_after_terminal_retention() {
+    let id = DecisionId::table(TransactId::from_client_token("window"));
+    let reservation = |attempt, digest| Reservation {
+        id,
+        attempt,
+        digest: [digest; 32],
+        groups: vec![],
+        participants: (0..2)
+            .map(|i| Participant {
+                table: TableId(42),
+                partition: PartitionId(i as u64 + 1),
+                action: id.action(attempt, i),
+            })
+            .collect(),
+    };
+    let same = reservation(2, 1);
+    let changed = reservation(2, 2);
+    for outcome in [Outcome::Abort, Outcome::Commit] {
+        let mut row = DecisionRecord::reserved(reservation(1, 1), 0);
+        assert!(!row.can_advance(&changed, u64::MAX));
+        row.decision = Some(outcome);
+        let first = row.reservation.participants[0];
+        let last = row.reservation.participants[1];
+        assert!(row.record_ack(first, 1).unwrap());
+        assert!(!row.can_advance(&same, u64::MAX));
+        assert!(!row.can_advance(&changed, u64::MAX));
+        assert!(row.record_ack(last, 12).unwrap());
+        assert_eq!(row.can_advance(&same, 12), outcome == Outcome::Abort);
+        assert!(!row.record_ack(last, 13).unwrap());
+        assert!(!row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS - 1));
+        assert!(row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS));
     }
 }

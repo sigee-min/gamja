@@ -393,8 +393,13 @@ fn bounded_bucket_pages_and_scope_isolation() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Result<()> {
+fn gateway_pool(
+    tables: Arc<MicroStoreTableRouter>,
+) -> Result<(
+    transport::AgentPool,
+    transport::ServerHandle,
+    impl Fn() -> Result<transport::ServerHandle>,
+)> {
     use pki::{
         CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
     };
@@ -403,6 +408,50 @@ fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Resu
         AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
         start_multiplex_tls,
     };
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("decision-test", now)?;
+    let leaf = |serial, role, node_id| -> Result<_> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let cert = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        Ok((cert.cert_pem, kp.key_pem))
+    };
+    let (cert, key) = leaf(1, PeerRole::Agent, "decision-agent")?;
+    let (client, secret) = leaf(2, PeerRole::GatewayTable, "decision-gateway")?;
+    let config = AgentPoolConfig::mtls(
+        ca.cert_pem().as_bytes(),
+        client.as_bytes(),
+        secret.as_bytes(),
+    )?;
+    let start = move || {
+        start_multiplex_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            MultiplexServices::default().with_table(
+                TableServices::new(tables.clone())
+                    .with_directory(tables.clone())
+                    .with_platform_ensure(tables.clone()),
+            ),
+            cert.as_bytes(),
+            key.as_bytes(),
+            ca.cert_pem().as_bytes(),
+        )
+    };
+    let server = start()?;
+    let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), config)?;
+    Ok((pool, server, start))
+}
+
+#[test]
+fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Result<()> {
+    use transport::AgentEndpoint;
     let dir = TempDir::new()?;
     let r = reservation("winter-juniper-892");
     {
@@ -422,46 +471,7 @@ fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Resu
     let lookup = DecisionRequest::Lookup(r.id);
     let saved = record(local.decision(&lookup)?);
     assert_eq!(saved.reservation, r);
-    let now = now_secs();
-    let (_, ca) = CaAuthority::generate("decision-test", now)?;
-    let leaf = |serial, role, node_id| -> Result<_> {
-        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-        let cert = ca.sign_leaf(&LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })?;
-        Ok((cert.cert_pem, kp.key_pem))
-    };
-    let (cert, key) = leaf(1, PeerRole::Agent, "decision-agent")?;
-    let (client, secret) = leaf(2, PeerRole::GatewayTable, "decision-gateway")?;
-    let start = || {
-        start_multiplex_tls(
-            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            MultiplexServices::default().with_table(
-                TableServices::new(tables.clone())
-                    .with_directory(tables.clone())
-                    .with_platform_ensure(tables.clone()),
-            ),
-            cert.as_bytes(),
-            key.as_bytes(),
-            ca.cert_pem().as_bytes(),
-        )
-    };
-    let server = start()?;
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(server.address()),
-        AgentPoolConfig::mtls(
-            ca.cert_pem().as_bytes(),
-            client.as_bytes(),
-            secret.as_bytes(),
-        )?,
-    )?;
+    let (pool, server, start) = gateway_pool(tables.clone())?;
     let pooled = pool.pooled_table();
     let gateway = &pooled as &dyn Tx2pcResolver;
     assert_eq!(record(gateway.decision(&lookup)?), saved);

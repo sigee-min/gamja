@@ -198,6 +198,7 @@ type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
 pub(super) struct DecisionRoutes {
     replication: OnceLock<Weak<ReplicationCluster>>,
     peer: OnceLock<Box<DecisionPeer>>,
+    standalone_owner: OnceLock<Box<dyn Fn(ReplicaGroupId) -> bool + Send + Sync>>,
 }
 
 impl DecisionRoutes {
@@ -231,6 +232,29 @@ impl MicroStoreTableRouter {
             .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
     }
 
+    pub(crate) fn attach_standalone_owner(
+        &self,
+        owns: impl Fn(ReplicaGroupId) -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.decision_routes
+            .standalone_owner
+            .set(Box::new(owns))
+            .map_err(|_| Error::invalid_input("cluster", "duplicate standalone group resolver"))
+    }
+
+    fn owns_participant_group(&self, group: ReplicaGroupId) -> bool {
+        // An enrolled standalone agent has no configured replica group. Its
+        // runtime default is not evidence of ownership of a controller route.
+        if self.config.enrolled && self.decision_routes.replication.get().is_none() {
+            return self
+                .decision_routes
+                .standalone_owner
+                .get()
+                .is_some_and(|owns| owns(group));
+        }
+        self.config.group_id == group
+    }
+
     /// Resolve the current leader on every contact, including post-restart redelivery.
     pub fn attach_decision_peers(
         &self,
@@ -251,8 +275,8 @@ struct ParticipantAuthority {
 }
 
 impl DecisionPort for ParticipantAuthority {
-    fn participant_group(&self) -> Option<ReplicaGroupId> {
-        Some(self.template.config.group_id)
+    fn owns_participant_group(&self, group: ReplicaGroupId) -> bool {
+        self.template.owns_participant_group(group)
     }
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         let target = request.id().and_then(|id| id.authority);
@@ -336,7 +360,7 @@ impl MicroStoreTableRouter {
                 let decision_id = r.reservation.id;
                 let remote;
                 let port: &dyn TablePort = match r.reservation.groups.get(index) {
-                    Some(&group) if group != self.config.group_id => {
+                    Some(&group) if !self.owns_participant_group(group) => {
                         let Ok(client) = self.decision_routes.remote(group) else {
                             continue;
                         };

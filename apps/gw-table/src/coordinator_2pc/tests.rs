@@ -916,7 +916,7 @@ fn idempotency_key_replay_under_duplicate_and_out_of_order_retries() {
     let r2 = coord.execute(&req_t2).unwrap();
     assert!(r2.committed_at_ms > 0);
     // Out-of-order replay of T1 and T2 across stateless coordinator replicas converges via
-    // deterministic `TransactId::from_token_and_digest` + participant `committed_txs` (`2pc_done`).
+    // deterministic `TransactId::from_client_token` + participant `committed_txs` (`2pc_done`).
     let coord_b = TransactCoordinator::new(cluster.clone());
     assert!(coord_b.execute(&req_t1).unwrap().committed_at_ms > 0);
     assert!(coord_b.execute(&req_t2).unwrap().committed_at_ms > 0);
@@ -1340,10 +1340,9 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
         client_request_token: None,
         items: vec![put_action_val("alpha", "v1"), put_action_val("mike", "v1")],
     };
-    let digest_no_token = hash_transact_write_req(&req_no_token).unwrap();
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..32 {
-        let tx = base_tx_for_request(&req_no_token, digest_no_token).unwrap();
+        let tx = base_tx_for_request(&req_no_token).unwrap();
         assert!(tx.validate().is_ok());
         assert!(
             seen.insert(tx),
@@ -1363,14 +1362,14 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
     let d_a = hash_transact_write_req(&req_tok_a).unwrap();
     let d_b = hash_transact_write_req(&req_tok_b).unwrap();
     assert_eq!(d_a, d_b);
-    let tx_a = base_tx_for_request(&req_tok_a, d_a).unwrap();
-    let tx_b = base_tx_for_request(&req_tok_b, d_b).unwrap();
+    let tx_a = base_tx_for_request(&req_tok_a).unwrap();
+    let tx_b = base_tx_for_request(&req_tok_b).unwrap();
     assert_eq!(tx_a, tx_b);
     for idx in 0..3 {
         assert_eq!(tx_a.derive_sub_tx_id(idx), tx_b.derive_sub_tx_id(idx));
     }
 
-    // Different token or payload produces a different deterministic base_tx.
+    // Only a different token selects a different decision row.
     let diff_tok = TransactWriteReq {
         client_request_token: Some("other-tok".into()),
         ..req_tok_a.clone()
@@ -1383,18 +1382,9 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
             put_action_val("zeta", "v1"),
         ],
     };
-    assert_ne!(
-        tx_a,
-        base_tx_for_request(&diff_tok, hash_transact_write_req(&diff_tok).unwrap()).unwrap()
-    );
-    assert_ne!(
-        tx_a,
-        base_tx_for_request(
-            &diff_payload,
-            hash_transact_write_req(&diff_payload).unwrap()
-        )
-        .unwrap()
-    );
+    assert_ne!(tx_a, base_tx_for_request(&diff_tok).unwrap());
+    assert_ne!(d_a, hash_transact_write_req(&diff_payload).unwrap());
+    assert_eq!(tx_a, base_tx_for_request(&diff_payload).unwrap());
 
     // Two independent TransactCoordinator instances retrying after a post-prepare crash converge on
     // the exact same sub-transaction IDs on participants.
@@ -1547,12 +1537,13 @@ fn a18_stateless_replicas_rely_solely_on_durable_table_idempotency() {
     );
     assert_eq!(
         cluster.port(PartitionId(1)).st.lock().unwrap().tx_calls,
-        3,
-        "all requests must reach the durable partition authority"
+        0,
+        "tokenized writes must never bypass the shared decision authority"
     );
+    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts(), (1, 1, 0));
 
     // 2. Multi-partition 2PC replay across independent stateless replicas converges via `GJTXH1`
-    //    `TransactId::from_token_and_digest` + durable participant `2pc_done` without re-applying.
+    //    `TransactId::from_client_token` + durable participant `2pc_done` without re-applying.
     let multi_req = TransactWriteReq {
         client_request_token: Some("a18-multi-tok".into()),
         items: vec![

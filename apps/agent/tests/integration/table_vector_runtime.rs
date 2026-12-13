@@ -476,7 +476,16 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
         node.shutdown()?;
     }
 
-    let node = AgentNode::start(base_cfg(&img, false))?;
+    let node = AgentNode::start(base_cfg(&img, true))?;
+    let tr = node.table_runtime().unwrap();
+    let decisions = tr.get_table_schema_by_name(&contracts::table::TableName::parse(
+        contracts::table::platform_specs::TX_DECISIONS_TABLE,
+    )?)?;
+    assert_eq!(tr.table_metrics(decisions.id)?.item_count, 1);
+    assert_eq!(tr.table_metrics(tid)?.item_count, 4);
+    assert_eq!(tr.table_metrics(hid)?.item_count, 39);
+    let prom = http_get(node.metrics_addr().unwrap(), "/metrics")?.1;
+    assert!(prom.lines().any(|line| line == "gamja_table_items 43"));
     let cli = test_pki().table(node.rpc_addr())?;
     assert_eq!(
         cli.get_item(&get_req(tid, "u1", 1, true))?

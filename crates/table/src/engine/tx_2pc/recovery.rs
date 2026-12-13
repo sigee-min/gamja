@@ -73,7 +73,7 @@ impl TableEngine {
                                 .get(index)
                                 .copied()
                                 .or_else(|| id.authority.map(|owner| owner.group));
-                            group.is_none() || group == port.participant_group()
+                            group.is_none_or(|g| port.owns_participant_group(g))
                         }) =>
             {
                 Ok(r)

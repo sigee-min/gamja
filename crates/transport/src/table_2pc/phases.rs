@@ -4,7 +4,7 @@ use super::{ResolvedTxAction, Tx2pcCancelKind, Tx2pcError, Tx2pcItemFailure};
 use contracts::table::decision::*;
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PrepareTransactReq, TableConflictReason, TableId,
-    TablePort, TransactId, TransactWriteReq, is_partition_moved_error,
+    TablePort, TransactId, TransactWriteReq, TransactWriteResp, is_partition_moved_error,
 };
 use std::{
     collections::BTreeSet,
@@ -52,13 +52,13 @@ fn reserve(
     let send = |request| authority.decision(&request).map_err(|_| uncertain());
     let mut expected = requested.clone();
     let mut reply = send(DecisionRequest::Reserve(expected.clone()))?;
-    if reply == DecisionReply::Rejected && requested.attempt == 1 {
+    if reply == DecisionReply::Rejected {
         let DecisionReply::Record(current) = send(DecisionRequest::Lookup(requested.id))? else {
             return Err(uncertain());
         };
         if current.reservation.id.key() != requested.id.key()
             || (requested.id.authority.is_some() && current.reservation.id != requested.id)
-            || current.reservation.digest != requested.digest
+            || current.reservation.attempt < requested.attempt
         {
             return Err(uncertain());
         }
@@ -72,26 +72,60 @@ fn reserve(
         expected.id.authority = r.reservation.id.authority;
     }
     match reply {
-        DecisionReply::Record(r) if r.reservation == expected => Ok((r, false)),
-        DecisionReply::Expired(r)
-            if r.reservation == expected && r.settled() && r.decision == Some(Outcome::Commit) =>
-        {
-            Ok((r, true))
+        DecisionReply::Record(r) if r.reservation == expected => {
+            TransactWriteReq::check_token_digest(&r.reservation.digest, &requested.digest)
+                .map_err(Tx2pcError::Request)?;
+            Ok((r, false))
         }
+        DecisionReply::Expired(r) if r.reservation == expected && r.settled() => Ok((r, true)),
         _ => Err(uncertain()),
+    }
+}
+
+// The authority starts retention in the final Ack CAS. Reconstruct the same
+// response after a lost reply without consulting a gateway clock.
+fn committed(record: &DecisionRecord) -> Result<TransactWriteResp, Tx2pcError> {
+    if !record.settled() || record.decision != Some(Outcome::Commit) {
+        return Err(uncertain());
+    }
+    Ok(TransactWriteResp {
+        committed_at_ms: record
+            .deadline_ms
+            .checked_sub(TX_TOKEN_TTL_MS)
+            .ok_or_else(uncertain)?,
+    })
+}
+
+/// A refresh carries the bound authority and exact successor across resolution.
+/// Reissuing an initial Reserve could recreate attempt one on a missing authority.
+pub(super) struct Attempt {
+    id: DecisionId,
+    number: u64,
+}
+
+impl Attempt {
+    pub(super) fn initial(base: TransactId) -> Self {
+        Self {
+            id: DecisionId::table(base),
+            number: 1,
+        }
+    }
+
+    pub(super) fn is_initial(&self) -> bool {
+        self.number == 1
     }
 }
 
 pub(super) fn coordinate(
     authority: &dyn DecisionPort,
-    base: TransactId,
+    cursor: &mut Attempt,
     digest: [u8; 32],
     req: &TransactWriteReq,
     resolved: &[ResolvedTxAction],
-) -> Result<(), Tx2pcError> {
-    let mut id = DecisionId::table(base);
-    let mut attempt = 1;
-    let mut advanced = false;
+) -> Result<TransactWriteResp, Tx2pcError> {
+    let mut id = cursor.id;
+    let mut attempt = cursor.number;
+    let mut advanced = !cursor.is_initial();
     let (jobs, mut record) = loop {
         let mut jobs = entries(id, attempt, resolved);
         let mut routes: Vec<_> = jobs
@@ -117,7 +151,7 @@ pub(super) fn coordinate(
         }
         if existing.settled() {
             if existing.decision == Some(Outcome::Commit) && !expired {
-                return Ok(());
+                return committed(&existing);
             }
             if !advanced {
                 attempt = existing
@@ -166,6 +200,29 @@ pub(super) fn coordinate(
         record = winner;
     }
     let outcome = record.decision.ok_or_else(uncertain)?;
+    deliver(authority, &mut record, outcome, jobs)?;
+    if outcome == Outcome::Abort && matches!(failure, Some(Tx2pcError::PartitionMoved(_))) {
+        cursor.id = id;
+        cursor.number = record
+            .reservation
+            .attempt
+            .checked_add(1)
+            .ok_or_else(uncertain)?;
+    }
+    match outcome {
+        Outcome::Commit => committed(&record),
+        Outcome::Abort => Err(failure.unwrap_or(Tx2pcError::Request(
+            contracts::table::TableConflict::TransactionAborted.into(),
+        ))),
+    }
+}
+
+fn deliver(
+    authority: &dyn DecisionPort,
+    record: &mut DecisionRecord,
+    outcome: Outcome,
+    jobs: Vec<PreparedEntry>,
+) -> Result<(), Tx2pcError> {
     let pending = jobs
         .into_iter()
         .filter(|j| record.acknowledged.binary_search(&j.participant).is_err())
@@ -181,17 +238,32 @@ pub(super) fn coordinate(
         .map_err(|_| uncertain())?;
     let mut confirmed = true;
     for (participant, delivered) in results {
-        confirmed &= delivered && record.acknowledge(authority, participant).is_ok();
+        if !delivered {
+            confirmed = false;
+            continue;
+        }
+        // Keep the last successful acknowledgment as settlement evidence.
+        // Continue acknowledging healthy siblings even after an ambiguous RPC.
+        let ack = DecisionRequest::Ack {
+            reservation: record.reservation.clone(),
+            outcome,
+            participant,
+        };
+        match authority.decision(&ack) {
+            Ok(DecisionReply::Record(next))
+                if next.reservation == record.reservation
+                    && next.decision == Some(outcome)
+                    && next.acknowledged.binary_search(&participant).is_ok() =>
+            {
+                *record = next
+            }
+            _ => confirmed = false,
+        }
     }
-    if !confirmed {
+    if !confirmed || !record.settled() {
         return Err(uncertain());
     }
-    match outcome {
-        Outcome::Commit => Ok(()),
-        Outcome::Abort => Err(failure.unwrap_or(Tx2pcError::Request(
-            contracts::table::TableConflict::TransactionAborted.into(),
-        ))),
-    }
+    Ok(())
 }
 
 pub enum PrepareFailure {

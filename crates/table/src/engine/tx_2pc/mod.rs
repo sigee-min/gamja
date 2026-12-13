@@ -142,9 +142,7 @@ impl TableEngine {
                 {
                     let expires_at_ms = ts.saturating_add(TX_TOKEN_TTL_MS);
                     if now_ms < expires_at_ms {
-                        if &stored_digest != req_digest {
-                            return Err(TableConflict::ClientRequestTokenReused.into());
-                        }
+                        TransactWriteReq::check_token_digest(&stored_digest, req_digest)?;
                         return Ok(ts);
                     }
                     // Token window (10 minutes) elapsed: retire stale GC key and allow clean reuse.
