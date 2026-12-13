@@ -14,14 +14,13 @@ use contracts::{
     branch_stack::stack_arn,
     iam_actions::{branch as branch_act, s3},
 };
+use gateway_kit::runtime::spawn_blocking_mutation;
 use model::Error;
-use std::collections::BTreeMap;
 
 struct BranchOwnerCheck<'a> {
     caller: &'a BranchOwner,
     is_admin: bool,
     use_legacy: bool,
-    legacy_map: Option<&'a BTreeMap<String, Vec<u8>>>,
 }
 
 impl UserOpsService {
@@ -31,6 +30,14 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
     ) -> ApiResult<(String, String, BranchOwner)> {
+        let (region, account, owner, _) = self.branch_identity_and_admin(auth).await?;
+        Ok((region, account, owner))
+    }
+
+    async fn branch_identity_and_admin(
+        &self,
+        auth: &UserHttpAuth,
+    ) -> ApiResult<(String, String, BranchOwner, bool)> {
         let invalid =
             |_| UserApiError::Forbidden("invalid authenticated principal for branch authorization");
         if let Some(principal) = &auth.authz_principal {
@@ -61,20 +68,23 @@ impl UserOpsService {
                     "missing authenticated namespace for branch authorization",
                 ));
             };
-            return Ok((region, account, owner));
+            return Ok((region, account, owner, false));
         }
 
         if !auth.cookie.is_empty() {
+            #[cfg(test)]
+            let _ = crate::shared::auth_gate::AUTHORIZATION_TRACE
+                .try_with(|trace| trace.lock().branch_sessions += 1);
             let session = self.authority.user_session(&auth.cookie).await?;
             let owner = BranchOwner::parse(&session.principal).map_err(invalid)?;
             if let Some(role_arn) = session.role.as_deref()
                 && let Ok(parsed) = parse_arn(role_arn)
                 && !parsed.namespace.is_empty()
             {
-                return Ok((String::new(), parsed.namespace, owner));
+                return Ok((String::new(), parsed.namespace, owner, session.is_admin));
             }
             if session.is_admin && session.principal == "admin" {
-                return Ok((String::new(), "root".to_owned(), owner));
+                return Ok((String::new(), "root".to_owned(), owner, true));
             }
         }
 
@@ -83,8 +93,8 @@ impl UserOpsService {
         ))
     }
 
-    async fn is_branch_admin(&self, auth: &UserHttpAuth) -> ApiResult<bool> {
-        if !auth.cookie.is_empty() && self.authority.user_session(&auth.cookie).await?.is_admin {
+    async fn is_branch_admin(&self, auth: &UserHttpAuth, session_admin: bool) -> ApiResult<bool> {
+        if session_admin {
             return Ok(true);
         }
         self.authorize_authz(auth, "system:ConfigPut", "*").await
@@ -119,9 +129,9 @@ impl UserOpsService {
         action: &str,
         write: bool,
     ) -> ApiResult<()> {
-        let (region, account, caller) = self.resolve_branch_identity(auth).await?;
+        let (region, account, caller, session_admin) = self.branch_identity_and_admin(auth).await?;
         let use_legacy = self.use_legacy_branch_owners()?;
-        let is_admin = self.is_branch_admin(auth).await?;
+        let is_admin = self.is_branch_admin(auth, session_admin).await?;
         self.require_authz(
             auth,
             action,
@@ -134,7 +144,6 @@ impl UserOpsService {
             caller: &caller,
             is_admin,
             use_legacy,
-            legacy_map: None,
         };
         self.authorize_persisted_branch(auth, &branch, &check, write)
             .await
@@ -149,7 +158,7 @@ impl UserOpsService {
         check: &BranchOwnerCheck<'_>,
         write: bool,
     ) -> ApiResult<()> {
-        let owned = check.is_admin || self.matches_branch_owner(branch, check)?;
+        let owned = check.is_admin || self.matches_branch_owner(branch, check).await?;
         if !owned {
             return Err(UserApiError::Forbidden("cross-tenant branch access denied"));
         }
@@ -157,7 +166,7 @@ impl UserOpsService {
             .await
     }
 
-    fn matches_branch_owner(
+    async fn matches_branch_owner(
         &self,
         branch: &BranchRef,
         check: &BranchOwnerCheck<'_>,
@@ -165,44 +174,41 @@ impl UserOpsService {
         if branch.owner.is_some() || !check.use_legacy {
             return Ok(branch.owner.as_ref() == Some(check.caller));
         }
-        let raw = match check.legacy_map {
-            Some(map) => map.get(branch.branch_id.as_str()).cloned(),
-            None => self
-                .catalogs
-                .owners
-                .find_legacy_branch_owner(branch.branch_id.as_str())?,
-        };
-        if let Some(raw) = raw {
-            if raw != check.caller.as_str().as_bytes() {
-                return Ok(false);
-            }
-            match self
-                .catalogs
-                .branches
-                .adopt_legacy_owner(&branch.branch_id, check.caller)
-            {
-                Ok(()) => {}
-                Err(Error::FeatureNotActive) => return Ok(true),
-                Err(Error::Conflict(_) | Error::NotFound) => return Ok(false),
-                Err(_) => {
-                    return Err(
-                        Error::resource_exhausted("branch owner adoption unavailable").into(),
-                    );
+        let owners = self.catalogs.owners.clone();
+        let branches = self.catalogs.branches.clone();
+        let caller = check.caller.clone();
+        let id = branch.branch_id.clone();
+        let scope = branch.scope.clone();
+        Ok(
+            spawn_blocking_mutation("verify legacy branch owner", move || {
+                if let Some(raw) = owners.find_legacy_branch_owner(id.as_str())? {
+                    if raw != caller.as_str().as_bytes() {
+                        return Ok(false);
+                    }
+                    match branches.adopt_legacy_owner(&id, &caller) {
+                        Ok(()) => {}
+                        Err(Error::FeatureNotActive) => return Ok(true),
+                        Err(Error::Conflict(_) | Error::NotFound) => return Ok(false),
+                        Err(_) => {
+                            return Err(Error::resource_exhausted(
+                                "branch owner adoption unavailable",
+                            ));
+                        }
+                    }
                 }
-            }
-        } else if check.legacy_map.is_some() {
-            return Ok(false);
-        }
-        // Migration may have adopted the owner and removed the row after the branch read.
-        match self.catalogs.branches.get_branch(&branch.branch_id) {
-            Ok(current) => {
-                Ok(current.scope == branch.scope && current.owner.as_ref() == Some(check.caller))
-            }
-            Err(Error::NotFound | Error::Conflict(_)) => Ok(false),
-            Err(_) => {
-                Err(Error::resource_exhausted("branch owner verification unavailable").into())
-            }
-        }
+                // Migration can publish the owner and remove the row after our catalog read.
+                match branches.get_branch(&id) {
+                    Ok(current) => {
+                        Ok(current.scope == scope && current.owner.as_ref() == Some(&caller))
+                    }
+                    Err(Error::NotFound | Error::Conflict(_)) => Ok(false),
+                    Err(_) => Err(Error::resource_exhausted(
+                        "branch owner verification unavailable",
+                    )),
+                }
+            })
+            .await?,
+        )
     }
 
     pub(crate) async fn authorize_branch_scope(
@@ -276,9 +282,9 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         scope: Option<&BranchScope>,
     ) -> ApiResult<Vec<BranchRef>> {
-        let (region, account, caller) = self.resolve_branch_identity(auth).await?;
+        let (region, account, caller, session_admin) = self.branch_identity_and_admin(auth).await?;
         let use_legacy = self.use_legacy_branch_owners()?;
-        let is_admin = self.is_branch_admin(auth).await?;
+        let is_admin = self.is_branch_admin(auth, session_admin).await?;
         self.require_authz(
             auth,
             branch_act::LIST_BRANCHES,
@@ -289,12 +295,6 @@ impl UserOpsService {
         if let Some(s) = scope {
             self.authorize_branch_scope(auth, s, false).await?;
         }
-        // Read ownership rows first so list cannot miss an adoption between the two reads.
-        let legacy_map = if use_legacy && !is_admin {
-            Some(self.catalogs.owners.load_legacy_branch_owners()?)
-        } else {
-            None
-        };
         let branches = self.catalogs.branches.list_branches(scope)?;
         let mut out = Vec::new();
         for branch in branches {
@@ -312,7 +312,6 @@ impl UserOpsService {
                 caller: &caller,
                 is_admin,
                 use_legacy,
-                legacy_map: legacy_map.as_ref(),
             };
             match crate::user_ops::list_filter(
                 self.authorize_persisted_branch(auth, &branch, &check, false),

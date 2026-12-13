@@ -1205,6 +1205,148 @@ mod log_matching {
         );
     }
 
+    fn change_erasure() -> Cmd {
+        Cmd::UpdateErasurePolicy {
+            update: Box::new(contracts::controller::ErasurePolicyUpdate {
+                policy_id: "default".into(),
+                erasure_policy: contracts::replication::ErasurePolicy::Manual(
+                    contracts::replication::ErasureScheme::RS_4_2,
+                ),
+            }),
+            audit: Box::new(de(AUD)),
+        }
+    }
+
+    #[test]
+    fn invalid_placement_and_legacy_merges_leave_policy_revision_unchanged() {
+        use contracts::controller::PlacementPolicyRecord;
+        let base = PlacementPolicyRecord {
+            policy_id: "default".into(),
+            ..Default::default()
+        };
+        for invalid in [
+            PlacementPolicyRecord {
+                failure_domain: Some("planet".into()),
+                ..base.clone()
+            },
+            PlacementPolicyRecord {
+                preferred_media_class: Some("tape".into()),
+                ..base.clone()
+            },
+            PlacementPolicyRecord {
+                required_zone: Some("   ".into()),
+                ..base.clone()
+            },
+            PlacementPolicyRecord {
+                required_zone: Some("zone/a".into()),
+                ..base.clone()
+            },
+        ] {
+            let (dir, store) = replica(1);
+            let full = Cmd::UpsertPlacementPolicy {
+                policy: Box::new(invalid.clone()),
+                audit: Box::new(de(AUD)),
+            };
+            assert!(full.validate().is_err());
+            assert!(replication::placement_policy_from_record(&invalid).is_err());
+            let reject = |store: &ControllerStore, cmd: &Cmd| {
+                let before = store.raft_meta();
+                let policy = store.get_placement_policy("default").unwrap();
+                let batch = store.stage_leader_batch(T1, cmd).unwrap();
+                let outcome = store
+                    .apply_committed_up_to(batch.last_order())
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .1;
+                assert!(matches!(
+                    outcome.into_result(),
+                    Err(Error::InvalidArgument(_))
+                ));
+                let after = store.raft_meta();
+                assert_eq!(after.revision, before.revision);
+                assert_eq!(
+                    after.domain_revisions.policy,
+                    before.domain_revisions.policy
+                );
+                assert_eq!(after.audit_head_seq, before.audit_head_seq);
+                assert_eq!(store.get_placement_policy("default").unwrap(), policy);
+            };
+            reject(&store, &full);
+            // Simulate a record accepted by a controller before semantic validation.
+            let tx = store.db.begin_write().unwrap();
+            super::super::PLACEMENT_POLICIES_TABLE
+                .put(&tx, b"default", &invalid)
+                .unwrap();
+            tx.commit().unwrap();
+            drop(store);
+            let reopened = ControllerStore::open(dir.path(), GID, ReplicaId([1; 16])).unwrap();
+            assert_eq!(
+                reopened.get_placement_policy("default").unwrap().as_deref(),
+                Some(&invalid)
+            );
+            reject(&reopened, &change_erasure());
+        }
+    }
+
+    #[test]
+    fn promoted_follower_merges_placement_and_both_reopen_with_identical_agent_policy() {
+        use contracts::controller::PlacementPolicyRecord;
+        let (da, a) = replica(1);
+        let (df, f) = replica(2);
+        let policy = PlacementPolicyRecord {
+            policy_id: "default".into(),
+            failure_domain: Some(" Host ".into()),
+            required_zone: Some(" zone-a ".into()),
+            preferred_media_class: Some(" NvMe ".into()),
+            ..Default::default()
+        };
+        let upsert = Cmd::UpsertPlacementPolicy {
+            policy: Box::new(policy.clone()),
+            audit: Box::new(de(AUD)),
+        };
+        upsert.validate().unwrap();
+        let replicate = |leader: &ControllerStore, follower: &ControllerStore, term, cmd: &Cmd| {
+            let mut batch = leader.stage_leader_batch(term, cmd).unwrap();
+            batch.leader_commit = batch.last_order();
+            leader
+                .apply_committed_up_to(batch.leader_commit)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .1
+                .into_result()
+                .unwrap();
+            accepted(follower.handle_replicate_batch(&batch).unwrap());
+        };
+        a.persist_term_and_vote(1, Some(ReplicaId([1; 16])))
+            .unwrap();
+        replicate(&a, &f, T1, &upsert);
+        f.persist_term_and_vote(2, Some(ReplicaId([2; 16])))
+            .unwrap();
+        replicate(&f, &a, T2, &change_erasure());
+        let mut expected = replication::placement_policy_from_record(&policy).unwrap();
+        expected.erasure_policy = contracts::replication::ErasurePolicy::Manual(
+            contracts::replication::ErasureScheme::RS_4_2,
+        );
+        assert_eq!(expected.required_zone.as_deref(), Some("zone-a"));
+        assert_eq!(expected.failure_domain.unwrap().as_str(), "node");
+        assert_eq!(expected.preferred_media_class.unwrap().as_str(), "nvme");
+        for (dir, store, id) in [(da, a, 1), (df, f, 2)] {
+            let verify = |store: &ControllerStore| {
+                let record = store.get_placement_policy("default").unwrap().unwrap();
+                assert_eq!(
+                    replication::placement_policy_from_record(&record).unwrap(),
+                    expected
+                );
+                assert_eq!(store.raft_meta().domain_revisions.policy, 2);
+            };
+            verify(&store);
+            drop(store);
+            verify(&ControllerStore::open(dir.path(), GID, ReplicaId([id; 16])).unwrap());
+        }
+    }
+
     #[test]
     fn external_auth_revision_survives_leader_change() {
         let (_da, a) = replica(1);

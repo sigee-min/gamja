@@ -63,7 +63,7 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()>;
     /// Migration-only reader of legacy `_gamja.console.owners` `"branch"` rows (raw bytes so
     /// non-UTF-8 or non-canonical values fail closed in `BranchOwner::parse`).
-    #[cfg(feature = "user")]
+    #[cfg(all(test, feature = "user"))]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>>;
     #[cfg(feature = "user")]
     fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage>;
@@ -306,7 +306,7 @@ impl OwnerStateBackend for TableOwnerStateBackend {
         self.put_record(KIND_VOLUME_OWNER, volume_id, &bytes)
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(all(test, feature = "user"))]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut map = BTreeMap::new();
         for (sk, raw) in self.list_records(KIND_LEGACY_BRANCH_OWNER)? {
@@ -412,7 +412,7 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
         Err(controller_unavailable())
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(all(test, feature = "user"))]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         Err(controller_unavailable())
     }
@@ -469,6 +469,10 @@ struct InMemoryOwnerState {
 #[derive(Default)]
 pub(crate) struct InMemoryOwnerStateBackend {
     state: parking_lot::Mutex<InMemoryOwnerState>,
+    #[cfg(feature = "user")]
+    pub(crate) legacy_reads: parking_lot::Mutex<Vec<String>>,
+    #[cfg(feature = "user")]
+    pub(crate) before_legacy_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(all(test, feature = "user"))]
@@ -542,7 +546,7 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
         Ok(())
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(all(test, feature = "user"))]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         Ok(self.state.lock().legacy_branch_owners.clone())
     }
@@ -562,6 +566,11 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
 
     #[cfg(feature = "user")]
     fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
+        self.legacy_reads.lock().push(branch_id.to_owned());
+        let hook = self.before_legacy_read.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(self
             .state
             .lock()

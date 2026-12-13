@@ -515,6 +515,11 @@ fn validate_policy(policy_id: &str, erasure_policy: ErasurePolicy) -> Result<()>
 
 impl PlacementPolicyRecord {
     pub fn validate(&self) -> Result<()> {
+        self.validated_constraints().map(|_| ())
+    }
+
+    /// Preserve wire length limits before normalizing the planner's identifiers.
+    pub fn validated_constraints(&self) -> Result<super::PlacementConstraints<'_>> {
         validate_policy(&self.policy_id, self.erasure_policy)?;
         if let Some(replicas) = self.tier1_replicas
             && (replicas == 0 || replicas > MAX_REPLICAS_PER_GROUP)
@@ -531,7 +536,7 @@ impl PlacementPolicyRecord {
             ));
         }
         if let Some(zone) = &self.required_zone
-            && (zone.is_empty() || zone.len() > 128)
+            && (zone.len() > 128 || !crate::replication::valid_domain_id(zone.trim()))
         {
             return Err(Error::InvalidArgument(
                 "invalid placement policy required_zone".into(),
@@ -544,7 +549,20 @@ impl PlacementPolicyRecord {
                 "invalid placement policy preferred_media_class".into(),
             ));
         }
-        Ok(())
+        Ok(super::PlacementConstraints {
+            failure_domain: self
+                .failure_domain
+                .as_deref()
+                .map(super::FailureDomain::parse_str)
+                .transpose()?,
+            required_zone: self.required_zone.as_deref().map(str::trim),
+            preferred_media_class: self
+                .preferred_media_class
+                .as_deref()
+                .map(str::trim)
+                .map(super::MediaClass::parse_str)
+                .transpose()?,
+        })
     }
 }
 

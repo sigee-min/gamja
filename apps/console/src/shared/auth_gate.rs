@@ -16,7 +16,7 @@ pub(crate) use model::crypto::ct_eq;
 pub(crate) use model::pattern::glob_match;
 use model::{Error, Result};
 
-const ROOT_ADMIN_TRUST_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
+pub(crate) const ROOT_ADMIN_TRUST_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
 const ROOT_ADMIN_INLINE_POLICY: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
 
@@ -204,9 +204,45 @@ pub(crate) async fn require_authorized(
     resource: &str,
     denied_msg: &'static str,
 ) -> ApiResult<()> {
+    require_ordered(
+        authority,
+        caller,
+        [(action.to_owned(), resource.to_owned())],
+        denied_msg,
+    )
+    .await
+}
+
+#[cfg(all(test, feature = "user"))]
+#[derive(Default)]
+pub(crate) struct AuthorizationTrace {
+    pub cookie_resolutions: usize,
+    pub branch_sessions: usize,
+    pub submissions: usize,
+    pub checks: Vec<(String, String, Option<contracts::RequestId>)>,
+}
+
+#[cfg(all(test, feature = "user"))]
+tokio::task_local! {
+    pub(crate) static AUTHORIZATION_TRACE: std::sync::Arc<parking_lot::Mutex<AuthorizationTrace>>;
+}
+
+/// Keep the audited authorize path and stop at its first denial or backend error.
+pub(crate) async fn require_ordered<A: AsRef<str> + Send + 'static>(
+    authority: &Authority,
+    caller: &ConsoleHttpAuth,
+    checks: impl IntoIterator<Item = (A, String)> + Send + 'static,
+    denied_msg: &'static str,
+) -> ApiResult<()> {
+    #[cfg(all(test, feature = "user"))]
+    let trace = AUTHORIZATION_TRACE.try_with(Clone::clone).ok();
     let principal = if let Some(principal) = &caller.authz_principal {
         principal.clone()
     } else {
+        #[cfg(all(test, feature = "user"))]
+        if let Some(trace) = &trace {
+            trace.lock().cookie_resolutions += 1;
+        }
         ensure_root_admin_role(authority).await?;
         authority
             .console_action_principal(&caller.cookie, &caller.csrf_token, console_role(caller))
@@ -215,15 +251,31 @@ pub(crate) async fn require_authorized(
     let id = model::log::current_request_id()
         .and_then(|id| contracts::RequestId::parse_strict(&id).ok());
     let authorizer = authority.authorizer().clone();
-    let (action, resource) = (action.to_owned(), resource.to_owned());
-    let decision = authority
+    #[cfg(all(test, feature = "user"))]
+    if let Some(trace) = &trace {
+        trace.lock().submissions += 1;
+    }
+    let allowed = authority
         .run_authz_blocking(move || {
-            let mut req = AuthzRequest::new(&action, &resource);
-            req.request_id = id;
-            authorizer.authorize(&principal, &req)
+            for (action, resource) in checks {
+                let mut req = AuthzRequest::new(action.as_ref(), &resource);
+                req.request_id = id;
+                #[cfg(all(test, feature = "user"))]
+                if let Some(trace) = &trace {
+                    trace.lock().checks.push((
+                        req.action.to_owned(),
+                        req.resource.to_owned(),
+                        req.request_id,
+                    ));
+                }
+                if !authorizer.authorize(&principal, &req)?.is_allow() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
         .await?;
-    if !decision.is_allow() {
+    if !allowed {
         return Err(UserApiError::Forbidden(denied_msg));
     }
     Ok(())

@@ -2,8 +2,8 @@
 //! [`placement::PlacementPolicy`] evaluated by Tier 2 auto-sealing and self-healing planners.
 
 use contracts::controller::PlacementPolicyRecord;
-use model::{Error, Result};
-use placement::{FailureDomain, MediaClass, PlacementPolicy, TierRole};
+use model::Result;
+use placement::{MediaClass, PlacementPolicy, TierRole};
 
 /// Convert a Controller [`PlacementPolicyRecord`] into a validated [`PlacementPolicy`].
 ///
@@ -17,45 +17,28 @@ use placement::{FailureDomain, MediaClass, PlacementPolicy, TierRole};
 ///   `"ssd"` -> [`TierRole::Hybrid`], `"hdd"` -> [`TierRole::Cold`] (non-strict preference).
 /// - `erasure_policy`: stores [`ErasurePolicy`] directly on [`PlacementPolicy::erasure_policy`].
 pub fn placement_policy_from_record(record: &PlacementPolicyRecord) -> Result<PlacementPolicy> {
-    record.validate()?;
-    let mut policy = PlacementPolicy {
+    let constraints = record.validated_constraints()?;
+    Ok(PlacementPolicy {
+        failure_domain: constraints.failure_domain,
+        required_zone: constraints.required_zone.map(str::to_owned),
+        preferred_media_class: constraints.preferred_media_class,
+        target_tier: match constraints.preferred_media_class {
+            Some(MediaClass::Nvme) => TierRole::Hot,
+            Some(MediaClass::Ssd) => TierRole::Hybrid,
+            Some(MediaClass::Hdd) => TierRole::Cold,
+            None => TierRole::default(),
+        },
         erasure_policy: record.erasure_policy,
         ..PlacementPolicy::default()
-    };
-
-    if let Some(domain) = &record.failure_domain {
-        policy.failure_domain = Some(FailureDomain::parse_str(domain)?);
-    }
-
-    if let Some(zone) = &record.required_zone {
-        let trimmed = zone.trim();
-        if trimmed.is_empty() {
-            return Err(Error::InvalidArgument(
-                "placement policy required_zone must not be empty".into(),
-            ));
-        }
-        policy.required_zone = Some(trimmed.to_owned());
-    }
-
-    if let Some(media) = &record.preferred_media_class {
-        let media_class = MediaClass::parse_str(media.trim())?;
-        policy.preferred_media_class = Some(media_class);
-        policy.target_tier = match media_class {
-            MediaClass::Nvme => TierRole::Hot,
-            MediaClass::Ssd => TierRole::Hybrid,
-            MediaClass::Hdd => TierRole::Cold,
-        };
-        policy.strict_tier = false;
-    }
-
-    policy.validate()?;
-    Ok(policy)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use contracts::replication::{ErasurePolicy, ErasureScheme};
+    use model::Error;
+    use placement::FailureDomain;
 
     fn base_record() -> PlacementPolicyRecord {
         PlacementPolicyRecord {
