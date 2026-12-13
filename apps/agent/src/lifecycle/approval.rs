@@ -701,27 +701,57 @@ mod tests {
         assert_eq!(driver.checkpoints.load(Ordering::Acquire), 0);
     }
 
+    fn open_router(dir: &tempfile::TempDir) -> Result<pool::MicroStoreRouter> {
+        use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+        MicroStoreRouter::open_with_image_capacity(
+            MicroStoreConfig::default(),
+            vec![DiskSpec {
+                disk_id: "approval".into(),
+                control_path: dir.path().join("disk"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+            16 << 20,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+    }
+
+    #[test]
+    fn supervisor_refuses_reopen_after_nonzero_shard_drain_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut starts = 0;
+        let result = crate::supervise(
+            || {
+                starts += 1;
+                open_router(&dir)
+            },
+            |_| Ok(crate::Stop::JournalFenced),
+            |_| panic!("expected fenced shutdown"),
+            |router| {
+                let shards = router.shards();
+                // Pin readers until drain returns so the timeout is deterministic.
+                let _pins = [shards[1].snapshot()?, shards[3].snapshot()?];
+                let result = crate::runtime::drain_shards(&router, Duration::ZERO, None);
+                assert!(shards.iter().all(|shard| shard.is_draining()));
+                result
+            },
+        );
+        assert_eq!(starts, 1);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("shard 1 (resource_exhausted)"), "{error}");
+        assert!(error.contains("shard 3 (resource_exhausted)"), "{error}");
+        assert!(!error.contains("shard 0"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn journal_fence_requires_reopen_before_worker_restart() -> Result<()> {
         use contracts::replication::encode_shard_route;
-        use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+        use pool::MicroStoreRouter;
         use volume::journal::approval::ReplicatedRecord;
 
         let dir = tempfile::tempdir()?;
-        let open = || {
-            MicroStoreRouter::open_with_image_capacity(
-                MicroStoreConfig::default(),
-                vec![DiskSpec {
-                    disk_id: "approval".into(),
-                    control_path: dir.path().join("disk"),
-                    devices: vec![],
-                    media_class: placement::MediaClass::Nvme,
-                    shards_override: Some(4),
-                }],
-                16 << 20,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            )
-        };
         let start = |router: &MicroStoreRouter| {
             let shards = router.shards();
             assert_eq!(shards.len(), 4);
@@ -732,78 +762,93 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        {
-            let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
-            let router = open()?;
-            let mut workers = start(&router)?;
-            let shards = router.shards();
-            let runtime = shards[0].owner.runtime();
-            // Advance one proof before failing the routed projection. A partial
-            // projection must fence even though the hook returned a conflict.
-            runtime.set_shard_project_hook(Arc::new(|_| {
-                Err(Error::conflict(String::from(
-                    "secret-token object-key private-payload",
-                )))
-            }));
-            assert_eq!(runtime.append_leadership_barrier(1)?, 1);
-            let mutation =
-                encode_shard_route(3, model::binary::Magic::VolumeApprovalBarrier.as_bytes());
-            runtime.append_replicated_batch(&[ReplicatedRecord {
-                order: 2,
-                epoch: 1,
-                term: 1,
-                origin_incarnation: [7; 16],
-                origin_sequence: 1,
-                mutation: &mutation,
-                payload: &[],
-            }])?;
-            assert!(matches!(
-                runtime.project_through(2),
-                Err(Error::OutcomeUnknown(_))
-            ));
-            assert!(matches!(
-                runtime.require_writable(),
-                Err(Error::OutcomeUnknown(_))
-            ));
-            assert!(matches!(workers.shutdown(), Err(Error::OutcomeUnknown(_))));
-            assert!(workers.has_failed());
-            let logs = capture.snapshot();
-            let mut diagnostics = logs.lines().filter(|line| {
-                line.contains("shared approval worker failed") && line.contains("project_log")
-            });
-            let diagnostic = diagnostics.next().expect("missing original failure");
-            assert!(diagnostic.contains("gamja-apv-"));
-            assert!(diagnostic.contains("shard_id"));
-            assert!(diagnostic.contains("conflict"));
-            for private in ["secret-token", "object-key", "private-payload"] {
-                assert!(!logs.contains(private));
-            }
-            assert!(diagnostics.next().is_none(), "duplicate failure diagnostic");
-            let failure = workers.failed.0.get().unwrap();
-            assert!(
-                matches!(failure, Error::Conflict(message) if message == "secret-token object-key private-payload")
-            );
-            assert_eq!(runtime.journal_failure().unwrap().operation, "project_log");
-            shards[3].owner.runtime().require_healthy()?;
-            assert!(matches!(start(&router), Err(Error::OutcomeUnknown(_))));
-        }
-        let router = Arc::new(open()?);
-        router.install_shard_replication_router();
-        let shards = router.shards();
-        let runtime = shards[0].owner.runtime();
-        runtime.set_follower_mode();
-        let mut workers = start(&router)?;
-        assert!(runtime.journal_failure().is_none());
-        assert_eq!(runtime.last_order(), 2);
-        assert_eq!(runtime.projected_order(), 0);
-        assert_eq!(runtime.project_through(2)?, 2);
-        assert_eq!(shards[3].owner.runtime().projected_order(), 1);
-        assert!(matches!(
-            runtime.require_writable(),
-            Err(Error::Conflict(_))
-        ));
-        workers.shutdown()?;
-        assert!(!workers.has_failed());
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let mut starts = 0;
+        crate::supervise(
+            || {
+                starts += 1;
+                let router = Arc::new(open_router(&dir)?);
+                if starts == 2 {
+                    router.install_shard_replication_router();
+                    router.shards()[0].owner.runtime().set_follower_mode();
+                }
+                let workers = start(&router)?;
+                Ok((router, workers, starts))
+            },
+            |(router, workers, attempt)| {
+                let shards = router.shards();
+                let runtime = shards[0].owner.runtime();
+                if *attempt == 2 {
+                    assert!(runtime.journal_failure().is_none());
+                    assert_eq!(runtime.last_order(), 2);
+                    assert_eq!(runtime.projected_order(), 0);
+                    assert_eq!(runtime.project_through(2)?, 2);
+                    assert_eq!(shards[3].owner.runtime().projected_order(), 1);
+                    assert!(matches!(
+                        runtime.require_writable(),
+                        Err(Error::Conflict(_))
+                    ));
+                    return Ok(crate::Stop::Shutdown);
+                }
+                // Advance one proof before failing the routed projection. A partial
+                // projection must fence even though the hook returned a conflict.
+                runtime.set_shard_project_hook(Arc::new(|_| {
+                    Err(Error::conflict(String::from(
+                        "secret-token object-key private-payload",
+                    )))
+                }));
+                assert_eq!(runtime.append_leadership_barrier(1)?, 1);
+                let mutation =
+                    encode_shard_route(3, model::binary::Magic::VolumeApprovalBarrier.as_bytes());
+                runtime.append_replicated_batch(&[ReplicatedRecord {
+                    order: 2,
+                    epoch: 1,
+                    term: 1,
+                    origin_incarnation: [7; 16],
+                    origin_sequence: 1,
+                    mutation: &mutation,
+                    payload: &[],
+                }])?;
+                assert!(matches!(
+                    runtime.project_through(2),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+                assert!(matches!(
+                    runtime.require_writable(),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+                assert!(workers.journal_fenced());
+                Ok(crate::Stop::JournalFenced)
+            },
+            |(_, mut workers, _)| workers.shutdown(),
+            |(router, mut workers, _)| {
+                workers.stop_and_join()?;
+                let shards = router.shards();
+                let runtime = shards[0].owner.runtime();
+                assert!(workers.has_failed());
+                let logs = capture.snapshot();
+                let mut diagnostics = logs.lines().filter(|line| {
+                    line.contains("shared approval worker failed") && line.contains("project_log")
+                });
+                let diagnostic = diagnostics.next().expect("missing original failure");
+                assert!(diagnostic.contains("gamja-apv-"));
+                assert!(diagnostic.contains("shard_id"));
+                assert!(diagnostic.contains("conflict"));
+                for private in ["secret-token", "object-key", "private-payload"] {
+                    assert!(!logs.contains(private));
+                }
+                assert!(diagnostics.next().is_none(), "duplicate failure diagnostic");
+                let failure = workers.failed.0.get().unwrap();
+                assert!(
+                    matches!(failure, Error::Conflict(message) if message == "secret-token object-key private-payload")
+                );
+                assert_eq!(runtime.journal_failure().unwrap().operation, "project_log");
+                shards[3].owner.runtime().require_healthy()?;
+                assert!(matches!(start(&router), Err(Error::OutcomeUnknown(_))));
+                crate::runtime::drain_shards(&router, Duration::ZERO, None)
+            },
+        )?;
+        assert_eq!(starts, 2);
         Ok(())
     }
 }

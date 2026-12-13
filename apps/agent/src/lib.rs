@@ -50,18 +50,39 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {
-    if let Stop::JournalFenced = serve_owner(AgentNode::start(config.clone())?)? {
-        // The old owner and all listeners have been dropped. Re-enter normal
-        // startup once, including durable replay and quorum role installation.
-        // Never retry the request whose outcome is unknown.
-        model::log::warn("gamja-agent", "reopening fenced approval journal", &[]);
-        if let Stop::JournalFenced = serve_owner(AgentNode::start(config)?)? {
-            return Err(model::Error::outcome_unknown(
-                "approval journal fenced after reopen",
-            ));
+    supervise(
+        || AgentNode::start(config.clone()),
+        serve_owner,
+        AgentNode::shutdown,
+        AgentNode::shutdown_for_reopen,
+    )
+}
+
+fn supervise<N>(
+    mut start: impl FnMut() -> Result<N>,
+    mut serve: impl FnMut(&N) -> Result<Stop>,
+    shutdown: impl FnOnce(N) -> Result<()>,
+    mut shutdown_for_reopen: impl FnMut(N) -> Result<()>,
+) -> Result<()> {
+    let mut reopened = false;
+    loop {
+        let node = start()?;
+        match serve(&node) {
+            Ok(Stop::JournalFenced) => {
+                // Consume the old owner and require a successful drain before
+                // replay. Never resubmit the request with unknown outcome.
+                shutdown_for_reopen(node)?;
+                if reopened {
+                    return Err(model::Error::outcome_unknown(
+                        "approval journal fenced after reopen",
+                    ));
+                }
+                model::log::warn("gamja-agent", "reopening fenced approval journal", &[]);
+                reopened = true;
+            }
+            result => return result.and(shutdown(node)),
         }
     }
-    Ok(())
 }
 
 enum Stop {
@@ -69,7 +90,7 @@ enum Stop {
     JournalFenced,
 }
 
-fn serve_owner(node: AgentNode) -> Result<Stop> {
+fn serve_owner(node: &AgentNode) -> Result<Stop> {
     let pool_id = node.pool_id_hex();
     let rpc_addr = node.rpc_addr();
     let metrics_addr = node.metrics_addr();
@@ -83,25 +104,12 @@ fn serve_owner(node: AgentNode) -> Result<Stop> {
             model::log::Field::debug("metrics", &metrics_addr),
         ],
     );
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            let _ = node.shutdown();
-            return Err(err.into());
-        }
-    };
-    let signal_result = runtime.block_on(wait_for_shutdown_signal(&node));
+        .build()?;
+    let signal_result = runtime.block_on(wait_for_shutdown_signal(node));
     runtime.shutdown_timeout(Duration::from_secs(5));
-    match signal_result {
-        Ok(Stop::JournalFenced) => node.shutdown_for_reopen().map(|()| Stop::JournalFenced),
-        result => {
-            let shutdown = node.shutdown();
-            result.and(shutdown.map(|()| Stop::Shutdown))
-        }
-    }
+    signal_result
 }
 
 async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<Stop> {
