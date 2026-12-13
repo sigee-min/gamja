@@ -30,10 +30,11 @@ fn clone_intent(id: &BranchId) -> Vec<u8> {
 
 fn resolve(snap: &Snapshot, point: AsOfPoint) -> Result<u64> {
     let latest = read_persisted_commit_seq_snap(snap)?;
-    if point.is_latest() {
-        return Ok(latest);
-    }
-    let generation = view::resolve_as_of_snapshot(snap, point)?;
+    let generation = match point {
+        AsOfPoint::Latest => return Ok(latest),
+        AsOfPoint::TimestampMs(ms) => timestamp_sequence(snap, ms)?,
+        AsOfPoint::Generation(seq) => seq,
+    };
     if generation > latest
         || (generation < latest
             && min_active_pin_generation(snap)?.is_none_or(|min| generation < min))
@@ -74,7 +75,7 @@ impl<'a> RdbBranchAdapter<'a> {
         Err(Error::NotFound)
     }
 
-    fn commit(&self, store: &Store, ops: &[KvOp<'_>]) -> Result<()> {
+    pub(super) fn commit(&self, store: &Store, ops: &[KvOp<'_>]) -> Result<()> {
         let port = self.engine.store_router.durability_for_store(store)?;
         commit_rdb_kv_ops_durable(store, port.as_ref(), 0, ops)
     }
@@ -171,7 +172,7 @@ impl<'a> RdbBranchAdapter<'a> {
             KvOp::Put(&pin, &state),
             KvOp::Put(intent, &record),
         ];
-        let stamp = bkeys::branch_ts_key(now, base);
+        let stamp = timestamp_key(now, base);
         let bytes = base.to_be_bytes();
         if point.is_latest() && src.branch_id.is_none() {
             ops.push(KvOp::Put(&stamp, &bytes));
@@ -296,6 +297,10 @@ impl BranchPort for RdbBranchAdapter<'_> {
         let _schema = self.engine.schema_guard.lock();
         let id = &req.branch_id;
         let (store, mut meta) = self.locate(id)?;
+        if matches!(meta.scope, BranchScope::Namespace(_)) {
+            self.upgrade_template(&store, id.as_str())?;
+            meta = view::get_branch_from_snapshot(&store.snapshot()?, id)?;
+        }
         let BranchScope::Database(name) = &meta.scope else {
             return Err(Error::InvalidArgument("expected database scope".into()));
         };

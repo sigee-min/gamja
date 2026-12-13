@@ -5,6 +5,7 @@
 mod adapter;
 mod delta;
 mod merge;
+mod upgrade;
 pub use adapter::RdbBranchAdapter;
 mod commit_lock;
 mod ops;
@@ -35,6 +36,26 @@ use volume::{KvOp, Snapshot, Store};
 /// Persisted monotonic MVCC commit sequence key stored inside each shard [`Store`].
 pub const RDB_COMMIT_SEQ_KEY: &[u8] = b"\x83rdb_sys/commit_seq";
 const DELETE_BATCH_LIMIT: usize = volume::tree::MAX_SCAN;
+
+// Keep the canonical ordered timestamp key layout, isolated from Pool's
+// store-generation stamps. Only SQL sequences are meaningful to SQL history.
+const RDB_TS: &[u8] = b"\x83rdb_sys/time/";
+
+fn timestamp_key(ms: u64, seq: u64) -> Vec<u8> {
+    [RDB_TS, &bkeys::branch_ts_key(ms, seq)].concat()
+}
+
+fn timestamp_sequence(snap: &Snapshot, ms: u64) -> Result<u64> {
+    let bound = [RDB_TS, &bkeys::branch_ts_upper_bound(ms)].concat();
+    let page = snap.scan_reverse(Some(&bound), 1)?;
+    let key = page
+        .entries
+        .first()
+        .and_then(|(k, _)| k.strip_prefix(RDB_TS))
+        .ok_or(Error::NotFound)?;
+    let (_, seq) = bkeys::decode_branch_ts_key(key)?;
+    Ok(seq)
+}
 
 /// Read the persisted monotonic MVCC `commit_seq` from `store` (`0` if never written).
 pub fn read_persisted_commit_seq(store: &Store) -> Result<u64> {
@@ -93,7 +114,7 @@ pub(crate) fn pin_time_travel_point(
         last_overlay_gen: 0,
     };
     let encoded_state = state.encode();
-    let ts_key = bkeys::branch_ts_key(now, commit_seq);
+    let ts_key = timestamp_key(now, commit_seq);
     let seq_be = commit_seq.to_be_bytes();
     let main_last_be = main_last_gen.to_be_bytes();
 
@@ -372,15 +393,10 @@ fn prune_branch_ts_if_no_history(store: &Store, durability: &dyn KvDurabilityPor
         if min_active_pin_generation(&snap)?.is_some() {
             return Ok(());
         }
-        if snap.may_contain_prefix(bkeys::HIST)
-            && !snap.scan_prefix(bkeys::HIST, None, 1)?.entries.is_empty()
-        {
-            return Ok(());
-        }
-        if !snap.may_contain_prefix(bkeys::TS) {
+        if !snap.may_contain_prefix(RDB_TS) {
             break;
         }
-        let page = snap.scan_prefix(bkeys::TS, None, DELETE_BATCH_LIMIT)?;
+        let page = snap.scan_prefix(RDB_TS, None, DELETE_BATCH_LIMIT)?;
         if page.entries.is_empty() {
             break;
         }

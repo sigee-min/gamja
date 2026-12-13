@@ -20,6 +20,9 @@ use volume::{KvOp, Snapshot, Store};
 /// keeping `crates/branch::View::open_branch` strict for direct branch API callers).
 fn clamp_rdb_as_of(snapshot: &Snapshot, as_of: Option<AsOfPoint>) -> Result<Option<AsOfPoint>> {
     match as_of {
+        Some(AsOfPoint::TimestampMs(ms)) => Ok(Some(AsOfPoint::Generation(
+            super::timestamp_sequence(snapshot, ms)?,
+        ))),
         Some(AsOfPoint::Generation(g)) => {
             let latest = read_main_last_gen_snap(snapshot)?
                 .max(read_persisted_commit_seq_snap(snapshot)?)
@@ -344,8 +347,8 @@ pub(crate) fn commit_at(
             }
         }
         if pins_active {
-            let ts_key = bkeys::branch_ts_key(ts_ms, req.commit_seq);
-            owned_ops.push((ts_key.to_vec(), Some(req.commit_seq.to_be_bytes().to_vec())));
+            let ts_key = super::timestamp_key(ts_ms, req.commit_seq);
+            owned_ops.push((ts_key, Some(req.commit_seq.to_be_bytes().to_vec())));
             let prev_main = read_main_last_gen_snap(&pre_snap)?;
             if req.commit_seq > prev_main {
                 owned_ops.push((

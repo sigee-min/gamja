@@ -481,6 +481,7 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         db: &DatabaseMeta,
     ) -> RdbResult<(RdbTxId, bool)> {
+        crate::storage::branch_io::RdbBranchAdapter::new(self, session).upgrade_database(db)?;
         if let Some(tx_id) = session.tx_id {
             Ok((tx_id, false))
         } else {

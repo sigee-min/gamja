@@ -4969,6 +4969,7 @@ dependencies = [
  "hmac",
  "model",
  "parking_lot 0.13.0",
+ "pool",
  "sha2",
  "table",
  "tempfile",

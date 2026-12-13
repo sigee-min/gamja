@@ -83,12 +83,32 @@ impl RdbBranchAdapter<'_> {
             }
         }
         loop {
+            // The checkpoint already binds the source id. Replace its overlay
+            // prefix with the revision so even maximum-length keys still fit.
+            let resume = progress
+                .next_cursor
+                .as_deref()
+                .map(|bytes| -> Result<_> {
+                    let (revision, raw) = bytes
+                        .split_at_checked(8)
+                        .ok_or_else(|| Error::corruption("short SQL merge cursor"))?;
+                    Ok((
+                        model::binary::read_u64_be(revision)?,
+                        hex::encode(&keys::branch_overlay_key(&req.source_branch, raw)?),
+                    ))
+                })
+                .transpose()?;
             let delta = self.delta(&DiffBranchReq {
                 source_branch: req.source_branch.clone(),
                 target_branch: req.target_branch.clone(),
-                cursor: progress.next_cursor.as_deref().map(hex::encode),
+                cursor: resume.as_ref().map(|(_, key)| key.clone()),
                 limit: None,
             })?;
+            if resume.is_some_and(|(revision, _)| revision != delta.source_revision) {
+                return Err(Error::conflict(
+                    "SQL merge source changed; start a new merge",
+                ));
+            }
             if delta
                 .page
                 .entries
@@ -113,7 +133,11 @@ impl RdbBranchAdapter<'_> {
                 .page
                 .next_cursor
                 .as_deref()
-                .map(hex::decode_vec)
+                .map(|cursor| -> Result<_> {
+                    let key = hex::decode_vec(cursor)?;
+                    let (_, raw) = keys::decode_branch_overlay_key(&key)?;
+                    Ok([delta.source_revision.to_be_bytes().as_slice(), raw].concat())
+                })
                 .transpose()?;
             progress.completed = progress.next_cursor.is_none();
             progress.merged_at_ms = now_ms();
@@ -153,6 +177,9 @@ impl RdbBranchAdapter<'_> {
             ..self.session.clone()
         };
         let staged = (|| -> Result<()> {
+            // Release all replaced/deleted rows before claiming any index
+            // entries. Both passes share the transaction and its reservations.
+            let mut claims = Vec::new();
             for (entry, (oid, row)) in delta.page.entries.iter().zip(&delta.rows) {
                 if entry.main_etag == entry.branch_etag
                     || (progress.strategy == MergeStrategy::PreferMain && conflict(entry))
@@ -167,10 +194,20 @@ impl RdbBranchAdapter<'_> {
                     .tables
                     .get(oid)
                     .ok_or_else(|| Error::conflict("RdbSchemaDrift"))?;
-                self.engine
-                    .stage_merge_row(&session, db, table, pk, row.as_deref())
-                    .map_err(Error::backend)?;
+                if entry.main_etag.is_some() {
+                    self.engine
+                        .stage_merge_row(&session, db, table, pk, None)
+                        .map_err(Error::backend)?;
+                }
+                if let Some(values) = row {
+                    claims.push((table, pk, values));
+                }
                 progress.applied += 1;
+            }
+            for (table, pk, values) in claims {
+                self.engine
+                    .stage_merge_row(&session, db, table, pk, Some(values))
+                    .map_err(Error::backend)?;
             }
             manager
                 .with_tx_mut(tx_id, |tx| {

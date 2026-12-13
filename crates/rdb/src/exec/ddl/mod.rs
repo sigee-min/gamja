@@ -30,6 +30,9 @@ impl RdbEngine {
         self.catalog.ensure_bootstrap(cluster)?;
         session.check_timeout()?;
         let _schema = self.schema_guard.lock();
+        if let Some(db) = self.catalog.get_database(cluster, &session.database)? {
+            RdbBranchAdapter::new(self, session).upgrade_database(&db)?;
+        }
         match stmt {
             Statement::CreateDatabase {
                 name,

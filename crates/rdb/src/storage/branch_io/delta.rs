@@ -21,6 +21,7 @@ use volume::{Snapshot, Store};
 pub(super) struct Delta {
     pub store: Arc<Store>,
     pub seq: u64,
+    pub source_revision: u64,
     pub tables: BTreeMap<u32, TableMeta>,
     pub page: DiffPage,
     pub rows: Vec<(u32, Option<Vec<SqlValue>>)>,
@@ -128,6 +129,8 @@ impl RdbBranchAdapter<'_> {
         let (tables, drift) = self.schema(&main, &child)?;
         let mut delta = Delta {
             store,
+            source_revision: super::read_branch_state_snap(&snap, &req.source_branch)?
+                .last_overlay_gen,
             seq: read_persisted_commit_seq_snap(&snap)?,
             tables,
             page: DiffPage::default(),
