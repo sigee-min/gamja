@@ -301,8 +301,12 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
             ),
             events: Default::default(),
         });
-        let uncertain =
-            TableEngine::with_bridge(stores[0].clone(), trace.clone(), cluster.slab.clone());
+        let uncertain = TableEngine::with_bridge(
+            stores[0].clone(),
+            trace.clone(),
+            cluster.slab.clone(),
+            primary.branch_frame_format.clone(),
+        );
         assert!(matches!(
             uncertain.import_range_snapshot_for_op(&upgrade, 8),
             Err(Error::OutcomeUnknown(_))
