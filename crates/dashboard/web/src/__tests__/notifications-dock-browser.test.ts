@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { createServer, type Plugin, type ViteDevServer } from 'vite';
@@ -443,6 +444,11 @@ function spawnChrome(userDataDir: string): ChildProcess {
       '--disable-dev-shm-usage',
       '--disable-gpu',
       '--disable-breakpad',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-sync',
+      '--password-store=basic',
+      '--use-mock-keychain',
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
       '--disable-extensions',
@@ -457,26 +463,36 @@ function spawnChrome(userDataDir: string): ChildProcess {
   );
 }
 
+function signalChromeGroup(pid: number, signal: 'SIGKILL' | 0): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ESRCH') return false;
+    throw err;
+  }
+}
+
 async function reapChromeProfile(
   userDataDir: string,
   chrome: ChildProcess | undefined,
   closed: Promise<void> | undefined,
 ): Promise<void> {
   const pid = chrome?.pid;
+  if (pid !== undefined) signalChromeGroup(pid, 'SIGKILL');
+  // Even an asynchronous spawn failure emits close. Helpers that closed their
+  // inherited pipes can still be awaiting reaping after the leader closes.
+  await closed;
   if (pid !== undefined) {
-    // Stop the entire test-owned group, not just Chrome's parent process.
-    try {
-      process.kill(-pid, 'SIGKILL');
-    } catch (err) {
-      // A group that already exited needs no signal; all other failures are fatal.
-      if (!(err instanceof Error && 'code' in err && err.code === 'ESRCH')) {
-        throw err;
-      }
+    // Spend the former rmSync backoff budget (100 + ... + 500 ms) on group
+    // disappearance. Signal 0 only observes membership. Never repeat the kill.
+    const deadline = performance.now() + 1_500;
+    while (signalChromeGroup(pid, 0)) {
+      if (performance.now() >= deadline) throw new Error(`Chrome process group ${pid} still exists`);
+      await setImmediate();
     }
   }
-  // Even an asynchronous spawn failure emits close; a synchronous one never started a process.
-  await closed;
-  rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  rmSync(userDataDir, { recursive: true, force: true });
 }
 
 type DevToolsSocket = EventTarget & Pick<WebSocket, 'readyState' | 'send' | 'close'>;
@@ -580,34 +596,58 @@ class HeadlessChromeSession {
     }
   }
 
+  private async waitForEndpoint(chrome: ChildProcess): Promise<string> {
+    let watcher: ReturnType<typeof watch> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stderrText = '';
+    const signal = this.stopped.signal;
+    try {
+      return await new Promise<string>((resolveUrl, rejectUrl) => {
+        timer = setTimeout(() => {
+          rejectUrl(new Error(`Timed out waiting for Chrome DevTools endpoint.\n${stderrText}`));
+        }, 15_000);
+        signal.addEventListener('abort', () => rejectUrl(signal.reason), { once: true });
+        chrome.once('error', rejectUrl);
+        chrome.once('exit', (code) => {
+          rejectUrl(new Error(`Chrome exited prematurely (code ${String(code)}).\n${stderrText}`));
+        });
+        chrome.stderr?.on('data', (chunk) => {
+          if (!watcher) return;
+          stderrText += chunk.toString('utf8');
+          const match = stderrText.match(/DevTools listening on (ws:\/\/\S+)\s/);
+          if (match) resolveUrl(match[1]);
+        });
+
+        // With port 0 Chrome publishes the port and browser path in its profile
+        // even when the launcher suppresses the stderr banner. Watch before
+        // reading to cover both an early publication and creation before write.
+        const filename = 'DevToolsActivePort';
+        const path = join(this.userDataDir, filename);
+        const readEndpoint = () => {
+          try {
+            const [port, route] = readFileSync(path, 'utf8').trim().split(/\r?\n/);
+            if (/^\d+$/.test(port) && /^\/devtools\/browser\/[\da-f-]{36}$/i.test(route)) {
+              resolveUrl(`ws://127.0.0.1:${port}${route}`);
+            }
+          } catch (err) {
+            if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) rejectUrl(err);
+          }
+        };
+        watcher = watch(this.userDataDir, (_, name) => {
+          if (name === filename || name === null) readEndpoint();
+        });
+        watcher.once('error', rejectUrl);
+        readEndpoint();
+      });
+    } finally {
+      clearTimeout(timer);
+      watcher?.close();
+      watcher = undefined;
+    }
+  }
+
   private async connectDevTools(chrome: ChildProcess): Promise<WebSocket> {
-    const wsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
-      let stderrText = '';
-      let endpointFound = false;
-      const timer = setTimeout(() => {
-        rejectUrl(new Error(`Timed out waiting for Chrome DevTools endpoint.\n${stderrText}`));
-      }, 15_000);
-
-      chrome.once('error', (err) => {
-        clearTimeout(timer);
-        rejectUrl(err instanceof Error ? err : new Error(String(err)));
-      });
-      chrome.once('exit', (code) => {
-        clearTimeout(timer);
-        rejectUrl(new Error(`Chrome exited prematurely (code ${String(code)}).\n${stderrText}`));
-      });
-      chrome.stderr?.on('data', (chunk) => {
-        if (endpointFound) return;
-        stderrText += chunk.toString('utf8');
-        const match = stderrText.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match?.[1]) {
-          endpointFound = true;
-          clearTimeout(timer);
-          resolveUrl(match[1]);
-        }
-      });
-    });
-
+    const wsUrl = await this.waitForEndpoint(chrome);
     this.stopped.signal.throwIfAborted();
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
@@ -922,6 +962,22 @@ describe('Chrome browser harness startup cleanup', () => {
     },
     10_000,
   );
+
+  it('discovers the profile endpoint without a DevTools stderr banner', async () => {
+    await expectFailedLaunch({
+      startChrome: (profile) => spawn(process.execPath, ['-e', `
+        console.error('dbus unavailable');
+        require('node:fs').writeFileSync(process.argv[1], '0\\n/devtools/browser/12345678-1234-1234-1234-123456789abc');
+        setTimeout(() => {}, 10_000);
+      `, join(profile, 'DevToolsActivePort')], {
+        detached: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }),
+      timeout: 5_000,
+      expectGroupGone: true,
+      error: /Failed to open Chrome DevTools WebSocket at ws:\/\/127\.0\.0\.1:0/,
+    });
+  }, 10_000);
 
   it('removes the profile even when spawning Chrome fails', async () => {
     await expectFailedLaunch({
