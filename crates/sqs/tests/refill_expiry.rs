@@ -252,7 +252,7 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
 
     let cap = 2usize;
     let durable = CellDurableStore::new(Arc::clone(&store), slab);
-    let qhash = queue_hash(&queue.pk);
+    let live = durable.open_generation(queue_hash(&queue.pk)).unwrap();
     let now_ms = clock.now_ms();
     // Seed >16 scan pages (16 * 32 = 512) of delayed records in cell 0 ahead of immediately
     // visible messages so refill must advance forward scan progress past the delayed prefix.
@@ -261,7 +261,7 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
         let body = format!("delayed-{i}");
         durable
             .put_message(
-                &qhash,
+                &live,
                 &StoredMessageRecord {
                     seq: (i + 1) as u64,
                     cell: 0,
@@ -292,7 +292,7 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
         let body = format!("immediate-{i}");
         durable
             .put_message(
-                &qhash,
+                &live,
                 &StoredMessageRecord {
                     seq: (delayed_total + i + 1) as u64,
                     cell: 0,

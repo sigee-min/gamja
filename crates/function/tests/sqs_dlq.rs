@@ -1238,6 +1238,14 @@ mod real_storage {
             .await
             .unwrap();
         let (url, _) = sender.ensure_account_dlq(ns).await.unwrap();
+        // Complete cold generation activation before gating the message commit.
+        engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
         let (committed, publish) = router.source_gate.hold_next_after_commit();
         let sending = tokio::spawn(async move {
             sender

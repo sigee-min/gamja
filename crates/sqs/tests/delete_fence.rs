@@ -185,14 +185,6 @@ impl KvDurabilityPort for BarrierDurability {
     }
 
     fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
-        let has_put = decoded.iter().any(|op| matches!(op, KvBatchOp::Put(_, _)));
-        if has_put && let Some(entered) = self.put_entered.lock().take() {
-            entered.wait();
-            if let Some(release) = self.put_release.lock().take() {
-                release.wait();
-            }
-        }
         Self::apply_tkv1(&self.store, encoded_ops)
     }
 
@@ -201,6 +193,14 @@ impl KvDurabilityPort for BarrierDurability {
         _scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<KvCommitStatus> {
+        let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+        let has_put = decoded.iter().any(|op| matches!(op, KvBatchOp::Put(_, _)));
+        if has_put && let Some(entered) = self.put_entered.lock().take() {
+            entered.wait();
+            if let Some(release) = self.put_release.lock().take() {
+                release.wait();
+            }
+        }
         let applied = Self::apply_tkv1(&self.store, encoded_ops)?;
         Ok(if applied {
             KvCommitStatus::Committed
@@ -259,9 +259,10 @@ impl SqsStoreRouter for InstrumentedSqsRouter {
 
 fn count_sqs_kv_keys(store: &Store) -> usize {
     let snap = store.snapshot().unwrap();
-    let msgs = snap.scan_prefix(b"sqsm", None, 128).unwrap().entries.len();
-    let dedups = snap.scan_prefix(b"sqsd", None, 128).unwrap().entries.len();
-    msgs + dedups
+    snap.scan_prefix(contracts::storage::SQS_CELL_PREFIX, None, 128)
+        .unwrap()
+        .entries
+        .len()
 }
 
 fn open_engine(
@@ -330,7 +331,7 @@ async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messag
         }))
     });
 
-    // Wait until the sender is inside `commit_kv_ops` (holding `write_fence.read()`).
+    // Wait until the sender is inside `commit_conditional_kv_ops` (holding `write_fence.read()`).
     entered.wait();
 
     // Start `delete_queue` concurrently while the sender is paused mid-write.

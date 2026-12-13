@@ -134,10 +134,26 @@ impl SlabPort for TestSlab {
 }
 
 struct DirectDurability {
+    pause: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    follower: Mutex<Option<Arc<Store>>>,
     store: Arc<Store>,
 }
 
 impl DirectDurability {
+    fn commit(&self, encoded: &[u8]) -> Result<bool> {
+        let pause = self.pause.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.wait();
+            release.wait();
+        }
+        let follower = self.follower.lock();
+        let applied = Self::apply_tkv1(&self.store, encoded)?;
+        if let Some(replica) = follower.as_ref() {
+            assert_eq!(Self::apply_tkv1(replica, encoded)?, applied);
+        }
+        Ok(applied)
+    }
+
     fn apply_tkv1(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
         let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
         let (mut guards, mut ops) = (Vec::new(), Vec::new());
@@ -159,7 +175,7 @@ impl KvDurabilityPort for DirectDurability {
     }
 
     fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        Self::apply_tkv1(&self.store, encoded_ops)
+        self.commit(encoded_ops)
     }
 
     fn commit_conditional_kv_ops(
@@ -167,7 +183,7 @@ impl KvDurabilityPort for DirectDurability {
         _scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<KvCommitStatus> {
-        Ok(if Self::apply_tkv1(&self.store, encoded_ops)? {
+        Ok(if self.commit(encoded_ops)? {
             KvCommitStatus::Committed
         } else {
             KvCommitStatus::ConditionFailed
@@ -188,13 +204,30 @@ impl InstrumentedSqsRouter {
         Arc::new(Self {
             shards: stores
                 .into_iter()
-                .map(|store| Arc::new(DirectDurability { store }))
+                .map(|store| {
+                    Arc::new(DirectDurability {
+                        store,
+                        pause: Mutex::default(),
+                        follower: Mutex::default(),
+                    })
+                })
                 .collect(),
             active_pins: Mutex::new(HashSet::new()),
             opens: AtomicUsize::new(0),
             unpin_calls: AtomicUsize::new(0),
             fail_unpin: AtomicBool::new(false),
         })
+    }
+
+    fn shard(&self, key: &[u8]) -> &Arc<DirectDurability> {
+        let hash = sqs::cell::store::queue_hash(std::str::from_utf8(key).unwrap());
+        &self.shards[usize::from(hash[0]) % self.shards.len()]
+    }
+
+    pub(crate) fn pause_commit(&self, key: &str) -> (Arc<Barrier>, Arc<Barrier>) {
+        let gates = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *self.shard(key.as_bytes()).pause.lock() = Some(gates.clone());
+        gates
     }
 
     pub(crate) fn pinned(&self, key: &str) -> bool {
@@ -213,8 +246,7 @@ impl SqsStoreRouter for InstrumentedSqsRouter {
     ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
         self.opens.fetch_add(1, Ordering::AcqRel);
         self.active_pins.lock().insert(shard_key.to_vec());
-        let hash = sqs::cell::store::queue_hash(std::str::from_utf8(shard_key).unwrap());
-        let shard = &self.shards[usize::from(hash[0]) % self.shards.len()];
+        let shard = self.shard(shard_key);
         Ok((shard.store.clone(), shard.clone()))
     }
 
@@ -375,6 +407,30 @@ impl Harness {
         }
     }
 
+    pub(crate) fn mirror_cells(&self) {
+        for (i, shard) in self.router.shards.iter().enumerate() {
+            let path = self._dir.path().join(format!("peer-{i}.img"));
+            let group = Group::create_image(path, 64 << 20).unwrap();
+            *shard.follower.lock() = Some(Arc::new(Store::new(group, Limits::default()).unwrap()));
+        }
+    }
+
+    // Restart from the follower images with the same catalog and slab owner.
+    pub(crate) fn promote_cells(&mut self) {
+        let stores = self
+            .router
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(i, shard)| {
+                drop(shard.follower.lock().take().unwrap());
+                let path = self._dir.path().join(format!("peer-{i}.img"));
+                Arc::new(Store::new(Group::open(&[path]).unwrap(), Limits::default()).unwrap())
+            })
+            .collect();
+        self.router = InstrumentedSqsRouter::new(stores);
+    }
+
     pub(crate) fn open_engine(&self, with_barrier: bool) -> Arc<SqsEngine> {
         let table_port: Arc<dyn TablePort> = if with_barrier {
             self.barrier_table.clone()
@@ -400,7 +456,7 @@ impl Harness {
             .iter()
             .map(|shard| {
                 let snap = shard.store.snapshot().unwrap();
-                snap.scan_prefix(b"SQS1\0", None, 128)
+                snap.scan_prefix(contracts::storage::SQS_CELL_PREFIX, None, 128)
                     .unwrap()
                     .entries
                     .len()

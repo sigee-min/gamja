@@ -80,7 +80,12 @@ struct GatedDurability {
 
 impl KvDurabilityPort for GatedDurability {
     fn commit_conditional_kv_ops(&self, _scope_id: u64, encoded: &[u8]) -> Result<KvCommitStatus> {
-        if !self.fired.swap(true, Ordering::AcqRel) {
+        let decoded = decode_tkv1_ops(encoded, &Tkv1Limits::default(), |_| true)?;
+        if decoded
+            .iter()
+            .any(|op| matches!(op, KvBatchOp::Put(k, _) if k.starts_with(b"SQS1\0m\0")))
+            && !self.fired.swap(true, Ordering::AcqRel)
+        {
             match &self.mode {
                 GateMode::Pause { arrived, release } => {
                     arrived.wait();
@@ -91,7 +96,6 @@ impl KvDurabilityPort for GatedDurability {
                 }
             }
         }
-        let decoded = decode_tkv1_ops(encoded, &Tkv1Limits::default(), |_| true)?;
         let mut guards = Vec::new();
         let mut ops = Vec::new();
         for op in &decoded {

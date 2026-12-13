@@ -67,8 +67,29 @@ impl QueueRuntime {
         clock: Arc<dyn Clock>,
         max_resident_per_cell: usize,
     ) -> SqsResult<Self> {
+        let live = durable.open_generation(queue_hash(&queue.storage_key))?;
+        Self::recover(
+            queue,
+            durable,
+            live,
+            wheel,
+            wheel_wake,
+            clock,
+            max_resident_per_cell,
+        )
+    }
+
+    pub(crate) fn recover(
+        queue: &QueueRecord,
+        durable: CellDurableStore,
+        live: super::store::LiveGeneration,
+        wheel: Arc<Mutex<TimingWheel>>,
+        wheel_wake: Arc<Notify>,
+        clock: Arc<dyn Clock>,
+        max_resident_per_cell: usize,
+    ) -> SqsResult<Self> {
         let cap = max_resident_per_cell.max(1);
-        let qhash = queue_hash(&queue.storage_key);
+        let qhash = live.qhash;
         let now = clock.now_ms();
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
 
@@ -240,6 +261,7 @@ impl QueueRuntime {
             logical_queue_hash: queue_hash(&queue.pk),
             generation: queue.generation,
             qhash,
+            live,
             durable,
             cells,
             wheel,

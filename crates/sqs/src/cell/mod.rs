@@ -142,6 +142,7 @@ pub struct QueueRuntime {
     pub pk: String,
     // Public IDs use the logical queue key. Only storage keys include the random generation.
     logical_queue_hash: [u8; 8],
+    live: store::LiveGeneration,
     pub qhash: [u8; 8],
     pub(crate) durable: CellDurableStore,
     pub(crate) cells: Vec<Mutex<CellShard>>,
@@ -401,7 +402,7 @@ impl QueueRuntime {
                     },
                 });
                 let committed = self.durable.put_message_with_dedup_ref(
-                    &self.qhash,
+                    &self.live,
                     &stored,
                     dkey,
                     &dedup_rec,
@@ -421,7 +422,7 @@ impl QueueRuntime {
                     continue;
                 }
             } else {
-                self.durable.put_message_ref(&self.qhash, &stored)?;
+                self.durable.put_message_ref(&self.live, &stored)?;
             }
 
             let _ = slab_guard.disarm_after_kv_commit();
@@ -542,10 +543,11 @@ impl QueueRuntime {
         if *fenced {
             return Err(SqsError::non_existent_queue());
         }
-        self.purge_inner()
+        self.clear_resident();
+        self.durable.purge_queue_records(&self.qhash)
     }
 
-    pub(super) fn purge_inner(&self) -> SqsResult<()> {
+    pub(super) fn clear_resident(&self) {
         let mut timers = Vec::new();
         for cell_lock in &self.cells {
             let mut shard = cell_lock.lock();
@@ -576,7 +578,5 @@ impl QueueRuntime {
         self.inflight_count.store(0, Ordering::Relaxed);
         self.delayed_count.store(0, Ordering::Relaxed);
         self.reset_move_claims();
-        self.durable.purge_queue_records(&self.qhash)?;
-        Ok(())
     }
 }

@@ -120,6 +120,8 @@ impl Publications {
                 .rsplit_once('/')
                 .and_then(|(_, n)| n.parse().ok())
                 .ok_or_else(|| storage("invalid queue incarnation"))?;
+            // Pass the committed incarnation to SQS. Its cell revokes send
+            // admission before cleanup even when this agent has no resident.
             engine
                 .finish_queue_delete(
                     &pk,

@@ -1,6 +1,9 @@
 //! Durable KV + `SlabPort` persistence adapter over `volume::Store::commit_kv_ops` and
 //! `volume::Snapshot::get_with` for sharded SQS queue cells.
 
+mod generation;
+pub use generation::LiveGeneration;
+
 use super::codec::{
     CellKvRecord, CellKvRecordRef, PayloadStorage, StoredDedupRecord, StoredDedupRecordRef,
     StoredMessageRecord, StoredMessageRecordRef, decode_cell_record, encode_cell_record_ref,
@@ -13,12 +16,14 @@ use contracts::{
         TracedExtentRoot,
     },
     sqs::{SqsError, SqsResult},
-    storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
+    storage::{
+        KvBatchOp, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort,
+        SQS_CELL_PREFIX as SQS_KEY_PREFIX, encode_tkv1_ops,
+    },
 };
 use std::{sync::Arc, time::Duration};
 use volume::{KvGuard, KvOp, Snapshot, Store, tree::MAX_SCAN};
 
-const SQS_KEY_PREFIX: &[u8] = b"SQS1\0";
 const SQS_MSG_GLOBAL_PREFIX: &[u8] = b"SQS1\0m\0";
 const KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -217,21 +222,22 @@ impl CellDurableStore {
     }
 
     /// Persist a non-deduplicated SQS message record (Standard queue send or message metadata update).
-    pub fn put_message(&self, qhash: &[u8; 8], msg: &StoredMessageRecord) -> SqsResult<()> {
-        self.put_message_ref(qhash, &StoredMessageRecordRef::from(msg))
+    pub fn put_message(&self, live: &LiveGeneration, msg: &StoredMessageRecord) -> SqsResult<()> {
+        self.put_message_ref(live, &StoredMessageRecordRef::from(msg))
     }
 
     /// Zero-clone persistence of a borrowed SQS message record.
     pub fn put_message_ref(
         &self,
-        qhash: &[u8; 8],
+        live: &LiveGeneration,
         msg: &StoredMessageRecordRef<'_>,
     ) -> SqsResult<()> {
+        let qhash = &live.qhash;
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
-        let scope_id = u64::from_be_bytes(*qhash);
-        self.commit_durable_kv_ops(scope_id, &[KvOp::Put(&mkey, &mval)])
+        self.commit_send(live, &[], &[KvOp::Put(&mkey, &mval)])?;
+        Ok(())
     }
 
     /// Atomically commit `msg`, its FIFO deduplication record `drec` under `dkey`, and the
@@ -248,7 +254,7 @@ impl CellDurableStore {
     /// (leaving durable state completely unmodified).
     pub fn put_message_with_dedup(
         &self,
-        qhash: &[u8; 8],
+        live: &LiveGeneration,
         msg: &StoredMessageRecord,
         dkey: &[u8],
         drec: &StoredDedupRecord,
@@ -256,7 +262,7 @@ impl CellDurableStore {
         head: &GroupHeadCas<'_>,
     ) -> SqsResult<bool> {
         self.put_message_with_dedup_ref(
-            qhash,
+            live,
             &StoredMessageRecordRef::from(msg),
             dkey,
             &StoredDedupRecordRef::from(drec),
@@ -269,24 +275,24 @@ impl CellDurableStore {
     /// group head CAS.
     pub fn put_message_with_dedup_ref(
         &self,
-        qhash: &[u8; 8],
+        live: &LiveGeneration,
         msg: &StoredMessageRecordRef<'_>,
         dkey: &[u8],
         drec: &StoredDedupRecordRef<'_>,
         expected_dedup_raw: Option<&[u8]>,
         head: Option<&GroupHeadCas<'_>>,
     ) -> SqsResult<bool> {
+        let qhash = &live.qhash;
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
         let dval = encode_cell_record_ref(&CellKvRecordRef::Dedup(drec))
             .map_err(SqsError::from_model_error)?;
-        let scope_id = u64::from_be_bytes(*qhash);
         if let Some(head) = head {
             let hval = encode_cell_record_ref(&CellKvRecordRef::GroupHead(&head.next))
                 .map_err(SqsError::from_model_error)?;
-            self.commit_guarded_kv_ops(
-                scope_id,
+            self.commit_send(
+                live,
                 &[
                     (&mkey, None),
                     (dkey, expected_dedup_raw),
@@ -299,25 +305,27 @@ impl CellDurableStore {
                 ],
             )
         } else {
-            self.commit_guarded_kv_ops(
-                scope_id,
+            self.commit_send(
+                live,
                 &[(&mkey, None), (dkey, expected_dedup_raw)],
                 &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
             )
         }
     }
 
-    /// Atomically commit `ops` only while every `(key, expected)` guard still holds (`None`
-    /// means absent). Returns `false`, with nothing written, when a concurrent writer won.
+    /// Every conditional batch has at least one guard. Iterate the leading
+    /// predicate and any additional checks identically for both writers.
     fn commit_guarded_kv_ops(
         &self,
         scope_id: u64,
-        guards: &[(&[u8], Option<&[u8]>)],
+        first: (&[u8], Option<&[u8]>),
+        rest: &[(&[u8], Option<&[u8]>)],
         ops: &[KvOp<'_>],
     ) -> SqsResult<bool> {
-        let mut batch = Vec::with_capacity(guards.len() + ops.len());
-        let mut size_hint = 32 * (guards.len() + ops.len());
-        for &(key, expected) in guards {
+        let guards = std::iter::once(first).chain(rest.iter().copied());
+        let mut batch = Vec::with_capacity(1 + rest.len() + ops.len());
+        let mut size_hint = 32 * (1 + rest.len() + ops.len());
+        for (key, expected) in guards.clone() {
             size_hint += key.len() + expected.map_or(0, <[u8]>::len);
             batch.push(match expected {
                 Some(raw) => KvBatchOp::AssertEq(key, raw),
@@ -350,8 +358,7 @@ impl CellDurableStore {
             KvCommitStatus::ConditionFailed => false,
             KvCommitStatus::Unbridged => {
                 let kv_guards: Vec<KvGuard<'_>> = guards
-                    .iter()
-                    .map(|&(key, expected)| match expected {
+                    .map(|(key, expected)| match expected {
                         Some(raw) => KvGuard::Equal(key, raw),
                         None => KvGuard::Absent(key),
                     })
@@ -389,7 +396,8 @@ impl CellDurableStore {
         .map_err(SqsError::from_model_error)?;
         self.commit_guarded_kv_ops(
             u64::from_be_bytes(*qhash),
-            &[(&mkey, Some(expected_raw))],
+            (&mkey, Some(expected_raw)),
+            &[],
             &[KvOp::Put(&mkey, &mval)],
         )
     }
@@ -406,7 +414,8 @@ impl CellDurableStore {
         let mkey = msg_key(qhash, cell, seq);
         self.commit_guarded_kv_ops(
             u64::from_be_bytes(*qhash),
-            &[(&mkey, Some(expected_raw))],
+            (&mkey, Some(expected_raw)),
+            &[],
             &[KvOp::Delete(&mkey)],
         )
     }
@@ -695,6 +704,7 @@ mod tests {
         //    of slab-backed SQS extents and ignore inline messages.
         let (spilled_storage, spilled_guard) = cell_store.store_payload_staged(&big_body).unwrap();
         let qhash = queue_hash("default/orders");
+        let live = cell_store.open_generation(qhash).unwrap();
         let msg = StoredMessageRecord {
             seq: 1,
             cell: 0,
@@ -717,7 +727,7 @@ mod tests {
             message_system_attributes: BTreeMap::new(),
             payload: spilled_storage,
         };
-        cell_store.put_message(&qhash, &msg).unwrap();
+        cell_store.put_message(&live, &msg).unwrap();
         spilled_guard.disarm_after_kv_commit();
 
         let (inline_storage, inline_guard) = cell_store.store_payload_staged("small").unwrap();
@@ -727,7 +737,7 @@ mod tests {
             payload: inline_storage,
             ..msg
         };
-        cell_store.put_message(&qhash, &inline_msg).unwrap();
+        cell_store.put_message(&live, &inline_msg).unwrap();
         inline_guard.disarm_after_kv_commit();
 
         let visitor = SqsExtentRootVisitor::for_store(Arc::clone(&store));
@@ -754,6 +764,7 @@ mod tests {
         let cell_store =
             CellDurableStore::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
         let qhash = queue_hash("root/boundary.fifo");
+        let live = cell_store.open_generation(qhash).unwrap();
         let dkey = dedup_key(&qhash, "", "dup-boundary");
 
         let mk_msg = |seq: u64, id: &str| StoredMessageRecord {
@@ -803,7 +814,7 @@ mod tests {
         assert!(
             cell_store
                 .put_message_with_dedup(
-                    &qhash,
+                    &live,
                     &mk_msg(1, "m-1"),
                     &dkey,
                     &mk_dedup(2_000, "m-1", 1),
@@ -816,7 +827,7 @@ mod tests {
         assert!(
             !cell_store
                 .put_message_with_dedup(
-                    &qhash,
+                    &live,
                     &mk_msg(2, "m-2"),
                     &dkey,
                     &mk_dedup(3_000, "m-2", 2),
@@ -832,7 +843,7 @@ mod tests {
         assert!(
             !cell_store
                 .put_message_with_dedup(
-                    &qhash,
+                    &live,
                     &mk_msg(1, "m-collide"),
                     &other_dkey,
                     &mk_dedup(3_000, "m-collide", 1),
@@ -870,14 +881,7 @@ mod tests {
                 let hk = crate::cell::fifo_order::group_head_key(&qhash, &id);
                 b.wait();
                 let committed = cs
-                    .put_message_with_dedup(
-                        &qhash,
-                        &msg,
-                        &dk,
-                        &rec,
-                        Some(&raw),
-                        &head_cas(&hk, seq),
-                    )
+                    .put_message_with_dedup(&live, &msg, &dk, &rec, Some(&raw), &head_cas(&hk, seq))
                     .unwrap();
                 (seq, id, committed)
             }));
