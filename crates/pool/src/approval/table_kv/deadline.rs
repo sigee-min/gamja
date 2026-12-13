@@ -79,7 +79,13 @@ pub(in crate::approval) fn decide_batch(
         }
         let decoder = tkv1_decoder(store, record.frames[0])?;
         let _reservation = ApplyReservation::new(store, decoder.operation_count())?;
-        let (guards, ops, _) = decode_edits(decoder, 0)?;
+        // Ordinary approved entries in the prefix can include acquisition receipts.
+        let allowed = if mutation.len() == GUARDED_BYTES {
+            is_allowed_tkv1_kv_key
+        } else {
+            acquisition::projection_key
+        };
+        let Edits { guards, ops, .. } = decode_edits(decoder, 0, allowed)?;
         let applied = if mutation.len() == GUARDED_BYTES {
             let (scope, deadline) = binding(mutation)?;
             let mut receipt = DeadlineReceipt::new(scope, deadline, &guards, &ops);
@@ -145,7 +151,12 @@ pub(in crate::approval) fn commit_before(
     let store = &runtime.bound.pool.store;
     let decoder = tkv1_decoder(store, &payload)?;
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    let (guards, ops, physical) = decode_edits(decoder, 0)?;
+    let Edits {
+        guards,
+        ops,
+        needs_cow: physical,
+        ..
+    } = decode_edits(decoder, 0, is_allowed_tkv1_kv_key)?;
     if physical || ops.is_empty() {
         return Err(Error::InvalidArgument(
             "commit deadline requires pure KV edits".into(),
@@ -192,7 +203,12 @@ pub(super) fn project(
 ) -> Result<Option<u64>> {
     let (scope, deadline) = binding(mutation)?;
     let _extra = store.reserve_memory(size_of::<KvOp<'_>>())?;
-    let (guards, mut ops, physical) = decode_edits(decoder, 2)?;
+    let Edits {
+        guards,
+        mut ops,
+        needs_cow: physical,
+        ..
+    } = decode_edits(decoder, 2, is_allowed_tkv1_kv_key)?;
     if physical || ops.is_empty() {
         return Err(Error::corruption("invalid guarded edits"));
     }

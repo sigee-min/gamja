@@ -81,6 +81,7 @@ fn meta_wal_frame_satisfies_codec_contract() {
             WalOp::RetireSlab(SlabId(7)),
             WalOp::ReleaseIdempotent([0xAB; 32], ptr),
             WalOp::ReleaseToken([0xCD; 32]),
+            WalOp::Acquisition([0xEF; 32], ptr),
             WalOp::PendingDeleteSlab((*loc).clone()),
             WalOp::CompleteDeleteSlab(SlabId(7)),
             WalOp::ReserveSlab((*loc).clone()),
@@ -551,5 +552,99 @@ fn allocation_fence_retains_each_namespace_after_out_of_order_completed_deletes(
     assert!(wal.unresolved_reservations().is_empty());
     assert!(pending.lock().is_empty());
     assert_eq!(cas.total_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn acquisition_marker_and_pin_replay_from_checkpoint_and_one_tail_release() -> Result<()> {
+    use crate::slab::BlockTransport;
+    use contracts::replication::ReplicaId;
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("acquisition.img");
+    let ptr = ExtentPtr {
+        content_id: ContentId::from_bytes(b"data"),
+        slab_id: SlabId(17),
+        byte_offset: 0,
+        stored_len: 4,
+        raw_len: 4,
+        codec: Codec::Raw,
+        delta_base: None,
+    };
+    let token = [91; 32];
+    for pass in 0..3 {
+        let transport = BlockTransport::new();
+        let ring = transport.open_or_format_disk(ReplicaId([1; 16]), &img, 32 << 20, "disk-0")?;
+        let directory = StripeDir::new();
+        let cas = CasIndex::new();
+        let pending = Mutex::new(HashMap::new());
+        let wal = MetaWal::open_and_replay_ring(ring, None, &directory, &cas, &pending)?;
+        if pass == 0 {
+            wal.apply_pins(&cas, &[ptr], true)?;
+            wal.pin_frame(&cas, &[ptr], true, Some((token, ptr)))?;
+            wal.force_checkpoint(&directory, &cas, &pending, None)?;
+        }
+        assert_eq!(cas.acquisitions.lock().get(&token), Some(&ptr));
+        let used = wal.used_bytes();
+        for _ in 0..100 {
+            wal.pin_frame(&cas, &[ptr], true, Some((token, ptr)))?;
+        }
+        assert_eq!(wal.used_bytes(), used);
+        assert_eq!(
+            cas.refcount_of(ptr.content_id),
+            Some(if pass == 2 { 1 } else { 2 })
+        );
+        if pass != 0 {
+            wal.apply_idempotent_releases(&cas, &[(token, ptr)])?;
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn follower_imports_one_delta_base_edge_in_the_acquisition_frame() -> Result<()> {
+    use crate::slab::BlockTransport;
+    use contracts::replication::ReplicaId;
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("delta.img");
+    let base = ExtentPtr {
+        content_id: ContentId::from_bytes(b"base"),
+        slab_id: SlabId(17),
+        byte_offset: 0,
+        stored_len: 1024,
+        raw_len: 1024,
+        codec: Codec::Raw,
+        delta_base: None,
+    };
+    let ptr = ExtentPtr {
+        content_id: ContentId::from_bytes(b"delta"),
+        slab_id: SlabId(18),
+        stored_len: 64,
+        codec: Codec::Delta,
+        delta_base: base.as_base(),
+        ..base
+    };
+    let token = [17; 32];
+    for reopened in [false, true] {
+        let transport = BlockTransport::new();
+        let ring = transport.open_or_format_disk(ReplicaId([1; 16]), &img, 32 << 20, "disk-0")?;
+        let cas = CasIndex::new();
+        let wal = MetaWal::open_and_replay_ring(
+            ring,
+            None,
+            &StripeDir::new(),
+            &cas,
+            &Mutex::new(HashMap::new()),
+        )?;
+        wal.pin_frame(&cas, &[ptr], true, Some((token, ptr)))?;
+        assert_eq!(cas.refcount_of(base.content_id), Some(1));
+        assert_eq!(cas.refcount_of(ptr.content_id), Some(1));
+        if reopened {
+            wal.apply_idempotent_releases(&cas, &[(token, ptr)])?;
+            assert_eq!(cas.live_bytes(), 0);
+            assert_eq!(cas.refcount_of(base.content_id), None);
+            assert_eq!(cas.refcount_of(ptr.content_id), None);
+        }
+    }
     Ok(())
 }

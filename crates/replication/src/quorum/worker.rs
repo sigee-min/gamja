@@ -76,7 +76,21 @@ fn handle_peer_replicate(
         }
         return;
     }
-    let outcome = match client.replicate_batch(batch) {
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    // The merged request's last order belongs to the last vote round.
+    let context = votes_list.last().map(|v| v.context).unwrap_or_default();
+    let reply = {
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _rpc = crate::trace::start_for(
+            crate::trace::Stage::ReplicateRpc,
+            crate::trace::Context {
+                peer: track.replica.0,
+                ..context
+            },
+        );
+        client.replicate_batch(batch)
+    };
+    let outcome = match reply {
         Ok(ReplicateReply::Accepted { durable_order, .. }) => {
             track.record_durable(durable_order);
             ShipResult::Shipped
@@ -94,6 +108,8 @@ fn handle_peer_replicate(
             if term > batch.term {
                 ShipResult::StaleTerm(term)
             } else {
+                #[cfg(any(test, feature = "test-diagnostics"))]
+                let _round = context.enter();
                 ship_log(
                     shared,
                     track,
@@ -169,7 +185,19 @@ fn ship_log(
             // its predecessor cursor so the peer's log matching stays exact.
             let mut held = held.with_authority(shared.identity.term, shared.identity.replica);
             held.leader_commit = shared.progress.committed_order.load(Ordering::Acquire);
-            match client.replicate_batch(&held) {
+            let reply = {
+                #[cfg(any(test, feature = "test-diagnostics"))]
+                let _rpc = crate::trace::start_for(
+                    crate::trace::Stage::ReplicateRpc,
+                    crate::trace::Context {
+                        peer: track.replica.0,
+                        order: held.last_order(),
+                        ..crate::trace::current()
+                    },
+                );
+                client.replicate_batch(&held)
+            };
+            match reply {
                 Ok(ReplicateReply::Accepted { durable_order, .. }) => {
                     track.record_durable(durable_order);
                     cursor = durable_order;
@@ -213,7 +241,18 @@ fn handle_peer_read_fence(
         votes.record_failure();
         return;
     }
-    match client.read_fence(request) {
+    let reply = {
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _rpc = crate::trace::start_for(
+            crate::trace::Stage::ReadFenceRpc,
+            crate::trace::Context {
+                peer: track.replica.0,
+                ..votes.context
+            },
+        );
+        client.read_fence(request)
+    };
+    match reply {
         Ok(ReadFenceReply::Confirmed { durable_order, .. }) => {
             track.reachable.store(true, Ordering::Release);
             track

@@ -1,5 +1,6 @@
 use super::{
-    COMMAND_CODEC, COMMAND_MUTATION_TAG, ControllerStore, apply::apply_locked, save_raft_meta,
+    COMMAND_MUTATION_TAG, ControllerStore, apply::apply_locked, hook_progress::LoggedCommand,
+    save_raft_meta,
 };
 use crate::store::commands::{ApplyOutcome, ControllerCommand};
 use bytes::Bytes;
@@ -57,7 +58,7 @@ impl ControllerStore {
         let order = prev_order.checked_add(1).ok_or(Error::ResourceExhausted(
             "controller log order overflow".into(),
         ))?;
-        let payload = Bytes::from(COMMAND_CODEC.encode(command)?);
+        let payload = Bytes::from(LoggedCommand::CODEC.encode(&command.logged())?);
         let payload_hash = ChunkId::from_bytes(&payload);
         let batch = ReplicatedBatch {
             group: self.group_id,

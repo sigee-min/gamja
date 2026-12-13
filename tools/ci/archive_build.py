@@ -4,6 +4,7 @@ import affected
 import argparse
 import json
 import tiers
+import targets
 import os
 import pathlib
 import shutil
@@ -105,7 +106,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     hotpath = scope["metrics_hotpath"]
     staged = staged_binaries(scope)
     spawned = tuple(sorted({
-        binary for pkg in packages for binary in affected.SPAWN_BINARIES.get(pkg, ())
+        binary for pkg in packages if scope["full"] for binary in affected.SPAWN_BINARIES.get(pkg, ())
     }))
     if not hotpath:
         build_only.add(METRICS_UNIT)
@@ -120,81 +121,91 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     work = workspace / "target" / "ci-archive"
     work.mkdir(parents=True, exist_ok=True)
     binaries_json = work / "binaries.json"
-    specs = [shard_archive_spec(units, metrics_hotpath=hotpath, staged=bool(staged)) for units in plan["assignments"]]
-    print(f"archive selection={json.dumps(specs)}", flush=True)
+    specs = [shard_archive_spec(units, metrics_hotpath=hotpath, staged=bool(staged))
+             for units in plan["assignments"]]
     archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
     failed: list[str] = []
     proof: list[str] = []
-    # The list and every archive share exactly the same package selection,
-    # Cargo profile and build options; filters change only archival membership.
-    pkg_flags = ["--workspace"] if scope["full"] else [
-        flag for pkg in sorted(build_packages) for flag in ("-p", pkg)
-    ]
-    graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *pkg_flags, "--config-file", str(tiers.CONFIG)]
+    sizes: dict[str, int] = {}
+    shard_bytes = [0] * TEST_JOBS
+    filters = [[] for _ in archives]
 
-    def archive_shard(job: int) -> int:
-        spec, archive = specs[job - 1], archives[job - 1]
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        if build_packages:
-            tool_cfg = work / f"archive-include-{job}.toml"
-            tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
-            rc = runner.phase(
-                f"archive test ({job})",
-                ["cargo", "nextest", "archive", *graph,
-                 "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
-                 "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
-                env=env,
-                cwd=str(workspace),
-                forbid_compile=True,
-            )
-            if rc != 0:
-                return rc
+    for job in active_jobs:
+        archives[job - 1].parent.mkdir(parents=True, exist_ok=True)
         overlay = workspace / shard_stage_dir(job)
         (overlay / PLAN_FILE).write_text(json.dumps({"job": job, **plan}, indent=2) + "\n", encoding="utf-8")
-        runtime = set(spec["runtime_files"])
+        runtime = set(specs[job - 1]["runtime_files"])
         if scope["smoke"] and DEPLOY_UNIT in plan["assignments"][job - 1]:
             runtime.update(UI_DIST_DIRS)
         for rel in sorted(runtime):
             shutil.copytree(workspace / rel, overlay / rel)
-        return 0
 
-    if active_jobs and build_packages:
+    # Each disjoint Cargo group is compiled once. Finish its parallel archive
+    # passes before the next group can change Cargo's feature resolution.
+    for index, (members, pkg_flags) in enumerate(targets.cargo_groups(scope)):
+        graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *pkg_flags, "--config-file", str(tiers.CONFIG)]
+        assignments = [targets.shard_units(scope, units, members) for units in plan["assignments"]]
+        jobs = [j for j in active_jobs if assignments[j - 1]]
+        paths = [targets.archive_path(path, index) for path in archives]
+
+        def archive_shard(job: int) -> int:
+            spec = shard_archive_spec(assignments[job - 1], metrics_hotpath=hotpath, staged=bool(staged))
+            filters[job - 1].append(spec["filterset"])
+            tool_cfg = work / f"archive-include-{job}.toml"
+            tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
+            return runner.phase(
+                f"archive test ({job})",
+                ["cargo", "nextest", "archive", *graph,
+                 "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
+                 "--archive-file", str(paths[job - 1]), *ARCHIVE_ZSTD_ARGS],
+                env=env, cwd=str(workspace), forbid_compile=True,
+            )
+
         if runner.phase(
             "build tests",
             ["cargo", "nextest", "list", *graph, "--list-type", "binaries-only", "--message-format", "json"],
-            env=env,
-            cwd=str(workspace),
-            stdout_path=str(binaries_json),
+            env=env, cwd=str(workspace), stdout_path=str(binaries_json),
         ) != 0:
             failed.append("build tests")
-        elif staged or spawned:
+            break
+        if staged or spawned:
             missing = stage_binaries(workspace, binaries_json, staged, spawned)
             if missing:
-                print(f"Missing staged binaries from CI test graph: {', '.join(missing)}", file=sys.stderr)
                 failed.append("missing staged binaries: " + ", ".join(missing))
-    if active_jobs and not failed:
-        results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in active_jobs])
+                print(failed[-1], file=sys.stderr)
+                break
+        built = built_binaries(binaries_json)
+        expected = targets.binary_ids({p: scope["targets"][p] for p in members})
+        actual = set(built) - set(scope["build_only"])
+        if actual != expected:
+            proof.append(f"unplanned or missing build targets: {sorted(actual ^ expected)}")
+            break
+        results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in jobs])
         failed.extend(sorted(name for name, rc in results.items() if rc != 0))
-    if active_jobs and build_packages and not failed:
+        if failed:
+            break
         try:
-            proof = archive_partition_errors(
-                plan, built_binaries(binaries_json),
-                [archived_binaries(a) if j in active_jobs else set() for j, a in enumerate(archives, 1)],
+            proof.extend(archive_partition_errors(
+                {"assignments": assignments}, built,
+                [archived_binaries(a) if j in jobs else set() for j, a in enumerate(paths, 1)],
                 build_only=build_only, metrics_hotpath=hotpath,
-            )
+            ))
+            for j in jobs:
+                shard_bytes[j - 1] += paths[j - 1].stat().st_size
+            sizes.update(content_key_sizes(json.loads(binaries_json.read_text()), workspace / "target", path_bytes))
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
-            proof = [f"cannot read the built or archived binary lists: {exc}"]
+            proof.append(f"cannot verify archive inventory: {exc}")
+        if proof:
+            break
+    if proof:
         for err in proof:
             print(f"ARCHIVE PARTITION PROOF FAILED: {err}", file=sys.stderr)
-        if proof:
-            failed.append("archive partition proof")
+        failed.append("archive partition proof")
     cpu, iowait = cpu_delta(cpu0, read_proc_stat())
-    shard_bytes = [a.stat().st_size if a.is_file() else 0 for a in archives]
     # What each shard's bytes are made of, for `measure` to refresh the `archive_mib` manifest.
     content: list[dict[str, int]] = []
     if active_jobs and build_packages and not failed:
         try:
-            sizes = content_key_sizes(json.loads(binaries_json.read_text(encoding="utf-8")), workspace / "target", path_bytes)
             content = [
                 shard_content_bytes(units, b, sizes, metrics_hotpath=hotpath, staged=bool(staged))
                 for units, b in zip(plan["assignments"], shard_bytes)
@@ -215,7 +226,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         "shard_archive_bytes": shard_bytes,
         "shard_assignments": plan["assignments"],
         "shard_content_bytes": content,
-        "shard_filtersets": [spec["filterset"] for spec in specs],
+        "shard_filtersets": [" | ".join(parts) for parts in filters],
         "archive_partition_errors": proof,
         "phases": runner.phases,
         "failed": failed,

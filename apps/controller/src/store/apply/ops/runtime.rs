@@ -49,19 +49,6 @@ pub(super) fn apply_record_outbox_event(
     ))
 }
 
-pub(super) fn apply_set_outbox_dispatch_cursor(meta: &mut RaftMeta, seq: u64) -> ApplyResult {
-    if seq > meta.outbox_dispatch_cursor {
-        meta.outbox_dispatch_cursor = seq;
-    }
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        SnapshotDelta::default(),
-    ))
-}
-
 pub(super) fn apply_set_scrub_iops(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,

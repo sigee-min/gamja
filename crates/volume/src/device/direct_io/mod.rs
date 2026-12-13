@@ -78,26 +78,52 @@ pub(crate) fn open_device_file(path: &Path, flags: DirectOpenFlags) -> Result<Fi
 }
 
 #[cfg(test)]
-type CancelSelector = fn(&[DirectOp<'_>]) -> Option<usize>;
+#[derive(Clone, Copy)]
+pub(crate) struct BatchFailure {
+    pub select: fn(&[DirectOp<'_>]) -> Option<usize>,
+    pub completion: rustix::io::Errno,
+    pub wait_error: Option<rustix::io::Errno>,
+}
 
 #[cfg(test)]
 thread_local! {
-    // Cancel a selected SQE and its linked suffix after executing the prefix.
-    pub(crate) static CANCEL_AT: std::cell::Cell<Option<CancelSelector>> =
+    // Fail a selected SQE and cancel its linked suffix after executing the prefix.
+    pub(crate) static FAIL_AT: std::cell::Cell<Option<BatchFailure>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[forbid(unsafe_code)]
 pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     #[cfg(test)]
-    if let Some(index) = CANCEL_AT.get().and_then(|select| select(ops)) {
+    if let Some(BatchFailure {
+        select,
+        completion,
+        wait_error,
+    }) = FAIL_AT.get()
+        && let Some(index) = select(ops)
+    {
         let prefix = platform::submit_batch(&mut ops[..index])?;
         let mut codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
         for (idx, code) in codes[..index].iter_mut().enumerate() {
             *code = prefix.result(idx)? as i32;
         }
+        codes[index] = -completion.raw_os_error();
+        if let Some(error) = wait_error {
+            return tests::ring_wait_tests::cancel_after_wait_error(
+                &codes[..ops.len()],
+                index,
+                error,
+            );
+        }
         return Ok(BatchResults::new(codes, ops.len()));
     }
+    // Linux submits linked fsync and durable-write SQEs directly. The
+    // portable backend already passes through sync_file for each one.
+    #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
+    let _sync = ops
+        .iter()
+        .any(|op| matches!(op, DirectOp::Fsync { .. } | DirectOp::DurableWrite { .. }))
+        .then(|| crate::durability::start(crate::durability::Stage::SyncBatch));
     platform::submit_batch(ops)
 }
 
@@ -134,6 +160,8 @@ pub(crate) fn sync_file(file: &IoFile, datasync: bool) -> io::Result<()> {
     if fast_sync_enabled() {
         return Ok(());
     }
+    #[cfg(feature = "test-diagnostics")]
+    let _sync = crate::durability::start(crate::durability::Stage::DeviceSync);
     platform::sync_file(file, datasync)
 }
 
