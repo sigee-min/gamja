@@ -6,7 +6,12 @@ use contracts::table::{
 use gamja_agent::AgentNode;
 use kvstore::{KvEngine, SessionState, engine::schema, resp::RespValue};
 use model::{Result, time::SystemClock};
-use std::sync::{Arc, Barrier};
+use std::{
+    env,
+    path::Path,
+    process::Command,
+    sync::{Arc, Barrier},
+};
 use table::{keys, workers::TtlReaper};
 
 fn session() -> SessionState {
@@ -90,7 +95,43 @@ fn check_rows(node: &AgentNode, id: TableId, expected: &[TableKey]) -> Result<()
 
 #[test]
 fn expiry_and_recreation_survive_promotion() -> Result<()> {
-    let mut pair = K4ReplicatedAgentPair::start("kv-generation", 61)?;
+    const ROOT: &str = "GAMJA_KV_GENERATION_ROOT";
+    const PHASE: &str = "GAMJA_KV_GENERATION_PHASE";
+    if let Some(root) = env::var_os(ROOT) {
+        let root = Path::new(&root);
+        let phase = env::var(PHASE).unwrap();
+        run_phase(root, &phase)?;
+        // Libtest also returns success if the exact filter matches zero tests.
+        std::fs::create_dir(root.join(phase))?;
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    for phase in ["write", "promote", "recover"] {
+        let status = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "kvstore_generation::expiry_and_recreation_survive_promotion",
+                "--nocapture",
+            ])
+            .env(ROOT, dir.path())
+            .env(PHASE, phase)
+            .env("TMPDIR", dir.path())
+            .status()?;
+        assert!(status.success(), "{phase} failed with {status}");
+        assert!(dir.path().join(phase).is_dir(), "{phase} did not complete");
+    }
+    Ok(())
+}
+
+fn run_phase(root: &Path, phase: &str) -> Result<()> {
+    let term = match phase {
+        "write" => 1,
+        "promote" => 2,
+        "recover" => 3,
+        _ => panic!("unknown phase {phase}"),
+    };
+    let pair = K4ReplicatedAgentPair::start_in(root, "kv-generation", 61, term, term > 1)?;
     let id = pair
         .primary()
         .table_router()
@@ -100,7 +141,7 @@ fn expiry_and_recreation_survive_promotion() -> Result<()> {
         })?
         .tables[0]
         .table_id;
-    {
+    if phase == "write" {
         let kv = engine(pair.primary(), id);
         assert_eq!(
             command(&kv, &["HSET", "key", "old", "secret"]),
@@ -111,9 +152,7 @@ fn expiry_and_recreation_survive_promotion() -> Result<()> {
             RespValue::integer(1)
         );
         check_replicas(&pair, id, 1, false)?;
-    }
-    pair.restart(true)?;
-    {
+    } else if phase == "promote" {
         let node = pair.primary();
         let kv = engine(node, id);
         check_generation(node, id, 1, false)?;
@@ -163,16 +202,14 @@ fn expiry_and_recreation_survive_promotion() -> Result<()> {
         assert_eq!(command(&kv, &["HGET", "key", "old"]), RespValue::Null);
         assert_eq!(command(&kv, &["HGET", "key", "new"]), RespValue::bulk("ok"));
         assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1));
-    }
-    check_replicas(&pair, id, 2, true)?;
-    pair.restart(false)?;
-    {
+        check_replicas(&pair, id, 2, true)?;
+    } else {
         let kv = engine(pair.primary(), id);
         check_replicas(&pair, id, 2, true)?;
         assert_eq!(command(&kv, &["RPUSH", "key", "x"]), RespValue::integer(1));
         check_replicas(&pair, id, 3, false)?;
         assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1));
+        check_replicas(&pair, id, 3, true)?;
     }
-    check_replicas(&pair, id, 3, true)?;
     pair.shutdown()
 }

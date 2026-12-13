@@ -237,7 +237,7 @@ pub(crate) const DEFAULT_TEST_SHARD_COUNT: usize = 4;
 
 /// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
 pub struct K4ReplicatedAgentPair {
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
     primary_cfg: AgentConfig,
     follower_cfg: AgentConfig,
     pub(crate) primary: Option<AgentNode>,
@@ -247,12 +247,26 @@ pub struct K4ReplicatedAgentPair {
 impl K4ReplicatedAgentPair {
     pub fn start(tag: &str, group_id: u8) -> Result<Self> {
         let dir = tempfile::tempdir()?;
+        let mut pair = Self::start_in(dir.path(), tag, group_id, 1, false)?;
+        pair._dir = Some(dir);
+        Ok(pair)
+    }
+
+    /// The caller keeps both replica directories alive across process exits.
+    /// Promotion changes roles while replica IDs, racks and data paths stay fixed.
+    pub fn start_in(
+        root: &Path,
+        tag: &str,
+        group_id: u8,
+        term: u64,
+        promote_follower: bool,
+    ) -> Result<Self> {
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let p_listener = listeners.next().unwrap();
         let f_listener = listeners.next().unwrap();
         let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
 
-        let p_root = dir.path().join("primary");
+        let p_root = root.join("primary");
         let p_name = format!("{tag}-primary");
         let f_name = format!("{tag}-follower");
         let mut p_cfg = k4_agent_cfg(&p_name, "rack-a", &p_root.join("data"), p_addr, false, 32);
@@ -269,9 +283,8 @@ impl K4ReplicatedAgentPair {
                 root: &p_root,
             },
         );
-        let primary = AgentNode::start_with_listener(p_cfg.clone(), p_listener)?;
 
-        let f_root = dir.path().join("follower");
+        let f_root = root.join("follower");
         let mut f_cfg = k4_agent_cfg(&f_name, "rack-b", &f_root.join("data"), f_addr, false, 32);
         attach_repl(
             &mut f_cfg,
@@ -286,32 +299,15 @@ impl K4ReplicatedAgentPair {
                 root: &f_root,
             },
         );
-        let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
-
-        assert_eq!(
-            primary.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            follower.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            primary.replication_cluster().unwrap().lane_count(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            follower.replication_cluster().unwrap().lane_count(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-
-        Ok(Self {
-            _dir: dir,
+        let mut pair = Self {
+            _dir: None,
             primary_cfg: p_cfg,
             follower_cfg: f_cfg,
-            primary: Some(primary),
-            follower: Some(follower),
-        })
+            primary: None,
+            follower: None,
+        };
+        pair.launch(p_listener, f_listener, term, promote_follower)?;
+        Ok(pair)
     }
 
     pub fn primary(&self) -> &AgentNode {
@@ -324,15 +320,26 @@ impl K4ReplicatedAgentPair {
 
     /// Restart both nodes from their persisted data, optionally promoting the follower.
     pub fn restart(&mut self, swap_roles: bool) -> Result<()> {
-        use gamja_agent::config::ReplicationRole;
         self.primary.take().unwrap().shutdown()?;
         self.follower.take().unwrap().shutdown()?;
-        if swap_roles {
-            std::mem::swap(&mut self.primary_cfg, &mut self.follower_cfg);
-        }
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let primary = listeners.next().unwrap();
         let follower = listeners.next().unwrap();
+        let term = self.primary_cfg.replication.as_ref().unwrap().term + 1;
+        self.launch(primary, follower, term, swap_roles)
+    }
+
+    fn launch(
+        &mut self,
+        primary: transport::PreboundListener,
+        follower: transport::PreboundListener,
+        term: u64,
+        swap_roles: bool,
+    ) -> Result<()> {
+        use gamja_agent::config::ReplicationRole;
+        if swap_roles {
+            std::mem::swap(&mut self.primary_cfg, &mut self.follower_cfg);
+        }
         for (cfg, role, addr, peer) in [
             (
                 &mut self.primary_cfg,
@@ -350,7 +357,7 @@ impl K4ReplicatedAgentPair {
             cfg.network.rpc_bind = addr;
             let repl = cfg.replication.as_mut().unwrap();
             repl.role = role;
-            repl.term += 1;
+            repl.term = term;
             repl.peers[0].address = peer;
         }
         self.primary = Some(AgentNode::start_with_listener(
@@ -361,6 +368,23 @@ impl K4ReplicatedAgentPair {
             self.follower_cfg.clone(),
             follower,
         )?);
+        assert_eq!(
+            self.primary().microstore_router().shards().len(),
+            DEFAULT_TEST_SHARD_COUNT
+        );
+        assert_eq!(
+            self.follower().microstore_router().shards().len(),
+            DEFAULT_TEST_SHARD_COUNT
+        );
+        assert_eq!(
+            self.primary().replication_cluster().unwrap().lane_count(),
+            DEFAULT_TEST_SHARD_COUNT
+        );
+        assert_eq!(
+            self.follower().replication_cluster().unwrap().lane_count(),
+            DEFAULT_TEST_SHARD_COUNT
+        );
+
         Ok(())
     }
 
