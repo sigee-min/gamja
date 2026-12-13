@@ -626,59 +626,27 @@ guide_operator() {
     gamja-cli:local --output json "$@"
 }
 
-# Compose uses local login, which cannot lease role-scoped Function STS.
-# Use the fixture's signed Lambda key for gateway operations.
-function_target() {
-  route "$1" 200 '' "${signed[@]}" -H "X-Amz-Target: GamjaFunction_20260101.$2" \
-    --data "$3" "${DATA_ORIGIN}/"
-}
-
-function_zip() {
-  python3 - "$1" <<'PY'
-import base64, io, sys, zipfile
-archive = io.BytesIO()
-with zipfile.ZipFile(archive, 'w') as bundle:
-    bundle.writestr('index.js', 'exports.handler = event => { ' + sys.argv[1] + ' };')
-print(base64.b64encode(archive.getvalue()).decode())
-PY
-}
-
-# Match only complete SSE records. A partial final line may still be in flight.
-function_trace() {
-  local kind="$1" name="$2" deadline=$((SECONDS + $3)) event invocation="${4:-}"
+# Compose cannot launch Bubblewrap. Check dispatch over Console SSE here and
+# exercise execution and history in the gateway's host e2e_function test.
+assert_schedule_fired() {
+  local uuid="$1" deadline=$((SECONDS + 75))
   while (( SECONDS < deadline )); do
-    event="$(jq -Rrc --arg id "${invocation}" --arg kind "${kind}" --arg name "${name}" '
-      select(startswith("data: ")) | .[6:] | fromjson? |
-      select(.type == $kind and .data.function_name == $name) |
-      select($id == "" or .data.invocation_id == $id) | .data
-    ' "${WORK}/functions.sse" | tail -1)"
-    if [[ -n "${event}" ]]; then
-      printf '%s\n' "${event}"
+    if jq -Rne --arg uuid "${uuid}" '
+      any(inputs | select(startswith("data: ")) | .[6:] | fromjson?;
+        .type == "gamja.schedule.fired" and .data.function_name == "console-scheduled"
+        and .data.schedule_id == $uuid and ((.data.invocation_id // "") | startswith($uuid + "-")))
+    ' "${WORK}/functions.sse" >/dev/null; then
       return
     fi
     sleep 1
   done
-  if [[ -n "${invocation}" ]]; then
-    # Public traces intentionally omit launcher details. Match only this
-    # dispatch, and never dump the event payload or unrelated gateway logs.
-    local startup last
-    startup="$(compose logs --no-color --tail 200 gamja-gw-function |
-      grep -F 'sandbox worker startup failed' | grep -F -- "${invocation}" | tail -1 || true)"
-    [[ -z "${startup}" ]] || fail "${name} invocation ${invocation} failed to launch. ${startup}"
-    last="$(jq -Rrc --arg id "${invocation}" '
-      select(startswith("data: ")) | .[6:] | fromjson? |
-      select(.data.invocation_id == $id and (.type | startswith("gamja.function.invocation."))) |
-      {type, attempt:.data.attempt, error_type:.data.error_type}
-    ' "${WORK}/functions.sse" | tail -1)"
-    fail "no ${kind} trace for ${name} invocation ${invocation}. Last invocation trace ${last:-none}"
-  fi
-  fail "no ${kind} trace for ${name}"
+  fail "no schedule-fired trace for console-scheduled mapping ${uuid}"
 }
 
 assert_function_pipeline() (
   set -euo pipefail
   local role=arn:gamja:iam::root:role/lambda-exec
-  local base="${DATA_ORIGIN}/2015-03-31/functions" key policy code name uuid event request
+  local base="${DATA_ORIGIN}/2015-03-31/functions" key policy code uuid
   local session=(-b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json')
   route function-namespace 200 '' -b "${admin_jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" \
     -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
@@ -705,17 +673,17 @@ assert_function_pipeline() (
     sleep 2
   done
   [[ "${status}" == 200 ]] || fail "Lambda key probe returned ${status}"
-  local fixed broken
-  fixed="$(function_zip 'return {ok:true};')"
-  broken="$(function_zip "throw new Error('console-smoke-failure');")"
-  # Separate functions prevent a second scheduler tick from satisfying the redrive assertion.
-  for name in console-scheduled console-repair; do
-    code="${fixed}"
-    if [[ "${name}" == console-repair ]]; then code="${broken}"; fi
-    route "create-${name}" 201 FunctionArn "${signed[@]}" \
-      --data "$(jq -cn --arg name "${name}" --arg role "${role}" --arg code "${code}" \
-        '{FunctionName:$name,Role:$role,Runtime:"nodejs22.x",Handler:"index.handler",Timeout:5,Code:{ZipFile:$code}}')" "${base}"
-  done
+  code="$(python3 - <<'ZIP'
+import base64, io, zipfile
+archive = io.BytesIO()
+with zipfile.ZipFile(archive, 'w') as bundle:
+    bundle.writestr('index.js', 'exports.handler = () => ({ok:true});')
+print(base64.b64encode(archive.getvalue()).decode())
+ZIP
+)"
+  route create-console-scheduled 201 FunctionArn "${signed[@]}" \
+    --data "$(jq -cn --arg role "${role}" --arg code "${code}" \
+      '{FunctionName:"console-scheduled",Role:$role,Runtime:"nodejs22.x",Handler:"index.handler",Timeout:5,Code:{ZipFile:$code}}')" "${base}"
   curl -fsSN --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
     -b "${user_jar}" "${DATA_ORIGIN}/console/api/user/events/stream" >"${WORK}/functions.sse" &
   local stream=$!
@@ -727,44 +695,11 @@ assert_function_pipeline() (
     "${DATA_ORIGIN}/console/api/user/functions/triggers/create"
   route schedule 202 UUID "${signed[@]}" --data "${schedule}" "${mappings}"
   uuid="$(jq -er '.UUID' "${WORK}/schedule.body")"
-  event="$(function_trace gamja.schedule.fired console-scheduled 75)"
-  request="$(jq -er '.invocation_id | strings | select(length > 0)' <<<"${event}")"
-  event="$(function_trace gamja.function.invocation.succeeded console-scheduled 10 "${request}")"
+  assert_schedule_fired "${uuid}"
   route unschedule 202 UUID "${signed[@]}" -X DELETE "${mappings}/${uuid}"
-  for _ in {1..10}; do
-    function_target scheduled-history ListInvocations '{"function":"console-scheduled"}'
-    if jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
-      "${WORK}/scheduled-history.body" >/dev/null; then break; fi
-    sleep 1
-  done
-  jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
-    "${WORK}/scheduled-history.body" >/dev/null
-  function_target scheduled-detail GetInvocation \
-    "$(jq -ce '{function:.function_name,request_id:.invocation_id,started_ms:.started_ms}' <<<"${event}")"
-  jq -e --arg id "${request}" '.request_id == $id and .status == "Succeeded" and .function_name == "console-scheduled"' \
-    "${WORK}/scheduled-detail.body" >/dev/null
-
-  route no-retries 200 '' "${signed[@]}" -X PUT --data '{"MaximumRetryAttempts":0}' \
-    "${DATA_ORIGIN}/2019-09-25/functions/console-repair/event-invoke-config"
-  route throw 202 '' "${signed[@]}" -H 'X-Amz-Invocation-Type: Event' --data '{"job":42}' \
-    "${base}/console-repair/invocations"
-  for _ in {1..10}; do
-    function_target failed ListDeadLetters '{"function":"console-repair"}'
-    if jq -e '.dead_letters | length > 0' "${WORK}/failed.body" >/dev/null; then break; fi
-    sleep 1
-  done
-  jq -e '(.dead_letters | length) == 1 and (.dead_letters[0].failure.last_error_message | contains("console-smoke-failure"))' \
-    "${WORK}/failed.body" >/dev/null
-  route repair 200 '' "${signed[@]}" -X PUT --data "$(jq -cn --arg code "${fixed}" '{ZipFile:$code}')" \
-    "${base}/console-repair/code"
   route permission 200 '' "${session[@]}" --data '{}' \
     "${DATA_ORIGIN}/console/api/user/functions/dead-letters/permission"
   jq -e '.allowed == true and .resource == "arn:gamja:function:us-east-1:root:function:*"' "${WORK}/permission.body" >/dev/null
-  function_target redrive RedriveDeadLetters '{"max_messages":100}'
-  jq -e '.redriven_count == 1' "${WORK}/redrive.body" >/dev/null
-  function_target drained ListDeadLetters '{}'
-  jq -e '.dead_letters == [] and .next_page == null' "${WORK}/drained.body" >/dev/null
-  function_trace gamja.function.invocation.succeeded console-repair 10 >/dev/null
 )
 
 assert_website_guides() {

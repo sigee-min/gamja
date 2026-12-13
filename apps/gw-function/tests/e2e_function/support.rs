@@ -8,6 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     authz::LAMBDA_SERVICE_PRINCIPAL,
+    events::{TraceCloudEvent, TraceEventPublisher},
     headers::amz,
     sqs::{
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
@@ -28,8 +29,8 @@ use function::{
 use gamja_gw_function::{
     FunctionGatewayConfig,
     gateway::{
-        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService, IdVaultRoleAssumer,
-        build_service, serve_http,
+        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService,
+        GatewayServiceExtras, IdVaultRoleAssumer, build_service_with_events, serve_http,
     },
 };
 use gateway_kit::{
@@ -108,7 +109,24 @@ pub struct MockS3State {
     get_requests: AtomicUsize,
 }
 
+pub struct FixedClock(pub u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+struct TestPublisher(tokio::sync::broadcast::Sender<TraceCloudEvent>);
+
+impl TraceEventPublisher for TestPublisher {
+    fn publish(&self, event: TraceCloudEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
 pub struct Fixture {
+    pub traces: tokio::sync::broadcast::Sender<TraceCloudEvent>,
     gateway: Server,
     _s3: Server,
     _sqs: Server,
@@ -310,7 +328,8 @@ impl Fixture {
                 .await
                 .unwrap(),
         );
-        let service = build_service(
+        let (traces, _) = tokio::sync::broadcast::channel(16);
+        let service = build_service_with_events(
             &config,
             metadata,
             objects.clone(),
@@ -322,7 +341,10 @@ impl Fixture {
                 extra_env: Vec::new(),
             },
             async_queue.clone(),
-            fn_slot.clone(),
+            GatewayServiceExtras {
+                cluster_tls: fn_slot.clone(),
+                event_publisher: Arc::new(TestPublisher(traces.clone())),
+            },
         )
         .unwrap();
         let workers = AsyncWorkerPool::spawn(
@@ -362,6 +384,7 @@ impl Fixture {
             stopping,
         ));
         Self {
+            traces,
             gateway: Server { addr, stop, task },
             _s3: s3,
             _sqs: sqs_srv,
@@ -1071,8 +1094,10 @@ pub struct InMemorySqsPort {
     pub nacks: std::sync::atomic::AtomicUsize,
     pub lose_claim: std::sync::atomic::AtomicBool,
     pub lose_ack: std::sync::atomic::AtomicBool,
+    pub acked: tokio::sync::Notify,
     pub acknowledged: parking_lot::Mutex<Vec<Option<contracts::sqs::ExecutionAdmission>>>,
     pub attempts: parking_lot::Mutex<Vec<u32>>,
+    sent_ids: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
     seq: std::sync::atomic::AtomicU64,
     queues: parking_lot::Mutex<std::collections::BTreeMap<String, Vec<StoredMsg>>>,
     notify: tokio::sync::Notify,
@@ -1119,6 +1144,19 @@ impl SqsPort for InMemorySqsPort {
                 message_id: format!("msg-{id}"),
                 ..Default::default()
             })
+        })
+    }
+
+    fn send_message_by_id<'a>(
+        &'a self,
+        req: &'a contracts::sqs::SendMessageByIdReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let key = (req.message.queue_url.clone(), req.dedup_id.clone());
+            if self.sent_ids.lock().insert(key) {
+                self.send_message(&req.message).await?;
+            }
+            Ok(())
         })
     }
 
@@ -1211,6 +1249,7 @@ impl SqsPort for InMemorySqsPort {
                     .position(|m| m.receipt_handle == req.receipt_handle)
                 {
                     self.acknowledged.lock().push(msgs.remove(pos).execution);
+                    self.acked.notify_one();
                 }
             }
             Ok(())
