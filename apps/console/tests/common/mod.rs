@@ -1717,9 +1717,8 @@ pub struct MockOidcMode {
     pub gamja_role: String,
     pub nonce: Option<String>,
 }
-pub async fn start_mock_oidc_idp(
-    mode: Arc<Mutex<MockOidcMode>>,
-) -> (String, tokio::task::JoinHandle<()>) {
+pub async fn start_mock_oidc_idp(mode: MockOidcMode) -> (String, tokio::task::JoinHandle<()>) {
+    let mode = Arc::new(parking_lot::Mutex::new(mode));
     let iss_cell: Arc<std::sync::OnceLock<String>> = Default::default();
     let ic = iss_cell.clone();
     let (addr, h) = spawn_http(true, move |req| {
@@ -1731,13 +1730,13 @@ pub async fn start_mock_oidc_idp(
                 "/jwks" | "/openid/v1/jwks" => json_http(200, format!(r#"{{"keys":[{{"kty":"RSA","kid":"rsa-test-1","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#, rs256::N_B64, rs256::E_B64)),
                 "/authorize" => {
                     let p: BTreeMap<String, String> = url::form_urlencoded::parse(q.as_bytes()).into_owned().collect();
-                    mode.lock().unwrap().nonce = p.get("nonce").cloned();
+                    mode.lock().nonce = p.get("nonce").cloned();
                     let st: String = url::form_urlencoded::byte_serialize(p.get("state").map_or("", String::as_str).as_bytes()).collect();
                     Response::builder().status(302).header("location", format!("{}?code=mock-auth-code&state={st}", p.get("redirect_uri").map_or("", String::as_str))).body(Full::new(Bytes::new())).unwrap()
                 }
                 "/token" => {
                     let _ = req.into_body().collect().await;
-                    let (now, s) = (pki::now_secs(), mode.lock().unwrap());
+                    let (now, s) = (pki::now_secs(), mode.lock());
                     let claims = format!(r#"{{"iss":"{iss}","sub":"{}","aud":"console-client","iat":{},"exp":{},"nonce":"{}","gamja_role":"{}","email":"{}@example.com"}}"#, s.sub, now - 1, now + 600, s.nonce.as_deref().unwrap_or(""), s.gamja_role, s.sub);
                     json_http(200, format!(r#"{{"id_token":"{}"}}"#, rs256::sign_jwt(&claims, "rsa-test-1")))
                 }
@@ -2039,7 +2038,9 @@ static USER_NODES: std::sync::LazyLock<Mutex<BTreeMap<String, SocketAddr>>> =
 
 /// `true` for paths the ingress routes to `gamja-console-user`.
 pub fn is_user_portal_path(path: &str) -> bool {
-    path.starts_with("/console/api/user/") || path.starts_with("/console/user/")
+    path.starts_with("/console/api/user/")
+        || path.starts_with("/console/user/")
+        || path.starts_with("/auth/v1/denials/")
 }
 
 /// Resolve `path` under `origin` to the serving binary: User Portal paths go to the user node,

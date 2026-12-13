@@ -217,10 +217,8 @@ it('names explicit denies, highlights failed conditions and never renders hidden
   expect(screen.getByText('Actual: red')).toBeVisible();
   expect(screen.queryByText('Copy JSON')).toBeNull();
 });
-it.each([
-  ['permission_boundary', 'permission_boundary'],
-  ['authoring_boundary', 'scp'],
-])('identifies %s without suggesting a grant', async (kind, source) => {
+it('identifies the permission boundary without suggesting a grant', async () => {
+  const kind = 'permission_boundary';
   api.mockResolvedValueOnce(
     json({
       ...record,
@@ -228,7 +226,7 @@ it.each([
       trace: {
         ...trace,
         decision: { deny: kind },
-        sources: [{ source, policy_arn: 'boundary-X' }],
+        sources: [{ source: kind, policy_arn: 'boundary-X' }],
       },
     }),
   );
@@ -236,6 +234,40 @@ it.each([
   await screen.findByText(/Blocked by .*boundary-X/);
   expect(screen.queryByText('Copy JSON')).toBeNull();
 });
+
+const miss = { action_match: true, resource_match: false, outcome: 'not_matched' };
+const unrelated = { source: 'scp', policy_arn: 'A', statements: [{ ...miss, effect: 'Deny' }] };
+const blocking = { source: 'scp', policy_arn: 'B', statements: [{ ...miss, effect: 'Allow' }] };
+it.each([
+  { name: 'unrelated Deny first', sources: [unrelated, blocking], identified: true },
+  { name: 'hidden SCP', sources: [{ ...unrelated, hidden: true }, blocking] },
+  { name: 'multiple failed Allows', sources: [{ ...blocking, policy_arn: 'A' }, blocking] },
+  { name: 'only a Deny', sources: [unrelated] },
+  { name: 'truncated evidence', sources: [blocking], truncated: true },
+])(
+  'attributes an authoring boundary conservatively with $name',
+  async ({ sources, identified, truncated }) => {
+    const kind = 'authoring_boundary';
+    api.mockResolvedValueOnce(
+      json({
+        ...record,
+        deny_reason: kind,
+        trace: {
+          ...trace,
+          deciding_stage: kind,
+          decision: { deny: kind },
+          sources,
+          truncated: !!truncated,
+        },
+      }),
+    );
+    open();
+    expect(await screen.findByText(/^Blocked by/)).toHaveTextContent(
+      identified ? /^Blocked by SCP B$/ : /^Blocked by an authoring boundary$/,
+    );
+    expect(screen.queryByText('Copy JSON')).toBeNull();
+  },
+);
 it.each(['file*', 'file?', '${aws:username}'])(
   'withholds pattern grants for %s',
   async (suffix) => {

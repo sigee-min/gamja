@@ -40,13 +40,27 @@ function explain(record: Denial) {
         summary: `Explicit deny in ${label(source)} policy ${source.policy_arn}${deny.sid ? `, statement Sid ${deny.sid}` : ''}`,
       };
   }
+  if (reason === 'authoring_boundary' || trace.deciding_stage === 'authoring_boundary') {
+    // The explicit-deny pass can visit unrelated SCPs before the authoring check.
+    const scps = trace.sources.filter((source) => source.source === 'scp');
+    const evaluated = scps.filter((source) => visible(source).some((st) => st.effect === 'Allow'));
+    const [candidate] = evaluated;
+    if (
+      !record.truncated &&
+      !trace.truncated &&
+      !scps.some((source) => source.hidden) &&
+      evaluated.length === 1 &&
+      candidate?.policy_arn &&
+      visible(candidate).every((st) => st.effect !== 'Allow' || st.outcome === 'not_matched')
+    )
+      return { summary: `Blocked by SCP ${candidate.policy_arn}` };
+    return { summary: 'Blocked by an authoring boundary' };
+  }
   const boundary = trace.sources.find(
     (s) =>
       ['permission_boundary', 'session_policy', 'scp'].includes(s.source) &&
       (s.source === reason ||
-        (s.source === 'scp' && trace.deciding_stage === 'authoring_boundary') ||
         s.source === trace.deciding_stage ||
-        (s.source === 'scp' && reason === 'authoring_boundary') ||
         visible(s).some((st) => st.outcome === 'blocked')),
   );
   if (boundary) return { summary: `Blocked by ${label(boundary)} ${boundary.policy_arn}` };

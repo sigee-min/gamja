@@ -3,6 +3,8 @@
     clippy::disallowed_methods,
     clippy::disallowed_types
 )]
+#[path = "integration/access_denials.rs"]
+mod access_denials;
 mod common;
 #[path = "integration/sse_edge.rs"]
 mod sse_edge;
@@ -201,17 +203,21 @@ struct TenantClusterFixture {
     b: Session,
 }
 
+async fn start_tenant_idp() -> (String, tokio::task::JoinHandle<()>) {
+    let mode = MockOidcMode {
+        sub: "tenant-a".into(),
+        gamja_role: "team-a".into(),
+        nonce: None,
+    };
+    start_mock_oidc_idp(mode).await
+}
+
 impl TenantClusterFixture {
     async fn start() -> Result<Self> {
         let (wh_addr, wh_srv) = start_mock_webhook_server(Arc::new(Mutex::new(Vec::new()))).await;
         let hurl = format!("http://{wh_addr}/hook");
         let h = TlsClusterHarness::start("console-pw-w25-123", Some(hurl.clone()), true).await?;
-        let mode = Arc::new(Mutex::new(MockOidcMode {
-            sub: "tenant-a".into(),
-            gamja_role: "team-a".into(),
-            nonce: None,
-        }));
-        let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
+        let (iss, idp_h) = start_tenant_idp().await;
 
         let adm = Session::login_local(&h.origin, "console-pw-w25-123").await;
         let trust = trust_oidc_tags_policy();
@@ -666,12 +672,12 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
 #[tokio::test]
 async fn console_external_auth_oidc_saml_scim_and_role_authz() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
-    let mode = Arc::new(Mutex::new(MockOidcMode {
+    let mode = MockOidcMode {
         sub: "viewer-user".into(),
         gamja_role: "viewer".into(),
         nonce: None,
-    }));
-    let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
+    };
+    let (iss, idp_h) = start_mock_oidc_idp(mode).await;
     let h = TlsClusterHarness::start_with_autopilot("console-pw-auth-123", None, false, Some(cap))
         .await?;
     let adm = Session::login_local(&h.origin, "console-pw-auth-123").await;
