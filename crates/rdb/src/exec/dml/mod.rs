@@ -42,6 +42,8 @@ pub(super) struct ReplaceRowInput<'a> {
     pub(super) new_vals: &'a [RdbValue],
 }
 
+pub(super) type WriteResult = (RdbQueryResult, Option<crate::mvcc::Committed>);
+
 impl RdbEngine {
     fn stage_insert(
         &self,
@@ -55,12 +57,12 @@ impl RdbEngine {
         Ok(())
     }
 
-    pub(super) async fn exec_insert(
+    pub(super) fn exec_insert(
         &self,
         session: &StatementSession<'_>,
         stmt: InsertStmt,
         params: &[RdbValue],
-    ) -> RdbResult<RdbQueryResult> {
+    ) -> RdbResult<WriteResult> {
         let (db, tbl, indexes) =
             self.resolve_table_and_indexes(session, stmt.schema.as_deref(), &stmt.table)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
@@ -78,7 +80,6 @@ impl RdbEngine {
         };
         let res = self.exec_insert_in_tx(session, &dctx, &stmt, params);
         self.finalize_write_tx(session, tx_id, autocommit, cp, res)
-            .await
     }
 
     fn exec_insert_in_tx(
@@ -244,12 +245,12 @@ impl RdbEngine {
         })
     }
 
-    pub(super) async fn exec_update(
+    pub(super) fn exec_update(
         &self,
         session: &StatementSession<'_>,
         stmt: UpdateStmt,
         params: &[RdbValue],
-    ) -> RdbResult<RdbQueryResult> {
+    ) -> RdbResult<WriteResult> {
         let (db, tbl, indexes) =
             self.resolve_table_and_indexes(session, stmt.schema.as_deref(), &stmt.table)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
@@ -366,15 +367,14 @@ impl RdbEngine {
             })
         })();
         self.finalize_write_tx(session, tx_id, autocommit, cp, res)
-            .await
     }
 
-    pub(super) async fn exec_delete(
+    pub(super) fn exec_delete(
         &self,
         session: &StatementSession<'_>,
         stmt: DeleteStmt,
         params: &[RdbValue],
-    ) -> RdbResult<RdbQueryResult> {
+    ) -> RdbResult<WriteResult> {
         let (db, tbl, indexes) =
             self.resolve_table_and_indexes(session, stmt.schema.as_deref(), &stmt.table)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
@@ -459,7 +459,6 @@ impl RdbEngine {
             })
         })();
         self.finalize_write_tx(session, tx_id, autocommit, cp, res)
-            .await
     }
 
     fn ensure_write_tx(
@@ -504,14 +503,14 @@ impl RdbEngine {
         Ok(Some(cp))
     }
 
-    async fn finalize_write_tx(
+    fn finalize_write_tx(
         &self,
         session: &StatementSession<'_>,
         tx_id: RdbTxId,
         autocommit: bool,
         cp: Option<crate::mvcc::StatementCheckpoint>,
         result: RdbResult<RdbQueryResult>,
-    ) -> RdbResult<RdbQueryResult> {
+    ) -> RdbResult<WriteResult> {
         // Check before publication, never report a timeout after a durable commit.
         let result = result.and_then(|res| {
             session.check_timeout()?;
@@ -519,17 +518,8 @@ impl RdbEngine {
         });
         match result {
             Ok(res) => {
-                if autocommit {
-                    self.tx_manager
-                        .commit(
-                            tx_id,
-                            self.slab.as_ref(),
-                            self.outbox.as_ref(),
-                            &self.vector_indexes,
-                        )
-                        .await?;
-                }
-                Ok(res)
+                let commit = autocommit.then(|| self.commit_durable(tx_id)).transpose()?;
+                Ok((res, commit))
             }
             Err(err) => {
                 if autocommit {

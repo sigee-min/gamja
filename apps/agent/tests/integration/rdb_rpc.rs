@@ -111,6 +111,15 @@ fn rdb_rpc_extension_enforces_mtls_rbac_persists_toast_branch_and_sqs_outbox() -
             .unwrap();
         let mut tx_sess = sess.clone();
         tx_sess.tx_id = Some(tx.tx_id);
+        // Replace a bound TOAST value and publish its retirement via explicit COMMIT.
+        let replacement = "S".repeat(8192);
+        rdb.execute_statement(
+            &tx_sess,
+            "UPDATE docs SET body = $1 WHERE id = 1",
+            &[RdbValue::Text(replacement.clone())],
+        )
+        .await
+        .unwrap();
         rdb.execute_statement(
             &tx_sess,
             "SELECT aws_sqs.send_message($1, 'hello-from-sql-tx')",
@@ -119,6 +128,12 @@ fn rdb_rpc_extension_enforces_mtls_rbac_persists_toast_branch_and_sqs_outbox() -
         .await
         .unwrap();
         rdb.commit_tx(&tx_sess, tx.tx_id).await.unwrap();
+
+        let updated = direct_rdb
+            .execute_statement(&sess, "SELECT body FROM docs WHERE id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(updated.rows[0].values[0], RdbValue::Text(replacement));
 
         let received = sqs
             .receive_message(&ReceiveMessageReq {

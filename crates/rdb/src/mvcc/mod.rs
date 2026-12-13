@@ -14,6 +14,7 @@ use conflicts::{
     release_unique_reservations_keys, validate_mvcc_conflicts,
 };
 
+pub(crate) use outbox::Committed;
 pub use outbox::{
     DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, list_persisted_outbox,
     outbox_entry_id,
@@ -424,29 +425,19 @@ impl TxManager {
         outbox: Option<&OutboxDelivery>,
         vector_indexes: &VectorIndexRegistry,
     ) -> RdbResult<u64> {
-        let (new_seq, tx, outbox_kv) = self.commit_local(tx_id, slab, outbox, vector_indexes)?;
-        // Commit fast path: hand the just-committed entries to the single claim-gated delivery
-        // authority. The commit is already durable, so a delivery failure leaves the entries
-        // `pending` for the periodic drain instead of failing `COMMIT`.
-        if let Some(delivery) = outbox
-            && !outbox_kv.is_empty()
-        {
-            let keys: Vec<Vec<u8>> = outbox_kv.into_iter().map(|(key, _)| key).collect();
-            let _ = delivery
-                .claim_and_dispatch(&tx.store, tx.durability.as_ref(), &keys)
-                .await;
-        }
-        Ok(new_seq)
+        let commit = self.commit_durable(tx_id, slab, outbox, vector_indexes)?;
+        let seq = commit.seq;
+        commit.dispatch(outbox).await;
+        Ok(seq)
     }
 
-    /// Synchronous publication boundary shared by SQL and branch merge.
-    pub(crate) fn commit_local(
+    pub(crate) fn commit_durable(
         &self,
         tx_id: RdbTxId,
         slab: &dyn SlabPort,
         outbox: Option<&OutboxDelivery>,
         vector_indexes: &VectorIndexRegistry,
-    ) -> RdbResult<(u64, TxState, conflicts::OutboxKvRecords)> {
+    ) -> RdbResult<Committed> {
         // Peek the target store before acquiring the per-store commit lock so we always follow
         // canonical lock order: `StoreCommitGuard` (Level 1) -> `TxManager::inner` (Level 2)
         // -> `Store` / `KvDurabilityPort` (Level 3).
@@ -565,7 +556,12 @@ impl TxManager {
             }
         }
 
-        Ok((new_seq, tx, outbox_kv))
+        Ok(Committed {
+            seq: new_seq,
+            store: tx.store,
+            durability: tx.durability,
+            keys: outbox_kv.into_iter().map(|(key, _)| key).collect(),
+        })
     }
 
     /// Roll back `tx_id`, discarding buffered writes & outbox messages, releasing row locks and

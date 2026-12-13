@@ -71,17 +71,18 @@ impl Default for RdbConfig {
 
 /// Distributed MVCC SQL engine combining `_gamja.rdb.*` catalog, `OverlayWal`/`SlabFabric` TOAST
 /// tuples, `crates/branch` 0ms COW branching, `crates/vector` `pgvector`, and `SqsPort` outbox.
+#[derive(Clone)]
 pub struct RdbEngine {
     pub(crate) store_router: Arc<dyn RdbStoreRouter>,
     pub(crate) slab: Arc<dyn SlabPort>,
     pub(crate) catalog: Arc<RdbCatalog>,
     pub(crate) tx_manager: Arc<TxManager>,
     pub(crate) vector_indexes: Arc<VectorIndexRegistry>,
-    pub(crate) outbox: Option<OutboxDelivery>,
-    pub(crate) config: RdbConfig,
+    pub(crate) outbox: Option<Arc<OutboxDelivery>>,
+    pub(crate) config: Arc<RdbConfig>,
     pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
-    pub(crate) schema_guard: parking_lot::ReentrantMutex<()>,
-    pub(crate) rows_scanned: AtomicU64,
+    pub(crate) schema_guard: Arc<parking_lot::ReentrantMutex<()>>,
+    pub(crate) rows_scanned: Arc<AtomicU64>,
 }
 
 /// Decoded row `(row_key, raw_tuple_bytes, decoded_column_values)` from a table scan.
@@ -138,11 +139,11 @@ impl RdbEngine {
             catalog,
             tx_manager,
             vector_indexes,
-            outbox,
-            config,
+            outbox: outbox.map(Arc::new),
+            config: Arc::new(config),
             branch_frame_format,
             schema_guard: Default::default(),
-            rows_scanned: AtomicU64::new(0),
+            rows_scanned: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -360,14 +361,7 @@ impl RdbEngine {
                     let pending = self
                         .tx_manager
                         .with_tx_mut(tx_id, |tx| Ok(tx.pending_session_timeout_ms))?;
-                    self.tx_manager
-                        .commit(
-                            tx_id,
-                            self.slab.as_ref(),
-                            self.outbox.as_ref(),
-                            &self.vector_indexes,
-                        )
-                        .await?;
+                    self.commit_write(tx_id).await?;
                     if let Some(ms) = pending {
                         tag = RdbCommandTag::CommitWithStatementTimeout(ms);
                     }
@@ -500,16 +494,7 @@ impl RdbPort for RdbEngine {
     ) -> RdbFuture<'a, ()> {
         Box::pin(async move {
             let _ = self.reap_idle_transactions();
-            let _ = self
-                .tx_manager
-                .commit(
-                    tx_id,
-                    self.slab.as_ref(),
-                    self.outbox.as_ref(),
-                    &self.vector_indexes,
-                )
-                .await?;
-            Ok(())
+            self.commit_write(tx_id).await
         })
     }
 

@@ -259,9 +259,6 @@ impl RdbEngine {
     ) -> RdbResult<RdbQueryResult> {
         session.check_timeout()?;
         match stmt {
-            Statement::Insert(ins) => self.exec_insert(session, ins, params).await,
-            Statement::Update(upd) => self.exec_update(session, upd, params).await,
-            Statement::Delete(del) => self.exec_delete(session, del, params).await,
             Statement::Select(sel) => self.exec_select(session, *sel, params, result_cap).await,
             Statement::Explain(inner) => {
                 let plan_line = self.explain_statement(session, &inner, params)?;
@@ -318,7 +315,64 @@ impl RdbEngine {
             Statement::Copy { .. } => Err(RdbError::feature_not_supported(
                 "use RdbPort::copy_in or copy_out for COPY statements",
             )),
-            ddl_stmt => self.exec_ddl(session, ddl_stmt),
+            stmt => self.exec_write(session, stmt, params).await,
         }
     }
+
+    pub(super) fn commit_durable(&self, tx_id: RdbTxId) -> RdbResult<crate::mvcc::Committed> {
+        self.tx_manager.commit_durable(
+            tx_id,
+            self.slab.as_ref(),
+            self.outbox.as_deref(),
+            &self.vector_indexes,
+        )
+    }
+
+    pub(super) async fn commit_write(&self, tx_id: RdbTxId) -> RdbResult<()> {
+        let engine = self.clone();
+        let commit = run_write(move || engine.commit_durable(tx_id)).await?;
+        commit.dispatch(self.outbox.as_deref()).await;
+        Ok(())
+    }
+
+    pub(super) async fn exec_write(
+        &self,
+        session: &StatementSession<'_>,
+        stmt: Statement,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        let engine = self.clone();
+        let session = StatementSession {
+            context: Cow::Owned(session.context.as_ref().clone()),
+            timeout_ms: session.timeout_ms,
+            deadline: session.deadline,
+        };
+        let params = params.to_vec();
+        let (result, commit) = run_write(move || {
+            session.check_timeout()?;
+            match stmt {
+                Statement::Insert(ins) => engine.exec_insert(&session, ins, &params),
+                Statement::Update(upd) => engine.exec_update(&session, upd, &params),
+                Statement::Delete(del) => engine.exec_delete(&session, del, &params),
+                ddl => engine.exec_ddl(&session, ddl).map(|result| (result, None)),
+            }
+        })
+        .await?;
+        if let Some(commit) = commit {
+            commit.dispatch(self.outbox.as_deref()).await;
+        }
+        Ok(result)
+    }
+}
+
+// Both TOAST preparation and publication wait synchronously for shard approval.
+// Keep statement staging, rollback and autocommit on one blocking worker.
+async fn run_write<T: Send + 'static>(
+    write: impl FnOnce() -> RdbResult<T> + Send + 'static,
+) -> RdbResult<T> {
+    tokio::task::spawn_blocking(write).await.map_err(|_| {
+        RdbError::from_model_error(model::Error::OutcomeUnknown(
+            "RDB write worker failed".into(),
+        ))
+    })?
 }
