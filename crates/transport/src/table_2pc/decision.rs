@@ -8,6 +8,7 @@ pub(crate) fn unknown(_: Error) -> Error {
 }
 
 pub struct DecisionStore<'a> {
+    pub clock: &'a dyn model::time::Clock,
     pub table: &'a dyn TablePort,
     pub directory: &'a dyn PartitionDirectoryPort,
     pub ensure: &'a dyn PlatformTableEnsurePort,
@@ -17,6 +18,28 @@ impl DecisionPort for DecisionStore<'_> {
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         if !request.is_valid() {
             return Ok(DecisionReply::Rejected);
+        }
+        let local = self.directory.decision_authority().map_err(unknown)?;
+        if let Some(bound) = request.id().and_then(|id| id.authority)
+            && !local.is_some_and(|a| a.group == bound.group && a.term >= bound.term)
+        {
+            return Err(Error::outcome_unknown(
+                "wrong decision primary or stale term",
+            ));
+        }
+        if let DecisionRequest::Reserve(r) = request {
+            if local.is_none() && r.groups.windows(2).any(|w| w[0] != w[1]) {
+                return Err(Error::outcome_unknown(
+                    "cross-group reservation requires a primary",
+                ));
+            }
+            if r.id.authority.is_none() {
+                let mut bound = r.clone();
+                bound.id.authority = local;
+                return self
+                    .execute(&DecisionRequest::Reserve(bound))
+                    .map_err(unknown);
+            }
         }
         self.execute(request).map_err(unknown)
     }
@@ -54,21 +77,29 @@ impl DecisionStore<'_> {
                 .get(*id)?
                 .map_or(DecisionReply::Absent, DecisionReply::Record)),
             DecisionRequest::Reserve(r) => {
-                let record = DecisionRecord {
-                    reservation: r.clone(),
-                    revision: 1,
-                    decision: None,
-                    acknowledged: Vec::new(),
-                };
-                if rows.put(&record, None)? {
+                let record = DecisionRecord::reserved(r.clone(), self.clock.now_ms());
+                if r.attempt == 1
+                    && r.id.authority == self.directory.decision_authority()?
+                    && rows.put(&record, None)?
+                {
                     return Ok(DecisionReply::Record(record));
                 }
-                let existing = rows.required(r.id)?;
-                if existing.reservation == *r {
-                    Ok(DecisionReply::Record(existing))
-                } else {
-                    Ok(DecisionReply::Rejected)
+                // A replay after promotion must discover the original term before
+                // issuing a bound Reserve. Never replace it with the new term.
+                let existing = rows.required(DecisionId {
+                    authority: None,
+                    ..r.id
+                })?;
+                // Only the authority clock permits rollover. CAS the complete settled
+                // generation so concurrent coordinators converge on the same successor.
+                let now = self.clock.now_ms();
+                if existing.can_advance(r, now) {
+                    if rows.put(&record, Some(existing.encode()?))? {
+                        return Ok(DecisionReply::Record(record));
+                    }
+                    return Ok(rows.required(r.id)?.reserve_reply(r, self.clock.now_ms()));
                 }
+                Ok(existing.reserve_reply(r, now))
             }
             DecisionRequest::Decide {
                 reservation,
@@ -109,12 +140,10 @@ impl DecisionStore<'_> {
                     if &record.reservation != reservation || record.decision != Some(*outcome) {
                         return Ok(DecisionReply::Rejected);
                     }
-                    let Err(index) = record.acknowledged.binary_search(participant) else {
-                        return Ok(DecisionReply::Record(record));
-                    };
                     let expected = record.encode()?;
-                    record.acknowledged.insert(index, *participant);
-                    record.revision += 1;
+                    if !record.record_ack(*participant, self.clock.now_ms())? {
+                        return Ok(DecisionReply::Record(record));
+                    }
                     if rows.put(&record, Some(expected))? {
                         return Ok(DecisionReply::Record(record));
                     }
@@ -176,7 +205,9 @@ impl Rows<'_> {
             .item
             .map(decode)
             .transpose()?;
-        if result.as_ref().is_some_and(|r| r.reservation.id != id) {
+        if result.as_ref().is_some_and(|r| {
+            r.reservation.id.key() != id.key() || (id.authority.is_some() && r.reservation.id != id)
+        }) {
             return Err(Error::corruption("wrong decision row"));
         }
         Ok(result)

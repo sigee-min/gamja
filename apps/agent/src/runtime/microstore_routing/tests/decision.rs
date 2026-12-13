@@ -51,13 +51,18 @@ fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Re
     };
     let before = tables(&primary);
     let resolver = MicroStoreTx2pcResolver(&before);
-    let r = reservation("comet-nettle");
+    let r = prepare_four(&before, &before, &resolver, "comet-nettle")?;
     let lookup = DecisionRequest::Lookup(r.id);
-    resolver.decision(&DecisionRequest::Reserve(r.clone()))?;
     let winner = record(resolver.decision(&decide(&r, Outcome::Commit))?);
+    before.commit_transact(&commit_req(&r, 0))?;
+    let pending = expire(&before, &r, 1)?;
     let (_, order) = coordinator.planned_step_down(term, Duration::from_secs(5))?;
     primary.router.demote_all_shards_to_follower();
     coordinator.shutdown();
+    assert!(matches!(
+        pending.sweep_expired_2pc_state_once(8),
+        Err(Error::OutcomeUnknown(_))
+    ));
     for req in [
         lookup.clone(),
         decide(&r, Outcome::Abort),
@@ -95,6 +100,24 @@ fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Re
         participant: r.participants[0],
     };
     assert_eq!(record(promoted.decision(&ack)?).revision, 3);
+    let delayed = expire(&after, &r, 1)?;
+    assert!(matches!(
+        delayed.put_item(&PutItemReq {
+            table_id: r.participants[1].table,
+            item: item("home", "conflict"),
+            condition: None,
+            return_values: ReturnValues::None
+        }),
+        Err(Error::Conflict(_))
+    ));
+    delayed.commit_transact(&commit_req(&r, 1))?;
+    expire(&after, &r, 2)?.commit_transact(&commit_req(&r, 2))?;
+    assert_eq!(expire(&after, &r, 3)?.sweep_expired_2pc_state_once(8)?, 1);
+    after.recover_decisions(&mut DecisionCursor {
+        bucket: r.id.bucket(),
+        after: None,
+    })?;
+    check_committed(&after, &r)?;
     next.shutdown();
     Ok(())
 }
@@ -103,7 +126,9 @@ fn reservation(name: &str) -> Reservation {
     let digest = model::ChunkId::from_bytes(name.as_bytes()).0;
     let transaction = TransactId::from_token_and_digest(name, digest);
     Reservation {
+        groups: vec![],
         id: DecisionId {
+            authority: None,
             scope: model::ChunkId::from_bytes(b"tenant-ochre").0,
             transaction,
         },
@@ -490,5 +515,137 @@ fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Resu
     };
     assert_eq!(gateway.decision(&page)?, local.decision(&page)?);
     assert_eq!(tables.list_tables()?.len(), 1);
+    let client = pool.table_client()?;
+    let partial = prepare_four(&tables, &client, gateway, "gateway-partial")?;
+    gateway.decision(&decide(&partial, Outcome::Commit))?;
+    client.commit_transact(&commit_req(&partial, 0))?;
+    // Simulate the first reply being lost through the full marker retention period.
+    for i in 0..4 {
+        assert_eq!(
+            expire(&tables, &partial, i)?.sweep_expired_2pc_state_once(8)?,
+            1
+        );
+    }
+    check_committed(&tables, &partial)?;
+    client.commit_transact(&commit_req(&partial, 0))?;
+    tables.router.demote_all_shards_to_follower();
+    assert!(matches!(
+        gateway.decision(&DecisionRequest::Lookup(partial.id)),
+        Err(Error::OutcomeUnknown(_))
+    ));
     Ok(())
 }
+
+fn prepare_four(
+    tables: &MicroStoreTableRouter,
+    port: &dyn TablePort,
+    authority: &dyn DecisionPort,
+    label: &str,
+) -> Result<Reservation> {
+    let mut r = reservation(label);
+    r.participants.clear();
+    for i in 0..4 {
+        let tid = (1000..2000)
+            .map(TableId)
+            .find(|t| tables.shard_for_table(*t).is_ok_and(|s| s.shard_id == i))
+            .unwrap();
+        tables.create_table_with_id(&user_schema(tid, &format!("participant_{i}")))?;
+        r.participants.push(Participant {
+            table: tid,
+            partition: PartitionId(1),
+            action: r.id.transaction.derive_sub_tx_id(i as usize),
+        });
+    }
+    r.participants.sort_unstable();
+    assert_eq!(
+        record(authority.decision(&DecisionRequest::Reserve(r.clone()))?).decision,
+        None
+    );
+    for p in &r.participants {
+        assert!(
+            port.prepare_transact_item(&PrepareTransactReq {
+                decision_id: r.id,
+                tx_id: p.action,
+                partition_id: p.partition,
+                action: TransactWriteAction::Put {
+                    table_id: p.table,
+                    item: item("home", "new"),
+                    condition: None
+                }
+            })?
+            .prepared
+        );
+    }
+    Ok(r)
+}
+
+fn commit_req(r: &Reservation, index: usize) -> CommitTransactReq {
+    let p = r.participants[index];
+    CommitTransactReq {
+        decision_id: r.id,
+        table_id: p.table,
+        tx_id: p.action,
+        partition_id: p.partition,
+    }
+}
+
+fn check_committed(tables: &MicroStoreTableRouter, r: &Reservation) -> Result<()> {
+    for p in &r.participants {
+        assert_eq!(
+            tables
+                .get_item(&GetItemReq {
+                    table_id: p.table,
+                    key: key("home"),
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: Default::default()
+                })?
+                .item,
+            Some(item("home", "new"))
+        );
+    }
+    let resolver = MicroStoreTx2pcResolver(tables);
+    let result = record(resolver.decision(&DecisionRequest::Lookup(r.id))?);
+    assert_eq!(result.decision, Some(Outcome::Commit));
+    assert!(result.settled());
+    Ok(())
+}
+
+#[test]
+fn restart_after_decision_before_any_delivery_redrives_the_whole_set() -> Result<()> {
+    let dir = TempDir::new()?;
+    let r = {
+        let node = Node::open(dir.path())?;
+        let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let authority = MicroStoreTx2pcResolver(&tables);
+        let r = prepare_four(&tables, &tables, &authority, "decision-before-crash")?;
+        assert!(matches!(
+            tables.commit_transact(&commit_req(&r, 0)),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(
+            record(authority.decision(&decide(&r, Outcome::Commit))?).decision,
+            Some(Outcome::Commit)
+        );
+        r
+    };
+    let node = Node::open(dir.path())?;
+    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let cursor = DecisionCursor {
+        bucket: r.id.bucket(),
+        after: None,
+    };
+    assert_eq!(tables.recover_decisions(&mut cursor.clone())?, 4);
+    assert_eq!(tables.recover_decisions(&mut cursor.clone())?, 0);
+    check_committed(&tables, &r)
+}
+
+fn expire(tables: &MicroStoreTableRouter, r: &Reservation, index: usize) -> Result<TableEngine> {
+    let rt = tables.engine_for_table(r.participants[index].table)?;
+    Ok(rt
+        .engine()
+        .clone()
+        .with_clock(Arc::new(|| u64::MAX - 1_000_000)))
+}
+
+mod expiry;

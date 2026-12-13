@@ -6,14 +6,18 @@
 #![forbid(unsafe_code)]
 
 use super::table::MicroStoreTableRouter;
+use crate::lifecycle::ReplicationCluster;
 use crate::table_runtime::TableRuntime;
-use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
+use contracts::replication::ReplicaGroupId;
+use contracts::table::decision::*;
 use contracts::table::*;
 use model::{Error, Result};
+use std::sync::{OnceLock, Weak};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use transport::TableClient;
 use transport::table_2pc::{
     ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
 };
@@ -48,6 +52,7 @@ pub(super) struct MicroStoreTx2pcResolver<'a>(pub(super) &'a MicroStoreTableRout
 impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
         transport::table_2pc::decision::DecisionStore {
+            clock: self.0.decision_clock.as_ref(),
             table: self.0,
             directory: self.0,
             ensure: self.0,
@@ -89,6 +94,7 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
             }
             let port: Arc<dyn TablePort> = self.0.table_port_for_runtime(eng);
             out.push(ResolvedTxAction {
+                group: None,
                 index,
                 table_id,
                 partition_id: self.0.config.partition_id,
@@ -183,5 +189,182 @@ impl MicroStoreTableRouter {
     pub(super) fn abort_transact_sharded(&self, req: &AbortTransactReq) -> Result<()> {
         req.validate()?;
         self.table_port_for_table(req.table_id)?.abort_transact(req)
+    }
+}
+
+type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
+
+#[derive(Default)]
+pub(super) struct DecisionRoutes {
+    replication: OnceLock<Weak<ReplicationCluster>>,
+    peer: OnceLock<Box<DecisionPeer>>,
+}
+
+impl DecisionRoutes {
+    pub(super) fn local(&self, group: ReplicaGroupId) -> Result<Option<DecisionAuthority>> {
+        self.replication
+            .get()
+            .map(|weak| {
+                let cluster = weak
+                    .upgrade()
+                    .ok_or_else(|| Error::outcome_unknown("replication stopped"))?;
+                Ok(DecisionAuthority {
+                    group,
+                    term: cluster.primary_term()?,
+                })
+            })
+            .transpose()
+    }
+
+    fn remote(&self, group: ReplicaGroupId) -> Result<TableClient> {
+        self.peer
+            .get()
+            .ok_or_else(|| Error::outcome_unknown("missing 2PC peer directory"))?(group)
+    }
+}
+
+impl MicroStoreTableRouter {
+    pub(crate) fn attach_decision_cluster(&self, cluster: &Arc<ReplicationCluster>) -> Result<()> {
+        self.decision_routes
+            .replication
+            .set(Arc::downgrade(cluster))
+            .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
+    }
+
+    /// Resolve the current leader on every contact, including post-restart redelivery.
+    pub fn attach_decision_peers(
+        &self,
+        peer: impl Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.decision_routes
+            .peer
+            .set(Box::new(peer))
+            .map_err(|_| Error::invalid_input("peer", "duplicate decision directory"))
+    }
+}
+
+// Engines live in the router cache. Keep only a weak edge back to that cache
+// so dropping the last router releases the stores and their worker handles.
+struct ParticipantAuthority {
+    template: MicroStoreTableRouter,
+    engines: std::sync::Weak<parking_lot::Mutex<std::collections::HashMap<u32, Arc<TableRuntime>>>>,
+}
+
+impl DecisionPort for ParticipantAuthority {
+    fn participant_group(&self) -> Option<ReplicaGroupId> {
+        Some(self.template.config.group_id)
+    }
+    fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+        let target = request.id().and_then(|id| id.authority);
+        let local = self.template.decision_authority()?;
+        match (target, local) {
+            (Some(bound), Some(here)) if bound.group != here.group => {
+                return self
+                    .template
+                    .decision_routes
+                    .remote(bound.group)?
+                    .decision(request);
+            }
+            (Some(_), Some(_)) | (None, None) => (),
+            _ => {
+                return Err(Error::outcome_unknown(
+                    "missing or unexpected 2PC authority",
+                ));
+            }
+        }
+        let mut router = self.template.clone();
+        router.engines = self
+            .engines
+            .upgrade()
+            .ok_or_else(|| Error::outcome_unknown("table router stopped"))?;
+        MicroStoreTx2pcResolver(&router).decision(request)
+    }
+}
+
+impl MicroStoreTableRouter {
+    pub(super) fn participant_authority(&self) -> Arc<dyn DecisionPort> {
+        let mut template = self.with_fences(&[]);
+        let engines = Arc::downgrade(&template.engines);
+        template.engines = Arc::default();
+        Arc::new(ParticipantAuthority { template, engines })
+    }
+
+    /// Continue even across empty buckets and revisit failed deliveries on the
+    /// next pass. A reservation can expire before any participant prepares.
+    pub fn recover_decisions(&self, cursor: &mut DecisionCursor) -> Result<usize> {
+        let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
+        match self.get_table_schema_by_name(&name) {
+            Err(Error::NotFound) => return Ok(0),
+            other => {
+                other?;
+            }
+        }
+        let authority = MicroStoreTx2pcResolver(self);
+        let DecisionReply::Page { records, next } =
+            authority.decision(&DecisionRequest::Unresolved {
+                cursor: *cursor,
+                limit: MAX_DECISION_PAGE,
+            })?
+        else {
+            return Err(Error::outcome_unknown("missing decision page"));
+        };
+        *cursor = next.unwrap_or_default();
+        let mut count = 0;
+        for mut r in records {
+            if r.decision.is_none() && self.decision_clock.now_ms() >= r.deadline_ms {
+                // Publish the abort before delivering anything. A concurrent
+                // commit or generation change defeats this exact reservation CAS.
+                let reply = authority.decision(&DecisionRequest::Decide {
+                    reservation: r.reservation.clone(),
+                    revision: r.revision,
+                    outcome: Outcome::Abort,
+                    votes: Vec::new(),
+                })?;
+                let DecisionReply::Record(winner) = reply else {
+                    continue;
+                };
+                if winner.reservation != r.reservation {
+                    continue;
+                }
+                r = winner;
+            }
+            let Some(outcome) = r.decision else { continue };
+            for (index, p) in r.reservation.participants.iter().enumerate() {
+                if r.acknowledged.binary_search(p).is_ok() {
+                    continue;
+                }
+                let decision_id = r.reservation.id;
+                let remote;
+                let port: &dyn TablePort = match r.reservation.groups.get(index) {
+                    Some(&group) if group != self.config.group_id => {
+                        let Ok(client) = self.decision_routes.remote(group) else {
+                            continue;
+                        };
+                        remote = client;
+                        &remote
+                    }
+                    _ => self,
+                };
+                let result = match outcome {
+                    Outcome::Commit => port.commit_transact(&CommitTransactReq {
+                        decision_id,
+                        table_id: p.table,
+                        tx_id: p.action,
+                        partition_id: p.partition,
+                    }),
+                    Outcome::Abort => port.abort_transact(&AbortTransactReq {
+                        decision_id,
+                        table_id: p.table,
+                        tx_id: p.action,
+                        partition_id: p.partition,
+                    }),
+                };
+                if result.is_ok() {
+                    r.acknowledge(&authority, *p)?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 }

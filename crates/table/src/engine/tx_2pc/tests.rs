@@ -115,6 +115,7 @@ fn canonical_binary_2pc_request_hash_is_deterministic_and_sensitive() -> Result<
 #[test]
 fn prepared_tx_record_and_lock_holder_codec_contracts() -> Result<()> {
     let rec_with_hash = PreparedTxRecord {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([0x42; 16])),
         tx_id: TransactId([0x42; 16]),
         partition_id: PartitionId(7),
         table_id: TableId(99),
@@ -189,10 +190,16 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
     let tx_new = TransactId([3; 16]);
     let pid = PartitionId(1);
 
+    let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+    engine.attach_decisions(decisions.clone())?;
+    for id in [tx1, tx2, tx_new] {
+        decisions.reserve(id, tid, pid);
+    }
     // Prepare Update on k1 and Put on not-yet-existing k2.
     assert!(
         engine
             .prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx1),
                 tx_id: tx1,
                 partition_id: pid,
                 action: TransactWriteAction::Update {
@@ -207,6 +214,7 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
     assert!(
         engine
             .prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_new),
                 tx_id: tx_new,
                 partition_id: pid,
                 action: TransactWriteAction::Put {
@@ -321,6 +329,7 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
     // 5. Competing 2PC Prepare on k1 must fail with ItemLocked.
     assert_conflict(
         engine.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx2),
             tx_id: tx2,
             partition_id: pid,
             action: TransactWriteAction::Delete {
@@ -337,12 +346,16 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
     assert!(get(&engine, tid, tkey("k1", None), true)?.is_some());
 
     // 7. Committing tx1 and tx_new before lease expiry succeeds cleanly and releases locks.
+    decisions.finish(tx1, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx1),
         table_id: tid,
         tx_id: tx1,
         partition_id: pid,
     })?;
+    decisions.finish(tx_new, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_new),
         table_id: tid,
         tx_id: tx_new,
         partition_id: pid,
@@ -386,6 +399,11 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
     let tx_single = TransactId([0x30; 16]);
     let pid = PartitionId(4);
 
+    let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+    engine.attach_decisions(decisions.clone())?;
+    for id in [tx_put, tx_prep_old, tx_prep_new, tx_single] {
+        decisions.reserve(id, tid, pid);
+    }
     // Simulate coordinator preparing 3 rows at t=20_000 (expires_at_ms=25_000) and then crashing.
     for (tx_id, pk) in [
         (tx_put, "r-put"),
@@ -393,6 +411,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         (tx_single, "r-tx"),
     ] {
         engine.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_id),
             tx_id,
             partition_id: pid,
             action: TransactWriteAction::Update {
@@ -419,7 +438,12 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
     // Advance clock to exact expiration boundary (now_ms >= expires_at_ms).
     clock.store(25_000, Ordering::SeqCst);
 
-    // 1. Regular PutItem automatically reclaims r-put's expired lock.
+    // The lock remains a fence until authoritative resolution.
+    assert_conflict(
+        put(&engine, tid, row("r-put", "blocked")),
+        TableConflict::ItemLocked,
+    );
+    assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 2);
     put(&engine, tid, row("r-put", "recovered-put"))?;
     assert_eq!(
         get(&engine, tid, tkey("r-put", None), true)?
@@ -428,8 +452,9 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         Some(&AttributeValue::S("recovered-put".into()))
     );
 
-    // 2. New 2PC Prepare automatically reclaims r-prep's expired lock and commits cleanly.
+    // 2. New 2PC Prepare succeeds after recovery.
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_prep_new),
         tx_id: tx_prep_new,
         partition_id: pid,
         action: TransactWriteAction::Update {
@@ -439,7 +464,9 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
             condition: None,
         },
     })?;
+    decisions.finish(tx_prep_new, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_prep_new),
         table_id: tid,
         tx_id: tx_prep_new,
         partition_id: pid,
@@ -451,7 +478,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         Some(&AttributeValue::S("winner-tx2".into()))
     );
 
-    // 3. Single-node TransactWriteItems automatically reclaims r-tx's expired lock.
+    // 3. Single-node TransactWriteItems succeeds after recovery.
     engine.transact_write(&TransactWriteReq {
         client_request_token: None,
         items: vec![TransactWriteAction::Delete {
@@ -470,6 +497,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
     ] {
         assert_conflict(
             engine.commit_transact(&CommitTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                 table_id: tid,
                 tx_id,
                 partition_id: pid,
@@ -478,6 +506,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         );
         assert_conflict(
             engine.prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                 tx_id,
                 partition_id: pid,
                 action: TransactWriteAction::Update {
@@ -491,6 +520,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         );
         // Late Abort remains idempotent Ok(()).
         engine.abort_transact(&AbortTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_id),
             table_id: tid,
             tx_id,
             partition_id: pid,
@@ -525,6 +555,11 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     let tx_reprep = TransactId([0xA2; 16]);
     let pid = PartitionId(2);
 
+    let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+    engine.attach_decisions(decisions.clone())?;
+    for id in [tx_commit, tx_reprep] {
+        decisions.reserve(id, tid, pid);
+    }
     let act1 = TransactWriteAction::Update {
         table_id: tid,
         key: tkey("acct-1", None),
@@ -538,11 +573,13 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
         condition: None,
     };
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_commit),
         tx_id: tx_commit,
         partition_id: pid,
         action: act1,
     })?;
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_reprep),
         tx_id: tx_reprep,
         partition_id: pid,
         action: act2.clone(),
@@ -554,6 +591,7 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     // Direct late Commit must fail closed with TransactionAborted and durably persist 2pc_done=[0, ts].
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_commit),
             table_id: tid,
             tx_id: tx_commit,
             partition_id: pid,
@@ -563,6 +601,7 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     // Retried Prepare after TTL expiry must also fail closed and durably persist 2pc_done=[0, ts].
     assert_conflict(
         engine.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_reprep),
             tx_id: tx_reprep,
             partition_id: pid,
             action: act2,
@@ -574,6 +613,7 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     clock.store(50_500, Ordering::SeqCst);
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_commit),
             table_id: tid,
             tx_id: tx_commit,
             partition_id: pid,
@@ -582,6 +622,7 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     );
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_reprep),
             table_id: tid,
             tx_id: tx_reprep,
             partition_id: pid,
@@ -619,8 +660,14 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
     let tx_act = TransactId([0xB2; 16]);
     let tx_com = TransactId([0xB3; 16]);
 
+    let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+    engine.attach_decisions(decisions.clone())?;
+    for id in [tx_exp, tx_act, tx_com] {
+        decisions.reserve(id, tid, pid);
+    }
     // Prepare k-expired and k-committed at t=10_000 (expires_at=12_000); commit k-committed.
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_exp),
         tx_id: tx_exp,
         partition_id: pid,
         action: TransactWriteAction::Update {
@@ -631,6 +678,7 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
         },
     })?;
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_com),
         tx_id: tx_com,
         partition_id: pid,
         action: TransactWriteAction::Update {
@@ -640,7 +688,9 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
             condition: None,
         },
     })?;
+    decisions.finish(tx_com, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_com),
         table_id: tid,
         tx_id: tx_com,
         partition_id: pid,
@@ -649,6 +699,7 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
     // Advance to t=11_500 and prepare k-active (expires_at=13_500).
     clock.store(11_500, Ordering::SeqCst);
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_act),
         tx_id: tx_act,
         partition_id: pid,
         action: TransactWriteAction::Update {
@@ -666,6 +717,7 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
     // k-expired is now unlocked for writes, and late commit of tx_exp fails closed.
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(tx_exp),
             table_id: tid,
             tx_id: tx_exp,
             partition_id: pid,
@@ -690,7 +742,9 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
         }),
         TableConflict::ItemLocked,
     );
+    decisions.finish(tx_act, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_act),
         table_id: tid,
         tx_id: tx_act,
         partition_id: pid,
@@ -792,8 +846,14 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
     let tx_committed = TransactId([0xD2; 16]);
     let tx_aborted = TransactId([0xD3; 16]);
 
+    let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+    engine.attach_decisions(decisions.clone())?;
+    for id in [tx_crashed, tx_committed, tx_aborted] {
+        decisions.reserve(id, tid, pid);
+    }
     // 1. Crashed prepare (expires at 105_000).
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_crashed),
         tx_id: tx_crashed,
         partition_id: pid,
         action: TransactWriteAction::Update {
@@ -805,6 +865,7 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
     })?;
     // 2. Committed 2PC transaction (decided at 100_000, done expires at 700_000).
     engine.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_committed),
         tx_id: tx_committed,
         partition_id: pid,
         action: TransactWriteAction::Update {
@@ -814,13 +875,17 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
             condition: None,
         },
     })?;
+    decisions.finish(tx_committed, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_committed),
         table_id: tid,
         tx_id: tx_committed,
         partition_id: pid,
     })?;
     // 3. Explicitly aborted 2PC transaction (decided at 100_000, done expires at 700_000).
+    decisions.finish(tx_aborted, contracts::table::decision::Outcome::Abort);
     engine.abort_transact(&AbortTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_aborted),
         table_id: tid,
         tx_id: tx_aborted,
         partition_id: pid,
@@ -967,13 +1032,31 @@ mod secondary_keys {
         }
     }
 
+    #[derive(Clone)]
     struct Shards(Vec<Arc<Participant>>);
+    struct TestAuthority(std::sync::Weak<Participant>);
+    impl DecisionPort for TestAuthority {
+        fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+            Shards(vec![self.0.upgrade().unwrap()]).decision(request)
+        }
+    }
+    impl Shards {
+        fn attach(&self) -> Result<()> {
+            for shard in &self.0 {
+                shard
+                    .engine
+                    .attach_decisions(Arc::new(TestAuthority(Arc::downgrade(&self.0[0]))))?;
+            }
+            Ok(())
+        }
+    }
 
     impl DecisionPort for Shards {
         fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
             // The first shard hosts the shared decision table for this fixture.
             let engine = &self.0[0].engine;
             transport::table_2pc::decision::DecisionStore {
+                clock: &model::time::SystemClock,
                 table: engine,
                 directory: engine,
                 ensure: engine,
@@ -995,6 +1078,7 @@ mod secondary_keys {
                 .map(|(index, shard)| {
                     let pid = index as u64 + 1;
                     ResolvedTxAction {
+                        group: None,
                         index,
                         table_id: ID,
                         partition_id: PartitionId(pid),
@@ -1018,6 +1102,7 @@ mod secondary_keys {
                 _dir: dir,
             }));
         }
+        shards.attach()?;
         let keys = ["nova", "luna", "ursa", "vega"];
         let sparse = keys.map(|pk| TransactWriteAction::Put {
             table_id: ID,
@@ -1117,6 +1202,7 @@ mod secondary_keys {
                 _dir: dir,
             }));
         }
+        shards.attach()?;
         let req = TransactWriteReq {
             items,
             client_request_token: None,
@@ -1171,11 +1257,20 @@ mod secondary_keys {
                 .collect();
         };
         attach_clock(&mut cluster.primary_engines);
+        let decisions: Vec<_> = (0..4)
+            .map(|i| {
+                let d = Arc::new(contracts::table::decision::TestDecisions::default());
+                d.reserve(TransactId([11; 16]), ID, PartitionId(i + 1));
+                d.reserve(TransactId([12; 16]), platform, PartitionId(i + 1));
+                d
+            })
+            .collect();
         let added = "z".repeat(20 * 1024);
         let request = |table_id, i: usize, id| {
             let mut update = set_val_update(&added);
             update.expression = "SET extra = :v".into();
             PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(TransactId([id; 16])),
                 tx_id: TransactId([id; 16]),
                 partition_id: PartitionId(i as u64 + 1),
                 action: TransactWriteAction::Update {
@@ -1187,6 +1282,7 @@ mod secondary_keys {
             }
         };
         for (i, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.attach_decisions(decisions[i].clone())?;
             engine.create_table(&simple_schema(ID, "quasar_user", "pk", false))?;
             engine.create_table(&schema)?;
             put(engine, ID, seed(i))?;
@@ -1207,6 +1303,7 @@ mod secondary_keys {
         cluster.restart();
         attach_clock(&mut cluster.primary_engines);
         for (i, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.attach_decisions(decisions[i].clone())?;
             let req = request(platform, i, 12);
             engine.prepare_transact_item(&req)?;
             let key = super::PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
@@ -1228,7 +1325,9 @@ mod secondary_keys {
             );
             assert_conflict(engine.delete_table(platform), TableConflict::ItemLocked);
             if i == 0 {
+                decisions[i].finish(req.tx_id, contracts::table::decision::Outcome::Commit);
                 let commit = CommitTransactReq {
+                    decision_id: contracts::table::decision::DecisionId::table(req.tx_id),
                     table_id: platform,
                     tx_id: req.tx_id,
                     partition_id: req.partition_id,
@@ -1238,7 +1337,9 @@ mod secondary_keys {
                 engine.commit_transact(&commit)?;
                 assert_eq!(engine.store().generation()?, generation);
             } else if i == 1 {
+                decisions[i].finish(req.tx_id, contracts::table::decision::Outcome::Abort);
                 engine.abort_transact(&AbortTransactReq {
+                    decision_id: contracts::table::decision::DecisionId::table(req.tx_id),
                     table_id: platform,
                     tx_id: req.tx_id,
                     partition_id: req.partition_id,
@@ -1248,6 +1349,7 @@ mod secondary_keys {
                 if i == 2 {
                     assert_conflict(
                         engine.commit_transact(&CommitTransactReq {
+                            decision_id: contracts::table::decision::DecisionId::table(req.tx_id),
                             table_id: platform,
                             tx_id: req.tx_id,
                             partition_id: req.partition_id,
@@ -1284,7 +1386,8 @@ mod secondary_keys {
             engine.delete_table(platform)?;
             engine.delete_table(ID)?;
         }
-        for engine in cluster.primary_engines.drain(..) {
+        for (i, engine) in cluster.primary_engines.drain(..).enumerate() {
+            engine.attach_decisions(decisions[i].clone())?;
             let engine = engine.with_clock(Arc::new(|| u64::MAX));
             engine.sweep_expired_2pc_state_once(32)?;
         }
@@ -1305,4 +1408,139 @@ mod secondary_keys {
         }
         Ok(())
     }
+}
+
+#[test]
+fn paused_duplicate_cannot_reinstall_after_marker_gc_or_attempt_change() -> Result<()> {
+    use contracts::table::decision::*;
+    use std::sync::{Barrier, atomic::AtomicBool};
+
+    struct PausedLookup {
+        rows: TestDecisions,
+        pause: AtomicBool,
+        gate: Barrier,
+    }
+    impl DecisionPort for PausedLookup {
+        fn decision(&self, req: &DecisionRequest) -> Result<DecisionReply> {
+            let reply = self.rows.decision(req)?;
+            if matches!(req, DecisionRequest::Lookup(_)) && self.pause.swap(false, Ordering::SeqCst)
+            {
+                self.gate.wait();
+                self.gate.wait();
+            }
+            Ok(reply)
+        }
+    }
+    let cluster = crate::test_support::K4TableCluster::new("prepare-gc")?;
+    for (i, base) in cluster.primary_engines.iter().enumerate() {
+        let abort = i % 2 == 1;
+        let table = TableId(85);
+        let partition = PartitionId(i as u64 + 1);
+        let id = DecisionId::table(TransactId([i as u8 + 1; 16]));
+        let clock = Arc::new(AtomicU64::new(1000));
+        let read = clock.clone();
+        let engine = base
+            .clone()
+            .with_clock(Arc::new(move || read.load(Ordering::SeqCst)));
+        engine.create_table(&simple_schema(table, "paused", "pk", false))?;
+        let authority = Arc::new(PausedLookup {
+            rows: TestDecisions::default(),
+            pause: AtomicBool::new(false),
+            gate: Barrier::new(2),
+        });
+        engine.attach_decisions(authority.clone())?;
+        let prepare = |attempt| -> Result<_> {
+            let action = id.action(attempt, 0);
+            let reservation = Reservation {
+                groups: vec![],
+                id,
+                digest: [7; 32],
+                attempt,
+                participants: vec![Participant {
+                    table,
+                    partition,
+                    action,
+                }],
+            };
+            assert!(matches!(
+                authority.decision(&DecisionRequest::Reserve(reservation))?,
+                DecisionReply::Record(_)
+            ));
+            let req = PrepareTransactReq {
+                decision_id: id,
+                tx_id: action,
+                partition_id: partition,
+                action: TransactWriteAction::Update {
+                    table_id: table,
+                    key: tkey("k", None),
+                    condition: None,
+                    update: UpdateExpr {
+                        expression: "ADD n :one".into(),
+                        expr_attr_names: Default::default(),
+                        expr_attr_values: [(":one".into(), AttributeValue::N("1".into()))].into(),
+                    },
+                },
+            };
+            engine.prepare_transact_item(&req)?;
+            Ok(req)
+        };
+        let original = prepare(1)?;
+        authority.pause.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| -> Result<()> {
+            let pending = scope.spawn(|| engine.prepare_transact_item(&original));
+            authority.gate.wait();
+            let finish = |req: &PrepareTransactReq, outcome| -> Result<()> {
+                authority.rows.finish(id.transaction, outcome);
+                match outcome {
+                    Outcome::Commit => engine.commit_transact(&CommitTransactReq {
+                        decision_id: id,
+                        tx_id: req.tx_id,
+                        table_id: table,
+                        partition_id: partition,
+                    })?,
+                    Outcome::Abort => engine.abort_transact(&AbortTransactReq {
+                        decision_id: id,
+                        tx_id: req.tx_id,
+                        table_id: table,
+                        partition_id: partition,
+                    })?,
+                }
+                clock.fetch_add(TX_DONE_TTL_MS, Ordering::SeqCst);
+                assert_eq!(engine.sweep_expired_2pc_state_once(8)?, 1);
+                Ok(())
+            };
+            let result = (|| -> Result<()> {
+                if abort {
+                    finish(&original, Outcome::Abort)?;
+                    finish(&prepare(2)?, Outcome::Commit)?;
+                } else {
+                    finish(&original, Outcome::Commit)?;
+                }
+                Ok(())
+            })();
+            authority.gate.wait();
+            result?;
+            let late = pending.join().unwrap();
+            if abort {
+                assert!(late.is_err());
+            } else {
+                assert!(late?.prepared);
+            }
+            Ok(())
+        })?;
+        clock.fetch_add(TX_DONE_TTL_MS, Ordering::SeqCst);
+        assert_eq!(engine.sweep_expired_2pc_state_once(8)?, 0);
+        for replica in [&engine, &cluster.follower_engines[i]] {
+            assert_eq!(
+                get(replica, table, tkey("k", None), true)?
+                    .unwrap()
+                    .get("n"),
+                Some(&AttributeValue::N("1".into()))
+            );
+            for prefix in [b"2pc/".as_slice(), b"2pc_lock/", b"2pc_gc/", b"2pc_done/"] {
+                assert_eq!(count_global_prefix(replica, prefix)?, 0);
+            }
+        }
+    }
+    Ok(())
 }

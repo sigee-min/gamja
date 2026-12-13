@@ -565,6 +565,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     );
     assert!(
         gw.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(TransactId([3; 16])),
             tx_id: TransactId([3; 16]),
             partition_id: PartitionId(1),
             action: del_act
@@ -572,11 +573,13 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .prepared
     );
     gw.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([3; 16])),
         table_id: tid,
         tx_id: TransactId([3; 16]),
         partition_id: PartitionId(1),
     })?;
     gw.abort_transact(&AbortTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(TransactId([4; 16])),
         table_id: tid,
         tx_id: TransactId([4; 16]),
         partition_id: PartitionId(1),

@@ -19,9 +19,9 @@ use model::{Error, Result, binary::BinaryWriter};
 /// page and optional `SnapshotResyncCursor`:
 /// - `seal_versioned_frame`: 6B magic + 2B version + 32B BLAKE3 trailer = 40B
 /// - reply header: 1B flags + 8B revision + 8B epoch + 16B leader_id + 2B leader_addr len = 35B
-/// - `ClusterMapEpoch` fixed fields: 24B (epoch/revision/min_term) + 12B (3x u32 counts) = 36B
+/// - `ClusterMapEpoch` fixed fields: 24B (epoch/revision/min_term) + 12B (3x u32 counts) + up to 17B (decision group) = 53B
 /// - `SnapshotResyncCursor`: 20B (revision + 3x u32 offsets)
-const FULL_RESYNC_PAGE_FIXED_OVERHEAD: usize = 40 + 35 + 36 + 20;
+const FULL_RESYNC_PAGE_FIXED_OVERHEAD: usize = 40 + 35 + 53 + 20;
 
 /// Encode one bounded `<= MAX_CTRL_FRAME_BYTES` page of a full-resync [`WatchTopologyDeltaReply`].
 ///
@@ -186,6 +186,7 @@ pub fn encode_full_resync_page(
             epoch: snapshot.epoch,
             revision: snapshot.revision,
             min_term: snapshot.min_term,
+            decision_group: snapshot.decision_group,
             agents: page_agents,
             replica_groups: page_groups,
             unavailable_replicas: page_unavail,
@@ -233,6 +234,7 @@ impl FullResyncAssembler {
                 if existing.revision != page.revision
                     || existing.epoch != page.epoch
                     || existing.min_term != page.min_term
+                    || existing.decision_group != page.decision_group
                 {
                     return Err(Error::Corruption(
                         "full-resync page metadata drifted across pages".into(),
@@ -282,6 +284,7 @@ impl FullResyncAssembler {
             epoch: page.epoch,
             revision: page.revision,
             min_term: page.min_term,
+            decision_group: page.decision_group,
             agents: Vec::new(),
             replica_groups: Vec::new(),
             unavailable_replicas: Vec::new(),

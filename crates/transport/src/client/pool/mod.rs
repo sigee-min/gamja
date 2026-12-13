@@ -110,6 +110,7 @@ struct PoolState {
     generation: u64,
     endpoints: Vec<AgentEndpoint>,
     group_leaders: BTreeMap<ReplicaGroupId, ReplicaId>,
+    decision_group: Option<ReplicaGroupId>,
     group_topology_active: bool,
     config: AgentPoolConfig,
 }
@@ -133,11 +134,6 @@ pub struct AgentPool {
 }
 
 impl AgentPool {
-    /// Pin the pool to a single `GAMJA_AGENT` endpoint (no controller discovery required).
-    pub fn direct(endpoint: AgentEndpoint, config: AgentPoolConfig) -> Result<Self> {
-        Self::new(vec![endpoint], config)
-    }
-
     /// Initialize the pool from a seed list of agent endpoints.
     pub fn new(endpoints: Vec<AgentEndpoint>, config: AgentPoolConfig) -> Result<Self> {
         validate_endpoints(&endpoints)?;
@@ -148,6 +144,7 @@ impl AgentPool {
                     generation: 1,
                     endpoints,
                     group_leaders: BTreeMap::new(),
+                    decision_group: None,
                     group_topology_active: false,
                     config,
                 }),
@@ -171,7 +168,7 @@ impl AgentPool {
 
     /// Atomically replace the discovered agent set when `revision` advances.
     pub fn replace_endpoints(&self, revision: u64, endpoints: Vec<AgentEndpoint>) -> Result<()> {
-        self.replace_topology_inner(revision, Some(endpoints), None)
+        self.replace_topology_inner(revision, Some(endpoints), None, None)
     }
 
     /// Atomically replace group leader mappings from discovered `ReplicaGroupRecord`s.
@@ -180,7 +177,7 @@ impl AgentPool {
         revision: u64,
         replica_groups: &[ReplicaGroupRecord],
     ) -> Result<()> {
-        self.replace_topology_inner(revision, None, Some(replica_groups))
+        self.replace_topology_inner(revision, None, Some(replica_groups), None)
     }
 
     /// Atomically replace both discovered endpoints and group leader mappings when `revision` advances.
@@ -190,7 +187,24 @@ impl AgentPool {
         endpoints: Vec<AgentEndpoint>,
         replica_groups: &[ReplicaGroupRecord],
     ) -> Result<()> {
-        self.replace_topology_inner(revision, Some(endpoints), Some(replica_groups))
+        self.publish_topology(revision, endpoints, replica_groups, None)
+    }
+
+    /// Publish the controller's immutable decision binding alongside the leader map.
+    /// Membership-only refreshes cannot clear or replace a known binding.
+    pub(crate) fn publish_topology(
+        &self,
+        revision: u64,
+        endpoints: Vec<AgentEndpoint>,
+        replica_groups: &[ReplicaGroupRecord],
+        decision_group: Option<ReplicaGroupId>,
+    ) -> Result<()> {
+        self.replace_topology_inner(
+            revision,
+            Some(endpoints),
+            Some(replica_groups),
+            decision_group,
+        )
     }
 
     fn replace_topology_inner(
@@ -198,6 +212,7 @@ impl AgentPool {
         revision: u64,
         endpoints: Option<Vec<AgentEndpoint>>,
         replica_groups: Option<&[ReplicaGroupRecord]>,
+        decision_group: Option<ReplicaGroupId>,
     ) -> Result<()> {
         let (next_gen, old_primary_lost, dead_addrs) = {
             let _write = self.inner.write_lock.lock();
@@ -225,6 +240,14 @@ impl AgentPool {
                     .filter(|g| !g.sub_quorum_fail_closed)
                     .map(|g| (g.group_id, g.leader_replica))
                     .collect();
+                if let Some(home) = decision_group {
+                    home.validate()?;
+                    if next.decision_group.is_some_and(|saved| saved != home) {
+                        return Err(Error::corruption("decision group changed"));
+                    }
+                    changed |= next.decision_group.is_none();
+                    next.decision_group = Some(home);
+                }
                 if next.group_leaders != next_leaders {
                     next.group_leaders = next_leaders;
                     changed = true;
@@ -380,43 +403,6 @@ impl AgentPool {
     pub fn primary_endpoint(&self) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         select_primary(&state.endpoints).cloned()
-    }
-
-    /// Resolve the ready leader endpoint for `group_id` if explicitly mapped in `group_leaders`.
-    /// Returns `None` when `group_id` is unmapped or its leader endpoint is not ready.
-    pub fn try_group_endpoint(&self, group_id: ReplicaGroupId) -> Option<AgentEndpoint> {
-        let state = self.inner.state.load();
-        let &leader = state.group_leaders.get(&group_id)?;
-        state
-            .endpoints
-            .iter()
-            .find(|ep| ep.replica_id == Some(leader) && ep.ready)
-            .cloned()
-    }
-
-    /// Resolve the leader endpoint for `group_id`.
-    ///
-    /// When no `ReplicaGroup` leader mappings have been published yet (`group_leaders` empty,
-    /// e.g. single-node direct mode or pre-group bootstrap), routes to the primary endpoint.
-    /// Once `group_leaders` is populated, fails closed with [`Error::ResourceExhausted`] when
-    /// `group_id` is unmapped or its leader is not ready — never silently misrouting to an
-    /// arbitrary primary agent.
-    pub fn group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
-        let state = self.inner.state.load();
-        if let Some(&leader) = state.group_leaders.get(&group_id)
-            && let Some(ep) = state
-                .endpoints
-                .iter()
-                .find(|ep| ep.replica_id == Some(leader) && ep.ready)
-        {
-            return Ok(ep.clone());
-        }
-        if !state.group_topology_active && state.group_leaders.is_empty() {
-            return select_primary(&state.endpoints).cloned();
-        }
-        Err(Error::ResourceExhausted(
-            format!("replica group leader unavailable for group {group_id}").into(),
-        ))
     }
 
     /// Returns `true` when 2 or more healthy `ReplicaGroup` leaders are active.

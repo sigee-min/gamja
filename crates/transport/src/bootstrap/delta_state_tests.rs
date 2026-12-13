@@ -60,6 +60,7 @@ fn snapshot(
         epoch,
         revision,
         min_term: epoch,
+        decision_group: None,
         agents,
         replica_groups: groups,
         unavailable_replicas,

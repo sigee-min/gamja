@@ -31,6 +31,7 @@ pub struct ClusterMapState {
     active_features: Arc<[String]>,
     revision: u64,
     cluster_epoch: u64,
+    decision_group: Option<ReplicaGroupId>,
     agents: BTreeMap<ReplicaId, AgentRecord>,
     replica_groups: BTreeMap<ReplicaGroupId, ReplicaGroupRecord>,
     unavailable_replicas: BTreeSet<ReplicaId>,
@@ -134,6 +135,7 @@ impl ClusterMapState {
             active_features: std::mem::take(&mut self.active_features),
             revision: full.revision,
             cluster_epoch: full.epoch,
+            decision_group: full.decision_group,
             agents,
             replica_groups,
             unavailable_replicas,
@@ -209,10 +211,26 @@ impl ClusterMapState {
             epoch: self.cluster_epoch,
             revision: self.revision,
             min_term: self.cluster_epoch,
+            decision_group: self.decision_group,
             agents: self.agents.values().cloned().collect(),
             replica_groups: self.replica_groups.values().cloned().collect(),
             unavailable_replicas: self.unavailable_replicas.iter().copied().collect(),
         }
+    }
+
+    /// Point lookup on the published map. Exclude unavailable leaders before
+    /// constructing a peer client and avoid materializing all agent endpoints.
+    pub fn group_leader(&self, group: ReplicaGroupId) -> Option<AgentEndpoint> {
+        let record = self.replica_groups.get(&group)?;
+        if record.sub_quorum_fail_closed
+            || self.unavailable_replicas.contains(&record.leader_replica)
+        {
+            return None;
+        }
+        let leader = self.agents.get(&record.leader_replica)?;
+        agents_to_endpoints_with_groups([leader], [record])
+            .pop()
+            .filter(|ep| ep.ready)
     }
 
     /// Deterministic [`AgentEndpoint`]s derived locally from the cluster map.
@@ -226,7 +244,12 @@ impl ClusterMapState {
             return Ok(());
         }
         let groups: Vec<ReplicaGroupRecord> = self.replica_groups.values().cloned().collect();
-        pool.replace_topology(self.revision, self.endpoints(), &groups)
+        pool.publish_topology(
+            self.revision,
+            self.endpoints(),
+            &groups,
+            self.decision_group,
+        )
     }
 }
 

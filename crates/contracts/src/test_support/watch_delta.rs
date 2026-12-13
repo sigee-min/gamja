@@ -34,6 +34,7 @@ pub fn watch_delta_snapshot_body(
             epoch: 1,
             revision,
             min_term: 1,
+            decision_group: None,
             agents: agents.to_vec(),
             replica_groups: replica_groups.to_vec(),
             unavailable_replicas,

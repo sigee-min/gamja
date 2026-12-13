@@ -116,8 +116,10 @@ impl TablePort for MockParticipant {
         }
     }
 
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        self.state.lock().commit_calls += 1;
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        let mut state = self.state.lock();
+        state.commit_calls += 1;
+        state.held_locks.remove(&(req.tx_id, req.partition_id));
         Ok(())
     }
 
@@ -142,6 +144,8 @@ impl TablePort for MockParticipant {
 }
 
 struct StaticResolver {
+    lose_decision_reply: std::sync::atomic::AtomicBool,
+    decisions: contracts::table::decision::TestDecisions,
     ports: Vec<(PartitionId, Arc<dyn TablePort>)>,
     refreshes: AtomicUsize,
 }
@@ -150,6 +154,8 @@ impl StaticResolver {
     fn new(ports: Vec<(PartitionId, Arc<dyn TablePort>)>) -> Self {
         Self {
             ports,
+            decisions: Default::default(),
+            lose_decision_reply: Default::default(),
             refreshes: AtomicUsize::new(0),
         }
     }
@@ -160,8 +166,14 @@ impl StaticResolver {
 }
 
 impl DecisionPort for StaticResolver {
-    fn decision(&self, _: &DecisionRequest) -> model::Result<DecisionReply> {
-        panic!("coordinator must not access decisions before adoption")
+    fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        let reply = self.decisions.decision(request)?;
+        if matches!(request, DecisionRequest::Decide { .. })
+            && self.lose_decision_reply.swap(false, Ordering::SeqCst)
+        {
+            return Err(Error::outcome_unknown("lost durable decision reply"));
+        }
+        Ok(reply)
     }
 }
 impl Tx2pcResolver for StaticResolver {
@@ -175,6 +187,7 @@ impl Tx2pcResolver for StaticResolver {
             .iter()
             .enumerate()
             .map(|(index, (pid, port))| ResolvedTxAction {
+                group: None,
                 index,
                 table_id: TableId(42),
                 partition_id: *pid,
@@ -228,8 +241,8 @@ fn prepared_participant_abort_failure_returns_outcome_unknown_and_rolls_back_pee
     assert_eq!(p1.snapshot(), (1, 0, 1, 1));
     // P2 is healthy and must still be aborted with zero residual locks.
     assert_eq!(p2.snapshot(), (1, 0, 1, 0));
-    // P3 rejected prepare definitely, so it never held a lock and needed no abort.
-    assert_eq!(p3.snapshot(), (1, 0, 0, 0));
+    // Even a rejected prepare receives the terminal fence for delayed deliveries.
+    assert_eq!(p3.snapshot(), (1, 0, 1, 0));
 }
 
 #[test]
@@ -285,6 +298,35 @@ fn partition_moved_does_not_retry_when_prepared_abort_fails() {
 
     // Every participant saw only attempt 1; P1 still holds its lock, P3 was cleaned up.
     assert_eq!(p1.snapshot(), (1, 0, 1, 1));
-    assert_eq!(p2.snapshot(), (1, 0, 0, 0));
+    assert_eq!(p2.snapshot(), (1, 0, 1, 0));
     assert_eq!(p3.snapshot(), (1, 0, 1, 0));
+}
+
+#[test]
+fn lost_decision_reply_defers_all_delivery_and_replay_skips_prepare() {
+    let peers: Vec<_> = (0..4)
+        .map(|_| MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok))
+        .collect();
+    let resolver = StaticResolver::new(
+        peers
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (PartitionId(i as u64 + 1), p.clone() as Arc<dyn TablePort>))
+            .collect(),
+    );
+    let mut req = three_item_req("decision-ack-loss");
+    req.items.push(put_action("d"));
+    resolver.lose_decision_reply.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        Table2pcCoordinator::execute(&resolver, &req),
+        Err(Tx2pcError::OutcomeUnknown(_))
+    ));
+    for p in &peers {
+        assert_eq!(p.snapshot(), (1, 0, 0, 1));
+    }
+    Table2pcCoordinator::execute(&resolver, &req).unwrap();
+    Table2pcCoordinator::execute(&resolver, &req).unwrap();
+    for p in &peers {
+        assert_eq!(p.snapshot(), (1, 1, 0, 0));
+    }
 }

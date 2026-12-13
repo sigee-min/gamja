@@ -337,6 +337,7 @@ impl ConcurrencyProbe {
 }
 
 pub struct MapCluster<P> {
+    decisions: contracts::table::decision::TestDecisions,
     pub schemas: Mutex<BTreeMap<String, TableSchema>>,
     pub dirs: Mutex<BTreeMap<TableId, Arc<PartitionDirectorySnapshot>>>,
     pub refreshed_dir: Mutex<Option<Arc<PartitionDirectorySnapshot>>>,
@@ -362,6 +363,7 @@ impl<P> MapCluster<P> {
         }
         Arc::new(Self {
             schemas: Mutex::new(schemas),
+            decisions: Default::default(),
             dirs: Mutex::new(dirs),
             refreshed_dir: Mutex::new(None),
             ports: Mutex::new(ports),
@@ -458,6 +460,9 @@ impl<P: Send + Sync + 'static> TableControlPlane for MapCluster<P> {
 }
 
 impl<P: TablePort + TableScanPort + Send + Sync + 'static> PartitionExecutor for MapCluster<P> {
+    fn decisions(&self) -> model::Result<&dyn contracts::table::decision::DecisionPort> {
+        Ok(&self.decisions)
+    }
     fn resolve_schema(&self, name: &str) -> Result<Arc<TableSchema>, DynamoError> {
         self.schemas
             .lock()

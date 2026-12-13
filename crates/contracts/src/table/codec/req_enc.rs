@@ -241,10 +241,10 @@ impl Writer<'_> {
             TableRpcRequest::TransactWrite(r) => self.write_transact_write(r),
             TableRpcRequest::PrepareTransact(r) => self.write_prepare_transact(r),
             TableRpcRequest::CommitTransact(r) => {
-                self.write_transact_decision(10, r.table_id, r.tx_id, r.partition_id)
+                self.write_transact_decision(10, r.decision_id, r.table_id, r.tx_id, r.partition_id)
             }
             TableRpcRequest::AbortTransact(r) => {
-                self.write_transact_decision(11, r.table_id, r.tx_id, r.partition_id)
+                self.write_transact_decision(11, r.decision_id, r.table_id, r.tx_id, r.partition_id)
             }
             TableRpcRequest::VectorQuery(r) => self.write_vector_query(r),
             TableRpcRequest::CompactVectors(r) => self.write_compact_vectors(r),
@@ -452,6 +452,7 @@ impl Writer<'_> {
     fn write_prepare_transact(&mut self, r: &PrepareTransactReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
         self.u8(9);
+        self.write_id(&r.decision_id)?;
         self.buf.extend_from_slice(&r.tx_id.0);
         self.u64(r.partition_id.0);
         self.write_tx_action(&r.action)
@@ -460,6 +461,7 @@ impl Writer<'_> {
     fn write_transact_decision(
         &mut self,
         tag: u8,
+        decision_id: crate::table::decision::DecisionId,
         table_id: TableId,
         tx_id: TransactId,
         partition_id: PartitionId,
@@ -468,6 +470,8 @@ impl Writer<'_> {
         tx_id.validate()?;
         partition_id.validate()?;
         self.u8(tag);
+        decision_id.transaction.validate()?;
+        self.write_id(&decision_id)?;
         self.u64(table_id.0);
         self.buf.extend_from_slice(&tx_id.0);
         self.u64(partition_id.0);

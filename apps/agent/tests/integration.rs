@@ -37,6 +37,8 @@ mod shield_sync;
 mod sqs_rpc;
 #[path = "integration/table_cdc.rs"]
 mod table_cdc;
+#[path = "integration/table_decision.rs"]
+mod table_decision;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
 #[path = "integration/wave16a_multishard.rs"]

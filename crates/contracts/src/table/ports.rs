@@ -97,6 +97,10 @@ pub trait TableSchemaAuthority: Send + Sync {
 
 /// Partition directory and table schema metadata lookup port.
 pub trait PartitionDirectoryPort: Send + Sync {
+    /// Live primary identity for a replicated decision store. Standalone engines are local.
+    fn decision_authority(&self) -> Result<Option<super::decision::DecisionAuthority>> {
+        Ok(None)
+    }
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema>;
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot>;

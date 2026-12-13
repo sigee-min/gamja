@@ -1,4 +1,4 @@
-//! Binary codecs for 2PC prepared transaction locks (`GJTL02`), CDC outbox (`GJCD01`), and key helpers.
+//! Binary codecs for 2PC prepared transaction locks (`GJTL04`), CDC outbox (`GJCD01`), and key helpers.
 
 use crate::{
     engine::{
@@ -49,6 +49,7 @@ pub fn decode_lock_holder(bytes: &[u8]) -> Result<(TransactId, PartitionId)> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedTxRecord {
+    pub decision_id: contracts::table::decision::DecisionId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
     pub table_id: TableId,
@@ -96,7 +97,7 @@ impl PreparedTxRecord {
         keys::global_meta_key(&suffix)
     }
 
-    /// Encodes this 2PC prepared transaction lock record in BLAKE3-sealed `GJTL02` format.
+    /// Encodes this 2PC prepared transaction lock record in BLAKE3-sealed `GJTL04` format.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.tx_id.validate()?;
         self.partition_id.validate()?;
@@ -112,6 +113,8 @@ impl PreparedTxRecord {
 
         let body_hint = 128 + self.row_key.len() + self.lock_key.len();
         seal_blake3_frame_with(LOCK_REC_MAGIC, body_hint, |out| {
+            self.decision_id.transaction.validate()?;
+            self.decision_id.encode_into(out);
             out.extend_from_slice(&self.tx_id.0);
             out.extend_from_slice(&self.partition_id.get().to_be_bytes());
             out.extend_from_slice(&self.table_id.get().to_be_bytes());
@@ -151,11 +154,13 @@ impl PreparedTxRecord {
         })
     }
 
-    /// Decodes a BLAKE3-sealed `GJTL02` 2PC prepared transaction lock record with strict bounds checks.
+    /// Decodes a BLAKE3-sealed `GJTL04` 2PC prepared transaction lock record with strict bounds checks.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         const MIN_BODY_BYTES: usize = 16 + 8 + 8 + 8 + 4 + 4 + 1 + 4;
         let body = verify_blake3_frame(bytes, LOCK_REC_MAGIC, MIN_BODY_BYTES)?;
         let mut cur = ByteCursor::new(body);
+        let decision_id = contracts::table::decision::DecisionId::decode_from(&mut cur)?;
+        decision_id.transaction.validate()?;
         let tx_id = TransactId(cur.read_bytes::<16>()?);
         tx_id.validate()?;
         let partition_id = PartitionId(cur.read_u64_be()?);
@@ -192,6 +197,7 @@ impl PreparedTxRecord {
         }
         cur.finish()?;
         Ok(Self {
+            decision_id,
             tx_id,
             partition_id,
             table_id,

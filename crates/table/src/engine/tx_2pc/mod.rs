@@ -2,6 +2,7 @@
 
 mod actions;
 mod gc;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -9,9 +10,9 @@ pub use self::gc::{TX_DONE_TTL_MS, TX_TOKEN_TTL_MS};
 
 use self::actions::{PlannedAction, extract_action_key, plan_action};
 use self::gc::{
-    abort_prepared_record_tx, decode_done_marker, decode_token_record, delete_done_marker_tx,
-    encode_token_record, gc_prepare_key, gc_token_key, sweep_expired_2pc_state_impl, tx_done_key,
-    tx_token_key, write_done_marker_tx,
+    abort_prepared_record_tx, decode_done_marker, decode_token_record, encode_token_record,
+    gc_prepare_key, gc_token_key, sweep_expired_2pc_state_impl, tx_done_key, tx_token_key,
+    write_done_marker_tx,
 };
 use crate::{
     engine::{
@@ -24,8 +25,8 @@ use crate::{
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
-    TABLE_KEY_PREFIX, TableConflict, TableId, TransactId, TransactWriteAction, TransactWriteReq,
-    TransactWriteResp, hash_transact_write_req,
+    TableConflict, TableId, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    hash_transact_write_req,
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
@@ -36,15 +37,9 @@ pub const DEFAULT_2PC_LOCK_TTL_MS: u64 = 30_000;
 /// Maximum configurable 2PC prepared-item lock lease TTL (5 minutes).
 pub const MAX_2PC_LOCK_TTL_MS: u64 = 300_000;
 
-enum PrepareOutcome {
-    Ready(PrepareTransactResp),
-    ExpiredAborted,
-}
-
 enum CommitOutcome {
     AlreadyCommitted,
     Committed(TableId),
-    ExpiredAborted,
 }
 
 fn stage_commit_decision(
@@ -60,84 +55,31 @@ fn stage_commit_decision(
         rec.tx_id,
         rec.partition_id,
     )?)?;
-    write_done_marker_tx(tx, rec.tx_id, rec.partition_id, rec.table_id, true, now_ms)
+    write_done_marker_tx(
+        tx,
+        rec.decision_id,
+        rec.tx_id,
+        rec.partition_id,
+        rec.table_id,
+        true,
+        now_ms,
+    )
 }
 
-fn table_id_from_row_key(r_key: &[u8]) -> TableId {
-    if r_key.len() >= TABLE_KEY_PREFIX.len() + 8
-        && r_key.starts_with(TABLE_KEY_PREFIX)
-        && let Ok(id) =
-            model::binary::read_u64_be(&r_key[TABLE_KEY_PREFIX.len()..TABLE_KEY_PREFIX.len() + 8])
-        && id != 0
-    {
-        return TableId(id);
-    }
-    TableId(1)
-}
-
-/// Enforces that `r_key` has no active 2PC prepare lock held by another transaction at `now_ms`.
-///
-/// If a lock exists for another `(holder_tx_id, holder_partition_id)`, loads its `PreparedTxRecord`:
-/// - If `now_ms >= rec.expires_at_ms` (or the prepared record is missing/already aborted),
-///   atomically aborts and reclaims the expired lock inside `tx` by deleting `lock_key`,
-///   `rec_key`, and its `2pc_gc/` index key, and writing `2pc_done = [0, now_ms]` + `2pc_gc/`
-///   so any late `Commit` from the dead coordinator fails closed with
-///   [`TableConflict::TransactionAborted`].
-/// - If the lock is still active (`now_ms < rec.expires_at_ms`), returns
-///   [`TableConflict::ItemLocked`].
+/// A conflicting writer never decides another transaction under a shard lock.
+/// The recovery worker releases the fence after consulting the authority.
 pub(crate) fn enforce_no_active_2pc_lock(
     tx: &mut TableWriteTx,
     r_key: &[u8],
     current_holder: Option<(TransactId, PartitionId)>,
-    now_ms: u64,
 ) -> Result<()> {
     let lock_key = PreparedTxRecord::global_lock_key(r_key)?;
-    let Some((holder_tx_id, holder_partition_id)) = tx.with_value(&lock_key, decode_lock_holder)?
-    else {
-        return Ok(());
-    };
-    if current_holder == Some((holder_tx_id, holder_partition_id)) {
-        return Ok(());
-    }
-
-    let holder_rec_key = PreparedTxRecord::global_record_key(holder_tx_id, holder_partition_id)?;
-    let holder_done_key = tx_done_key(holder_tx_id, holder_partition_id)?;
-    if tx
-        .with_value(&holder_done_key, decode_done_marker)?
-        .is_some()
+    if let Some(holder) = tx.with_value(&lock_key, decode_lock_holder)?
+        && current_holder != Some(holder)
     {
-        tx.delete(&lock_key)?;
-        if let Some(rec) = PreparedTxRecord::load_tx(tx, &holder_rec_key)? {
-            PreparedTxRecord::delete_tx(tx, &holder_rec_key)?;
-            tx.delete(&gc_prepare_key(
-                rec.expires_at_ms,
-                holder_tx_id,
-                holder_partition_id,
-            )?)?;
-        }
-        return Ok(());
+        return Err(TableConflict::ItemLocked.into());
     }
-
-    match PreparedTxRecord::load_tx(tx, &holder_rec_key)? {
-        Some(rec) if now_ms < rec.expires_at_ms => Err(TableConflict::ItemLocked.into()),
-        Some(rec) => {
-            let expected_holder = encode_lock_holder(holder_tx_id, holder_partition_id);
-            abort_prepared_record_tx(tx, &rec, &holder_rec_key, &expected_holder, now_ms)?;
-            Ok(())
-        }
-        None => {
-            tx.delete(&lock_key)?;
-            write_done_marker_tx(
-                tx,
-                holder_tx_id,
-                holder_partition_id,
-                table_id_from_row_key(r_key),
-                false,
-                now_ms,
-            )?;
-            Ok(())
-        }
-    }
+    Ok(())
 }
 
 impl TableEngine {
@@ -221,7 +163,7 @@ impl TableEngine {
                         ));
                     }
                     enforce_split_range_tx(tx, table_id, &key.pk)?;
-                    enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
+                    enforce_no_active_2pc_lock(tx, &r_key, None)?;
                     let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
                     seen_row_keys.insert(r_key);
                     let image = plan_action(action, &schema, &key, old.logical_item())?;
@@ -274,6 +216,9 @@ impl TableEngine {
     ) -> Result<PrepareTransactResp> {
         req.validate()?;
         let table_id = req.action.table_id();
+        if let Some(resp) = self.resolve_prepare(req)? {
+            return Ok(resp);
+        }
         let ctx = WriteContext {
             table_id,
             kind: WriteOpKind::PrepareTransact,
@@ -286,50 +231,39 @@ impl TableEngine {
 
         let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
-            if let Some((committed, decided_at_ms)) =
-                tx.with_value(&done_key, decode_done_marker)?
-            {
-                if now_ms < decided_at_ms.saturating_add(TX_DONE_TTL_MS) {
-                    return if committed {
-                        Ok(PrepareOutcome::Ready(PrepareTransactResp {
-                            prepared: true,
-                        }))
-                    } else {
-                        Err(TableConflict::TransactionAborted.into())
-                    };
-                }
-                delete_done_marker_tx(tx, req.tx_id, req.partition_id, decided_at_ms)?;
+            if let Some((committed, _)) = tx.with_value(&done_key, decode_done_marker)? {
+                return if committed {
+                    Ok(PrepareTransactResp { prepared: true })
+                } else {
+                    Err(TableConflict::TransactionAborted.into())
+                };
             }
             if let Some(existing) = PreparedTxRecord::load_tx(tx, &rec_key)? {
-                if now_ms >= existing.expires_at_ms {
-                    abort_prepared_record_tx(
-                        tx,
-                        &existing,
-                        &rec_key,
-                        &expected_lock_holder,
-                        now_ms,
-                    )?;
-                    return Ok(PrepareOutcome::ExpiredAborted);
-                }
-                if existing.action == req.action {
-                    return Ok(PrepareOutcome::Ready(PrepareTransactResp {
-                        prepared: true,
-                    }));
+                if existing.decision_id == req.decision_id && existing.action == req.action {
+                    return Ok(PrepareTransactResp { prepared: true });
                 }
                 return Err(TableConflict::TxIdPreparedWithDifferentAction.into());
+            }
+
+            // GC and phase two serialize on this shard. Once we see an
+            // undecided action here, no delivery can acknowledge it until
+            // this write publishes. A reclaimed marker alone proves nothing.
+            if let Some(resp) = self.check_admission(req)? {
+                return Ok(resp);
             }
 
             let schema = self.get_table_schema_for_write(tx, table_id)?;
             let key = extract_action_key(&req.action, &schema)?;
             enforce_split_range_tx(tx, table_id, &key.pk)?;
             let r_key = keys::row_key(table_id, &key)?;
-            enforce_no_active_2pc_lock(tx, &r_key, Some((req.tx_id, req.partition_id)), now_ms)?;
+            enforce_no_active_2pc_lock(tx, &r_key, Some((req.tx_id, req.partition_id)))?;
             let lock_key = PreparedTxRecord::global_lock_key(&r_key)?;
 
             let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
             let update_image = plan_action(&req.action, &schema, &key, old.logical_item())?;
             let expires_at_ms = now_ms.saturating_add(self.tx_lock_ttl_ms);
             let record = PreparedTxRecord {
+                decision_id: req.decision_id,
                 tx_id: req.tx_id,
                 partition_id: req.partition_id,
                 table_id,
@@ -363,19 +297,24 @@ impl TableEngine {
                 &gc_prepare_key(expires_at_ms, req.tx_id, req.partition_id)?,
                 &table_id.get().to_be_bytes(),
             )?;
-            Ok(PrepareOutcome::Ready(PrepareTransactResp {
-                prepared: true,
-            }))
+            Ok(PrepareTransactResp { prepared: true })
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        match outcome {
-            PrepareOutcome::Ready(resp) => Ok(resp),
-            PrepareOutcome::ExpiredAborted => Err(TableConflict::TransactionAborted.into()),
-        }
+        Ok(outcome)
     }
 
     pub(crate) fn commit_transact_impl(&self, req: &CommitTransactReq) -> Result<()> {
         req.validate()?;
+        self.resolve_delivery(
+            req.decision_id,
+            req.table_id,
+            req.tx_id,
+            req.partition_id,
+            true,
+        )
+    }
+
+    fn apply_commit(&self, req: &CommitTransactReq) -> Result<()> {
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
@@ -408,15 +347,10 @@ impl TableEngine {
                 };
             }
             let rec = PreparedTxRecord::load_tx(tx, &rec_key)?.ok_or(Error::NotFound)?;
-            if rec.table_id != req.table_id {
+            if rec.decision_id != req.decision_id || rec.table_id != req.table_id {
                 return Err(Error::InvalidArgument(
                     "commit_transact table_id mismatches prepared record".into(),
                 ));
-            }
-
-            if now_ms >= rec.expires_at_ms {
-                abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
-                return Ok(CommitOutcome::ExpiredAborted);
             }
 
             let schema = self.get_table_schema_for_write(tx, rec.table_id)?;
@@ -446,11 +380,6 @@ impl TableEngine {
 
         match outcome {
             CommitOutcome::AlreadyCommitted => Ok(()),
-            CommitOutcome::ExpiredAborted => {
-                self.bridge
-                    .after_commit(&write_ctx, self.store.generation()?)?;
-                Err(TableConflict::TransactionAborted.into())
-            }
             CommitOutcome::Committed(tid) => {
                 self.record_write(tid);
                 self.bridge.after_commit(
@@ -467,6 +396,16 @@ impl TableEngine {
 
     pub(crate) fn abort_transact_impl(&self, req: &AbortTransactReq) -> Result<()> {
         req.validate()?;
+        self.resolve_delivery(
+            req.decision_id,
+            req.table_id,
+            req.tx_id,
+            req.partition_id,
+            false,
+        )
+    }
+
+    fn apply_abort(&self, req: &AbortTransactReq) -> Result<()> {
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
@@ -497,9 +436,20 @@ impl TableEngine {
                 };
             }
             if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
+                if rec.decision_id != req.decision_id || rec.table_id != req.table_id {
+                    return Err(Error::corruption("abort identity mismatch"));
+                }
                 abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
             } else {
-                write_done_marker_tx(tx, req.tx_id, req.partition_id, req.table_id, false, now_ms)?;
+                write_done_marker_tx(
+                    tx,
+                    req.decision_id,
+                    req.tx_id,
+                    req.partition_id,
+                    req.table_id,
+                    false,
+                    now_ms,
+                )?;
             }
             Ok(true)
         })?;

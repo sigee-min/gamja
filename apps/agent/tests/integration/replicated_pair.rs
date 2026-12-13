@@ -35,6 +35,7 @@ pub struct TestAgentPki {
     ctrl_key: Vec<u8>,
     console_cert: Vec<u8>,
     console_key: Vec<u8>,
+    table_gateway: (Vec<u8>, Vec<u8>),
     nfs_cert: Vec<u8>,
     nfs_key: Vec<u8>,
     csi_cert: Vec<u8>,
@@ -120,6 +121,10 @@ impl TestAgentPki {
         pki::peer_writer_identity(&self.csi_cert).unwrap()
     }
 
+    pub fn table_gateway_tls(&self) -> (&[u8], &[u8], &[u8]) {
+        (&self.ca_pem, &self.table_gateway.0, &self.table_gateway.1)
+    }
+
     pub fn ctrl_tls(&self) -> (&[u8], &[u8], &[u8]) {
         (&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)
     }
@@ -148,6 +153,7 @@ pub fn test_pki() -> &'static TestAgentPki {
             ctrl_key,
             console_cert,
             console_key,
+            table_gateway: sign_leaf(&ca, now, 8, PeerRole::GatewayTable, "gw-table-1").unwrap(),
             nfs_cert,
             nfs_key,
             csi_cert,

@@ -84,6 +84,7 @@ impl SlabPort for TestSlab {
 
 #[derive(Clone)]
 pub(super) struct ShardedEsmTables {
+    decisions: Arc<contracts::table::decision::TestDecisions>,
     engines: Arc<[TableEngine; SHARD_COUNT]>,
     lose_next_put_ack: Arc<AtomicBool>,
     pub(super) unprojected_discovery_queries: Arc<AtomicUsize>,
@@ -94,6 +95,7 @@ impl ShardedEsmTables {
         let slab = Arc::new(TestSlab(dir.join("slab")));
         std::fs::create_dir_all(&slab.0).unwrap();
         let branch_frame_format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+        let decisions = Arc::new(contracts::table::decision::TestDecisions::default());
         let engines = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -101,13 +103,16 @@ impl ShardedEsmTables {
             } else {
                 Group::create_image(path, SHARD_SIZE_BYTES).unwrap()
             };
-            TableEngine::new(
+            let engine = TableEngine::new(
                 Arc::new(Store::new(group, Limits::default()).unwrap()),
                 slab.clone(),
                 branch_frame_format.clone(),
-            )
+            );
+            engine.attach_decisions(decisions.clone()).unwrap();
+            engine
         });
         let tables = Self {
+            decisions,
             engines: Arc::new(engines),
             lose_next_put_ack,
             unprojected_discovery_queries: Arc::default(),
@@ -231,18 +236,34 @@ impl TablePort for ShardedEsmTables {
         let mut id = [0; 16];
         getrandom::fill(&mut id).unwrap();
         let tx_id = TransactId(id);
+        self.decisions.reserve_group(
+            tx_id,
+            req.items
+                .iter()
+                .enumerate()
+                .map(|(i, a)| contracts::table::decision::Participant {
+                    table: a.table_id(),
+                    partition: PartitionId(i as u64 + 1),
+                    action: tx_id,
+                })
+                .collect(),
+        );
         let mut prepared = Vec::new();
         for (index, action) in req.items.iter().enumerate() {
             let table_id = action.table_id();
             let engine = self.engine(table_id);
             let partition_id = PartitionId(index as u64 + 1);
             if let Err(error) = engine.prepare_transact_item(&PrepareTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                 tx_id,
                 partition_id,
                 action: action.clone(),
             }) {
+                self.decisions
+                    .finish(tx_id, contracts::table::decision::Outcome::Abort);
                 for (t_id, p_id) in prepared {
                     self.engine(t_id).abort_transact(&AbortTransactReq {
+                        decision_id: contracts::table::decision::DecisionId::table(tx_id),
                         tx_id,
                         table_id: t_id,
                         partition_id: p_id,
@@ -252,8 +273,11 @@ impl TablePort for ShardedEsmTables {
             }
             prepared.push((table_id, partition_id));
         }
+        self.decisions
+            .finish(tx_id, contracts::table::decision::Outcome::Commit);
         for (table_id, partition_id) in prepared {
             self.engine(table_id).commit_transact(&CommitTransactReq {
+                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                 tx_id,
                 table_id,
                 partition_id,

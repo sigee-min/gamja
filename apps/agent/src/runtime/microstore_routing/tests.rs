@@ -530,7 +530,8 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
 
 #[test]
 fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
-    let fx = MultiDiskFixture::open(2)?;
+    use contracts::table::decision::*;
+    let fx = MultiDiskFixture::open(4)?;
     let router = MicroStoreTableRouter::new(
         Arc::clone(&fx.router),
         TableRuntimeConfig::default(),
@@ -687,7 +688,21 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
     // routes deterministically in O(1) via req.table_id to shard[1].
     let tx_id = TransactId([0x42; 16]);
     let pid = PartitionId(7);
+    let authority = super::table_batch::MicroStoreTx2pcResolver(&router);
+    let reservation = Reservation {
+        groups: vec![],
+        id: DecisionId::table(tx_id),
+        digest: [5; 32],
+        attempt: 1,
+        participants: vec![Participant {
+            table: tid1,
+            partition: pid,
+            action: tx_id,
+        }],
+    };
+    authority.decision(&DecisionRequest::Reserve(reservation.clone()))?;
     router.prepare_transact_item(&PrepareTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_id),
         tx_id,
         partition_id: pid,
         action: TransactWriteAction::Put {
@@ -696,7 +711,14 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
             condition: None,
         },
     })?;
+    authority.decision(&DecisionRequest::Decide {
+        votes: reservation.participants.clone(),
+        reservation,
+        revision: 1,
+        outcome: Outcome::Commit,
+    })?;
     restarted_router.commit_transact(&CommitTransactReq {
+        decision_id: contracts::table::decision::DecisionId::table(tx_id),
         table_id: tid1,
         tx_id,
         partition_id: pid,

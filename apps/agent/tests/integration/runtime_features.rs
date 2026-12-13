@@ -328,6 +328,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         epoch: 2,
         revision: 10,
         min_term: 2,
+        decision_group: None,
         unavailable_replicas: vec![r1],
         replica_groups: vec![],
         agents: vec![j(&format!(

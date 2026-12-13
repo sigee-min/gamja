@@ -10,14 +10,14 @@ use crate::{
     },
     keys,
 };
+use contracts::table::decision::*;
 use contracts::table::{PartitionId, TableId, TransactId};
 use model::{Error, Result};
 
-/// DynamoDB `ClientRequestToken` idempotency window (10 minutes).
-pub const TX_TOKEN_TTL_MS: u64 = 600_000;
+pub use contracts::table::decision::TX_TOKEN_TTL_MS;
 
 /// Retention window for `2pc_done/` commit/abort decision markers (10 minutes, matching `TX_TOKEN_TTL_MS`).
-pub const TX_DONE_TTL_MS: u64 = 600_000;
+pub const TX_DONE_TTL_MS: u64 = TX_TOKEN_TTL_MS;
 
 const DONE_MARKER_BYTES: usize = 9;
 const TOKEN_RECORD_BYTES: usize = 40;
@@ -125,6 +125,7 @@ pub(super) fn gc_token_key(expires_at_ms: u64, token: &str) -> Result<Vec<u8>> {
 
 pub(super) fn write_done_marker_tx(
     tx: &mut TableWriteTx,
+    decision_id: DecisionId,
     tx_id: TransactId,
     partition_id: PartitionId,
     table_id: TableId,
@@ -135,20 +136,9 @@ pub(super) fn write_done_marker_tx(
     let expires_at_ms = decided_at_ms.saturating_add(TX_DONE_TTL_MS);
     let gc_key = gc_done_key(expires_at_ms, tx_id, partition_id)?;
     tx.put(&done_key, &encode_done_marker(committed, decided_at_ms))?;
-    tx.put(&gc_key, &table_id.get().to_be_bytes())
-}
-
-pub(super) fn delete_done_marker_tx(
-    tx: &mut TableWriteTx,
-    tx_id: TransactId,
-    partition_id: PartitionId,
-    decided_at_ms: u64,
-) -> Result<()> {
-    let done_key = tx_done_key(tx_id, partition_id)?;
-    let expires_at_ms = decided_at_ms.saturating_add(TX_DONE_TTL_MS);
-    let gc_key = gc_done_key(expires_at_ms, tx_id, partition_id)?;
-    tx.delete(&done_key)?;
-    tx.delete(&gc_key)
+    let mut evidence = table_id.get().to_be_bytes().to_vec();
+    decision_id.encode_into(&mut evidence);
+    tx.put(&gc_key, &evidence)
 }
 
 pub(super) fn abort_prepared_record_tx(
@@ -167,7 +157,15 @@ pub(super) fn abort_prepared_record_tx(
         rec.tx_id,
         rec.partition_id,
     )?)?;
-    write_done_marker_tx(tx, rec.tx_id, rec.partition_id, rec.table_id, false, now_ms)
+    write_done_marker_tx(
+        tx,
+        rec.decision_id,
+        rec.tx_id,
+        rec.partition_id,
+        rec.table_id,
+        false,
+        now_ms,
+    )
 }
 
 enum GcEntry {
@@ -176,9 +174,9 @@ enum GcEntry {
         tx_id: TransactId,
         partition_id: PartitionId,
         table_id: TableId,
-        gc_key: Vec<u8>,
     },
     Done {
+        decision_id: DecisionId,
         expires_at_ms: u64,
         tx_id: TransactId,
         partition_id: PartitionId,
@@ -203,10 +201,11 @@ fn decode_gc_entry(prefix: &[u8], gc_key: &[u8], val: &[u8]) -> Result<GcEntry> 
     let expires_at_ms = model::binary::read_u64_be(&rest[..8])?;
     let kind = rest[9];
     let payload = &rest[11..];
-    if val.len() != 8 {
-        return Err(Error::corruption("invalid 2pc_gc value table_id length"));
+    let mut value = model::binary::ByteCursor::new(val);
+    let table_id = TableId(value.read_u64_be()?);
+    if kind != GC_KIND_DONE && val.len() != 8 {
+        return Err(Error::corruption("invalid 2pc_gc value length"));
     }
-    let table_id = TableId(model::binary::read_u64_be(val)?);
     table_id.validate()?;
 
     match kind {
@@ -218,10 +217,12 @@ fn decode_gc_entry(prefix: &[u8], gc_key: &[u8], val: &[u8]) -> Result<GcEntry> 
                     tx_id,
                     partition_id,
                     table_id,
-                    gc_key: gc_key.to_vec(),
                 })
             } else {
+                let decision_id = DecisionId::decode_from(&mut value)?;
+                value.finish()?;
                 Ok(GcEntry::Done {
+                    decision_id,
                     expires_at_ms,
                     tx_id,
                     partition_id,
@@ -277,9 +278,67 @@ pub(super) fn sweep_expired_2pc_state_impl(
 
 fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
     let table_id = match &entry {
-        GcEntry::Prepare { table_id, .. }
-        | GcEntry::Done { table_id, .. }
-        | GcEntry::Token { table_id, .. } => *table_id,
+        GcEntry::Prepare {
+            table_id,
+            tx_id,
+            partition_id,
+            expires_at_ms,
+        } => return engine.recover_expired(*table_id, *tx_id, *partition_id, *expires_at_ms),
+        GcEntry::Done {
+            decision_id,
+            table_id,
+            partition_id,
+            tx_id,
+            ..
+        } => {
+            // A lost phase-two reply can outlive the local marker TTL. Before
+            // deleting the proof of application, make its acknowledgment durable.
+            let port = engine
+                .decisions
+                .get()
+                .ok_or_else(|| Error::outcome_unknown("missing 2PC authority"))?;
+            let DecisionReply::Record(r) = port.decision(&DecisionRequest::Lookup(*decision_id))?
+            else {
+                return Err(Error::outcome_unknown("missing 2PC decision"));
+            };
+            let participant = Participant {
+                table: *table_id,
+                partition: *partition_id,
+                action: *tx_id,
+            };
+            if r.reservation.id != *decision_id {
+                return Err(Error::corruption("misaddressed decision"));
+            }
+            if r.reservation
+                .participants
+                .binary_search(&participant)
+                .is_ok()
+            {
+                if r.acknowledged.binary_search(&participant).is_err() {
+                    let key = tx_done_key(*tx_id, *partition_id)?;
+                    let Some((committed, _)) = engine
+                        .store
+                        .snapshot()?
+                        .get_with(&key, decode_done_marker)?
+                    else {
+                        return Ok(false);
+                    };
+                    let outcome = if committed {
+                        Outcome::Commit
+                    } else {
+                        Outcome::Abort
+                    };
+                    if r.decision != Some(outcome) {
+                        return Err(Error::corruption("inconsistent 2PC decision"));
+                    }
+                    r.acknowledge(port.as_ref(), participant)?;
+                }
+            } else if r.reservation.attempt <= 1 {
+                return Err(Error::corruption("unknown 2PC participant"));
+            }
+            *table_id
+        }
+        GcEntry::Token { table_id, .. } => *table_id,
     };
     let ctx = WriteContext {
         table_id,
@@ -289,36 +348,8 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
     let did_sweep = engine.execute_write_tx(table_id, &ctx, |tx| {
         let now_ms = (engine.now_ms)();
         match &entry {
-            GcEntry::Prepare {
-                expires_at_ms,
-                tx_id,
-                partition_id,
-                gc_key,
-                ..
-            } => {
-                if now_ms < *expires_at_ms {
-                    return Ok(false);
-                }
-                let rec_key = PreparedTxRecord::global_record_key(*tx_id, *partition_id)?;
-                let done_key = tx_done_key(*tx_id, *partition_id)?;
-                let expected_lock_holder = encode_lock_holder(*tx_id, *partition_id);
-                tx.delete(gc_key)?;
-                if tx.with_value(&done_key, decode_done_marker)?.is_some() {
-                    if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
-                        if tx.value_equals(&rec.lock_key, &expected_lock_holder)? {
-                            tx.delete(&rec.lock_key)?;
-                        }
-                        PreparedTxRecord::delete_tx(tx, &rec_key)?;
-                    }
-                    return Ok(true);
-                }
-                if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
-                    if now_ms < rec.expires_at_ms {
-                        return Ok(false);
-                    }
-                    abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
-                }
-                Ok(true)
+            GcEntry::Prepare { .. } => {
+                Err(Error::corruption("prepare requires decision resolution"))
             }
             GcEntry::Done {
                 expires_at_ms,
@@ -336,15 +367,6 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
                     && now_ms >= decided_at_ms.saturating_add(TX_DONE_TTL_MS)
                 {
                     tx.delete(&done_key)?;
-                    let rec_key = PreparedTxRecord::global_record_key(*tx_id, *partition_id)?;
-                    if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
-                        let expected_lock_holder = encode_lock_holder(*tx_id, *partition_id);
-                        if tx.value_equals(&rec.lock_key, &expected_lock_holder)? {
-                            tx.delete(&rec.lock_key)?;
-                        }
-                        PreparedTxRecord::delete_tx(tx, &rec_key)?;
-                        tx.delete(&gc_prepare_key(rec.expires_at_ms, *tx_id, *partition_id)?)?;
-                    }
                 }
                 Ok(true)
             }

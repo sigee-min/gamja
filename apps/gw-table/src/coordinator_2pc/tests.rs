@@ -151,12 +151,6 @@ impl Faultable2pcPort {
         self.st.lock().unwrap().commit_gate = gate;
     }
 
-    fn force_expire_prepared_locks(&self) {
-        let mut g = self.st.lock().unwrap();
-        g.prepared.clear();
-        g.row_locks.clear();
-    }
-
     fn snapshot_counts(&self) -> (usize, usize, usize) {
         let g = self.st.lock().unwrap();
         (g.prepare_calls, g.commit_calls, g.abort_calls)
@@ -616,10 +610,7 @@ fn coordinator_crash_and_transport_failure_between_prepare_and_commit_never_cach
             "uncommitted prepared lock remains until abort/expiry: {label}"
         );
 
-        // Token MUST NOT have been cached on failed commit: a mismatched payload with the same
-        // token must NOT trigger IdempotentParameterMismatchException from a stale cache entry.
-        // Expire partition 2's stranded prepared lock (participant recovery) and retry original req.
-        cluster.port(PartitionId(2)).force_expire_prepared_locks();
+        // Recovery redelivers the durable commit without preparing a second time.
         let recovered = coord.execute(&req).unwrap();
         assert_all_partitions_clean(&cluster, 3);
         for (pid, pk) in [
@@ -744,24 +735,7 @@ fn participant_prepare_failure_matrix_enforces_zero_partial_commit_and_full_roll
                 commit, 0,
                 "commit must never run on prepare failure: {label}"
             );
-            if pid == PartitionId(2) {
-                // An indeterminate or panicked prepare may hold its lock, so it is aborted too;
-                // a definite rejection needs no abort.
-                let indeterminate = matches!(
-                    label,
-                    "prepare-timeout" | "prepare-io-error" | "prepare-worker-panic"
-                );
-                assert_eq!(
-                    abort,
-                    usize::from(indeterminate),
-                    "failed partition abort: {label}"
-                );
-            } else {
-                assert_eq!(
-                    abort, 1,
-                    "prepared peer must be aborted: {label} pid={pid:?}"
-                );
-            }
+            assert_eq!(abort, 1, "every participant receives the terminal fence");
         }
 
         // Because the token was NOT cached on prepare failure, retrying the exact request now
@@ -1455,9 +1429,9 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
     let recovered = coord_replica_2.execute(&req_tok_a).unwrap();
     assert!(recovered.committed_at_ms > 0);
     assert_all_partitions_clean(&cluster, 3);
-    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts().1, 2);
+    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts().1, 1);
     assert_eq!(cluster.port(PartitionId(2)).snapshot_counts().1, 5);
-    assert_eq!(cluster.port(PartitionId(3)).snapshot_counts().1, 2);
+    assert_eq!(cluster.port(PartitionId(3)).snapshot_counts().1, 1);
 }
 
 #[test]

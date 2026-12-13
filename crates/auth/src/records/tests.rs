@@ -588,6 +588,7 @@ impl TablePort for ShardedMemTable {
                 self.shards[shard_idx]
                     .primary
                     .prepare_transact_item(&PrepareTransactReq {
+                        decision_id: contracts::table::decision::DecisionId::table(tx_id),
                         tx_id,
                         partition_id,
                         action: action.clone(),
@@ -599,6 +600,7 @@ impl TablePort for ShardedMemTable {
                         self.shards[prep_shard]
                             .primary
                             .abort_transact(&AbortTransactReq {
+                                decision_id: contracts::table::decision::DecisionId::table(tx_id),
                                 tx_id,
                                 table_id: prep_table,
                                 partition_id: prep_part,
@@ -630,6 +632,7 @@ impl TablePort for ShardedMemTable {
                 shard
                     .primary
                     .commit_transact(&CommitTransactReq {
+                        decision_id: contracts::table::decision::DecisionId::table(tx_id),
                         tx_id,
                         table_id,
                         partition_id,

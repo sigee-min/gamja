@@ -69,7 +69,7 @@ fn mark_for_sparse_cleanup(reaper: &TtlReaper<'_>, key: &TableKey) -> Result<()>
         kind: WriteOpKind::TtlReap,
     };
     reaper.engine.bridge.before_write(&ctx)?;
-    assert!(reaper.advance_sparse_cleanup(&ctx, pending, 0)?);
+    assert!(reaper.advance_sparse_cleanup(&ctx, pending)?);
     let snap = reaper.engine.store.snapshot()?;
     assert_eq!(
         snap.get_with(&keys::row_key(TABLE, key)?, |raw| Ok(row_is_expired(raw)))?,

@@ -16,7 +16,7 @@ use gamja_agent::AgentNode;
 use model::Result;
 use std::collections::BTreeSet;
 
-fn streamed_tables(node: &AgentNode) -> Result<Vec<TableId>> {
+pub(super) fn streamed_tables(node: &AgentNode) -> Result<Vec<TableId>> {
     let router = node.table_router().unwrap();
     let mut shards = BTreeSet::new();
     let mut ids = Vec::new();

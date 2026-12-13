@@ -233,6 +233,7 @@ fn discovery_snapshot(group_count: u16) -> ClusterMapEpoch {
         epoch: 1,
         revision: 7,
         min_term: 1,
+        decision_group: None,
         agents,
         replica_groups,
         unavailable_replicas: vec![],

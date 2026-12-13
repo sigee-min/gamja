@@ -13,9 +13,8 @@ impl DecisionRecord {
 }
 
 impl Writer<'_> {
-    fn write_id(&mut self, id: &DecisionId) -> Result<()> {
-        self.buf.extend_from_slice(&id.scope);
-        self.buf.extend_from_slice(&id.transaction.0);
+    pub(super) fn write_id(&mut self, id: &DecisionId) -> Result<()> {
+        id.encode_into(self.buf);
         Ok(())
     }
     fn write_cursor(&mut self, cursor: &DecisionCursor) -> Result<()> {
@@ -33,7 +32,11 @@ impl Writer<'_> {
         self.write_id(&r.id)?;
         self.buf.extend_from_slice(&r.digest);
         self.u64(r.attempt);
-        self.vec(&r.participants, Self::write_participant)
+        self.vec(&r.participants, Self::write_participant)?;
+        self.vec(&r.groups, |w, g| {
+            w.buf.extend_from_slice(&g.0);
+            Ok(())
+        })
     }
     fn write_outcome(&mut self, o: &Outcome) -> Result<()> {
         self.bool(*o == Outcome::Commit);
@@ -41,6 +44,7 @@ impl Writer<'_> {
     }
     fn write_record(&mut self, r: &DecisionRecord) -> Result<()> {
         self.write_reservation(&r.reservation)?;
+        self.u64(r.deadline_ms);
         self.u64(r.revision);
         self.opt(r.decision.as_ref(), Self::write_outcome)?;
         self.vec(&r.acknowledged, Self::write_participant)
@@ -86,6 +90,10 @@ impl Writer<'_> {
     }
     pub(super) fn write_decision_reply(&mut self, reply: &DecisionReply) -> Result<()> {
         match reply {
+            DecisionReply::Expired(r) => {
+                self.u8(4);
+                self.write_record(r)?;
+            }
             DecisionReply::Absent => self.u8(0),
             DecisionReply::Rejected => self.u8(1),
             DecisionReply::Record(r) => {
@@ -103,11 +111,9 @@ impl Writer<'_> {
 }
 
 impl Reader<'_> {
-    fn read_id(&mut self) -> Result<DecisionId> {
-        Ok(DecisionId {
-            scope: self.take()?,
-            transaction: TransactId(self.take()?),
-        })
+    pub(super) fn read_id(&mut self) -> Result<DecisionId> {
+        let bytes = self.take::<{ DecisionId::ENCODED_LEN }>()?;
+        DecisionId::decode_from(&mut model::binary::ByteCursor::new(&bytes))
     }
     fn read_cursor(&mut self) -> Result<DecisionCursor> {
         Ok(DecisionCursor {
@@ -131,6 +137,9 @@ impl Reader<'_> {
             digest: self.take()?,
             attempt: self.u64()?,
             participants: self.read_participants()?,
+            groups: self.vec(MAX_TRANSACT_WRITE_ITEMS, |r| {
+                Ok(crate::replication::ReplicaGroupId(r.take()?))
+            })?,
         };
         r.validate()
             .map_err(|_| Error::corruption("invalid reservation"))?;
@@ -146,11 +155,13 @@ impl Reader<'_> {
     fn read_record(&mut self) -> Result<DecisionRecord> {
         let r = DecisionRecord {
             reservation: self.read_reservation()?,
+            deadline_ms: self.u64()?,
             revision: self.u64()?,
             decision: self.opt(Self::read_outcome)?,
             acknowledged: self.read_participants()?,
         };
-        if r.revision != 1 + u64::from(r.decision.is_some()) + r.acknowledged.len() as u64
+        if r.deadline_ms == 0
+            || r.revision != 1 + u64::from(r.decision.is_some()) + r.acknowledged.len() as u64
             || (r.decision.is_none() && !r.acknowledged.is_empty())
             || !r.acknowledged.windows(2).all(|p| p[0] < p[1])
             || r.acknowledged
@@ -185,6 +196,7 @@ impl Reader<'_> {
     }
     pub(super) fn read_decision_reply(&mut self) -> Result<DecisionReply> {
         Ok(match self.u8()? {
+            4 => DecisionReply::Expired(self.read_record()?),
             0 => DecisionReply::Absent,
             1 => DecisionReply::Rejected,
             2 => DecisionReply::Record(self.read_record()?),

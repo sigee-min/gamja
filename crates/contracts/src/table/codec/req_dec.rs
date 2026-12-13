@@ -320,6 +320,7 @@ impl<'a> Reader<'a> {
             }
             9 => {
                 let r = PrepareTransactReq {
+                    decision_id: self.read_id()?,
                     tx_id: TransactId(self.take()?),
                     partition_id: PartitionId(self.u64()?),
                     action: self.read_tx_action()?,
@@ -329,6 +330,7 @@ impl<'a> Reader<'a> {
             }
             10 => {
                 let r = CommitTransactReq {
+                    decision_id: self.read_id()?,
                     table_id: TableId(self.u64()?),
                     tx_id: TransactId(self.take()?),
                     partition_id: PartitionId(self.u64()?),
@@ -338,6 +340,7 @@ impl<'a> Reader<'a> {
             }
             11 => {
                 let r = AbortTransactReq {
+                    decision_id: self.read_id()?,
                     table_id: TableId(self.u64()?),
                     tx_id: TransactId(self.take()?),
                     partition_id: PartitionId(self.u64()?),

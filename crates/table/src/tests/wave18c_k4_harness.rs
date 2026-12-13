@@ -82,6 +82,9 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
 
         // 2PC Prepare + Abort (must leave zero staged row/lock residue).
         let abort_tx = TransactId([0xA0 + s as u8; 16]);
+        let decisions = std::sync::Arc::new(contracts::table::decision::TestDecisions::default());
+        eng.attach_decisions(decisions.clone())?;
+        decisions.reserve(abort_tx, tid, PartitionId(1));
         let pk_abort = format!("s{s}-2pc-abort");
         let mut abort_item = make_item(&pk_abort, 4, 400, "tx", "aborted", None, None);
         abort_item.insert(
@@ -89,6 +92,7 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
             AttributeValue::B(vec![0xD0 + s as u8; 20 * 1024]),
         );
         eng.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(abort_tx),
             tx_id: abort_tx,
             partition_id: PartitionId(1),
             action: TransactWriteAction::Put {
@@ -97,7 +101,9 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
                 condition: None,
             },
         })?;
+        decisions.finish(abort_tx, contracts::table::decision::Outcome::Abort);
         eng.abort_transact(&AbortTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(abort_tx),
             tx_id: abort_tx,
             table_id: tid,
             partition_id: PartitionId(1),
@@ -106,6 +112,7 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
 
         // 2PC Prepare + Commit (must replicate and survive failover).
         let commit_tx = TransactId([0xC0 + s as u8; 16]);
+        decisions.reserve(commit_tx, tid, PartitionId(1));
         let pk_commit = format!("s{s}-2pc-commit");
         let mut commit_item = make_item(&pk_commit, 5, 500, "tx", "committed", None, None);
         commit_item.insert(
@@ -113,6 +120,7 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
             AttributeValue::B(vec![0xE0 + s as u8; 20 * 1024]),
         );
         eng.prepare_transact_item(&PrepareTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(commit_tx),
             tx_id: commit_tx,
             partition_id: PartitionId(1),
             action: TransactWriteAction::Put {
@@ -121,7 +129,9 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
                 condition: None,
             },
         })?;
+        decisions.finish(commit_tx, contracts::table::decision::Outcome::Commit);
         eng.commit_transact(&CommitTransactReq {
+            decision_id: contracts::table::decision::DecisionId::table(commit_tx),
             tx_id: commit_tx,
             table_id: tid,
             partition_id: PartitionId(1),

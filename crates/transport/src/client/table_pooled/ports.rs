@@ -26,9 +26,22 @@ use std::{collections::BTreeSet, sync::Arc};
 
 impl DecisionPort for PooledTableClient {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
-        self.primary_client()
-            .map_err(crate::table_2pc::decision::unknown)?
-            .decision(request)
+        let group = request.id().and_then(|id| id.authority).map(|a| a.group);
+        let send = || {
+            let target = self.pool.decision_endpoint(group)?;
+            self.client_at(target.address)?.decision(request)
+        };
+        match send() {
+            Err(_)
+                if self
+                    .refresh_topology()
+                    .map_err(crate::table_2pc::decision::unknown)? =>
+            {
+                send()
+            }
+            result => result,
+        }
+        .map_err(crate::table_2pc::decision::unknown)
     }
 }
 
@@ -59,11 +72,21 @@ impl Tx2pcResolver for PooledTableClient {
             let range = dir.locate(&pk_bytes).map_err(Tx2pcError::Request)?;
             let client = self.client_for_range(range).map_err(Tx2pcError::Request)?;
             let port: Arc<dyn TablePort> = client;
+            // Platform peers may submit TransactWrite but cannot issue decision RPCs.
+            // Let the group's agent authorize the whole request and coordinate its
+            // local shards, even when the actions span multiple platform tables.
+            let participant_key = if self.is_platform() {
+                let group = u128::from_be_bytes(range.group_id.0);
+                ((group >> 64) as u64, group as u64)
+            } else {
+                (table_id.get(), range.id.get())
+            };
             out.push(ResolvedTxAction {
+                group: Some(range.group_id),
                 index,
                 table_id,
                 partition_id: range.id,
-                participant_key: (table_id.get(), range.id.get()),
+                participant_key,
                 port,
             });
         }

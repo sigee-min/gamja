@@ -183,6 +183,13 @@ pub(super) fn apply_locked(
             meta_tx.commit()?;
             next_meta = clean_meta;
         } else {
+            // The first group in Raft apply order owns the decision namespace.
+            // Persist the binding atomically with membership, including batch apply.
+            if next_meta.decision_home.is_none()
+                && let Some(group) = delta.topology.replica_groups.first()
+            {
+                next_meta.decision_home = Some((group.group_id, next_meta.revision));
+            }
             save_raft_meta(&tx, &next_meta)?;
             tx.commit()?;
         }

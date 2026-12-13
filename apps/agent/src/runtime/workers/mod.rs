@@ -342,6 +342,7 @@ mod tests {
                 epoch,
                 revision,
                 min_term: epoch,
+                decision_group: None,
                 agents: Vec::new(),
                 replica_groups: Vec::new(),
                 unavailable_replicas: Vec::new(),

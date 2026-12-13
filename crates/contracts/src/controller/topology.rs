@@ -259,6 +259,9 @@ pub struct ClusterMapEpoch {
     pub epoch: u64,
     pub revision: u64,
     pub min_term: u64,
+    /// Immutable controller binding, independent of leader or group availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_group: Option<ReplicaGroupId>,
     #[serde(default)]
     pub agents: Vec<AgentRecord>,
     #[serde(default, skip_serializing)]
@@ -269,6 +272,9 @@ pub struct ClusterMapEpoch {
 
 impl ClusterMapEpoch {
     pub fn validate(&self) -> Result<()> {
+        if let Some(home) = self.decision_group {
+            home.validate()?;
+        }
         for agent in &self.agents {
             agent.validate()?;
         }

@@ -161,6 +161,7 @@ impl Tx2pcResolver for GatewayTx2pcResolver<'_> {
                 .port_for_partition(table_id, range.id)
                 .map_err(|e| self.record_error(e))?;
             out.push(ResolvedTxAction {
+                group: Some(range.group_id),
                 index,
                 table_id,
                 partition_id: range.id,

@@ -274,8 +274,11 @@ impl MicroStoreTableRouter {
             let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
+                let mut cursor = Default::default();
                 run_sharded_loop(signal, ttl_interval, lease, || {
-                    router.step_all_shards(|rt| rt.ttl_reap_step())
+                    let recovered = router.recover_decisions(&mut cursor);
+                    let swept = router.step_all_shards(|rt| rt.ttl_reap_step())?;
+                    Ok(swept.saturating_add(recovered?))
                 })
             })?;
             supervisor.register(worker);

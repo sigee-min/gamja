@@ -67,6 +67,7 @@ pub(crate) fn build_cluster_map_epoch_from_planes(
         epoch,
         revision: meta.revision,
         min_term: epoch,
+        decision_group: meta.decision_home.map(|(group, _)| group),
         agents: agents.into_iter().map(Arc::unwrap_or_clone).collect(),
         replica_groups,
         unavailable_replicas,

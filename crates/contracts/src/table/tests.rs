@@ -348,6 +348,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             ],
         }),
         TableRpcRequest::PrepareTransact(PrepareTransactReq {
+            decision_id: crate::table::decision::DecisionId::table(tx_id),
             tx_id,
             partition_id: pid,
             action: TransactWriteAction::Delete {
@@ -357,11 +358,13 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             },
         }),
         TableRpcRequest::CommitTransact(CommitTransactReq {
+            decision_id: crate::table::decision::DecisionId::table(tx_id),
             table_id: tid,
             tx_id,
             partition_id: pid,
         }),
         TableRpcRequest::AbortTransact(AbortTransactReq {
+            decision_id: crate::table::decision::DecisionId::table(tx_id),
             table_id: tid,
             tx_id,
             partition_id: pid,
@@ -804,6 +807,7 @@ fn gen_rpc_request(rng: &mut crate::test_support::PropRng) -> TableRpcRequest {
             rng.fill_bytes(&mut tx);
             tx[0] |= 1;
             TableRpcRequest::PrepareTransact(PrepareTransactReq {
+                decision_id: crate::table::decision::DecisionId::table(TransactId(tx)),
                 tx_id: TransactId(tx),
                 partition_id: pid,
                 action: TransactWriteAction::Put {
@@ -1356,6 +1360,7 @@ fn wave15b_transact_decision_and_gsi_batch_codec_contracts() {
     let pid = PartitionId(9);
 
     let commit = TableRpcRequest::CommitTransact(CommitTransactReq {
+        decision_id: crate::table::decision::DecisionId::table(tx_id),
         table_id: tid,
         tx_id,
         partition_id: pid,
@@ -1367,6 +1372,7 @@ fn wave15b_transact_decision_and_gsi_batch_codec_contracts() {
         decode_rpc_request,
     );
     let abort = TableRpcRequest::AbortTransact(AbortTransactReq {
+        decision_id: crate::table::decision::DecisionId::table(tx_id),
         table_id: tid,
         tx_id,
         partition_id: pid,
@@ -1379,6 +1385,7 @@ fn wave15b_transact_decision_and_gsi_batch_codec_contracts() {
     );
 
     let bad_commit = TableRpcRequest::CommitTransact(CommitTransactReq {
+        decision_id: crate::table::decision::DecisionId::table(tx_id),
         table_id: TableId(0),
         tx_id,
         partition_id: pid,
