@@ -445,8 +445,10 @@ impl Fixture {
                 },
             )
             .unwrap();
+        static NEXT_DATASET: AtomicUsize = AtomicUsize::new(1);
+        let dataset = NEXT_DATASET.fetch_add(1, Ordering::Relaxed);
         store
-            .record_bucket_owner(bucket, owner_namespace, &format!("bkt-{bucket}"))
+            .record_bucket_owner(bucket, owner_namespace, &format!("{dataset}:1"))
             .unwrap();
     }
 

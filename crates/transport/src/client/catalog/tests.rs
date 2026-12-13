@@ -110,14 +110,14 @@ impl Directory for CountingCatalog {
             Mutex::new(self.blocker.lock().unwrap().take()),
         )))
     }
-    fn bucket(&self, name: &str) -> Result<DatasetId> {
+    fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
         self.list
             .lock()
             .unwrap()
             .iter()
             .find(|c| c.kind == Kind::Bucket && c.name == name)
-            .map(|c| DatasetId(c.dataset))
+            .map(|c| c.bucket_instance())
             .ok_or(Error::NotFound)
     }
 }
@@ -150,6 +150,32 @@ fn setup(t: CatalogTimings) -> Result<(Arc<CountingCatalog>, crate::ServerHandle
     )?;
     let cli = CatalogClient::with_timings(ClientConfig::new(srv.address(), TEST_TOKEN), None, t)?;
     Ok((cat, srv, cli))
+}
+
+#[test]
+fn admission_reuses_the_grant_and_rejects_a_stale_resolution() -> Result<()> {
+    let (cat, _server, client) = setup(CatalogTimings::default())?;
+    let first = client.admit_bucket("alpha")?;
+    let reads = cat.resolves.load(Ordering::SeqCst);
+    let second = client.admit_bucket("alpha")?;
+    assert_eq!(first.instance, second.instance);
+    assert_eq!(cat.resolves.load(Ordering::SeqCst), reads);
+    assert_eq!(cat.enters.load(Ordering::SeqCst), 1);
+    drop((first, second));
+    client.shared.leases.invalidate_and_release(DatasetId(10));
+    let mut list = cat.list.lock().unwrap();
+    list[0].dataset = 11;
+    list[0].revision = 2;
+    drop(list);
+    assert_eq!(
+        client.admit_bucket("alpha")?.instance,
+        BucketInstance {
+            dataset: DatasetId(11),
+            revision: 2
+        }
+    );
+    assert_eq!(cat.enters.load(Ordering::SeqCst), 2);
+    Ok(())
 }
 
 #[test]

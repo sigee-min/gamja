@@ -22,9 +22,11 @@ pub(crate) async fn create(
         None
     };
     let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
+    let expected = r.extensions.get::<Container>().cloned();
     let name = r.input.bucket;
     g.blocking(move || {
-        create_with_ownership(
+        create_checked(
+            expected,
             dir.as_ref(),
             authorizer.as_ref(),
             &name,
@@ -41,10 +43,16 @@ pub(crate) async fn delete(
 ) -> S3Result<S3Response<DeleteBucketOutput>> {
     let authorizer = g.state.config.security.authorizer.clone();
     let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
+    let expected = r.extensions.get::<Container>().cloned();
     let name = r.input.bucket;
     g.blocking(move || {
         let store = authorizer.as_deref().map(auth::authz::Authorizer::store);
-        delete_with_ownership(dir.as_ref(), store.map(std::sync::Arc::as_ref), &name)
+        delete_checked(
+            expected,
+            dir.as_ref(),
+            store.map(std::sync::Arc::as_ref),
+            &name,
+        )
     })
     .await?;
     Ok(S3Response::new(DeleteBucketOutput::default()))
@@ -56,12 +64,16 @@ pub(crate) async fn delete(
 /// - Otherwise reserve ownership (`Creating`, `generation + 1`, unique `creation_token`) BEFORE
 ///   calling `dir.create` with that exact `creation_token`, then activate with the catalog
 ///   instance ID `(dataset:revision)` and `creation_token`, rolling back on failure.
-fn create_with_ownership(
+fn create_checked(
+    current: Option<Container>,
     dir: &dyn Directory,
     authorizer: Option<&GatewayAuthorizer>,
     name: &str,
     owner_namespace: Option<&str>,
 ) -> S3Result<()> {
+    if current.as_ref().is_some_and(|c| c.name != name) {
+        return Err(s3s::s3_error!(OperationAborted));
+    }
     let Some(authorizer) = authorizer else {
         dir.create(Create {
             kind: Kind::Bucket,
@@ -77,7 +89,7 @@ fn create_with_ownership(
     };
     let owner_namespace = owner_namespace.ok_or_else(|| s3s::s3_error!(AccessDenied))?;
     let store = authorizer.store();
-    if let Some(live) = find_live_bucket(dir, name)? {
+    if let Some(live) = current {
         let instance_id = live.bucket_instance_id();
         if let Some(healed) = store
             .reconcile_published_bucket_owner(name, &instance_id, live.creation_token.as_deref())
@@ -146,12 +158,16 @@ fn create_with_ownership(
 ///   - If the catalog lookup itself fails -> preserve the recoverable `Deleting` state (NEVER
 ///     finalize deletion on unknown lookup error) and return the error.
 /// - On `dir.delete` success -> finalize deletion guarded by `(instance_id, generation, attempt_id)`.
-fn delete_with_ownership(
+fn delete_checked(
+    current: Option<Container>,
     dir: &dyn Directory,
     store: Option<&AuthzStore>,
     name: &str,
 ) -> S3Result<()> {
-    let c = find_live_bucket(dir, name)?.ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+    let c = current.ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+    if c.name != name {
+        return Err(s3s::s3_error!(OperationAborted));
+    }
     let instance_id = c.bucket_instance_id();
     let deleting_token = match store {
         Some(store) => store
@@ -197,17 +213,37 @@ fn delete_with_ownership(
     Ok(())
 }
 
-fn find_live_bucket(dir: &dyn Directory, name: &str) -> S3Result<Option<Container>> {
-    Ok(dir
+pub(crate) fn find_live_bucket(dir: &dyn Directory, name: &str) -> S3Result<Option<Container>> {
+    let mut matches = dir
         .containers(Kind::Bucket)
         .map_err(crate::object::storage_error)?
         .into_iter()
-        .find(|c| c.name == name))
+        .filter(|c| c.name == name && c.kind == Kind::Bucket);
+    let live = matches.next();
+    if matches.next().is_some() {
+        return Err(s3s::s3_error!(AccessDenied));
+    }
+    Ok(live)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn create_with_ownership(
+        dir: &dyn Directory,
+        auth: Option<&GatewayAuthorizer>,
+        name: &str,
+        ns: Option<&str>,
+    ) -> S3Result<()> {
+        create_checked(find_live_bucket(dir, name)?, dir, auth, name, ns)
+    }
+    fn delete_with_ownership(
+        dir: &dyn Directory,
+        auth: Option<&AuthzStore>,
+        name: &str,
+    ) -> S3Result<()> {
+        delete_checked(find_live_bucket(dir, name)?, dir, auth, name)
+    }
     use auth::authz::BucketOwnerState;
     use contracts::{table::PlatformTableClient, test_support::MemTable};
     use model::{DatasetId, Error, Result};

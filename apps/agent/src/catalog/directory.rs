@@ -239,15 +239,18 @@ impl Directory for Catalog {
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
+        Ok(self.bucket_instance(name)?.dataset)
+    }
+    fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
         self.refresh_replica()?;
         if let Some(c) = self.active.load().get(Kind::Bucket, name) {
-            return Ok(DatasetId(c.dataset));
+            return Ok(c.bucket_instance());
         }
         self.refresh_from_store_if_stale()?;
         self.active
             .load()
             .get(Kind::Bucket, name)
-            .map(|c| DatasetId(c.dataset))
+            .map(|c| c.bucket_instance())
             .ok_or(Error::NotFound)
     }
 

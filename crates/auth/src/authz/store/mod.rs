@@ -7,6 +7,8 @@
 
 mod bucket_owner;
 mod entities;
+mod resource;
+pub use resource::PolicyCondition;
 mod external_roles;
 mod listing;
 
@@ -300,7 +302,9 @@ impl AuthzStore {
     pub(super) fn bump_resource_epoch_mutation(&self) -> Result<(u64, u64, AuthRecordMutation)> {
         let policy_epoch = load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?.0;
         let (cur_res, raw_res) = load_u64_counter(&self.resources, AUTHZ_RESOURCE_EPOCH_KEY)?;
-        let next_res = cur_res.saturating_add(1);
+        let next_res = cur_res
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("resource epoch exhausted".into()))?;
         let combined = policy_epoch.saturating_add(next_res);
         Ok((
             next_res,

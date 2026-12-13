@@ -80,8 +80,13 @@ impl BucketOwnership for Fixture {
             },
         ))
     }
-    fn remove(&self, source: OwnerSource, c: &Container, _: &str) -> Result<TransactWriteAction> {
-        Ok(TransactWriteAction::Delete {
+    fn remove(
+        &self,
+        source: OwnerSource,
+        c: &Container,
+        _: &str,
+    ) -> Result<Vec<TransactWriteAction>> {
+        Ok(vec![TransactWriteAction::Delete {
             table_id: owner_table(source)?,
             key: owner_key(),
             condition: Some(ConditionExpr {
@@ -92,7 +97,7 @@ impl BucketOwnership for Fixture {
                     AttributeValue::S(c.bucket_instance_id()),
                 )]),
             }),
-        })
+        }])
     }
 }
 
@@ -503,3 +508,5 @@ fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Re
     assert!(recovery.pending(None, 2)?.entries.is_empty());
     Ok(())
 }
+
+mod policy;

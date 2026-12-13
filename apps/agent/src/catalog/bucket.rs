@@ -28,6 +28,7 @@ use stack::{
 };
 use std::sync::Arc;
 
+mod policy;
 const PENDING: &str = "bucket-publication/";
 const STAGED: &str = "reserved";
 
@@ -72,7 +73,7 @@ struct Plan {
     descriptor: Descriptor,
     record: ContainerRecord,
     epoch: u64,
-    action: Action,
+    actions: Vec<Action>,
 }
 
 pub(crate) struct Buckets<'a> {
@@ -200,22 +201,24 @@ impl<'a> Buckets<'a> {
             }),
         };
         let account = &intent.target.account;
-        let action = match intent.mutation {
+        let actions = match intent.mutation {
             Mutation::Create => {
                 let (token, action) = ownership.activate(source, &c, account)?;
                 let mut r = request(&c.name);
                 r.creation_token = Some(token);
                 validate_create(&r)?;
                 c.creation_token = r.creation_token;
-                action
+                vec![action]
             }
             Mutation::Delete(_) => ownership.remove(source, &c, account)?,
             Mutation::Update(_) => return Err(Error::FeatureNotActive),
         };
+        let action = actions.first().ok_or_else(changed)?;
         let schema = tables.get_table_schema(action.table_id())?;
         if !auth_resource_policies_spec().matches_existing(&schema)
+            || actions.iter().any(|a| a.table_id() != schema.id)
             || !matches!(
-                (&intent.mutation, &action),
+                (&intent.mutation, action),
                 (
                     Mutation::Create,
                     Action::Put {
@@ -237,7 +240,7 @@ impl<'a> Buckets<'a> {
             intent: intent.clone(),
             region: scope.region.into(),
             incarnation: PhysicalId(c.bucket_instance_id()),
-            owner_digest: ChunkId::from_bytes(&encode(&(epoch, &c, &action))?).0,
+            owner_digest: ChunkId::from_bytes(&encode(&(epoch, &c, &actions))?).0,
         };
         if matches!(intent.mutation, Mutation::Delete(_))
             && catalog.records.load(&binding_key(&c.name))? != Some(binding(&descriptor)?)
@@ -257,7 +260,7 @@ impl<'a> Buckets<'a> {
                 descriptor,
                 record,
                 epoch,
-                action,
+                actions,
             }),
         })
     }
@@ -286,7 +289,7 @@ impl PublicationParticipant for Buckets<'_> {
             .as_ref()
             .filter(|p| p.descriptor == *d)
             .ok_or_else(changed)?;
-        Ok(vec![plan.action.clone()])
+        Ok(plan.actions.clone())
     }
 
     fn prepare(&self, p: &Preparation) -> Result<()> {
@@ -301,7 +304,8 @@ impl PublicationParticipant for Buckets<'_> {
         let c = &plan.record.container;
         let key = container_key(Kind::Bucket, &c.name);
         let ds = DatasetId(c.dataset);
-        let creating = matches!(p.descriptor.intent.mutation, Mutation::Create);
+        let policy = p.descriptor.intent.address.kind == ResourceKind::BucketPolicy;
+        let creating = !policy && matches!(p.descriptor.intent.mutation, Mutation::Create);
         let mut changes = vec![
             KvMutation {
                 key: pending_key(&c.name),
@@ -323,7 +327,9 @@ impl PublicationParticipant for Buckets<'_> {
             if current.phase != "active" || encode(&current.container)? != encode(c)? {
                 return Err(changed());
             }
-            cat.check_empty(c)?;
+            if !policy {
+                cat.check_empty(c)?;
+            }
             changes.push(remove(format!("active/{key}")));
             Some(closed)
         };
@@ -377,22 +383,28 @@ impl PublicationParticipant for Buckets<'_> {
         }
         let ds = DatasetId(c.dataset);
         let mut changes = vec![remove(pending_key(name))];
-        let activate = match (&d.intent.mutation, outcome) {
-            (Mutation::Create, Outcome::Abort) => {
-                changes.push(remove(key.clone()));
-                false
+        let activate = if d.intent.address.kind == ResourceKind::BucketPolicy {
+            // The policy, epoch and receipt are table participants. On either
+            // terminal outcome restore the same parent only after projection.
+            true
+        } else {
+            match (&d.intent.mutation, outcome) {
+                (Mutation::Create, Outcome::Abort) => {
+                    changes.push(remove(key.clone()));
+                    false
+                }
+                (Mutation::Delete(_), Outcome::Commit) => {
+                    changes.extend(cat.retirement_changes(c)?);
+                    false
+                }
+                (Mutation::Create, Outcome::Commit) => {
+                    cat.microstore_router.pin_dataset_healthy(ds)?;
+                    changes.push(put_kv(binding_key(name), binding(d)?));
+                    true
+                }
+                (Mutation::Delete(_), Outcome::Abort) => true,
+                _ => return Err(changed()),
             }
-            (Mutation::Delete(_), Outcome::Commit) => {
-                changes.extend(cat.retirement_changes(c)?);
-                false
-            }
-            (Mutation::Create, Outcome::Commit) => {
-                cat.microstore_router.pin_dataset_healthy(ds)?;
-                changes.push(put_kv(binding_key(name), binding(d)?));
-                true
-            }
-            (Mutation::Delete(_), Outcome::Abort) => true,
-            _ => return Err(changed()),
         };
         if activate {
             cat.active.load().validate_insert(c)?;

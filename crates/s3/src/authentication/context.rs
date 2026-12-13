@@ -1,6 +1,4 @@
-use crate::{
-    authentication::provider::S3AuthContext, authentication::resolve_bucket, server::State,
-};
+use crate::{authentication::provider::S3AuthContext, server::State};
 use auth::authz::{Authorizer, LazyResourceContext};
 use contracts::{
     authz::{Arn, ContextNeeds, Principal},
@@ -85,19 +83,17 @@ pub(super) fn extract_list_params(
 
 pub(super) fn load_object_tags_lazy(
     state: &State,
-    bucket: Option<&str>,
+    instance: Option<contracts::containers::BucketInstance>,
     key: Option<&str>,
     needs: &ContextNeeds,
 ) -> model::Result<LazyResourceContext> {
     if !(needs.needs_existing_object_tags || needs.needs_resource_tags) {
         return Ok(LazyResourceContext::default());
     }
-    let (Some(bucket), Some(key)) = (bucket, key) else {
+    let (Some(instance), Some(key)) = (instance, key) else {
         return Ok(LazyResourceContext::default());
     };
-    let Ok(dataset) = resolve_bucket(state, bucket) else {
-        return Ok(LazyResourceContext::default());
-    };
+    let dataset = instance.dataset;
     let info = match state.storage.head_object(dataset, key) {
         Ok(info) => info,
         Err(Error::NotFound) => return Ok(LazyResourceContext::default()),
@@ -121,7 +117,7 @@ pub(super) fn run_blocking_sync<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-pub(super) fn check_anonymous_authorizer(
+pub(crate) fn check_anonymous_authorizer(
     authorizer: &Authorizer,
     ctx: &S3AuthContext<'_>,
 ) -> model::Result<bool> {
@@ -134,6 +130,7 @@ pub(super) fn check_anonymous_authorizer(
 }
 
 pub(super) struct S3BatchAuthMeta {
+    pub instance: Option<contracts::containers::BucketInstance>,
     pub transport: crate::server::ClientTransportMeta,
     pub request_id: Option<contracts::RequestId>,
 }
@@ -150,10 +147,6 @@ pub(super) fn evaluate_authorizer_batch(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let wildcard_arn = Arn::s3_object(bucket, "*").to_gamja_arn();
-    if authorizer.covers_prefix_unconditionally(principal, action, &wildcard_arn)? {
-        return Ok(vec![true; keys.len()]);
-    }
     let resources: Vec<String> = keys
         .iter()
         .map(|key| resource(Some(bucket), Some(key)))
@@ -162,7 +155,7 @@ pub(super) fn evaluate_authorizer_batch(
         .iter()
         .map(|&key| {
             move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
-                load_object_tags_lazy(state, Some(bucket), Some(key), needs)
+                load_object_tags_lazy(state, meta.instance, Some(key), needs)
             }
         })
         .collect();
@@ -176,6 +169,7 @@ pub(super) fn evaluate_authorizer_batch(
             .zip(loader_chunk.iter())
             .map(|(res, loader)| {
                 let mut req = auth::authz::AuthzRequest::new(action, res);
+                req.bucket_instance = meta.instance;
                 req.source_ip = meta.transport.source_ip;
                 req.secure_transport = meta.transport.secure_transport;
                 req.request_id = meta.request_id;

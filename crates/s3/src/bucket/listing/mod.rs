@@ -481,7 +481,7 @@ pub(crate) async fn buckets(
     }
     let mut buckets = Vec::new();
     let mut next = None;
-    let names: Vec<String> = gateway
+    let names: Vec<_> = gateway
         .state
         .config
         .security
@@ -489,17 +489,18 @@ pub(crate) async fn buckets(
         .containers(contracts::containers::Kind::Bucket)
         .map_err(crate::object::storage_error)?
         .into_iter()
-        .map(|c| c.name)
         .collect();
-    for bucket in names
+    for container in names
         .iter()
-        .filter(|bucket| bucket.starts_with(&prefix) && bucket.as_str() > after.as_str())
+        .filter(|c| c.name.starts_with(&prefix) && c.name.as_str() > after.as_str())
     {
+        let bucket = &container.name;
         if !crate::authentication::allowed(
             &gateway.state,
             &req,
             "s3:ListBucket",
             Some(bucket),
+            container.bucket_instance(),
             None,
         )
         .await?

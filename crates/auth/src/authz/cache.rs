@@ -18,6 +18,7 @@ pub struct EffectiveCacheKey {
     pub policy_epoch: u64,
     pub resource_epoch: u64,
     pub session_doc_digest: [u8; 32],
+    pub bucket_instance: Option<contracts::containers::BucketInstance>,
     pub resource_bucket: Option<String>,
 }
 
@@ -211,6 +212,7 @@ mod tests {
             policy_epoch: 1,
             resource_epoch: 0,
             session_doc_digest: [0; 32],
+            bucket_instance: None,
             resource_bucket: None,
         }
     }

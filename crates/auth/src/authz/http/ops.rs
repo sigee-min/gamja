@@ -328,6 +328,7 @@ impl Authority {
         let res = self
             .run_authz_blocking(move || {
                 let mut req = AuthzRequest::new(&body.action, &body.resource);
+                req.bucket_instance = authorizer.store().simulation_instance(&body.resource)?;
                 req.source_ip = body.source_ip;
                 req.secure_transport = body.secure_transport;
                 req.s3_prefix = body.s3_prefix.as_deref();

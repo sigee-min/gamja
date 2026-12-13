@@ -176,12 +176,15 @@ pub(crate) async fn copy_part(
     req: S3Request<UploadPartCopyInput>,
 ) -> S3Result<S3Response<UploadPartCopyOutput>> {
     let validated = validate_copy_request(gateway, &req)?;
-    let source = authorize(&gateway.state, &req, &validated.source_bucket, false)?;
+    let (binding, _source_guard) =
+        crate::authentication::copy_source(&gateway.state, &req, &validated.source_bucket).await?;
+    let source = binding.dataset;
     if !crate::authentication::allowed(
         &gateway.state,
         &req,
         contracts::iam_actions::s3::GET_OBJECT,
         Some(&validated.source_bucket),
+        binding,
         Some(&validated.source_key),
     )
     .await?

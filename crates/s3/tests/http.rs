@@ -242,7 +242,14 @@ fn mem_tables() -> PlatformTableClient {
     PlatformTableClient::from_unified(Arc::new(MemTable::new()))
 }
 
+struct ReadPause {
+    started: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 struct PoolTables {
+    policy_pause: Mutex<Option<ReadPause>>,
+    reads: AtomicU64,
     inner: MemTable,
     objects: Arc<dyn ObjectService>,
     flush_lock: Mutex<()>,
@@ -286,6 +293,8 @@ impl PoolTables {
         Arc::new(Self {
             inner,
             objects,
+            policy_pause: Mutex::default(),
+            reads: AtomicU64::default(),
             flush_lock: Mutex::new(()),
         })
     }
@@ -346,7 +355,18 @@ impl TablePort for PoolTables {
         Ok(res)
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let response = self.inner.get_item(req)?;
+        if let Some(AttributeValue::B(raw)) = response.item.as_ref().and_then(|row| row.get("val"))
+            && serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok()
+        {
+            let pause = self.policy_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.started.send(()).unwrap();
+                pause.resume.recv().unwrap();
+            }
+        }
+        Ok(response)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         let _g = self.flush_lock.lock().unwrap();
@@ -361,9 +381,11 @@ impl TablePort for PoolTables {
         Ok(res)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.query(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.batch_get(req)
     }
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
@@ -1343,6 +1365,9 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
         Arc::new(auth::authz::AuthzStore::new(authz_tables.clone(), Default::default()).unwrap());
     let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]},{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
     authz_store
+        .record_bucket_owner("test-bucket", "root", "1:1")
+        .unwrap();
+    authz_store
         .put_resource_policy(
             &auth::authz::ActorAuthority::root(),
             auth::authz::UpsertResourcePolicyInput {
@@ -1362,68 +1387,7 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
         120_000,
         4096,
     ));
-    let principal =
-        contracts::authz::Principal::authenticated(contracts::authz::AuthenticatedPrincipalSpec {
-            kind: contracts::authz::PrincipalKind::RoleSession,
-            arn: "arn:aws:sts::000000000000:assumed-role/test-role/http".into(),
-            namespace: "root".into(),
-            userid: "u1".into(),
-            role_name: Some("test-role".into()),
-            role_session_name: Some("http".into()),
-            source_identity: None,
-            issuer: None,
-            sub: None,
-            aud: Vec::new(),
-            tags: BTreeMap::new(),
-            transitive_tag_keys: Vec::new(),
-            claims: BTreeMap::new(),
-            auth_method: contracts::authz::AuthMethod::SigV4,
-            expires_at: None,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: Some(ACCESS.into()),
-            service_account_id: None,
-            peer_node_id: None,
-        })
-        .unwrap();
-    struct HttpAuthzProvider {
-        authorizer: Arc<auth::authz::Authorizer>,
-        principal: contracts::authz::Principal,
-    }
-    #[async_trait::async_trait]
-    impl s3::CredentialProvider for HttpAuthzProvider {
-        async fn lookup(&self, access_key: &str) -> Result<Option<s3::SigningCredential>> {
-            Ok((access_key == ACCESS).then(|| s3::SigningCredential {
-                secret_key: SECRET.into(),
-                session_token: None,
-                expires_at: None,
-                principal: "user:test-access".into(),
-            }))
-        }
-        async fn authorize(
-            &self,
-            access_key: &str,
-            session_token: Option<&str>,
-            action: &str,
-            resource: &str,
-        ) -> Result<bool> {
-            let ctx = s3::S3AuthContext::new(action, resource);
-            self.authorize_context(access_key, session_token, &ctx)
-                .await
-        }
-        async fn authorize_context(
-            &self,
-            access_key: &str,
-            _session_token: Option<&str>,
-            ctx: &s3::S3AuthContext<'_>,
-        ) -> Result<bool> {
-            if access_key != ACCESS {
-                return Ok(false);
-            }
-            ctx.with_authz_request(None, |req| self.authorizer.authorize(&self.principal, &req))
-                .map(|d| d.is_allow())
-        }
-    }
+    let principal = http_principal();
     let provider = Arc::new(HttpAuthzProvider {
         authorizer: Arc::clone(&authorizer),
         principal,
@@ -1544,3 +1508,70 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     );
     srv.stop().await;
 }
+
+fn http_principal() -> contracts::authz::Principal {
+    contracts::authz::Principal::authenticated(contracts::authz::AuthenticatedPrincipalSpec {
+        kind: contracts::authz::PrincipalKind::RoleSession,
+        arn: "arn:aws:sts::000000000000:assumed-role/test-role/http".into(),
+        namespace: "root".into(),
+        userid: "u1".into(),
+        role_name: Some("test-role".into()),
+        role_session_name: Some("http".into()),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: contracts::authz::AuthMethod::SigV4,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: Some(ACCESS.into()),
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap()
+}
+struct HttpAuthzProvider {
+    authorizer: Arc<auth::authz::Authorizer>,
+    principal: contracts::authz::Principal,
+}
+#[async_trait::async_trait]
+impl s3::CredentialProvider for HttpAuthzProvider {
+    async fn lookup(&self, access_key: &str) -> Result<Option<s3::SigningCredential>> {
+        Ok((access_key == ACCESS).then(|| s3::SigningCredential {
+            secret_key: SECRET.into(),
+            session_token: None,
+            expires_at: None,
+            principal: "user:test-access".into(),
+        }))
+    }
+    async fn authorize(
+        &self,
+        access_key: &str,
+        session_token: Option<&str>,
+        action: &str,
+        resource: &str,
+    ) -> Result<bool> {
+        let ctx = s3::S3AuthContext::new(action, resource);
+        self.authorize_context(access_key, session_token, &ctx)
+            .await
+    }
+    async fn authorize_context(
+        &self,
+        access_key: &str,
+        _session_token: Option<&str>,
+        ctx: &s3::S3AuthContext<'_>,
+    ) -> Result<bool> {
+        if access_key != ACCESS {
+            return Ok(false);
+        }
+        ctx.with_authz_request(None, |req| self.authorizer.authorize(&self.principal, &req))
+            .map(|d| d.is_allow())
+    }
+}
+
+#[path = "http/policy_incarnation.rs"]
+mod policy_incarnation;

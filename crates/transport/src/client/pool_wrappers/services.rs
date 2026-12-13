@@ -41,6 +41,8 @@ impl Directory for PooledCatalogClient {
         fn create(&self, request: Create) -> Result<Container>;
         fn delete(&self, kind: ContainerKind, name: &str, revision: u64) -> Result<()>;
         fn bucket(&self, name: &str) -> Result<DatasetId>;
+        fn admit_bucket(&self, name: &str) -> Result<contracts::containers::BucketAdmission>;
+        fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance>;
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {

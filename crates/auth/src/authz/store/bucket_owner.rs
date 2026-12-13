@@ -458,11 +458,13 @@ impl AuthzStore {
                 {
                     return Ok(CasStep::Done(()));
                 }
+                let mut changes = vec![AuthRecordMutation::delete(
+                    key.clone(),
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                )];
+                self.retire_policy(&rec, &mut changes)?;
                 Ok(CasStep::Apply {
-                    changes: vec![AuthRecordMutation::delete(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                    )],
+                    changes,
                     output: (),
                 })
             },

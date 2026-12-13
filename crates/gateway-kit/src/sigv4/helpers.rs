@@ -101,7 +101,11 @@ pub fn eval_authorizer_in_place<R>(run: impl FnOnce() -> R) -> R {
 pub(super) async fn run_authorizer_blocking<F>(
     authorizer: Arc<Authorizer>,
     principal: Principal,
-    (input, equivalent_actions): (SigV4AuthzInput, &'static [&'static str]),
+    (input, equivalent_actions, bucket_instance): (
+        SigV4AuthzInput,
+        &'static [&'static str],
+        Option<contracts::containers::BucketInstance>,
+    ),
     policies: (Option<String>, Option<String>),
     tag_loader: Option<F>,
     freshness: VerificationFreshness,
@@ -117,6 +121,7 @@ where
                 std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
             for action in candidates {
                 let mut req = AuthzRequest::new(action, &input.resource_arn);
+                req.bucket_instance = bucket_instance;
                 req.source_ip = input.transport.source_ip;
                 req.source_arn = input.source_arn.as_deref();
                 req.source_account = input.source_account.as_deref();

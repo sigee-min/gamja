@@ -70,7 +70,8 @@ impl Authorizer {
         else {
             return Ok(true);
         };
-        let req = AuthzRequest::new(action, resource);
+        let mut req = AuthzRequest::new(action, resource);
+        req.bucket_instance = self.store().simulation_instance(resource)?;
         let decision = self.evaluate_inner(
             viewer,
             &req,
