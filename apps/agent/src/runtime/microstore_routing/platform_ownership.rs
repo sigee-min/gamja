@@ -22,28 +22,6 @@ impl MicroStoreTableRouter {
         Ok(())
     }
 
-    // Preflight all participant keys before the local resolver can prepare the first one.
-    pub(super) fn fence_actions(&self, req: &contracts::table::TransactWriteReq) -> Result<()> {
-        if !self.config.enrolled {
-            return Ok(());
-        }
-        let mut checked = std::collections::BTreeMap::new();
-        for action in &req.items {
-            let id = action.table_id();
-            if let std::collections::btree_map::Entry::Vacant(slot) = checked.entry(id) {
-                slot.insert(self.platform_range(id)?);
-            }
-            if let Some(Some(part)) = checked.get(&id) {
-                let schema = self.get_table_schema(id)?;
-                let key = transport::table_2pc::extract_transact_action_key(action, &schema)?;
-                if !part.contains(&key.encode_partition_key()?) {
-                    return Err(partition_out_of_split_range(id, part.epoch));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn platform_range(&self, id: TableId) -> Result<Option<PartitionRange>> {
         if !self.config.enrolled {
             return Ok(None);

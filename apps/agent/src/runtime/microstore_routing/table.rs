@@ -426,12 +426,10 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.fence_actions(req)?;
         self.transact_write_sharded(req)
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        self.fence_actions(req)?;
         transport::table_2pc::Table2pcCoordinator::execute_before(
             &super::table_batch::MicroStoreTx2pcResolver(self),
             req,

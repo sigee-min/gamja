@@ -111,7 +111,7 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
 }
 
 #[test]
-fn platform_only_on_b_survives_lower_group_return() -> Result<()> {
+fn platform_only_on_b_survives_lower_group_return_and_replays_decisions_on_a() -> Result<()> {
     exercise_groups(true)
 }
 
@@ -160,9 +160,33 @@ fn exercise_groups(only_b: bool) -> Result<()> {
     let (cert, secret) = leaf(1, PeerRole::Agent, "platform-agent")?;
     let (ctrl, ctrl_key) = leaf(2, PeerRole::Controller, "platform-controller")?;
     let config = || ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let decision_table = left.primary.find_table_id_for_shard(2, 1);
+    let decision_spec = platform_specs::tx_decisions_spec();
+    let decisions = Arc::new(parking_lot::RwLock::new(PlatformDirectoryReply {
+        binding: PlatformTableIdRecord::from_spec(&decision_spec, decision_table)?,
+        directory: PartitionDirectorySnapshot {
+            table_id: decision_table,
+            epoch: 1,
+            partitions: vec![PartitionRange {
+                id: PartitionId(12),
+                table_id: decision_table,
+                group_id: left.quorum.group(),
+                ..lower.clone()
+            }],
+        },
+        groups: vec![left.record()],
+    }));
+    let decision_view = decisions.clone();
     let published = view.clone();
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
-        let view = published.read();
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let view = if body["table_id"] == serde_json::json!(decision_table)
+            || body["create"]["name"] == decision_spec.name
+        {
+            decision_view.read()
+        } else {
+            published.read()
+        };
         let bound = EnsuredPlatformTable {
             table_id: view.binding.table_id(),
             name: view.binding.name().into(),
@@ -291,6 +315,79 @@ fn exercise_groups(only_b: bool) -> Result<()> {
                 Some(item(pk, "value"))
             );
         }
+        use super::super::table_batch::MicroStoreTx2pcResolver;
+        use contracts::table::decision::*;
+
+        let agents = connect(5, PeerRole::Agent)?;
+        agents.replace_topology(
+            2,
+            vec![ea.clone(), eb.clone()],
+            &[left.record(), right.record()],
+        )?;
+        b.attach_decision_peers(move |group| agents.table_client_for_group(group))?;
+        for (router, pair) in [(&a, &left), (&b, &right)] {
+            let quorum = pair.quorum.clone();
+            router.attach_primary_term(move || Ok(quorum.term()))?;
+        }
+        let tx = TransactWriteReq {
+            client_request_token: Some("platform-owner-retry".into()),
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: id,
+                    item: item("token", "once"),
+                    condition: None,
+                }
+                .into(),
+            ],
+        };
+        let before = model::time::now_ms() + 60_000;
+        let order = right.quorum.committed_order();
+        decisions.write().groups.clear();
+        assert!(tables.transact_write_before(&tx, before).is_err());
+        assert_eq!(right.quorum.committed_order(), order);
+        decisions.write().groups.push(left.record());
+        tables.transact_write_before(&tx, before)?;
+        assert!(a.get_table_schema(decision_table)?.is_platform_managed());
+        assert!(matches!(
+            b.get_table_schema(decision_table),
+            Err(Error::NotFound)
+        ));
+        let committed = right.quorum.committed_order();
+        assert!(committed > order);
+        let (base, digest) = guarded_identity(&tx, before)?;
+        let resolver = MicroStoreTx2pcResolver(&b);
+        let mut token = DecisionId::table(base);
+        let DecisionReply::Record(record) = resolver.decision(&DecisionRequest::Lookup(token))?
+        else {
+            panic!("missing decision after guarded commit");
+        };
+        assert!(record.settled());
+        assert_eq!(record.decision, Some(Outcome::Commit));
+        assert_eq!(record.reservation.digest, digest);
+        assert_eq!(record.reservation.id.authority, a.decision_authority()?);
+        assert_eq!(record.reservation.groups, vec![right.quorum.group()]);
+        assert_eq!(record.reservation.participants[0].partition, lower.id);
+        token.authority = b.decision_authority()?;
+        assert!(resolver.decision(&DecisionRequest::Lookup(token)).is_err());
+        token.authority = Some(DecisionAuthority {
+            group: left.quorum.group(),
+            term: AuthorityTerm(2),
+        });
+        assert!(resolver.decision(&DecisionRequest::Lookup(token)).is_err());
+        tables.transact_write_before(&tx, before)?;
+        assert_eq!(right.quorum.committed_order(), committed);
+        assert_eq!(
+            tables
+                .get_item(&GetItemReq {
+                    table_id: id,
+                    key: key("token"),
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: Default::default(),
+                })?
+                .item,
+            Some(item("token", "once"))
+        );
         // Neither the cached directory nor B's schema and binding can
         // authorize a request after loss of committed placement.
         view.write().groups.clear();
