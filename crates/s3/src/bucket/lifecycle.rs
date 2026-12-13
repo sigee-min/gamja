@@ -444,7 +444,7 @@ mod tests {
         };
         let apply = |action| {
             tables.tables().transact_write(&TransactWriteReq {
-                items: vec![action],
+                items: vec![Arc::new(action)],
                 client_request_token: None,
             })
         };

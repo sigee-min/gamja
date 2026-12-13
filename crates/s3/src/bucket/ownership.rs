@@ -17,7 +17,7 @@ pub struct Ownership;
 struct Plan {
     source: OwnerSource,
     row: Mutex<Option<(GetItemReq, GetItemResp)>>,
-    writes: Mutex<Vec<TransactWriteAction>>,
+    writes: Mutex<Vec<Arc<TransactWriteAction>>>,
 }
 
 fn invalid() -> Error {
@@ -43,16 +43,18 @@ impl Plan {
     // produced entirely against the private intermediate image.
     fn finish(&self) -> Result<TransactWriteAction> {
         let mut writes = self.writes.lock();
-        let mut last = writes.pop().ok_or_else(invalid)?;
-        let [
-            TransactWriteAction::Put {
-                condition: Some(first),
-                ..
-            },
-        ] = writes.as_slice()
+        let last = writes.pop().ok_or_else(invalid)?;
+        let [first] = writes.as_slice() else {
+            return Err(invalid());
+        };
+        let TransactWriteAction::Put {
+            condition: Some(first),
+            ..
+        } = first.as_ref()
         else {
             return Err(invalid());
         };
+        let mut last = Arc::unwrap_or_clone(last);
         match &mut last {
             TransactWriteAction::Put { condition, .. }
             | TransactWriteAction::Delete { condition, .. } => *condition = Some(first.clone()),
@@ -158,7 +160,7 @@ impl TablePort for Plan {
         if read.table_id != action.table_id() {
             return Err(invalid());
         }
-        resp.item = match action {
+        resp.item = match action.as_ref() {
             TransactWriteAction::Put {
                 item,
                 condition: Some(_),
@@ -224,7 +226,7 @@ mod tests {
         };
         let apply = |action| {
             tables.tables().transact_write(&TransactWriteReq {
-                items: vec![action],
+                items: vec![Arc::new(action)],
                 client_request_token: None,
             })
         };
