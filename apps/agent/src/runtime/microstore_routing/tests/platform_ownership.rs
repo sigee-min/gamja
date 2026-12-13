@@ -319,6 +319,26 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
             Some(item(pk, "value"))
         );
     }
+    // A valid binding, matching partition hint and healthy table lane cannot
+    // authorize writes when the metadata authority is fenced.
+    assert!(
+        right
+            .follower
+            .router
+            .primary_shard()
+            .fence("test: authority unavailable")
+    );
+    assert!(!next.shard_for_table(id)?.is_fenced());
+    let before = right.quorum.committed_order();
+    assert!(matches!(
+        next.confirm_owner(&schema, Some(upper.id), true),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        next.put_item(&put("o")),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(right.quorum.committed_order(), before);
     sn.shutdown()?;
     sb.shutdown()?;
     sa.shutdown()?;

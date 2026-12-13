@@ -82,30 +82,7 @@ impl MicroStoreTableRouter {
             .iter()
             .find(|g| g.group_id == part.group_id)
             .ok_or_else(unavailable)?;
-        // The primary lane carries the logical group identity. Secondary lanes
-        // may have distinct log group IDs, but must share its replica and term.
-        let primary = self
-            .router
-            .primary_shard()
-            .runtime()
-            .quorum()
-            .ok_or_else(unavailable)?;
-        let shard = self.shard_for_table(schema.id)?;
-        let lane = shard.runtime().quorum().ok_or_else(unavailable)?;
-        if group.leader_replica != *replica
-            || primary.group() != part.group_id
-            || [&primary, &lane].iter().any(|q| {
-                q.replica() != *replica
-                    || q.term() != group.term
-                    || q.current_term() != group.term
-                    || q.is_stepped_down()
-            })
-        {
-            return Err(Error::resource_exhausted(
-                "platform leader unavailable: stale primary term",
-            ));
-        }
-        shard.runtime().require_writable()?;
+        self.require_platform_leader(schema.id, group, *replica)?;
         if installed {
             let eng = self.engine_for_table(schema.id)?;
             let fence = eng.engine().split_state(schema.id)?;
