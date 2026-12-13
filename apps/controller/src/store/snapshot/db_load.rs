@@ -127,6 +127,7 @@ fn load_topology_snapshot(
         join_token_summaries: PersistentMap::new(),
         agents_by_replica,
         agents_by_node: PersistentMap::new(),
+        incompatible_readers: 0,
         agents_sorted: PersistentMap::new(),
         replica_groups,
         placement_policies,

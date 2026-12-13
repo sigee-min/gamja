@@ -494,31 +494,6 @@ fn merge_agents_shares_unchanged_arcs_and_overlays_ephemeral_changes() -> Result
     let runtime = EphemeralRuntime::new(5_000, &[], &store)?;
     let plane: &dyn EphemeralControlPlane = &runtime;
 
-    let status_for =
-        |rep: ReplicaId, node: &str, order: u64, maint: Vec<MaintenanceKind>| AgentStatus {
-            replica_id: rep,
-            pool_id: "11".repeat(16),
-            node_id: node.to_owned(),
-            rack: "rack-a".into(),
-            node_state: NodeState::Active,
-            role: ReplicaRole::Standalone,
-            group_id: None,
-            last_term: AuthorityTerm(1),
-            last_order: order,
-            committed_order: order,
-            applied_order: order,
-            generation: 1,
-            uptime_secs: 60,
-            version: "0.5.0".into(),
-            disk: DiskGcStats::default(),
-            memory: ElasticMemoryStats::default(),
-            replication: None,
-            activity: StoreActivity::default(),
-            rpc_addr: "10.0.0.1:7000".into(),
-            metrics_addr: None,
-            in_flight_maintenance: maint,
-        };
-
     let (r_none, r_same, r_hb, r_status) = (mk_rep(10), mk_rep(11), mk_rep(12), mk_rep(13));
     let a_none = Arc::new(mk_agent(r_none, "agent-none"));
     let mut same_rec = mk_agent(r_same, "agent-same");
@@ -601,5 +576,103 @@ fn merge_agents_shares_unchanged_arcs_and_overlays_ephemeral_changes() -> Result
     assert_eq!(overlaid.role, ReplicaRole::Follower);
     assert_eq!(overlaid.in_flight_maintenance, vec![MaintenanceKind::Scrub]);
 
+    Ok(())
+}
+fn status_for(rep: ReplicaId, node: &str, order: u64, maint: Vec<MaintenanceKind>) -> AgentStatus {
+    AgentStatus {
+        replica_id: rep,
+        pool_id: "11".repeat(16),
+        node_id: node.to_owned(),
+        rack: "rack-a".into(),
+        node_state: NodeState::Active,
+        role: ReplicaRole::Standalone,
+        group_id: None,
+        last_term: AuthorityTerm(1),
+        last_order: order,
+        committed_order: order,
+        applied_order: order,
+        generation: 1,
+        uptime_secs: 60,
+        version: "0.5.0".into(),
+        disk: DiskGcStats::default(),
+        memory: ElasticMemoryStats::default(),
+        replication: None,
+        activity: StoreActivity::default(),
+        rpc_addr: "10.0.0.1:7000".into(),
+        metrics_addr: None,
+        in_flight_maintenance: maint,
+    }
+}
+
+#[test]
+fn stale_compatible_lease_cannot_authorize_branch_frames() -> Result<()> {
+    use crate::svc::ops::{build_upgrade_plan, verify_and_activate_upgrade};
+    use contracts::controller::{BRANCH_FRAME_V2, PeerRole};
+
+    let dir = tempdir()?;
+    let (gid, rid) = (ReplicaGroupId([13; 16]), mk_rep(1));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+    let cfg = mk_config(dir.path(), gid, rid, vec![]);
+    let engine = ConsensusEngine::new(cfg, store.clone(), vec![], vec![], Zeroizing::new(vec![]))?;
+    let peer = pki::PeerPrincipal {
+        role: PeerRole::CliAdmin,
+        node_id: "admin".into(),
+        fingerprint: [1; 16],
+    };
+    let mut agent = mk_agent(mk_rep(10), "agent-10");
+    let mut status = status_for(agent.replica_id, &agent.node_id, 1, vec![]);
+    status.version = "0.1.1".into();
+    let commit = |record: AgentRecord| {
+        engine
+            .propose(ControllerCommand::UpsertAgent {
+                record: Box::new(record),
+            })
+            .unwrap()
+            .into_result()
+    };
+    agent.last_status = Some(status.clone());
+    commit(agent.clone())?;
+    engine.ephemeral().record_heartbeat(
+        agent.replica_id,
+        &agent.node_id,
+        2000,
+        vec![],
+        Some(status),
+        false,
+    );
+    let before = store.raft_meta().revision;
+    let verify = || verify_and_activate_upgrade(&engine, &peer, "0.1.0").unwrap();
+    assert!(verify().verified);
+    let activation = store.raft_meta().revision;
+
+    // Stop between the Raft commit and the matching lease refresh.
+    agent.last_status.as_mut().unwrap().version.clear();
+    commit(agent)?;
+    let blocked = verify();
+    assert!(!blocked.verified);
+    assert_eq!(blocked.nodes_remaining, 1);
+    let inactive = |gate: &contracts::ops::ClusterFeatureGate| {
+        assert!(!gate.active_features.iter().any(|f| f == BRANCH_FRAME_V2));
+    };
+    inactive(&blocked.feature_gate);
+    inactive(&build_upgrade_plan(&engine, "0.1.0")?.feature_gate);
+    let watch = |since, cap| {
+        store.watch_topology_delta(since, cap, |agents| engine.ephemeral().merge_agents(agents))
+    };
+    let (_, _, _, full, gate) = watch(0, None);
+    assert_eq!(
+        full.unwrap().agents[0]
+            .last_status
+            .as_ref()
+            .unwrap()
+            .version,
+        "0.1.1"
+    );
+    inactive(&gate.unwrap());
+    // Even a bounded watch ending at activation must respect the latest evidence.
+    let (rev, _, _, full, gate) = watch(before, Some(1));
+    assert_eq!(rev, activation);
+    assert!(full.is_none());
+    inactive(&gate.unwrap());
     Ok(())
 }

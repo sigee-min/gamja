@@ -69,9 +69,28 @@ fn mixed_fleet_blocks_branch_frames_even_when_every_agent_meets_target() -> Resu
 
     // A previously activated gate cannot supply missing reader evidence on restart.
     status.version.clear();
-    client.heartbeat(&sample_heartbeat(status))?;
+    client.heartbeat(&sample_heartbeat(status.clone()))?;
     assert!(lagging.sync(&admin, 0)?);
     assert!(!active(&lagging));
+    assert!(observer.sync(&admin, 0)?);
+    assert!(!active(&observer));
+
+    // Both incremental observers consumed the suppressed gate. Restoring the
+    // reader alone must publish the same feature list as a fresh full sync.
+    status.version = "0.1.1".into();
+    client.heartbeat(&sample_heartbeat(status.clone()))?;
+    assert!(lagging.sync(&admin, 0)?);
+    assert!(observer.sync(&admin, 0)?);
+    let fresh = SharedClusterMap::default();
+    assert!(fresh.sync(&admin, 0)?);
+    assert!(active(&fresh));
+    for map in [&lagging, &observer] {
+        assert_eq!(map.read(|s| s.revision()), fresh.read(|s| s.revision()));
+        assert_eq!(map.active_features(), fresh.active_features());
+    }
+
+    status.version.clear();
+    client.heartbeat(&sample_heartbeat(status))?;
     node.shutdown()?;
     let restarted = ControllerNode::start(cfg)?;
     let admin = mk_admin(seeds, &init)?;

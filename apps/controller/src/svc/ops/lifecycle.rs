@@ -23,11 +23,11 @@ pub(crate) fn build_upgrade_plan(
     target_version: &str,
 ) -> Result<UpgradePlanReport> {
     let store = consensus.store();
-    let gate = store.feature_gate();
-    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
+    let (durable, gate) = store.upgrade_snapshot();
+    let agents = consensus.ephemeral().merge_agents(&durable);
     let groups = store.list_replica_groups_arc()?;
 
-    let mut versions: Vec<&str> = agents
+    let mut versions: Vec<&str> = durable
         .iter()
         .filter_map(|a| a.last_status.as_ref().map(|s| s.version.as_str()))
         .filter(|v| !v.is_empty())
@@ -94,7 +94,7 @@ pub(crate) fn build_upgrade_plan(
         target_version: target_version.to_owned(),
         can_proceed: blockers.is_empty(),
         current_min_version,
-        feature_gate: (*feature_gate::for_fleet(gate, &agents)).clone(),
+        feature_gate: (*gate).clone(),
         node_order,
         warnings,
         blockers,
@@ -108,12 +108,13 @@ pub(crate) fn verify_and_activate_upgrade(
 ) -> std::result::Result<UpgradeVerifyReport, ProposeError> {
     let _ = consensus.require_leader()?;
     let store = consensus.store();
-    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
+    let (durable, gate) = store.upgrade_snapshot();
+    let agents = consensus.ephemeral().merge_agents(&durable);
     let groups = store.list_replica_groups_arc()?;
 
-    let mut gate = (*feature_gate::for_fleet(store.feature_gate(), &agents)).clone();
+    let mut gate = (*gate).clone();
     let mut issues = Vec::new();
-    if let Some(issue) = feature_gate::branch_frame_blocker(&agents) {
+    if let Some(issue) = feature_gate::branch_frame_blocker(&durable) {
         issues.push(issue);
     }
     if !consensus.has_active_quorum() {
@@ -130,6 +131,9 @@ pub(crate) fn verify_and_activate_upgrade(
                 agent.node_state.as_str()
             ));
         }
+    }
+    // A lease can still report the previous version after the durable heartbeat commits.
+    for agent in durable.iter() {
         let ver = agent
             .last_status
             .as_ref()

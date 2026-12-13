@@ -161,7 +161,7 @@ impl ControllerStore {
                     last_epoch,
                     Some(delta),
                     None,
-                    gate.map(|g| super::feature_gate::for_fleet(g, &merged_agents)),
+                    gate.map(|g| snap.topology.filter_gate(g)),
                 );
             }
         }
@@ -200,10 +200,7 @@ impl ControllerStore {
             epoch,
             Some(overflow_delta),
             Some(full),
-            Some(super::feature_gate::for_fleet(
-                snap.topology.feature_gate.clone(),
-                &merged_agents,
-            )),
+            Some(snap.topology.effective_gate()),
         )
     }
 }
