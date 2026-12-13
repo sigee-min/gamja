@@ -28,14 +28,13 @@ impl TableEngine {
         }
         let row = keys::row_key(table, &key()?)?;
         let lock = PreparedTxRecord::global_lock_key(&row)?;
-        if let Some((action, partition)) =
-            self.store.snapshot()?.get_with(&lock, decode_lock_holder)?
-            && let Some(rec) = self.prepared(action, partition)?
-            && rec.table_id == table
-            && rec.lock_key == lock
-            && (self.now_ms)() >= rec.expires_at_ms
+        let holder = self.store.snapshot()?.get_with(&lock, RowLock::decode)?;
+        if let Some(holder) = holder
+            && holder.participant.table == table
+            && (self.now_ms)() >= holder.expiry
         {
-            self.settle(&rec)?;
+            // Never retain a snapshot or shard guard across authority calls.
+            self.settle(holder, Some(&lock))?;
         }
         result
     }
@@ -96,7 +95,7 @@ impl TableEngine {
                 return Err(TableConflict::TxIdPreparedWithDifferentAction.into());
             }
             if (self.now_ms)() >= rec.expires_at_ms {
-                return prepared_response(self.settle(&rec)?);
+                return prepared_response(self.settle(rec.row_lock(), None)?);
             }
         }
         self.check_admission(req)
@@ -133,7 +132,7 @@ impl TableEngine {
         if rec.table_id != table || rec.expires_at_ms != expiry || (self.now_ms)() < expiry {
             return Ok(false);
         }
-        self.settle(&rec)?;
+        self.settle(rec.row_lock(), None)?;
         Ok(true)
     }
 
@@ -153,7 +152,7 @@ impl TableEngine {
         let record = self.lookup(id, p)?;
         let outcome = if let Some(outcome) = record.decision {
             if record.acknowledged.binary_search(&p).is_err() {
-                self.apply_outcome(id, p, outcome)?;
+                self.apply_outcome(id, p, outcome, None)?;
             }
             outcome
         } else {
@@ -162,7 +161,7 @@ impl TableEngine {
             {
                 return Err(unavailable());
             }
-            self.settle(&rec)?
+            self.settle(rec.row_lock(), None)?
         };
         match (commit, outcome) {
             (true, Outcome::Abort) => Err(TableConflict::TransactionAborted.into()),
@@ -176,31 +175,34 @@ impl TableEngine {
         decision_id: DecisionId,
         p: Participant,
         outcome: Outcome,
+        witness: Option<LockWitness<'_>>,
     ) -> Result<()> {
         match outcome {
-            Outcome::Commit => self.apply_commit(&CommitTransactReq {
-                decision_id,
-                table_id: p.table,
-                tx_id: p.action,
-                partition_id: p.partition,
-            }),
-            Outcome::Abort => self.apply_abort(&AbortTransactReq {
-                decision_id,
-                table_id: p.table,
-                tx_id: p.action,
-                partition_id: p.partition,
-            }),
+            Outcome::Commit => self.apply_commit(
+                &CommitTransactReq {
+                    decision_id,
+                    table_id: p.table,
+                    tx_id: p.action,
+                    partition_id: p.partition,
+                },
+                witness,
+            ),
+            Outcome::Abort => self.apply_abort(
+                &AbortTransactReq {
+                    decision_id,
+                    table_id: p.table,
+                    tx_id: p.action,
+                    partition_id: p.partition,
+                },
+                witness,
+            ),
         }
     }
 
-    fn settle(&self, rec: &PreparedTxRecord) -> Result<Outcome> {
-        let p = Participant {
-            table: rec.table_id,
-            partition: rec.partition_id,
-            action: rec.tx_id,
-        };
+    fn settle(&self, holder: RowLock, lock_key: Option<&[u8]>) -> Result<Outcome> {
+        let p = holder.participant;
         let port = self.decisions.get().ok_or_else(unavailable)?;
-        let mut r = self.lookup(rec.decision_id, p)?;
+        let mut r = self.lookup(holder.decision, p)?;
         if r.decision.is_none() {
             // A racing coordinator may have committed between Lookup and Decide.
             let reply = port.decision(&DecisionRequest::Decide {
@@ -211,7 +213,7 @@ impl TableEngine {
             })?;
             let winner = match reply {
                 DecisionReply::Record(w) => w,
-                DecisionReply::Rejected => self.lookup(rec.decision_id, p)?,
+                DecisionReply::Rejected => self.lookup(holder.decision, p)?,
                 _ => return Err(unavailable()),
             };
             if winner.reservation != r.reservation {
@@ -221,7 +223,12 @@ impl TableEngine {
         }
         let outcome = r.decision.ok_or_else(unavailable)?;
         if r.acknowledged.binary_search(&p).is_err() {
-            self.apply_outcome(rec.decision_id, p, outcome)?;
+            self.apply_outcome(
+                holder.decision,
+                p,
+                outcome,
+                lock_key.map(|key| LockWitness { key, holder }),
+            )?;
             r.acknowledge(port.as_ref(), p)?;
         }
         Ok(outcome)

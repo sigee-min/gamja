@@ -1,5 +1,5 @@
 //! Agent-side decision authority shared by local resolvers and the internal Table RPC.
-//! Only base-table GetItem, conditional PutItem and a bounded Query are reachable.
+//! Only base-table GetItem, conditional PutItem and a bounded pending-index Query are reachable.
 use contracts::table::{codec::DecisionEvidence, decision::*, platform_specs, *};
 use model::{Error, Result};
 
@@ -49,20 +49,30 @@ impl DecisionStore<'_> {
     fn execute(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         let spec = platform_specs::tx_decisions_spec();
         let name = TableName::parse(&spec.name)?;
-        // Never create a replacement on recovery. Only initial reservation provisions.
-        let schema = match self.directory.get_table_schema_by_name(&name) {
-            Err(Error::NotFound) if matches!(request, DecisionRequest::Reserve(_)) => {
-                let reply = self
-                    .ensure
-                    .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                        tables: vec![spec.clone()],
-                    })?;
-                let [created] = reply.tables.as_slice() else {
-                    return Err(Error::corruption("invalid decision ensure reply"));
-                };
-                self.directory.get_table_schema(created.table_id)?
+        // Only Reserve provisions a missing table. Existing authorities upgrade
+        // in place through the engine's checkpointed platform migration.
+        let existing = self.directory.get_table_schema_by_name(&name);
+        let provision = matches!(existing, Err(Error::NotFound))
+            && matches!(request, DecisionRequest::Reserve(_));
+        let resume = existing
+            .as_ref()
+            .is_err_and(|e| TableConflict::of(e) == Some(TableConflict::ItemLocked));
+        let upgrade = existing.as_ref().is_ok_and(|s| s.lsis.is_empty());
+        let schema = if provision || upgrade || resume {
+            let reply = self
+                .ensure
+                .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                    tables: vec![spec.clone()],
+                })?;
+            let [table] = reply.tables.as_slice() else {
+                return Err(Error::corruption("invalid decision ensure reply"));
+            };
+            if (!provision && table.created) || existing.is_ok_and(|s| s.id != table.table_id) {
+                return Err(Error::corruption("decision table replaced"));
             }
-            result => result?,
+            self.directory.get_table_schema(table.table_id)?
+        } else {
+            existing?
         };
         if !spec.matches_existing(&schema) || schema.stream_specification.is_some() {
             return Err(Error::corruption("unexpected decision schema"));
@@ -82,7 +92,7 @@ impl DecisionStore<'_> {
                 let record = DecisionRecord::reserved(r.clone(), self.clock.now_ms());
                 if r.attempt == 1
                     && r.id.authority == self.directory.decision_authority()?
-                    && rows.put(record.reservation.id, record.encode()?, None)?
+                    && rows.put(&record, record.encode()?, None)?
                 {
                     return Ok(DecisionReply::Record(record));
                 }
@@ -98,7 +108,7 @@ impl DecisionStore<'_> {
                 // generation so concurrent coordinators converge on the same successor.
                 let now = self.clock.now_ms();
                 if existing.can_advance(r, now) {
-                    if rows.put(record.reservation.id, record.encode()?, Some(raw))? {
+                    if rows.put(&record, record.encode()?, Some(raw))? {
                         return Ok(DecisionReply::Record(record));
                     }
                     return Ok(rows
@@ -134,7 +144,7 @@ impl DecisionStore<'_> {
                     // rejection still needs a durable abort against the exact
                     // undecided generation. Never infer abort from an error.
                     if rows.write(
-                        reservation.id,
+                        &record,
                         record.encode()?,
                         Some(expected.clone()),
                         Some(deadline),
@@ -143,7 +153,7 @@ impl DecisionStore<'_> {
                     }
                     record.decision = Some(Outcome::Abort);
                 }
-                if rows.put(reservation.id, record.encode()?, Some(expected))? {
+                if rows.put(&record, record.encode()?, Some(expected))? {
                     return Ok(DecisionReply::Record(record));
                 }
                 let winner = rows.required(reservation.id)?.into_parts().0;
@@ -167,7 +177,7 @@ impl DecisionStore<'_> {
                     let expected = evidence.acknowledge(*participant, self.clock.now_ms())?;
                     let (record, bytes) = evidence.into_parts();
                     if let Some(old) = expected
-                        && !rows.put(reservation.id, bytes, Some(old))?
+                        && !rows.put(&record, bytes, Some(old))?
                     {
                         continue;
                     }
@@ -199,21 +209,6 @@ fn key(id: DecisionId) -> TableKey {
     }
 }
 
-fn decode(mut item: Item) -> Result<DecisionEvidence> {
-    let Some(AttributeValue::B(raw)) = item.remove("evidence") else {
-        return Err(Error::corruption("missing decision evidence"));
-    };
-    let evidence = DecisionEvidence::decode(raw)?;
-    let id = evidence.record().reservation.id;
-    if !matches!(item.get("logical_id"), Some(AttributeValue::B(key))
-        if key.strip_prefix(id.scope.as_slice()) == Some(id.transaction.0.as_slice()))
-        || !matches!(item.get("bucket"), Some(AttributeValue::B(bucket)) if bucket.as_slice() == [id.bucket()])
-    {
-        return Err(Error::corruption("misaddressed decision"));
-    }
-    Ok(evidence)
-}
-
 impl Rows<'_> {
     fn required(&self, id: DecisionId) -> Result<DecisionEvidence> {
         self.get(id)?.ok_or(Error::NotFound)
@@ -229,7 +224,7 @@ impl Rows<'_> {
                 expr_attr_names: Default::default(),
             })?
             .item
-            .map(decode)
+            .map(DecisionEvidence::from_item)
             .transpose()?;
         if result.as_ref().is_some_and(|r| {
             r.record().reservation.id.logical_key() != id.logical_key()
@@ -240,13 +235,18 @@ impl Rows<'_> {
         Ok(result)
     }
     // Compare the entire prior value, including identity, revision and undecided state.
-    fn put(&self, id: DecisionId, encoded: Vec<u8>, expected: Option<Vec<u8>>) -> Result<bool> {
-        self.write(id, encoded, expected, None)
+    fn put(
+        &self,
+        record: &DecisionRecord,
+        encoded: Vec<u8>,
+        expected: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        self.write(record, encoded, expected, None)
     }
 
     fn write(
         &self,
-        id: DecisionId,
+        record: &DecisionRecord,
         encoded: Vec<u8>,
         expected: Option<Vec<u8>>,
         deadline: Option<model::KvCommitDeadline>,
@@ -265,12 +265,7 @@ impl Rows<'_> {
         };
         let req = PutItemReq {
             table_id: self.id,
-            item: [
-                ("bucket".into(), AttributeValue::B(vec![id.bucket()])),
-                ("logical_id".into(), AttributeValue::B(id.key())),
-                ("evidence".into(), AttributeValue::B(encoded)),
-            ]
-            .into(),
+            item: record.decision_item(encoded),
             condition: Some(condition),
             return_values: ReturnValues::None,
         };
@@ -286,43 +281,61 @@ impl Rows<'_> {
             Err(e) => Err(e),
         }
     }
-    // A page evaluates at most limit rows of one bucket, including settled rows.
-    // An empty page can still carry a continuation.
+    // The sparse sort key equals the logical ID. An exclusive range survives
+    // settlement of the previous page's last row and needs no physical cursor.
     fn page(&self, cursor: DecisionCursor, limit: usize) -> Result<DecisionReply> {
+        let mut key_condition = KeyCondition {
+            expression: "bucket = :bucket".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: [(":bucket".into(), AttributeValue::B(vec![cursor.bucket]))].into(),
+        };
+        if let Some(after) = cursor.after {
+            key_condition.expression.push_str(" AND #pending > :after");
+            key_condition
+                .expr_attr_names
+                .insert("#pending".into(), platform_specs::TX_PENDING_ID.into());
+            key_condition
+                .expr_attr_values
+                .insert(":after".into(), AttributeValue::B(after.key()));
+        }
         let page = self.table.query(&QueryReq {
             table_id: self.id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "bucket = :bucket".into(),
-                expr_attr_names: Default::default(),
-                expr_attr_values: [(":bucket".into(), AttributeValue::B(vec![cursor.bucket]))]
-                    .into(),
-            },
+            index_name: Some(platform_specs::TX_PENDING_INDEX.into()),
+            key_condition,
             filter: None,
             projection_expr: None,
             expr_attr_names: Default::default(),
             consistent_read: true,
             scan_index_forward: true,
             limit,
-            exclusive_start_key: cursor.after.map(key),
+            exclusive_start_key: None,
         })?;
-        let mut records = Vec::new();
+        if page.scanned_count != page.items.len() || page.scanned_count > limit {
+            return Err(Error::corruption("invalid pending decision page size"));
+        }
+        let mut records = Vec::with_capacity(page.items.len());
         let mut last = cursor.after;
         for item in page.items {
-            let record = decode(item)?.into_parts().0;
+            if item.get(platform_specs::TX_PENDING_ID) != item.get("logical_id") {
+                return Err(Error::corruption("misaddressed pending decision"));
+            }
+            let record = DecisionEvidence::from_item(item)?.into_parts().0;
             let id = record.reservation.id;
-            if id.bucket() != cursor.bucket
+            if record.settled()
+                || id.bucket() != cursor.bucket
                 || last.is_some_and(|prev| prev.logical_key() >= id.logical_key())
             {
                 return Err(Error::corruption("invalid decision page order"));
             }
             last = Some(id);
-            if !record.settled() {
-                records.push(record)
-            }
+            records.push(record);
         }
         let next = match page.last_evaluated_key {
-            Some(k) if last != cursor.after && last.map(key).as_ref() == Some(&k) => {
+            Some(k)
+                if last != cursor.after
+                    && k.pk == KeyScalar::Binary(vec![cursor.bucket])
+                    && matches!(k.sk, Some(KeyScalar::Binary(ref pos)) if !pos.is_empty()) =>
+            {
                 Some(DecisionCursor {
                     after: last,
                     ..cursor

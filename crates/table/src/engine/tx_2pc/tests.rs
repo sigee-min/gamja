@@ -988,7 +988,8 @@ mod secondary_keys {
     struct Participant {
         engine: TableEngine,
         commits: AtomicUsize,
-        _dir: tempfile::TempDir,
+        scanned: AtomicUsize,
+        _dir: Option<tempfile::TempDir>,
     }
 
     impl TablePort for Participant {
@@ -1005,7 +1006,10 @@ mod secondary_keys {
             self.engine.update_item(req)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.engine.query(req)
+            let page = self.engine.query(req)?;
+            self.scanned
+                .fetch_add(page.scanned_count, Ordering::Relaxed);
+            Ok(page)
         }
         fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
             self.engine.batch_write(req)
@@ -1090,6 +1094,263 @@ mod secondary_keys {
         }
     }
 
+    fn decision_store(shard: &Participant) -> transport::table_2pc::decision::DecisionStore<'_> {
+        transport::table_2pc::decision::DecisionStore {
+            clock: &model::time::SystemClock,
+            table: shard,
+            directory: &shard.engine,
+            ensure: &shard.engine,
+        }
+    }
+
+    fn reservations(bucket: u8, count: usize) -> Vec<decision::Reservation> {
+        (1u128..)
+            .map(|n| decision::DecisionId::table(TransactId(n.to_be_bytes())))
+            .filter(|id| id.bucket() == bucket)
+            .take(count)
+            .map(|id| decision::Reservation {
+                id,
+                digest: [7; 32],
+                attempt: 1,
+                commit_before_ms: None,
+                groups: vec![],
+                participants: (0..2)
+                    .map(|i| decision::Participant {
+                        table: ID,
+                        partition: PartitionId(i as u64 + 1),
+                        action: id.action(1, i),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn abort(r: &decision::Reservation) -> DecisionRequest {
+        DecisionRequest::Decide {
+            reservation: r.clone(),
+            revision: 1,
+            outcome: decision::Outcome::Abort,
+            votes: vec![],
+        }
+    }
+
+    fn ack(r: &decision::Reservation, index: usize) -> DecisionRequest {
+        DecisionRequest::Ack {
+            reservation: r.clone(),
+            outcome: decision::Outcome::Abort,
+            participant: r.participants[index],
+        }
+    }
+
+    fn pending(store: &dyn DecisionPort, bucket: u8) -> Result<Vec<decision::DecisionId>> {
+        let mut cursor = decision::DecisionCursor {
+            bucket,
+            after: None,
+        };
+        let mut ids = Vec::new();
+        loop {
+            let DecisionReply::Page { records, next } =
+                store.decision(&DecisionRequest::Unresolved { cursor, limit: 1 })?
+            else {
+                panic!()
+            };
+            assert!(records.len() <= 1);
+            ids.extend(records.into_iter().map(|r| r.reservation.id));
+            let Some(next) = next.filter(|n| n.bucket == bucket) else {
+                break;
+            };
+            assert_ne!(cursor, next);
+            cursor = next;
+        }
+        Ok(ids)
+    }
+
+    fn counted(engine: TableEngine) -> Participant {
+        Participant {
+            engine,
+            commits: AtomicUsize::default(),
+            scanned: AtomicUsize::default(),
+            _dir: None,
+        }
+    }
+
+    #[test]
+    fn sparse_pending_index_backfills_only_unsettled_evidence() -> Result<()> {
+        let mut cluster = crate::test_support::K4TableCluster::new("pending-upgrade")?;
+        for (i, engine) in cluster.primary_engines.drain(..).enumerate() {
+            let shard = counted(engine);
+            let mut old = platform_specs::tx_decisions_spec();
+            old.lsis.clear();
+            let id = shard
+                .engine
+                .ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![old] })?
+                .tables[0]
+                .table_id;
+            let bucket = i as u8;
+            let rows = reservations(bucket, 2);
+            let pending_row = decision::DecisionRecord::reserved(rows[0].clone(), 100);
+            let mut terminal = decision::DecisionRecord::reserved(rows[1].clone(), 100);
+            terminal.decision = Some(decision::Outcome::Commit);
+            terminal.revision += 1;
+            for p in &rows[1].participants {
+                terminal.record_ack(*p, 200)?;
+            }
+            for record in [&pending_row, &terminal] {
+                let mut item = record.decision_item(record.encode()?);
+                item.remove(platform_specs::TX_PENDING_ID);
+                crate::test_support::put(&shard.engine, id, item)?;
+            }
+            let store = decision_store(&shard);
+            assert_eq!(pending(&store, bucket)?, [rows[0].id]);
+            assert_eq!(shard.scanned.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                store.decision(&DecisionRequest::Lookup(rows[1].id))?,
+                DecisionReply::Record(terminal)
+            );
+            assert_eq!(store.decision(&abort(&rows[1]))?, DecisionReply::Rejected);
+            assert!(
+                platform_specs::tx_decisions_spec()
+                    .matches_existing(shard.engine.get_table_schema(id)?.as_ref())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_pending_index_survives_promotion_and_settlement_races() -> Result<()> {
+        use crate::test_support::K4TableCluster;
+        const ROOT: &str = "PENDING_DECISION_TEST_ROOT";
+        const TAG: &str = "pending";
+        if let Some(path) = std::env::var_os(ROOT) {
+            let root = std::path::PathBuf::from(path);
+            verify_promoted(K4TableCluster::open_at(TAG, Some(&root), true)?)?;
+            std::fs::create_dir(root.join("verified"))?;
+            return Ok(());
+        }
+        let mut cluster = K4TableCluster::new(TAG)?;
+        for (i, engine) in cluster.primary_engines.drain(..).enumerate() {
+            let shard = counted(engine);
+            let store = decision_store(&shard);
+            let bucket = i as u8;
+            let rows = reservations(bucket, 69);
+            let expected = [rows[0].id, rows[34].id, rows[68].id];
+            for r in [&rows[0], &rows[34], &rows[68]] {
+                store.decision(&DecisionRequest::Reserve(r.clone()))?;
+            }
+            assert_eq!(pending(&store, bucket)?, expected);
+            assert_eq!(shard.scanned.swap(0, Ordering::Relaxed), 3);
+            for r in rows.iter().filter(|r| !expected.contains(&r.id)) {
+                store.decision(&DecisionRequest::Reserve(r.clone()))?;
+                store.decision(&abort(r))?;
+                store.decision(&ack(r, 0))?;
+                assert!(
+                    matches!(store.decision(&ack(r, 1))?, DecisionReply::Record(r) if r.settled())
+                );
+            }
+            store.decision(&abort(&rows[0]))?;
+            store.decision(&ack(&rows[0], 0))?;
+            assert_eq!(pending(&store, bucket)?, expected);
+            assert_eq!(shard.scanned.load(Ordering::Relaxed), 3);
+        }
+        let dir = cluster._owned_dir.take().unwrap();
+        drop(cluster);
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!(
+                "{module}::sparse_pending_index_survives_promotion_and_settlement_races"
+            ))
+            .env(ROOT, dir.path())
+            .status()?;
+        assert!(status.success() && dir.path().join("verified").is_dir());
+        Ok(())
+    }
+
+    fn verify_promoted(mut cluster: crate::test_support::K4TableCluster) -> Result<()> {
+        use crate::test_support::slab_live_extent_count;
+        for (i, engine) in cluster.primary_engines.drain(..).enumerate() {
+            let shard = counted(engine);
+            let store = decision_store(&shard);
+            let bucket = i as u8;
+            let rows = reservations(bucket, 69);
+            assert!(
+                matches!(store.decision(&DecisionRequest::Lookup(rows[1].id))?, DecisionReply::Record(r) if r.settled())
+            );
+            let first = &rows[0];
+            let cursor = decision::DecisionCursor {
+                bucket,
+                after: None,
+            };
+            let DecisionReply::Page {
+                records,
+                next: Some(next),
+            } = store.decision(&DecisionRequest::Unresolved { cursor, limit: 1 })?
+            else {
+                panic!()
+            };
+            assert_eq!(records[0].acknowledged, [first.participants[0]]);
+            assert_eq!(next.after, Some(first.id));
+            // Two final deliveries race after the reader took its snapshot.
+            let final_ack = ack(first, 1);
+            let settled = std::thread::scope(|scope| -> Result<_> {
+                let other = scope.spawn(|| store.decision(&final_ack));
+                let result = store.decision(&final_ack)?;
+                assert_eq!(result, other.join().unwrap()?);
+                Ok(result)
+            })?;
+            assert!(matches!(&settled, DecisionReply::Record(r) if r.settled()));
+            assert_eq!(store.decision(&DecisionRequest::Lookup(first.id))?, settled);
+            assert_eq!(store.decision(&abort(first))?, settled);
+            let DecisionReply::Page { records, .. } =
+                store.decision(&DecisionRequest::Unresolved {
+                    cursor: next,
+                    limit: 2,
+                })?
+            else {
+                panic!()
+            };
+            assert_eq!(
+                records.iter().map(|r| r.reservation.id).collect::<Vec<_>>(),
+                [rows[34].id, rows[68].id]
+            );
+            assert_eq!(shard.scanned.swap(0, Ordering::Relaxed), 3);
+            let mut retry = first.clone();
+            retry.attempt = 2;
+            for (i, p) in retry.participants.iter_mut().enumerate() {
+                p.action = retry.id.action(2, i);
+            }
+            store.decision(&DecisionRequest::Reserve(retry.clone()))?;
+            assert_eq!(store.decision(&final_ack)?, DecisionReply::Rejected);
+            assert_eq!(
+                pending(&store, bucket)?,
+                [retry.id, rows[34].id, rows[68].id]
+            );
+            for r in [&retry, &rows[34], &rows[68]] {
+                store.decision(&abort(r))?;
+                store.decision(&ack(r, 0))?;
+                store.decision(&ack(r, 1))?;
+            }
+            assert!(pending(&store, bucket)?.is_empty());
+            assert_eq!(shard.scanned.load(Ordering::Relaxed), 3);
+            let id = shard
+                .engine
+                .get_table_schema_by_name(&TableName::parse(platform_specs::TX_DECISIONS_TABLE)?)?
+                .id;
+            let prefix = crate::keys::lsi_table_prefix(id)?;
+            for replica in [&shard.engine, &cluster.follower_engines[i]] {
+                crate::engine::store_io::scan_snapshot_prefix(
+                    &replica.store().snapshot()?,
+                    &prefix,
+                    None,
+                    true,
+                    |_, _| panic!("orphan pending entry"),
+                )?;
+            }
+        }
+        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+        Ok(())
+    }
+
     #[test]
     fn final_shard_rejects_invalid_put_and_update_before_any_commit() -> Result<()> {
         let mut shards = Shards(Vec::new());
@@ -1099,7 +1360,8 @@ mod secondary_keys {
             shards.0.push(Arc::new(Participant {
                 engine,
                 commits: AtomicUsize::new(0),
-                _dir: dir,
+                scanned: AtomicUsize::new(0),
+                _dir: Some(dir),
             }));
         }
         shards.attach()?;
@@ -1199,7 +1461,8 @@ mod secondary_keys {
             shards.0.push(Arc::new(Participant {
                 engine,
                 commits: AtomicUsize::new(0),
-                _dir: dir,
+                scanned: AtomicUsize::new(0),
+                _dir: Some(dir),
             }));
         }
         shards.attach()?;

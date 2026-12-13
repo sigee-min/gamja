@@ -20,6 +20,7 @@ pub mod lifecycle;
 pub mod runtime;
 pub mod table_runtime;
 
+pub use catalog::stack_deploy::Publications as StackPublicationService;
 #[cfg(feature = "stack-test-support")]
 pub use catalog::stack_deploy::TestRegistry;
 pub use config::AgentConfig;

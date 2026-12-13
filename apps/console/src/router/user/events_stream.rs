@@ -237,7 +237,7 @@ fn validate_query_opt(name: &str, value: Option<&str>) -> Result<Option<String>>
     Ok(Some(raw.to_owned()))
 }
 
-async fn resolve_caller_scope(
+pub(super) async fn resolve_caller_scope(
     authority: &Authority,
     caller: &UserHttpAuth,
 ) -> ApiResult<(String, String)> {
@@ -449,7 +449,7 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
     }
 
     let mut next_heartbeat = tokio::time::Instant::now() + fwd.cfg.heartbeat_interval;
-    loop {
+    'stream: loop {
         if *fwd.stopping.borrow() {
             return;
         }
@@ -475,6 +475,9 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
                 }
                 result = &mut poll => match result {
                     Ok(replies) => break replies,
+                    // A busy sole agent has no partial reply. Keep the established
+                    // cursors for the next regular tick, just as for an omitted node.
+                    Err(Error::ResourceExhausted(_)) => continue 'stream,
                     Err(_) => return,
                 },
             }

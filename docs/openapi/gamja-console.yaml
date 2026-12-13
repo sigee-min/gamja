@@ -8,7 +8,7 @@ info:
 
     **Transport & CSRF security model:**
     - Non-loopback requests require `X-Forwarded-Proto: https` from the verified `PeerRole::Edge` mTLS peer (`gamja-edge`); forwarded headers from any other peer are ignored, and requests are otherwise rejected fail-closed with `403`.
-    - Browser session endpoints use an `HttpOnly; SameSite=Strict` session cookie (`gamja_session`). State-changing (`POST` / `PUT`) browser routes enforce strict `Origin` matching against `public_origin` plus the `X-Gamja-CSRF` header.
+    - Browser session endpoints use an `HttpOnly; SameSite=Strict` session cookie (`gamja_session`). State-changing (`POST` / `PUT`) browser routes enforce strict `Origin` matching against `public_origin` plus the `X-CSRF-Token` header.
     - User Space routes (`/console/api/user/*`) enforce per-resource Pure Role-Only IAM policies via `Authorizer` and optional `X-Gamja-Branch` selector validation.
     - Admin routes (`/console/api/admin/*`, `/console/api/ops/*`, `/console/api/events/*`, `/console/api/hooks*`, `/console/api/autopilot/*`, `/console/api/tables/*`) enforce canonical IAM actions via the static route requirement table and `ConsoleAdminOp::requirement()`.
     - `gamja-console-{user,admin}` compiles without `crates/autopilot` and holds zero LLM API keys; `/console/api/autopilot/*` proxies to standalone `gamja-autopilot` (`:8082`) only when `GAMJA_AUTOPILOT_URL` is configured.
@@ -49,8 +49,12 @@ components:
     CsrfToken:
       type: apiKey
       in: header
-      name: X-Gamja-CSRF
+      name: X-CSRF-Token
       description: Required on mutating (`POST`, `PUT`) session-authenticated requests alongside matching `Origin`.
+    BearerSts:
+      type: http
+      scheme: bearer
+      description: STS access key ID for an active signing session.
     ScimBearer:
       type: http
       scheme: bearer
@@ -3295,6 +3299,78 @@ paths:
                   next_page:
                     type: string
                     description: Pass as page to continue listing.
+  /console/api/user/functions/dead-letters/permission:
+    post:
+      tags: [User Space]
+      summary: Check dead-letter redrive permission
+      description: |
+        Evaluates `lambda:RedriveDeadLetters` in the caller's namespace without
+        moving messages. Send `{}` to check the account-wide function wildcard.
+        Cookie requests require a matching Origin and CSRF token.
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+        - BearerSts: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                function:
+                  type: [string, 'null']
+                  description: Function name. Omit or send null to check all functions.
+                page:
+                  type: [string, 'null']
+                  description: Accepted but ignored for permission checks.
+                page_size:
+                  type: [integer, 'null']
+                  minimum: 0
+                  description: Accepted but ignored for permission checks.
+      responses:
+        '200':
+          description: Permission decision. An IAM denial returns `allowed=false`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resource, action, allowed]
+                properties:
+                  resource:
+                    type: string
+                    description: Function ARN in the configured region and caller's namespace.
+                    example: arn:gamja:function:us-east-1:root:function:*
+                  action:
+                    type: string
+                    const: lambda:RedriveDeadLetters
+                  allowed:
+                    type: boolean
+        '400':
+          description: Invalid request body, unsupported branch or as-of selector, or unconfigured Function gateway
+          content:
+            text/plain:
+              schema: {type: string}
+        '401':
+          description: Invalid credentials, origin or CSRF token, unresolved caller namespace, or stale security state
+          content:
+            text/plain:
+              schema: {type: string}
+        '403':
+          description: Request blocked by quarantine or transport policy
+          content:
+            text/plain:
+              schema: {type: string}
+        '429':
+          description: Insufficient resources to evaluate permissions
+          content:
+            text/plain:
+              schema: {type: string}
+        '503':
+          description: Authorization backend unavailable
+          content:
+            text/plain:
+              schema: {type: string}
   /console/api/user/functions/dead-letters/redrive:
     post:
       tags: [User Space]

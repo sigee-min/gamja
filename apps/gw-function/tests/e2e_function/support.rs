@@ -8,6 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     authz::LAMBDA_SERVICE_PRINCIPAL,
+    events::{TraceCloudEvent, TraceEventPublisher},
     headers::amz,
     sqs::{
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
@@ -22,14 +23,13 @@ use contracts::{
 };
 use function::{
     ports::AsyncInvocationQueue,
-    runtime::SandboxWorkerSpec,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
 use gamja_gw_function::{
     FunctionGatewayConfig,
     gateway::{
-        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService, IdVaultRoleAssumer,
-        build_service, serve_http,
+        AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, GatewayService,
+        GatewayServiceExtras, IdVaultRoleAssumer, build_service_with_events, serve_http,
     },
 };
 use gateway_kit::{
@@ -71,7 +71,8 @@ pub const UNTRUSTED_ROLE: &str = "arn:gamja:iam::root:role/ec2-exec";
 pub const ALLOWED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:allowed-dest";
 pub const DENIED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:denied-dest";
 pub const DELETED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:deleted-dest";
-const REGION: &str = "us-east-1";
+pub const PUBLIC_ORIGIN: &str = "http://127.0.0.1:8087";
+pub const REGION: &str = "us-east-1";
 const PASSWORD: &str = "Lambda-E2E-admin-2026!";
 
 #[derive(Clone, Copy)]
@@ -108,7 +109,24 @@ pub struct MockS3State {
     get_requests: AtomicUsize,
 }
 
+pub struct FixedClock(pub u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+struct TestPublisher(tokio::sync::broadcast::Sender<TraceCloudEvent>);
+
+impl TraceEventPublisher for TestPublisher {
+    fn publish(&self, event: TraceCloudEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
 pub struct Fixture {
+    pub traces: tokio::sync::broadcast::Sender<TraceCloudEvent>,
     gateway: Server,
     _s3: Server,
     _sqs: Server,
@@ -251,7 +269,7 @@ impl Fixture {
             .map(|pki| pki.slot(PeerRole::GatewayFunction, "gw-function-0"));
         let table = Arc::new(MemTable::new());
         let tables = PlatformTableClient::from_unified(table.clone());
-        let mut auth_cfg = Config::new("http://127.0.0.1:8087").unwrap();
+        let mut auth_cfg = Config::new(PUBLIC_ORIGIN).unwrap();
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.providers.bootstrap_admin_password = Some(PASSWORD.to_owned().into());
         let authority = Authority::new(tables.clone(), auth_cfg).await.unwrap();
@@ -310,19 +328,18 @@ impl Fixture {
                 .await
                 .unwrap(),
         );
-        let service = build_service(
+        let (traces, _) = tokio::sync::broadcast::channel(16);
+        let service = build_service_with_events(
             &config,
             metadata,
             objects.clone(),
             assumer,
-            SandboxWorkerSpec {
-                program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-function")),
-                args: vec!["_sandbox-worker".into()],
-                denied_read_paths: Vec::new(),
-                extra_env: Vec::new(),
-            },
+            super::sandbox_worker(),
             async_queue.clone(),
-            fn_slot.clone(),
+            GatewayServiceExtras {
+                cluster_tls: fn_slot.clone(),
+                event_publisher: Arc::new(TestPublisher(traces.clone())),
+            },
         )
         .unwrap();
         let workers = AsyncWorkerPool::spawn(
@@ -362,6 +379,7 @@ impl Fixture {
             stopping,
         ));
         Self {
+            traces,
             gateway: Server { addr, stop, task },
             _s3: s3,
             _sqs: sqs_srv,
@@ -1071,8 +1089,10 @@ pub struct InMemorySqsPort {
     pub nacks: std::sync::atomic::AtomicUsize,
     pub lose_claim: std::sync::atomic::AtomicBool,
     pub lose_ack: std::sync::atomic::AtomicBool,
+    pub acked: tokio::sync::Notify,
     pub acknowledged: parking_lot::Mutex<Vec<Option<contracts::sqs::ExecutionAdmission>>>,
     pub attempts: parking_lot::Mutex<Vec<u32>>,
+    sent_ids: parking_lot::Mutex<std::collections::HashSet<(String, String)>>,
     seq: std::sync::atomic::AtomicU64,
     queues: parking_lot::Mutex<std::collections::BTreeMap<String, Vec<StoredMsg>>>,
     notify: tokio::sync::Notify,
@@ -1119,6 +1139,19 @@ impl SqsPort for InMemorySqsPort {
                 message_id: format!("msg-{id}"),
                 ..Default::default()
             })
+        })
+    }
+
+    fn send_message_by_id<'a>(
+        &'a self,
+        req: &'a contracts::sqs::SendMessageByIdReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let key = (req.message.queue_url.clone(), req.dedup_id.clone());
+            if self.sent_ids.lock().insert(key) {
+                self.send_message(&req.message).await?;
+            }
+            Ok(())
         })
     }
 
@@ -1211,6 +1244,7 @@ impl SqsPort for InMemorySqsPort {
                     .position(|m| m.receipt_handle == req.receipt_handle)
                 {
                     self.acknowledged.lock().push(msgs.remove(pos).execution);
+                    self.acked.notify_one();
                 }
             }
             Ok(())

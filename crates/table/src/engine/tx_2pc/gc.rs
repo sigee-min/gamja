@@ -145,12 +145,12 @@ pub(super) fn abort_prepared_record_tx(
     tx: &mut TableWriteTx,
     rec: &PreparedTxRecord,
     rec_key: &[u8],
-    expected_lock_holder: &[u8],
     now_ms: u64,
 ) -> Result<()> {
-    if tx.value_equals(&rec.lock_key, expected_lock_holder)? {
-        tx.delete(&rec.lock_key)?;
+    if !tx.value_equals(&rec.lock_key, &rec.row_lock().encode()?)? {
+        return Err(Error::corruption("abort lock mismatch"));
     }
+    tx.delete(&rec.lock_key)?;
     PreparedTxRecord::delete_tx(tx, rec_key)?;
     tx.delete(&gc_prepare_key(
         rec.expires_at_ms,
@@ -258,22 +258,48 @@ pub(super) fn sweep_expired_2pc_state_impl(
     }
     let now_ms = (engine.now_ms)();
     let prefix = gc_prefix()?;
-    let upper = gc_upper_bound(now_ms)?;
+    // Freeze the pass horizon so a stream of new expirations cannot starve
+    // a deferred entry at the head of the index.
+    let resume = engine.tx_gc_resume.lock().clone();
+    let horizon = resume
+        .as_ref()
+        .map_or(now_ms, |(until, _)| now_ms.min(*until));
+    let upper = gc_upper_bound(horizon)?;
     let snap = engine.store.snapshot()?;
     let mut expired = Vec::new();
-    scan_snapshot_range(&snap, &prefix, upper.as_deref(), None, true, |k, v| {
-        expired.push(decode_gc_entry(&prefix, k, v)?);
-        Ok(expired.len() < batch_limit)
-    })?;
-    drop(snap);
 
-    let mut swept = 0usize;
+    let mut next = None;
+    scan_snapshot_range(
+        &snap,
+        &prefix,
+        upper.as_deref(),
+        resume.as_ref().map(|(_, key)| key.as_slice()),
+        true,
+        |k, v| {
+            expired.push(decode_gc_entry(&prefix, k, v)?);
+            if expired.len() == batch_limit {
+                next = Some((horizon, k.to_vec()));
+                return Ok(false);
+            }
+            Ok(true)
+        },
+    )?;
+    drop(snap);
+    // Advance even when an authority is unavailable. Never hold the cursor
+    // mutex across an RPC or a write. A short page wraps the next sweep.
+    *engine.tx_gc_resume.lock() = next;
+    let mut swept = 0;
+    let mut first_error = None;
     for entry in expired {
-        if sweep_one_gc_entry(engine, entry)? {
-            swept += 1;
+        match sweep_one_gc_entry(engine, entry) {
+            Ok(removed) => swept += usize::from(removed),
+            Err(error @ Error::Corruption(_)) => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
     }
-    Ok(swept)
+    first_error.map_or(Ok(swept), Err)
 }
 
 fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {

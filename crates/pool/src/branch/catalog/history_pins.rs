@@ -14,18 +14,13 @@ use contracts::{
     containers::RetireKind,
 };
 use model::{DatasetId, Error, Result};
-use std::ops::ControlFlow;
 use volume::{KvGuard, KvOp, Snapshot};
 
 const RETIRE_HISTORY_BATCH: usize = 64;
 
-fn batch_full(keys: &[Vec<u8>]) -> ControlFlow<()> {
-    if keys.len() >= RETIRE_HISTORY_BATCH {
-        ControlFlow::Break(())
-    } else {
-        ControlFlow::Continue(())
-    }
-}
+// The fence key binds the operation to this shard, dataset and kind. An empty
+// value starts the scan, a full key identifies both phase and exclusive cursor.
+const HISTORY_DRAINED: &[u8] = &[0];
 
 // A scoped pin can be retired without deleting its branch descriptor.
 fn fork_key_for_pin(snap: &Snapshot, pin: pins::HistoryPin<'_>) -> Result<Option<Vec<u8>>> {
@@ -164,48 +159,84 @@ impl BranchStore {
         self.cleanup_fork_writes()
     }
 
-    /// Remove private object roots before the operation and blob purges. Keep COW pairs together.
+    /// Yield after a deletion batch or a full page of unrelated rows. Only
+    /// return false when the caller may continue to another shard. Never
+    /// publish a cursor separately from its deletes.
     pub fn purge_dataset_history_batch(
         &self,
         dataset: DatasetId,
         kind: RetireKind,
-    ) -> Result<usize> {
+    ) -> Result<bool> {
         let _catalog = lock_catalog();
         let snap = self.store.snapshot()?;
-        let dataset_prefix = branch_obj_prefix(dataset);
-        let history_prefix = [keys::HIST, dataset_prefix.as_slice()].concat();
-        let mut deletes = Vec::new();
-        let _ = crate::scan_prefix_paged(&snap, &history_prefix).visit_until(|key, _| {
-            let (user_key, generation) = keys::decode_branch_hist_key(key)?;
-            let (preimage, index) = branch_hist_pair_keys(user_key, generation)?;
-            deletes.extend([preimage, index]);
-            Ok(batch_full(&deletes))
-        })?;
-        if deletes.len() < RETIRE_HISTORY_BATCH {
-            let _ = crate::scan_prefix_paged(&snap, keys::OVERLAY).visit_until(|key, _| {
-                if keys::decode_branch_overlay_key(key)?
-                    .1
-                    .starts_with(&dataset_prefix)
-                {
-                    deletes.push(key.to_vec());
-                }
-                Ok(batch_full(&deletes))
-            })?;
+        let fence = pins::retire_fence_key(dataset, kind);
+        let cursor = snap
+            .get(&fence)?
+            .ok_or_else(|| Error::Conflict("missing dataset retirement fence".into()))?;
+        if cursor.as_slice() == HISTORY_DRAINED {
+            return Ok(false);
         }
-        if deletes.len() < RETIRE_HISTORY_BATCH {
-            let _ = crate::scan_prefix_paged(&snap, keys::OHIST).visit_until(|key, _| {
-                if keys::decode_branch_ohist_key(key)?
-                    .1
-                    .starts_with(&dataset_prefix)
-                {
-                    deletes.push(key.to_vec());
+        let dataset_prefix = branch_obj_prefix(dataset);
+        let history = [keys::HIST, dataset_prefix.as_slice()].concat();
+        let phases = [history.as_slice(), keys::OVERLAY, keys::OHIST];
+        let start = phases
+            .iter()
+            .position(|prefix| cursor.is_empty() || cursor.starts_with(prefix))
+            .ok_or_else(|| Error::corruption("invalid retirement cursor"))?;
+        let mut deletes = Vec::new();
+        let mut next = HISTORY_DRAINED.to_vec();
+        let mut remaining = RETIRE_HISTORY_BATCH;
+        for &prefix in &phases[start..] {
+            let after = cursor.starts_with(prefix).then_some(cursor.as_slice());
+            // Each main-history preimage owns a second, generation-ordered index entry.
+            let limit = if prefix == history {
+                remaining / 2
+            } else {
+                remaining
+            };
+            let page = snap.scan_prefix(prefix, after, limit)?;
+            for (key, _) in &page.entries {
+                if prefix == history {
+                    let (user_key, generation) = keys::decode_branch_hist_key(key)?;
+                    let (preimage, index) = branch_hist_pair_keys(user_key, generation)?;
+                    deletes.extend([preimage, index]);
+                    remaining -= 2;
+                } else {
+                    let user_key = if prefix == keys::OVERLAY {
+                        keys::decode_branch_overlay_key(key)?.1
+                    } else {
+                        keys::decode_branch_ohist_key(key)?.1
+                    };
+                    if user_key.starts_with(&dataset_prefix) {
+                        deletes.push(key.clone());
+                    }
+                    remaining -= 1;
                 }
-                Ok(batch_full(&deletes))
-            })?;
+            }
+            if remaining == 0 || page.next_cursor.is_some() {
+                let (last, _) = page
+                    .entries
+                    .last()
+                    .ok_or_else(|| Error::corruption("empty retirement page"))?;
+                if after.is_some_and(|key| last.as_slice() <= key) {
+                    return Err(Error::corruption("non-advancing retirement cursor"));
+                }
+                next.clone_from(last);
+                break;
+            }
         }
         drop(snap);
-        self.delete_fenced_keys(&pins::retire_fence_key(dataset, kind), &deletes)?;
-        Ok(deletes.len())
+        let mut ops: Vec<_> = deletes.iter().map(|key| KvOp::Delete(key)).collect();
+        ops.push(KvOp::Put(&fence, &next));
+        if !commit_conditional_branch_ops(
+            &self.store,
+            self.bridge(),
+            &[KvGuard::Equal(&fence, &cursor)],
+            &ops,
+        )? {
+            return Err(Error::Conflict("dataset retirement fence changed".into()));
+        }
+        Ok(!deletes.is_empty() || next != HISTORY_DRAINED)
     }
 
     fn delete_fenced_keys(&self, fence: &[u8], deletes: &[Vec<u8>]) -> Result<()> {
@@ -316,13 +347,13 @@ impl BranchStore {
     pub fn clear_dataset_history_fence(&self, dataset: DatasetId, kind: RetireKind) -> Result<()> {
         let _catalog = lock_catalog();
         let key = pins::retire_fence_key(dataset, kind);
-        if self.store.snapshot()?.get(&key)?.is_none() {
+        let Some(cursor) = self.store.snapshot()?.get(&key)? else {
             return Ok(());
-        }
+        };
         if !commit_conditional_branch_ops(
             &self.store,
             self.bridge(),
-            &[KvGuard::Equal(&key, &[])],
+            &[KvGuard::Equal(&key, &cursor)],
             &[KvOp::Delete(&key)],
         )? {
             return Err(Error::Conflict("dataset retirement fence changed".into()));

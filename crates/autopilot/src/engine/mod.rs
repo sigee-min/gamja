@@ -299,7 +299,20 @@ impl AutopilotEngine {
     ) -> Result<(), AutopilotError> {
         if let Some(store) = &self.durability {
             self.require_loaded_policy()?;
+            let epoch = self.policy_epoch.ok_or_else(|| {
+                AutopilotError::Backend("autopilot policy requires active leadership".into())
+            })?;
+            // Withhold automatic reviews until the subscriber reloads the
+            // authoritative selection, including on a lost acknowledgment.
+            self.policy_epoch = None;
+            self.tier2_approval_mode = Tier2ApprovalMode::ManualOnly;
             store.save_mode(mode).map_err(AutopilotError::Backend)?;
+            if store.held_epoch() != Some(epoch) {
+                return Err(AutopilotError::Backend(
+                    "autopilot policy epoch changed".into(),
+                ));
+            }
+            self.policy_epoch = Some(epoch);
         }
         self.tier2_approval_mode = mode;
         Ok(())

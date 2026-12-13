@@ -1,6 +1,8 @@
 //! Lease-fenced stack registry. Resolve the local table participant on every request.
 mod db;
 mod journal;
+mod publication;
+pub use publication::Publications;
 mod spec;
 #[cfg(test)]
 mod tests;
@@ -95,6 +97,8 @@ impl Handler for Service {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Header {
+    #[serde(default)]
+    deployment: String,
     etag: String,
     summary: Summary,
     lease: Option<Lease>,
@@ -139,6 +143,19 @@ fn manager_valid(m: &str) -> bool {
             .is_some_and(|s| s.split('/').count() == 3 && s.split('/').all(|p| segment(p).is_ok()))
 }
 
+fn validate_target(target: &StackTarget) -> Result<()> {
+    segment(&target.stack)?;
+    if target.target != "main" {
+        segment(
+            target
+                .target
+                .strip_prefix("branch/")
+                .ok_or_else(|| storage("invalid target"))?,
+        )?;
+    }
+    Ok(())
+}
+
 impl Db<'_> {
     fn execute(
         &self,
@@ -160,15 +177,7 @@ impl Db<'_> {
                 .collect::<Result<_>>()?;
             return Ok(Response::Page { items, next });
         }
-        segment(&self.t.stack)?;
-        if self.t.target != "main" {
-            segment(
-                self.t
-                    .target
-                    .strip_prefix("branch/")
-                    .ok_or_else(|| storage("invalid target"))?,
-            )?;
-        }
+        validate_target(self.t)?;
         let initial = self.header()?;
         let previous = initial.as_ref().map(|h| h.etag.clone());
         let mut h = initial.unwrap_or_default();
@@ -296,6 +305,9 @@ impl Db<'_> {
                 remove = true;
             }
         }
+        if h.deployment.is_empty() {
+            h.deployment = token()?;
+        }
         h.etag = token()?;
         if let Some(l) = &fence
             && deadline.is_none_or(|d| d <= clock.now_ms())
@@ -304,8 +316,19 @@ impl Db<'_> {
                 holder: l.holder.clone(),
             });
         }
-        let req = self.prepare(previous.clone(), (!remove).then_some(&h), actions)?;
-        if let Err(e) = self.table.transact_write(&req).map_err(storage) {
+        let mut req = self.prepare(previous.clone(), (!remove).then_some(&h), actions)?;
+        // A renewal is still subject to the OLD lease. Release must also
+        // serialize at the writer with takeover and outstanding publications.
+        let result = if fence.is_some() {
+            req.client_request_token = Some(h.etag.clone());
+            self.table.transact_write_before(
+                &req,
+                deadline.ok_or_else(|| storage("missing lease bound"))?,
+            )
+        } else {
+            self.table.transact_write(&req).map(drop)
+        };
+        if let Err(e) = result.map_err(storage) {
             self.verify_claims(&claims)?;
             if let Some(current) = self.header()?
                 && Some(current.etag.clone()) != previous

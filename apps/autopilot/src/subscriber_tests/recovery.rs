@@ -1,6 +1,7 @@
 use super::super::*;
 use super::{
-    FaultInjectingBackend, FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record,
+    FaultInjectingBackend, FaultInjectingPlatformTable, ModeWriteFault, fetch_from_vec,
+    mk_ransomware_record,
 };
 use crate::backend::ControllerBackend;
 use gateway_kit::http::{ClusterHttpClient, ClusterTlsReloader};
@@ -48,9 +49,8 @@ async fn startup_retries_pending_policy_until_takeover_and_reloads_it() {
 
     let table = FaultInjectingPlatformTable::new();
     let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
-    table.fail_mode_write.store(true, Ordering::Release);
+    *table.mode_fault.lock() = Some(ModeWriteFault::Reject);
     assert!(a.try_become_leader(100).is_err());
-    table.fail_mode_write.store(false, Ordering::Release);
 
     let b = Arc::new(
         PlatformTableAutopilotStore::open(table.client(), "b", 1000)
@@ -434,56 +434,30 @@ async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succee
     srv.shutdown().unwrap();
 }
 
-#[tokio::test]
-async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
-    use autopilot::Tier2ApprovalMode::{AutoApprove, ManualOnly};
-    let table = FaultInjectingPlatformTable::new();
-    let open =
-        |id: &str| Arc::new(PlatformTableAutopilotStore::open(table.client(), id, 15_000).unwrap());
-    let service = |store| {
-        Arc::new(
-            AutopilotService::new_with_durability_for_test(
-                autopilot::AutopilotConfig {
-                    tier2_approval_mode: AutoApprove,
-                    ..Default::default()
-                },
-                Arc::new(crate::backend::MockDisconnectedBackend),
-                store,
-            )
-            .unwrap(),
+fn mode_service(store: Arc<PlatformTableAutopilotStore>) -> Arc<AutopilotService> {
+    use autopilot::Tier2ApprovalMode::AutoApprove;
+    Arc::new(
+        AutopilotService::new_with_durability_for_test(
+            autopilot::AutopilotConfig {
+                tier2_approval_mode: AutoApprove,
+                ..Default::default()
+            },
+            Arc::new(crate::backend::MockDisconnectedBackend),
+            store,
         )
-    };
-    let a = open("leader");
-    let b = open("standby");
-    a.try_become_leader(now_ms()).unwrap();
-    let leader = service(a.clone());
-    let standby = service(b.clone());
-    assert_eq!(
-        standby.status().await.unwrap().tier2_approval_mode,
-        AutoApprove
-    );
-    let select = |mode: autopilot::Tier2ApprovalMode| crate::SetModeRequest {
+        .unwrap(),
+    )
+}
+
+fn select(mode: autopilot::Tier2ApprovalMode) -> crate::SetModeRequest {
+    crate::SetModeRequest {
         mode: mode.to_string(),
-    };
-    assert!(standby.set_mode(select(ManualOnly)).await.is_err());
-    leader.set_mode(select(ManualOnly)).await.unwrap();
-    table.fail_mode_write.store(true, Ordering::Release);
-    assert!(leader.set_mode(select(AutoApprove)).await.is_err());
-    assert_eq!(
-        leader.status().await.unwrap().tier2_approval_mode,
-        ManualOnly
-    );
-    table.fail_mode_write.store(false, Ordering::Release);
-    drop(leader);
-    let restarted = service(open("restart"));
-    assert_eq!(
-        restarted.status().await.unwrap().tier2_approval_mode,
-        ManualOnly
-    );
-    a.release_lease().unwrap();
-    let mut state = SubscriberState::default();
-    let alert = autopilot::AlertEvent {
-        event_id: "takeover".into(),
+    }
+}
+
+fn degraded_alert(event_id: &str) -> autopilot::AlertEvent {
+    autopilot::AlertEvent {
+        event_id: event_id.into(),
         cluster: "prod".into(),
         zone: "az".into(),
         subject: "node-1".into(),
@@ -492,7 +466,152 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
         timestamp_ms: now_ms(),
         summary: "degraded".into(),
         details: serde_json::json!({"offline_nodes":1}),
+    }
+}
+
+async fn polling_leader(
+    table: &Arc<FaultInjectingPlatformTable>,
+) -> (
+    Arc<PlatformTableAutopilotStore>,
+    Arc<AutopilotService>,
+    SubscriberState,
+) {
+    use autopilot::Tier2ApprovalMode::AutoApprove;
+    let store = Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "leader", 15_000)
+            .unwrap()
+            .with_bootstrap_mode(AutoApprove),
+    );
+    let leader = mode_service(store.clone());
+    let mut state = SubscriberState::default();
+    poll_subscriber_once(
+        &mut state,
+        &leader,
+        &store,
+        fetch_from_vec(Arc::new(vec![])),
+    )
+    .await;
+    assert!(state.was_leader);
+    assert_eq!(leader.engine_lock().await.policy_epoch(), Some(1));
+    assert_eq!(
+        leader.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
+    (store, leader, state)
+}
+
+#[tokio::test]
+async fn same_leader_reloads_committed_manual_mode_after_lost_reply() {
+    use autopilot::Tier2ApprovalMode::ManualOnly;
+    let table = FaultInjectingPlatformTable::new();
+    let (store, leader, mut state) = polling_leader(&table).await;
+    *table.mode_fault.lock() = Some(ModeWriteFault::LoseReply);
+    assert!(leader.set_mode(select(ManualOnly)).await.is_err());
+    let alert = degraded_alert("lost-reply");
+    assert!(leader.ingest_alert(alert.clone()).await.is_err());
+    assert!(leader.status().await.unwrap().cards.is_empty());
+
+    assert!(state.was_leader);
+    poll_subscriber_once(
+        &mut state,
+        &leader,
+        &store,
+        fetch_from_vec(Arc::new(vec![])),
+    )
+    .await;
+    assert!(state.was_leader);
+    assert_eq!(store.held_epoch(), Some(2));
+    assert_eq!(leader.engine_lock().await.policy_epoch(), Some(2));
+    assert_eq!(
+        leader.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    leader.ingest_alert(alert).await.unwrap();
+    let status = leader.status().await.unwrap();
+    assert_eq!(status.pending_count, 1);
+    assert!(status.cards[0].dossier.is_some());
+    assert!(status.cards[0].ai_review.is_none());
+
+    drop(leader);
+    drop(store);
+    let restarted = mode_service(Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "leader", 15_000).unwrap(),
+    ));
+    assert_eq!(
+        restarted.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+}
+
+#[tokio::test]
+async fn same_leader_fences_delayed_mode_write_before_acknowledging_new_selection() {
+    use autopilot::{
+        AutopilotDurabilityPort,
+        Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly},
     };
+    use contracts::table::TablePort;
+    let table = FaultInjectingPlatformTable::new();
+    let (store, leader, mut state) = polling_leader(&table).await;
+    *table.mode_fault.lock() = Some(ModeWriteFault::Delay);
+    assert!(leader.set_mode(select(ManualOnly)).await.is_err());
+    let delayed = table.delayed_mode.lock().take().unwrap();
+    assert!(leader.set_mode(select(Advisory)).await.is_err());
+
+    poll_subscriber_once(
+        &mut state,
+        &leader,
+        &store,
+        fetch_from_vec(Arc::new(vec![])),
+    )
+    .await;
+    assert!(state.was_leader);
+    assert_eq!(leader.engine_lock().await.policy_epoch(), Some(2));
+    assert_eq!(
+        leader.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
+    let reply = leader.set_mode(select(Advisory)).await.unwrap();
+    assert_eq!(reply.tier2_approval_mode, Advisory);
+    assert!(matches!(
+        table.put_item(&delayed),
+        Err(model::Error::Conflict(_))
+    ));
+    assert_eq!(store.load_mode().unwrap(), Some(Advisory));
+    assert_eq!(leader.status().await.unwrap().tier2_approval_mode, Advisory);
+}
+
+#[tokio::test]
+async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
+    use autopilot::Tier2ApprovalMode::{AutoApprove, ManualOnly};
+    let table = FaultInjectingPlatformTable::new();
+    let open =
+        |id: &str| Arc::new(PlatformTableAutopilotStore::open(table.client(), id, 15_000).unwrap());
+    let a = open("leader");
+    let b = open("standby");
+    a.try_become_leader(now_ms()).unwrap();
+    let leader = mode_service(a.clone());
+    let standby = mode_service(b.clone());
+    assert_eq!(
+        standby.status().await.unwrap().tier2_approval_mode,
+        AutoApprove
+    );
+    assert!(standby.set_mode(select(ManualOnly)).await.is_err());
+    leader.set_mode(select(ManualOnly)).await.unwrap();
+    *table.mode_fault.lock() = Some(ModeWriteFault::Reject);
+    assert!(leader.set_mode(select(AutoApprove)).await.is_err());
+    assert_eq!(
+        leader.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    drop(leader);
+    let restarted = mode_service(open("restart"));
+    assert_eq!(
+        restarted.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+    a.release_lease().unwrap();
+    let mut state = SubscriberState::default();
+    let alert = degraded_alert("takeover");
     let (_, ca) = CaAuthority::generate("test-autopilot-takeover", now_secs()).unwrap();
     let slot = |serial, role, node_id: &str| {
         let (cert, key) = sign_leaf(&ca, serial, role, node_id);
@@ -562,7 +681,7 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
     // The next poll sees Leader again even though a different replica led in between.
     let other = open("intervening");
     other.try_become_leader(now_ms() + 30_000).unwrap();
-    service(other.clone())
+    mode_service(other.clone())
         .set_mode(select(AutoApprove))
         .await
         .unwrap();
