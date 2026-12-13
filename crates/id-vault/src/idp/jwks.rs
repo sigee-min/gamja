@@ -138,6 +138,10 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
 pub(crate) struct StoredJwkKey {
     pub(crate) kid: String,
     retired_at_ms: Option<u64>,
+    // Older writers stamped retired_at_ms before the pointer transaction.
+    // Only this post-commit observation bounds the last possible issuance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retirement_confirmed_at_ms: Option<u64>,
     pub(crate) pkcs8_sealed_b64: String,
     pub(crate) x_b64: String,
     pub(crate) y_b64: String,
@@ -162,14 +166,35 @@ fn pointer(store: &VaultStore) -> Result<Option<(Pointer, String)>> {
     store.get_json_with_raw(store.ids.idp_tokens, PK_JWKS_PREFIX, ACTIVE)
 }
 
-fn pointed_key(store: &VaultStore, ptr: &Pointer) -> Result<(StoredJwkKey, String)> {
-    let (key, raw) = store
-        .get_json_with_raw::<StoredJwkKey>(store.ids.idp_tokens, PK_JWKS_PREFIX, &ptr.kid)?
-        .ok_or_else(|| Error::corruption("missing JWKS signing key"))?;
-    if key.kid != ptr.kid || ptr.generation == 0 {
-        return Err(Error::corruption("invalid JWKS pointer"));
+fn pointed_key(
+    store: &VaultStore,
+    current: &mut (Pointer, String),
+) -> Result<(StoredJwkKey, String)> {
+    const MAX_GENERATION_CHANGES: usize = 2;
+    for changes in 0..=MAX_GENERATION_CHANGES {
+        let ptr = &current.0;
+        let (key, raw) = store
+            .get_json_with_raw::<StoredJwkKey>(store.ids.idp_tokens, PK_JWKS_PREFIX, &ptr.kid)?
+            .ok_or_else(|| Error::corruption("missing JWKS signing key"))?;
+        if key.kid != ptr.kid || ptr.generation == 0 {
+            return Err(Error::corruption("invalid JWKS pointer"));
+        }
+        if key.retired_at_ms.is_none() && key.retirement_confirmed_at_ms.is_none() {
+            return Ok((key, raw));
+        }
+        // Rotation can commit between the ACTIVE and key reads. Advance the
+        // raw CAS expectation with the pointer only on a newer generation.
+        let next = pointer(store)?
+            .filter(|(next, _)| next.generation > ptr.generation && next.kid != ptr.kid)
+            .ok_or_else(|| Error::corruption("invalid JWKS pointer"))?;
+        if changes == MAX_GENERATION_CHANGES {
+            break;
+        }
+        *current = next;
     }
-    Ok((key, raw))
+    Err(Error::conflict(
+        "JWKS rotated repeatedly during signer selection",
+    ))
 }
 
 fn visit_keys(
@@ -218,7 +243,7 @@ fn snapshot(store: &VaultStore) -> Result<Snapshot> {
             scan?;
         }
     }
-    if let Some((ptr, _)) = &current {
+    if let Some(ptr) = &mut current {
         key = Some(pointed_key(store, ptr)?);
     }
     Ok(Snapshot {
@@ -269,6 +294,7 @@ fn generate(keys: &KeyHierarchy) -> Result<(StoredJwkKey, Zeroizing<Vec<u8>>)> {
     let rec = StoredJwkKey {
         kid,
         retired_at_ms: None,
+        retirement_confirmed_at_ms: None,
         pkcs8_sealed_b64: STANDARD.encode(&sealed),
         x_b64: URL_SAFE_NO_PAD.encode(&pub_sec1[1..33]),
         y_b64: URL_SAFE_NO_PAD.encode(&pub_sec1[33..65]),
@@ -308,7 +334,7 @@ fn publish(
     };
 
     let mut items = Vec::with_capacity(3);
-    let mut outgoing_kid = None;
+    let mut retired = None;
     let signer = match state.key {
         Some((old, raw)) if !rotate => {
             items.push(put(store, &old.kid, &old, Some(&raw))?);
@@ -318,8 +344,9 @@ fn publish(
             let (key, der) = generate(keys)?;
             if let Some((mut old, raw)) = outgoing {
                 old.retired_at_ms = Some(now_ms());
+                old.retirement_confirmed_at_ms = None;
                 items.push(put(store, &old.kid, &old, Some(&raw))?);
-                outgoing_kid = Some(old.kid);
+                retired = Some(old);
             }
             items.push(put(store, &key.kid, &key, None)?);
             (key.kid, der)
@@ -334,25 +361,67 @@ fn publish(
         client_request_token: None,
         items,
     }) {
-        Ok(_) => Ok(signer),
+        Ok(_) => {
+            // The rotation can wait in the table while the old key still signs.
+            // Only a post-commit observation bounds the last possible issuance.
+            // A lost acknowledgment must retain the key and never retry rotation.
+            if let Some(old) = retired
+                && confirm_retirement(store, old).is_err()
+            {
+                eprintln!("JWKS rotation committed, retaining key with unconfirmed retirement");
+            }
+            Ok(signer)
+        }
         Err(e @ Error::Conflict(_)) => {
-            let Some((winner, raw)) = pointer(store)? else {
+            let Some(mut winner) = pointer(store)? else {
                 return Err(e);
             };
             // Adopting the legacy signer advances the pointer without rotating it.
-            if Some(raw.as_str()) == expected || outgoing_kid.as_ref() == Some(&winner.kid) {
+            if Some(winner.1.as_str()) == expected
+                || retired.as_ref().is_some_and(|old| old.kid == winner.0.kid)
+            {
                 return Err(e);
             }
-            unseal(keys, pointed_key(store, &winner)?.0)
+            unseal(keys, pointed_key(store, &mut winner)?.0)
         }
         Err(e) => Err(e),
     }
 }
 
+fn confirm_retirement(store: &VaultStore, mut old: StoredJwkKey) -> Result<()> {
+    let previous = serde_json::to_string(&old).map_err(Error::backend)?;
+    old.retirement_confirmed_at_ms = Some(now_ms().max(old.retired_at_ms.unwrap_or_default()));
+    store.put_json_if(
+        store.ids.idp_tokens,
+        PK_JWKS_PREFIX,
+        &old.kid,
+        &old,
+        auth::scim::user_row_condition(Some(&previous)),
+        |_| {},
+    )
+}
+
 pub fn jwks_document(store: &VaultStore, keys: &KeyHierarchy) -> Result<serde_json::Value> {
-    let _ = ensure_signing_key(store, keys)?;
+    let (active, _) = ensure_signing_key(store, keys)?;
+    verification_keys(store, &active, now_secs())
+}
+
+fn verification_keys(store: &VaultStore, active: &str, now: u64) -> Result<serde_json::Value> {
     let mut jwks = Vec::new();
+    let mut found = false;
+    let leeway = Validation::new(Algorithm::ES256).leeway;
     visit_keys(store, |_, k| {
+        // Unknown retirement (including legacy keys) has no safe expiry.
+        // JWT validation accepts equality at exp + leeway.
+        if let Some(ms) = k.retirement_confirmed_at_ms
+            && now
+                > (ms / 1000)
+                    .saturating_add(DEFAULT_TOKEN_TTL_SECS)
+                    .saturating_add(leeway)
+        {
+            return Ok(());
+        }
+        found |= k.kid == active;
         jwks.push(serde_json::json!({
             "kty": "EC",
             "crv": "P-256",
@@ -364,6 +433,9 @@ pub fn jwks_document(store: &VaultStore, keys: &KeyHierarchy) -> Result<serde_js
         }));
         Ok(())
     })?;
+    if !found || pointer(store)?.is_none_or(|(ptr, _)| ptr.kid != active) {
+        return Err(Error::Conflict("JWKS changed during discovery".into()));
+    }
     Ok(serde_json::json!({ "keys": jwks }))
 }
 
@@ -376,11 +448,16 @@ pub(super) fn jwt_signer(
     store: &VaultStore,
     keys: &KeyHierarchy,
 ) -> Result<impl Fn(&OidcClaims) -> Result<String>> {
+    // A suspended issuer must not mint a token that outlives publication.
+    let max_exp = now_secs().saturating_add(DEFAULT_TOKEN_TTL_SECS);
     let (kid, der) = ensure_signing_key(store, keys)?;
     let mut hdr = Header::new(Algorithm::ES256);
     hdr.kid = Some(kid);
     let key = EncodingKey::from_ec_der(&der);
     Ok(move |claims: &OidcClaims| {
+        if claims.exp > max_exp {
+            return Err(Error::InvalidArgument("JWT exceeds signing horizon".into()));
+        }
         encode(&hdr, claims, &key).map_err(|_| Error::backend_message("JWT signing failed"))
     })
 }
