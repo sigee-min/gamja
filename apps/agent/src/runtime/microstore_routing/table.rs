@@ -72,13 +72,13 @@ impl MicroStoreTableRouter {
     }
 
     /// Check startup guards through the same shard engines before owner activation.
-    pub(crate) fn open_after_startup_guards(
-        self,
-        check: impl FnOnce(Arc<Self>) -> Result<()>,
+    pub(in crate::runtime) fn open_after_startup_guards(
+        mut self,
+        check: impl FnOnce(&Self, &Arc<MicroStoreRouter>) -> Result<()>,
     ) -> Result<Arc<Self>> {
-        let mut preflight = self.clone();
-        preflight.checking_startup_guards = true;
-        check(Arc::new(preflight))?;
+        self.checking_startup_guards = true;
+        check(&self, &self.router)?;
+        self.checking_startup_guards = false;
         self.all_shard_engines()?;
         Ok(Arc::new(self))
     }

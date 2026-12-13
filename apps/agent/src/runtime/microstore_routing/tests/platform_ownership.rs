@@ -107,16 +107,27 @@ impl Drop for Pair {
 
 #[test]
 fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> {
+    exercise_groups(false)
+}
+
+#[test]
+fn platform_only_on_b_survives_lower_group_return() -> Result<()> {
+    exercise_groups(true)
+}
+
+fn exercise_groups(only_b: bool) -> Result<()> {
     let left = Pair::open(1)?;
     let mut right = Pair::open(4)?;
     let id = left.primary.find_table_id_for_shard(3, 1);
-    let schema = spec("_gamja.sqs.queues", PlatformService::Sqs).to_table_schema(id, 1)?;
+    let spec = spec(platform_specs::SQS_QUEUES_TABLE, PlatformService::Sqs);
+    let schema = spec.to_table_schema(id, 1)?;
+    let initial_owner = if only_b { &right } else { &left };
     let lower = PartitionRange {
         id: PartitionId(10),
         table_id: id,
         start_key: vec![],
         end_key: None,
-        group_id: left.quorum.group(),
+        group_id: initial_owner.quorum.group(),
         epoch: 1,
     };
     let initial = PartitionDirectorySnapshot {
@@ -127,7 +138,7 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
     let view = Arc::new(parking_lot::RwLock::new(PlatformDirectoryReply {
         binding: PlatformTableIdRecord::from_schema(&schema)?,
         directory: initial.clone(),
-        groups: vec![left.record()],
+        groups: vec![initial_owner.record()],
     }));
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("platform-routing", now)?;
@@ -151,11 +162,25 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
     let config = || ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     let published = view.clone();
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
-        let data = serde_json::to_vec(&*published.read()).unwrap();
-        Box::pin(async move {
-            assert_eq!(req.path, "/v1/ctrl/tables/directory");
-            ControllerHttpResponse::json(200, data)
-        })
+        let view = published.read();
+        let bound = EnsuredPlatformTable {
+            table_id: view.binding.table_id(),
+            name: view.binding.name().into(),
+            service: view.binding.service(),
+            created: false,
+        };
+        let data = match req.path.as_str() {
+            "/v1/ctrl/tables/directory" => serde_json::to_vec(&*view),
+            "/v1/ctrl/tables/platform/ensure" => serde_json::to_vec(&bound),
+            "/v1/ctrl/tables/platform/adopt" => {
+                serde_json::to_vec(&transport::AdoptPlatformTablesReply {
+                    tables: vec![bound],
+                })
+            }
+            path => panic!("unexpected controller route {path}"),
+        }
+        .unwrap();
+        Box::pin(async move { ControllerHttpResponse::json(200, data) })
     });
     let authority = start_controller_tls(
         config(),
@@ -171,21 +196,27 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
         secret.as_bytes(),
     )?;
     let serve = |node: &MultiDiskFixture, replica: &ReplicaApplier| -> Result<_> {
-        let tables = Arc::new(MicroStoreTableRouter::new(
-            node.router.clone(),
-            TableRuntimeConfig {
-                group_id: replica.group(),
-                enrolled: true,
-                platform_authority: Some((controller.clone(), replica.replica_id())),
-                ..Default::default()
-            },
-            node.slab.clone(),
-            None,
-        ));
+        let tables = Arc::new(
+            MicroStoreTableRouter::new(
+                node.router.clone(),
+                TableRuntimeConfig {
+                    group_id: replica.group(),
+                    enrolled: true,
+                    platform_authority: Some((controller.clone(), replica.replica_id())),
+                    ..Default::default()
+                },
+                node.slab.clone(),
+                None,
+            )
+            .with_table_id_authority(Arc::new(controller.clone())),
+        );
         let srv = start_multiplex_tls(
             config(),
-            MultiplexServices::default()
-                .with_table(TableServices::new(tables.clone()).with_directory(tables.clone())),
+            MultiplexServices::default().with_table(
+                TableServices::new(tables.clone())
+                    .with_directory(tables.clone())
+                    .with_platform_ensure(tables.clone()),
+            ),
             cert.as_bytes(),
             secret.as_bytes(),
             ca.cert_pem().as_bytes(),
@@ -199,8 +230,6 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
     };
     let (a, ea, sa) = serve(&left.primary, &left.leader)?;
     let (b, eb, sb) = serve(&right.primary, &right.leader)?;
-    a.engine_for_table(id)?.create_table(&schema)?;
-    b.engine_for_table(id)?.create_table(&schema)?;
     let connect = |serial, role| -> Result<_> {
         let (client, key) = leaf(serial, role, "platform-client")?;
         AgentPool::direct(
@@ -209,8 +238,77 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
         )
     };
     let pool = connect(3, PeerRole::GatewaySqs)?;
-    pool.replace_topology(1, vec![ea.clone()], &view.read().groups)?;
     let tables = PooledTableClient::for_platform(pool.clone(), None);
+    if only_b {
+        pool.replace_topology(1, vec![eb.clone()], &view.read().groups)?;
+        let request = EnsurePlatformTablesRequest { tables: vec![spec] };
+        assert!(tables.ensure_platform_tables(&request)?.tables[0].created);
+        let denied = connect(4, PeerRole::GatewayTable)?;
+        for clients in [&pool, &denied] {
+            clients.replace_topology(
+                2,
+                vec![ea.clone(), eb.clone()],
+                &[left.record(), right.record()],
+            )?;
+        }
+        let denied = denied.pooled_platform_table();
+        assert!(matches!(denied.get_directory(id), Err(Error::Unauthorized)));
+        assert!(matches!(
+            denied.ensure_platform_tables(&request),
+            Err(Error::Unauthorized)
+        ));
+        let retry = tables.ensure_platform_tables(&request)?;
+        assert_eq!(retry.tables[0].table_id, id);
+        assert!(!retry.tables[0].created);
+        assert_eq!(tables.get_directory(id)?, initial);
+        assert_eq!(tables.schema_by_id(id)?.name, schema.name);
+        tables.clear_cache();
+        assert_eq!(
+            tables.schema_by_name(&TableName::parse(&schema.name)?)?.id,
+            id
+        );
+        for pk in ["l", "m", "n"] {
+            assert_eq!(
+                tables.route_key(id, &key(pk).encode_partition_key()?)?,
+                lower
+            );
+            tables.put_item(&PutItemReq {
+                table_id: id,
+                item: item(pk, "value"),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+            assert_eq!(
+                tables
+                    .get_item(&GetItemReq {
+                        table_id: id,
+                        key: key(pk),
+                        consistent_read: true,
+                        projection_expr: None,
+                        expr_attr_names: Default::default(),
+                    })?
+                    .item,
+                Some(item(pk, "value"))
+            );
+        }
+        // Neither the cached directory nor B's schema and binding can
+        // authorize a request after loss of committed placement.
+        view.write().groups.clear();
+        assert!(tables.ensure_platform_tables(&request).is_err());
+        assert!(
+            tables
+                .route_key(id, &key("m").encode_partition_key()?)
+                .is_err()
+        );
+        assert!(matches!(a.get_table_schema(id), Err(Error::NotFound)));
+        sb.shutdown()?;
+        sa.shutdown()?;
+        authority.shutdown()?;
+        return Ok(());
+    }
+    a.engine_for_table(id)?.create_table(&schema)?;
+    b.engine_for_table(id)?.create_table(&schema)?;
+    pool.replace_topology(1, vec![ea.clone()], &view.read().groups)?;
     let denied = PooledTableClient::for_platform(connect(4, PeerRole::GatewayTable)?, None);
     assert!(matches!(denied.get_directory(id), Err(Error::Unauthorized)));
     assert!(matches!(
@@ -343,5 +441,72 @@ fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> 
     sb.shutdown()?;
     sa.shutdown()?;
     authority.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn enrolled_queue_guard_reopens_primary_and_follower_without_serving() -> Result<()> {
+    use super::super::platform_id_tests::Node;
+    use contracts::{sqs::SYSTEM_QUEUE_NAMESPACE, table::platform_specs::sqs_queues_spec};
+    for queue in ["current", "_gamja.lambda.async"] {
+        let mut pair = Pair::open(8)?;
+        let id = pair.primary.find_table_id_for_shard(3, 1);
+        let schema = sqs_queues_spec().to_table_schema(id, 1)?;
+        let tables = MicroStoreTableRouter::new(
+            pair.primary.router.clone(),
+            TableRuntimeConfig::default(),
+            pair.primary.slab.clone(),
+            None,
+        );
+        tables.create_table_with_id(&schema)?;
+        let schema = tables.get_table_schema(id)?;
+        let row = BTreeMap::from([
+            (
+                "namespace".into(),
+                AttributeValue::S(SYSTEM_QUEUE_NAMESPACE.into()),
+            ),
+            ("queue_name".into(), AttributeValue::S(queue.into())),
+        ]);
+        let key = TableKey::from_item(&row, &schema.key_schema)?;
+        tables.put_item(&PutItemReq {
+            table_id: id,
+            item: row,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        drop(tables);
+        let dirs = [
+            std::mem::replace(&mut pair.primary._dir, TempDir::new()?),
+            std::mem::replace(&mut pair.follower._dir, TempDir::new()?),
+        ];
+        drop(pair);
+        for (index, dir) in dirs.into_iter().enumerate() {
+            let node = Node::open(dir.path())?;
+            let mut tables = node.tables(Arc::new(UnreachableTableIdAuthority));
+            tables.config.enrolled = true;
+            if index == 1 {
+                tables.router.set_all_follower_mode();
+            }
+            let opened = tables.open_checked_tables();
+            if queue == "_gamja.lambda.async" {
+                assert!(
+                    matches!(opened, Err(Error::InvalidArgument(msg)) if msg.contains("legacy SQS queue"))
+                );
+                continue;
+            }
+            let tables = opened?;
+            assert_eq!(tables.get_table_schema(id)?, schema);
+            assert!(matches!(
+                tables.get_item(&GetItemReq {
+                    table_id: id,
+                    key: key.clone(),
+                    consistent_read: false,
+                    projection_expr: None,
+                    expr_attr_names: Default::default(),
+                }),
+                Err(Error::ResourceExhausted(_))
+            ));
+        }
+    }
     Ok(())
 }

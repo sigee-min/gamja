@@ -190,6 +190,11 @@ impl TablePort for PooledTableClient {
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        if self.is_platform() {
+            return self
+                .single_partition_client(self.directory_for(table_id)?.as_ref())?
+                .table_metrics(table_id);
+        }
         self.primary_client()?.table_metrics(table_id)
     }
 }

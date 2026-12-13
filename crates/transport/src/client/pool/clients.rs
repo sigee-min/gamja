@@ -25,19 +25,19 @@ impl super::PoolState {
 }
 
 impl AgentPool {
-    /// Contact an existing primary for authorization and directory metadata.
-    /// This endpoint never confers ownership of a requested range.
-    pub(crate) fn platform_metadata_endpoint(&self) -> Result<AgentEndpoint> {
+    /// Discovery contacts only. A ready leader may never have hosted the table.
+    pub(crate) fn platform_metadata_candidates(&self) -> Result<Vec<AgentEndpoint>> {
         let state = self.inner.state.load();
         if !state.group_topology_active {
-            return super::select_primary(&state.endpoints).cloned();
+            return Ok(vec![super::select_primary(&state.endpoints)?.clone()]);
         }
-        state
-            .group_leaders
-            .keys()
-            .find_map(|id| state.ready_leader(*id))
-            .cloned()
-            .ok_or_else(|| model::Error::resource_exhausted("platform metadata unavailable"))
+        let candidates = super::collect_group_leader_endpoints(&state);
+        if candidates.is_empty() {
+            return Err(model::Error::resource_exhausted(
+                "platform metadata unavailable",
+            ));
+        }
+        Ok(candidates)
     }
 
     /// Resolve only an explicitly mapped, ready leader.

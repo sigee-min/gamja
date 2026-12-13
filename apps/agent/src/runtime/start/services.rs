@@ -341,15 +341,7 @@ fn open_table_services(
     )
     .with_table_id_authority(table_ids)
     .with_schema_authority(schema_authority)
-    .open_after_startup_guards(|preflight| {
-        let directory: Arc<dyn contracts::table::PartitionDirectoryPort> = preflight.clone();
-        let tables: Arc<dyn TablePort> = preflight;
-        super::legacy_guard::verify_no_legacy_lambda_state(
-            &storage.microstore_router,
-            &directory,
-            &tables,
-        )
-    })?;
+    .open_checked_tables()?;
     let table_port: Arc<dyn TablePort> = routed.clone();
     let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
     let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();
