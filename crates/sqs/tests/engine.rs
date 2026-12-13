@@ -2366,7 +2366,12 @@ async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
                 Some("1700000001000")
             );
         }
-        snapshots.push(ids);
+        let receipts: Vec<_> = recvd
+            .messages
+            .into_iter()
+            .map(|m| (m.message_id, m.receipt_handle))
+            .collect();
+        snapshots.push((ids, receipts));
         engine.shutdown().await;
     }
 

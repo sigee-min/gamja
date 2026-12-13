@@ -140,6 +140,8 @@ impl CellShard {
 pub struct QueueRuntime {
     pub(crate) generation: u64,
     pub pk: String,
+    // Public IDs use the logical queue key. Only storage keys include the random generation.
+    logical_queue_hash: [u8; 8],
     pub qhash: [u8; 8],
     pub(crate) durable: CellDurableStore,
     pub(crate) cells: Vec<Mutex<CellShard>>,
@@ -348,7 +350,7 @@ impl QueueRuntime {
             let _standard_op = (!queue.fifo).then(|| self.msg_ops.lock(cell_idx, seq));
             let sequence_number = fifo_ticket.as_ref().map(|_| format!("{seq:020}"));
             let message_id = refill::format_message_id(
-                &self.qhash,
+                &self.logical_queue_hash,
                 cell,
                 seq,
                 now,

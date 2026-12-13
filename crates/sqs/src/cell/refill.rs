@@ -237,6 +237,7 @@ impl QueueRuntime {
 
         Ok(Self {
             pk: queue.pk.clone(),
+            logical_queue_hash: queue_hash(&queue.pk),
             generation: queue.generation,
             qhash,
             durable,
