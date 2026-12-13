@@ -230,7 +230,14 @@ impl BranchStore {
         let encoded_state = state.encode().to_vec();
         // The branch pin owns this cut. Publishing it in the shared timestamp
         // index would retain main history even after the branch is deleted.
-        let mut ops = Vec::with_capacity(4);
+        let mut ops = Vec::with_capacity(5);
+        // Only a fresh cut of main describes main at the creation time.
+        if parent_base_gen.is_none() && resolved_as_of_gen.is_none() {
+            ops.push(OwnedKvOp::Put(
+                keys::fork_timestamp_key(&branch_ref),
+                Vec::new(),
+            ));
+        }
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
         ops.push(scoped_branch_pin(
             base_generation,
@@ -310,7 +317,10 @@ impl BranchStore {
             fenced.status = BranchStatus::Deleted;
             let meta_key = keys::branch_meta_key(&req.branch_id);
             let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
-            let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
+            let fence_ops = [
+                OwnedKvOp::Put(meta_key, encoded),
+                OwnedKvOp::Delete(keys::fork_timestamp_key(&branch_ref)),
+            ];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
 

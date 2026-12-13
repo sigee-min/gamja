@@ -27,6 +27,18 @@ fn batch_full(keys: &[Vec<u8>]) -> ControlFlow<()> {
     }
 }
 
+// A scoped pin can be retired without deleting its branch descriptor.
+fn fork_key_for_pin(snap: &Snapshot, pin: pins::HistoryPin<'_>) -> Result<Option<Vec<u8>>> {
+    if pin.kind != HistoryPinKind::Branch {
+        return Ok(None);
+    }
+    let id = BranchId::parse(pin.id)?;
+    Ok(snap
+        .get_with(&keys::branch_meta_key(&id), decode_ref)?
+        .filter(|branch| branch.base_generation == pin.generation)
+        .map(|branch| keys::fork_timestamp_key(&branch)))
+}
+
 impl BranchStore {
     /// Atomically add a dataset pin if retirement has no shard-local fence.
     pub fn pin_history(
@@ -51,7 +63,17 @@ impl BranchStore {
     ) -> Result<()> {
         let _catalog = lock_catalog();
         let key = pins::key(generation, dataset, kind, id);
-        commit_branch_ops(&self.store, self.bridge(), &[OwnedKvOp::Delete(key)], false)
+        let mut ops = Vec::new();
+        if kind == HistoryPinKind::Branch {
+            let snap = self.store.snapshot()?;
+            if let Some(value) = snap.get(&key)?
+                && let Some(fork) = fork_key_for_pin(&snap, pins::decode(&key, &value)?)?
+            {
+                ops.push(OwnedKvOp::Delete(fork));
+            }
+        }
+        ops.push(OwnedKvOp::Delete(key));
+        commit_branch_ops(&self.store, self.bridge(), &ops, false)
     }
 
     pub(super) fn commit_history_pins(
@@ -112,7 +134,9 @@ impl BranchStore {
         let key = pins::retire_fence_key(dataset, kind);
         let mut deletes = Vec::new();
         crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
-            if pins::decode(key, value)?.dataset == dataset {
+            let pin = pins::decode(key, value)?;
+            if pin.dataset == dataset {
+                deletes.extend(fork_key_for_pin(&snap, pin)?);
                 deletes.push(key.to_vec());
             }
             Ok(())
@@ -121,10 +145,11 @@ impl BranchStore {
             crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
                 let branch = decode_ref(value)?;
                 if &branch.scope == scope {
-                    deletes.push(keys::branch_pin_key(
-                        branch.base_generation,
-                        &branch.branch_id,
-                    ));
+                    let pin = keys::branch_pin_key(branch.base_generation, &branch.branch_id);
+                    if snap.get(&pin)?.is_some() {
+                        deletes.push(keys::fork_timestamp_key(&branch));
+                        deletes.push(pin);
+                    }
                 }
                 Ok(())
             })?;

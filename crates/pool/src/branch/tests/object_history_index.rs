@@ -411,3 +411,58 @@ fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
+    use contracts::branch::{BranchScope, CreateBranchReq, DeleteBranchReq};
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("guide.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
+    let branches = BranchStore::with_clock(pool.raw_store(), Arc::new(|| 1_000), format.clone());
+    let ds = DatasetId(77);
+    let key = "runbook.txt";
+    pool.user_objects()
+        .put_object_bytes(ds, key, b"runbook", ObjectCondition::Any, &[])?;
+    let fork = branches.create_branch_for_dataset(
+        &CreateBranchReq {
+            branch_id: BranchId::parse("runbook-snapshot")?,
+            parent_branch: Some(BranchId::main()),
+            scope: BranchScope::Bucket("docs".into()),
+            as_of: None,
+            owner: None,
+        },
+        ds,
+    )?;
+    let at = AsOfPoint::TimestampMs(fork.base_timestamp_ms);
+    let main = BranchId::main();
+    assert_eq!(
+        branches.open_view(&main, Some(at))?.as_of_generation(),
+        fork.base_generation
+    );
+
+    pool.user_objects()
+        .put_object_bytes(ds, key, b"updated", ObjectCondition::Any, &[])?;
+    drop((branches, pool));
+    let pool = Pool::open(&[image], Limits::default())?;
+    let branches = BranchStore::new(pool.raw_store(), format);
+    let view = branches.open_view(&main, Some(at))?;
+    let raw = view
+        .get(&branch_obj_key(ds, key)?)?
+        .ok_or(model::Error::NotFound)?;
+    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(model::Error::NotFound)?;
+    let mut body = Vec::new();
+    pool.blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut body)?;
+    assert_eq!(body, b"runbook");
+    drop(view);
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: fork.branch_id,
+    })?;
+    assert!(matches!(
+        branches.resolve_as_of(at),
+        Err(model::Error::NotFound)
+    ));
+    Ok(())
+}
