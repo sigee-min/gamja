@@ -92,6 +92,9 @@ pub fn projection_route_key(projection_id: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub(crate) struct RouterTopology {
     pub(crate) shards: Vec<Arc<MicroStoreShard>>,
+    // Sorted slots keep maintenance cursors stable across mount order changes
+    // without changing the disk order observed by other consumers.
+    by_id: Arc<[usize]>,
     pub(crate) dataset_routes: HashMap<DatasetId, u32>,
     pub(crate) key_routes: HashMap<Vec<u8>, u32>,
 }
@@ -102,7 +105,10 @@ impl RouterTopology {
         dataset_routes: HashMap<DatasetId, u32>,
         key_routes: HashMap<Vec<u8>, u32>,
     ) -> Self {
+        let mut slots: Vec<_> = (0..shards.len()).collect();
+        slots.sort_unstable_by_key(|&slot| shards[slot].shard_id);
         Self {
+            by_id: slots.into(),
             shards,
             dataset_routes,
             key_routes,
@@ -114,7 +120,14 @@ impl RouterTopology {
     }
 
     pub(crate) fn shard_by_id(&self, shard_id: u32) -> Option<Arc<MicroStoreShard>> {
-        self.shards.iter().find(|s| s.shard_id == shard_id).cloned()
+        self.position(shard_id)
+            .map(|i| Arc::clone(&self.shards[self.by_id[i]]))
+    }
+
+    fn position(&self, id: u32) -> Option<usize> {
+        self.by_id
+            .binary_search_by_key(&id, |&slot| self.shards[slot].shard_id)
+            .ok()
     }
 
     pub(crate) fn resolve_dataset(&self, id: DatasetId) -> Arc<MicroStoreShard> {
@@ -351,6 +364,23 @@ pub(super) fn ensure_route_store_writable(shard: &MicroStoreShard) -> Result<()>
 }
 
 impl MicroStoreRouter {
+    /// Iterate one topology snapshot in stable ID order, including the
+    /// checkpointed shard. A missing checkpoint must never skip a shard.
+    pub fn shards_from_id(
+        &self,
+        start: Option<u32>,
+    ) -> Result<impl Iterator<Item = Arc<MicroStoreShard>> + '_> {
+        let topology = self.topology.load();
+        let first = match start {
+            None => 0,
+            Some(id) => topology
+                .position(id)
+                .ok_or_else(|| Error::Conflict("checkpointed shard not mounted".into()))?,
+        };
+        Ok((first..topology.by_id.len())
+            .map(move |i| Arc::clone(&topology.shards[topology.by_id[i]])))
+    }
+
     /// Total number of durable dataset and key route pins currently active in the router.
     pub fn pinned_route_count(&self) -> usize {
         self.topology.load().total_pins()

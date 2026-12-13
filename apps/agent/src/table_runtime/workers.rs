@@ -144,7 +144,14 @@ impl TableRuntime {
             .sweep_expired_2pc_state_once(self.config.ttl_batch_limit)
         {
             Ok(n) => Ok(n),
-            Err(err) if is_skippable_worker_err(&err) => Ok(0),
+            Err(err) if is_skippable_worker_err(&err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "2PC sweep deferred work",
+                    &[model::log::Field::display("error", &err)],
+                );
+                Ok(0)
+            }
             Err(err) => Err(err),
         }
     }

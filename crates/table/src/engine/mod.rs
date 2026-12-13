@@ -84,6 +84,8 @@ pub struct TableEngine {
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) decisions:
         Arc<std::sync::OnceLock<Arc<dyn contracts::table::decision::DecisionPort>>>,
+    // Scheduling hint only. Restarting from the oldest entry is always safe.
+    pub(crate) tx_gc_resume: Arc<Mutex<Option<tx_2pc::GcCursor>>>,
     pub(crate) tx_lock_ttl_ms: u64,
     pub(crate) cdc_retention_ms: u64,
     pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64, u64)>>,
@@ -181,6 +183,7 @@ impl TableEngine {
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(model::time::now_ms),
             decisions: Arc::default(),
+            tx_gc_resume: Arc::default(),
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
             cdc_retention_ms: cdc_gate::CDC_STREAM_RETENTION_MS,
             cdc_reclaim_cursors: Arc::new(model::cache::ShardedCache::new(4096)),
