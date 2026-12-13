@@ -687,7 +687,34 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
     assert!(decode_ref_v1(&v2_none).is_err());
 
     let mut owned = base.clone();
-    owned.owner = Some(BranchOwner::parse("user:alice").unwrap());
+    use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
+    let subject = "é".repeat(contracts::branch::MAX_BRANCH_OWNER_BYTES / 2);
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::root:assumed-role/dev/session".into(),
+        namespace: "root".into(),
+        userid: "uid".into(),
+        role_name: Some("dev".into()),
+        role_session_name: Some("session".into()),
+        source_identity: None,
+        issuer: Some("https://idp.example".into()),
+        sub: Some(subject.clone()),
+        aud: vec![],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap();
+    let owner = BranchOwner::try_from(&principal).unwrap();
+    assert_eq!(owner.as_str(), subject);
+    owned.owner = Some(owner);
     assert_codec_contract(
         &owned,
         |m| encode_branch_ref(m, BranchFrameFormat::Gjbr02),
@@ -728,7 +755,14 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
         .unwrap()
     };
 
-    for bad in ["", "bad space", "anonymous", "ctl\0byte", "lead "] {
+    for bad in [
+        "",
+        "bad space",
+        "AnOnYmOuS",
+        "ctl\0byte",
+        "lead ",
+        &format!("{subject}x"),
+    ] {
         let frame = craft_v2(1, Some(bad));
         assert!(
             matches!(decode_ref(&frame), Err(Error::Corruption(_))),

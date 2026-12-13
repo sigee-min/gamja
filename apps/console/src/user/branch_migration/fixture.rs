@@ -91,7 +91,7 @@ pub(super) fn setup_roles(
             peer_node_id: None,
         })?;
         Ok(UserHttpAuth {
-            principal: BranchOwner::from(&principal).into_inner(),
+            principal: crate::shared::auth_gate::display_principal(&principal),
             cookie: String::new(),
             csrf_token: String::new(),
             signing_access_key: None,

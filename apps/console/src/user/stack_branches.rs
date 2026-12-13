@@ -38,8 +38,7 @@ impl StackBranchAuthorizer for ConsoleStackAuthorizer<'_> {
 
 impl UserOpsService {
     async fn stack_context(&self, caller: &UserHttpAuth) -> ApiResult<StackAuthContext> {
-        let (region, account) = self.resolve_branch_auth_scope(caller).await?;
-        let owner = self.resolve_caller_branch_owner(caller).await?;
+        let (region, account, owner) = self.resolve_branch_identity(caller).await?;
         let ctx = StackAuthContext::new(owner.as_str(), account, region);
         ctx.validate().map_err(Error::from)?;
         Ok(ctx)

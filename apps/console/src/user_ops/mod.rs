@@ -292,15 +292,17 @@ pub(crate) mod tests {
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         let authority = Authority::new(test_tables(), cfg).await.unwrap();
+        test_user_ops_with_authority(authority).with_platform_tables(tables)
+    }
+
+    pub(crate) fn test_user_ops_with_authority(authority: Arc<Authority>) -> UserOpsService {
         let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
         let pool = AgentPool::direct(
             AgentEndpoint::direct(lo),
             crate::test_mtls::get().pool_cfg(),
         )
         .unwrap();
-        fixture_user_ops(authority, pool)
-            .unwrap()
-            .with_platform_tables(tables)
+        fixture_user_ops(authority, pool).unwrap()
     }
 
     #[tokio::test]
@@ -588,7 +590,7 @@ pub(crate) mod tests {
             ]}"#,
         );
 
-        let mk_auth = |ns: &str, role: &str, user: &str| {
+        let mk_auth = |ns: &str, role: &str, user: &str, subject: &str| {
             let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
                 kind: PrincipalKind::RoleSession,
                 arn: format!("arn:gamja:iam::{ns}:role/{role}"),
@@ -598,7 +600,7 @@ pub(crate) mod tests {
                 role_session_name: Some(user.into()),
                 source_identity: None,
                 issuer: Some("https://idp".into()),
-                sub: Some(user.into()),
+                sub: Some(subject.into()),
                 aud: Vec::new(),
                 tags: BTreeMap::new(),
                 transitive_tag_keys: Vec::new(),
@@ -613,7 +615,7 @@ pub(crate) mod tests {
             })
             .unwrap();
             UserHttpAuth {
-                principal: contracts::branch::BranchOwner::from(&principal).into_inner(),
+                principal: crate::shared::auth_gate::display_principal(&principal),
                 cookie: String::new(),
                 csrf_token: String::new(),
                 signing_access_key: None,
@@ -622,9 +624,9 @@ pub(crate) mod tests {
             }
         };
 
-        let tenant_a = mk_auth("tenant-a", "dev-a", "alice");
-        let tenant_b = mk_auth("tenant-b", "dev-b", "bob");
-        let no_branch_b = mk_auth("tenant-b", "no-branch-b", "bob-limited");
+        let tenant_a = mk_auth("tenant-a", "dev-a", "alice", "alice");
+        let tenant_b = mk_auth("tenant-b", "dev-b", "bob", "bob");
+        let no_branch_b = mk_auth("tenant-b", "no-branch-b", "bob-limited", "bob-limited");
         let unauthed = UserHttpAuth {
             principal: "ghost".into(),
             cookie: String::new(),
@@ -655,6 +657,35 @@ pub(crate) mod tests {
         assert_eq!(
             a_created.owner.as_ref().map(|o| o.as_str()),
             Some(tenant_a.principal.as_str())
+        );
+
+        // Display still falls back to the session name. It grants no branch access.
+        let invalid = mk_auth("tenant-a", "dev-a", "alice", " alice");
+        assert_eq!(invalid.principal, tenant_a.principal);
+        assert!(matches!(
+            ops.validate_user_branch_selector(&invalid, Some("main"))
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ops.user_list_branches(&invalid, None).await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ops.user_delete_branch(
+                &invalid,
+                &DeleteBranchReq {
+                    branch_id: a_bucket_id.clone()
+                }
+            )
+            .await,
+            Err(UserApiError::Forbidden(
+                "invalid authenticated principal for branch authorization"
+            ))
+        ));
+        assert_eq!(
+            ops.catalogs.branches.get_branch(&a_bucket_id).unwrap(),
+            a_created
         );
 
         let a_ns_id = BranchId::parse("tenant-a/ns-b").unwrap();

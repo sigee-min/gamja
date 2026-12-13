@@ -312,13 +312,22 @@ impl AdminRouterState {
         let val = if path == "/console/api/admin/branches"
             || path.starts_with("/console/api/admin/branches/")
         {
+            let owner = match &session.authz_principal {
+                Some(principal) => contracts::branch::BranchOwner::try_from(principal),
+                None => contracts::branch::BranchOwner::parse(&session.principal),
+            }
+            .map_err(|_| {
+                crate::shared::error_mapper::UserApiError::Forbidden(
+                    "invalid authenticated principal for branch authorization",
+                )
+            })?;
             self.handle_admin_branches(
                 is_get,
                 is_post,
                 &path,
                 query.as_deref().unwrap_or(""),
                 &body_bytes,
-                &session.principal,
+                owner,
             )
             .await?
         } else if path == "/console/api/admin/projections"

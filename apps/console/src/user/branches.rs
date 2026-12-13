@@ -19,20 +19,22 @@ use std::collections::BTreeMap;
 
 struct BranchOwnerCheck<'a> {
     caller: &'a BranchOwner,
-    legacy_caller: &'a str,
     is_admin: bool,
     use_legacy: bool,
     legacy_map: Option<&'a BTreeMap<String, Vec<u8>>>,
 }
 
 impl UserOpsService {
-    /// Derive `(region, account)` for branch IAM evaluation from the authenticated
+    /// Derive `(region, account, owner)` for branch IAM evaluation from the authenticated
     /// caller identity (never falling back to hardcoded `"us-east-1"` / `"root"`).
-    pub(super) async fn resolve_branch_auth_scope(
+    pub(super) async fn resolve_branch_identity(
         &self,
         auth: &UserHttpAuth,
-    ) -> ApiResult<(String, String)> {
+    ) -> ApiResult<(String, String, BranchOwner)> {
+        let invalid =
+            |_| UserApiError::Forbidden("invalid authenticated principal for branch authorization");
         if let Some(principal) = &auth.authz_principal {
+            let owner = BranchOwner::try_from(principal).map_err(invalid)?;
             let region = principal
                 .tags()
                 .get("region")
@@ -59,41 +61,23 @@ impl UserOpsService {
                     "missing authenticated namespace for branch authorization",
                 ));
             };
-            return Ok((region, account));
+            return Ok((region, account, owner));
         }
 
         if !auth.cookie.is_empty() {
             let session = self.authority.user_session(&auth.cookie).await?;
+            let owner = BranchOwner::parse(&session.principal).map_err(invalid)?;
             if let Some(role_arn) = session.role.as_deref()
                 && let Ok(parsed) = parse_arn(role_arn)
                 && !parsed.namespace.is_empty()
             {
-                return Ok((String::new(), parsed.namespace));
+                return Ok((String::new(), parsed.namespace, owner));
             }
             if session.is_admin && session.principal == "admin" {
-                return Ok((String::new(), "root".to_owned()));
+                return Ok((String::new(), "root".to_owned(), owner));
             }
         }
 
-        Err(UserApiError::Forbidden(
-            "missing authenticated identity for branch authorization",
-        ))
-    }
-
-    /// Resolve the canonical [`BranchOwner`] for the authenticated caller in one place.
-    pub(super) async fn resolve_caller_branch_owner(
-        &self,
-        auth: &UserHttpAuth,
-    ) -> ApiResult<BranchOwner> {
-        if let Some(principal) = &auth.authz_principal {
-            return Ok(BranchOwner::from(principal));
-        }
-        if !auth.cookie.is_empty() {
-            let session = self.authority.user_session(&auth.cookie).await?;
-            return BranchOwner::parse(&session.principal).map_err(|_| {
-                UserApiError::Forbidden("invalid authenticated principal for branch authorization")
-            });
-        }
         Err(UserApiError::Forbidden(
             "missing authenticated identity for branch authorization",
         ))
@@ -121,6 +105,7 @@ impl UserOpsService {
         };
         let parsed = BranchId::parse(name)?;
         if parsed.is_main() {
+            self.resolve_branch_identity(auth).await?;
             return Ok(());
         }
         self.authorize_branch_id(auth, &parsed, branch_act::GET_BRANCH, false)
@@ -134,9 +119,8 @@ impl UserOpsService {
         action: &str,
         write: bool,
     ) -> ApiResult<()> {
+        let (region, account, caller) = self.resolve_branch_identity(auth).await?;
         let use_legacy = self.use_legacy_branch_owners()?;
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
-        let caller = self.resolve_caller_branch_owner(auth).await?;
         let is_admin = self.is_branch_admin(auth).await?;
         self.require_authz(
             auth,
@@ -148,7 +132,6 @@ impl UserOpsService {
         let branch = self.catalogs.branches.get_branch(id)?;
         let check = BranchOwnerCheck {
             caller: &caller,
-            legacy_caller: &auth.principal,
             is_admin,
             use_legacy,
             legacy_map: None,
@@ -190,7 +173,7 @@ impl UserOpsService {
                 .find_legacy_branch_owner(branch.branch_id.as_str())?,
         };
         if let Some(raw) = raw {
-            if raw != check.legacy_caller.as_bytes() {
+            if raw != check.caller.as_str().as_bytes() {
                 return Ok(false);
             }
             match self
@@ -271,7 +254,7 @@ impl UserOpsService {
                     .await
             }
             BranchScope::Namespace(ns) => {
-                let (region, _) = self.resolve_branch_auth_scope(auth).await?;
+                let (region, _, _) = self.resolve_branch_identity(auth).await?;
                 let action = if write {
                     branch_act::CREATE_BRANCH
                 } else {
@@ -293,9 +276,8 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         scope: Option<&BranchScope>,
     ) -> ApiResult<Vec<BranchRef>> {
+        let (region, account, caller) = self.resolve_branch_identity(auth).await?;
         let use_legacy = self.use_legacy_branch_owners()?;
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
-        let caller = self.resolve_caller_branch_owner(auth).await?;
         let is_admin = self.is_branch_admin(auth).await?;
         self.require_authz(
             auth,
@@ -328,7 +310,6 @@ impl UserOpsService {
             }
             let check = BranchOwnerCheck {
                 caller: &caller,
-                legacy_caller: &auth.principal,
                 is_admin,
                 use_legacy,
                 legacy_map: legacy_map.as_ref(),
@@ -352,8 +333,7 @@ impl UserOpsService {
         mut req: CreateBranchReq,
     ) -> ApiResult<BranchRef> {
         req.validate()?;
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
-        let caller = self.resolve_caller_branch_owner(auth).await?;
+        let (region, account, caller) = self.resolve_branch_identity(auth).await?;
         self.require_authz(
             auth,
             branch_act::CREATE_BRANCH,
@@ -384,6 +364,9 @@ impl UserOpsService {
         req: &DiffBranchReq,
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
+        if req.source_branch.is_main() && req.target_branch.is_main() {
+            self.resolve_branch_identity(auth).await?;
+        }
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {
                 self.authorize_branch_id(auth, id, branch_act::DIFF_BRANCH, false)
@@ -422,7 +405,7 @@ impl UserOpsService {
     }
 
     pub async fn user_resolve_as_of(&self, auth: &UserHttpAuth, pt: AsOfPoint) -> ApiResult<u64> {
-        let (region, account) = self.resolve_branch_auth_scope(auth).await?;
+        let (region, account, _) = self.resolve_branch_identity(auth).await?;
         self.require_authz(
             auth,
             branch_act::GET_BRANCH,

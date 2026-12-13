@@ -20,7 +20,7 @@ impl AdminRouterState {
         path: &str,
         query: &str,
         body_bytes: &[u8],
-        principal: &str,
+        owner: BranchOwner,
     ) -> model::Result<serde_json::Value> {
         let branches = &self.catalogs.branches;
         match (is_get, is_post, path) {
@@ -33,7 +33,7 @@ impl AdminRouterState {
             (false, true, "/console/api/admin/branches") => {
                 let mut req: CreateBranchReq = parse_json(body_bytes)?;
                 if req.owner.is_none() {
-                    req.owner = Some(BranchOwner::parse(principal)?);
+                    req.owner = Some(owner);
                 }
                 to_val(branches.create_branch(&req)?)
             }
