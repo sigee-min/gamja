@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueRecord {
     pub pk: String,
+    /// Immutable input to both the durable route pin and cell key prefix.
+    pub storage_key: String,
     pub namespace: String,
     pub queue_name: String,
     pub queue_arn: String,
@@ -40,9 +42,14 @@ pub struct QueueRecord {
     pub last_purge_ms: u64,
     pub deleting: bool,
     pub generation: u64,
+    pub revision: u64,
 }
 
 impl QueueRecord {
+    pub(super) fn generation_key(pk: &str, generation: u64) -> String {
+        format!("{pk}#{generation:016x}")
+    }
+
     pub fn parsed_redrive_policy(&self) -> Option<RedrivePolicy> {
         self.redrive_policy
             .as_deref()
@@ -91,6 +98,10 @@ impl QueueRecord {
 
     pub(crate) fn to_item(&self) -> Item {
         let mut item = BTreeMap::new();
+        item.insert(
+            "storage_key".into(),
+            AttributeValue::S(self.storage_key.clone()),
+        );
         item.insert("pk".into(), AttributeValue::S(self.pk.clone()));
         item.insert(
             "namespace".into(),
@@ -175,6 +186,10 @@ impl QueueRecord {
             "generation".into(),
             AttributeValue::N(self.generation.to_string()),
         );
+        item.insert(
+            "revision".into(),
+            AttributeValue::N(self.revision.to_string()),
+        );
         item
     }
 
@@ -182,8 +197,22 @@ impl QueueRecord {
         let tags: BTreeMap<String, String> = attr_opt_str(item, "tags_json")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let pk = attr_str(item, "pk")?;
+        let generation = version(item, "generation")?;
+        // Rows created before generation-scoped routing already own the bare
+        // key. Keep that identity through edits, including the tombstone.
+        let storage_key = match item.get("storage_key") {
+            None => pk.clone(),
+            Some(AttributeValue::S(key))
+                if key == &pk || *key == Self::generation_key(&pk, generation) =>
+            {
+                key.clone()
+            }
+            _ => return Err(SqsError::internal("invalid queue storage identity")),
+        };
         Ok(Self {
-            pk: attr_str(item, "pk")?,
+            pk,
+            storage_key,
             namespace: attr_str(item, "namespace")?,
             queue_name: attr_str(item, "queue_name")?,
             queue_arn: attr_str(item, "queue_arn")?,
@@ -216,7 +245,8 @@ impl QueueRecord {
             last_modified_ts: attr_u64(item, "last_modified_ts", 0),
             last_purge_ms: attr_u64(item, "last_purge_ms", 0),
             deleting: attr_bool(item, "deleting", false),
-            generation: attr_u64(item, "generation", 0),
+            generation,
+            revision: version(item, "revision")?,
         })
     }
 }
@@ -229,51 +259,50 @@ pub(crate) fn queue_not_exists_condition() -> ConditionExpr {
     }
 }
 
-pub(crate) fn queue_exists_generation_condition(generation: u64) -> ConditionExpr {
-    let expression = if generation == 0 {
-        "attribute_exists(pk) AND (attribute_not_exists(generation) OR generation = :gen)"
-    } else {
-        "attribute_exists(pk) AND generation = :gen"
-    };
-    ConditionExpr {
-        expression: expression.to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::from([(
-            ":gen".to_owned(),
-            AttributeValue::N(generation.to_string()),
-        )]),
+// Rows predating a version field compare as zero only when it is absent.
+fn version(item: &Item, key: &str) -> SqsResult<u64> {
+    let invalid = || SqsError::internal("invalid queue version");
+    match item.get(key) {
+        None => Ok(0),
+        Some(AttributeValue::N(n)) => n.parse().map_err(|_| invalid()),
+        _ => Err(invalid()),
     }
 }
 
-pub(crate) fn active_queue_condition(generation: u64) -> ConditionExpr {
-    let expression = if generation == 0 {
-        "attribute_exists(pk) AND (attribute_not_exists(deleting) OR deleting = :false) AND (attribute_not_exists(generation) OR generation = :gen)"
-    } else {
-        "attribute_exists(pk) AND (attribute_not_exists(deleting) OR deleting = :false) AND generation = :gen"
-    };
-    ConditionExpr {
-        expression: expression.to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::from([
-            (":false".to_owned(), AttributeValue::Bool(false)),
-            (":gen".to_owned(), AttributeValue::N(generation.to_string())),
-        ]),
+impl QueueRecord {
+    pub(super) fn condition(&self) -> ConditionExpr {
+        let mut clauses = vec!["attribute_exists(pk)".to_owned()];
+        let mut values = BTreeMap::new();
+        for (key, value) in [("generation", self.generation), ("revision", self.revision)] {
+            let equal = format!("{key} = :{key}");
+            clauses.push(if value == 0 {
+                format!("(attribute_not_exists({key}) OR {equal})")
+            } else {
+                equal
+            });
+            values.insert(format!(":{key}"), AttributeValue::N(value.to_string()));
+        }
+        clauses.push(if self.deleting {
+            "deleting = :state".into()
+        } else {
+            "(attribute_not_exists(deleting) OR deleting = :state)".into()
+        });
+        values.insert(":state".into(), AttributeValue::Bool(self.deleting));
+        ConditionExpr {
+            expression: clauses.join(" AND "),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: values,
+        }
     }
-}
 
-pub(crate) fn deleting_queue_condition(generation: u64) -> ConditionExpr {
-    let expression = if generation == 0 {
-        "deleting = :true AND (attribute_not_exists(generation) OR generation = :gen)"
-    } else {
-        "deleting = :true AND generation = :gen"
-    };
-    ConditionExpr {
-        expression: expression.to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::from([
-            (":true".to_owned(), AttributeValue::Bool(true)),
-            (":gen".to_owned(), AttributeValue::N(generation.to_string())),
-        ]),
+    pub(super) fn advance(&mut self, now: u64) -> SqsResult<ConditionExpr> {
+        let condition = self.condition();
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SqsError::internal("queue revision exhausted"))?;
+        self.last_modified_ts = now;
+        Ok(condition)
     }
 }
 

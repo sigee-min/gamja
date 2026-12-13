@@ -373,6 +373,14 @@ impl TablePort for TableEngine {
         self.query_impl(req)
     }
 
+    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        TableEngine::get_settled_item(self, req)
+    }
+
+    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.read_query(req, true)
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_get_impl(req)
     }

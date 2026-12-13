@@ -843,7 +843,7 @@ mod real_storage {
             let key = std::str::from_utf8(key).unwrap();
             let hash = queue_hash(key);
             let store = self.stores[usize::from(hash[0]) % self.stores.len()].clone();
-            let durability: Arc<dyn KvDurabilityPort> = if key
+            let durability: Arc<dyn KvDurabilityPort> = if key.split_once('#').unwrap().0
                 == sqs::catalog::SqsCatalog::queue_pk(
                     SYSTEM_QUEUE_NAMESPACE,
                     FUNCTION_ASYNC_QUEUE_NAME,
@@ -901,8 +901,9 @@ mod real_storage {
         envelope
     }
 
-    fn assert_empty(router: &Router, name: &str) {
+    fn assert_empty(engine: &SqsEngine, router: &Router, name: &str) {
         let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+        let pk = engine.queue_storage_key(&pk).unwrap();
         let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
         let durable = CellDurableStore::new(store, Arc::new(InlineSlab));
         let mut count = 0;
@@ -975,8 +976,8 @@ mod real_storage {
             .purge_queue(&PurgeQueueReq { queue_url: url })
             .await
             .unwrap();
-        assert_empty(&router, &function_account_dlq_queue_name(ns));
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
     }
 
@@ -1023,8 +1024,8 @@ mod real_storage {
             .purge_queue(&PurgeQueueReq { queue_url: url })
             .await
             .unwrap();
-        assert_empty(&router, &function_account_dlq_queue_name(ns));
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
     }
 
@@ -1118,12 +1119,12 @@ mod real_storage {
         release.send(()).unwrap();
         assert!(rejected.await.unwrap().is_err());
         wait_task_completed(task_handle, 1).await;
-        assert_empty(&router, &function_account_dlq_queue_name(ns));
+        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
         let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "recovered-after-reject");
         queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
 
         // 2. Overlapping success path: hold the filtered destination write, verify concurrent
         //    filtered redrive sees 0 and unfiltered move task stays RUNNING until the claim is
@@ -1172,12 +1173,12 @@ mod real_storage {
         release.send(()).unwrap();
         assert_eq!(first.await.unwrap().redriven_count, Some(1));
         wait_task_completed(task_handle, 0).await;
-        assert_empty(&router, &function_account_dlq_queue_name(ns));
+        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
         let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "once");
         queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
 
         // 3. Orphaned claim lease expiry: if a filtered caller crashes after claiming, the timed
         //    recovery lease returns the message to Ready without bumping receive count and wakes
@@ -1215,12 +1216,12 @@ mod real_storage {
         clock.advance(31_000);
         engine.drive_wheel_once();
         wait_task_completed(task_handle, 1).await;
-        assert_empty(&router, &function_account_dlq_queue_name(ns));
+        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
         let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "orphan-claim");
         queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
     }
 
@@ -1278,7 +1279,7 @@ mod real_storage {
             .attributes;
         assert_eq!(attrs["ApproximateNumberOfMessages"], "0");
         assert_eq!(attrs["ApproximateNumberOfMessagesNotVisible"], "0");
-        assert_empty(&router, &function_account_dlq_queue_name(ns));
+        assert_empty(&engine, &router, &function_account_dlq_queue_name(ns));
         let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
             .await
             .unwrap();
@@ -1286,7 +1287,7 @@ mod real_storage {
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "publication");
         queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
     }
 
@@ -1407,7 +1408,7 @@ mod real_storage {
                 .is_err()
         );
         queue.ack(&exhausted.receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
     }
 
@@ -1468,7 +1469,7 @@ mod real_storage {
             .unwrap();
         clock.advance(2_000);
         engine.drive_wheel_once();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         let raw = engine
             .peek_messages(&PeekMessagesReq {
                 queue_url: queue.system_dlq_url().into(),
@@ -1489,7 +1490,7 @@ mod real_storage {
         assert_eq!(failure.attempts, 2);
         assert_eq!(failure.first_attempt_ms, first_attempt);
         assert_eq!(failure.last_attempt_ms, last_attempt);
-        assert_empty(&router, FUNCTION_DLQ_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_DLQ_QUEUE_NAME);
         engine.shutdown().await;
     }
     // Test-only two-replica durability port using the actual conditional TKV1 WAL operations.
@@ -1728,6 +1729,7 @@ mod real_storage {
                 &function_account_dlq_queue_name(ns),
             ] {
                 let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+                let pk = promoted.queue_storage_key(&pk).unwrap();
                 let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
                 let durable = CellDurableStore::new(store, slab.clone());
                 let mut count = 0;
@@ -1815,7 +1817,12 @@ mod real_storage {
                 &self,
                 key: &[u8],
             ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
-                let queue_pk = std::str::from_utf8(key).unwrap().to_owned();
+                let queue_pk = std::str::from_utf8(key)
+                    .unwrap()
+                    .split_once('#')
+                    .unwrap()
+                    .0
+                    .to_owned();
                 Ok((
                     self.store.clone(),
                     Arc::new(LeaderFencedDurability {
@@ -2085,10 +2092,13 @@ mod real_storage {
             let durable = CellDurableStore::new(stores[idx].clone(), slab.clone());
             let mut count = 0;
             durable
-                .visit_queue_messages(&queue_hash(pk), |_| {
-                    count += 1;
-                    Ok(())
-                })
+                .visit_queue_messages(
+                    &queue_hash(&engines[idx].queue_storage_key(pk).unwrap()),
+                    |_| {
+                        count += 1;
+                        Ok(())
+                    },
+                )
                 .unwrap();
             assert_eq!(count, 0, "leader {idx} queue {pk} has residual messages");
         }
@@ -2315,6 +2325,7 @@ mod real_storage {
 
         let durable_count = |name: &str| {
             let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+            let pk = engine.queue_storage_key(&pk).unwrap();
             let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
             let durable = CellDurableStore::new(store, Arc::new(InlineSlab));
             let mut count = 0usize;
@@ -2349,7 +2360,7 @@ mod real_storage {
             .await
             .unwrap();
         assert_eq!(retried.redriven_count, Some(1));
-        assert_empty(&router, &dlq_name);
+        assert_empty(&engine, &router, &dlq_name);
         assert_eq!(
             durable_count(FUNCTION_ASYNC_QUEUE_NAME),
             1,
@@ -2359,7 +2370,7 @@ mod real_storage {
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "lost-dest-ack");
         queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
 
         // 2. Failed source delete after a committed destination send: must return Err (never
         //    report a completed move), and retrying filtered redrive must deduplicate and delete.
@@ -2381,7 +2392,7 @@ mod real_storage {
         // Move past the destination's 24h retention while the 14d DLQ row is still retryable.
         clock.advance(86_401_000);
         assert!(queue.poll(10, 0, 30).await.unwrap().is_empty());
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         assert_eq!(durable_count(&dlq_name), 1);
 
         let retried = queue
@@ -2389,8 +2400,8 @@ mod real_storage {
             .await
             .unwrap();
         assert_eq!(retried.redriven_count, Some(1));
-        assert_empty(&router, &dlq_name);
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, &dlq_name);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
 
         // 3. Failed source delete followed by unfiltered StartMessageMoveTask: shares the same
         //    durable transfer identity, so unfiltered redrive finalizes with zero duplicates.
@@ -2437,12 +2448,12 @@ mod real_storage {
         })
         .await
         .unwrap();
-        assert_empty(&router, &dlq_name);
+        assert_empty(&engine, &router, &dlq_name);
         let deliveries = queue.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "failed-del-unfiltered");
         queue.ack(&deliveries[0].receipt_handle).await.unwrap();
-        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
     }
 
@@ -2493,7 +2504,7 @@ mod real_storage {
                 let hash = queue_hash(key_str);
                 let shard = self.shards[usize::from(hash[0]) % self.shards.len()].clone();
                 let store = shard.replicas[self.replica].clone();
-                let gate = (key_str
+                let gate = (key_str.split_once('#').unwrap().0
                     == sqs::catalog::SqsCatalog::queue_pk(
                         SYSTEM_QUEUE_NAMESPACE,
                         FUNCTION_ASYNC_QUEUE_NAME,
@@ -2793,6 +2804,7 @@ mod real_storage {
                 &function_account_dlq_queue_name(ns),
             ] {
                 let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+                let pk = promoted.queue_storage_key(&pk).unwrap();
                 let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
                 let durable = CellDurableStore::new(store, slab.clone());
                 let mut count = 0;

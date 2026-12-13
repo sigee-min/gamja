@@ -29,6 +29,16 @@ pub trait TablePort: Send + Sync {
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp>;
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp>;
     fn query(&self, req: &QueryReq) -> Result<QueryResp>;
+    /// Local publication readers must reject unresolved prepared writes on
+    /// the same snapshot as the read. Unsupported adapters fail closed.
+    fn get_settled_item(&self, _req: &GetItemReq) -> Result<GetItemResp> {
+        Err(Error::FeatureNotActive)
+    }
+    /// Fence the base partition for primary queries and the entire base
+    /// table for secondary indexes (prepared inserts have no index row).
+    fn query_settled(&self, _req: &QueryReq) -> Result<QueryResp> {
+        Err(Error::FeatureNotActive)
+    }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp>;
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp>;
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp>;

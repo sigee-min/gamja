@@ -176,25 +176,29 @@ impl KvDurabilityPort for DirectDurability {
 }
 
 pub(crate) struct InstrumentedSqsRouter {
-    store: Arc<Store>,
-    durability: Arc<DirectDurability>,
+    shards: Vec<Arc<DirectDurability>>,
     active_pins: Mutex<HashSet<Vec<u8>>>,
+    pub(crate) opens: AtomicUsize,
     unpin_calls: AtomicUsize,
     pub(crate) fail_unpin: AtomicBool,
 }
 
 impl InstrumentedSqsRouter {
-    fn new(store: Arc<Store>) -> Arc<Self> {
-        let durability = Arc::new(DirectDurability {
-            store: Arc::clone(&store),
-        });
+    fn new(stores: Vec<Arc<Store>>) -> Arc<Self> {
         Arc::new(Self {
-            store,
-            durability,
+            shards: stores
+                .into_iter()
+                .map(|store| Arc::new(DirectDurability { store }))
+                .collect(),
             active_pins: Mutex::new(HashSet::new()),
+            opens: AtomicUsize::new(0),
             unpin_calls: AtomicUsize::new(0),
             fail_unpin: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn pinned(&self, key: &str) -> bool {
+        self.active_pins.lock().contains(key.as_bytes())
     }
 
     pub(crate) fn active_pin_count(&self) -> usize {
@@ -207,8 +211,11 @@ impl SqsStoreRouter for InstrumentedSqsRouter {
         &self,
         shard_key: &[u8],
     ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+        self.opens.fetch_add(1, Ordering::AcqRel);
         self.active_pins.lock().insert(shard_key.to_vec());
-        Ok((Arc::clone(&self.store), self.durability.clone()))
+        let hash = sqs::cell::store::queue_hash(std::str::from_utf8(shard_key).unwrap());
+        let shard = &self.shards[usize::from(hash[0]) % self.shards.len()];
+        Ok((shard.store.clone(), shard.clone()))
     }
 
     fn unpin_queue(&self, shard_key: &[u8]) -> Result<()> {
@@ -225,6 +232,8 @@ impl SqsStoreRouter for InstrumentedSqsRouter {
 /// an active queue record and BEFORE its subsequent conditional `put_item`.
 pub(crate) struct BarrierTablePort {
     inner: Arc<dyn TablePort>,
+    before_delete: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    skip: AtomicUsize,
     get_entered: Mutex<Option<Arc<Barrier>>>,
     get_release: Mutex<Option<Arc<Barrier>>>,
 }
@@ -233,12 +242,25 @@ impl BarrierTablePort {
     fn new(inner: Arc<dyn TablePort>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            before_delete: Mutex::new(None),
+            skip: AtomicUsize::new(0),
             get_entered: Mutex::new(None),
             get_release: Mutex::new(None),
         })
     }
 
+    pub(crate) fn pause_before_delete(&self) -> (Arc<Barrier>, Arc<Barrier>) {
+        let pair = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *self.before_delete.lock() = Some(pair.clone());
+        pair
+    }
+
     pub(crate) fn arm_after_get_pause(&self) -> (Arc<Barrier>, Arc<Barrier>) {
+        self.pause_after_reads(0)
+    }
+
+    pub(crate) fn pause_after_reads(&self, skip: usize) -> (Arc<Barrier>, Arc<Barrier>) {
+        self.skip.store(skip, Ordering::Release);
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         *self.get_entered.lock() = Some(Arc::clone(&entered));
@@ -252,10 +274,22 @@ impl TablePort for BarrierTablePort {
         self.inner.put_item(req)
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let resp = self.inner.get_item(req)?;
-        if resp.item.is_some()
-            && let Some(entered) = self.get_entered.lock().take()
+        self.inner.get_item(req)
+    }
+    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.inner.query_settled(req)
+    }
+    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        let resp = self.inner.get_settled_item(req)?;
+        if self
+            .skip
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
         {
+            return Ok(resp);
+        }
+        let pause = self.get_entered.lock().take();
+        if let Some(entered) = pause {
             entered.wait();
             if let Some(release) = self.get_release.lock().take() {
                 release.wait();
@@ -267,6 +301,11 @@ impl TablePort for BarrierTablePort {
         self.inner.update_item(req)
     }
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        let pause = self.before_delete.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.wait();
+            release.wait();
+        }
         self.inner.delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
@@ -297,25 +336,30 @@ impl TablePort for BarrierTablePort {
 
 pub(crate) struct Harness {
     _dir: tempfile::TempDir,
-    store: Arc<Store>,
     pub(crate) slab: Arc<TestSlab>,
     pub(crate) router: Arc<InstrumentedSqsRouter>,
-    table: Arc<TableEngine>,
+    pub(crate) table: Arc<TableEngine>,
     pub(crate) barrier_table: Arc<BarrierTablePort>,
 }
 
 impl Harness {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            Store::new(
-                Group::create_image(dir.path().join("vol.img"), 64 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        );
+        let stores: Vec<_> = (0..4)
+            .map(|i| {
+                Arc::new(
+                    Store::new(
+                        Group::create_image(dir.path().join(format!("vol-{i}.img")), 64 << 20)
+                            .unwrap(),
+                        Limits::default(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let store = stores[0].clone();
         let slab = TestSlab::new();
-        let router = InstrumentedSqsRouter::new(Arc::clone(&store));
+        let router = InstrumentedSqsRouter::new(stores);
         let table = Arc::new(TableEngine::new(
             Arc::clone(&store),
             slab.clone(),
@@ -324,7 +368,6 @@ impl Harness {
         let barrier_table = BarrierTablePort::new(table.clone());
         Self {
             _dir: dir,
-            store,
             slab,
             router,
             table,
@@ -352,11 +395,17 @@ impl Harness {
     }
 
     pub(crate) fn kv_keys(&self) -> usize {
-        let snap = self.store.snapshot().unwrap();
-        snap.scan_prefix(b"SQS1\0", None, 128)
-            .unwrap()
-            .entries
-            .len()
+        self.router
+            .shards
+            .iter()
+            .map(|shard| {
+                let snap = shard.store.snapshot().unwrap();
+                snap.scan_prefix(b"SQS1\0", None, 128)
+                    .unwrap()
+                    .entries
+                    .len()
+            })
+            .sum()
     }
 }
 

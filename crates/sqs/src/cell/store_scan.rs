@@ -147,25 +147,28 @@ impl CellDurableStore {
     /// Purge all durable messages, dedup records, and FIFO group heads for `qhash` in bounded 256-key batches.
     pub fn purge_queue_records(&self, qhash: &[u8; 8]) -> SqsResult<()> {
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(256);
-        let mut ptrs: Vec<PayloadStorage> = Vec::with_capacity(256);
 
         self.visit_queue_messages(qhash, |m| {
-            keys.push(msg_key(qhash, m.cell, m.seq));
-            ptrs.push(m.payload);
-            if keys.len() >= 256 {
-                self.delete_keys_batch(&keys)?;
-                for p in ptrs.drain(..) {
-                    self.release_payload(&p);
+            // Only the winner of the durable delete owns the slab release.
+            // Concurrent cleanup can observe the same tombstone and snapshot.
+            if matches!(m.payload, PayloadStorage::Slab(_)) {
+                if let Some((current, raw)) = self.get_message_raw(qhash, m.cell, m.seq)? {
+                    if !self.delete_message_if_eq(qhash, m.cell, m.seq, &raw)? {
+                        return Err(SqsError::internal("message changed during purge"));
+                    }
+                    self.release_payload(&current.payload);
                 }
-                keys.clear();
+            } else {
+                keys.push(msg_key(qhash, m.cell, m.seq));
+                if keys.len() >= 256 {
+                    self.delete_keys_batch(&keys)?;
+                    keys.clear();
+                }
             }
             Ok(())
         })?;
         if !keys.is_empty() {
             self.delete_keys_batch(&keys)?;
-            for p in ptrs.drain(..) {
-                self.release_payload(&p);
-            }
             keys.clear();
         }
 

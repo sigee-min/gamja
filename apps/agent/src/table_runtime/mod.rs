@@ -452,6 +452,14 @@ impl TablePort for TableRuntime {
         self.timed_read(|| self.engine.query(req))
     }
 
+    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.timed_read(|| self.engine.get_settled_item(req))
+    }
+
+    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.timed_read(|| self.engine.query_settled(req))
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.timed_read(|| self.engine.batch_get(req))
     }

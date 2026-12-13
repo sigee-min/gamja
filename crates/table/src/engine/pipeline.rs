@@ -281,7 +281,7 @@ impl TableEngine {
             let row = keys::row_key(req.table_id, &req.key)?;
             let lock = super::codec::PreparedTxRecord::global_lock_key(&row)?;
             if snap
-                .get_with(&lock, super::codec::decode_lock_holder)?
+                .get_with(&lock, super::codec::tx_cdc::RowLock::decode)?
                 .is_some()
             {
                 return Err(TableConflict::ItemLocked.into());

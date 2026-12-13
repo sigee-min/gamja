@@ -1,5 +1,6 @@
 //! Owner-only publication. The receipt is an ordinary prepared table action,
 //! never a vote. Only the guarded DecisionStore CAS can make it visible.
+mod queue;
 use super::*;
 use crate::runtime::microstore_routing::MicroStoreTx2pcResolver;
 use contracts::table::{

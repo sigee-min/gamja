@@ -191,7 +191,7 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
     }
 }
 
-fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) -> Result<()> {
+pub(crate) fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) -> Result<()> {
     match req {
         SqsRpcRequest::CreateQueue(r) => {
             require_tenant_queue(&normalize_ns(&r.namespace), &r.queue_name)?;

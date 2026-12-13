@@ -281,6 +281,7 @@ impl Harness {
 
 fn make_queue(name: &str, fifo: bool, now_ms: u64) -> QueueRecord {
     QueueRecord {
+        storage_key: format!("root/{name}"),
         pk: format!("root/{name}"),
         namespace: "root".into(),
         queue_name: name.into(),
@@ -305,6 +306,7 @@ fn make_queue(name: &str, fifo: bool, now_ms: u64) -> QueueRecord {
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     }
 }
 

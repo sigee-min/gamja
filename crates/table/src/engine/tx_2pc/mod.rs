@@ -109,14 +109,12 @@ impl TableEngine {
     /// Caller holds the table write shard. The durable row locks double as the
     /// DDL fence, including after restart, until commit or abort removes them.
     pub(super) fn ensure_no_prepared_rows(&self, id: TableId) -> Result<()> {
-        let prefix = PreparedTxRecord::global_lock_key(&keys::row_prefix(id)?)?;
-        if !self
-            .store
-            .snapshot()?
-            .scan_prefix(&prefix, None, 1)?
-            .entries
-            .is_empty()
-        {
+        Self::ensure_settled_prefix(&self.store.snapshot()?, &keys::row_prefix(id)?)
+    }
+
+    pub(super) fn ensure_settled_prefix(snapshot: &volume::Snapshot, rows: &[u8]) -> Result<()> {
+        let prefix = PreparedTxRecord::global_lock_key(rows)?;
+        if !snapshot.scan_prefix(&prefix, None, 1)?.entries.is_empty() {
             return Err(TableConflict::ItemLocked.into());
         }
         Ok(())

@@ -10,6 +10,7 @@ pub mod receive;
 mod refill;
 pub mod store;
 mod store_scan;
+mod tentative_pop;
 mod timers;
 pub mod wheel;
 
@@ -34,6 +35,7 @@ use std::{
     },
 };
 use store::{CellDurableStore, dedup_key, transfer_key};
+use tentative_pop::TentativePopGuard;
 use tokio::sync::Notify;
 use wheel::{TimerKind, TimingWheel};
 
@@ -134,52 +136,12 @@ impl CellShard {
     }
 }
 
-/// RAII guard reserving `tentative_pop_count` slots on a cell until `try_receive`
-/// commits or requeues its popped items.
-pub(crate) struct TentativePopGuard<'a> {
-    runtime: &'a QueueRuntime,
-    cell_idx: usize,
-    reserved: usize,
-}
-
-impl<'a> TentativePopGuard<'a> {
-    pub(crate) fn new(runtime: &'a QueueRuntime, cell_idx: usize, reserved: usize) -> Self {
-        Self {
-            runtime,
-            cell_idx,
-            reserved,
-        }
-    }
-
-    pub(crate) fn add(&mut self, count: usize) {
-        self.reserved = self.reserved.saturating_add(count);
-    }
-
-    pub(crate) fn release_in_shard(&mut self, shard: &mut CellShard, count: usize) {
-        let n = count.min(self.reserved);
-        self.reserved -= n;
-        shard.tentative_pop_count = shard.tentative_pop_count.saturating_sub(n);
-    }
-
-    pub(crate) fn release_all_in_shard(&mut self, shard: &mut CellShard) {
-        let n = std::mem::take(&mut self.reserved);
-        shard.tentative_pop_count = shard.tentative_pop_count.saturating_sub(n);
-    }
-}
-
-impl Drop for TentativePopGuard<'_> {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            let mut shard = self.runtime.cells[self.cell_idx].lock();
-            shard.tentative_pop_count = shard.tentative_pop_count.saturating_sub(self.reserved);
-            self.reserved = 0;
-        }
-    }
-}
-
 /// Sharded in-memory + durable cell runtime for a single SQS queue.
 pub struct QueueRuntime {
+    pub(crate) generation: u64,
     pub pk: String,
+    // Public IDs use the logical queue key. Only storage keys include the random generation.
+    logical_queue_hash: [u8; 8],
     pub qhash: [u8; 8],
     pub(crate) durable: CellDurableStore,
     pub(crate) cells: Vec<Mutex<CellShard>>,
@@ -388,7 +350,7 @@ impl QueueRuntime {
             let _standard_op = (!queue.fifo).then(|| self.msg_ops.lock(cell_idx, seq));
             let sequence_number = fifo_ticket.as_ref().map(|_| format!("{seq:020}"));
             let message_id = refill::format_message_id(
-                &self.qhash,
+                &self.logical_queue_hash,
                 cell,
                 seq,
                 now,

@@ -1,9 +1,6 @@
 //! Generation-conditioned catalog mutations for active SQS queues.
 
-use super::{
-    QueueRecord, SqsCatalog,
-    record::{active_queue_condition, apply_attributes},
-};
+use super::{QueueRecord, SqsCatalog, record::apply_attributes};
 use contracts::sqs::{
     AddPermissionReq, RemovePermissionReq, SqsError, SqsResult, parse_queue_url_parts,
     wire_queue_arn,
@@ -150,9 +147,9 @@ impl SqsCatalog {
         let mut rec = self
             .get_queue_by_pk_uncached_active(pk)?
             .ok_or_else(SqsError::non_existent_queue)?;
+        let condition = rec.advance(self.clock.now_secs())?;
         mutate(&mut rec)?;
-        rec.last_modified_ts = self.clock.now_secs();
-        if !self.save_queue_conditional(&rec, Some(active_queue_condition(rec.generation)))? {
+        if !self.save_queue_conditional(&rec, condition)? {
             return Err(SqsError::non_existent_queue());
         }
         Ok(rec)

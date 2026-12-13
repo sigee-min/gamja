@@ -349,3 +349,196 @@ async fn interrupted_delete_preserves_tombstone_against_updates_and_finishes_on_
     assert_eq!(create_q(&restarted, "interrupted-del-q", None).await, url);
     restarted.shutdown().await;
 }
+
+fn catalog(h: &Harness) -> sqs::catalog::SqsCatalog {
+    let config = sqs::SqsConfig::default();
+    sqs::catalog::SqsCatalog::new(
+        h.table.clone(),
+        h.table.clone(),
+        config.region,
+        config.endpoint_base,
+    )
+}
+
+async fn send(engine: &sqs::SqsEngine, url: &str) {
+    engine
+        .send_message(&SendMessageReq {
+            queue_url: url.into(),
+            message_body: "x".repeat(8192),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+async fn verify_replacement(h: &Harness, url: &str) {
+    // A fresh reader cannot satisfy this check from either runtime's memory.
+    let reader = h.open_engine(false);
+    assert_eq!(h.router.active_pin_count(), 1);
+    assert_eq!(h.kv_keys(), 1);
+    assert_eq!(h.slab.live_blobs(), 1);
+    let result = reader
+        .receive_message(&contracts::sqs::ReceiveMessageReq {
+            queue_url: url.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.messages[0].body, "x".repeat(8192));
+    reader
+        .delete_queue(&DeleteQueueReq {
+            queue_url: url.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.router.active_pin_count(), 0);
+    assert_eq!(h.kv_keys(), 0);
+    assert_eq!(h.slab.live_blobs(), 0);
+    reader.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_tombstone_cleanup_preserves_replacement_pin_and_payload() {
+    let h = Harness::new();
+    let peer = h.open_engine(false);
+    let local = h.open_engine(true);
+    let url = create_q(&peer, "overlap", None).await;
+    send(&peer, &url).await;
+    let old = catalog(&h)
+        .mark_queue_deleting_by_url(&url, "root")
+        .unwrap();
+    let (entered, release) = h.barrier_table.arm_after_get_pause();
+    let pending = old.clone();
+    let late = spawn_rt(move || async move {
+        local.finish_queue_delete(&pending.pk, pending.generation, pending.revision)
+    });
+    entered.wait();
+    peer.finish_queue_delete(&old.pk, old.generation, old.revision)
+        .unwrap();
+    assert_eq!(create_q(&peer, "overlap", None).await, url);
+    send(&peer, &url).await;
+    let key = peer.queue_storage_key(&old.pk).unwrap();
+    release.wait();
+    late.join().unwrap().unwrap();
+    assert!(h.router.pinned(&key));
+    assert!(!h.router.pinned(&old.storage_key));
+    verify_replacement(&h, &url).await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn replay_retires_failed_gate_after_peer_cleanup() {
+    for recreate_first in [true, false] {
+        let h = Harness::new();
+        let peer = h.open_engine(false);
+        let local = h.open_engine(false);
+        let url = create_q(&peer, "failed", None).await;
+        let old = catalog(&h)
+            .mark_queue_deleting_by_url(&url, "root")
+            .unwrap();
+        let finish =
+            |e: &sqs::SqsEngine| e.finish_queue_delete(&old.pk, old.generation, old.revision);
+        h.router.fail_unpin.store(true, Ordering::Release);
+        assert!(finish(&local).is_err());
+        h.router.fail_unpin.store(false, Ordering::Release);
+        finish(&peer).unwrap();
+        if recreate_first {
+            create_q(&peer, "failed", None).await;
+        }
+        finish(&local).unwrap();
+        assert_eq!(create_q(&local, "failed", None).await, url);
+        send(&local, &url).await;
+        verify_replacement(&h, &url).await;
+        local.shutdown().await;
+        peer.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn late_cold_opener_cannot_replace_a_newer_runtime() {
+    let h = Harness::new();
+    let peer = h.open_engine(false);
+    let local = h.open_engine(true);
+    let url = create_q(&peer, "open", None).await;
+    // Skip URL resolution and suspend the cold opener's catalog probe.
+    let (entered, release) = h.barrier_table.pause_after_reads(1);
+    let (opener, old_url) = (local.clone(), url.clone());
+    let late = spawn_rt(move || async move {
+        opener
+            .send_message(&SendMessageReq {
+                queue_url: old_url,
+                message_body: "stale".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    entered.wait();
+    peer.delete_queue(&DeleteQueueReq {
+        queue_url: url.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(create_q(&peer, "open", None).await, url);
+    send(&local, &url).await;
+    let opens = h.router.opens.load(Ordering::Acquire);
+    release.wait();
+    assert_eq!(
+        late.join().unwrap().unwrap_err().code,
+        SqsErrorCode::NonExistentQueue
+    );
+    local
+        .get_queue_attributes(&GetQueueAttributesReq {
+            queue_url: url.clone(),
+            attribute_names: vec!["All".into()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.router.opens.load(Ordering::Acquire), opens);
+    verify_replacement(&h, &url).await;
+    local.shutdown().await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_open_after_unpin_cannot_restore_a_deleting_route() {
+    let h = Harness::new();
+    let peer = h.open_engine(true);
+    let local = h.open_engine(true);
+    let url = create_q(&peer, "retiring", None).await;
+    send(&peer, &url).await;
+    assert_eq!(h.router.active_pin_count(), 1);
+    // Skip URL resolution and the optimistic cold probe. The next active
+    // snapshot is already under the opener's local installation lock.
+    let (read, resume_open) = h.barrier_table.pause_after_reads(2);
+    let opener = local.clone();
+    let old_url = url.clone();
+    let late = spawn_rt(move || async move {
+        opener
+            .send_message(&SendMessageReq {
+                queue_url: old_url,
+                message_body: "stale".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    read.wait();
+    let (unpin, resume_delete) = h.barrier_table.pause_before_delete();
+    let deleter = peer.clone();
+    let delete = spawn_rt(move || async move {
+        deleter
+            .delete_queue(&DeleteQueueReq { queue_url: url })
+            .await
+    });
+    unpin.wait();
+    assert_eq!(h.router.active_pin_count(), 0);
+    resume_open.wait();
+    let result = late.join().unwrap();
+    resume_delete.wait();
+    delete.join().unwrap().unwrap();
+    assert_eq!(result.unwrap_err().code, SqsErrorCode::NonExistentQueue);
+    assert_eq!(h.router.active_pin_count(), 0);
+    assert_eq!(h.kv_keys(), 0);
+    assert_eq!(h.slab.live_blobs(), 0);
+    local.shutdown().await;
+    peer.shutdown().await;
+}

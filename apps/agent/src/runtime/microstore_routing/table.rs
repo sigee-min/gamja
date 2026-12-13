@@ -398,6 +398,15 @@ impl TablePort for MicroStoreTableRouter {
         self.table_port_for_table(req.table_id)?.query(req)
     }
 
+    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.table_port_for_table(req.table_id)?
+            .get_settled_item(req)
+    }
+
+    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.table_port_for_table(req.table_id)?.query_settled(req)
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         for entry in &req.tables {
             self.fence_table(entry.table_id, None)?;

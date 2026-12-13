@@ -1222,6 +1222,7 @@ async fn check_legacy_sqs_upgrade(composite: bool) {
         // Seed a durable message with the pre-upgrade runtime's unchanged queue identity.
         let clock: Arc<dyn model::time::Clock> = Arc::new(model::time::SystemClock);
         let queue = sqs::catalog::QueueRecord {
+            storage_key: "root/orders-src".into(),
             pk: "root/orders-src".into(),
             namespace: "root".into(),
             queue_name: "orders-src".into(),
@@ -1246,6 +1247,7 @@ async fn check_legacy_sqs_upgrade(composite: bool) {
             last_purge_ms: 0,
             deleting: false,
             generation: 0,
+            revision: 1,
         };
         let rt = sqs::cell::QueueRuntime::open_with_resident_cap(
             &queue,
@@ -1580,7 +1582,11 @@ async fn fifo_concurrent_queue_wide_dedup_across_separate_engines_and_slab_rollb
 
     // Durable store must hold exactly 1 message and 1 dedup record; SlabPort must have 1 live blob.
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab.clone());
-    let qhash = sqs::cell::store::queue_hash("root/concurrent-qwide.fifo");
+    let qhash = sqs::cell::store::queue_hash(
+        &engines[0]
+            .queue_storage_key("root/concurrent-qwide.fifo")
+            .unwrap(),
+    );
     let (msgs, dedups) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(
         msgs.len(),
@@ -1718,7 +1724,11 @@ async fn fifo_concurrent_message_group_dedup_and_different_group_isolation() {
     assert_ne!(group_b.message_id, winner_a.message_id);
 
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
-    let qhash = sqs::cell::store::queue_hash("root/concurrent-mgroup.fifo");
+    let qhash = sqs::cell::store::queue_hash(
+        &engines[0]
+            .queue_storage_key("root/concurrent-mgroup.fifo")
+            .unwrap(),
+    );
     let (msgs, dedups) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(msgs.len(), 2, "one message per distinct messageGroup");
     assert_eq!(dedups.len(), 2, "one dedup key per distinct messageGroup");
@@ -1758,7 +1768,11 @@ async fn fifo_concurrent_expired_dedup_window_replacement_across_separate_engine
     }
 
     // Seed an already-expired dedup record directly in the shared durable store.
-    let qhash = sqs::cell::store::queue_hash("root/expired-race.fifo");
+    let qhash = sqs::cell::store::queue_hash(
+        &engines[0]
+            .queue_storage_key("root/expired-race.fifo")
+            .unwrap(),
+    );
     let dkey = sqs::cell::store::dedup_key(&qhash, "", "exp-dedup-id");
     let expired = sqs::cell::codec::CellKvRecord::Dedup(sqs::cell::codec::StoredDedupRecord {
         expires_at_ms: model::time::now_ms().saturating_sub(1),
@@ -1897,7 +1911,11 @@ async fn fifo_concurrent_send_message_batch_deduplicates_atomically() {
     }
 
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
-    let qhash = sqs::cell::store::queue_hash("root/batch-dedup.fifo");
+    let qhash = sqs::cell::store::queue_hash(
+        &engines[0]
+            .queue_storage_key("root/batch-dedup.fifo")
+            .unwrap(),
+    );
     let (msgs, _) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(msgs.len(), 1);
     assert_eq!(&msgs[0].message_id, win_id);
@@ -1973,7 +1991,11 @@ async fn fifo_concurrent_distinct_dedup_same_group_across_separate_engines_prese
 
     // Durable store must retain all 4 messages and all 4 dedup records (zero overwrites).
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab.clone());
-    let qhash = sqs::cell::store::queue_hash("root/distinct-same-group.fifo");
+    let qhash = sqs::cell::store::queue_hash(
+        &engines[0]
+            .queue_storage_key("root/distinct-same-group.fifo")
+            .unwrap(),
+    );
     let (msgs, dedups) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(
         msgs.len(),
@@ -2213,7 +2235,11 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
     }
 
     // Both primary AND follower stores must hold the exact single winning message and dedup record.
-    let qhash = sqs::cell::store::queue_hash("root/replicated-dedup.fifo");
+    let qhash = sqs::cell::store::queue_hash(
+        &engines[0]
+            .queue_storage_key("root/replicated-dedup.fifo")
+            .unwrap(),
+    );
     for store in [&primary, &follower] {
         let cs = sqs::cell::store::CellDurableStore::new(Arc::clone(store), slab.clone());
         let (msgs, dedups) = collect_queue_records_for_test(&cs, &qhash);
@@ -2340,7 +2366,12 @@ async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
                 Some("1700000001000")
             );
         }
-        snapshots.push(ids);
+        let receipts: Vec<_> = recvd
+            .messages
+            .into_iter()
+            .map(|m| (m.message_id, m.receipt_handle))
+            .collect();
+        snapshots.push((ids, receipts));
         engine.shutdown().await;
     }
 
@@ -2388,6 +2419,7 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
     let clock: Arc<dyn model::time::Clock> = Arc::new(model::time::SystemClock);
 
     let make_queue = |name: &str, fifo: bool| sqs::catalog::QueueRecord {
+        storage_key: format!("root/{name}"),
         pk: format!("root/{name}"),
         namespace: "root".into(),
         queue_name: name.into(),
@@ -2412,6 +2444,7 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     };
 
     // 1. Standard queue with 120 messages and resident cap = 2 per cell (max 32 resident).

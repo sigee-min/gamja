@@ -488,6 +488,7 @@ fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
     let wake = Arc::new(tokio::sync::Notify::new());
 
     let queue = QueueRecord {
+        storage_key: "root/cap-budget.fifo".into(),
         pk: "root/cap-budget.fifo".into(),
         namespace: "root".into(),
         queue_name: "cap-budget.fifo".into(),
@@ -518,6 +519,7 @@ fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     };
 
     const CAP: usize = 2;

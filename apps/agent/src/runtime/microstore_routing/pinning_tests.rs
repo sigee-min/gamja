@@ -235,32 +235,31 @@ fn sqs_legacy_message_recovery_atomic_handles_and_delete_reclaim() -> Result<()>
         SqsConfig::default(),
     );
 
-    let (qname, qpk) = (0..1024)
-        .map(|i| {
-            let name = format!("legacy-q-{i}");
-            let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
-            (name, pk)
-        })
-        .find(|(_, pk)| {
-            let rk = pool::microstore::sqs_queue_route_key(pk.as_bytes());
-            rendezvous_winner(&[0], &rk) == 0 && rendezvous_winner(&[0, 1], &rk) == 1
-        })
-        .expect("queue flipping on expansion");
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let created = engine
-            .create_queue(&CreateQueueReq {
-                namespace: "root".into(),
-                queue_name: qname.clone(),
-                attributes: BTreeMap::new(),
-                tags: BTreeMap::new(),
-            })
-            .await
-            .unwrap();
+        let mut target = None;
+        for i in 0..256 {
+            let name = format!("orders-q-{i}");
+            let created = engine
+                .create_queue(&CreateQueueReq {
+                    namespace: "root".into(),
+                    queue_name: name.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
+            let key = engine.queue_storage_key(&pk).unwrap();
+            let rk = pool::microstore::sqs_queue_route_key(key.as_bytes());
+            if rendezvous_winner(&[0, 1], &rk) == 1 {
+                target = Some((created, key));
+                break;
+            }
+        }
+        let (created, qpk) = target.expect("queue mapping to shard 1");
         engine
             .send_message(&SendMessageReq {
                 queue_url: created.queue_url.clone(),
