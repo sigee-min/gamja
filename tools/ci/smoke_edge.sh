@@ -177,6 +177,7 @@ write_env() {
   set_env GAMJA_EDGE_PGWIRE_PORT "${PGWIRE_PORT}"
   set_env GAMJA_EDGE_KVSTORE_TCP_PORT "${KVSTORE_PORT}"
   set_env GAMJA_PUBLIC_ORIGIN "${DATA_ORIGIN}"
+  set_env GAMJA_FUNCTION_ENDPOINT https://gamja-gw-function:8087
   set_env GAMJA_PUBLIC_HOST "${PUBLIC_HOST}"
   set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
@@ -625,11 +626,133 @@ guide_operator() {
     gamja-cli:local --output json "$@"
 }
 
+# Exercise the same cookie/CSRF routes and CloudEvents stream as the Functions page.
+# The signed Lambda API is used only to provision, break, invoke and repair the fixture.
+function_console_post() {
+  route "$1" 200 '' -b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" \
+    -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json' --data "$3" \
+    "${DATA_ORIGIN}/console/api/user/functions/$2"
+}
+
+function_zip() {
+  python3 - "$1" <<'PY'
+import base64, io, sys, zipfile
+archive = io.BytesIO()
+with zipfile.ZipFile(archive, 'w') as bundle:
+    bundle.writestr('index.js', 'exports.handler = event => { ' + sys.argv[1] + ' };')
+print(base64.b64encode(archive.getvalue()).decode())
+PY
+}
+
+# Match only complete SSE records. A partial final line may still be in flight.
+function_trace() {
+  local kind="$1" name="$2" deadline=$((SECONDS + $3)) event
+  while (( SECONDS < deadline )); do
+    event="$(jq -Rrc --arg kind "${kind}" --arg name "${name}" '
+      select(startswith("data: ")) | .[6:] | fromjson? |
+      select(.type == $kind and .data.function_name == $name) | .data
+    ' "${WORK}/functions.sse" | tail -1)"
+    if [[ -n "${event}" ]]; then
+      printf '%s\n' "${event}"
+      return
+    fi
+    sleep 1
+  done
+  fail "no ${kind} trace for ${name}"
+}
+
+assert_function_pipeline() (
+  set -euo pipefail
+  local role=arn:gamja:iam::root:role/lambda-exec
+  local base="${DATA_ORIGIN}/2015-03-31/functions" key policy code name uuid event request
+  local session=(-b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json')
+  route function-namespace 200 '' -b "${admin_jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" \
+    -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"display_name":"Function Smoke"}' "${ADMIN_ORIGIN}/auth/v1/authz/namespaces/root"
+  route function-role 200 '' -b "${admin_jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" \
+    -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]},"attached_policies":[],"max_session_secs":3600}' \
+    "${ADMIN_ORIGIN}/auth/v1/authz/roles/root/lambda-exec"
+  policy="$(jq -cn --arg role "${role}" '{Version:"2012-10-17",Statement:[
+    {Effect:"Allow",Action:"lambda:*",Resource:"*"},
+    {Effect:"Allow",Action:"iam:PassRole",Resource:$role,Condition:{StringEquals:{"iam:PassedToService":"lambda.amazonaws.com"}}}
+  ]}')"
+  route function-key 201 secret_access_key "${session[@]}" \
+    --data "$(jq -cn --arg policy "${policy}" '{name:"function-smoke",policy_json:$policy}')" \
+    "${DATA_ORIGIN}/auth/v1/static-keys"
+  key="$(jq -er '.access_key + ":" + .secret_access_key' "${WORK}/function-key.body")"
+  local signed=(--user "${key}" --aws-sigv4 aws:amz:us-east-1:lambda -H 'Content-Type: application/json')
+  # Wait for the new key to propagate before the first non-idempotent request.
+  local status
+  for _ in {1..6}; do
+    status="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+      --max-time 20 -o /dev/null -w '%{http_code}' "${signed[@]}" "${base}")" || status=000
+    if [[ "${status}" == 200 ]]; then break; fi
+    sleep 2
+  done
+  [[ "${status}" == 200 ]] || fail "Lambda key probe returned ${status}"
+  local fixed broken
+  fixed="$(function_zip 'return {ok:true};')"
+  broken="$(function_zip "throw new Error('console-smoke-failure');")"
+  # Separate functions prevent a second scheduler tick from satisfying the redrive assertion.
+  for name in console-scheduled console-repair; do
+    code="${fixed}"
+    if [[ "${name}" == console-repair ]]; then code="${broken}"; fi
+    route "create-${name}" 201 FunctionArn "${signed[@]}" \
+      --data "$(jq -cn --arg name "${name}" --arg role "${role}" --arg code "${code}" \
+        '{FunctionName:$name,Role:$role,Runtime:"nodejs22.x",Handler:"index.handler",Timeout:5,Code:{ZipFile:$code}}')" "${base}"
+  done
+  curl -fsSN --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+    -b "${user_jar}" "${DATA_ORIGIN}/console/api/user/events/stream" >"${WORK}/functions.sse" &
+  local stream=$!
+  trap "kill ${stream} 2>/dev/null || true; wait ${stream} 2>/dev/null || true" EXIT
+  function_console_post schedule triggers/create \
+    '{"FunctionName":"console-scheduled","EventSourceArn":"arn:gamja:scheduler:us-east-1:root:schedule/console","ScheduleExpression":"rate(1 minute)"}'
+  uuid="$(jq -er '.UUID' "${WORK}/schedule.body")"
+  function_trace gamja.schedule.fired console-scheduled 75 >/dev/null
+  event="$(function_trace gamja.function.invocation.succeeded console-scheduled 10)"
+  function_console_post unschedule triggers/delete "$(jq -cn --arg uuid "${uuid}" '{uuid:$uuid}')"
+  request="$(jq -er '.invocation_id' <<<"${event}")"
+  for _ in {1..10}; do
+    function_console_post scheduled-history invocations/list '{"function":"console-scheduled"}'
+    if jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
+      "${WORK}/scheduled-history.body" >/dev/null; then break; fi
+    sleep 1
+  done
+  jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
+    "${WORK}/scheduled-history.body" >/dev/null
+  function_console_post scheduled-detail invocations/get \
+    "$(jq -ce '{function:.function_name,request_id:.invocation_id,started_ms:.started_ms}' <<<"${event}")"
+  jq -e --arg id "${request}" '.request_id == $id and .status == "Succeeded" and .function_name == "console-scheduled"' \
+    "${WORK}/scheduled-detail.body" >/dev/null
+
+  route no-retries 200 '' "${signed[@]}" -X PUT --data '{"MaximumRetryAttempts":0}' \
+    "${DATA_ORIGIN}/2019-09-25/functions/console-repair/event-invoke-config"
+  route throw 202 '' "${signed[@]}" -H 'X-Amz-Invocation-Type: Event' --data '{"job":42}' \
+    "${base}/console-repair/invocations"
+  for _ in {1..10}; do
+    function_console_post failed dead-letters/list '{"function":"console-repair"}'
+    if jq -e '.dead_letters | length > 0' "${WORK}/failed.body" >/dev/null; then break; fi
+    sleep 1
+  done
+  jq -e '(.dead_letters | length) == 1 and (.dead_letters[0].failure.last_error_message | contains("console-smoke-failure"))' \
+    "${WORK}/failed.body" >/dev/null
+  route repair 200 '' "${signed[@]}" -X PUT --data "$(jq -cn --arg code "${fixed}" '{ZipFile:$code}')" \
+    "${base}/console-repair/code"
+  function_console_post permission dead-letters/permission '{}'
+  jq -e '.allowed == true and .resource == "arn:gamja:function:us-east-1:root:function:*"' "${WORK}/permission.body" >/dev/null
+  function_console_post redrive dead-letters/redrive '{"max_messages":100}'
+  jq -e '.redriven_count == 1' "${WORK}/redrive.body" >/dev/null
+  function_console_post drained dead-letters/list '{}'
+  jq -e '.dead_letters == [] and .next_page == null' "${WORK}/drained.body" >/dev/null
+  function_trace gamja.function.invocation.succeeded console-repair 10 >/dev/null
+)
+
 assert_website_guides() {
   # The all-profile route checks are complete. Release their persistent RPC
   # connections so signed writes can reach the single, connection-limited agent
-  # with just the profiles used by the guides (NFS, Registry and Table).
-  compose stop gamja-gw-webdav gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-id
+  # while retaining Function, SQS and IdP until the live pipeline has completed.
+  compose stop gamja-gw-webdav gamja-gw-rdb gamja-gw-kvstore
   local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
   # Activate the branch format before provisioning the guide data.
   local agent_version
@@ -640,6 +763,8 @@ assert_website_guides() {
   local admin_csrf user_csrf ak sk as_of
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
     '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'
+  assert_function_pipeline
+  compose stop gamja-gw-function gamja-gw-sqs gamja-id
   create_smoke_bucket "${DATA_ORIGIN}" datasets guide-create-bucket
   local s3=(--user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:s3)
   route guide-upload 200 '' "${s3[@]}" -X PUT --data-binary training "${DATA_ORIGIN}/datasets/train/sample"

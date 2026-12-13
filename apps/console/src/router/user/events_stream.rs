@@ -237,7 +237,7 @@ fn validate_query_opt(name: &str, value: Option<&str>) -> Result<Option<String>>
     Ok(Some(raw.to_owned()))
 }
 
-async fn resolve_caller_scope(
+pub(super) async fn resolve_caller_scope(
     authority: &Authority,
     caller: &UserHttpAuth,
 ) -> ApiResult<(String, String)> {

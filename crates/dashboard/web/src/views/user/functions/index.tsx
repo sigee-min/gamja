@@ -103,7 +103,6 @@ export default function FunctionsView({
               key={name}
               api={api}
               name={name || undefined}
-              target={fn ?? catalog.data?.Functions[0]}
               busy={moving}
               setBusy={setMoving}
             />

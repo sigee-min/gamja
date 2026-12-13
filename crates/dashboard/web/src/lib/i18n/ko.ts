@@ -70,7 +70,6 @@ export const ko = {
   'functions.redrive': '{name} 메시지 재전송',
   'functions.redrive_all': '모든 함수의 메시지 재전송',
   'functions.permission': '재전송 권한',
-  'functions.scope': '함수 범위를 확인할 수 없습니다',
   'functions.denied': '{action} 권한이 없습니다',
   'functions.stopped': '재전송이 중단되었습니다. {detail}',
   'functions.no_matching': '이 페이지에 조건과 일치하는 메시지가 없습니다',

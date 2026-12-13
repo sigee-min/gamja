@@ -68,7 +68,6 @@ export const en = {
   'functions.redrive': 'Redrive {name}',
   'functions.redrive_all': 'Redrive all functions',
   'functions.permission': 'Redrive permission',
-  'functions.scope': 'Function scope unavailable',
   'functions.denied': 'Missing {action}',
   'functions.stopped': 'Redrive stopped. {detail}',
   'functions.no_matching': 'No matching messages on this page',

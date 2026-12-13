@@ -58,10 +58,9 @@ type DeadLetter = {
 
 export const redriveAction = 'lambda:RedriveDeadLetters';
 
-// S3 and IAM use the canonical partition. ListFunctions returns AWS wire ARNs.
-export function targetArn(fn: FunctionRef, all = false) {
-  const arn = fn.FunctionArn.replace('arn:aws:lambda:', 'arn:gamja:function:');
-  return all ? arn.slice(0, arn.lastIndexOf(':') + 1) + '*' : arn;
+// S3 uses the canonical partition. ListFunctions returns AWS wire ARNs.
+export function targetArn(fn: FunctionRef) {
+  return fn.FunctionArn.replace('arn:aws:lambda:', 'arn:gamja:function:');
 }
 
 export function traceStream(name: string) {
@@ -116,16 +115,16 @@ export function functionClient(csrf: string) {
         { function: name, page },
         signal,
       ),
-    async mayRedrive(resource: string, signal: AbortSignal) {
-      const check = { action: redriveAction, resource };
-      const { results } = await jsonPost<{ results: (typeof check & { decision: unknown })[] }>(
-        '/auth/v1/authz/capabilities',
-        { checks: [check] },
-        csrf,
-        { signal },
+    async mayRedrive(name: string | undefined, signal: AbortSignal) {
+      const result = await post<{ action: string; resource: string; allowed: boolean }>(
+        'dead-letters/permission',
+        { function: name },
+        signal,
       );
-      return results.some(
-        (r) => r.action === check.action && r.resource === resource && r.decision === 'allow',
+      return (
+        result.action === redriveAction &&
+        result.resource?.endsWith(':function:' + (name ?? '*')) &&
+        result.allowed === true
       );
     },
     // Capped moves return exact progress and continuation tokens even across all

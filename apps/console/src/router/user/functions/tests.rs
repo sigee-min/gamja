@@ -368,6 +368,30 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
         .await
         .unwrap();
         let browser = HttpClient::new(Default::default()).unwrap();
+        for (input, target) in [(json!({}), "*"), (json!({"function":"demo"}), "demo")] {
+            let request = HttpRequest::post(format!(
+                "http://{}/console/api/user/functions/dead-letters/permission",
+                server.local_addr()
+            ))
+            .header("origin", &public_origin)
+            .unwrap()
+            .header("cookie", &format!("gamja_session={}", session.cookie))
+            .unwrap()
+            .header("x-csrf-token", &session.csrf_token)
+            .unwrap()
+            .json(&input)
+            .unwrap();
+            let response = browser.send(request).await.unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({
+                    "resource": format!("arn:gamja:function:{REGION}:root:function:{target}"),
+                    "action": lambda::REDRIVE_DEAD_LETTERS,
+                    "allowed": allowed
+                })
+            );
+        }
         for case in cases() {
             let gateway = Gateway {
                 auth: &auth,

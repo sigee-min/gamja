@@ -21,7 +21,9 @@ const row = {
   payload_digest: 'digest',
 };
 const url = '/console/api/user/functions/';
-const capability = '/auth/v1/authz/capabilities';
+const capability = 'dead-letters/permission';
+const permission = (allowed: boolean, target = name) =>
+  ok({ action: 'lambda:RedriveDeadLetters', resource: canonical + target, allowed });
 const ok = (value: unknown, status = 200) => Response.json(value, { status });
 class Stream extends EventTarget {
   static current: Stream;
@@ -62,15 +64,16 @@ async function choose(user: ReturnType<typeof userEvent.setup>, label: string, o
 
 async function mount(
   reply: (route: string, body: Record<string, unknown>) => Response,
-  all = false,
+  all: boolean | 'catalog-denied' = false,
 ) {
+  const catalogDenied = all === 'catalog-denied';
   const calls = vi.fn(reply);
   vi.stubGlobal('EventSource', Stream);
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     expect(init.method).toBe('POST');
     expect(init.credentials).toBe('same-origin');
     expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('session');
-    if (path === url + 'list') return ok({ Functions: [fn] });
+    if (path === url + 'list') return catalogDenied ? ok({}, 403) : ok({ Functions: [fn] });
     return calls(path.replace(url, ''), JSON.parse(String(init.body)));
   });
   const user = userEvent.setup();
@@ -80,7 +83,8 @@ async function mount(
     </NotificationProvider>
   );
   const view = render(page());
-  if (all) await screen.findByRole('combobox', { name: 'Function' });
+  if (catalogDenied) await screen.findByRole('alert');
+  else if (all) await screen.findByRole('combobox', { name: 'Function' });
   else await choose(user, 'Function', name);
   return {
     calls,
@@ -203,7 +207,7 @@ it.each([true, false])(
     const { tab, user, calls } = await mount((route, body) => {
       switch (route) {
         case capability:
-          return ok({ results: [{ ...(body.checks as object[])[0], decision: 'allow' }] });
+          return permission(true, all ? '*' : name);
         case 'dead-letters/list':
           return ok({
             dead_letters: empty
@@ -237,7 +241,7 @@ it.each([true, false])(
     expect(await screen.findByText('Moved 1 message')).toBeVisible();
     expect(await screen.findByText('No dead letters on this page')).toBeVisible();
     expect(calls).toHaveBeenCalledWith(capability, {
-      checks: [{ action: 'lambda:RedriveDeadLetters', resource: canonical + (all ? '*' : name) }],
+      ...(all ? {} : { function: name }),
     });
     expect(calls).toHaveBeenCalledWith('dead-letters/redrive', {
       ...(all ? {} : { function: name }),
@@ -249,11 +253,36 @@ it.each([true, false])(
   },
 );
 
+it.each([true, false])('checks account redrive when ListFunctions returns 403 (allow=%s)', async (allowed) => {
+  const { tab, user, calls } = await mount((route) => {
+    if (route === capability) return permission(allowed, '*');
+    if (route === 'dead-letters/list')
+      return ok({
+        dead_letters: [
+          { function_name: name, message_id: 'id', request_id: 'failed', enqueued_at_ms: 1 },
+        ],
+      });
+    if (route === 'dead-letters/redrive') return ok({ redriven_count: 1 });
+    throw new Error(route);
+  }, 'catalog-denied');
+  await tab('Dead letters');
+  await screen.findByText('failed');
+  expect(calls).toHaveBeenCalledWith(capability, {});
+  const button = screen.getByText('Redrive all functions');
+  if (allowed) {
+    await user.click(button);
+    await screen.findByText('Moved 1 message');
+    expect(calls).toHaveBeenCalledWith('dead-letters/redrive', { max_messages: 100 });
+  } else {
+    await screen.findByText('Missing lambda:RedriveDeadLetters');
+    expect(button).toBeDisabled();
+    expect(calls).not.toHaveBeenCalledWith('dead-letters/redrive', expect.anything());
+  }
+});
+
 it('names the missing action and prevents redrive for a denied principal', async () => {
-  const { tab, calls } = await mount((route, body) =>
-    route === capability
-      ? ok({ results: [{ ...(body.checks as object[])[0], decision: { deny: 'implicit_deny' } }] })
-      : ok({ dead_letters: [] }),
+  const { tab, calls } = await mount((route) =>
+    route === capability ? permission(false) : ok({ dead_letters: [] }),
   );
   await tab('Dead letters');
   expect(await screen.findByText('Missing lambda:RedriveDeadLetters')).toBeVisible();
@@ -280,9 +309,8 @@ it('bounds history retry and surfaces authorization errors immediately', async (
 });
 
 it('fails closed if the gateway revokes a previously granted capability', async () => {
-  const { tab, user, calls } = await mount((route, body) => {
-    if (route === capability)
-      return ok({ results: [{ ...(body.checks as object[])[0], decision: 'allow' }] });
+  const { tab, user, calls } = await mount((route) => {
+    if (route === capability) return permission(true);
     if (route === 'dead-letters/list') return ok({ dead_letters: [] });
     return ok({ code: 'AccessDeniedException' }, 403);
   });

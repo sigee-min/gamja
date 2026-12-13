@@ -6,24 +6,17 @@ import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { ApiError, toError } from '@/lib/api/client';
-import {
-  redriveAction,
-  targetArn,
-  type FunctionClient,
-  type FunctionRef,
-} from '@/lib/api/functions';
+import { redriveAction, type FunctionClient } from '@/lib/api/functions';
 import { Pager, rowStyle } from './Controls';
 
 export function DeadLetters({
   api,
   name,
-  target,
   busy,
   setBusy,
 }: {
   api: FunctionClient;
   name?: string;
-  target?: FunctionRef;
   busy: boolean;
   setBusy: (value: boolean) => void;
 }) {
@@ -33,12 +26,7 @@ export function DeadLetters({
   const { toast } = useToast();
   const request = useLatestRequest();
   const letters = useResource(({ signal }) => api.letters(name, page, signal), [], { key: page });
-  const arn = target && targetArn(target, !name);
-  const permission = useResource(
-    ({ signal }) => (arn ? api.mayRedrive(arn, signal) : Promise.resolve(false)),
-    [],
-    { key: arn },
-  );
+  const permission = useResource(({ signal }) => api.mayRedrive(name, signal), [], { key: name });
   async function move() {
     const token = request.begin();
     setBusy(true);
@@ -98,9 +86,7 @@ export function DeadLetters({
         </Button>
         <ResourceView resource={permission} subject={t('functions.permission')}>
           {(allowed) =>
-            !arn ? (
-              <span>{t('functions.scope')}</span>
-            ) : !allowed ? (
+            !allowed ? (
               <span>{t('functions.denied', { action: redriveAction })}</span>
             ) : null
           }
