@@ -41,13 +41,13 @@ impl Gateway {
             return Ok(wire::empty(202));
         }
         let size = live.size;
-        if method == http::Method::GET {
+        let range = wire::range(headers.get("range"), size).map_err(|mut error| {
+            error.range = Some(format!("bytes */{}", size));
+            error
+        })?;
+        if method == http::Method::GET && size != 0 {
             let mut opened = self.open_selected(move |state| live.open(state)).await?;
             opened.total = size;
-            let range = wire::range(headers.get("range"), size).map_err(|mut error| {
-                error.range = Some(format!("bytes */{}", size));
-                error
-            })?;
             return self.owned_object_reply(
                 opened,
                 "application/octet-stream".into(),
@@ -55,10 +55,6 @@ impl Gateway {
                 range,
             );
         }
-        let range = wire::range(headers.get("range"), size).map_err(|mut error| {
-            error.range = Some(format!("bytes */{}", size));
-            error
-        })?;
         Ok(head_object_reply(
             size,
             "application/octet-stream",

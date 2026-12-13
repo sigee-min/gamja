@@ -123,7 +123,10 @@ impl View {
                 let matching = || {
                     slots.iter().enumerate().filter_map(|(slot, row)| {
                         row.as_ref()
-                            .filter(|row| only_dataset.is_none_or(|ds| row.object.dataset_id == ds))
+                            .filter(|row| {
+                                row.object.dataset_id != DatasetId::SYSTEM
+                                    && only_dataset.is_none_or(|ds| row.object.dataset_id == ds)
+                            })
                             .map(|row| (lane_of(slot), row))
                     })
                 };
@@ -267,7 +270,10 @@ impl View {
         if let Some(row) = selected {
             return Ok(row.object.clone());
         }
-        let (object, metadata, _) = pool.metadata.describe_at(snapshot, dataset, key)?;
+        let (object, metadata, _) = pool
+            .object_storage(dataset)
+            .metadata
+            .describe_at(snapshot, dataset, key)?;
         ObjectInfo::from_blob(object, metadata)
     }
 
@@ -293,7 +299,10 @@ impl View {
         let mut memory = pool
             .store
             .reserve_memory(MAX_META_BYTES + 4 * MAX_OBJECT_KEY_BYTES)?;
-        let (object, metadata, snapshot) = pool.metadata.describe_at(snapshot, dataset, key)?;
+        let (object, metadata, snapshot) = pool
+            .object_storage(dataset)
+            .metadata
+            .describe_at(snapshot, dataset, key)?;
         let object = ObjectInfo::from_blob(object, metadata)?;
         let retained = object.key.capacity()
             + object.application_metadata.capacity()
@@ -416,6 +425,7 @@ impl View {
             });
         }
         let cow_page = pool
+            .object_storage(dataset)
             .metadata
             .list_objects_at(&snapshot, dataset, prefix, after, limit)?;
         if candidates.is_empty() {
@@ -487,7 +497,10 @@ impl View {
             read_installed(&pool.blob, &row, 0..row.object.size, output)?;
             return Ok(row.object.clone());
         }
-        let (object, metadata, snapshot) = pool.metadata.describe_at(snapshot, dataset, key)?;
+        let (object, metadata, snapshot) = pool
+            .object_storage(dataset)
+            .metadata
+            .describe_at(snapshot, dataset, key)?;
         pool.blob.read_range_at(
             &snapshot,
             &object.receipt,

@@ -13,7 +13,7 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
     )?;
     let clone = state
         .objects
-        .cloning()
+        .durable_cloning()
         .filter(|cap| source.size <= cap.max_bytes() && !source.binding.stage.segmented());
     if clone.is_some() {
         stage.segment_bytes = source.size.max(1);
@@ -30,7 +30,20 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
         stage.bind(&object)?
     } else {
         let object = stage.copy(state, |writer| {
-            source.open(state)?.body.copy(0, source.size, writer)?;
+            // A range service may hold its read lock until copy returns.
+            // Never flush a destination PUT from inside that callback.
+            let mut offset = 0;
+            let mut bytes = Vec::new();
+            while offset < source.size {
+                let count = (source.size - offset).min(stage.segment_bytes);
+                bytes.clear();
+                source.open(state)?.body.copy(offset, count, &mut bytes)?;
+                if bytes.len() as u64 != count {
+                    return Err(Error::unknown());
+                }
+                writer.write_all(&bytes)?;
+                offset += count;
+            }
             Ok(())
         })?;
         stage.bind(&object)?

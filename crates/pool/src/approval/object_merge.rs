@@ -33,6 +33,10 @@ use volume::{
     },
 };
 
+const DELETE: &[u8; PREFIX] = binary::Magic::PoolObjectDelete
+    .as_bytes()
+    .first_chunk()
+    .unwrap();
 const HEADER: usize = Decision::HEADER_BYTES;
 const PREFIX: usize = MERGE_PROGRESS_MAGIC.len();
 
@@ -43,7 +47,7 @@ pub(super) struct Stage {
 }
 
 pub(super) fn matches(decision: &Decision<'_>) -> bool {
-    decision.mutation.starts_with(MERGE_PROGRESS_MAGIC)
+    decision.mutation.starts_with(MERGE_PROGRESS_MAGIC) || decision.mutation.starts_with(DELETE)
 }
 
 /// Size both typed frames before fencing the source, including its exact raw cursor.
@@ -76,6 +80,37 @@ impl Runtime {
                     "approved merge checkpoint failed, reopen required: {e}"
                 ))
             })
+    }
+
+    // Caller holds the exact object barrier through checkpoint. Replicate the
+    // approved key using the same canonical dataset/key cursor as merge deletes.
+    pub(super) fn approve_delete(
+        &self,
+        dataset: model::DatasetId,
+        key: &str,
+        condition: model::ObjectCondition,
+    ) -> Result<()> {
+        self.settle_merges()?;
+        let current = match self.head_object(dataset, key) {
+            Ok(info) => Some(info),
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        crate::storage::check_condition(condition, current.as_ref())?;
+        if current.is_none() {
+            return Ok(());
+        }
+        let store = &self.bound.pool.store;
+        let payload = Bytes::from(branch_obj_key(dataset, key)?);
+        let mut encoded = [0; HEADER + PREFIX + 16];
+        encoded[HEADER..HEADER + PREFIX].copy_from_slice(DELETE);
+        encoded[HEADER + PREFIX..].copy_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
+        let stage = Stage {
+            encoded,
+            _memory: store.reserve_memory(payload.len() + 1024)?,
+            payload,
+        };
+        self.submit_namespace_change(dataset, stage)
     }
 
     pub(super) fn merge_object(&self, req: ObjectMerge<'_>) -> Result<()> {
@@ -171,6 +206,12 @@ impl Runtime {
             payload: Bytes::from(body),
             _memory: memory,
         };
+        let result = self.submit_namespace_change(dataset, stage);
+        drop(barrier);
+        result
+    }
+
+    fn submit_namespace_change(&self, dataset: model::DatasetId, stage: Stage) -> Result<()> {
         let footprint = Footprint::Single([Access {
             resource: Resource::Merge(dataset),
             start: 0,
@@ -180,16 +221,19 @@ impl Runtime {
         self.admit(footprint, None, 0)?
             .submit(Action::Merge(Box::new(stage)), 0)?
             .blocking_wait()?;
-        let result = self.settle_merges();
-        drop(barrier);
-        result
+        self.settle_merges()
     }
+}
+
+enum Change {
+    Merge(MergeProgress),
+    Delete(model::DatasetId, String),
 }
 
 struct Installed {
     incarnation: [u8; 16],
     sequence: u64,
-    progress: MergeProgress,
+    change: Change,
     put: Option<(ObjectInfo, EncodedBlob, OperationId)>,
     _memory: MemoryLease,
 }
@@ -249,6 +293,34 @@ impl View {
     ) -> Result<()> {
         self.slots.check_payload(&payload)?;
         let store = self.blob.store();
+        if record.payload_bytes() > store.limits().max_transfer_bytes as u64 {
+            return Err(Error::corruption("oversized object merge"));
+        }
+        let size = record.payload_bytes() as usize;
+        let mut memory = store.reserve_memory(size + 1024)?;
+        let mut bytes = vec![0; size];
+        payload.read(&mut bytes)?;
+        if let Some(tag) = decision.mutation.strip_prefix(DELETE) {
+            let (dataset, key) =
+                parse_dataset_obj_key(&bytes).ok_or_else(|| Error::corruption("bad delete key"))?;
+            if dataset != model::DatasetId::SYSTEM
+                || tag != &blake3::hash(&bytes).as_bytes()[..16]
+                || branch_obj_key(dataset, key)? != bytes
+            {
+                return Err(Error::corruption("invalid approved namespace deletion"));
+            }
+            return self.slots.insert(
+                &payload,
+                record,
+                Arc::new(Installed {
+                    incarnation: payload.incarnation(),
+                    sequence: record.sequence(),
+                    change: Change::Delete(dataset, key.to_owned()),
+                    put: None,
+                    _memory: memory,
+                }),
+            );
+        }
         let header = decision
             .mutation
             .strip_prefix(MERGE_PROGRESS_MAGIC)
@@ -257,13 +329,6 @@ impl View {
         let cursor_len = binary::read_u32_be(&header[..4])? as usize;
         let entry_len = binary::read_u32_be(&header[4..8])? as usize;
         let generation = binary::read_u64_be(&header[8..])?;
-        if record.payload_bytes() > store.limits().max_transfer_bytes as u64 {
-            return Err(Error::corruption("oversized object merge"));
-        }
-        let size = record.payload_bytes() as usize;
-        let mut memory = store.reserve_memory(size + 1024)?;
-        let mut bytes = vec![0; size];
-        payload.read(&mut bytes)?;
         let (cursor, rest) = bytes
             .split_at_checked(cursor_len)
             .ok_or_else(|| Error::corruption("short merge cursor"))?;
@@ -316,7 +381,7 @@ impl View {
             Arc::new(Installed {
                 incarnation: payload.incarnation(),
                 sequence: record.sequence(),
-                progress,
+                change: Change::Merge(progress),
                 put,
                 _memory: memory,
             }),
@@ -348,7 +413,17 @@ impl View {
                 },
             )?
             .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
-        let progress = &row.progress;
+        let progress = match &row.change {
+            Change::Delete(dataset, key) => {
+                return Ok((
+                    pool.object_storage(*dataset)
+                        .metadata
+                        .stage_native_delete(tx, *dataset, key)?,
+                    true,
+                ));
+            }
+            Change::Merge(progress) => progress,
+        };
         let (dataset, key) = target(progress)?;
         if super::dataset::drop_retired(&mut tx, dataset)? {
             return Ok((tx, true));

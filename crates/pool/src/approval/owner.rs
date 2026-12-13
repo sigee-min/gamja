@@ -104,6 +104,9 @@ impl Owner {
     }
 
     pub fn protocol_objects(&self, scope: &str) -> Result<Arc<dyn ObjectService>> {
+        if scope == "registry" {
+            return self.0.scoped_objects(scope);
+        }
         self.pool().protocol_objects(scope)
     }
 

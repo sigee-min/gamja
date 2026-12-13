@@ -142,7 +142,7 @@ pub(crate) fn begin(state: &State, upload: &Upload, rev: ChunkId, digest: &str) 
     let mut stage = Stage::new(&repo, digest, upload.bytes, upload.expires)?;
     if state
         .objects
-        .cloning()
+        .durable_cloning()
         .is_some_and(|cap| cap.max_bytes() >= upload.bytes)
     {
         stage.segment_bytes = upload.bytes.max(1);
@@ -417,6 +417,14 @@ fn reclaim(state: &State, entry: &str) -> Result<()> {
         }
     };
     segments::retire(state, stage_for_cleanup)?;
+    // A previous worker may have lost the acknowledgement after deletion.
+    // Some services report a failed Version condition for a missing key.
+    match state.objects.head_object(state.config.dataset, &key) {
+        Err(model::Error::NotFound) => return uploads::delete_intent(state, entry, rev),
+        Err(error) => return Err(error.into()),
+        Ok(current) if current.version != version => return Err(Error::unknown()),
+        Ok(_) => {}
+    }
     match state.objects.delete_object(
         state.config.dataset,
         &key,

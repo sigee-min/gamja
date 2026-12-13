@@ -192,6 +192,11 @@ pub trait ObjectService: Send + Sync {
     fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn frames::VerifiedFrameSource> {
         None
     }
+    /// A reference copy whose visibility survives owner failover. Wrappers
+    /// must opt in explicitly and preserve their dataset and key guards.
+    fn durable_cloning(&self) -> Option<&dyn ObjectCloning> {
+        None
+    }
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
         None
     }

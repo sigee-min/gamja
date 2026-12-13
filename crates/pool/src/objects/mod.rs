@@ -158,6 +158,10 @@ fn verify_receipt(encoded: &crate::blob::EncodedBlob, receipt: &PreparedReceipt)
 }
 
 impl ObjectService for SmallObjects {
+    fn durable_cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
+        self.cloning()
+    }
+
     fn open_read(
         &self,
         dataset: DatasetId,

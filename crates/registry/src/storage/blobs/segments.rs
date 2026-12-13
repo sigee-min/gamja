@@ -31,7 +31,7 @@ impl Stage {
         if !self.segmented()
             && let Some(cap) = state
                 .objects
-                .cloning()
+                .durable_cloning()
                 .filter(|c| c.max_bytes() >= self.size)
         {
             let target = self.key();
@@ -81,13 +81,16 @@ impl Stage {
         state: &State,
         produce: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<ObjectInfo> {
+        if self.segment_bytes > contracts::MAX_BUFFERED_PUT_BYTES as u64 {
+            return Err(Error::busy());
+        }
         let cap = self.segment_bytes as usize;
         let _memory = if self.segmented() {
             state
                 .config
                 .memory_reserve
                 .as_ref()
-                .map(|reserve| reserve(cap))
+                .map(|reserve| reserve(cap * 2))
                 .transpose()?
         } else {
             None

@@ -194,6 +194,8 @@ define_magics! {
     PoolWormObject => b"WMO1",
     /// Pool object journal Tier 1 approval mutation tag (`crates/pool/src/objects/journal/mod.rs`).
     PoolObjectJournal => b"OBJ2",
+    /// Replicated namespace deletion under the approval owner's key barrier.
+    PoolObjectDelete => b"GJOD01",
     /// Pool block Tier 1 approval mutation tag (`crates/pool/src/block/approval/record.rs`).
     PoolBlockApproval => b"BLK1",
     /// Pool block Tier 1 approval sector reference header (`crates/pool/src/block/approval/record.rs`).

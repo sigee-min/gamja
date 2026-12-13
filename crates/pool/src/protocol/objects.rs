@@ -17,6 +17,10 @@ fn user(dataset: DatasetId) -> Result<()> {
     }
 }
 impl ObjectService for UserObjects {
+    fn durable_cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
+        self.0.durable_cloning().and_then(|_| self.cloning())
+    }
+
     fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
         user(request.dataset)?;
         self.0.merge_object(request)
@@ -141,6 +145,10 @@ impl ScopedObjects {
     }
 }
 impl ObjectService for ScopedObjects {
+    fn durable_cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
+        self.inner.durable_cloning().and_then(|_| self.cloning())
+    }
+
     contracts::delegate_object_service!(self => self.inner;
         cloning_as_self,
         publication_as_self,

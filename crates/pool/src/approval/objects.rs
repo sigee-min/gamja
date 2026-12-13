@@ -16,6 +16,15 @@ use std::{
 };
 
 impl Runtime {
+    pub(super) fn scoped_objects(self: &Arc<Self>, scope: &str) -> Result<Arc<dyn ObjectService>> {
+        Ok(Arc::new(crate::protocol::ScopedObjects::new(
+            Arc::new(SharedObjects {
+                runtime: self.clone(),
+            }),
+            scope,
+        )?))
+    }
+
     /// Ordinary user PUTs up to 1 MiB route through the shared approval journal.
     pub fn user_objects(self: &Arc<Self>) -> Arc<dyn ObjectService> {
         let service: Arc<dyn ObjectService> = Arc::new(SharedObjects {
@@ -37,6 +46,16 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<()> {
+        // Old gateways can have passed their catalog check before cutover.
+        // Fence their raw layer PUT at the scoped owner as well.
+        if dataset == DatasetId::SYSTEM
+            && key
+                .strip_prefix("registry/r/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(_, suffix)| suffix.starts_with("blobs/"))
+        {
+            return Err(Error::conflict("public registry layer writes are fenced"));
+        }
         contracts::object_meta::validate_application_metadata(metadata)?;
         crate::objects::journal::validate_key(key)?;
         if condition == ObjectCondition::Any {
@@ -132,28 +151,32 @@ impl SharedObjects {
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        self.runtime.bound.pool.objects.put_object_committing(
-            crate::storage::ObjectCommitParams {
-                dataset,
-                key,
-                condition,
-                metadata,
-                current: current.as_ref(),
-            },
-            input,
-            |namespace, request, receipt| {
-                let footprint = self.runtime.object_footprint(dataset, key)?;
-                let _barrier = self.runtime.enter_barrier(footprint)?;
-                self.runtime.settle_pending(|| {
-                    self.runtime
-                        .bound
-                        .shared
-                        .objects
-                        .has_pending_key(dataset, key)
-                })?;
-                namespace.commit_object(request, receipt, condition, metadata)
-            },
-        )
+        self.runtime
+            .bound
+            .pool
+            .object_storage(dataset)
+            .put_object_committing(
+                crate::storage::ObjectCommitParams {
+                    dataset,
+                    key,
+                    condition,
+                    metadata,
+                    current: current.as_ref(),
+                },
+                input,
+                |namespace, request, receipt| {
+                    let footprint = self.runtime.scoped_footprint(dataset, key)?;
+                    let _barrier = self.runtime.enter_barrier(footprint)?;
+                    self.runtime.settle_pending(|| {
+                        self.runtime
+                            .bound
+                            .shared
+                            .objects
+                            .has_pending_key(dataset, key)
+                    })?;
+                    namespace.commit_object(request, receipt, condition, metadata)
+                },
+            )
     }
 }
 
@@ -194,11 +217,6 @@ impl ObjectService for SharedObjects {
     }
 
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        // Native metadata clones bypass the approval journal. Never advertise
-        // a local-only reference as a durable copy on replicated owners.
-        if self.runtime.quorum().is_some() || self.runtime.is_follower() {
-            return None;
-        }
         Some(self)
     }
 
@@ -334,7 +352,7 @@ impl ObjectService for SharedObjects {
         condition: ObjectCondition,
     ) -> Result<()> {
         self.runtime.require_writable()?;
-        let footprint = self.runtime.object_footprint(dataset, key)?;
+        let footprint = self.runtime.scoped_footprint(dataset, key)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
         self.runtime.settle_pending(|| {
             self.runtime
@@ -343,6 +361,9 @@ impl ObjectService for SharedObjects {
                 .objects
                 .has_pending_key(dataset, key)
         })?;
+        if dataset == DatasetId::SYSTEM {
+            return self.runtime.approve_delete(dataset, key, condition);
+        }
         self.runtime
             .bound
             .pool
