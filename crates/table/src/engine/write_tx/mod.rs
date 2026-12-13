@@ -177,7 +177,7 @@ impl TableWriteTx {
             return slices.iter().map(|raw| sizing_extent(raw.len())).collect();
         }
         if let Some(write) = self.manifest.as_mut() {
-            return slices.iter().map(|raw| write.put(raw)).collect();
+            return write.put_batch(slices);
         }
         let batch: Vec<(&[u8], model::cdc::Sketch)> = slices
             .iter()

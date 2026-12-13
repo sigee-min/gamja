@@ -36,7 +36,11 @@ pub(super) fn activate_directory(
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     if let Some(stamp) = snap.get(&stamp_key)? {
         if stamp.as_ref() == DIRECTORY_FORMAT_STAMP {
-            return Ok(());
+            // The format stamp predates incremental updates. A lost publication
+            // reply can leave a retirement even when the retry is a no-op.
+            drop(snap);
+            let durability = registry.durability_for(store)?;
+            return drain_directory_release(key, store, durability.as_ref(), slab);
         }
         if stamp.as_ref() != DIRECTORY_ONLY_STAMP {
             return Err(Error::corruption("unsupported RDB vector directory format stamp").into());

@@ -194,6 +194,74 @@ impl Publication {
         self.put(journal, raw)
     }
 
+    /// Coalesce fresh ordinal reservations and acquisitions. If a previous
+    /// attempt reached the ledger, resolve each receipt through the ordinary
+    /// retry path, including changed content and partially staged suffixes.
+    pub fn put_batch_for_owner(
+        &mut self,
+        journal: &Journal<'_>,
+        chunks: &[&[u8]],
+    ) -> Result<Vec<ExtentPtr>> {
+        const WINDOW: usize = 16;
+        let mut result = Vec::with_capacity(chunks.len());
+        for window in chunks.chunks(WINDOW) {
+            if window.len() == 1
+                || journal
+                    .load(&key(self.reference(self.acquired.len(), &[])?))?
+                    .is_some()
+            {
+                for raw in window {
+                    result.push(self.put_for_owner(journal, raw)?);
+                }
+                continue;
+            }
+            let rows = window
+                .iter()
+                .enumerate()
+                .map(|(i, raw)| {
+                    let id = self.reference(self.acquired.len() + i, raw)?;
+                    Ok((id, key(id), Receipt(id, State::Prepared).encode()?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let guard = Op::AssertEq(&self.index, &self.operation);
+            let mut ops = if self.is_empty() {
+                vec![
+                    Op::AssertAbsent(&self.index),
+                    Op::Put(&self.index, &self.operation),
+                ]
+            } else {
+                vec![guard]
+            };
+            for (_, k, prepared) in &rows {
+                ops.extend([Op::AssertAbsent(k), Op::Put(k, prepared)]);
+            }
+            journal.submit(self.epoch, &ops, false)?;
+            let ptrs = journal.slab.stage_references(window, &mut |ptrs| {
+                if ptrs.len() != rows.len() {
+                    return Err(Error::corruption("invalid acquisition batch size"));
+                }
+                let acquired = rows
+                    .iter()
+                    .zip(ptrs)
+                    .map(|((id, _, _), ptr)| Receipt(*id, State::Acquired(*ptr)).encode())
+                    .collect::<Result<Vec<_>>>()?;
+                let mut ops = vec![guard];
+                for ((_, k, prepared), after) in rows.iter().zip(&acquired) {
+                    ops.extend([Op::AssertEq(k, prepared), Op::Put(k, after)]);
+                }
+                journal.submit(self.epoch, &ops, false)?;
+                for ((id, _, _), ptr) in rows.iter().zip(ptrs) {
+                    journal.slab.apply_acquisition(id.token(), *ptr)?;
+                }
+                Ok(ptrs.to_vec())
+            })?;
+            self.acquired
+                .extend(rows.iter().map(|row| row.0).zip(ptrs.iter().copied()));
+            result.extend(ptrs);
+        }
+        Ok(result)
+    }
+
     pub fn put(&mut self, journal: &Journal<'_>, raw: &[u8]) -> Result<ExtentPtr> {
         let id = self.reference(self.acquired.len(), raw)?;
         let k = key(id);

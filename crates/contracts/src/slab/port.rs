@@ -46,11 +46,11 @@ pub struct CompactReport {
 pub trait SlabPort: Send + Sync {
     /// Return only after the journal callback has decided the staged pointer.
     /// The callback must approve the pin before the data can be reclaimed.
-    fn stage_reference(
+    fn stage_references(
         &self,
-        _raw: &[u8],
-        _approve: &mut dyn FnMut(ExtentPtr) -> Result<ExtentPtr>,
-    ) -> Result<ExtentPtr> {
+        _raw: &[&[u8]],
+        _approve: &mut dyn FnMut(&[ExtentPtr]) -> Result<Vec<ExtentPtr>>,
+    ) -> Result<Vec<ExtentPtr>> {
         Err(Error::FeatureNotActive)
     }
 
@@ -80,7 +80,15 @@ pub trait SlabPort: Send + Sync {
             }
             return approve(ptr);
         }
-        self.stage_reference(raw, approve)
+        let mut winners = self.stage_references(&[raw], &mut |ptrs| {
+            let [ptr] = ptrs else {
+                return Err(Error::corruption("invalid staged reference count"));
+            };
+            Ok(vec![approve(*ptr)?])
+        })?;
+        winners
+            .pop()
+            .ok_or_else(|| Error::corruption("missing staged reference"))
     }
 
     /// Store one raw chunk through `CAS -> Entropy/Delta/Zstd -> StripePacker -> EC`.
@@ -171,8 +179,8 @@ macro_rules! delegate_slab_port {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl<T: SlabPort + ?Sized> SlabPort for $ty {
-                fn stage_reference(&self, raw:&[u8], approve:&mut dyn FnMut(ExtentPtr)->Result<ExtentPtr>)->Result<ExtentPtr>{
-                    (**self).stage_reference(raw,approve)
+                fn stage_references(&self, raw:&[&[u8]], approve:&mut dyn FnMut(&[ExtentPtr])->Result<Vec<ExtentPtr>>)->Result<Vec<ExtentPtr>>{
+                    (**self).stage_references(raw,approve)
                 }
                 fn apply_acquisition(&self, token:[u8;32], ptr:ExtentPtr)->Result<()> {
                     (**self).apply_acquisition(token,ptr)

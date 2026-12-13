@@ -76,8 +76,8 @@ impl ManifestWrite {
         }
     }
 
-    pub(in crate::engine) fn put(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
-        self.publication.put_for_owner(
+    pub(in crate::engine) fn put_batch(&mut self, raw: &[&[u8]]) -> Result<Vec<ExtentPtr>> {
+        self.publication.put_batch_for_owner(
             &Journal {
                 store: self.store.as_ref(),
                 slab: self.slab.as_ref(),
@@ -87,6 +87,12 @@ impl ManifestWrite {
             raw,
         )
     }
+    pub(in crate::engine) fn put(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
+        self.put_batch(&[raw])?
+            .pop()
+            .ok_or_else(|| Error::corruption("empty manifest batch"))
+    }
+
     pub(in crate::engine) fn abandon(&self) -> Result<()> {
         self.publication.abandon(&self.journal())
     }

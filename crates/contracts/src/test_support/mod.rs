@@ -40,17 +40,22 @@ pub struct TestPins {
 #[macro_export]
 macro_rules! test_slab_acquisitions {
     () => {
-        fn stage_reference(
+        fn stage_references(
             &self,
-            raw: &[u8],
-            approve: &mut dyn FnMut(ExtentPtr) -> Result<ExtentPtr>,
-        ) -> Result<ExtentPtr> {
-            let ptr = self.put(raw)?;
-            let winner = approve(ptr)?;
-            if winner != ptr {
-                self.release(&ptr)?;
+            raw: &[&[u8]],
+            approve: &mut dyn FnMut(&[ExtentPtr]) -> Result<Vec<ExtentPtr>>,
+        ) -> Result<Vec<ExtentPtr>> {
+            let ptrs = raw
+                .iter()
+                .map(|chunk| self.put(chunk))
+                .collect::<Result<Vec<_>>>()?;
+            let winners = approve(&ptrs)?;
+            for (ptr, winner) in ptrs.iter().zip(&winners) {
+                if winner != ptr {
+                    self.release(ptr)?;
+                }
             }
-            Ok(winner)
+            Ok(winners)
         }
         fn apply_acquisition(&self, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
             if *self.pins.acquired.lock().entry(token).or_insert(ptr) != ptr {

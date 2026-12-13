@@ -306,22 +306,33 @@ impl TableEngine {
         let mut replaced_ptrs = Vec::new();
 
         const TARGET_COLD_RAW_CHUNK_BYTES: usize = 16 * 1024;
+        let mut payloads = Vec::with_capacity(to_seal.len());
         for &lid in &to_seal {
             let list = store_io::load_posting_list(&snap, slab, table_id, vidx_id, lid)?;
-            let mut raw_ptrs = Vec::new();
-            let mut raw_chunk_vecs = 1u32;
-            if !list.raw_vecs.is_empty() && !list.record_ids.is_empty() {
-                let raw_stride = list.raw_vecs.len() / list.record_ids.len();
-                raw_chunk_vecs = (TARGET_COLD_RAW_CHUNK_BYTES / raw_stride.max(1)).max(1) as u32;
-                let chunk_bytes = (raw_chunk_vecs as usize) * raw_stride;
-                for slice in list.raw_vecs.chunks(chunk_bytes) {
-                    sealed_bytes = sealed_bytes.saturating_add(slice.len() as u64);
-                    raw_ptrs.push(write.put(slice)?);
-                }
-            }
-            let encoded_codes = list.encode_chunked(raw_chunk_vecs)?;
-            sealed_bytes = sealed_bytes.saturating_add(encoded_codes.len() as u64);
-            let posting_ptr = write.put(&encoded_codes)?;
+            let stride = list.raw_vecs.len() / list.record_ids.len().max(1);
+            let raw_chunk_vecs = (TARGET_COLD_RAW_CHUNK_BYTES / stride.max(1)).max(1) as u32;
+            let codes = list.encode_chunked(raw_chunk_vecs)?;
+            sealed_bytes = sealed_bytes.saturating_add((list.raw_vecs.len() + codes.len()) as u64);
+            payloads.push((
+                lid,
+                raw_chunk_vecs,
+                stride.max(1) * raw_chunk_vecs as usize,
+                list.raw_vecs,
+                codes,
+            ));
+        }
+        let chunks = payloads
+            .iter()
+            .flat_map(|(_, _, width, raw, codes)| {
+                raw.chunks(*width).chain(std::iter::once(codes.as_slice()))
+            })
+            .collect::<Vec<_>>();
+        let mut ptrs = write.put_batch(&chunks)?.into_iter();
+        for (lid, raw_chunk_vecs, width, raw, _) in payloads {
+            let raw_ptrs = ptrs.by_ref().take(raw.len().div_ceil(width)).collect();
+            let posting_ptr = ptrs
+                .next()
+                .ok_or_else(|| Error::corruption("missing cold posting"))?;
             if let Some(prev) = lists.insert(
                 lid,
                 ColdListExtent {

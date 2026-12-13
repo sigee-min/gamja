@@ -12,7 +12,7 @@ use super::{
 use crate::keys;
 use contracts::{
     slab::release_intent::{
-        build_release_intent_entry_with_op_id, decode_release_intent_items,
+        MANIFEST_RELEASE_TAG, build_release_intent_entry_with_op_id, decode_release_intent_items,
         new_release_intent_op_id,
     },
     table::{TableId, decode_table_schema},
@@ -122,7 +122,13 @@ impl TableEngine {
                 tx.manifest = Some(self.manifest_write(table_id, key)?);
                 let stored = encode_raw_or_slab_owned_tx(tx, converted, None)?;
                 tx.put_value_owned(key, stored)?;
-                stage_retirement(tx, &release_prefix, key, &decode_slab_row_ptrs(&raw)?)?;
+                retire_migration(
+                    tx,
+                    table_id,
+                    &release_prefix,
+                    key,
+                    decode_slab_row_ptrs(&raw)?,
+                )?;
                 super::store_io::update_vector_total(tx, table_id, index_id, old_bytes, new_bytes)?;
             }
             Ok(())
@@ -194,7 +200,7 @@ impl TableEngine {
                             .ok_or_else(|| Error::corruption("cold epoch overflow"))?;
                         let stored = encode_raw_or_slab_owned_tx(tx, manifest.encode()?, None)?;
                         tx.put_value_owned(&cold_key, stored)?;
-                        stage_retirement(tx, prefix, &cold_key, &retired)?;
+                        retire_migration(tx, table_id, prefix, &cold_key, retired)?;
                         super::store_io::update_vector_total(
                             tx,
                             table_id,
@@ -224,7 +230,13 @@ impl TableEngine {
                         tx.manifest = Some(self.manifest_write(table_id, &list_key)?);
                         let stored = encode_raw_or_slab_owned_tx(tx, frame, None)?;
                         tx.put_value_owned(&list_key, stored)?;
-                        stage_retirement(tx, prefix, &list_key, &decode_slab_row_ptrs(&old)?)?;
+                        retire_migration(
+                            tx,
+                            table_id,
+                            prefix,
+                            &list_key,
+                            decode_slab_row_ptrs(&old)?,
+                        )?;
                     }
                 }
                 Ok(())
@@ -273,6 +285,25 @@ fn valid_stamp(bytes: &[u8]) -> Result<bool> {
         ));
     }
     Ok(true)
+}
+
+// A partially migrated index mixes unbound pre-upgrade extents with
+// token-bound chunks from earlier postings in the same manifest.
+fn retire_migration(
+    tx: &mut TableWriteTx,
+    table: TableId,
+    prefix: &[u8],
+    key: &[u8],
+    ptrs: Vec<contracts::slab::ExtentPtr>,
+) -> Result<()> {
+    let bound_prefix = keys::meta_key(table, MANIFEST_RELEASE_TAG)?;
+    let mut unbound = Vec::new();
+    for ptr in ptrs {
+        if !tx.retire_pin(table, key, ptr, &bound_prefix)? {
+            unbound.push(ptr);
+        }
+    }
+    stage_retirement(tx, prefix, key, &unbound)
 }
 
 pub(super) fn stage_retirement(

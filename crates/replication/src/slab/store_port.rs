@@ -18,11 +18,11 @@ use model::{
 use std::io::Read;
 
 impl SlabPort for SlabFabric {
-    fn stage_reference(
+    fn stage_references(
         &self,
-        raw: &[u8],
-        approve: &mut dyn FnMut(ExtentPtr) -> Result<ExtentPtr>,
-    ) -> Result<ExtentPtr> {
+        raw: &[&[u8]],
+        approve: &mut dyn FnMut(&[ExtentPtr]) -> Result<Vec<ExtentPtr>>,
+    ) -> Result<Vec<ExtentPtr>> {
         self.stage_acquisition(raw, approve)
     }
     fn apply_acquisition(&self, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
