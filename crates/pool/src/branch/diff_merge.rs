@@ -328,10 +328,7 @@ pub(super) fn merge_branch_with_page_size(
             // Table writers recheck main and checkpoint even their skips atomically.
             let scan_conflict = service != MemberService::Table && change.main_changed;
             let outcome = if scan_conflict && req.strategy == MergeStrategy::PreferMain {
-                ApplyOutcome::Advanced(ApplyReport {
-                    applied: 0,
-                    skipped: 1,
-                })
+                ApplyOutcome::Advanced(ApplyReport::Skipped)
             } else if scan_conflict && req.strategy == MergeStrategy::FailOnConflict {
                 if has_no_committed_effects(&progress) {
                     unfence_zero_effect_merge(
@@ -351,7 +348,7 @@ pub(super) fn merge_branch_with_page_size(
                         format!("no BranchMergeApplier registered for service '{service}'").into(),
                     )
                 })?;
-                applier.apply(std::slice::from_ref(&change.typed), &ctx)?
+                applier.apply(&change.typed, &ctx)?
             };
             let result = match outcome {
                 ApplyOutcome::Advanced(result) => result,
@@ -384,7 +381,7 @@ pub(super) fn merge_branch_with_page_size(
                 }
             };
             progress.advance(&ctx, result)?;
-            if service == MemberService::Table || result.applied == 1 {
+            if service == MemberService::Table || result == ApplyReport::Applied {
                 // Completion verifies the final checkpoint under the catalog and overlay
                 // locks before publishing the merge. No subsequent effect needs this read.
                 if !page.has_more && changes.len() == 0 {

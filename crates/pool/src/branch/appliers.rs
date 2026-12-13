@@ -28,12 +28,7 @@ impl BranchMergeApplier for TableMergeApplier {
         MemberService::Table
     }
 
-    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome> {
-        let [change] = batch else {
-            return Err(Error::InvalidArgument(
-                "table merge requires one ordered mutation".into(),
-            ));
-        };
+    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome> {
         let TypedChangePayload::TableItem {
             table_id,
             key,
@@ -69,12 +64,7 @@ impl BranchMergeApplier for S3MergeApplier {
         MemberService::S3
     }
 
-    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome> {
-        let [change] = batch else {
-            return Err(Error::InvalidArgument(
-                "S3 merge requires one ordered mutation".into(),
-            ));
-        };
+    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome> {
         let TypedChangePayload::S3Object {
             dataset_id,
             key,
@@ -113,10 +103,7 @@ impl BranchMergeApplier for S3MergeApplier {
                     return Err(err);
                 }
                 return Ok(match ctx.strategy {
-                    MergeStrategy::PreferMain => ApplyOutcome::Advanced(ApplyReport {
-                        applied: 0,
-                        skipped: 1,
-                    }),
+                    MergeStrategy::PreferMain => ApplyOutcome::Advanced(ApplyReport::Skipped),
                     _ => ApplyOutcome::Conflict {
                         main_etag: main.as_ref().map(object_info_etag),
                         main_version: main.map(|info| info.version),
@@ -125,10 +112,7 @@ impl BranchMergeApplier for S3MergeApplier {
             }
             Err(err) => return Err(err),
         }
-        Ok(ApplyOutcome::Advanced(ApplyReport {
-            applied: 1,
-            skipped: 0,
-        }))
+        Ok(ApplyOutcome::Advanced(ApplyReport::Applied))
     }
 }
 

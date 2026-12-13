@@ -272,15 +272,20 @@ impl MergeProgress {
                 .next_cursor
                 .as_ref()
                 .is_some_and(|prior| prior >= &ctx.cursor)
-            || report.applied.saturating_add(report.skipped) != 1
         {
             return Err(Error::Conflict(
                 "merge checkpoint does not admit service result".into(),
             ));
         }
         self.next_cursor = Some(ctx.cursor.clone());
-        self.applied = self.applied.saturating_add(report.applied);
-        self.skipped = self.skipped.saturating_add(report.skipped);
+        match report {
+            contracts::branch::ApplyReport::Applied => {
+                self.applied = self.applied.saturating_add(1)
+            }
+            contracts::branch::ApplyReport::Skipped => {
+                self.skipped = self.skipped.saturating_add(1)
+            }
+        }
         Ok(())
     }
 }
