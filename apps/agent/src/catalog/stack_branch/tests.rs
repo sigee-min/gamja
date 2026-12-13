@@ -1545,6 +1545,10 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     let current_row = reg.get(&ctx, "fenced-stack").unwrap().unwrap();
     let mut forged_old = current_row.clone();
     forged_old.stack.stack_id = old_stack_id;
+    assert!(matches!(
+        fx.stack.resume_deleting_row(forged_old.clone()),
+        Err(StackBranchError::StackBusy { .. })
+    ));
     assert!(
         matches!(
             reg.cas_update(&forged_old, current_row.row_etag),
@@ -1840,7 +1844,20 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     crashing.delete(&east, name).unwrap_err();
     let deleting = reg.get(&east, name).unwrap().unwrap();
     assert_eq!(deleting.stack.state, StackState::Deleting);
-    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    assert_eq!(deleting.lease_epoch, stale.lease_epoch + 1);
+    assert_eq!(deleting.row_etag, stale.row_etag + 1);
+    assert!(matches!(
+        fx.stack.resume_deleting_row(stale.clone()),
+        Err(StackBranchError::StackBusy { .. })
+    ));
+    fx.clock.advance(STACK_SAGA_LEASE_MS - 1);
+    assert_eq!(
+        fx.stack.delete(&east, name),
+        Err(StackBranchError::StackBusy {
+            state: StackState::Deleting
+        })
+    );
+    fx.clock.advance(1);
     let absent = StackBranchError::StackNotFound(name.into());
     assert_eq!(fx.stack.get(&west, name), Err(absent.clone()));
     assert_eq!(fx.stack.delete(&west, name), Err(absent.clone()));
@@ -1878,6 +1895,176 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
 }
 
+// Keep input preparation, result comparisons and diagnostics outside the
+// thread-local counter. Include transient allocations as well as retained ones.
+fn measured<T>(decode: impl FnOnce() -> T) -> (T, allocation_counter::AllocationInfo) {
+    let mut output = None;
+    let stats = allocation_counter::measure(|| output = Some(decode()));
+    (output.unwrap(), stats)
+}
+
+#[test]
+fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
+    use contracts::{
+        branch_rpc::decode_stack_branch_rpc_req, branch_stack::MAX_STACK_MEMBERS,
+        rpc_wire::encode_rpc_wire,
+    };
+    use model::binary::Magic;
+    use serde_json::value::RawValue;
+    use transport::http_json::parse_json_body;
+
+    let ctx = alice_ctx();
+    let decode = |label: &str, json: &str, expected: Option<&CreateStackReq>| {
+        let envelope = format!(
+            r#"{{"Create":{{"ctx":{},"req":{json}}}}}"#,
+            serde_json::to_string(&ctx).unwrap()
+        );
+        let raw: &RawValue = serde_json::from_str(&envelope).unwrap();
+        let frame = encode_rpc_wire(Magic::BranchStackRpcWire, &raw).unwrap();
+        let (http, h) = measured(|| parse_json_body::<CreateStackReq>(json.as_bytes()));
+        let (rpc, r) = measured(|| decode_stack_branch_rpc_req(&frame));
+        eprintln!("{label} ({} JSON bytes): HTTP {h:?}, RPC {r:?}", json.len());
+        if let Some(req) = expected {
+            assert_eq!(&http.unwrap(), req);
+            assert_eq!(
+                rpc.unwrap(),
+                StackBranchRpcReq::Create {
+                    ctx: ctx.clone(),
+                    req: req.clone()
+                }
+            );
+        } else {
+            assert!(http.unwrap_err().to_string().len() < 128);
+            assert!(rpc.unwrap_err().to_string().len() < 128);
+        }
+        [h, r]
+    };
+    let mut req = scoped_req("bounded");
+    req.members = (0..MAX_STACK_MEMBERS)
+        .map(|i| MemberSpec::new(MemberService::S3, format!("{i:03}{}", "a".repeat(252))))
+        .collect();
+    req.validate().unwrap();
+    let json = serde_json::to_string(&req).unwrap();
+    let escaped = json.replacen(&"a".repeat(252), &r"\u0061".repeat(252), 1);
+    let full = decode("64 x 255", &json, Some(&req));
+    decode("64 x 255 escaped", &escaped, Some(&req));
+    let too_many = json.replacen(']', ",null]", 1);
+    let mut excess = req.clone();
+    excess
+        .members
+        .push(MemberSpec::new(MemberService::Table, "last"));
+    assert!(
+        serde_json::from_str::<CreateStackReq>(&too_many)
+            .unwrap_err()
+            .to_string()
+            .contains("too many stack members")
+    );
+    let null = decode("65th null", &too_many, None);
+    let extra = decode(
+        "65th member",
+        &serde_json::to_string(&excess).unwrap(),
+        None,
+    );
+    for ((accepted, rejected), sentinel) in full.into_iter().zip(extra).zip(null) {
+        // Member 65 must cost the same as a null token, with only error
+        // handling overhead above the last accepted member (no Vec growth).
+        assert_eq!(rejected.bytes_total, sentinel.bytes_total);
+        assert!(rejected.bytes_total <= accepted.bytes_total + 1024);
+    }
+    let bad = |n: usize| json.replacen(&"a".repeat(252), &r"\u0061".repeat(n - 3), 1);
+    let plain = decode(
+        "256",
+        &json.replacen(&"a".repeat(252), &"x".repeat(253), 1),
+        None,
+    );
+    let escaped_limit = decode("256 escaped", &bad(256), None);
+    decode(
+        "257 UTF-8 bytes",
+        &json.replacen(&"a".repeat(252), &r"\u00e9".repeat(127), 1),
+        None,
+    );
+    for stats in plain.into_iter().chain(escaped_limit) {
+        assert!(stats.bytes_total < 2048, "{stats:?}");
+    }
+    // Above the encoded token bound even serde_json's unescape scratch
+    // space must stay independent of the input length.
+    for n in [4096, 65536, 524288] {
+        let stats = decode(&format!("{n} escaped"), &bad(n), None);
+        for (actual, baseline) in stats.into_iter().zip(plain) {
+            assert!(
+                actual.bytes_total <= baseline.bytes_total + 128,
+                "{actual:?}"
+            );
+        }
+    }
+    req.members[0].resource = "x".repeat(65536);
+    assert!(req.validate().unwrap_err().to_string().len() < 128);
+}
+
+#[test]
+fn dense_stack_pages_read_each_full_member_plan_once() {
+    use contracts::branch_stack::MAX_STACK_MEMBERS;
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let ctx = alice_ctx();
+    let reg = &fx.stack.registry;
+    fx.stack.create(&ctx, scoped_req("seed")).unwrap();
+    let mut row = reg.get(&ctx, "seed").unwrap().unwrap();
+    row.stack
+        .members
+        .resize(MAX_STACK_MEMBERS, row.stack.members[0].clone());
+    row.shard_cuts
+        .resize(MAX_STACK_MEMBERS, row.shard_cuts[0].clone());
+    // Measure the actual conversions on identical prepared rows, without
+    // table I/O, pagination or the logical read instrumentation. Whitespace
+    // expands both wire columns without changing the decoded reference.
+    use super::registry::{decode_listing, decode_row, encode_row};
+    use contracts::table::platform_specs::branch_stack_attrs as attrs;
+    let mut item = encode_row(&row, row.row_etag).unwrap();
+    let compare = |item: &Item| {
+        let (listed, listing) = measured(|| decode_listing(item).unwrap());
+        let (restored, recovery) = measured(|| decode_row(item).unwrap());
+        assert_eq!(listed, restored.stack);
+        assert_eq!(restored.shard_cuts, row.shard_cuts);
+        eprintln!("dense listing {listing:?}, recovery {recovery:?}");
+        assert!(listing.count_total < recovery.count_total);
+        assert!(
+            listing.bytes_total + std::mem::size_of_val(row.shard_cuts.as_slice()) as u64
+                <= recovery.bytes_total
+        );
+        [listing, recovery]
+    };
+    let dense = compare(&item);
+    for key in [attrs::MEMBERS_JSON, attrs::SHARD_CUTS_JSON] {
+        let Some(AttributeValue::S(json)) = item.get_mut(key) else {
+            panic!("missing {key}")
+        };
+        json.push_str(&" ".repeat(65536));
+    }
+    assert_eq!(compare(&item), dense);
+    for i in 0..200 {
+        row.stack.name = format!("dense-{i:03}");
+        reg.insert_creating(&row).unwrap();
+    }
+    let mut page = PageReq {
+        limit: Some(1),
+        cursor: None,
+    };
+    let mut row_bytes = None;
+    for i in 0..200 {
+        let name = format!("dense-{i:03}");
+        let recovered = reg.get(&ctx, &name).unwrap().unwrap();
+        assert_eq!(recovered.shard_cuts, row.shard_cuts);
+        let result = reg.list_scoped(&ctx, Some("dense-"), &page).unwrap();
+        assert_eq!(result.items, [recovered.stack]);
+        let reads = *reg.list_reads.lock();
+        assert_eq!(reads.rows, i + 1);
+        assert_eq!(reads.bytes, (i + 1) * *row_bytes.get_or_insert(reads.bytes));
+        assert_eq!(result.next_cursor.is_some(), i < 199);
+        page.cursor = result.next_cursor;
+    }
+}
+
 #[test]
 fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
     let fx = K4Fixture::open_new(1_700_000_100_000);
@@ -1908,7 +2095,10 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
             },
         )
     };
-    let first = list(&east, "snap-", None).unwrap();
+    let leading = list(&east, "snap-", None).unwrap();
+    assert!(leading.items.is_empty());
+    assert!(leading.next_cursor.is_some());
+    let first = list(&east, "snap-", leading.next_cursor).unwrap();
     assert_eq!(first.items.len(), 1);
     assert_eq!(first.items[0].name, "snap-b");
     let token = first.next_cursor.unwrap();
@@ -1918,10 +2108,15 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
             Err(StackBranchError::InvalidArgument(_))
         ));
     }
-    let last = list(&east, "snap-", Some(token)).unwrap();
+    let middle = list(&east, "snap-", Some(token)).unwrap();
+    assert!(middle.items.is_empty());
+    let last = list(&east, "snap-", middle.next_cursor).unwrap();
     assert_eq!(last.items.len(), 1);
     assert_eq!(last.items[0].name, "snap-d");
-    assert!(last.next_cursor.is_none());
+    assert!(last.next_cursor.is_some());
+    let trailing = list(&east, "snap-", last.next_cursor).unwrap();
+    assert!(trailing.items.is_empty());
+    assert!(trailing.next_cursor.is_none());
     let own = list(&other, "snap-", None).unwrap();
     assert_eq!(own.items.len(), 1);
     assert_eq!(own.items[0].account, other.account);
@@ -1957,6 +2152,30 @@ fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
         .unwrap()
         .item
         .unwrap();
+    for (field, value) in [
+        (attrs::SHARD_CUTS_JSON, AttributeValue::S("[{}]".into())),
+        (attrs::ROW_ETAG, AttributeValue::N("-1".into())),
+        (attrs::MEMBERS_JSON, AttributeValue::S("invalid".into())),
+    ] {
+        let mut item = original.clone();
+        item.insert(field.into(), value);
+        fx.table_router
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+        assert!(matches!(
+            fx.stack.list(&ctx, ListStackReq::default()),
+            Err(StackBranchError::Internal(_))
+        ));
+        assert!(matches!(
+            fx.stack.get(&ctx, name),
+            Err(StackBranchError::Internal(_))
+        ));
+    }
     for (field, value) in [
         (attrs::REGION, None),
         (attrs::REGION, Some(AttributeValue::N("1".into()))),
@@ -2023,8 +2242,9 @@ fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
     let mut cursor = None;
     let mut seen = Vec::new();
     let mut empty_pages = 0;
-    for _ in 0..16 {
-        let before = reg.list_queries.load(Ordering::Relaxed);
+    let total_rows = 2 * 105 + expected.len();
+    for _ in 0..total_rows {
+        let before = *reg.list_reads.lock();
         let page = fx
             .stack
             .list(
@@ -2038,7 +2258,10 @@ fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
                 },
             )
             .unwrap();
-        assert_eq!(reg.list_queries.load(Ordering::Relaxed) - before, 1);
+        let after = *reg.list_reads.lock();
+        assert_eq!(after.queries - before.queries, 1);
+        assert_eq!(after.rows - before.rows, 1);
+        assert!(after.bytes > before.bytes);
         assert!(page.items.len() <= 1);
         seen.extend(page.items.into_iter().map(|stack| stack.name));
         cursor = page.next_cursor;
@@ -2050,7 +2273,7 @@ fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
         }
     }
     assert!(cursor.is_none());
-    assert!(empty_pages > 0);
+    assert_eq!(empty_pages, 105);
     assert_eq!(seen, expected);
 }
 

@@ -20,6 +20,12 @@ use model::Error;
 use pool::{MicroStoreShard, branch::AnchorPhase};
 use std::{collections::BTreeSet, sync::Arc};
 
+impl StackRow {
+    pub(super) fn lease_expired(&self, now: u64) -> bool {
+        now >= self.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS)
+    }
+}
+
 impl StackBranchService {
     pub(super) fn execute_create(
         &self,
@@ -99,22 +105,26 @@ impl StackBranchService {
         self.drive_create_saga(row)
     }
 
-    pub(super) fn resume_creating_row(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+    /// Only the winner of the incarnation and revision CAS can enter a saga phase.
+    fn claim_lease(&self, mut row: StackRow, now: u64) -> StackBranchResult<StackRow> {
         row.lease_epoch = row.lease_epoch.saturating_add(1);
-        row.stack.updated_at_ms = self.now_ms();
+        row.stack.updated_at_ms = now;
         row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        Ok(row)
+    }
+
+    pub(super) fn resume_creating_row(&self, row: StackRow) -> StackBranchResult<StackRef> {
+        let row = self.claim_lease(row, self.now_ms())?;
         self.drive_create_saga(row)
     }
 
-    pub(super) fn resume_compensating_row(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
-        row.lease_epoch = row.lease_epoch.saturating_add(1);
-        row.stack.updated_at_ms = self.now_ms();
-        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+    pub(super) fn resume_compensating_row(&self, row: StackRow) -> StackBranchResult<StackRef> {
+        let row = self.claim_lease(row, self.now_ms())?;
         self.drive_compensate_saga(row)
     }
 
     fn ensure_lease_active(&self, row: &StackRow) -> StackBranchResult<()> {
-        if self.now_ms() >= row.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS) {
+        if row.lease_expired(self.now_ms()) {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,
             });
@@ -318,11 +328,7 @@ impl StackBranchService {
     ) -> StackBranchResult<StackRef> {
         row.stack.state = StackState::Compensating;
         row.stack.error = Some(format!("{member}: {message}"));
-        row.lease_epoch = row.lease_epoch.saturating_add(1);
-        row.stack.updated_at_ms = self.now_ms();
-        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
-
-        self.drive_compensate_saga(row)?;
+        self.resume_compensating_row(row)?;
         Err(StackBranchError::MemberCreateFailed {
             member: member.to_owned(),
             message,
@@ -379,37 +385,23 @@ impl StackBranchService {
         ctx: &StackAuthContext,
         name: &str,
     ) -> StackBranchResult<()> {
-        let Some(mut row) = self.registry.get(ctx, name)? else {
+        let Some(row) = self.registry.get(ctx, name)? else {
             return Err(StackBranchError::StackNotFound(name.to_owned()));
         };
-        let now = self.now_ms();
-        let lease_expired = now >= row.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS);
-        match row.stack.state {
-            StackState::Ready | StackState::Failed => {
-                row.stack.state = StackState::Deleting;
-                row.lease_epoch = row.lease_epoch.saturating_add(1);
-                row.stack.updated_at_ms = now;
-                row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
-                self.drive_delete_saga(row)
-            }
-            StackState::Deleting | StackState::Creating | StackState::Compensating
-                if lease_expired =>
-            {
-                row.stack.state = StackState::Deleting;
-                row.lease_epoch = row.lease_epoch.saturating_add(1);
-                row.stack.updated_at_ms = now;
-                row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
-                self.drive_delete_saga(row)
-            }
-            state => Err(StackBranchError::StackBusy { state }),
-        }
+        self.resume_deleting_row(row)
     }
 
     pub(super) fn resume_deleting_row(&self, mut row: StackRow) -> StackBranchResult<()> {
-        row.lease_epoch = row.lease_epoch.saturating_add(1);
-        row.stack.updated_at_ms = self.now_ms();
-        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
-        self.drive_delete_saga(row)
+        let now = self.now_ms();
+        if !matches!(row.stack.state, StackState::Ready | StackState::Failed)
+            && !row.lease_expired(now)
+        {
+            return Err(StackBranchError::StackBusy {
+                state: row.stack.state,
+            });
+        }
+        row.stack.state = StackState::Deleting;
+        self.drive_delete_saga(self.claim_lease(row, now)?)
     }
 
     fn drive_delete_saga(&self, row: StackRow) -> StackBranchResult<()> {

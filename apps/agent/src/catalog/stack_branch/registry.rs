@@ -9,8 +9,9 @@ use contracts::{
     },
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq,
-        Item, KeyCondition, KeyScalar, PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq,
-        QueryReq, ReturnValues, TableId, TableKey, TableName, TablePort,
+        Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PartitionDirectoryPort,
+        PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
+        TablePort,
         platform_specs::{
             BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX, BRANCH_STACKS_TABLE,
             branch_platform_table_specs, branch_stack_attrs as attrs, branch_stack_pk,
@@ -41,6 +42,14 @@ struct ListCursor {
     key: TableKey,
 }
 
+#[cfg(test)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct ListReads {
+    pub(super) queries: usize,
+    pub(super) rows: usize,
+    pub(super) bytes: usize,
+}
+
 /// Platform-table registry adapter for `_gamja.branch.stacks`.
 pub(super) struct StackRegistry {
     table: Arc<dyn TablePort>,
@@ -51,7 +60,7 @@ pub(super) struct StackRegistry {
     cursors: ShardedCache<String, ListCursor>,
     recovery: Mutex<BTreeMap<&'static str, TableKey>>,
     #[cfg(test)]
-    pub(super) list_queries: std::sync::atomic::AtomicUsize,
+    pub(super) list_reads: Mutex<ListReads>,
 }
 
 impl StackRegistry {
@@ -68,7 +77,7 @@ impl StackRegistry {
             cursors: ShardedCache::new(4096),
             recovery: Mutex::default(),
             #[cfg(test)]
-            list_queries: Default::default(),
+            list_reads: Default::default(),
         }
     }
 
@@ -213,7 +222,7 @@ impl StackRegistry {
             consistent_read: false,
             scan_index_forward: true,
             // One bounded read even for a sparse region and a one-item page.
-            limit: limit.max(PageReq::default().effective_limit()),
+            limit: limit.min(MAX_QUERY_LIMIT),
             exclusive_start_key: page
                 .cursor
                 .as_deref()
@@ -232,24 +241,28 @@ impl StackRegistry {
                 })
                 .transpose()?,
         };
-        #[cfg(test)]
-        self.list_queries
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resp = self.table.query(&query).map_err(map_table_err)?;
-        let mut visible = resp.items.iter().filter(|row| in_scope(row, ctx));
-        let items = visible
-            .by_ref()
-            .take(limit)
-            .map(|row| decode_row(row).map(|r| r.stack))
+        #[cfg(test)]
+        {
+            let mut reads = self.list_reads.lock();
+            reads.queries += 1;
+            reads.rows += resp.scanned_count;
+            reads.bytes += resp
+                .items
+                .iter()
+                .map(|item| contracts::table::validated_item_bytes(item, usize::MAX).unwrap())
+                .sum::<usize>();
+        }
+        let items = resp
+            .items
+            .iter()
+            .filter(|row| in_scope(row, ctx))
+            .map(decode_listing)
             .collect::<StackBranchResult<Vec<_>>>()?;
 
-        // If another visible stack fits in the read batch, resume immediately after
-        // the last returned stack. Otherwise advance past all trailing foreign rows.
-        let position = match (visible.next(), items.last()) {
-            (Some(_), Some(last)) => Some(account_position(table_id, last)?),
-            _ => resp.last_evaluated_key,
-        };
-        let next_cursor = if let Some(key) = position {
+        // The query never reads past the page budget. Even a wholly foreign
+        // page must resume at the backend's complete, opaque GSI position.
+        let next_cursor = if let Some(key) = resp.last_evaluated_key {
             if query.exclusive_start_key.as_ref() == Some(&key) {
                 return Err(StackBranchError::Internal(
                     "stack index cursor did not advance".into(),
@@ -380,22 +393,6 @@ fn write_condition(stack: &StackRef, etag: u64) -> ConditionExpr {
     }
 }
 
-fn account_position(table_id: TableId, stack: &StackRef) -> StackBranchResult<TableKey> {
-    let pk = KeyScalar::String(stack.account.clone());
-    let position = table::keys::gsi_key(
-        table_id,
-        table::keys::deterministic_index_id(BRANCH_STACKS_BY_ACCOUNT_INDEX),
-        &pk,
-        Some(&KeyScalar::String(stack.name.clone())),
-        &primary_key(&stack.account, &stack.name),
-    )
-    .map_err(map_table_err)?;
-    Ok(TableKey {
-        pk,
-        sk: Some(KeyScalar::Binary(position)),
-    })
-}
-
 fn primary_key(account: &str, name: &str) -> TableKey {
     TableKey {
         pk: KeyScalar::String(branch_stack_pk(account, name)),
@@ -407,7 +404,7 @@ fn map_table_err(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("stack registry error: {err}"))
 }
 
-fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
+pub(super) fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
     let stack = &row.stack;
     let members_json = serde_json::to_string(&stack.members)
         .map_err(|e| StackBranchError::Internal(format!("encode stack members: {e}")))?;
@@ -480,34 +477,9 @@ fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
     Ok(item)
 }
 
-fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
-    let account = req_str(item, attrs::ACCOUNT)?;
-    let name = req_str(item, attrs::STACK_NAME)?;
-    let region = req_str(item, attrs::REGION)?;
-    let members_raw = req_str(item, attrs::MEMBERS_JSON)?;
-    let members: Vec<StackMember> = serde_json::from_str(&members_raw)
-        .map_err(|e| StackBranchError::Internal(format!("decode stack members: {e}")))?;
-    let shard_cuts_raw = req_str(item, attrs::SHARD_CUTS_JSON)?;
-    let shard_cuts: Vec<StackShardCut> = serde_json::from_str(&shard_cuts_raw)
-        .map_err(|e| StackBranchError::Internal(format!("decode stack shard cuts: {e}")))?;
-    let arn = stack_arn(&region, &account, &name);
-    let stack = StackRef {
-        stack_id: req_str(item, attrs::STACK_ID)?,
-        name,
-        account,
-        region,
-        arn,
-        as_of_ms: req_u64(item, attrs::AS_OF_MS)?,
-        state: StackState::parse(&req_str(item, attrs::STATE)?)?,
-        step: req_u64(item, attrs::STEP)? as u32,
-        members,
-        created_at_ms: req_u64(item, attrs::CREATED_AT_MS)?,
-        updated_at_ms: req_u64(item, attrs::UPDATED_AT_MS)?,
-        owner_principal: req_str(item, attrs::OWNER_PRINCIPAL)?,
-        error: opt_str(item, attrs::ERROR),
-    };
-    let row_etag = req_u64(item, attrs::ROW_ETAG)?;
-    let lease_epoch = req_u64(item, attrs::LEASE_EPOCH)?;
+pub(super) fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
+    let stack = decode_ref(item)?;
+    let (row_etag, lease_epoch, shard_cuts) = recovery_fields(item)?;
     Ok(StackRow {
         stack,
         row_etag,
@@ -516,9 +488,78 @@ fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
     })
 }
 
-fn req_str(item: &Item, key: &str) -> StackBranchResult<String> {
+pub(super) fn decode_listing(item: &Item) -> StackBranchResult<StackRef> {
+    let stack = decode_ref(item)?;
+    recovery_fields::<ValidateCuts>(item)?;
+    Ok(stack)
+}
+
+fn recovery_fields<T: serde::de::DeserializeOwned>(
+    item: &Item,
+) -> StackBranchResult<(u64, u64, T)> {
+    let cuts = serde_json::from_str(req_str(item, attrs::SHARD_CUTS_JSON)?)
+        .map_err(|e| StackBranchError::Internal(format!("decode stack shard cuts: {e}")))?;
+    Ok((
+        req_u64(item, attrs::ROW_ETAG)?,
+        req_u64(item, attrs::LEASE_EPOCH)?,
+        cuts,
+    ))
+}
+
+// Listings still reject malformed recovery data. Validate each typed cut
+// in place without allocating a Vec or retaining any recovery metadata.
+struct ValidateCuts;
+
+impl<'de> serde::Deserialize<'de> for ValidateCuts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct CutVisitor;
+        impl<'de> serde::de::Visitor<'de> for CutVisitor {
+            type Value = ValidateCuts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of stack shard cuts")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ValidateCuts, A::Error> {
+                while seq.next_element::<StackShardCut>()?.is_some() {}
+                Ok(ValidateCuts)
+            }
+        }
+        d.deserialize_seq(CutVisitor)
+    }
+}
+
+fn decode_ref(item: &Item) -> StackBranchResult<StackRef> {
+    let account = req_str(item, attrs::ACCOUNT)?;
+    let name = req_str(item, attrs::STACK_NAME)?;
+    let region = req_str(item, attrs::REGION)?;
+    let members_raw = req_str(item, attrs::MEMBERS_JSON)?;
+    let members: Vec<StackMember> = serde_json::from_str(members_raw)
+        .map_err(|e| StackBranchError::Internal(format!("decode stack members: {e}")))?;
+    let arn = stack_arn(region, account, name);
+    Ok(StackRef {
+        stack_id: req_str(item, attrs::STACK_ID)?.to_owned(),
+        name: name.to_owned(),
+        account: account.to_owned(),
+        region: region.to_owned(),
+        arn,
+        as_of_ms: req_u64(item, attrs::AS_OF_MS)?,
+        state: StackState::parse(req_str(item, attrs::STATE)?)?,
+        step: req_u64(item, attrs::STEP)? as u32,
+        members,
+        created_at_ms: req_u64(item, attrs::CREATED_AT_MS)?,
+        updated_at_ms: req_u64(item, attrs::UPDATED_AT_MS)?,
+        owner_principal: req_str(item, attrs::OWNER_PRINCIPAL)?.to_owned(),
+        error: opt_str(item, attrs::ERROR),
+    })
+}
+
+fn req_str<'a>(item: &'a Item, key: &str) -> StackBranchResult<&'a str> {
     match item.get(key) {
-        Some(AttributeValue::S(v)) => Ok(v.clone()),
+        Some(AttributeValue::S(v)) => Ok(v),
         _ => Err(StackBranchError::Internal(format!(
             "corrupt stack row: missing string attribute '{key}'"
         ))),

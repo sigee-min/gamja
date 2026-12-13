@@ -24,7 +24,7 @@ base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 flate2.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 getrandom.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true

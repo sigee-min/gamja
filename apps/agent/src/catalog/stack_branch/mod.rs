@@ -169,8 +169,7 @@ impl StackBranchPort for StackBranchService {
                 name.to_owned(),
             ));
         };
-        let now = self.now_ms();
-        let lease_expired = now >= row.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS);
+        let lease_expired = row.lease_expired(self.now_ms());
         match row.stack.state {
             StackState::Creating if lease_expired => self.resume_creating_row(row),
             StackState::Compensating if lease_expired => self.resume_compensating_row(row),

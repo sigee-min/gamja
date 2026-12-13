@@ -35,6 +35,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 stack-client = { path = "../../crates/stack-client", features = ["conformance"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
