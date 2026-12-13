@@ -265,7 +265,8 @@ default-filter = """
 slow-timeout = { period = "30s", terminate-after = 10 }
 junit.path = "junit.xml"
 default-filter = """
-test(=tree_random::heavy_deterministic_random_mutations_2400_steps)
+test(=approval::table_kv::page_budget_tests::routed_tkv1_throughput)
+| test(=tree_random::heavy_deterministic_random_mutations_2400_steps)
 | test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget)
 | test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds)
 | test(=data_api_max_rows_and_max_bytes_cap_five_million_row_select)

@@ -164,7 +164,7 @@ impl StackBranchPort for StackBranchService {
         ctx.validate()?;
         validate_stack_name(name)?;
 
-        let Some(row) = self.registry.get(&ctx.account, name)? else {
+        let Some(row) = self.registry.get(ctx, name)? else {
             return Err(contracts::branch_stack::StackBranchError::StackNotFound(
                 name.to_owned(),
             ));
@@ -187,12 +187,12 @@ impl StackBranchPort for StackBranchService {
     fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
         ctx.validate()?;
         self.registry
-            .list_by_account(&ctx.account, req.prefix.as_deref(), &req.page)
+            .list_scoped(ctx, req.prefix.as_deref(), &req.page)
     }
 
     fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
         ctx.validate()?;
         validate_stack_name(name)?;
-        self.execute_delete(&ctx.account, name)
+        self.execute_delete(ctx, name)
     }
 }
