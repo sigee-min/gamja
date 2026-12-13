@@ -708,13 +708,18 @@ class WorkflowTests(unittest.TestCase):
         metadata = _metadata()
         backend = "crates/vector/src/lib.rs"
         web = "crates/dashboard/web/package-lock.json"
+        website = "apps/website/app/page.tsx"
         verify = planning.verify_results
 
         for paths, main, has_web, has_build in (
-            ([backend], False, False, True), ([web], False, True, True),
-            ([backend, web], False, True, True), (["README.md"], False, False, False),
-            (["unknown/path"], False, True, True), ([], True, True, True),
+            ([backend], False, False, True),
+            ([web], False, True, True),
+            ([backend, web], False, True, True),
+            (["README.md"], False, False, False),
+            (["unknown/path"], False, True, True),
+            ([], True, True, True),
             ([affected.CONSOLE_AUDIT_SCRIPT], False, True, False),
+            ([website], False, False, False),
             (["crates/dashboard/web/vite.config.ts"], False, True, True),
             (["crates/dashboard/ui/favicon.svg"], False, True, True),
         ):
@@ -724,7 +729,7 @@ class WorkflowTests(unittest.TestCase):
                 outputs.update(local_test="success" if outputs["packed"] == "true" else "skipped")
                 self.assertEqual(outputs["web"], str(has_web).lower())
                 self.assertEqual(outputs["build"], str(has_build).lower())
-                if paths == [web]:
+                if paths in ([web], [website], ["README.md"]):
                     self.assertEqual(outputs["clippy_scope"], "")
                 plan = json.loads(outputs["plan"])
                 active = [i for i, a in enumerate(plan["assignments"], 1) if a]
@@ -746,7 +751,33 @@ class WorkflowTests(unittest.TestCase):
                         if status != results[job]["result"]:
                             with self.assertRaises(SystemExit):
                                 verify(results | {job: results[job] | {"result": status}})
-                for field in ("web", "build", "plan", "lint", "lint_ui", "build_ui"):
+                stripped = {
+                    k: v for k, v in outputs.items() if k != "clippy_scope" and v != ""
+                }
+                if outputs["clippy_scope"] == "":
+                    verify(results | {"lint": results["lint"] | {"outputs": stripped}})
+                else:
+                    with self.assertRaisesRegex(SystemExit, "clippy_scope"):
+                        verify(
+                            results | {"lint": results["lint"] | {"outputs": stripped}}
+                        )
+                for invalid_scope in (None, "-p unexpected"):
+                    invalid_outputs = outputs | {"clippy_scope": invalid_scope}
+                    with self.assertRaisesRegex(SystemExit, "clippy_scope"):
+                        verify(
+                            results
+                            | {"lint": results["lint"] | {"outputs": invalid_outputs}}
+                        )
+                for field in (
+                    "web",
+                    "build",
+                    "plan",
+                    "lint",
+                    "lint_ui",
+                    "build_ui",
+                    "metrics",
+                    "packed",
+                ):
                     with self.assertRaises(KeyError):
                         verify(results | {"lint": {"result": "success", "outputs":
                                {k: v for k, v in outputs.items() if k != field}}})

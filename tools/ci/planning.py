@@ -194,7 +194,9 @@ def verify_results(jobs):
     for line in job_outputs(plan):
         key, value = line.split("=", 1)
         if key in ("build", "web", "lint_ui", "build_ui", "lint", "metrics", "packed", "clippy_scope"):
-            if outputs[key] != value:
+            # Actions can omit empty outputs. Only an empty planned Clippy scope may be absent.
+            actual = outputs.get(key, "") if key == "clippy_scope" else outputs[key]
+            if actual != value:
                 raise SystemExit(f"Inconsistent selection for {key}")
     if outputs["local_test"] != ("success" if plan["packed"] else "skipped"):
         raise SystemExit("Missing packed test result")
