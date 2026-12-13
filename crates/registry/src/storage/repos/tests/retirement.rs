@@ -1102,3 +1102,54 @@ fn delayed_producer_cannot_revive_an_expired_reservation() {
             .is_empty()
     );
 }
+
+#[test]
+fn duplicate_mount_requires_a_guarded_decision_after_a_lost_reply() {
+    let (mut mounting, other) = gateways();
+    mounting.config.upload_ttl = Duration::ZERO;
+    let other = Arc::new(other);
+    let source = "team/source";
+    let dest = "team/destination";
+    let digest = wire::sha(b"");
+    let publish = |state: &Arc<State>, repo: &str| {
+        let upload = upload::create(state, repo, "writer").unwrap();
+        upload::finish(state, repo, &upload.binding.id, "writer", &wire::sha(b"")).unwrap();
+    };
+    publish(&other, source);
+    let worker = other.clone();
+    *mounting.tables.before_blob_commit.lock() = Some(Box::new(move || {
+        // The copy is complete, but the destination has not been looked up.
+        let live = blobs::resolve(&worker, source, &wire::sha(b"")).unwrap();
+        blobs::delete(&worker, live).unwrap();
+        publish(&worker, dest);
+        // Lose the cleanup reply after expiry claims the copy, leaving its
+        // Retired row visible to mount recovery.
+        *worker.tables.after_blob_commit.lock() = Some(Box::new(|| {}));
+        blobs::cleanup(&worker, 32).unwrap();
+        assert!(worker.tables.after_blob_commit.lock().is_none());
+        assert_eq!(
+            storage::cleanup_page(&worker, storage::CleanupQueue::Blob, 32)
+                .unwrap()
+                .len(),
+            1
+        );
+    }));
+    assert!(blobs::mount(&mounting, source, dest, &digest).is_err());
+    assert!(mounting.tables.before_blob_commit.lock().is_none());
+    let winner = blobs::resolve(&other, dest, &digest).unwrap().object.key;
+
+    publish(&other, source);
+    *mounting.tables.after_blob_commit.lock() = Some(Box::new(|| {}));
+    blobs::mount(&mounting, source, dest, &digest).unwrap();
+    assert!(mounting.tables.after_blob_commit.lock().is_none());
+    blobs::cleanup(&other, 32).unwrap();
+    assert!(
+        storage::cleanup_page(&other, storage::CleanupQueue::Blob, 32)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        blobs::resolve(&other, dest, &digest).unwrap().object.key,
+        winner
+    );
+}

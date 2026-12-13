@@ -39,6 +39,8 @@ enum Obligation {
     Pending(Stage),
     Abandoned(Stage),
     Retired(Binding),
+    // Only the guarded publication transaction can produce this receipt.
+    Duplicate(Binding),
 }
 
 fn put(
@@ -245,7 +247,7 @@ fn publication(
                 put(
                     state,
                     &s.entry(),
-                    &Obligation::Retired(binding.clone()),
+                    &Obligation::Duplicate(binding.clone()),
                     Some(pending),
                 )?,
             ],
@@ -400,7 +402,7 @@ fn reclaim(state: &State, entry: &str) -> Result<()> {
     };
     let stage = match &task {
         Obligation::Pending(s) | Obligation::Abandoned(s) => s,
-        Obligation::Retired(b) => &b.stage,
+        Obligation::Retired(b) | Obligation::Duplicate(b) => &b.stage,
     };
     stage.validate(state)?;
     if entry != stage.entry() || rev != ChunkId::from_bytes(&encoded(&task)?) {
@@ -436,10 +438,15 @@ fn reclaim(state: &State, entry: &str) -> Result<()> {
             state
                 .tables
                 .transact_upload(vec![put(state, entry, &claimed, Some(rev))?])?;
+            #[cfg(test)]
+            if let Some(hook) = state.tables.after_blob_commit.lock().take() {
+                hook();
+                return Err(model::Error::OutcomeUnknown("lost cleanup claim".into()).into());
+            }
             rev = ChunkId::from_bytes(&encoded(&claimed)?);
             object.version
         }
-        Obligation::Retired(binding) => {
+        Obligation::Retired(binding) | Obligation::Duplicate(binding) => {
             if readers::active(state, &binding.stage)? {
                 return Ok(());
             }
