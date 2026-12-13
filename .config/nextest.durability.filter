@@ -75,3 +75,4 @@
 | (package(gamja-agent) & kind(lib) & test(=lifecycle::approval::tests::fenced_agent_replays_after_live_demotion_and_process_restart))
 | (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_restart_zero_reembeds))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
+| (package(gamja-gw-kvstore) & binary(e2e_kvstore) & test(/^kvstore_generation::/))

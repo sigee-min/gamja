@@ -104,6 +104,12 @@ pub trait SlabPort: Send + Sync {
         ))
     }
 
+    /// Stable namespace of the CAS acquiring a reference, including pins
+    /// on slabs allocated elsewhere. Single-owner adapters need no routing.
+    fn pin_owner(&self) -> Option<u32> {
+        None
+    }
+
     /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
     fn compact(&self) -> Result<CompactReport>;
 
@@ -142,6 +148,9 @@ macro_rules! delegate_slab_port {
                 }
                 fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
                     (**self).release_idempotent_batch(items)
+                }
+                fn pin_owner(&self) -> Option<u32> {
+                    (**self).pin_owner()
                 }
                 fn compact(&self) -> Result<CompactReport> { (**self).compact() }
                 fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> { (**self).locate(slab_id) }

@@ -224,7 +224,6 @@ pub(super) fn cmd_pop(
         }
         let drained = meta.len == 0;
         if drained {
-            meta = prev.tombstone();
             let index = match schema::key_index_key(ks, &args[0]) {
                 Ok(idx) => idx,
                 Err(e) => return e,
@@ -239,16 +238,13 @@ pub(super) fn cmd_pop(
             Ok(p) => p,
             Err(e) => return e,
         };
-        publication.publish(engine, &pk, &mut meta, &mut actions);
+        if drained {
+            publication.retire(engine, &pk, &mut actions);
+        } else {
+            publication.publish(engine, &pk, &mut meta, &mut actions);
+        }
         match engine.transact_write_cond(actions) {
-            Ok(()) => {
-                if drained {
-                    // Fence cleanup of older staged rows on the committed tombstone.
-                    // A cleanup failure cannot undo the pop or make it safe to retry.
-                    let _ = engine.reclaim_retired_rows_pk(&pk, Some(&meta), None, 256);
-                }
-                return response;
-            }
+            Ok(()) => return response,
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return e,
         }

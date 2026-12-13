@@ -5,15 +5,14 @@
 use super::{
     KvEngine,
     schema::{self, ATTR_PK, ATTR_SK, KeyMeta, KeyType, META_SK, WATERMARK_SK},
-    storage::{MAX_TX_CONFLICT_RETRIES, RetiredBound, WriteErr, conflict_err},
+    storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err},
 };
 use crate::resp::RespValue;
 use contracts::table::{
     AttributeValue, ConditionExpr, Item, KeyScalar, TableKey, TransactWriteAction,
+    kv_retirement::HIGH,
 };
 use std::collections::{BTreeMap, HashSet};
-
-const HIGH: &str = "high";
 
 /// Recognize a complete permanent fence, excluding pre-adoption roots in the same slot.
 pub fn is_generation_watermark(item: &Item) -> bool {
@@ -44,12 +43,18 @@ impl Publication {
         }
     }
 
-    pub(super) fn retirement_bound(&self) -> RetiredBound {
-        RetiredBound::UpTo(self.version)
-    }
-
     pub fn extra_actions(&self) -> usize {
         usize::from(self.mark.is_some())
+    }
+
+    /// The table projects the retired root preimage into its durable work queue.
+    pub fn retire(self, engine: &KvEngine, pk: &str, actions: &mut Vec<TransactWriteAction>) {
+        actions.extend(self.mark);
+        actions.push(TransactWriteAction::Delete {
+            table_id: engine.table_id(),
+            key: schema::table_key(pk, META_SK),
+            condition: Some(self.root),
+        });
     }
 
     pub fn publish(
@@ -202,7 +207,6 @@ impl KvEngine {
         self.plan_publication(
             pk,
             prev,
-            allocate,
             self.get_item(schema::table_key(pk, WATERMARK_SK))?,
         )
     }
@@ -277,7 +281,7 @@ impl KvEngine {
             let GenerationSlots { root, mark } = slots.remove(pk).unwrap_or_default();
             let prev = root.as_ref();
             let publication = self
-                .plan_publication(pk, prev, true, mark)
+                .plan_publication(pk, prev, mark)
                 .map_err(WriteErr::Fatal)?;
             let meta = publication.fresh(KeyType::String, prev);
             plans.insert(pk.clone(), (publication, meta));
@@ -285,13 +289,10 @@ impl KvEngine {
         Ok(plans)
     }
 
-    /// Without allocation, version is the inclusive retirement bound, even
-    /// if a previous in-place adoption kept an older live root.
-    pub(super) fn plan_publication(
+    fn plan_publication(
         &self,
         pk: &str,
         prev: Option<&KeyMeta>,
-        allocate: bool,
         observed: Option<Item>,
     ) -> Result<Publication, RespValue> {
         let root = schema::meta_cas_condition(prev);
@@ -301,13 +302,6 @@ impl KvEngine {
                     .ok_or_else(|| RespValue::error("ERR missing watermark"))?;
                 if prev.is_some_and(|m| m.version > high) {
                     return Err(RespValue::error("ERR inconsistent generation watermark"));
-                }
-                if !allocate {
-                    return Ok(Publication {
-                        version: high,
-                        mark: None,
-                        root,
-                    });
                 }
                 (
                     high,
@@ -331,7 +325,7 @@ impl KvEngine {
             }
         };
         let high = highest
-            .checked_add(u64::from(allocate))
+            .checked_add(1)
             .ok_or_else(|| RespValue::error("ERR generation overflow"))?;
         let mark = self.watermark_put(pk, high, condition);
         Ok(Publication {
@@ -350,40 +344,6 @@ impl KvEngine {
                 (HIGH.into(), AttributeValue::N(high.to_string())),
             ]),
             condition: Some(condition),
-        }
-    }
-
-    // Preserve the last evidence of a pre-cutover orphan before cleanup.
-    pub(super) fn fence_reclamation(
-        &self,
-        pk: &str,
-        prev: Option<&KeyMeta>,
-        live_version: Option<u64>,
-    ) -> Result<Option<RetiredBound>, RespValue> {
-        if let Some(version) = live_version {
-            return Ok(Some(RetiredBound::StrictlyBefore(version)));
-        }
-        let plan = self.plan_publication(
-            pk,
-            prev,
-            false,
-            self.get_item(schema::table_key(pk, WATERMARK_SK))?,
-        )?;
-        let bound = plan.retirement_bound();
-        if plan.mark.is_none() || (prev.is_none() && plan.version == 0) {
-            return Ok(Some(bound));
-        }
-        let mut actions = Vec::new();
-        actions.extend(plan.mark);
-        actions.push(TransactWriteAction::ConditionCheck {
-            table_id: self.table_id(),
-            key: schema::table_key(pk, META_SK),
-            condition: plan.root,
-        });
-        match self.transact_write_cond(actions) {
-            Ok(()) => Ok(Some(bound)),
-            Err(WriteErr::Conflict) => Ok(None),
-            Err(WriteErr::Fatal(e)) => Err(e),
         }
     }
 }

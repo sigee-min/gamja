@@ -262,6 +262,34 @@ impl MicroStoreTableRouter {
         }
     }
 
+    /// Recover on startup and after promotion, independently of native TTL.
+    pub(crate) fn spawn_retirement_worker(
+        self: &Arc<Self>,
+        supervisor: &TaskSupervisor,
+        signal: ShutdownSignal,
+    ) -> Result<()> {
+        let shard = self
+            .router
+            .shards()
+            .first()
+            .cloned()
+            .ok_or(model::Error::NotFound)?;
+        let lease = shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+        let router = Arc::clone(self);
+        signal.wake();
+        supervisor.spawn_with_signal("gamja-kv-retire", signal, move |signal| {
+            let wake = signal.clone();
+            run_sharded_loop(signal, Duration::from_secs(1), lease, || {
+                let count = router.step_all_shards(TableRuntime::kv_retirement_step)?;
+                if count > 0 {
+                    wake.wake();
+                }
+                Ok(count)
+            })
+        })?;
+        Ok(())
+    }
+
     /// Spawn bounded node-wide background workers (`TtlReaper`, `SpfreshMaintainer`,
     /// `GsiApplier`, `AutoRagWorker`) iterating all healthy [`pool::MicroStoreShard`]s.
     pub fn spawn_workers(self: &Arc<Self>, supervisor: &TaskSupervisor) -> Result<()> {

@@ -405,7 +405,9 @@ impl TableEngine {
     ) -> Result<()> {
         let key = &row.key;
         let raw = row.raw;
-        if SecondaryProjections::for_schema(schema).is_empty() {
+        if !super::kv_retirement::owns(schema)
+            && SecondaryProjections::for_schema(schema).is_empty()
+        {
             let r_key = keys::row_key(schema.id, key)?;
             let old_raw = tx.get(&r_key)?;
             let old_bytes = old_raw

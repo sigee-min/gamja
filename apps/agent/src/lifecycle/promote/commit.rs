@@ -166,6 +166,7 @@ impl ReplicationCluster {
             self.retire_coordinator(old);
         }
         self.wake_heartbeat();
+        self.control.retirement_wake.wake();
         Ok(())
     }
 

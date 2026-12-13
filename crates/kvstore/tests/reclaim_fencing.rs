@@ -25,244 +25,49 @@ fn make_engine(initial_ms: u64) -> (Arc<KvEngine>, Arc<InMemoryTablePort>, Arc<M
     (engine, table, clock)
 }
 
-/// Pausing `DEL` cleanup right after tombstone publication while a second session recreates
-/// the collection must never delete rows belonging to the newly recreated generation.
+/// The gateway commits one conditional transaction. Only the table worker
+/// owns physical child deletion, tested against the replicated engine.
 #[test]
-fn del_cleanup_paused_after_tombstone_preserves_concurrent_recreation() {
-    let (engine, table, _clock) = make_engine(10_000);
-    let mut sess1 = SessionState::new(1, "ns", "cl", false);
-    let ks = sess1.keyspace();
-
+fn del_leaves_old_rows_invisible_without_gateway_cleanup() {
+    let (engine, table, _) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let pk = schema::data_pk(&client.keyspace(), b"h").unwrap();
     assert_eq!(
-        exec(&engine, &mut sess1, &["HSET", "h", "old_f", "old_v"]),
+        exec(&engine, &mut client, &["HSET", "h", "old", "secret"]),
         RespValue::integer(1)
     );
-
-    // Pause DEL's inline cleanup right before its `query_pk` (immediately after DEL commits
-    // its tombstone) and let Session 2 recreate the hash at generation 2.
-    let interleaved = Arc::new(AtomicBool::new(false));
-    let interleaved_cb = interleaved.clone();
-    let engine_cb = engine.clone();
-    table.set_before_query_hook(Box::new(move || {
-        let mut sess2 = SessionState::new(2, "ns", "cl", false);
-        assert_eq!(
-            exec(&engine_cb, &mut sess2, &["HSET", "h", "fresh1", "v1"]),
-            RespValue::integer(1)
-        );
-        assert_eq!(
-            exec(&engine_cb, &mut sess2, &["HSET", "h", "fresh2", "v2"]),
-            RespValue::integer(1)
-        );
-        interleaved_cb.store(true, Ordering::SeqCst);
-    }));
-
+    let queries = table.query_calls.load(Ordering::SeqCst);
+    let writes = table.transact_write_calls.load(Ordering::SeqCst);
     assert_eq!(
-        exec(&engine, &mut sess1, &["DEL", "h"]),
+        exec(&engine, &mut client, &["DEL", "h"]),
         RespValue::integer(1)
     );
-    assert!(
-        interleaved.load(Ordering::SeqCst),
-        "recreation hook must have interleaved between tombstone commit and cleanup query"
-    );
-
-    // Session 2's recreated generation-2 hash must be completely intact.
     assert_eq!(
-        exec(&engine, &mut sess1, &["HGETALL", "h"]),
-        RespValue::Map(vec![
-            (RespValue::bulk("fresh1"), RespValue::bulk("v1")),
-            (RespValue::bulk("fresh2"), RespValue::bulk("v2")),
-        ])
+        table.transact_write_calls.load(Ordering::SeqCst),
+        writes + 1
+    );
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), queries);
+    assert_eq!(table.rows_for_pk(&pk).len(), 2);
+    assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+    assert_eq!(
+        exec(&engine, &mut client, &["HSET", "h", "new", "ok"]),
+        RespValue::integer(1)
     );
     assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "fresh1"]),
-        RespValue::bulk("v1")
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "fresh2"]),
-        RespValue::bulk("v2")
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "old_f"]),
+        exec(&engine, &mut client, &["HGET", "h", "old"]),
         RespValue::Null
     );
-
-    // Subsequent explicit reclamation cleans up only the 1 retired gen-1 sub-row.
-    let pk = schema::data_pk(&ks, b"h").unwrap();
-    let reclaimed = engine.reclaim_retired_rows(&ks, b"h", 100).unwrap();
-    assert_eq!(reclaimed, 1);
-    assert_eq!(table.rows_for_pk(&pk).len(), 4); // M + R + 2 live gen-2 fields
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "fresh1"]),
-        RespValue::bulk("v1")
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "fresh2"]),
-        RespValue::bulk("v2")
-    );
+    assert_eq!(watermark(&table, &pk), 2);
 }
 
-/// Generation-reuse ABA: `DEL` publishes tombstone `(v=1, r=2, t=D)` and pauses before cleanup;
-/// another cleanup physically deletes the tombstone; Session 2 recreates the collection from
-/// scratch advancing to generation `v=2` and advancing to `r=2` (`t=H`). Resumed cleanup must be
-/// fenced and leave the recreated generation-2 collection completely intact.
-#[test]
-fn del_cleanup_fenced_against_generation_reuse_aba() {
-    let (engine, table, _clock) = make_engine(10_000);
-    let mut sess1 = SessionState::new(1, "ns", "cl", false);
-    let ks = sess1.keyspace();
-    let pk = schema::data_pk(&ks, b"h").unwrap();
-
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HSET", "h", "old_f", "old_v"]),
-        RespValue::integer(1)
-    );
-
-    let interleaved = Arc::new(AtomicBool::new(false));
-    let interleaved_cb = interleaved.clone();
-    let engine_cb = engine.clone();
-    let table_cb = table.clone();
-    let ks_cb = ks.clone();
-    let pk_cb = pk.clone();
-    table.set_before_query_hook(Box::new(move || {
-        // Another cleaner finishes reclaiming gen-1 + deletes the tombstone, leaving only the watermark.
-        let reclaimed = engine_cb.reclaim_retired_rows(&ks_cb, b"h", 100).unwrap();
-        assert_eq!(reclaimed, 1);
-        assert_eq!(table_cb.rows_for_pk(&pk_cb).len(), 1);
-
-        // Session 2 recreates `h` at v=2, then bumps r=2!
-        let mut sess2 = SessionState::new(2, "ns", "cl", false);
-        assert_eq!(
-            exec(&engine_cb, &mut sess2, &["HSET", "h", "reuse1", "v1"]),
-            RespValue::integer(1)
-        );
-        assert_eq!(
-            exec(&engine_cb, &mut sess2, &["HSET", "h", "reuse2", "v2"]),
-            RespValue::integer(1)
-        );
-        interleaved_cb.store(true, Ordering::SeqCst);
-    }));
-
-    assert_eq!(
-        exec(&engine, &mut sess1, &["DEL", "h"]),
-        RespValue::integer(1)
-    );
-    assert!(interleaved.load(Ordering::SeqCst));
-
-    // Recreated gen-2 hash must survive despite matching r=2.
-    assert_eq!(table.rows_for_pk(&pk).len(), 4); // M + R + 2 live gen-2 fields
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGETALL", "h"]),
-        RespValue::Map(vec![
-            (RespValue::bulk("reuse1"), RespValue::bulk("v1")),
-            (RespValue::bulk("reuse2"), RespValue::bulk("v2")),
-        ])
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "reuse1"]),
-        RespValue::bulk("v1")
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h", "reuse2"]),
-        RespValue::bulk("v2")
-    );
-}
-
-/// Root-reaped orphan cleanup (`raw_meta = None`) paused right before its delete transaction
-/// must abort cleanly if a concurrent session recreates the collection in the meantime.
-#[test]
-fn root_reaped_reclaim_fenced_against_concurrent_recreation() {
-    let (engine, table, clock) = make_engine(10_000);
-    let mut sess1 = SessionState::new(1, "ns", "cl", false);
-    let ks = sess1.keyspace();
-    let pk = schema::data_pk(&ks, b"h_reaped").unwrap();
-
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HSET", "h_reaped", "stale", "v0"]),
-        RespValue::integer(1)
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["EXPIRE", "h_reaped", "5"]),
-        RespValue::integer(1)
-    );
-    clock.advance_ms(6_000);
-    assert!(table.reap_expired_ttl_secs(clock.now_ms() / 1_000) >= 1);
-    assert_eq!(table.rows_for_pk(&pk).len(), 2); // Watermark and orphan gen-1 sub-row remains
-
-    // Pause reclaim right before its fenced TransactWrite and let Session 2 recreate the hash.
-    let interleaved = Arc::new(AtomicBool::new(false));
-    let interleaved_cb = interleaved.clone();
-    let engine_cb = engine.clone();
-    table.set_before_write_hook(Box::new(move || {
-        let mut sess2 = SessionState::new(2, "ns", "cl", false);
-        assert_eq!(
-            exec(&engine_cb, &mut sess2, &["HSET", "h_reaped", "live", "ok"]),
-            RespValue::integer(1)
-        );
-        interleaved_cb.store(true, Ordering::SeqCst);
-    }));
-
-    let reclaimed = engine.reclaim_retired_rows(&ks, b"h_reaped", 100).unwrap();
-    assert!(interleaved.load(Ordering::SeqCst));
-    assert_eq!(
-        reclaimed, 0,
-        "stale raw_meta=None reclaim must abort on ConditionCheck conflict"
-    );
-
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h_reaped", "live"]),
-        RespValue::bulk("ok")
-    );
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h_reaped", "stale"]),
-        RespValue::Null
-    );
-
-    // Next reclaim sees live R at gen 2 and cleans up only the gen-1 orphan.
-    assert_eq!(
-        engine.reclaim_retired_rows(&ks, b"h_reaped", 100).unwrap(),
-        1
-    );
-    assert_eq!(table.rows_for_pk(&pk).len(), 3);
-}
-
-/// Multi-chunk fenced reclamation (> 99 sub-rows) atomically deletes all retired sub-rows
-/// and the tombstone root leaving zero orphan rows.
-#[test]
-fn multi_chunk_fenced_reclaim_leaves_zero_orphans() {
-    let (engine, table, _clock) = make_engine(10_000);
-    let mut sess = SessionState::new(1, "ns", "cl", false);
-    let ks = sess.keyspace();
-    let pk = schema::data_pk(&ks, b"big_hash").unwrap();
-
-    for i in 0..120 {
-        let f = format!("f{i:03}");
-        let v = format!("v{i:03}");
-        assert_eq!(
-            exec(&engine, &mut sess, &["HSET", "big_hash", &f, &v]),
-            RespValue::integer(1)
-        );
-    }
-    assert_eq!(table.rows_for_pk(&pk).len(), 122);
-
-    assert_eq!(
-        exec(&engine, &mut sess, &["DEL", "big_hash"]),
-        RespValue::integer(1)
-    );
-    assert_eq!(
-        table.rows_for_pk(&pk).len(),
-        1,
-        "all 120 retired sub-rows and tombstone R must be reclaimed with zero orphans"
-    );
-}
-
-/// Two-session ABA regression spanning tombstone removal and same-type recreation without TTL:
+/// Two-session ABA regression spanning root removal and same-type recreation without TTL:
 /// Session 1 reads a live hash (`v=1, r=1, t=H, exp_ms=None`) and pauses before its conditional
-/// write. Session 2 deletes the hash (tombstone + cleanup removes `R`, preserving `M`) and
+/// write. Session 2 deletes the hash (CAS removes `R`, preserving `M`) and
 /// recreates a hash without TTL (advancing to `v=2, r=1, t=H, exp_ms=None`, but with a fresh
 /// lifetime identifier `inc`). Session 1's stale mutation must fail the CAS fence, retry against
 /// the recreated hash, and never publish metadata computed from the old hash's fields.
 #[test]
-fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
+fn same_type_recreation_after_root_removal_fences_stale_mutation() {
     let (engine, table, _clock) = make_engine(10_000);
     let mut sess1 = SessionState::new(1, "ns", "cl", false);
     let ks = sess1.keyspace();
@@ -296,8 +101,8 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
             RespValue::integer(1)
         );
         assert!(
-            table_cb.rows_for_pk(&pk1_cb).len() == 1,
-            "DEL cleanup must remove root R so recreation advances to v=2, r=1"
+            table_cb.get_raw_row(&pk1_cb, schema::META_SK).is_none(),
+            "DEL must remove root R so recreation advances to v=2, r=1"
         );
         assert_eq!(
             exec(
@@ -344,8 +149,8 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
         "recreated key lifetime must allocate a distinct incarnation identifier"
     );
 
-    // Case 2: Stale `HDEL` of the sole field in lifetime 1 (planning to tombstone `R`) must not
-    // pass the fence and tombstone Session 2's recreated hash.
+    // Case 2: Stale `HDEL` of the sole field in lifetime 1 (planning to delete `R`) must not
+    // pass the fence and delete Session 2's recreated hash.
     let pk2 = schema::data_pk(&ks, b"h_aba_del").unwrap();
     assert_eq!(
         exec(
@@ -366,7 +171,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
             exec(&engine_cb2, &mut sess2, &["DEL", "h_aba_del"]),
             RespValue::integer(1)
         );
-        assert_eq!(table_cb2.rows_for_pk(&pk2_cb).len(), 1);
+        assert_eq!(table_cb2.rows_for_pk(&pk2_cb).len(), 2);
         assert_eq!(
             exec(
                 &engine_cb2,
@@ -708,12 +513,6 @@ fn dead_adopted_key_retires_through_the_highest_child() {
         }
         if expire {
             clock.advance_ms(2000);
-            assert_eq!(
-                engine
-                    .reclaim_retired_rows(&client.keyspace(), b"key", 16)
-                    .unwrap(),
-                1
-            );
             table.reap_expired_ttl_secs(3);
         } else {
             assert_eq!(
@@ -721,7 +520,7 @@ fn dead_adopted_key_retires_through_the_highest_child() {
                 RespValue::integer(1)
             );
         }
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), 2);
         assert_eq!(watermark(&table, &pk), 41);
         assert_eq!(
             exec(&engine, &mut client, &["SET", "key", "new"]),
@@ -758,7 +557,7 @@ fn adoption_compares_old_root_and_every_family_and_permanently_blocks_old_writer
             exec(&engine, &mut client, &["DEL", "key"]),
             RespValue::integer(1)
         );
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), 2);
         old.insert("v".into(), AttributeValue::N("21".into()));
         for expected in [None, Some(&observed)] {
             let err = table
@@ -776,7 +575,7 @@ fn adoption_compares_old_root_and_every_family_and_permanently_blocks_old_writer
 }
 
 #[test]
-fn expired_binary_key_replans_after_complete_cleanup() {
+fn expired_binary_key_replans_while_children_are_pending() {
     use bytes::Bytes;
     let (engine, table, clock) = make_engine(1000);
     let mut client = SessionState::new(1, "ns", "cl", false);
@@ -803,7 +602,7 @@ fn expired_binary_key_replans_after_complete_cleanup() {
             winner.execute(&mut peer, &["DEL".into(), other]),
             RespValue::integer(1)
         );
-        assert_eq!(rows.row_count(), 1);
+        assert_eq!(rows.row_count(), 3);
         assert_eq!(watermark(&rows, &partition), 2);
     }));
     assert_eq!(
@@ -814,7 +613,7 @@ fn expired_binary_key_replans_after_complete_cleanup() {
         RespValue::integer(1)
     );
     assert_eq!(watermark(&table, &pk), 3);
-    assert_eq!(table.query_calls.load(Ordering::SeqCst), before_cleanup + 1); // DEL cleanup alone
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), before_cleanup);
     assert_eq!(
         engine.execute(&mut client, &["HGET".into(), key.clone(), "old".into()]),
         RespValue::Null
@@ -823,7 +622,7 @@ fn expired_binary_key_replans_after_complete_cleanup() {
         engine.execute(&mut client, &["HGET".into(), key, "new".into()]),
         RespValue::bulk("ok")
     );
-    assert_eq!(table.row_count(), 4);
+    assert_eq!(table.row_count(), 6);
 }
 
 #[test]
@@ -886,10 +685,10 @@ fn full_publications_reject_one_extra_action_and_replayed_commits() {
             exec(&reopened, &mut client, &["DEL", "key"]),
             RespValue::integer(1)
         );
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), LIMIT - 2);
         assert!(table.transact_write(&committed).is_err());
         assert_eq!(watermark(&table, &pk), 1);
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), LIMIT - 2);
     }
 }
 
@@ -980,7 +779,7 @@ fn mset_checks_all_marks_before_publishing_and_replans_the_whole_batch() {
         );
     }));
     assert_eq!(exec(&engine, &mut client, &request), RespValue::ok());
-    assert_eq!(table.row_count(), 3 * MAX_MSET_KEYS);
+    assert_eq!(table.row_count(), 3 * MAX_MSET_KEYS + 1);
     for i in 0..MAX_MSET_KEYS {
         let pk = schema::data_pk(&client.keyspace(), format!("k{i}").as_bytes()).unwrap();
         assert_eq!(watermark(&table, &pk), 1 + u64::from(i == 0));
@@ -991,26 +790,14 @@ fn mset_checks_all_marks_before_publishing_and_replans_the_whole_batch() {
 }
 
 #[test]
-fn cleanup_before_first_publication_keeps_the_orphan_high_water_mark() {
-    let (engine, table, clock) = make_engine(1000);
+fn first_publication_preserves_orphan_high_water_mark() {
+    let (engine, table, _) = make_engine(1000);
     let mut client = SessionState::new(1, "ns", "cl", false);
     let pk = schema::data_pk(&client.keyspace(), b"retired").unwrap();
     seed(&table, &pk, schema::list_sk(85, 0));
     assert_eq!(
-        engine
-            .reclaim_retired_rows(&client.keyspace(), b"retired", 10)
-            .unwrap(),
-        1
-    );
-    assert_eq!(table.row_count(), 1);
-    assert_eq!(watermark(&table, &pk), 85);
-    drop(engine);
-    let reopened = KvEngine::new(TableId(99), table.clone(), clock, None);
-    let calls = table.query_calls.load(Ordering::SeqCst);
-    assert_eq!(
-        exec(&reopened, &mut client, &["INCR", "retired"]),
+        exec(&engine, &mut client, &["INCR", "retired"]),
         RespValue::integer(1)
     );
     assert_eq!(watermark(&table, &pk), 86);
-    assert_eq!(table.query_calls.load(Ordering::SeqCst), calls);
 }

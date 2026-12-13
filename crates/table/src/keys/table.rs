@@ -15,6 +15,11 @@ pub(crate) fn is_row_key(key: &[u8]) -> bool {
             .is_some_and(|suffix| suffix.starts_with(ROW_TAG))
 }
 
+/// Replica owning the physical KVStore row's CAS pins.
+pub(crate) fn kv_pin_key(id: TableId, key: &TableKey) -> Result<Vec<u8>> {
+    table_pk_sk_key(id, b"/pin/", key)
+}
+
 const LSI_TAG: &[u8] = b"/lsi/";
 const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";
@@ -298,4 +303,18 @@ pub fn decode_ttl_key(table_id: TableId, raw: &[u8]) -> Result<(u64, TableKey)> 
 /// Decodes `\x82tbl/<table_id_be>/cdc/<seq_be>`.
 pub fn decode_cdc_key(table_id: TableId, raw: &[u8]) -> Result<u64> {
     decode_fixed_suffix(raw, &cdc_prefix(table_id)?, "cdc sequence key", read_u64_be)
+}
+
+/// Per-table outbox. A prefix-free partition key groups all release intents
+/// ahead of that key's generation barriers, including after replay.
+pub fn kv_retirement_prefix(id: TableId) -> Result<Vec<u8>> {
+    table_header(id, &[contracts::table::kv_retirement::QUEUE_TAG], 0)
+}
+
+pub(crate) fn kv_work_key(id: TableId, pk: &KeyScalar, suffix: &[u8]) -> Result<Vec<u8>> {
+    let mut key = kv_retirement_prefix(id)?;
+    pk.validated()?.append_order_key(&mut key);
+    key.extend_from_slice(suffix);
+    check_key_len(key.len())?;
+    Ok(key)
 }

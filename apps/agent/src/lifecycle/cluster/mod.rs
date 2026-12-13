@@ -92,6 +92,7 @@ pub(super) struct ClusterControlState {
     pub(super) tls: ArcSwapOption<PeerTls>,
     pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
+    pub(super) retirement_wake: ShutdownSignal,
     pub(super) maintenance: ArcSwapOption<ActiveMaintenanceTracker>,
     pub(super) quota: ArcSwapOption<AgentQuotaRuntime>,
 }
@@ -200,6 +201,10 @@ impl ReplicationCluster {
 
     pub fn runtime(&self) -> &Arc<Runtime> {
         &self.primary_lane().runtime
+    }
+
+    pub(crate) fn retirement_signal(&self) -> ShutdownSignal {
+        self.control.retirement_wake.clone()
     }
 
     pub(super) fn wake_heartbeat(&self) {

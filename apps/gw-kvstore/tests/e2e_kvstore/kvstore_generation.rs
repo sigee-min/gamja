@@ -67,7 +67,10 @@ fn check_generation(node: &AgentNode, id: TableId, high: u64, only_mark: bool) -
     assert_eq!(schema::get_u64_attr(&mark, "high").unwrap(), Some(high));
     if only_mark {
         check_rows(node, id, &[key])?;
-        assert_zero_residual_storage(node, &[&keys::ttl_prefix(id)?])?;
+        assert_zero_residual_storage(
+            node,
+            &[&keys::ttl_prefix(id)?, &keys::kv_retirement_prefix(id)?],
+        )?;
     }
     Ok(())
 }
@@ -107,24 +110,116 @@ fn expiry_and_recreation_survive_promotion() -> Result<()> {
     }
 
     let dir = tempfile::tempdir()?;
-    for phase in ["write", "promote", "recover"] {
-        let status = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "kvstore_generation::expiry_and_recreation_survive_promotion",
-                "--nocapture",
-            ])
-            .env(ROOT, dir.path())
-            .env(PHASE, phase)
-            .env("TMPDIR", dir.path())
-            .status()?;
-        assert!(status.success(), "{phase} failed with {status}");
-        assert!(dir.path().join(phase).is_dir(), "{phase} did not complete");
+    for rows in [255, 256, 300] {
+        let case = dir.path().join(rows.to_string());
+        std::fs::create_dir(&case)?;
+        for phase in ["write", "promote", "recover"] {
+            let status = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "kvstore_generation::expiry_and_recreation_survive_promotion",
+                    "--nocapture",
+                ])
+                .env(ROOT, &case)
+                .env(PHASE, phase)
+                .env("TMPDIR", dir.path())
+                .status()?;
+            assert!(status.success(), "{phase} failed with {status}");
+            assert!(case.join(phase).is_dir(), "{phase} did not complete");
+        }
+    }
+    Ok(())
+}
+
+fn drain(node: &AgentNode, id: TableId) -> Result<()> {
+    let rt = node.table_router().unwrap().engine_for_table(id)?;
+    for _ in 0..64 {
+        rt.kv_retirement_step()?;
+        if rt
+            .engine()
+            .store()
+            .snapshot()?
+            .scan_prefix(&keys::kv_retirement_prefix(id)?, None, 1)?
+            .entries
+            .is_empty()
+        {
+            return Ok(());
+        }
+    }
+    panic!("retirement queue failed to drain")
+}
+
+fn seed(kv: &KvEngine, rows: usize) {
+    for start in (0..rows).step_by(32) {
+        let count = (rows - start).min(32);
+        let mut args = vec!["HSET".into(), "key".into()];
+        for i in start..start + count {
+            args.push(format!("old{i:04}").into());
+            // Exercise a real slab release on the final page.
+            args.push(if i + 1 == rows {
+                vec![7; 80 * 1024].into()
+            } else {
+                "secret".into()
+            });
+        }
+        assert_eq!(
+            kv.execute(&mut session(), &args),
+            RespValue::integer(count as i64)
+        );
+    }
+}
+
+fn check_terminal_commands(pair: &K4ReplicatedAgentPair, id: TableId, mut high: u64) -> Result<()> {
+    let kv = engine(pair.primary(), id);
+    for (create, remove, expected) in [
+        (
+            vec!["HSET", "key", "f", "v"],
+            vec!["HDEL", "key", "f"],
+            RespValue::integer(1),
+        ),
+        (
+            vec!["RPUSH", "key", "v"],
+            vec!["LPOP", "key"],
+            RespValue::bulk("v"),
+        ),
+        (
+            vec!["SADD", "key", "v"],
+            vec!["SREM", "key", "v"],
+            RespValue::integer(1),
+        ),
+        (
+            vec!["ZADD", "key", "1", "v"],
+            vec!["ZREM", "key", "v"],
+            RespValue::integer(1),
+        ),
+        (
+            vec!["SADD", "key", "v"],
+            vec!["EXPIRE", "key", "0"],
+            RespValue::integer(1),
+        ),
+        (
+            vec!["ZADD", "key", "1", "v"],
+            vec!["SET", "key", "string"],
+            RespValue::ok(),
+        ),
+    ] {
+        assert_eq!(command(&kv, &create), RespValue::integer(1));
+        high += 1;
+        assert_eq!(command(&kv, &remove), expected);
+        if remove[0] == "SET" {
+            high += 1;
+            drain(pair.primary(), id)?;
+            assert_eq!(command(&kv, &["GET", "key"]), RespValue::bulk("string"));
+            assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1));
+        }
+        drain(pair.primary(), id)?;
+        check_replicas(pair, id, high, true)?;
     }
     Ok(())
 }
 
 fn run_phase(root: &Path, phase: &str) -> Result<()> {
+    let rows: usize = root.file_name().unwrap().to_str().unwrap().parse().unwrap();
     let term = match phase {
         "write" => 1,
         "promote" => 2,
@@ -143,73 +238,80 @@ fn run_phase(root: &Path, phase: &str) -> Result<()> {
         .table_id;
     if phase == "write" {
         let kv = engine(pair.primary(), id);
-        assert_eq!(
-            command(&kv, &["HSET", "key", "old", "secret"]),
-            RespValue::integer(1)
-        );
-        assert_eq!(
-            command(&kv, &["PEXPIRE", "key", "1"]),
-            RespValue::integer(1)
-        );
-        check_replicas(&pair, id, 1, false)?;
+        seed(&kv, rows);
+        assert!(pair.primary().slab_fabric().cas_index().live_bytes() > 0);
+        match rows {
+            255 => assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1)),
+            256 => assert_eq!(command(&kv, &["MSET", "key", "string"]), RespValue::ok()),
+            _ => assert_eq!(
+                command(&kv, &["PEXPIRE", "key", "1"]),
+                RespValue::integer(1)
+            ),
+        }
+        check_replicas(&pair, id, if rows == 256 { 2 } else { 1 }, false)?;
     } else if phase == "promote" {
         let node = pair.primary();
         let kv = engine(node, id);
-        check_generation(node, id, 1, false)?;
         let rt = node.table_router().unwrap().engine_for_table(id)?;
-        // Sweep through the rounded TTL even if restart took less than a second.
-        let through = schema::ttl_secs_for(kv.now_ms() + 1);
-        TtlReaper::new(rt.engine()).reap_expired_once(id, through, 16)?;
-        assert_eq!(command(&kv, &["HGET", "key", "old"]), RespValue::Null);
+        if rows == 300 {
+            TtlReaper::new(rt.engine()).reap_expired_once(
+                id,
+                schema::ttl_secs_for(kv.now_ms() + 1),
+                16,
+            )?;
+        } else if rows == 256 {
+            assert_eq!(command(&kv, &["GET", "key"]), RespValue::bulk("string"));
+            assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1));
+        }
+        assert_eq!(command(&kv, &["HGET", "key", "old0000"]), RespValue::Null);
         let pk = schema::data_pk(&session().keyspace(), b"key").unwrap();
-        check_rows(
-            node,
-            id,
-            &[
-                schema::table_key(&pk, schema::WATERMARK_SK),
-                schema::table_key(&pk, schema::hash_sk(1, b"old").unwrap()),
-            ],
-        )?;
-        // Either the cleaner commits first or its root guard loses to HSET.
-        // A second sweep must converge without touching generation two.
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
             let cleanup = scope.spawn(|| {
                 start.wait();
-                kv.reclaim_retired_rows(&session().keyspace(), b"key", 16)
-                    .unwrap()
+                drain(node, id)
             });
             start.wait();
             assert_eq!(
                 command(&kv, &["HSET", "key", "new", "ok"]),
                 RespValue::integer(1)
             );
-            cleanup.join().unwrap();
-        });
-        kv.reclaim_retired_rows(&session().keyspace(), b"key", 16)
-            .unwrap();
-        check_replicas(&pair, id, 2, false)?;
-        check_rows(
-            node,
-            id,
-            &[
-                schema::table_key(&pk, schema::WATERMARK_SK),
-                schema::table_key(&pk, schema::META_SK),
-                schema::table_key(&pk, schema::hash_sk(2, b"new").unwrap()),
-                schema::key_index_key(&session().keyspace(), b"key").unwrap(),
-            ],
-        )?;
-        assert_eq!(command(&kv, &["HGET", "key", "old"]), RespValue::Null);
+            cleanup.join().unwrap()
+        })?;
+        let live = if rows == 256 { 3 } else { 2 };
+        check_replicas(&pair, id, live, false)?;
+        for replica in [pair.primary(), pair.follower()] {
+            check_rows(
+                replica,
+                id,
+                &[
+                    schema::table_key(&pk, schema::WATERMARK_SK),
+                    schema::table_key(&pk, schema::META_SK),
+                    schema::table_key(&pk, schema::hash_sk(live, b"new").unwrap()),
+                    schema::key_index_key(&session().keyspace(), b"key").unwrap(),
+                ],
+            )?;
+            assert_zero_residual_storage(
+                replica,
+                &[&keys::kv_retirement_prefix(id)?, &keys::ttl_prefix(id)?],
+            )?;
+        }
         assert_eq!(command(&kv, &["HGET", "key", "new"]), RespValue::bulk("ok"));
         assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1));
-        check_replicas(&pair, id, 2, true)?;
+        drain(node, id)?;
+        check_replicas(&pair, id, live, true)?;
     } else {
         let kv = engine(pair.primary(), id);
-        check_replicas(&pair, id, 2, true)?;
+        let high = if rows == 256 { 3 } else { 2 };
+        check_replicas(&pair, id, high, true)?;
         assert_eq!(command(&kv, &["RPUSH", "key", "x"]), RespValue::integer(1));
-        check_replicas(&pair, id, 3, false)?;
+        check_replicas(&pair, id, high + 1, false)?;
         assert_eq!(command(&kv, &["DEL", "key"]), RespValue::integer(1));
-        check_replicas(&pair, id, 3, true)?;
+        drain(pair.primary(), id)?;
+        check_replicas(&pair, id, high + 1, true)?;
+        if rows == 256 {
+            check_terminal_commands(&pair, id, high + 1)?;
+        }
     }
     pair.shutdown()
 }

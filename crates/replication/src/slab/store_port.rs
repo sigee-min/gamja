@@ -233,6 +233,10 @@ impl SlabPort for SlabFabric {
         Ok(())
     }
 
+    fn pin_owner(&self) -> Option<u32> {
+        Some(self.replica_prefix())
+    }
+
     fn compact(&self) -> Result<CompactReport> {
         self.compact_slabs_inner()
     }
