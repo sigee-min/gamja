@@ -67,7 +67,7 @@ impl<'a> SpfreshMaintainer<'a> {
         let observed_delta_state = delta_tracker.snapshot_state();
 
         let (max_ops, max_bytes) = tx_batch_limits(self.engine);
-        let mut after = None;
+        let mut resume = None;
         loop {
             let generation = self.engine.posting_generation(table_id).upgradable_read();
             let snap = self.engine.store.snapshot()?;
@@ -77,13 +77,8 @@ impl<'a> SpfreshMaintainer<'a> {
                 &target,
                 config.clone(),
             )?;
-            let batch = collect_delta_batch(
-                &snap,
-                &target,
-                &index_state.old_manifest,
-                after.as_deref(),
-                max_bytes,
-            )?;
+            let batch =
+                collect_delta_batch(&snap, &target, &index_state.old_manifest, resume, max_bytes)?;
             let reconcile = index_state.needs_reconcile.then_some(ManifestReconcile {
                 manifest_key: &index_state.manifest_key,
                 old_manifest: &index_state.old_manifest,
@@ -166,10 +161,10 @@ impl<'a> SpfreshMaintainer<'a> {
             };
             let post_gen = self.engine.store.generation()?;
             self.engine.bridge.after_commit(&ctx, post_gen)?;
-            // The write epoch spans all windows. Replacements behind the
-            // cursor survive compare-and-clear and prevent a false clean mark.
-            after = batch.resume_after;
-            if after.is_none() {
+            // The write epoch spans all windows. Appends beyond the frozen
+            // tail and replacements behind the cursor prevent a false clean mark.
+            resume = batch.resume;
+            if resume.is_none() {
                 delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
                 return Ok(result);
             }

@@ -1792,7 +1792,7 @@ fn bounded_delta_windows_keep_overwrites_and_resume_after_reopen() -> Result<()>
         None,
         budget,
     )?;
-    assert!(batch.resume_after.is_some());
+    assert!(batch.resume.is_some());
     let retained = batch
         .delta_keys_to_clear
         .iter()
@@ -1861,5 +1861,87 @@ fn bounded_delta_windows_keep_overwrites_and_resume_after_reopen() -> Result<()>
     )?;
     assert_eq!(maint.maintain_once(tid, "vec-idx")?.compacted_vectors, 41);
     assert_eq!(super::persist::INVENTORY_VISITS.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn maintenance_defers_higher_keys_appended_between_windows() -> Result<()> {
+    use crate::test_support::vec_req;
+    use contracts::table::VectorSearchPort;
+    const DIM: usize = 1024;
+    const TID: TableId = TableId(724);
+
+    fn insert(engine: &TableEngine, i: i64) -> Result<()> {
+        put(
+            engine,
+            TID,
+            make_item("row", i, i, "c", "t", None, Some(unit_vec(i as u64, DIM))),
+        )
+    }
+
+    #[derive(Default)]
+    struct AppendOnce(parking_lot::Mutex<std::sync::Weak<TableEngine>>);
+    impl KvDurabilityPort for AppendOnce {
+        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            // Disarm before the inserts invoke their own commit callbacks.
+            let writer = std::mem::take(&mut *self.0.lock());
+            if let Some(engine) = writer.upgrade() {
+                let vidx = keys::deterministic_index_id("vec-idx");
+                let count = read_manifest(&engine.store.snapshot()?, TID, vidx)?.vector_count;
+                assert!((1..40).contains(&count));
+                insert(&engine, 40)?;
+                insert(&engine, 41)?;
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("append.img"), 32 << 20)?,
+        Limits {
+            max_transfer_bytes: 128 * 1024,
+            ..Limits::default()
+        },
+    )?);
+    let bridge = Arc::new(AppendOnce::default());
+    let engine = Arc::new(TableEngine::with_bridge_for_test(
+        store.clone(),
+        bridge.clone(),
+    ));
+    engine.create_table(&full_schema(
+        TID,
+        "append",
+        QuantizationKind::Float32,
+        DIM as u16,
+        1,
+    ))?;
+    for i in 0..40 {
+        insert(&engine, i)?;
+    }
+    let maint = SpfreshMaintainer::new(&engine);
+    let vidx = keys::deterministic_index_id("vec-idx");
+    let tracker = engine.vec_delta_tracker(TID, vidx);
+    let prefix = keys::vec_delta_index_prefix(TID, vidx)?;
+    *bridge.0.lock() = Arc::downgrade(&engine);
+    assert_eq!(maint.maintain_once(TID, "vec-idx")?.compacted_vectors, 40);
+    assert!(!tracker.is_clean_empty_at(store.generation()?));
+    let pending = store.snapshot()?.scan_prefix(&prefix, None, 3)?;
+    assert_eq!(pending.entries.len(), 2);
+    for (i, (key, _)) in (40..42).zip(&pending.entries) {
+        let expected = tkey("row", Some(i));
+        assert_eq!(*key, keys::vec_delta_key(TID, vidx, &expected)?);
+        let query = vec_req(TID, "vec-idx", unit_vec(i as u64, DIM), 1);
+        assert_eq!(engine.vector_query(&query)?.hits[0].key, expected);
+    }
+    assert_eq!(maint.maintain_once(TID, "vec-idx")?.compacted_vectors, 42);
+    assert!(
+        store
+            .snapshot()?
+            .scan_prefix(&prefix, None, 1)?
+            .entries
+            .is_empty()
+    );
+    assert!(tracker.is_clean_empty_at(store.generation()?));
     Ok(())
 }

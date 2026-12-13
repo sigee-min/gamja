@@ -18,7 +18,7 @@ use contracts::{
     table::{TableId, TableKey},
 };
 use model::{Error, Result};
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 use vector::spfresh::{
     CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SpfreshConfig,
     VectorDelete, VectorRecordId, VectorUpsert, apply_mutations,
@@ -82,8 +82,13 @@ pub(super) struct Delta {
     pub(super) vector: Option<Vec<f32>>,
 }
 
+pub(super) struct DeltaCursor {
+    after: Vec<u8>,
+    through: Vec<u8>,
+}
+
 pub(super) struct CollectedDeltaBatch {
-    pub(super) resume_after: Option<Vec<u8>>,
+    pub(super) resume: Option<DeltaCursor>,
     pub(super) pending_upserts: Vec<PendingUpsert>,
     pub(super) deletes: Vec<VectorDelete>,
     pub(super) deleted_records: Vec<(VectorRecordId, Vec<u8>)>,
@@ -134,11 +139,11 @@ pub(super) fn collect_delta_batch(
     snap: &Snapshot,
     target: &IndexTarget,
     old_manifest: &VecIndexManifest,
-    after: Option<&[u8]>,
+    resume: Option<DeltaCursor>,
     budget: usize,
 ) -> Result<CollectedDeltaBatch> {
     let mut batch = CollectedDeltaBatch {
-        resume_after: None,
+        resume: None,
         pending_upserts: Vec::new(),
         deletes: Vec::new(),
         deleted_records: Vec::new(),
@@ -156,12 +161,16 @@ pub(super) fn collect_delta_batch(
     // Reserve a quarter for the current scan page, including worst-case keys.
     let page_budget = budget / 4;
     let page_size = page_budget / (volume::tree::MAX_KEY_BYTES + target.dim * size_of::<f32>() + 5);
+    let after = resume.as_ref().map(|r| r.after.as_slice());
+    let upper = resume
+        .as_ref()
+        .map_or(Bound::Unbounded, |r| Bound::Included(r.through.as_slice()));
     let mut cursor =
         PageCursorIter::from_fetcher(&delta_prefix, page_size, |cursor: Option<&[u8]>, limit| {
-            snap.scan_prefix(&delta_prefix, cursor.or(after), limit)
+            snap.scan_prefix_bounded(&delta_prefix, cursor.or(after), upper, false, limit)
         });
     let mut remaining = budget - page_budget;
-    batch.resume_after = cursor.visit_until(|k, v| {
+    let next = cursor.visit_until(|k, v| {
         let charge = k.len() * 3 + v.len() + size_of::<PendingUpsert>() + size_of::<Delta>();
         if charge > remaining
             && let Some(last) = batch.delta_keys_to_clear.last()
@@ -224,6 +233,22 @@ pub(super) fn collect_delta_batch(
         Ok(ControlFlow::Continue(()))
     })?;
 
+    drop(cursor); // Release the forward page before probing the tail.
+    if let Some(after) = next {
+        // Only a multi-window drain needs a reverse seek. Freeze the tail on
+        // its first snapshot so increasing keys cannot extend the lock hold.
+        let through = match resume {
+            Some(cursor) => cursor.through,
+            None => snap
+                .scan_prefix_bounded(&delta_prefix, None, Bound::Unbounded, true, 1)?
+                .entries
+                .first()
+                .ok_or_else(|| Error::corruption("missing SPFresh delta tail"))?
+                .0
+                .clone(),
+        };
+        batch.resume = Some(DeltaCursor { after, through });
+    }
     Ok(batch)
 }
 
