@@ -7,6 +7,7 @@ mod bridge;
 mod embedder;
 mod gsi_router;
 mod metrics;
+mod partition_directory;
 mod platform;
 mod split_ops;
 mod workers;
@@ -40,8 +41,7 @@ use contracts::{
         AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
         BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
         DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
-        MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
+        MultiVectorQueryReq, MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
         ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort,
         TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
@@ -558,67 +558,5 @@ impl StreamConsumerPort for TableRuntime {
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
         self.timed_write(|| self.engine.apply_gsi_batch(req))
-    }
-}
-
-impl TableRuntime {
-    // A local fence may cover only part of the keyspace. Only the controller
-    // can return a complete directory once a table spans multiple groups.
-    fn local_partition(&self, table_id: TableId) -> Result<PartitionRange> {
-        self.timed_read(|| {
-            let fence = self.engine.split_state(table_id)?;
-            if fence.role == contracts::table::SplitSealRole::TargetAbort {
-                return Err(model::Error::NotFound);
-            }
-            let part = PartitionRange {
-                id: self.config.partition_id,
-                table_id,
-                start_key: fence.start_pk,
-                end_key: fence.end_pk,
-                group_id: self.config.group_id,
-                epoch: fence.epoch.max(1),
-            };
-            part.validate()?;
-            Ok(part)
-        })
-    }
-}
-
-impl PartitionDirectoryPort for TableRuntime {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.timed_read(|| self.engine.get_table_schema(table_id).map(|s| (*s).clone()))
-    }
-
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.timed_read(|| {
-            self.engine
-                .get_table_schema_by_name(name)
-                .map(|s| (*s).clone())
-        })
-    }
-
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        let part = self.local_partition(table_id)?;
-        let snap = PartitionDirectorySnapshot {
-            table_id,
-            epoch: part.epoch,
-            partitions: vec![part],
-        };
-        snap.validate()?;
-        Ok(snap)
-    }
-
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        let part = self.local_partition(table_id)?;
-        part.contains(pk_bytes)
-            .then_some(part)
-            .ok_or(model::Error::NotFound)
-    }
-
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.engine
-            .get_table_schema(table_id)
-            .ok()
-            .map(|s| s.is_platform_managed())
     }
 }
