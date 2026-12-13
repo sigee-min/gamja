@@ -108,7 +108,7 @@ pub fn has_live_child(snap: &Snapshot, parent: &BranchId) -> Result<bool> {
     let found = snap
         .scan_prefix_iter(keys::META, volume::tree::MAX_SCAN)
         .visit_until(|_, raw| {
-            let entry = decode_ref(raw)?;
+            let entry = crate::codec::decode_ref(raw)?;
             if entry.status != BranchStatus::Deleted && entry.parent_branch.as_ref() == Some(parent)
             {
                 Ok(std::ops::ControlFlow::Break(()))

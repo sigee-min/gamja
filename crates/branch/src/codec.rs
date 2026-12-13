@@ -4,8 +4,8 @@
 
 use contracts::branch::{
     BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope, BranchStatus,
-    MAX_BRANCH_ID_BYTES, MAX_BRANCH_OWNER_BYTES, MAX_BRANCH_SCOPE_BYTES,
-    MAX_MERGE_ID_BYTES, MergeStrategy, validate_merge_id,
+    MAX_BRANCH_ID_BYTES, MAX_BRANCH_OWNER_BYTES, MAX_BRANCH_SCOPE_BYTES, MAX_MERGE_ID_BYTES,
+    MergeStrategy, validate_merge_id,
 };
 use model::{
     Error, Result,
@@ -62,7 +62,8 @@ fn write_common_fields(w: &mut BinaryWriter, version: u16, meta: &BranchRef) -> 
     w.write_u8(match meta.status {
         BranchStatus::Active => 0,
         BranchStatus::Merged => 1,
-        BranchStatus::Deleted => 2,BranchStatus::Merging=>3,
+        BranchStatus::Deleted => 2,
+        BranchStatus::Merging => 3,
     });
     Ok(())
 }
@@ -151,7 +152,8 @@ fn read_common_fields(r: &mut BinaryReader<'_>, expected_version: u16) -> Result
     let status = match r.read_u8()? {
         0 => BranchStatus::Active,
         1 => BranchStatus::Merged,
-        2 => BranchStatus::Deleted,3=>BranchStatus::Merging,
+        2 => BranchStatus::Deleted,
+        3 => BranchStatus::Merging,
         other => {
             return Err(Error::Corruption(
                 format!("corrupt BranchRef: unknown status tag {other}").into(),

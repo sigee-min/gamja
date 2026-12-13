@@ -1,0 +1,83 @@
+//! Typed comparison and merge entry points on the branch catalog.
+use super::BranchStore;
+use crate::branch::diff_merge::{self, DiffReadStats};
+use branch::keys;
+use contracts::branch::{
+    DiffBranchReq, DiffPage, MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeReport,
+};
+use model::Result;
+
+impl BranchStore {
+    /// Compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
+    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
+        Ok(self.diff_branches_with_stats(req)?.0)
+    }
+
+    /// Compute `O(|delta|)` typed differences and return exact data-key read counters.
+    pub fn diff_branches_with_stats(
+        &self,
+        req: &DiffBranchReq,
+    ) -> Result<(DiffPage, DiffReadStats)> {
+        req.validate()?;
+        let before = self.store.logical_key_reads();
+        let page = diff_merge::diff_branches(&self.store, &self.registry, req)?;
+        Ok((
+            page,
+            DiffReadStats {
+                logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
+            },
+        ))
+    }
+
+    /// Merge `source_branch` into `target_branch` through registered per-service write-path appliers.
+    pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        Ok(self
+            .merge_branch_with_page_size(req, MAX_BRANCH_DIFF_LIMIT)?
+            .0)
+    }
+
+    /// Merge `source_branch` with an explicit page size (bounded to `1..=1000`) and return read stats.
+    pub fn merge_branch_with_page_size(
+        &self,
+        req: &MergeBranchReq,
+        page_size: usize,
+    ) -> Result<(MergeReport, DiffReadStats)> {
+        self.merge_branch_checked(req, page_size, |_| Ok(()))
+    }
+
+    /// Routed callers validate merge-ID uniqueness across shards while the canonical execution
+    /// lock is held. A single-store caller has no additional shards to check.
+    pub fn merge_branch_checked(
+        &self,
+        req: &MergeBranchReq,
+        page_size: usize,
+        check_identity: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<(MergeReport, DiffReadStats)> {
+        req.validate()?;
+        let before = self.store.logical_key_reads();
+        let report = diff_merge::merge_branch_with_page_size(
+            &self.store,
+            self.bridge(),
+            &self.registry,
+            req,
+            self.now_ms(),
+            page_size,
+            check_identity,
+        )?;
+        Ok((
+            report,
+            DiffReadStats {
+                logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
+            },
+        ))
+    }
+
+    /// A retained merge identity is never reusable on another shard or incarnation.
+    pub fn has_merge_id(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .snapshot()?
+            .get_with(&keys::branch_merge_key(id)?, |_| Ok(()))?
+            .is_some())
+    }
+}

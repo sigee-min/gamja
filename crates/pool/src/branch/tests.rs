@@ -681,7 +681,11 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
             .with_applier(applier.clone())
             .with_table_decoder(Arc::new(FakeTableDecoder)),
     );
-    let branches = BranchStore::new(Arc::clone(&store)).with_merge_registry(registry);
+    let branches = BranchStore::new(
+        Arc::clone(&store),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
+    .with_merge_registry(registry);
     let row_key = |id: &str| {
         [
             b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".as_slice(),
@@ -2860,6 +2864,14 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
     objects.delete_object(ds, "deleted.txt", ObjectCondition::Any)?;
     objects.rename_object(ds, "ren-src.txt", "ren-dst.txt")?;
 
+    drop(objects);
+    drop(branches);
+    drop(pool);
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let branches = BranchStore::new(
+        pool.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     // Verify EVERY single key on the branch still resolves to its exact pre-branch live receipt!
     let view = branches.open_view(&bid, None)?;
     let assert_branch_matches = |key: &str, expected: &model::ObjectInfo| {
@@ -2871,6 +2883,17 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
         let model::ObjectReference::Blob(receipt) = &expected.reference else {
             panic!("expected Blob reference for '{key}'");
         };
+        let objects::BranchObjectEntry::LiveReceipt {
+            receipt: retained, ..
+        } = objects::decode_branch_entry(&raw).unwrap()
+        else {
+            panic!("lost receipt")
+        };
+        let mut body = Vec::new();
+        pool.blob()
+            .read_range(&retained, 0, expected.size, &mut body)
+            .unwrap();
+        assert_eq!(blake3::hash(&body).as_bytes(), &receipt.content_hash.0);
         let expected_bytes = contracts::branch_cow::encode_object_preimage_bytes(Some((
             receipt,
             &expected.application_metadata,

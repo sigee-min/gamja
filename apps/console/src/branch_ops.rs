@@ -8,9 +8,8 @@
 use crate::shared::controller_unavailable;
 use contracts::{
     branch::{
-        AsOfPoint, DiffPage, BranchFrameFormat, BranchId, BranchOwner, BranchPort,
-        BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
-        MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchPort, BranchRef, BranchScope,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
 };

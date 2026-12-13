@@ -23,9 +23,9 @@ pub mod branch;
 #[cfg(feature = "object")]
 pub mod branch_cow;
 #[cfg(feature = "object")]
-mod branch_owner;
-#[cfg(feature = "object")]
 pub mod branch_merge;
+#[cfg(feature = "object")]
+mod branch_owner;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
 #[cfg(feature = "object")]
@@ -110,10 +110,11 @@ pub use auto_rag::{
 };
 #[cfg(feature = "object")]
 pub use branch::{
-    BranchFrameFormat, BranchFrameFormatSource, BranchOwner, MAX_BRANCH_OWNER_BYTES, ApplyReport, AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchMergeApplier,
-    BranchPort, BranchRef, BranchScope, BranchSelector, BranchStatus, CreateBranchReq,
-    DeleteBranchReq, DiffBranchReq, DiffKey, DiffPage, MAIN_BRANCH, MemberService, MergeBranchReq,
-    MergeCtx, MergeReport, MergeStrategy, TableMergePort, TypedChange, TypedChangePayload,
+    ApplyReport, AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchFrameFormat,
+    BranchFrameFormatSource, BranchId, BranchMergeApplier, BranchOwner, BranchPort, BranchRef,
+    BranchScope, BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+    DiffKey, DiffPage, MAIN_BRANCH, MAX_BRANCH_OWNER_BYTES, MergeBranchReq, MergeCtx, MergeReport,
+    MergeStrategy, TableMergePort, TypedChange, TypedChangePayload,
 };
 #[cfg(feature = "object")]
 pub use branch_stack::{

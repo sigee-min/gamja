@@ -7,9 +7,9 @@ use super::{
     registry::MergeApplierRegistry,
 };
 use branch::{
-    codec::{MergeProgress, decode_merge_progress, encode_merge_progress, encode_ref},
+    codec::{MergeProgress, decode_merge_progress, encode_branch_rewrite, encode_merge_progress},
     keys,
-    view::get_branch_from_snapshot,
+    view::{get_branch_from_snapshot, stored_branch_from_snapshot},
 };
 use contracts::{
     branch::{
@@ -97,23 +97,20 @@ pub(super) fn merge_branch_with_page_size(
     check_identity(&merge_id)?;
     let merge_key = keys::branch_merge_key(&merge_id)?;
 
-    let (mut source_ref, mut progress) = {
+    let (source_ref, mut progress) = {
         let _catalog = keys::lock_catalog();
         let _source = keys::lock_overlay(&req.source_branch);
         let snap = store.snapshot()?;
-        let mut source = get_branch_from_snapshot(&snap, &req.source_branch)?;
+        let (mut source, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
         let binding = snap.get(&binding_key)?;
         let existing = snap.get_with(&merge_key, decode_merge_progress)?;
         let recovering = existing.as_ref().is_some_and(|progress| {
             !progress.completed
                 && progress.strategy == MergeStrategy::FailOnConflict
-                && match source.scope {
-                    BranchScope::Table(_) => req.strategy == MergeStrategy::PreferMain,
-                    _ => {
-                        has_no_committed_effects(progress)
-                            && req.strategy != MergeStrategy::FailOnConflict
-                    }
-                }
+                && (req.strategy == MergeStrategy::PreferMain
+                    || (has_no_committed_effects(progress)
+                        && matches!(source.scope, BranchScope::Bucket(_))
+                        && req.strategy == MergeStrategy::PreferBranch))
         });
         let mut progress = match existing {
             Some(progress) => {
@@ -189,9 +186,7 @@ pub(super) fn merge_branch_with_page_size(
                             "no registered service merge applier".into(),
                         ));
                     }
-                    if req.strategy == MergeStrategy::FailOnConflict
-                        && is_conflict(&change.typed.entry)
-                    {
+                    if req.strategy == MergeStrategy::FailOnConflict && change.main_changed {
                         conflicts.push(change.typed.entry.clone());
                     }
                 }
@@ -210,6 +205,7 @@ pub(super) fn merge_branch_with_page_size(
                         store,
                         bridge,
                         &mut source,
+                        format,
                         &binding_key,
                         &merge_key,
                     )?;
@@ -240,7 +236,7 @@ pub(super) fn merge_branch_with_page_size(
                 &[
                     OwnedKvOp::Put(
                         keys::branch_meta_key(&source.branch_id),
-                        encode_ref(&source)?,
+                        encode_branch_rewrite(&source, format, format)?,
                     ),
                     OwnedKvOp::Put(binding_key.clone(), merge_id.as_bytes().to_vec()),
                     OwnedKvOp::Put(merge_key.clone(), encode_merge_progress(&progress)?),
@@ -280,7 +276,7 @@ pub(super) fn merge_branch_with_page_size(
                 now_ms,
                 cursor: change.raw_key,
             };
-            if service != MemberService::Table && is_conflict(&change.typed.entry) {
+            if service != MemberService::Table && change.main_changed {
                 if req.strategy == MergeStrategy::FailOnConflict {
                     if has_no_committed_effects(&progress) {
                         unfence_zero_effect_merge(
@@ -351,18 +347,22 @@ pub(super) fn merge_branch_with_page_size(
                     return Ok(report(&progress, vec![entry]));
                 }
             }
-            if service == MemberService::Table {
+            if service == MemberService::Table
+                || matches!(
+                    outcome,
+                    ApplyOutcome::Advanced(ApplyReport { applied: 1, .. })
+                )
+            {
                 let durable = store
                     .snapshot()?
                     .get_with(&merge_key, decode_merge_progress)?;
                 if durable.as_ref() != Some(&progress) {
                     return Err(Error::Corruption(
-                        "table merge effect did not atomically advance its checkpoint".into(),
+                        "service merge effect did not atomically advance its checkpoint".into(),
                     ));
                 }
             } else {
-                // S3 publication and checkpoint will be unified at its native mutation boundary
-                // after the branch-registry change; the table path has no separate checkpoint.
+                // A conditional write lost a race under PreferMain. Only the skip is durable.
                 commit_branch_ops(
                     store,
                     bridge,
@@ -382,7 +382,7 @@ pub(super) fn merge_branch_with_page_size(
         let _catalog = keys::lock_catalog();
         let _source = keys::lock_overlay(&req.source_branch);
         let snap = store.snapshot()?;
-        source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
+        let (mut source_ref, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
         if source_ref.status != BranchStatus::Merging
             || snap.get(&binding_key)?.as_deref() != Some(merge_id.as_bytes())
             || snap.get_with(&merge_key, decode_merge_progress)?.as_ref() != Some(&progress)
@@ -404,7 +404,7 @@ pub(super) fn merge_branch_with_page_size(
             &[
                 OwnedKvOp::Put(
                     keys::branch_meta_key(&req.source_branch),
-                    encode_ref(&source_ref)?,
+                    encode_branch_rewrite(&source_ref, format, format)?,
                 ),
                 OwnedKvOp::Put(merge_key, encode_merge_progress(&progress)?),
             ],
@@ -433,7 +433,7 @@ fn unfence_zero_effect_merge(
     let _catalog = keys::lock_catalog();
     let _source = keys::lock_overlay(source_branch);
     let snap = store.snapshot()?;
-    let mut source = get_branch_from_snapshot(&snap, source_branch)?;
+    let (mut source, format) = stored_branch_from_snapshot(&snap, source_branch)?;
     if source.status != BranchStatus::Merging
         || snap.get(binding_key)?.as_deref() != Some(merge_id.as_bytes())
         || snap.get_with(merge_key, decode_merge_progress)?.as_ref() != Some(expected)
@@ -443,13 +443,14 @@ fn unfence_zero_effect_merge(
         ));
     }
     drop(snap);
-    unfence_zero_effect_merge_locked(store, bridge, &mut source, binding_key, merge_key)
+    unfence_zero_effect_merge_locked(store, bridge, &mut source, format, binding_key, merge_key)
 }
 
 fn unfence_zero_effect_merge_locked(
     store: &Arc<Store>,
     bridge: &dyn KvDurabilityPort,
     source: &mut contracts::branch::BranchRef,
+    format: contracts::branch::BranchFrameFormat,
     binding_key: &[u8],
     merge_key: &[u8],
 ) -> Result<()> {
@@ -460,7 +461,7 @@ fn unfence_zero_effect_merge_locked(
         &[
             OwnedKvOp::Put(
                 keys::branch_meta_key(&source.branch_id),
-                encode_ref(source)?,
+                encode_branch_rewrite(source, format, format)?,
             ),
             OwnedKvOp::Delete(binding_key.to_vec()),
             OwnedKvOp::Delete(merge_key.to_vec()),
@@ -489,10 +490,6 @@ fn report(progress: &MergeProgress, conflicts: Vec<BranchDiffEntry>) -> MergeRep
         committed_generation: progress.committed_generation,
         merged_at_ms: progress.merged_at_ms,
     }
-}
-
-fn is_conflict(entry: &BranchDiffEntry) -> bool {
-    entry.main_etag != entry.base_etag
 }
 
 fn generate_merge_id() -> Result<String> {

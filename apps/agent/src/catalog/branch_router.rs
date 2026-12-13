@@ -9,9 +9,9 @@ use contracts::{
     ObjectService,
     block::VolumeId,
     branch::{
-        AsOfPoint, DiffPage, TableMergePort, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
-        BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-        MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
+        BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq,
+        MergeReport, TableMergePort,
     },
     containers::{Directory, Kind as ContainerKind, RetireKind},
     table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
@@ -20,7 +20,7 @@ use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{
     MicroStoreRouter, MicroStoreShard,
     branch::{
-        BlobPortResolver, DecodedTableRow, MergeApplierRegistry, S3MergeApplier,
+        DecodedTableRow, MergeApplierRegistry, MergeRuntimeResolver, S3MergeApplier,
         TableBranchDecoder, TableMergeApplier,
     },
 };
@@ -69,12 +69,12 @@ fn build_merge_registry(
     let decoder: Arc<dyn TableBranchDecoder> = Arc::new(MicroStoreTableBranchDecoder {
         table_router: Arc::clone(table_router),
     });
-    let blob_router = Arc::clone(router);
-    let blob_resolver: BlobPortResolver = Arc::new(move |dataset: DatasetId| {
-        let shard = blob_router.shard_for_dataset_healthy(dataset)?;
-        Ok(shard.pool().blob())
+    let runtime_router = Arc::clone(router);
+    let runtime_resolver: MergeRuntimeResolver = Arc::new(move |dataset: DatasetId| {
+        let shard = runtime_router.shard_for_dataset_healthy(dataset)?;
+        Ok(shard.runtime().clone())
     });
-    let s3_applier = S3MergeApplier::new(Arc::clone(&objects), blob_resolver);
+    let s3_applier = S3MergeApplier::new(runtime_resolver);
     Arc::new(
         MergeApplierRegistry::new()
             .with_applier(Arc::new(TableMergeApplier::new(table_port)))
@@ -399,6 +399,11 @@ impl MicroStoreBranchRouter {
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
         let shard = self.shard_for_branch(&req.source_branch)?;
+        let source = shard.branch_store().get_branch(&req.source_branch)?;
+        let _admission = self
+            .dataset_for_branch_create(&source.scope)?
+            .map(|dataset| self.catalog.enter(dataset))
+            .transpose()?;
         let (report, _) = shard
             .branch_store()
             .with_merge_registry(Arc::clone(&self.merge_registry))

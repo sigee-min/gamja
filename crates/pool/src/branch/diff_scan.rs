@@ -7,7 +7,7 @@ use super::{
 };
 use branch::{
     iter::{RangeScanner, ScanRange},
-    keys::{self, OverlayEntry},
+    keys,
     view::{View, get_branch_from_snapshot},
 };
 use contracts::{
@@ -19,10 +19,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
-use std::{
-    collections::{BTreeSet, VecDeque},
-    ops::ControlFlow,
-};
+use std::collections::{BTreeSet, VecDeque};
 use volume::Snapshot;
 
 pub(super) struct ScannedPage {
@@ -34,6 +31,7 @@ pub(super) struct ScannedPage {
 pub(super) struct ScannedChange {
     pub(super) raw_key: Vec<u8>,
     pub(super) typed: TypedChange,
+    pub(super) main_changed: bool,
 }
 
 pub(super) struct ScanCtx<'a> {
@@ -57,8 +55,8 @@ pub(super) fn scan_typed_page(
         (source, Some(target))
             if !ctx.source_ref.branch_id.is_main()
                 && source != target
-                && (matches!(source, BranchScope::Table(_))
-                    || matches!(target, BranchScope::Table(_))) =>
+                && (matches!(source, BranchScope::Table(_) | BranchScope::Bucket(_))
+                    || matches!(target, BranchScope::Table(_) | BranchScope::Bucket(_))) =>
         {
             return Err(Error::InvalidArgument(
                 "branch diff requires matching scopes".into(),
@@ -67,13 +65,45 @@ pub(super) fn scan_typed_page(
         (_, Some(target)) if ctx.source_ref.branch_id.is_main() => target,
         (source, _) => source,
     };
-    let table_prefix = match scope {
+    let scope_prefix = match scope {
+        BranchScope::Bucket(_) if !target_branch.is_main() => {
+            use contracts::branch_cow::{branch_obj_prefix, pins};
+            let member = target_ref.as_ref().ok_or(Error::NotFound)?;
+            let pin_keys = super::catalog::matching_history_pin_keys(
+                ctx.snap,
+                member.base_generation,
+                &member.branch_id,
+                pins::HistoryPinKind::Branch,
+            )?;
+            let [pin] = pin_keys.as_slice() else {
+                return Err(Error::Conflict(
+                    "bucket diff requires one scoped history pin".into(),
+                ));
+            };
+            let dataset = pins::decode(pin, &[])?.dataset;
+            if !ctx.source_ref.branch_id.is_main()
+                && ctx
+                    .snap
+                    .get(&pins::key(
+                        ctx.source_ref.base_generation,
+                        dataset,
+                        pins::HistoryPinKind::Branch,
+                        ctx.source_ref.branch_id.as_str(),
+                    ))?
+                    .is_none()
+            {
+                return Err(Error::Conflict(
+                    "bucket pins refer to different datasets".into(),
+                ));
+            }
+            Some(branch_obj_prefix(dataset))
+        }
         BranchScope::Table(name) => Some(table_decoder(ctx)?.row_prefix(ctx.snap, name)?),
         _ => None,
     };
-    let range_end = table_prefix.as_deref().and_then(keys::prefix_end);
+    let range_end = scope_prefix.as_deref().and_then(keys::prefix_end);
     let range = ScanRange {
-        start_inclusive: table_prefix.as_deref().unwrap_or_default(),
+        start_inclusive: scope_prefix.as_deref().unwrap_or_default(),
         end_exclusive: range_end.as_deref(),
         after_exclusive,
         forward: true,
@@ -86,9 +116,12 @@ pub(super) fn scan_typed_page(
     let table_end = keys::prefix_end(TABLE_KEY_PREFIX);
     if !ctx.merge_candidates
         && !target_branch.is_main()
-        && matches!(scope, BranchScope::Table(_) | BranchScope::Namespace(_))
+        && matches!(
+            scope,
+            BranchScope::Table(_) | BranchScope::Namespace(_) | BranchScope::Bucket(_)
+        )
     {
-        let table_range = if table_prefix.is_some() {
+        let scope_range = if scope_prefix.is_some() {
             range
         } else {
             ScanRange {
@@ -105,7 +138,7 @@ pub(super) fn scan_typed_page(
                     ctx.snap,
                     id,
                     *cutoff,
-                    table_range,
+                    scope_range,
                 )?)));
             }
         }
@@ -117,7 +150,7 @@ pub(super) fn scan_typed_page(
             };
             let max_gen = (!ctx.source_ref.branch_id.is_main())
                 .then(|| source_view.as_of_gen.max(target_view.as_of_gen));
-            let history_prefix = table_prefix.as_deref().unwrap_or(TABLE_KEY_PREFIX);
+            let history_prefix = scope_prefix.as_deref().unwrap_or(TABLE_KEY_PREFIX);
             let candidates = collect_changed_candidates(
                 ctx.snap,
                 history_prefix,
@@ -180,7 +213,13 @@ pub(super) fn scan_typed_page(
             break;
         }
         last_raw_key = Some(user_key.clone());
+        let main_changed = typed.entry.main_etag != typed.entry.base_etag
+            || (ctx.merge_candidates
+                && typed.entry.service == MemberService::S3
+                && branch::view::read_base_at(ctx.snap, None, inherited.as_of_gen, &user_key)?
+                    .is_some());
         changes.push(ScannedChange {
+            main_changed,
             raw_key: user_key,
             typed,
         });
@@ -249,8 +288,6 @@ fn collect_changed_candidates(
     Ok(keys.into_iter().collect())
 }
 
-// S3 historical record capture is sequenced with the native object transaction change; only
-// table historical candidates can be resolved by the existing branch history at this point.
 enum ExtraScanner<'a> {
     Overlay(Box<RangeScanner<'a>>),
     Changed(VecDeque<Vec<u8>>),
@@ -288,7 +325,13 @@ fn classify_typed_change(
     target_main: bool,
 ) -> Result<Option<TypedChange>> {
     if let Some((dataset_id, obj_key)) = parse_dataset_obj_key(user_key) {
-        return classify_s3_change(ctx, user_key, dataset_id, obj_key, src_val, dst_val);
+        let base = inherited.get_key(ctx.snap, user_key)?.map(|v| v.to_vec());
+        let target = if target_main {
+            None
+        } else {
+            target_view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
+        };
+        return classify_s3_change(ctx, dataset_id, obj_key, src_val, base, target);
     }
     if user_key.starts_with(TABLE_KEY_PREFIX) {
         return classify_table_change(
@@ -309,11 +352,11 @@ fn classify_typed_change(
 
 fn classify_s3_change(
     ctx: &mut ScanCtx<'_>,
-    user_key: &[u8],
     dataset_id: model::DatasetId,
     obj_key: &str,
     src_val: Option<&OverlayVal>,
-    dst_val: Option<&OverlayVal>,
+    base: OverlayVal,
+    target: OverlayVal,
 ) -> Result<Option<TypedChange>> {
     let bucket = match &ctx.source_ref.scope {
         BranchScope::Bucket(b) => b.clone(),
@@ -326,7 +369,8 @@ fn classify_s3_change(
     let main_etag = main_info.as_ref().map(object_info_etag);
     let main_version = main_info.as_ref().map(|info| info.version);
 
-    let (branch_etag, receipt, app_meta) = match src_val {
+    let resolved = src_val.or_else(|| base.as_ref().map(|_| &base));
+    let (branch_etag, receipt, app_meta) = match resolved {
         Some(Some(raw)) => match decode_branch_entry(raw)? {
             BranchObjectEntry::LiveReceipt {
                 receipt,
@@ -346,14 +390,11 @@ fn classify_s3_change(
     let main_metadata = main_info
         .as_ref()
         .map(|info| info.application_metadata.as_slice());
-    let branch_metadata = match src_val {
+    let branch_metadata = match resolved {
         Some(_) => receipt.as_ref().map(|_| app_meta.as_slice()),
         None => main_metadata,
     };
-    let dst_entry = dst_val
-        .and_then(Option::as_deref)
-        .map(decode_branch_entry)
-        .transpose()?;
+    let dst_entry = target.as_deref().map(decode_branch_entry).transpose()?;
     let (target_etag, target_metadata) = match &dst_entry {
         Some(BranchObjectEntry::LiveReceipt {
             receipt,
@@ -364,22 +405,24 @@ fn classify_s3_change(
             Some(application_metadata.as_slice()),
         ),
         Some(BranchObjectEntry::Deleted) => (None, None),
-        None if dst_val.is_some() => (None, None),
+
         None => (main_etag.clone(), main_metadata),
     };
 
-    let base_etag = read_base_etag_from_hist(
-        ctx.snap,
-        ctx.source_ref.base_generation,
-        user_key,
-        main_etag.as_ref(),
-        |raw| Ok(String::from_utf8_lossy(raw).into_owned()),
-    )?;
-
+    let base_etag = match base.as_deref().map(decode_branch_entry).transpose()? {
+        Some(BranchObjectEntry::LiveReceipt { receipt, .. }) => {
+            Some(model::hex::encode(&receipt.content_hash.0))
+        }
+        Some(BranchObjectEntry::Deleted) => None,
+        None => main_etag.clone(),
+    };
     let change = match diff_kind(branch_etag.as_deref(), target_etag.as_deref()) {
         Some(kind) => kind,
         None if branch_metadata != target_metadata => BranchDiffKind::Modified,
-        None if ctx.merge_candidates && src_val.is_some() && main_etag != base_etag => {
+        None if ctx.merge_candidates
+            && src_val.is_some()
+            && (main_etag != base_etag || base.is_some()) =>
+        {
             if branch_etag.is_some() {
                 BranchDiffKind::Modified
             } else {
@@ -398,7 +441,7 @@ fn classify_s3_change(
         change,
         base_etag,
         branch_etag,
-        main_etag,
+        main_etag: target_etag,
     };
     Ok(Some(TypedChange {
         entry,
@@ -502,40 +545,4 @@ fn diff_kind(branch_etag: Option<&str>, target_etag: Option<&str>) -> Option<Bra
         (Some(b), Some(t)) if b != t => Some(BranchDiffKind::Modified),
         _ => None,
     }
-}
-
-fn read_base_etag_from_hist(
-    snap: &Snapshot,
-    base_gen: u64,
-    user_key: &[u8],
-    current_main_etag: Option<&String>,
-    decode_live: impl Fn(&[u8]) -> Result<String>,
-) -> Result<Option<String>> {
-    let hist_prefix = keys::branch_hist_prefix(user_key)?;
-    if !snap.may_contain_prefix(&hist_prefix) {
-        return Ok(current_main_etag.cloned());
-    }
-    let initial_after = keys::branch_hist_key(user_key, base_gen)?;
-    let found = volume::PageCursorIter::from_fetcher(
-        &hist_prefix,
-        8,
-        |after: Option<&[u8]>, limit: usize| {
-            snap.scan_prefix(&hist_prefix, after.or(Some(&initial_after)), limit)
-        },
-    )
-    .visit_until(|hk, hv| {
-        let (hk_user, write_gen) = keys::decode_branch_hist_key(hk)?;
-        if hk_user == user_key && write_gen > base_gen {
-            let etag = match keys::decode_overlay_value(hv)? {
-                OverlayEntry::Live(bytes) => Some(decode_live(bytes)?),
-                OverlayEntry::Tombstone => None,
-            };
-            return Ok(ControlFlow::Break(etag));
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok(match found {
-        Some(base_opt) => base_opt,
-        None => current_main_etag.cloned(),
-    })
 }

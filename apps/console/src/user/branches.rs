@@ -8,8 +8,8 @@ use crate::{
 use contracts::{
     authz::{Arn, parse_arn},
     branch::{
-        AsOfPoint, DiffPage, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
-        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_stack::stack_arn,
     iam_actions::{branch as branch_act, s3},

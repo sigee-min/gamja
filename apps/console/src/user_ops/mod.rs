@@ -828,31 +828,31 @@ pub(crate) mod tests {
             Err(UserApiError::Forbidden(_))
         ));
 
-        // 6. Merge as source OR as target against Tenant A's branch is denied.
+        // 6. Tenant B cannot merge Tenant A's source branch.
         assert!(matches!(
             ops.user_merge_branch(
                 &tenant_b,
                 MergeBranchReq {
                     source_branch: a_bucket_id.clone(),
                     target_branch: BranchId::main(),
-                    strategy: MergeStrategy::FastForward,
+                    strategy: MergeStrategy::FailOnConflict,
+                    merge_id: None,
                 }
             )
             .await,
             Err(UserApiError::Forbidden(_))
         ));
-        assert!(matches!(
-            ops.user_merge_branch(
-                &tenant_b,
-                MergeBranchReq {
-                    source_branch: b_bucket_id.clone(),
-                    target_branch: a_bucket_id.clone(),
-                    strategy: MergeStrategy::FastForward,
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(_))
-        ));
+        // Only main can be a merge target, regardless of the caller's identity.
+        assert!(
+            MergeBranchReq {
+                source_branch: b_bucket_id.clone(),
+                target_branch: a_bucket_id.clone(),
+                strategy: MergeStrategy::FailOnConflict,
+                merge_id: None,
+            }
+            .validate()
+            .is_err()
+        );
 
         // 7. Delete Tenant A's branch is denied.
         assert!(matches!(

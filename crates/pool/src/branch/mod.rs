@@ -15,8 +15,8 @@ mod registry;
 #[cfg(test)]
 mod tests;
 
+pub use appliers::{MergeRuntimeResolver, S3MergeApplier, TableMergeApplier};
 pub use catalog::{AnchorPhase, BranchStore, ShardSnapshotAnchor, StackCutSample};
-pub use appliers::{BlobPortResolver, S3MergeApplier, TableMergeApplier};
 pub(crate) use catalog::{
     BranchPinPresenceCache, has_any_branch_pins_cached_tx, has_scoped_branch_snap,
     pin_cache_for_store, read_main_last_write_gen_snap, record_main_preimage,

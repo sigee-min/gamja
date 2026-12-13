@@ -109,7 +109,12 @@ fn open_table_runtime_with_size(
         auto_rag_poll_interval: Duration::ZERO,
         ..TableRuntimeConfig::default()
     };
-    let rt = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    let rt = TableRuntime::open(
+        owner.raw_store(),
+        owner.runtime().clone(),
+        cfg,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     Ok((owner, rt))
 }
 
@@ -128,6 +133,7 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
         parent_branch: None,
         scope: BranchScope::Table("docs_ac1".into()),
         as_of: None,
+        owner: None,
     })?;
     let br_ctx = TableBranchContext {
         branch_name: Some(br_id.as_str().to_owned()),
@@ -289,6 +295,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
             parent_branch: None,
             scope: BranchScope::Table("orders_ac3".into()),
             as_of: None,
+            owner: None,
         })?;
     }
 
@@ -400,7 +407,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         false,
         32,
     );
-    let node = AgentNode::start(cfg)?;
+    let node = AgentNode::start(cfg.clone())?;
     let pki = test_pki();
     let cat = pki.catalog(node.rpc_addr())?;
     let objs = pki.objects(node.rpc_addr(), 1, "user")?;
@@ -434,6 +441,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         parent_branch: None,
         scope: BranchScope::Bucket(bucket_name.into()),
         as_of: None,
+        owner: None,
     }))?;
     let sel = BranchSelector {
         branch_name: Some(br_id.as_str().to_owned()),
@@ -506,10 +514,10 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
 
     let shard = node.microstore_router().shard_for_dataset_healthy(ds)?;
     let objs = Arc::new(objs);
-    let applier = Arc::new(pool::branch::S3MergeApplier::with_single_blob(
-        Arc::clone(&objs) as Arc<dyn ObjectService>,
-        shard.pool().blob(),
-    ));
+    let runtime = shard.runtime().clone();
+    let applier = Arc::new(pool::branch::S3MergeApplier::new(Arc::new(move |_| {
+        Ok(runtime.clone())
+    })));
     let store = shard.branch_store().with_merge_registry(Arc::new(
         pool::branch::MergeApplierRegistry::new()
             .with_s3_objects(Arc::clone(&objs) as Arc<dyn ObjectService>)
@@ -517,6 +525,111 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     ));
 
     use contracts::branch::{BranchStatus, DeleteBranchReq};
+
+    let pin = |name: &str| -> Result<BranchId> {
+        let id = BranchId::parse(name)?;
+        br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket(bucket_name.into()),
+            as_of: None,
+            owner: None,
+        }))?;
+        Ok(id)
+    };
+    let before = pin("before-update")?;
+    let before_info = objs.head_object(ds, "existing.txt")?;
+    let after_info = objs
+        .put_object_bytes(ds, "existing.txt", b"after", ObjectCondition::Any, b"")?
+        .into_info();
+    let after = pin("after-update")?;
+    let diff_req = DiffBranchReq {
+        source_branch: before.clone(),
+        target_branch: after.clone(),
+        limit: None,
+        cursor: None,
+    };
+    let hash = |info: &model::ObjectInfo| info.content_hash.map(|h| model::hex::encode(&h.0));
+    let page = store.diff_branches(&diff_req)?;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].branch_etag, hash(&before_info));
+    assert_eq!(page.entries[0].main_etag, hash(&after_info));
+    let overlay = BranchSelector {
+        branch_name: Some(after.to_string()),
+        as_of_ms: None,
+    };
+    let edited = objs
+        .put_object_bytes(
+            ds,
+            &overlay.encode_envelope("existing.txt")?,
+            b"edit",
+            ObjectCondition::Any,
+            b"",
+        )?
+        .into_info();
+    let page = store.diff_branches(&diff_req)?;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].branch_etag, hash(&before_info));
+    assert_eq!(page.entries[0].main_etag, hash(&edited));
+    for branch_id in [before, after] {
+        store.delete_branch(&DeleteBranchReq { branch_id })?;
+    }
+
+    let prefix = pin("late-prefix")?;
+    let overlay = BranchSelector {
+        branch_name: Some(prefix.to_string()),
+        as_of_ms: None,
+    };
+    for key in ["prefix-a", "prefix-b", "prefix-c"] {
+        objs.put_object_bytes(
+            ds,
+            &overlay.encode_envelope(key)?,
+            b"branch",
+            ObjectCondition::Any,
+            b"",
+        )?;
+    }
+    let main = Arc::clone(&objs);
+    let registry = store
+        .merge_registry()
+        .as_ref()
+        .clone()
+        .with_applier(Arc::new(InterruptMerge {
+            inner: applier.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_after: usize::MAX,
+            before: Some((
+                2,
+                Arc::new(move || {
+                    main.put_object_bytes(
+                        ds,
+                        "prefix-b",
+                        b"concurrent",
+                        ObjectCondition::Any,
+                        b"",
+                    )?;
+                    Ok(())
+                }),
+            )),
+        }));
+    let req = test_merge_req(&prefix, "late-prefix-id");
+    let stopped = shard
+        .branch_store()
+        .with_merge_registry(Arc::new(registry))
+        .merge_branch(&req)?;
+    assert_eq!((stopped.applied, stopped.conflicts.len()), (1, 1));
+    let first = objs.head_object(ds, "prefix-a")?.version;
+    let concurrent = objs.head_object(ds, "prefix-b")?.version;
+    let resume = MergeBranchReq {
+        strategy: MergeStrategy::PreferMain,
+        ..req
+    };
+    let recovered = store.merge_branch(&resume)?;
+    assert_eq!((recovered.applied, recovered.skipped), (2, 1));
+    assert_eq!(store.merge_branch(&resume)?, recovered);
+    assert_eq!(objs.head_object(ds, "prefix-a")?.version, first);
+    assert_eq!(objs.head_object(ds, "prefix-b")?.version, concurrent);
+    store.delete_branch(&DeleteBranchReq { branch_id: prefix })?;
 
     for convergent in [true, false] {
         let key = if convergent {
@@ -535,6 +648,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             parent_branch: None,
             scope: BranchScope::Bucket(bucket_name.into()),
             as_of: None,
+            owner: None,
         }))?;
         let selector = BranchSelector {
             branch_name: Some(source.as_str().to_owned()),
@@ -651,6 +765,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         parent_branch: None,
         scope: BranchScope::Bucket(bucket_name.into()),
         as_of: None,
+        owner: None,
     }))?;
     let abort_sel = BranchSelector {
         branch_name: Some(abort_source.as_str().to_owned()),
@@ -737,6 +852,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             parent_branch: None,
             scope: BranchScope::Bucket(bucket_name.into()),
             as_of: None,
+            owner: None,
         }))?;
         let fsel = BranchSelector {
             branch_name: Some(fenced_source.as_str().to_owned()),
@@ -848,6 +964,77 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     let snap = store.store().snapshot()?;
     assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
     assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+    drop(snap);
+    let crash_id = pin("restart-bucket")?;
+    let selector = BranchSelector {
+        branch_name: Some(crash_id.to_string()),
+        as_of_ms: None,
+    };
+    objs.put_object_bytes(
+        ds,
+        &selector.encode_envelope("restart-a")?,
+        b"first",
+        ObjectCondition::Any,
+        b"",
+    )?;
+    objs.delete_object(
+        ds,
+        &selector.encode_envelope("existing.txt")?,
+        ObjectCondition::Any,
+    )?;
+    let req = test_merge_req(&crash_id, "restart-bucket-merge");
+    let crash = store.clone().with_merge_registry(Arc::new(
+        store
+            .merge_registry()
+            .as_ref()
+            .clone()
+            .with_applier(Arc::new(InterruptMerge {
+                inner: applier.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_after: 2,
+                before: None,
+            })),
+    ));
+    assert!(matches!(
+        crash.merge_branch(&req),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    let published = objs.head_object(ds, "restart-a")?.version;
+    assert!(matches!(
+        objs.head_object(ds, "existing.txt"),
+        Err(model::Error::NotFound)
+    ));
+    drop((
+        crash,
+        store,
+        shard,
+        objs,
+        applier,
+        abort_injected,
+        cat,
+        br_client,
+    ));
+    node.shutdown()?;
+    let restarted = AgentNode::start(cfg)?;
+    let objs = pki.objects(restarted.rpc_addr(), 1, "user")?;
+    let client = pki
+        .console_peer_pool()
+        .branch_client(restarted.rpc_addr(), Duration::from_secs(5))?;
+    for _ in 0..2 {
+        let BranchRpcResp::Merge(report) = client.call(&BranchRpcReq::MergeBranch(req.clone()))?
+        else {
+            panic!("expected merge report")
+        };
+        assert_eq!((report.applied, report.skipped), (2, 0));
+        assert!(report.conflicts.is_empty());
+        assert!(report.committed_generation.is_some());
+        assert_eq!(objs.head_object(ds, "restart-a")?.version, published);
+        assert!(matches!(
+            objs.head_object(ds, "existing.txt"),
+            Err(model::Error::NotFound)
+        ));
+    }
+    restarted.shutdown()?;
     Ok(())
 }
 
@@ -868,6 +1055,7 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
                 shards_override: Some(4),
             }],
             4 << 30,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         assert_eq!(stores.shards().len(), 4);
         let tid = TableId(506);
@@ -882,6 +1070,7 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
                 auto_rag_poll_interval: Duration::ZERO,
                 ..Default::default()
             },
+            stores.branch_frame_format().clone(),
         )?;
         let schema: TableSchema = j(&format!(
             r#"{{
@@ -935,6 +1124,7 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
             parent_branch: None,
             scope: BranchScope::Table("scale_tbl".into()),
             as_of: None,
+            owner: None,
         })?;
         let ctx = TableBranchContext {
             branch_name: Some(br.as_str().to_owned()),
@@ -1042,6 +1232,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
                 shards_override: Some(4),
             }],
             4 << 30,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         assert_eq!(stores.shards().len(), 4);
         let tid = TableId(507);
@@ -1056,6 +1247,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
                 auto_rag_poll_interval: Duration::ZERO,
                 ..Default::default()
             },
+            stores.branch_frame_format().clone(),
         )?;
         let schema: TableSchema = j(&format!(
             r#"{{
@@ -1083,6 +1275,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             parent_branch: None,
             scope: BranchScope::Table("hist_scale_tbl".into()),
             as_of: None,
+            owner: None,
         })?;
 
         // Populate pre-base rows through the real table write path so every row records
@@ -1096,6 +1289,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             parent_branch: None,
             scope: BranchScope::Table("hist_scale_tbl".into()),
             as_of: None,
+            owner: None,
         })?;
 
         // Apply a small real production delta between `older` and `newer` (updates + delete + add).
@@ -1138,6 +1332,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             parent_branch: None,
             scope: BranchScope::Table("hist_scale_tbl".into()),
             as_of: None,
+            owner: None,
         })?;
         assert!(older_ref.base_generation < newer_ref.base_generation);
 
@@ -1301,6 +1496,7 @@ fn create_table_branch(
         parent_branch: parent,
         scope: BranchScope::Table(name.into()),
         as_of: None,
+        owner: None,
     })?;
     Ok(())
 }
@@ -1767,6 +1963,7 @@ fn routed_merge_id_cannot_attach_to_recreated_branch_on_another_shard() -> Resul
             parent_branch: None,
             scope: BranchScope::Table(name.into()),
             as_of: None,
+            owner: None,
         })
     };
     br.call(&create(&first.name))?;

@@ -14,7 +14,7 @@ use crate::branch::{
 use branch::{
     codec::{State, encode_branch_rewrite},
     keys,
-    view::{OverlaySnapshot,has_live_child, stored_branch_from_snapshot},
+    view::{OverlaySnapshot, has_live_child, stored_branch_from_snapshot},
 };
 use contracts::{
     branch::BranchStatus,

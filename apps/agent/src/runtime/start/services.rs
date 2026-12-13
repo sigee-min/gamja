@@ -172,11 +172,14 @@ pub(super) fn init_data_services(
     let has_tls = storage.tls_tuple().is_some();
     let (block_admin, block_router, services) =
         attach_block_services(config, storage.pool_id, router, has_tls, services)?;
-    let branch_router = Arc::new(MicroStoreBranchRouter::new(
-        Arc::clone(router),
-        catalog.clone(),
-        Arc::clone(&table_router),
-    ).with_s3_merge_pipeline(branched_user.clone()));
+    let branch_router = Arc::new(
+        MicroStoreBranchRouter::new(
+            Arc::clone(router),
+            catalog.clone(),
+            Arc::clone(&table_router),
+        )
+        .with_s3_merge_pipeline(branched_user.clone()),
+    );
     let stack_branch = Arc::new(StackBranchService::new(StackBranchDeps {
         branch_router: Arc::clone(&branch_router),
         catalog: catalog.clone(),

@@ -3,6 +3,8 @@
 
 mod anchor;
 mod history_pins;
+pub(super) use history_pins::matching_history_pin_keys;
+mod merge;
 mod mutate;
 mod pin_cache;
 mod query;
@@ -19,8 +21,8 @@ pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
 pub(super) use query::read_internal_state_snap;
 pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 
-use super::registry::MergeApplierRegistry;
 use super::overlay::BranchOverlayView;
+use super::registry::MergeApplierRegistry;
 use crate::{
     approval::Runtime,
     branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay},
@@ -28,9 +30,9 @@ use crate::{
 use branch::{codec::encode_branch_rewrite, keys, view::stored_branch_from_snapshot};
 use contracts::{
     branch::{
-        AsOfPoint, DiffPage, BranchFrameFormat, BranchFrameFormatSource, BranchId,
-        BranchOwner, BranchPort, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
-        DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchFrameFormatSource, BranchId, BranchOwner, BranchPort,
+        BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage,
+        MergeBranchReq, MergeReport,
     },
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
@@ -70,6 +72,7 @@ impl BranchStore {
             pin_cache,
             bridge,
             runtime: Some(runtime),
+            registry: Arc::new(MergeApplierRegistry::new()),
             clock_ms: Arc::new(now_ms),
             frame_format,
         }
@@ -215,7 +218,7 @@ impl BranchStore {
     /// Borrow the configured [`MergeApplierRegistry`].
     pub fn merge_registry(&self) -> &Arc<MergeApplierRegistry> {
         &self.registry
-        }
+    }
 
     /// Open a [`BranchOverlayView`] for a branch and optional `as_of` target.
     pub fn open_view(

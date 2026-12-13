@@ -6,8 +6,8 @@ use crate::{
         BlockVolumeRestoreResp, VolumeId,
     },
     branch::{
-        AsOfPoint, DiffPage, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
-        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_stack::{
         CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult, StackRef,

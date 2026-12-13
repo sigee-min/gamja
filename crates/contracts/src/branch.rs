@@ -370,30 +370,7 @@ pub struct BranchRef {
     pub owner: Option<BranchOwner>,
 }
 
-/// Logical service domain participating in typed branch diff and merge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemberService {
-    S3,
-    Table,
-    Rdb,
-}
-
-impl MemberService {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::S3 => "s3",
-            Self::Table => "table",
-            Self::Rdb => "rdb",
-        }
-    }
-}
-
-impl fmt::Display for MemberService {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use crate::branch_stack::MemberService;
 
 /// Typed key identifying a single entity in a branch diff or merge conflict.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

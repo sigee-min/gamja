@@ -4,8 +4,8 @@ use contracts::{
     BlobPort, NamespacePort,
     branch::{BRANCH_RECEIPT_MAGIC, BranchSelector},
     branch_cow::{
-        BRANCH_OBJ_PREFIX, BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED, branch_obj_key, branch_obj_prefix,
-        encode_deleted_object_entry, encode_object_preimage_bytes,
+        BRANCH_OBJ_PREFIX, BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED, branch_obj_key,
+        branch_obj_prefix, encode_deleted_object_entry, encode_object_preimage_bytes,
     },
 };
 use model::{
