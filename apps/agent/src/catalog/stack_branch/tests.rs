@@ -1895,6 +1895,14 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
 }
 
+// Keep input preparation, result comparisons and diagnostics outside the
+// thread-local counter. Include transient allocations as well as retained ones.
+fn measured<T>(decode: impl FnOnce() -> T) -> (T, allocation_counter::AllocationInfo) {
+    let mut output = None;
+    let stats = allocation_counter::measure(|| output = Some(decode()));
+    (output.unwrap(), stats)
+}
+
 #[test]
 fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
     use contracts::{
@@ -1906,13 +1914,30 @@ fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
     use transport::http_json::parse_json_body;
 
     let ctx = alice_ctx();
-    let rpc = |json: &str| {
+    let decode = |label: &str, json: &str, expected: Option<&CreateStackReq>| {
         let envelope = format!(
             r#"{{"Create":{{"ctx":{},"req":{json}}}}}"#,
             serde_json::to_string(&ctx).unwrap()
         );
         let raw: &RawValue = serde_json::from_str(&envelope).unwrap();
-        decode_stack_branch_rpc_req(&encode_rpc_wire(Magic::BranchStackRpcWire, &raw).unwrap())
+        let frame = encode_rpc_wire(Magic::BranchStackRpcWire, &raw).unwrap();
+        let (http, h) = measured(|| parse_json_body::<CreateStackReq>(json.as_bytes()));
+        let (rpc, r) = measured(|| decode_stack_branch_rpc_req(&frame));
+        eprintln!("{label} ({} JSON bytes): HTTP {h:?}, RPC {r:?}", json.len());
+        if let Some(req) = expected {
+            assert_eq!(&http.unwrap(), req);
+            assert_eq!(
+                rpc.unwrap(),
+                StackBranchRpcReq::Create {
+                    ctx: ctx.clone(),
+                    req: req.clone()
+                }
+            );
+        } else {
+            assert!(http.unwrap_err().to_string().len() < 128);
+            assert!(rpc.unwrap_err().to_string().len() < 128);
+        }
+        [h, r]
     };
     let mut req = scoped_req("bounded");
     req.members = (0..MAX_STACK_MEMBERS)
@@ -1921,19 +1946,8 @@ fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
     req.validate().unwrap();
     let json = serde_json::to_string(&req).unwrap();
     let escaped = json.replacen(&"a".repeat(252), &r"\u0061".repeat(252), 1);
-    for valid in [&json, &escaped] {
-        assert_eq!(
-            parse_json_body::<CreateStackReq>(valid.as_bytes()).unwrap(),
-            req
-        );
-        assert_eq!(
-            rpc(valid).unwrap(),
-            StackBranchRpcReq::Create {
-                ctx: ctx.clone(),
-                req: req.clone()
-            }
-        );
-    }
+    let full = decode("64 x 255", &json, Some(&req));
+    decode("64 x 255 escaped", &escaped, Some(&req));
     let too_many = json.replacen(']', ",null]", 1);
     let mut excess = req.clone();
     excess
@@ -1945,16 +1959,43 @@ fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
             .to_string()
             .contains("too many stack members")
     );
-    for bad in [
-        too_many,
-        serde_json::to_string(&excess).unwrap(),
-        json.replacen(&"a".repeat(252), &"x".repeat(253), 1),
-        json.replacen(&"a".repeat(252), &r"\u00e9".repeat(127), 1),
-        json.replacen(&"a".repeat(252), &r"\u0061".repeat(6000), 1),
-    ] {
-        let http_error = parse_json_body::<CreateStackReq>(bad.as_bytes()).unwrap_err();
-        assert!(http_error.to_string().len() < 128);
-        assert!(rpc(&bad).unwrap_err().to_string().len() < 128);
+    let null = decode("65th null", &too_many, None);
+    let extra = decode(
+        "65th member",
+        &serde_json::to_string(&excess).unwrap(),
+        None,
+    );
+    for ((accepted, rejected), sentinel) in full.into_iter().zip(extra).zip(null) {
+        // Member 65 must cost the same as a null token, with only error
+        // handling overhead above the last accepted member (no Vec growth).
+        assert_eq!(rejected.bytes_total, sentinel.bytes_total);
+        assert!(rejected.bytes_total <= accepted.bytes_total + 1024);
+    }
+    let bad = |n: usize| json.replacen(&"a".repeat(252), &r"\u0061".repeat(n - 3), 1);
+    let plain = decode(
+        "256",
+        &json.replacen(&"a".repeat(252), &"x".repeat(253), 1),
+        None,
+    );
+    let escaped_limit = decode("256 escaped", &bad(256), None);
+    decode(
+        "257 UTF-8 bytes",
+        &json.replacen(&"a".repeat(252), &r"\u00e9".repeat(127), 1),
+        None,
+    );
+    for stats in plain.into_iter().chain(escaped_limit) {
+        assert!(stats.bytes_total < 2048, "{stats:?}");
+    }
+    // Above the encoded token bound even serde_json's unescape scratch
+    // space must stay independent of the input length.
+    for n in [4096, 65536, 524288] {
+        let stats = decode(&format!("{n} escaped"), &bad(n), None);
+        for (actual, baseline) in stats.into_iter().zip(plain) {
+            assert!(
+                actual.bytes_total <= baseline.bytes_total + 128,
+                "{actual:?}"
+            );
+        }
     }
     req.members[0].resource = "x".repeat(65536);
     assert!(req.validate().unwrap_err().to_string().len() < 128);
@@ -1974,6 +2015,33 @@ fn dense_stack_pages_read_each_full_member_plan_once() {
         .resize(MAX_STACK_MEMBERS, row.stack.members[0].clone());
     row.shard_cuts
         .resize(MAX_STACK_MEMBERS, row.shard_cuts[0].clone());
+    // Measure the actual conversions on identical prepared rows, without
+    // table I/O, pagination or the logical read instrumentation. Whitespace
+    // expands both wire columns without changing the decoded reference.
+    use super::registry::{decode_listing, decode_row, encode_row};
+    use contracts::table::platform_specs::branch_stack_attrs as attrs;
+    let mut item = encode_row(&row, row.row_etag).unwrap();
+    let compare = |item: &Item| {
+        let (listed, listing) = measured(|| decode_listing(item).unwrap());
+        let (restored, recovery) = measured(|| decode_row(item).unwrap());
+        assert_eq!(listed, restored.stack);
+        assert_eq!(restored.shard_cuts, row.shard_cuts);
+        eprintln!("dense listing {listing:?}, recovery {recovery:?}");
+        assert!(listing.count_total < recovery.count_total);
+        assert!(
+            listing.bytes_total + std::mem::size_of_val(row.shard_cuts.as_slice()) as u64
+                <= recovery.bytes_total
+        );
+        [listing, recovery]
+    };
+    let dense = compare(&item);
+    for key in [attrs::MEMBERS_JSON, attrs::SHARD_CUTS_JSON] {
+        let Some(AttributeValue::S(json)) = item.get_mut(key) else {
+            panic!("missing {key}")
+        };
+        json.push_str(&" ".repeat(65536));
+    }
+    assert_eq!(compare(&item), dense);
     for i in 0..200 {
         row.stack.name = format!("dense-{i:03}");
         reg.insert_creating(&row).unwrap();

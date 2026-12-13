@@ -404,7 +404,7 @@ fn map_table_err(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("stack registry error: {err}"))
 }
 
-fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
+pub(super) fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
     let stack = &row.stack;
     let members_json = serde_json::to_string(&stack.members)
         .map_err(|e| StackBranchError::Internal(format!("encode stack members: {e}")))?;
@@ -477,7 +477,7 @@ fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
     Ok(item)
 }
 
-fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
+pub(super) fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
     let stack = decode_ref(item)?;
     let (row_etag, lease_epoch, shard_cuts) = recovery_fields(item)?;
     Ok(StackRow {
@@ -488,7 +488,7 @@ fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
     })
 }
 
-fn decode_listing(item: &Item) -> StackBranchResult<StackRef> {
+pub(super) fn decode_listing(item: &Item) -> StackBranchResult<StackRef> {
     let stack = decode_ref(item)?;
     recovery_fields::<ValidateCuts>(item)?;
     Ok(stack)
