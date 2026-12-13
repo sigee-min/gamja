@@ -156,7 +156,13 @@ impl ControllerStore {
                 if let Ok(hash) = delta.compute_delta_hash() {
                     delta.delta_hash = hash;
                 }
-                return (to_revision, last_epoch, Some(delta), None, gate);
+                return (
+                    to_revision,
+                    last_epoch,
+                    Some(delta),
+                    None,
+                    gate.map(|g| super::feature_gate::for_fleet(g, &merged_agents)),
+                );
             }
         }
 
@@ -194,7 +200,10 @@ impl ControllerStore {
             epoch,
             Some(overflow_delta),
             Some(full),
-            Some(snap.topology.feature_gate.clone()),
+            Some(super::feature_gate::for_fleet(
+                snap.topology.feature_gate.clone(),
+                &merged_agents,
+            )),
         )
     }
 }

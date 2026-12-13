@@ -6,6 +6,7 @@
 
 mod apply;
 mod commands;
+pub(crate) mod feature_gate;
 mod queries;
 mod queries_ops;
 mod queries_topology;

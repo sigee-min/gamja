@@ -117,6 +117,7 @@ rustls = { version = "0.23.46", default-features = false }
 rustls-webpki = { version = "0.103.16", default-features = false }
 # The ordinary SigV4 PUT path relies on UploadStream verifying the literal body digest.
 s3s = "=0.17.0"
+semver = "1"
 serde = "1"
 serde_json = "1"
 serde_yaml_ng = "0.10"

@@ -22,6 +22,7 @@ bytes.workspace = true
 getrandom.workspace = true
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 parking_lot.workspace = true
+semver.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
