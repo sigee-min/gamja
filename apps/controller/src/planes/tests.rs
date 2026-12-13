@@ -821,10 +821,24 @@ fn upgrade_apply_rechecks_staged_heartbeat_before_audit_and_event() -> Result<()
         })
         .unwrap()
         .into_result()?;
-    assert_eq!(
-        store.raft_meta().outbox_head_seq,
-        before.outbox_head_seq + 2
-    );
+    // Both activations are audited. The subsequent downgrade also quarantines agent a.
+    let after = store.raft_meta();
+    assert_eq!(after.audit_head_seq, before.audit_head_seq + 2);
+    assert_eq!(after.outbox_head_seq, before.outbox_head_seq + 3);
+    let events = store.list_outbox_events(before.outbox_head_seq, 3)?;
+    let [first, second, quarantine] = events.as_slice() else {
+        panic!("expected two activations followed by a quarantine");
+    };
+    for activation in [first, second] {
+        assert_eq!(
+            activation.event.event_type,
+            "io.gamja.upgrade.feature_gate_activated"
+        );
+    }
+    assert_eq!(quarantine.event.event_type, "io.gamja.node.quarantined");
+    assert_eq!(quarantine.event.subject, "a");
+    assert_eq!(quarantine.event.data["from"], NodeState::Active.as_str());
+    assert_eq!(quarantine.event.data["to"], NodeState::Fenced.as_str());
     assert_eq!(store.feature_gate().min_node_version, "0.2.0");
     assert!(
         !store
