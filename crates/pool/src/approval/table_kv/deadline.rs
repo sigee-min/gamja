@@ -51,35 +51,88 @@ pub(in crate::approval) fn decide_batch(
     coord: &replication::QuorumCoordinator,
     records: &mut [BatchRecord<'_>],
 ) -> Result<()> {
-    let mut confirmed = false;
-    for record in records.iter_mut().filter(|r| has_deadline(r)) {
+    let Some(last) = records
+        .iter()
+        .rposition(|r| has_deadline(r) && r.encoded[Decision::HEADER_BYTES + STAMP] == UNDECIDED)
+    else {
+        return Ok(());
+    };
+    coord.read_fence(coord.committed_order())?;
+    let snapshot = store.snapshot()?;
+
+    // Admission scopes do not partition the keyspace. Simulate successful
+    // TKV1 edits in journal order up to the last decision, borrowing frames.
+    let mut count = 0;
+    for record in &records[..last] {
+        let mutation = &record.encoded[Decision::HEADER_BYTES..];
+        if mutation.starts_with(TKV1_MAGIC) && !is_intent(mutation) {
+            count += decode_mutation_header(mutation)?.2;
+        }
+    }
+    // Allow for hash table load factor, bucket rounding and control bytes.
+    let _memory = store.reserve_memory(4 * count * (size_of::<(&[u8], Option<&[u8]>)>() + 1))?;
+    let mut prefix = Prefix::with_capacity(count);
+    for (index, record) in records[..=last].iter_mut().enumerate() {
         let mutation = &mut record.encoded[Decision::HEADER_BYTES..];
-        if mutation[STAMP] != UNDECIDED {
+        if !mutation.starts_with(TKV1_MAGIC) || is_intent(mutation) {
             continue;
         }
-        if !confirmed {
-            coord.read_fence(coord.committed_order())?;
-            confirmed = true;
-        }
-        let (scope, deadline) = binding(mutation)?;
         let decoder = tkv1_decoder(store, record.frames[0])?;
         let _reservation = ApplyReservation::new(store, decoder.operation_count())?;
         let (guards, ops, _) = decode_edits(decoder, 0)?;
-        let mut receipt = DeadlineReceipt::new(scope, deadline, &guards, &ops);
-        let snapshot = store.snapshot()?;
-        let previous = snapshot
-            .get(receipt.key())?
-            .ok_or_else(|| Error::outcome_unknown("missing quorum intent"))?;
-        if receipt.retained(&previous)?.is_some() {
-            // A concurrent identical retry won while this request queued.
-            mutation[STAMP..].copy_from_slice(&previous[previous.len() - 9..]);
-        } else {
-            let held = snapshot.kv_guards_hold(&guards)?;
-            receipt.decide(held);
+        let applied = if mutation.len() == GUARDED_BYTES {
+            let (scope, deadline) = binding(mutation)?;
+            let mut receipt = DeadlineReceipt::new(scope, deadline, &guards, &ops);
+            let previous = snapshot
+                .get(receipt.key())?
+                .ok_or_else(|| Error::outcome_unknown("missing quorum intent"))?;
+            if receipt.retained(&previous)?.is_some() {
+                // Projection skips this retry. Its original edits are already
+                // reflected in the snapshot and may have been overwritten.
+                mutation[STAMP..].copy_from_slice(&previous[previous.len() - 9..]);
+                continue;
+            }
+            let applied = receipt.decide(guards_hold(&snapshot, &prefix, &guards)?);
             mutation[STAMP..].copy_from_slice(receipt.stamp());
+            applied
+        } else {
+            guards_hold(&snapshot, &prefix, &guards)?
+        };
+        if applied && index < last {
+            prefix.extend(ops.into_iter().map(|op| match op {
+                KvOp::Put(k, v) => (k, Some(v)),
+                KvOp::Delete(k) => (k, None),
+            }));
         }
     }
     Ok(())
+}
+
+fn is_intent(mutation: &[u8]) -> bool {
+    mutation.len() == GUARDED_BYTES && mutation[STAMP] == 0
+}
+
+type Prefix<'a> = std::collections::HashMap<&'a [u8], Option<&'a [u8]>>;
+
+fn guards_hold(
+    snapshot: &volume::Snapshot,
+    prefix: &Prefix<'_>,
+    guards: &[KvGuard<'_>],
+) -> Result<bool> {
+    for guard in guards {
+        let (key, expected) = match *guard {
+            KvGuard::Absent(k) => (k, None),
+            KvGuard::Equal(k, v) => (k, Some(v)),
+        };
+        let held = match prefix.get(key) {
+            Some(value) => *value == expected,
+            None => snapshot.kv_guards_hold(std::slice::from_ref(guard))?,
+        };
+        if !held {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(in crate::approval) fn commit_before(

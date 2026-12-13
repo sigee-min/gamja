@@ -650,3 +650,64 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn exclusive_deadline_through_agent_bridge() -> Result<()> {
+    use contracts::storage::{KvCommitDeadline, KvCommitStatus, KvDurabilityPort};
+
+    let dir = tempfile::tempdir()?;
+    let a = Replica::open(dir.path(), 1)?;
+    let b = Replica::open(dir.path(), 2)?;
+    b.router.set_all_follower_mode();
+    let primary = QuorumCoordinator::new(
+        QuorumConfig::new(GROUP, a.id, AuthorityTerm(1)),
+        vec![b.peer()],
+        a.applier.repl_state().clone(),
+        a.applier.replicated_log().clone(),
+    )?;
+    a.applier.attach_coordinator(&primary);
+    a.router.attach_quorum_all(&primary)?;
+    let mut workers = a.start_workers()?;
+    let tables = a.tables();
+    let id = a.table_id(1000)?;
+    let runtime = tables.engine_for_table(id)?;
+    let port: &dyn KvDurabilityPort = runtime.bridge().as_ref();
+    let key = b"\x82tbl/agent-deadline";
+    let frame = encode_tkv1_ops(
+        [TableKvOp::AssertAbsent(key), TableKvOp::Put(key, b"value")],
+        64,
+    )?;
+    let expired = KvCommitDeadline {
+        operation: model::OperationId(1),
+        before_ms: 1,
+    };
+    let valid = KvCommitDeadline {
+        operation: model::OperationId(2),
+        before_ms: u64::MAX,
+    };
+    for (deadline, expected) in [
+        (expired, KvCommitStatus::ConditionFailed),
+        (valid, KvCommitStatus::Committed),
+    ] {
+        assert_eq!(
+            port.commit_conditional_before(id.0, &frame, deadline)?,
+            expected
+        );
+        b.commit_through(primary.committed_order())?;
+        for replica in [&a, &b] {
+            assert_eq!(
+                replica.snapshot()?.get(key)?.as_deref(),
+                (deadline == valid).then_some(b"value".as_slice())
+            );
+        }
+    }
+    let order = primary.committed_order();
+    assert_eq!(
+        port.commit_conditional_before(id.0, &frame, valid)?,
+        KvCommitStatus::Committed
+    );
+    assert_eq!(primary.committed_order(), order);
+    workers.shutdown()?;
+    primary.shutdown();
+    Ok(())
+}

@@ -53,6 +53,16 @@ fn attach(
     primary: usize,
     term: AuthorityTerm,
 ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
+    attach_with(dir, replicas, primary, term, |peer| peer)
+}
+
+fn attach_with(
+    dir: &Path,
+    replicas: &[Arc<Runtime>],
+    primary: usize,
+    term: AuthorityTerm,
+    wrap: impl Fn(Arc<ReplicaApplier>) -> Arc<dyn contracts::replication::QuorumReplica>,
+) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
     let group = grp_id(123);
     let mut appliers = Vec::new();
     let mut peers = Vec::new();
@@ -77,7 +87,7 @@ fn attach(
         peers.push(QuorumPeer {
             replica,
             node: format!("replica-{index}"),
-            client: applier.clone(),
+            client: wrap(applier.clone()),
         });
         appliers.push(applier);
     }
@@ -696,30 +706,28 @@ mod exclusive_deadline {
                 .commit_conditional_before(1, &batch, bound(1))
                 .is_err()
         );
-        assert_eq!(
-            NoopKvDurabilityPort.commit_conditional_before(1, &batch, bound(1))?,
-            KvCommitStatus::Unbridged
-        );
         {
             let cluster = RoutedCluster::open(dir.path())?;
             let rt = &cluster.writers[0];
+            let store = rt.pool().raw_store();
+            let unbridged = |deadline| -> Result<bool> {
+                let status = NoopKvDurabilityPort.commit_conditional_before(1, &batch, deadline)?;
+                assert_eq!(status, KvCommitStatus::Unbridged);
+                let (guards, ops, _) = decode_edits(tkv1_decoder(&store, &batch)?, 0)?;
+                store.commit_kv_ops_before(1, deadline, &guards, &ops, Duration::from_secs(10))
+            };
             for (id, now) in [(1, 100), (2, 101), (3, 0)] {
                 set_time(now);
-                assert_eq!(
-                    rt.commit_conditional_before(1, &batch, bound(id))?,
-                    KvCommitStatus::ConditionFailed
-                );
-                assert!(rt.pool().raw_store().get(LEFT)?.is_none());
+                assert!(!unbridged(bound(id))?);
+                assert!(store.get(LEFT)?.is_none());
             }
             set_time(99);
             assert_eq!(
                 rt.commit_conditional_before(1, &batch, bound(1))?,
                 KvCommitStatus::ConditionFailed
             );
-            assert_eq!(
-                rt.commit_conditional_before(1, &batch, bound(4))?,
-                KvCommitStatus::Committed
-            );
+            assert!(unbridged(bound(4))?);
+            assert_eq!(store.get(LEFT)?.as_deref(), Some(b"first".as_slice()));
             rt.commit_kv_ops(1, &encode(&[TableKvOp::Put(LEFT, b"later")]))?;
         }
         let cluster = RoutedCluster::open(dir.path())?;
@@ -817,12 +825,63 @@ mod exclusive_deadline {
         handle.join().unwrap()
     }
 
+    use contracts::{
+        controller::{VoteReply, VoteRequest},
+        replication::{
+            FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
+            ReplicaId, ReplicateReply, ReplicatedBatch,
+        },
+    };
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    struct GatedPeer {
+        inner: Arc<ReplicaApplier>,
+        armed: Arc<AtomicBool>,
+        entered: mpsc::Sender<mpsc::Sender<()>>,
+    }
+
+    impl QuorumReplica for GatedPeer {
+        fn replica_id(&self) -> ReplicaId {
+            self.inner.replica_id()
+        }
+        fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+            self.inner.replicate_batch(batch)
+        }
+        fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+            if self.armed.load(Ordering::Acquire) {
+                let (release, blocked) = mpsc::channel();
+                self.entered.send(release).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            self.inner.read_fence(request)
+        }
+        fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+            self.inner.request_vote(request)
+        }
+        fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+            self.inner.fetch_log(request)
+        }
+    }
+
     #[test]
     fn expired_quorum_entry_preserves_ordinary_neighbor() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cluster = RoutedCluster::open(dir.path())?;
-        let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        let armed = Arc::new(AtomicBool::new(false));
+        let (entered, fences) = mpsc::channel();
+        let (coord, followers) =
+            attach_with(dir.path(), &cluster.roots, 0, AuthorityTerm(1), |inner| {
+                Arc::new(GatedPeer {
+                    inner,
+                    armed: armed.clone(),
+                    entered: entered.clone(),
+                })
+            })?;
         let rt = &cluster.writers[0];
+        rt.attach_quorum(coord.clone())?;
+        for router in &cluster.routers[1..] {
+            router.set_all_follower_mode();
+        }
         let frame = encode(&[TableKvOp::Put(LEFT, b"expired")]);
         let queue = |phase| {
             let mut batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), frame.clone())?;
@@ -835,8 +894,22 @@ mod exclusive_deadline {
         intent.blocking_wait()?;
         let guarded = queue(deadline::DeadlinePhase::Decide(bound(31)))?;
         let ordinary = submit(rt, 2, encode(&[TableKvOp::Put(RIGHT, b"ordinary")]))?;
-        set_time(100);
-        assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 2);
+        let clock = Arc::new(TestClock(AtomicU64::new(99)));
+        armed.store(true, Ordering::Release);
+        let dispatcher = rt.clone();
+        let delayed = clock.clone();
+        let dispatch = std::thread::spawn(move || {
+            DeadlineReceipt::set_test_clock(delayed);
+            dispatcher.dispatch_batch(Duration::ZERO)
+        });
+        // Neither peer can confirm authority until the exclusive bound has passed.
+        let releases = [(); 2].map(|_| fences.recv_timeout(Duration::from_secs(3)).unwrap());
+        armed.store(false, Ordering::Release);
+        clock.0.store(100, Ordering::Release);
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        assert_eq!(dispatch.join().unwrap()?, 2);
         guarded.blocking_wait()?;
         ordinary.blocking_wait()?;
         set_time(1);
@@ -852,6 +925,161 @@ mod exclusive_deadline {
             let store = replica.pool().raw_store();
             assert!(store.get(LEFT)?.is_none());
             assert_eq!(store.get(RIGHT)?.as_deref(), Some(b"ordinary".as_slice()));
+        }
+        cluster.routers[0]
+            .demote_all_to_follower()
+            .unwrap()
+            .shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_scopes_share_one_absent_key_on_primary_and_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let requests = [
+            (1, bound(41), b"first".as_slice()),
+            (2, bound(42), b"second".as_slice()),
+        ]
+        .map(|(scope, deadline, value)| {
+            (
+                scope,
+                deadline,
+                value,
+                encode(&[TableKvOp::AssertAbsent(LEFT), TableKvOp::Put(LEFT, value)]),
+            )
+        });
+        let verify = |rt: &Runtime| -> Result<Vec<KvCommitStatus>> {
+            let mut statuses = Vec::new();
+            for (scope, deadline, value, frame) in &requests {
+                let store = rt.pool().raw_store();
+                let receipt = DeadlineReceipt::new(
+                    *scope,
+                    *deadline,
+                    &[KvGuard::Absent(LEFT)],
+                    &[KvOp::Put(LEFT, value)],
+                );
+                let retained =
+                    receipt.retained(&store.get(receipt.key())?.expect("missing decision"))?;
+                assert!(retained.is_some());
+                let status = rt.commit_conditional_before(*scope, frame, *deadline)?;
+                assert_eq!(retained, Some(status == KvCommitStatus::Committed));
+                if status == KvCommitStatus::Committed {
+                    assert_eq!(rt.pool().raw_store().get(LEFT)?.as_deref(), Some(*value));
+                }
+                statuses.push(status);
+            }
+            assert_eq!(
+                statuses
+                    .iter()
+                    .filter(|&&s| s == KvCommitStatus::Committed)
+                    .count(),
+                1
+            );
+            assert!(statuses.contains(&KvCommitStatus::ConditionFailed));
+            Ok(statuses)
+        };
+        let expected = {
+            let cluster = RoutedCluster::open(dir.path())?;
+            let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+            let rt = &cluster.writers[0];
+            set_time(99);
+            for phase in [
+                deadline::DeadlinePhase::Intent,
+                deadline::DeadlinePhase::Decide,
+            ] {
+                let mut jobs = Vec::new();
+                for (scope, deadline, _, frame) in &requests {
+                    let mut batch =
+                        ValidatedTableKvBatch::new(&rt.pool().raw_store(), frame.clone())?;
+                    batch.deadline = Some(phase(*deadline));
+                    jobs.push(submit_validated(rt, *scope, batch)?);
+                }
+                assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 2);
+                for job in jobs {
+                    job.blocking_wait()?;
+                }
+            }
+            set_time(101);
+            let expected = verify(rt)?;
+            for follower in followers {
+                follower
+                    .replicated_log()
+                    .commit_through(coord.committed_order())?;
+            }
+            cluster.routers[0]
+                .demote_all_to_follower()
+                .unwrap()
+                .shutdown();
+            expected
+        };
+        let cluster = RoutedCluster::open(dir.path())?;
+        for (router, writer) in cluster.routers.iter().zip(&cluster.writers) {
+            router.project_secondary_tails()?;
+            assert_eq!(verify(writer)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decision_observes_only_successful_ordinary_prefix_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        let rt = &cluster.writers[0];
+        let frame = encode(&[
+            TableKvOp::AssertEq(LEFT, b"visible"),
+            TableKvOp::AssertAbsent(RIGHT),
+            TableKvOp::Put(LEFT, b"accepted"),
+        ]);
+        let queue = |phase| {
+            let mut batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), frame.clone())?;
+            batch.deadline = Some(phase);
+            submit_validated(rt, 4, batch)
+        };
+        let intent = queue(deadline::DeadlinePhase::Intent(bound(43)))?;
+        assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
+        intent.blocking_wait()?;
+        // The scheduler rotates past the intent slot. Reuse that slot for
+        // the decision so the three ordinary writes precede it in the log.
+        let jobs = [
+            queue(deadline::DeadlinePhase::Decide(bound(43)))?,
+            submit(rt, 1, encode(&[TableKvOp::Put(RIGHT, b"temporary")]))?,
+            submit(
+                rt,
+                2,
+                encode(&[
+                    TableKvOp::AssertEq(RIGHT, b"temporary"),
+                    TableKvOp::Delete(RIGHT),
+                    TableKvOp::Put(LEFT, b"visible"),
+                ]),
+            )?,
+            submit(
+                rt,
+                3,
+                encode(&[
+                    TableKvOp::AssertAbsent(LEFT),
+                    TableKvOp::Put(LEFT, b"rejected"),
+                ]),
+            )?,
+        ];
+        set_time(99);
+        assert_eq!(rt.dispatch_batch(Duration::ZERO)?, jobs.len());
+        for job in jobs {
+            job.blocking_wait()?;
+        }
+        assert_eq!(
+            rt.commit_conditional_before(4, &frame, bound(43))?,
+            KvCommitStatus::Committed
+        );
+        for follower in followers {
+            follower
+                .replicated_log()
+                .commit_through(coord.committed_order())?;
+        }
+        for replica in &cluster.writers {
+            let store = replica.pool().raw_store();
+            assert_eq!(store.get(LEFT)?.as_deref(), Some(b"accepted".as_slice()));
+            assert!(store.get(RIGHT)?.is_none());
         }
         cluster.routers[0]
             .demote_all_to_follower()
