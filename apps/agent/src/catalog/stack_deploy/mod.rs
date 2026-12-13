@@ -348,7 +348,7 @@ impl Db<'_> {
 async fn engine_conformance_over_gjrpc() {
     let f = crate::catalog::stack_branch::tests::K4Fixture::open_new(1000);
     let (server, pool, _) = tests::serve(&f);
-    let store = stack_client::StateStore::new(pool, tests::gzip(64));
+    let store = stack_client::StackRegistryClient::new(pool, tests::gzip(64));
     stack_client::conformance::property::converge(|| store.clone())
         .await
         .unwrap();

@@ -1,12 +1,12 @@
 //! Shared test fixtures for stack transports.
-use super::StateStore as TestAuthority;
+use super::StackRegistryClient as TestAuthority;
 use super::*;
 #[path = "../../stack/tests/support/fake.rs"]
 pub mod fake;
 #[path = "../../stack/tests/support/property.rs"]
 pub mod property;
 
-impl StateStore {
+impl StackRegistryClient {
     fn with_lease<T>(&self, t: &StackTarget, l: &Lease, effect: impl FnOnce() -> T) -> Result<T> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(self.check_lease(t, l))
@@ -102,7 +102,7 @@ pub trait BatchStore: StackStatePort {
     async fn submit(&self, t: &StackTarget, l: &Lease, entries: Vec<JournalEntry>) -> Result<()>;
 }
 #[async_trait]
-impl BatchStore for StateStore {
+impl BatchStore for StackRegistryClient {
     async fn submit(&self, t: &StackTarget, l: &Lease, entries: Vec<JournalEntry>) -> Result<()> {
         self.journal_many(t, l, entries).await
     }

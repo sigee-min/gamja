@@ -18,7 +18,7 @@ use transport::{AgentPool, ext_rpc::stack::REQUEST_LIMIT};
 type Result<T> = std::result::Result<T, StateError>;
 
 #[derive(Clone)]
-pub struct StateStore {
+pub struct StackRegistryClient {
     pool: AgentPool,
     spec: Arc<Vec<u8>>,
     manager: String,
@@ -45,7 +45,7 @@ fn lease_reply(r: Response<Row>) -> Result<Lease> {
     }
 }
 
-impl StateStore {
+impl StackRegistryClient {
     pub fn new(pool: AgentPool, spec_toml_gz: Vec<u8>) -> Self {
         Self {
             pool,
@@ -209,7 +209,7 @@ impl StateStore {
 }
 
 #[async_trait]
-impl StackStatePort for StateStore {
+impl StackStatePort for StackRegistryClient {
     async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
         Ok(self.get(t).await?.1)
     }

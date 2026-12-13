@@ -4,7 +4,7 @@ use contracts::stack_rpc::{Operation, decode, encode};
 use flate2::{Compression, write::GzEncoder};
 use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
 use stack::{engine::*, registry::Key, spec::MAX_SPEC_BYTES};
-use stack_client::StateStore;
+use stack_client::StackRegistryClient;
 use std::{
     io::Write,
     net::{Ipv4Addr, SocketAddr},
@@ -104,7 +104,7 @@ async fn lease_and_spec() {
     let gz = gzip(MAX_SPEC_BYTES);
     let t = target("shop");
     let (server, pool, p) = serve(&f);
-    let s = StateStore::new(pool.clone(), gz.clone());
+    let s = StackRegistryClient::new(pool.clone(), gz.clone());
     let l = s.acquire_lease(&t, "first", TTL).await.unwrap();
     assert!(matches!(
         s.acquire_lease(&t, "second", TTL).await,
@@ -125,7 +125,7 @@ async fn lease_and_spec() {
     ));
     let l = s.renew_lease(&t, &next, TTL).await.unwrap();
     let d = Digest::from("digest");
-    let big = StateStore::new(pool.clone(), gzip(MAX_SPEC_BYTES + 1));
+    let big = StackRegistryClient::new(pool.clone(), gzip(MAX_SPEC_BYTES + 1));
     assert_eq!(
         big.commit(&t, &l, 1, &d).await,
         Err(StateError::SpecTooLarge {
@@ -133,7 +133,8 @@ async fn lease_and_spec() {
             limit: MAX_SPEC_BYTES
         })
     );
-    let frame = StateStore::new(pool, vec![0; transport::ext_rpc::stack::REQUEST_LIMIT + 1]);
+    let frame =
+        StackRegistryClient::new(pool, vec![0; transport::ext_rpc::stack::REQUEST_LIMIT + 1]);
     assert!(matches!(
         frame.commit(&t, &l, 1, &d).await,
         Err(StateError::SpecTooLarge { .. })
@@ -145,7 +146,7 @@ async fn lease_and_spec() {
     server.shutdown().unwrap();
     f.reopen_clean();
     let (server, pool, _) = serve(&f);
-    let s = StateStore::new(pool, gzip(100));
+    let s = StackRegistryClient::new(pool, gzip(100));
     let (summary, r, read) = s.get(&t).await.unwrap();
     assert_eq!(summary.manager.as_deref(), Some("cli"));
     assert_eq!(r.generation, 1);
@@ -211,7 +212,7 @@ fn assert_owners(f: &K4Fixture, t: &StackTarget, r: &DeploymentRecord) {
 async fn packing_and_interrupted_prefixes() {
     let f = K4Fixture::open_new(1000);
     let (server, pool, p) = serve(&f);
-    let s = StateStore::new(pool, gzip(128));
+    let s = StackRegistryClient::new(pool, gzip(128));
     for (n, widths) in [
         (24, vec![24]),
         (25, vec![24, 1]),
@@ -259,7 +260,7 @@ async fn packing_and_interrupted_prefixes() {
 async fn mixed_journal() {
     let f = K4Fixture::open_new(1000);
     let (server, pool, p) = serve(&f);
-    let s = StateStore::new(pool, gzip(128));
+    let s = StackRegistryClient::new(pool, gzip(128));
     let t = target("mixed");
     let l = s.acquire_lease(&t, "a", TTL).await.unwrap();
     let mut expected = DeploymentRecord::default();
@@ -447,7 +448,7 @@ fn crash_before_publish() {
 async fn engine_smoke() {
     let f = K4Fixture::open_new(1000);
     let (server, pool, _) = serve(&f);
-    let s = StateStore::new(pool, gzip(64));
+    let s = StackRegistryClient::new(pool, gzip(64));
     stack_client::conformance::property::run(|| s.clone(), 1)
         .await
         .unwrap();
