@@ -241,6 +241,16 @@ impl TablePort for TableClient {
         }
     }
 
+    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        match self.call_op(&TableRpcRequest::TransactWriteBefore(
+            req.clone(),
+            before_ms,
+        ))? {
+            TableRpcResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         match self.call_op(&TableRpcRequest::PrepareTransact(req.clone()))? {
             TableRpcResponse::PrepareTransact(r) => Ok(r),

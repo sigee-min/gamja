@@ -5,6 +5,10 @@ use transport::table_2pc::Tx2pcResolver;
 
 #[test]
 fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Result<()> {
+    promotion(None)
+}
+
+fn promotion(commit_before_ms: Option<u64>) -> Result<()> {
     use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
     use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
     use std::time::Duration;
@@ -51,7 +55,13 @@ fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Re
     };
     let before = tables(&primary);
     let resolver = MicroStoreTx2pcResolver(&before);
-    let r = prepare_four(&before, &before, &resolver, "comet-nettle")?;
+    let r = prepare_four(
+        &before,
+        &before,
+        &resolver,
+        "comet-nettle",
+        commit_before_ms,
+    )?;
     let lookup = DecisionRequest::Lookup(r.id);
     let winner = record(resolver.decision(&decide(&r, Outcome::Commit))?);
     before.commit_transact(&commit_req(&r, 0))?;
@@ -126,6 +136,7 @@ fn reservation(name: &str) -> Reservation {
     let digest = model::ChunkId::from_bytes(name.as_bytes()).0;
     let transaction = TransactId::from_token_and_digest(name, digest);
     Reservation {
+        commit_before_ms: None,
         groups: vec![],
         id: DecisionId {
             authority: None,
@@ -393,7 +404,8 @@ fn bounded_bucket_pages_and_scope_isolation() -> Result<()> {
     Ok(())
 }
 
-fn gateway_pool(
+fn rpc_fixture(
+    role: pki::PeerRole,
     tables: Arc<MicroStoreTableRouter>,
 ) -> Result<(
     transport::AgentPool,
@@ -425,7 +437,7 @@ fn gateway_pool(
         Ok((cert.cert_pem, kp.key_pem))
     };
     let (cert, key) = leaf(1, PeerRole::Agent, "decision-agent")?;
-    let (client, secret) = leaf(2, PeerRole::GatewayTable, "decision-gateway")?;
+    let (client, secret) = leaf(2, role, "decision-client")?;
     let config = AgentPoolConfig::mtls(
         ca.cert_pem().as_bytes(),
         client.as_bytes(),
@@ -471,7 +483,7 @@ fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Resu
     let lookup = DecisionRequest::Lookup(r.id);
     let saved = record(local.decision(&lookup)?);
     assert_eq!(saved.reservation, r);
-    let (pool, server, start) = gateway_pool(tables.clone())?;
+    let (pool, server, start) = rpc_fixture(pki::PeerRole::GatewayTable, tables.clone())?;
     let pooled = pool.pooled_table();
     let gateway = &pooled as &dyn Tx2pcResolver;
     assert_eq!(record(gateway.decision(&lookup)?), saved);
@@ -526,7 +538,7 @@ fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Resu
     assert_eq!(gateway.decision(&page)?, local.decision(&page)?);
     assert_eq!(tables.list_tables()?.len(), 1);
     let client = pool.table_client()?;
-    let partial = prepare_four(&tables, &client, gateway, "gateway-partial")?;
+    let partial = prepare_four(&tables, &client, gateway, "gateway-partial", None)?;
     gateway.decision(&decide(&partial, Outcome::Commit))?;
     client.commit_transact(&commit_req(&partial, 0))?;
     // Simulate the first reply being lost through the full marker retention period.
@@ -551,8 +563,10 @@ fn prepare_four(
     port: &dyn TablePort,
     authority: &dyn DecisionPort,
     label: &str,
+    commit_before_ms: Option<u64>,
 ) -> Result<Reservation> {
     let mut r = reservation(label);
+    r.commit_before_ms = commit_before_ms;
     r.participants.clear();
     for i in 0..4 {
         let tid = (1000..2000)
@@ -628,7 +642,7 @@ fn restart_after_decision_before_any_delivery_redrives_the_whole_set() -> Result
         let node = Node::open(dir.path())?;
         let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
         let authority = MicroStoreTx2pcResolver(&tables);
-        let r = prepare_four(&tables, &tables, &authority, "decision-before-crash")?;
+        let r = prepare_four(&tables, &tables, &authority, "decision-before-crash", None)?;
         assert!(matches!(
             tables.commit_transact(&commit_req(&r, 0)),
             Err(Error::OutcomeUnknown(_))

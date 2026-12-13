@@ -154,6 +154,28 @@ impl TablePort for PooledTableClient {
         }
     }
 
+    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        let limit = self.max_item_bytes();
+        if !self.is_platform() {
+            return Table2pcCoordinator::execute_before(self, req, limit, before_ms);
+        }
+        // Platform peers can authorize only the whole transaction. The
+        // owning agent coordinates the shards and talks to the authority.
+        req.validate_with_limit(limit)?;
+        match self.resolve_actions(req) {
+            Ok(routes) if routes.iter().all(|r| r.group == routes[0].group) => {
+                routes[0].port.transact_write_before(req, before_ms)
+            }
+            Ok(_) => Err(model::Error::FeatureNotActive),
+            Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
+                if msg.contains("partition directory service is not mounted") =>
+            {
+                self.primary_client()?.transact_write_before(req, before_ms)
+            }
+            Err(e) => Err(e.into_model_error()),
+        }
+    }
+
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         req.validate_with_limit(self.max_item_bytes())?;
         let table_id = req.action.table_id();

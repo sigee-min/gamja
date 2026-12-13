@@ -7,13 +7,81 @@ use model::{Error, Result};
 use std::time::Duration;
 use volume::{KvOp, Store, tree::MAX_KEY_BYTES};
 
+pub(super) struct GuardedCommit {
+    pub(super) deadline: model::KvCommitDeadline,
+    predicates: Vec<(Vec<u8>, Option<volume::Value>)>,
+}
+
 impl TableWriteTx {
+    /// Preserve the raw bytes behind each validated row condition through
+    /// serialization, including the decision CAS or local token absence.
+    pub(crate) fn guard_before(
+        &mut self,
+        deadline: model::KvCommitDeadline,
+        key: &[u8],
+    ) -> Result<()> {
+        let expected = self
+            .snapshot_ref()
+            .ok_or(contracts::table::TableConflict::SnapshotReleased)?
+            .get(key)?;
+        let guard = self.guarded.get_or_insert_with(|| GuardedCommit {
+            deadline,
+            predicates: Vec::new(),
+        });
+        if guard.deadline != deadline {
+            return Err(Error::Conflict("mixed transaction deadlines".into()));
+        }
+        guard.predicates.push((key.to_vec(), expected));
+        Ok(())
+    }
+
+    pub(super) fn apply_before(
+        &self,
+        store: &Store,
+        scope: u64,
+        timeout: Duration,
+        guard: &GuardedCommit,
+    ) -> Result<bool> {
+        let guards: Vec<_> = guard
+            .predicates
+            .iter()
+            .map(|(key, value)| match value {
+                None => volume::KvGuard::Absent(key),
+                Some(v) => volume::KvGuard::Equal(key, v),
+            })
+            .collect();
+        store.commit_kv_ops_before(scope, guard.deadline, &guards, &self.kv_ops(), timeout)
+    }
+
+    fn kv_ops(&self) -> Vec<KvOp<'_>> {
+        self.staged
+            .iter()
+            .map(|(key, val)| match val {
+                StagedValue::Put { bytes, .. } => KvOp::Put(key, bytes),
+                StagedValue::Delete => KvOp::Delete(key),
+            })
+            .collect()
+    }
+
     /// Encodes all staged puts and deletes into a `TKV1` batch payload.
     pub fn encode_tkv1(&self) -> Result<Vec<u8>> {
         let ops = self.staged.iter().map(|(key, val)| match val {
             StagedValue::Put { bytes, .. } => TableKvOp::Put(key.as_slice(), bytes.as_slice()),
             StagedValue::Delete => TableKvOp::Delete(key.as_slice()),
         });
+        if let Some(guard) = &self.guarded {
+            if self.requires_cow_generation() {
+                return Err(Error::FeatureNotActive);
+            }
+            let predicates = guard.predicates.iter().map(|(key, value)| match value {
+                None => TableKvOp::AssertAbsent(key),
+                Some(v) => TableKvOp::AssertEq(key, v),
+            });
+            return encode_tkv1_ops(
+                predicates.chain(ops).collect::<Vec<_>>(),
+                self.estimated_bytes,
+            );
+        }
         encode_tkv1_ops(ops, self.estimated_bytes)
     }
 
@@ -30,14 +98,7 @@ impl TableWriteTx {
             return store.generation();
         }
         if !self.requires_cow_generation() {
-            let mut ops = Vec::with_capacity(self.staged.len());
-            for (key, val) in &self.staged {
-                match val {
-                    StagedValue::Put { bytes, .. } => ops.push(KvOp::Put(key, bytes)),
-                    StagedValue::Delete => ops.push(KvOp::Delete(key)),
-                }
-            }
-            return store.commit_kv_ops_with_generation(&ops, timeout);
+            return store.commit_kv_ops_with_generation(&self.kv_ops(), timeout);
         }
         store
             .local_cow_transaction_wait_with_generation(timeout, |tx| self.stage_cow(tx))

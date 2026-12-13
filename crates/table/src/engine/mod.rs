@@ -375,7 +375,19 @@ impl TablePort for TableEngine {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.transact_write_impl(req)
+        self.transact_write_impl(req, None)
+    }
+
+    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        self.transact_write_impl(req, Some(before_ms)).map(drop)
+    }
+
+    fn put_decision_before(
+        &self,
+        req: &PutItemReq,
+        deadline: model::KvCommitDeadline,
+    ) -> Result<()> {
+        self.put_decision_before_impl(req, deadline)
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {

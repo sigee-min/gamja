@@ -62,6 +62,11 @@ fn reserve(
         {
             return Err(uncertain());
         }
+        if current.reservation.commit_before_ms != requested.commit_before_ms {
+            return Err(Tx2pcError::Request(
+                contracts::table::TableConflict::ClientRequestTokenReused.into(),
+            ));
+        }
         expected = current.reservation;
         reply = send(DecisionRequest::Reserve(expected.clone()))?;
     }
@@ -122,6 +127,7 @@ pub(super) fn coordinate(
     digest: [u8; 32],
     req: &TransactWriteReq,
     resolved: &[ResolvedTxAction],
+    commit_before_ms: Option<u64>,
 ) -> Result<TransactWriteResp, Tx2pcError> {
     let mut id = cursor.id;
     let mut attempt = cursor.number;
@@ -138,6 +144,7 @@ pub(super) fn coordinate(
         let groups = routes.into_iter().filter_map(|r| r.1).collect();
         let mut reservation = Reservation {
             groups,
+            commit_before_ms,
             id,
             digest,
             attempt,
@@ -190,11 +197,23 @@ pub(super) fn coordinate(
                 Vec::new()
             },
         };
-        let reply = authority.decision(&decision).map_err(|_| uncertain())?;
-        let DecisionReply::Record(winner) = reply else {
-            return Err(uncertain());
+        let winner = match authority.decision(&decision) {
+            Ok(DecisionReply::Record(winner)) => winner,
+            _ if commit_before_ms.is_some() => {
+                // Lost response or a cleanup race. Only the matching durable
+                // generation can resolve this request.
+                let Ok(DecisionReply::Record(winner)) =
+                    authority.decision(&DecisionRequest::Lookup(id))
+                else {
+                    return Err(uncertain());
+                };
+                winner
+            }
+            _ => return Err(uncertain()),
         };
-        if winner.reservation != record.reservation || winner.decision != Some(outcome) {
+        if winner.reservation != record.reservation
+            || (commit_before_ms.is_none() && winner.decision != Some(outcome))
+        {
             return Err(uncertain());
         }
         record = winner;

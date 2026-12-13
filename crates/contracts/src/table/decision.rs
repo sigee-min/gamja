@@ -116,6 +116,9 @@ pub struct Participant {
 pub struct Reservation {
     pub id: DecisionId,
     pub digest: [u8; 32],
+    /// Immutable across retries. Independent of lock leases and replay retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_before_ms: Option<u64>,
     pub attempt: u64,
     /// Strictly increasing. Duplicate or noncanonical identities are invalid.
     pub participants: Vec<Participant>,
@@ -123,7 +126,41 @@ pub struct Reservation {
     pub groups: Vec<ReplicaGroupId>,
 }
 
+/// Guarded tokens address a single row even when the caller changes the
+/// payload or bound. The complete binding is compared inside that row.
+pub fn guarded_identity(
+    req: &super::TransactWriteReq,
+    before_ms: u64,
+) -> Result<(TransactId, [u8; 32])> {
+    let token = req.client_request_token.as_deref().ok_or_else(|| {
+        Error::invalid_input("client_request_token", "commit deadline requires a token")
+    })?;
+    let domain = model::ChunkId::from_bytes(b"gamja/table/guarded/v1").0;
+    let transaction = TransactId::from_token_and_digest(token, domain);
+    let digest = model::ChunkId::from_bytes(
+        &[
+            domain.as_slice(),
+            &super::hash_transact_write_req(req)?,
+            &before_ms.to_be_bytes(),
+        ]
+        .concat(),
+    )
+    .0;
+    Ok((transaction, digest))
+}
+
 impl Reservation {
+    pub fn commit_guard(&self) -> Option<model::KvCommitDeadline> {
+        let before_ms = self.commit_before_ms?;
+        let action = self
+            .id
+            .action(self.attempt, super::MAX_TRANSACT_WRITE_ITEMS);
+        Some(model::KvCommitDeadline {
+            operation: model::OperationId(u128::from_be_bytes(action.0)),
+            before_ms,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.id.validate()?;
         if !self.groups.is_empty() && self.groups.len() != self.participants.len() {
@@ -212,13 +249,14 @@ impl DecisionRecord {
     }
 
     fn retention_expired(&self, now_ms: u64) -> bool {
-        self.settled() && now_ms >= self.deadline_ms
+        self.reservation.commit_before_ms.is_none() && self.settled() && now_ms >= self.deadline_ms
     }
 
-    /// Confirmed rollback permits immediate retry of the same payload. Both
-    /// outcomes release the digest binding only after terminal retention.
+    /// Confirmed rollback permits immediate retry of the same payload. Only
+    /// ordinary transactions release the digest binding after terminal retention.
     pub fn can_advance(&self, next: &Reservation, now_ms: u64) -> bool {
         self.reservation.id == next.id
+            && self.reservation.commit_before_ms == next.commit_before_ms
             && self.reservation.attempt.checked_add(1) == Some(next.attempt)
             && self.settled()
             && ((self.decision == Some(Outcome::Abort) && self.reservation.digest == next.digest)
@@ -477,6 +515,7 @@ impl TestDecisions {
         let reservation = Reservation {
             id: DecisionId::table(transaction),
             digest: [9; 32],
+            commit_before_ms: None,
             attempt: 1,
             groups: vec![],
             participants,

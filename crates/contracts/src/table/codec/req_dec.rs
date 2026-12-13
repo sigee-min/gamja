@@ -158,7 +158,7 @@ impl<'a> Reader<'a> {
         match self.u8()? {
             tag @ 0..=5 => self.read_crud_req(tag),
             tag @ (7 | BATCH_GET_TAG) => self.read_batch_req(tag),
-            tag @ 8..=11 => self.read_transact_req(tag),
+            tag @ (8..=11 | super::TRANSACT_BEFORE_TAG) => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
             tag @ (14..=17 | 20 | 24..=25 | 29..=31) => self.read_directory_metrics_req(tag),
             tag @ (18 | 26) => self.read_cdc_req(tag),
@@ -310,13 +310,19 @@ impl<'a> Reader<'a> {
 
     fn read_transact_req(&mut self, tag: u8) -> Result<TableRpcRequest> {
         match tag {
-            8 => {
+            8 | super::TRANSACT_BEFORE_TAG => {
+                let before = (tag == super::TRANSACT_BEFORE_TAG)
+                    .then(|| self.u64())
+                    .transpose()?;
                 let r = TransactWriteReq {
                     client_request_token: self.opt(|r| r.str(64))?,
                     items: self.vec(MAX_TRANSACT_WRITE_ITEMS, Self::read_tx_action)?,
                 };
                 r.validate_with_limit(self.max_item_bytes)?;
-                Ok(TableRpcRequest::TransactWrite(r))
+                Ok(match before {
+                    Some(ms) => TableRpcRequest::TransactWriteBefore(r, ms),
+                    None => TableRpcRequest::TransactWrite(r),
+                })
             }
             9 => {
                 let r = PrepareTransactReq {

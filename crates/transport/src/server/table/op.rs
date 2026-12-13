@@ -11,8 +11,8 @@ use contracts::table::{
     CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
     TableName, TableRpcRequest, TableRpcResponse, TableSpec, TableWireVersion, TransactWriteAction,
-    TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request,
-    encode_rpc_response_versioned, is_platform_table_name,
+    UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response_versioned,
+    is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -83,7 +83,6 @@ enum CrudOp {
 enum BatchTxOp {
     BatchGet(BatchGetReq),
     BatchWrite(BatchWriteReq),
-    TransactWrite(TransactWriteReq),
     PrepareTransact(Box<PrepareTransactReq>),
     CommitTransact(CommitTransactReq),
     AbortTransact(AbortTransactReq),
@@ -271,13 +270,6 @@ impl OpContext<'_> {
                     .batch_write(&r)
                     .map(TableRpcResponse::BatchWrite),
             ),
-            BatchTxOp::TransactWrite(r) => (
-                OpKind::Write,
-                services
-                    .table
-                    .transact_write(&r)
-                    .map(TableRpcResponse::TransactWrite),
-            ),
             BatchTxOp::PrepareTransact(r) => (
                 OpKind::Write,
                 services
@@ -398,7 +390,7 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::DeleteItem(r) => vec![(r.table_id, true)],
         TableRpcRequest::BatchGet(r) => r.tables.iter().map(|t| (t.table_id, false)).collect(),
         TableRpcRequest::BatchWrite(r) => r.tables.iter().map(|t| (t.table_id, true)).collect(),
-        TableRpcRequest::TransactWrite(r) => r
+        TableRpcRequest::TransactWrite(r) | TableRpcRequest::TransactWriteBefore(r, _) => r
             .items
             .iter()
             .map(|a| {
@@ -503,6 +495,7 @@ pub(super) fn exec_rpc_request(
     allow_platform: bool,
     encode_resp: fn(&TableRpcResponse) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    let table = &services.table;
     let ctx = OpContext {
         services,
         role,
@@ -541,7 +534,14 @@ pub(super) fn exec_rpc_request(
         }
         TableRpcRequest::BatchGet(r) => ctx.batch_tx(BatchTxOp::BatchGet(r)),
         TableRpcRequest::BatchWrite(r) => ctx.batch_tx(BatchTxOp::BatchWrite(r)),
-        TableRpcRequest::TransactWrite(r) => ctx.batch_tx(BatchTxOp::TransactWrite(r)),
+        TableRpcRequest::TransactWriteBefore(r, before) => {
+            let result = table.transact_write_before(&r, before);
+            ctx.record_standard(OpKind::Write, result.map(|()| TableRpcResponse::Ack))
+        }
+        TableRpcRequest::TransactWrite(r) => {
+            let result = table.transact_write(&r);
+            ctx.record_standard(OpKind::Write, result.map(TableRpcResponse::TransactWrite))
+        }
         TableRpcRequest::PrepareTransact(r) => {
             ctx.batch_tx(BatchTxOp::PrepareTransact(Box::new(r)))
         }

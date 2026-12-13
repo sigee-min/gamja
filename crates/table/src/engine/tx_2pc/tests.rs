@@ -1452,6 +1452,7 @@ fn paused_duplicate_cannot_reinstall_after_marker_gc_or_attempt_change() -> Resu
         let prepare = |attempt| -> Result<_> {
             let action = id.action(attempt, 0);
             let reservation = Reservation {
+                commit_before_ms: None,
                 groups: vec![],
                 id,
                 digest: [7; 32],

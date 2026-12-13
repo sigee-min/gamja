@@ -70,6 +70,7 @@ impl StagedValue {
 /// or `Store::commit_kv_ops`.
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
+    guarded: Option<codec::GuardedCommit>,
     slab_port: Arc<dyn SlabPort>,
     pub(super) staged: BTreeMap<Vec<u8>, StagedValue>,
     pub(super) estimated_bytes: usize,
@@ -116,6 +117,7 @@ impl TableWriteTx {
         let staged_extents = StagedExtents::new(Arc::clone(&slab_port));
         Self {
             snapshot: Some(snapshot),
+            guarded: None,
             slab_port,
             staged: BTreeMap::new(),
             estimated_bytes: 8,

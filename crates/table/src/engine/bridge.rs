@@ -73,6 +73,18 @@ impl BridgeSlot {
         }
     }
 
+    pub(crate) fn commit_conditional_before(
+        &self,
+        table_id: TableId,
+        encoded: &[u8],
+        deadline: model::KvCommitDeadline,
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        match &self.0 {
+            Some(port) => port.commit_conditional_before(table_id.0, encoded, deadline),
+            None => Ok(contracts::storage::KvCommitStatus::Unbridged),
+        }
+    }
+
     pub(crate) fn commit_kv_ops_with_generation(
         &self,
         table_id: TableId,

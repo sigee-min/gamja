@@ -459,6 +459,18 @@ impl TablePort for TableRuntime {
         self.timed_write(|| self.engine.transact_write(req))
     }
 
+    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        self.timed_write(|| self.engine.transact_write_before(req, before_ms))
+    }
+
+    fn put_decision_before(
+        &self,
+        req: &PutItemReq,
+        deadline: model::KvCommitDeadline,
+    ) -> Result<()> {
+        self.timed_write(|| self.engine.put_decision_before(req, deadline))
+    }
+
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         self.timed_write(|| self.engine.prepare_transact_item(req))
     }
