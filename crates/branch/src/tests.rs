@@ -851,3 +851,73 @@ fn no_production_path_calls_raw_encode_ref() {
         "production paths must call encode_branch_ref(&meta, source.current()), not raw encode_ref: {violations:?}"
     );
 }
+
+#[test]
+fn reverse_history_reuses_scan_payloads_across_pages_and_cuts() {
+    use volume::{KvOp, tree::MAX_SCAN};
+
+    let (_dir, store) = temp_store("history.img", 64 << 20);
+    let scan = |snap: &volume::Snapshot, forward, cut, limit| {
+        let range = ScanRange {
+            start_inclusive: b"",
+            end_exclusive: None,
+            after_exclusive: None,
+            forward,
+        };
+        let mut iter = HistoryIter::new(snap, cut, range).unwrap();
+        let mut rows = Vec::new();
+        loop {
+            iter.ensure_buffered_with_limit(limit).unwrap();
+            let Some((key, value)) = iter.head_entry() else {
+                assert!(iter.is_exhausted());
+                return rows;
+            };
+            rows.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+            iter.discard_head();
+        }
+    };
+    assert!(scan(&store.snapshot().unwrap(), false, 0, 1).is_empty());
+    let single = keys::branch_hist_key(b"a", 2).unwrap();
+    let live = keys::encode_live_value(b"only").unwrap();
+    store
+        .commit_kv_ops(&[KvOp::Put(&single, &live)], Duration::from_secs(5))
+        .unwrap();
+    {
+        let snap = store.snapshot().unwrap();
+        assert_eq!(
+            scan(&snap, false, 1, 1),
+            vec![(b"a".to_vec(), Some(b"only".to_vec()))]
+        );
+        assert!(scan(&snap, false, 2, 1).is_empty());
+    }
+
+    let versions = MAX_SCAN as u64 + 2;
+    let history: Vec<_> = (1..=versions)
+        .map(|generation| {
+            let value = if generation == 5 {
+                keys::encode_tombstone().to_vec()
+            } else {
+                keys::encode_live_value(&vec![generation as u8; 8192]).unwrap()
+            };
+            (keys::branch_hist_key(b"b", generation).unwrap(), value)
+        })
+        .collect();
+    let ops: Vec<_> = history
+        .iter()
+        .map(|(key, value)| KvOp::Put(key, value))
+        .collect();
+    store.commit_kv_ops(&ops, Duration::from_secs(5)).unwrap();
+    let snap = store.snapshot().unwrap();
+    // Every live replacement checks allocation identity inside the reverse loop.
+    for limit in [1, 7, MAX_SCAN] {
+        for cut in [0, 1, 2, 4, 5, versions - 1, versions] {
+            let mut expected = scan(&snap, true, cut, limit);
+            expected.reverse();
+            let rows = scan(&snap, false, cut, limit);
+            assert_eq!(rows, expected, "limit={limit}, cut={cut}");
+            if cut == 4 {
+                assert_eq!(rows, vec![(b"b".to_vec(), None)]);
+            }
+        }
+    }
+}

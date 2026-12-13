@@ -8,11 +8,18 @@ use crate::keys::{
 };
 use contracts::branch::BranchId;
 use model::Result;
-use volume::{Snapshot, tree::MAX_SCAN};
+use std::sync::Arc;
+use volume::{Scan, Snapshot, tree::MAX_SCAN};
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum OwnedHistoryValue {
-    Live(Vec<u8>),
+    // Keep the scan lease with the validated payload. Only the last pending
+    // key can carry a previous page across a refill.
+    Live {
+        page: Arc<Scan>,
+        row: usize,
+        offset: usize,
+    },
     Tombstone,
     Absent,
 }
@@ -20,16 +27,18 @@ enum OwnedHistoryValue {
 impl OwnedHistoryValue {
     fn as_entry(&self) -> OverlayHistoryEntry<'_> {
         match self {
-            Self::Live(bytes) => OverlayHistoryEntry::Live(bytes.as_slice()),
+            Self::Live { page, row, offset } => {
+                OverlayHistoryEntry::Live(&page.entries[*row].1[*offset..])
+            }
             Self::Tombstone => OverlayHistoryEntry::Tombstone,
             Self::Absent => OverlayHistoryEntry::Absent,
         }
     }
 
     fn as_option_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Live(bytes) => Some(bytes.as_slice()),
-            Self::Tombstone | Self::Absent => None,
+        match self.as_entry() {
+            OverlayHistoryEntry::Live(bytes) => Some(bytes),
+            OverlayHistoryEntry::Tombstone | OverlayHistoryEntry::Absent => None,
         }
     }
 }
@@ -137,19 +146,25 @@ impl<'a> HistoryIter<'a> {
         self.exhausted && self.pos >= self.buf.len()
     }
 
-    fn decode_owned_value(&self, raw: &[u8]) -> Result<OwnedHistoryValue> {
-        if self.allow_absent {
-            Ok(match decode_overlay_history_value(raw)? {
-                OverlayHistoryEntry::Live(bytes) => OwnedHistoryValue::Live(bytes.to_vec()),
-                OverlayHistoryEntry::Tombstone => OwnedHistoryValue::Tombstone,
-                OverlayHistoryEntry::Absent => OwnedHistoryValue::Absent,
-            })
+    fn decode_value(&self, page: &Arc<Scan>, row: usize) -> Result<OwnedHistoryValue> {
+        let raw = &page.entries[row].1;
+        let entry = if self.allow_absent {
+            decode_overlay_history_value(raw)?
         } else {
-            Ok(match decode_overlay_value(raw)? {
-                OverlayEntry::Live(bytes) => OwnedHistoryValue::Live(bytes.to_vec()),
-                OverlayEntry::Tombstone => OwnedHistoryValue::Tombstone,
-            })
-        }
+            match decode_overlay_value(raw)? {
+                OverlayEntry::Live(bytes) => OverlayHistoryEntry::Live(bytes),
+                OverlayEntry::Tombstone => OverlayHistoryEntry::Tombstone,
+            }
+        };
+        Ok(match entry {
+            OverlayHistoryEntry::Live(bytes) => OwnedHistoryValue::Live {
+                page: Arc::clone(page),
+                row,
+                offset: raw.len() - bytes.len(),
+            },
+            OverlayHistoryEntry::Tombstone => OwnedHistoryValue::Tombstone,
+            OverlayHistoryEntry::Absent => OwnedHistoryValue::Absent,
+        })
     }
 
     fn flush_reverse_pending(&mut self) {
@@ -160,26 +175,18 @@ impl<'a> HistoryIter<'a> {
 
     /// Advance the internal pre-image buffer until an entry is ready or the scanner is exhausted.
     pub fn ensure_buffered(&mut self) -> Result<()> {
+        self.ensure_buffered_with_limit(MAX_SCAN)
+    }
+
+    pub(crate) fn ensure_buffered_with_limit(&mut self, limit: usize) -> Result<()> {
         while self.pos >= self.buf.len() && !self.exhausted {
-            self.buf.clear();
-            self.pos = 0;
-            let page = if self.range.forward {
-                self.snap.scan_prefix_bounded(
-                    &self.prefix,
-                    self.cursor.as_deref(),
-                    std::ops::Bound::Unbounded,
-                    false,
-                    MAX_SCAN,
-                )?
-            } else {
-                self.snap.scan_prefix_bounded(
-                    &self.prefix,
-                    self.cursor.as_deref(),
-                    std::ops::Bound::Unbounded,
-                    true,
-                    MAX_SCAN,
-                )?
-            };
+            let page = self.snap.scan_prefix_bounded(
+                &self.prefix,
+                self.cursor.as_deref(),
+                std::ops::Bound::Unbounded,
+                !self.range.forward,
+                limit,
+            )?;
             if page.entries.is_empty() {
                 self.exhausted = true;
                 if !self.range.forward {
@@ -187,7 +194,8 @@ impl<'a> HistoryIter<'a> {
                 }
                 break;
             }
-            for (hk, hv) in &page.entries {
+            let page = Arc::new(page);
+            for (row, (hk, _)) in page.entries.iter().enumerate() {
                 if self.range.forward {
                     if !hk.starts_with(&self.prefix)
                         || self
@@ -208,7 +216,7 @@ impl<'a> HistoryIter<'a> {
                         self.current_emitted = false;
                     }
                     if !self.current_emitted && wgen > self.as_of_gen {
-                        let val = self.decode_owned_value(hv)?;
+                        let val = self.decode_value(&page, row)?;
                         self.buf.push((uk.to_vec(), val));
                         self.current_emitted = true;
                     }
@@ -225,10 +233,15 @@ impl<'a> HistoryIter<'a> {
                     if self.current_uk.as_deref() != Some(uk) {
                         self.flush_reverse_pending();
                         update_cursor(&mut self.current_uk, uk);
-                        self.pending_val = None;
                     }
                     if wgen > self.as_of_gen {
-                        let val = self.decode_owned_value(hv)?;
+                        let val = self.decode_value(&page, row)?;
+                        // Check even candidates discarded before the next head is visible.
+                        #[cfg(test)]
+                        if let Some(bytes) = val.as_option_bytes() {
+                            let raw = &page.entries[row].1;
+                            assert_eq!(bytes.as_ptr_range().end, raw.as_ptr_range().end);
+                        }
                         self.pending_val = Some(val);
                     }
                 }
@@ -266,5 +279,10 @@ impl<'a> HistoryIter<'a> {
     /// Consume the current head entry.
     pub fn discard_head(&mut self) {
         self.pos += 1;
+        if self.pos >= self.buf.len() {
+            // Release scan leases even when the last page exhausted the iterator.
+            self.buf.clear();
+            self.pos = 0;
+        }
     }
 }
