@@ -2268,22 +2268,33 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
 
 #[test]
 fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
-    use std::{sync::mpsc, thread};
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
 
     struct CaptureOnCommit {
-        unrelated: TableEngine,
-        pending: parking_lot::Mutex<Option<PutItemReq>>,
+        store: Arc<volume::Store>,
+        armed: AtomicBool,
         captured: mpsc::Sender<volume::Snapshot>,
         resume: parking_lot::Mutex<mpsc::Receiver<()>>,
     }
 
     impl crate::engine::KvDurabilityPort for CaptureOnCommit {
         fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
-            if let Some(tick) = self.pending.lock().take() {
-                self.unrelated.put_item(&tick)?;
-                self.captured
-                    .send(self.unrelated.store.snapshot()?)
-                    .unwrap();
+            if self.armed.swap(false, Ordering::AcqRel) {
+                // The outer write holds the per-store history mutex through this callback.
+                // Advance only the physical generation without re-entering table history.
+                self.store.commit_kv_ops(
+                    &[volume::KvOp::Put(b"watermark_tick", b"tick")],
+                    volume::DEFAULT_KV_COMMIT_TIMEOUT,
+                )?;
+                // WAL publication alone can retain the base generation.
+                self.store.flush_delta_overlay()?;
+                self.captured.send(self.store.snapshot()?).unwrap();
                 self.resume.lock().recv().unwrap();
             }
             Ok(false)
@@ -2294,8 +2305,8 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     let (capture_tx, capture_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     let bridge = Arc::new(CaptureOnCommit {
-        unrelated: TableEngine::new_for_test(Arc::clone(&store)),
-        pending: parking_lot::Mutex::new(None),
+        store: Arc::clone(&store),
+        armed: AtomicBool::new(false),
         captured: capture_tx,
         resume: parking_lot::Mutex::new(resume_rx),
     });
@@ -2306,8 +2317,6 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     let tid = TableId(913);
     let schema = make_schema(tid, 4, 4, 4);
     engine.create_table(&schema).unwrap();
-    let other = simple_schema(TableId(914), "watermark_tick", "pk", false);
-    bridge.unrelated.create_table(&other).unwrap();
     let original = make_item(
         1,
         vec![1.0, 0.0, 0.0, 0.0],
@@ -2328,12 +2337,7 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
 
     // The bridge runs after staging the change at G. The unrelated write advances the
     // store to G and the query captures that snapshot while the guard is still held.
-    *bridge.pending.lock() = Some(PutItemReq {
-        table_id: other.id,
-        item: BTreeMap::from([("pk".into(), AttributeValue::S("tick".into()))]),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
+    bridge.armed.store(true, Ordering::Release);
     let replacement = make_item(
         1,
         vec![0.0, 1.0, 0.0, 0.0],
@@ -2385,6 +2389,7 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
     assert_eq!(at_capture.exact_rows, 0);
     drop(at_capture);
 
+    store.flush_delta_overlay().unwrap();
     let committed = store.snapshot().unwrap();
     assert_eq!(capture_gen, base_gen + 1);
     assert_eq!(committed.generation(), capture_gen + 1);
