@@ -235,7 +235,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 51);
+        assert_eq!(ControllerCommand::METADATA.len(), 52);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
