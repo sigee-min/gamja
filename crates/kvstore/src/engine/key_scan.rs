@@ -6,8 +6,8 @@ use bytes::Bytes;
 use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT, TransactWriteAction};
 
 use super::schema::{
-    self, ATTR_EXP_MS, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType, Keyspace,
-    MAX_CMD_KEYS, META_SK,
+    self, ATTR_EXP_MS, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, Keyspace, MAX_CMD_KEYS,
+    META_SK,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, ScanCursorState, arity_err};
@@ -17,7 +17,6 @@ mod pattern;
 
 const DEFAULT_SCAN_COUNT: usize = 10;
 const MAX_SCAN_PAGES_PER_CALL: usize = 16;
-const INLINE_RECLAIM_LIMIT: usize = 256;
 
 /// `DEL key [key ...]`
 pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
@@ -59,13 +58,12 @@ fn del_atomic(
         let now = engine.now_ms();
         let mut deleted: i64 = 0;
         let mut actions = Vec::with_capacity(operands.len() + existing.len());
-        let mut reclaim_targets = Vec::new();
 
         for &(raw_key, ref pk) in operands {
             let slot = existing.remove(pk).unwrap_or_default();
             let observed = slot.root.as_ref();
-            // Even skipped operands must still be absent or tombstoned at commit.
-            let Some(meta) = observed.filter(|m| m.kind != KeyType::Deleted) else {
+            // Even skipped operands must still be absent at commit.
+            let Some(meta) = observed else {
                 actions.push(TransactWriteAction::ConditionCheck {
                     table_id: engine.table_id(),
                     key: schema::table_key(pk.clone(), META_SK),
@@ -76,32 +74,19 @@ fn del_atomic(
             if meta.is_live(now) {
                 deleted += 1;
             }
-            let mut tombstone = meta.tombstone();
-            let publication = engine.plan_publication(pk, Some(meta), false, slot.mark)?;
-            tombstone.version = publication.version;
-            let bound = publication.retirement_bound();
-            publication.publish(engine, pk, &mut tombstone, &mut actions);
+            engine
+                .publication(pk, Some(meta), false)?
+                .retire(engine, pk, &mut actions);
             let idx_key = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
                 key: idx_key,
                 condition: None,
             });
-            reclaim_targets.push((pk, tombstone, bound));
         }
 
         match engine.transact_write_cond(actions) {
-            Ok(()) => {
-                for (pk, tombstone, bound) in reclaim_targets {
-                    let _ = engine.reclaim_with_bound(
-                        pk,
-                        Some(&tombstone),
-                        bound,
-                        INLINE_RECLAIM_LIMIT,
-                    );
-                }
-                return Ok(deleted);
-            }
+            Ok(()) => return Ok(deleted),
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return Err(e),
         }
@@ -195,25 +180,15 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
                 Ok(k) => k,
                 Err(e) => return e,
             };
-            let mut tombstone = prev.tombstone();
+
             let mut actions = vec![TransactWriteAction::Delete {
                 table_id: engine.table_id(),
                 key: idx_key,
                 condition: None,
             }];
-            publication.publish(engine, &pk, &mut tombstone, &mut actions);
+            publication.retire(engine, &pk, &mut actions);
             match engine.transact_write_cond(actions) {
-                Ok(()) => {
-                    if !matches!(prev.kind, KeyType::String) {
-                        let _ = engine.reclaim_retired_rows_pk(
-                            &pk,
-                            Some(&tombstone),
-                            None,
-                            INLINE_RECLAIM_LIMIT,
-                        );
-                    }
-                    return RespValue::integer(1);
-                }
+                Ok(()) => return RespValue::integer(1),
                 Err(WriteErr::Conflict) => continue,
                 Err(WriteErr::Fatal(e)) => return e,
             }

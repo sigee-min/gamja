@@ -323,6 +323,7 @@ impl ReplicationCluster {
                 tls: ArcSwapOption::new(peer_tls.map(Arc::new)),
                 bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
                 heartbeat_wake,
+                retirement_wake: gateway_kit::ShutdownSignal::new(),
                 maintenance: ArcSwapOption::empty(),
                 quota: ArcSwapOption::empty(),
             },

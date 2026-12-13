@@ -233,6 +233,17 @@ impl SlabPort for SlabFabric {
         Ok(())
     }
 
+    fn release_owned_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        // A promoted replica may hold independent pins on identical content.
+        // Only the original allocator owns this logical decrement.
+        let local: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, ptr)| ptr.slab_id.0 >> 32 == u64::from(self.replica_prefix()))
+            .collect();
+        self.release_idempotent_batch(&local)
+    }
+
     fn compact(&self) -> Result<CompactReport> {
         self.compact_slabs_inner()
     }

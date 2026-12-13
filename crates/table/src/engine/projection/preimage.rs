@@ -18,7 +18,7 @@ pub(crate) struct RowPreimage {
     pub(crate) item: Option<Item>,
     pub(crate) logical_bytes: usize,
     expired: bool,
-    releases: Vec<ExtentPtr>,
+    pub(in crate::engine) releases: Vec<ExtentPtr>,
 }
 
 impl RowPreimage {

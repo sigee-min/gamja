@@ -92,6 +92,10 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
     let new_item = transition.new_item;
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
+    let retirement = super::kv_retirement::owns(schema);
+    if retirement {
+        super::kv_retirement::project(tx, &transition, &r_key)?;
+    }
     let max_item_bytes = schema.max_item_bytes();
     let new_logical_bytes = if let Some(item) = new_item {
         validate_platform_key_not_reserved(schema, key)?;
@@ -115,7 +119,9 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         0
     };
 
-    transition.old.schedule_releases(tx);
+    if !retirement {
+        transition.old.schedule_releases(tx);
+    }
 
     let projections = SecondaryProjections::for_schema(schema);
     if projections.lsi {

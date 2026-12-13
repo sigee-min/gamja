@@ -165,7 +165,7 @@ pub(super) fn apply_tkv1_with_generation(store: &Store, bytes: &[u8]) -> Result<
         return store.generation().map(Some);
     }
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation, None, ApplyMode::Local)
+    apply_ops_to_store(store, decoder, &reservation, None, None, ApplyMode::Local)
 }
 
 fn project_tkv1_decoder<'a>(
@@ -256,6 +256,7 @@ fn project_ops(
     decoder: Tkv1Decoder<'_>,
     reservation: &ApplyReservation,
     observer: Option<&TableKvProjectObserver>,
+    replay_slab: Option<&dyn contracts::slab::SlabPort>,
     origin: Option<ProjectionOrigin>,
     mutation: &[u8],
 ) -> Result<Option<u64>> {
@@ -273,6 +274,7 @@ fn project_ops(
         decoder,
         reservation,
         observer,
+        replay_slab,
         ApplyMode::Approved(origin),
     )
 }
@@ -298,11 +300,46 @@ fn decode_edits(decoder: Tkv1Decoder<'_>, extra: usize) -> Result<Edits<'_>> {
     Ok((guards, kv_ops, needs_cow))
 }
 
+/// The current primary releases its own pins before submitting the ack.
+/// Followers (including a former primary) and recovery must do the same
+/// before projecting an approved ack. A crash here replays the same token.
+fn release_replayed_intents(
+    store: &Store,
+    slab: &dyn contracts::slab::SlabPort,
+    ops: &[KvOp<'_>],
+    guards: &[KvGuard<'_>],
+) -> Result<()> {
+    use contracts::{
+        slab::release_intent::decode_release_intent_items, table::kv_retirement::release_suffix,
+    };
+    let mut items = Vec::new();
+    for op in ops {
+        if let KvOp::Delete(key) = op
+            && let Some(intent) = release_suffix(key)
+        {
+            if !guards.is_empty() {
+                return Err(Error::corruption("conditional retirement acknowledgement"));
+            }
+            if let Some(batch) = store
+                .snapshot()?
+                .get_with(key, |raw| decode_release_intent_items(intent, raw))?
+            {
+                items.extend(batch);
+            }
+        }
+    }
+    if !items.is_empty() {
+        slab.release_owned_batch(&items)?;
+    }
+    Ok(())
+}
+
 fn apply_ops_to_store(
     store: &Store,
     decoder: Tkv1Decoder<'_>,
     reservation: &ApplyReservation,
     observer: Option<&TableKvProjectObserver>,
+    replay_slab: Option<&dyn contracts::slab::SlabPort>,
     mode: ApplyMode,
 ) -> Result<Option<u64>> {
     let count = decoder.operation_count();
@@ -317,6 +354,9 @@ fn apply_ops_to_store(
     };
     let (guards, mut kv_ops, needs_cow) = decode_edits(decoder, usize::from(origin.is_some()))?;
     let key = origin.map(ProjectionOrigin::key);
+    if let Some(slab) = replay_slab {
+        release_replayed_intents(store, slab, &kv_ops, &guards)?;
+    }
     let user_edits = kv_ops.len();
     if let Some((mark, key)) = origin.zip(key.as_ref()) {
         kv_ops.push(KvOp::Put(key, mark.value()));
@@ -425,6 +465,7 @@ impl TableKvPreparedContext {
             decoder,
             &self.reservation,
             None,
+            None,
             origin,
             decision.mutation,
         )
@@ -528,6 +569,7 @@ pub(crate) fn project(
     record: &Record,
     decision: Decision<'_>,
     observer: Option<&ProjectObserverSlot>,
+    slab: Option<&dyn contracts::slab::SlabPort>,
 ) -> Result<()> {
     if !payload.belongs_to(store) {
         return Err(Error::Corruption(
@@ -565,6 +607,7 @@ pub(crate) fn project(
         decoder,
         &reservation,
         observer.as_deref().and_then(Option::as_ref),
+        slab,
         origin,
         decision.mutation,
     )
@@ -820,7 +863,9 @@ mod tests {
                         Shard::open_embedded(container, Arc::clone(&store), 0, true)?,
                         Shard::open_embedded(container, Arc::clone(&store), 1, true)?,
                     ],
-                    |payload, record, decision| project(&store, payload, record, decision, None),
+                    |payload, record, decision| {
+                        project(&store, payload, record, decision, None, None)
+                    },
                 )
                 .map(drop),
             );

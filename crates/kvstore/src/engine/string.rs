@@ -13,8 +13,6 @@ use crate::resp::RespValue;
 /// Maximum unique keys accepted by atomic `MSET` (`3` actions per key: watermark, root, index).
 pub const MAX_MSET_KEYS: usize = MAX_TRANSACT_WRITE_ITEMS / 3;
 
-const INLINE_RECLAIM_LIMIT: usize = 256;
-
 /// `GET key`
 pub fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 1 {
@@ -111,7 +109,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let version = publication.version;
+
         let mut new_meta = publication.fresh(KeyType::String, raw_meta.as_ref());
         new_meta.exp_ms = exp_ms;
         new_meta.val = Some(val.to_vec());
@@ -126,20 +124,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }];
         publication.publish(engine, &pk, &mut new_meta, &mut actions);
         match engine.transact_write_cond(actions) {
-            Ok(()) => {
-                if raw_meta
-                    .as_ref()
-                    .is_some_and(|m| !matches!(m.kind, KeyType::String))
-                {
-                    let _ = engine.reclaim_retired_rows_pk(
-                        &pk,
-                        Some(&new_meta),
-                        Some(version),
-                        INLINE_RECLAIM_LIMIT,
-                    );
-                }
-                return RespValue::ok();
-            }
+            Ok(()) => return RespValue::ok(),
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return e,
         }

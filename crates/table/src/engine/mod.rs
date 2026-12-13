@@ -15,6 +15,7 @@ pub mod gc_roots;
 mod history_backfill_tests;
 pub mod hybrid;
 pub mod hybrid_search;
+pub(crate) mod kv_retirement;
 mod lire;
 mod metrics;
 pub mod pipeline;

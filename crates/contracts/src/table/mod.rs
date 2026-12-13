@@ -19,6 +19,7 @@ mod id_catalog;
 pub mod item;
 pub mod json_codec;
 mod key_cond;
+pub mod kv_retirement;
 pub mod merge;
 mod number;
 pub mod order_key;

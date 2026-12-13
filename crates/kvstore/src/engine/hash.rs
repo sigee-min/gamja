@@ -333,9 +333,8 @@ fn hdel_atomic(
             }
         }
         if next.len == 0 {
-            let mut tombstone = prev.tombstone();
             let publication = engine.publication(pk, Some(&prev), false)?;
-            publication.publish(engine, pk, &mut tombstone, &mut actions);
+            publication.retire(engine, pk, &mut actions);
             let idx = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
@@ -348,13 +347,7 @@ fn hdel_atomic(
         }
 
         match engine.transact_write_cond(actions) {
-            Ok(()) => {
-                if next.len == 0 {
-                    let tombstone = prev.tombstone();
-                    let _ = engine.reclaim_retired_rows_pk(pk, Some(&tombstone), None, 256);
-                }
-                return Ok(removed);
-            }
+            Ok(()) => return Ok(removed),
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return Err(e),
         }

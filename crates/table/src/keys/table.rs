@@ -299,3 +299,17 @@ pub fn decode_ttl_key(table_id: TableId, raw: &[u8]) -> Result<(u64, TableKey)> 
 pub fn decode_cdc_key(table_id: TableId, raw: &[u8]) -> Result<u64> {
     decode_fixed_suffix(raw, &cdc_prefix(table_id)?, "cdc sequence key", read_u64_be)
 }
+
+/// Per-table outbox. A prefix-free partition key groups all release intents
+/// ahead of that key's generation barriers, including after replay.
+pub fn kv_retirement_prefix(id: TableId) -> Result<Vec<u8>> {
+    table_header(id, &[contracts::table::kv_retirement::QUEUE_TAG], 0)
+}
+
+pub(crate) fn kv_work_key(id: TableId, pk: &KeyScalar, suffix: &[u8]) -> Result<Vec<u8>> {
+    let mut key = kv_retirement_prefix(id)?;
+    pk.validated()?.append_order_key(&mut key);
+    key.extend_from_slice(suffix);
+    check_key_len(key.len())?;
+    Ok(key)
+}

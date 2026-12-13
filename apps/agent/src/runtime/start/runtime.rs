@@ -292,6 +292,13 @@ pub(super) fn spawn_background_workers(
 
     // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`, `AutoRagWorker`).
     data.table_router.spawn_workers(&workers)?;
+    let signal = repl_shield
+        .replication
+        .as_ref()
+        .map(|cluster| cluster.retirement_signal())
+        .unwrap_or_default();
+    data.table_router
+        .spawn_retirement_worker(&workers, signal)?;
 
     // Supervised RDB maintenance worker: reaps idle-in-transaction sessions (releasing row locks
     // and TOAST extents) and drains committed undelivered SQS outbox records on startup + periodically.

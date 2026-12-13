@@ -1,17 +1,16 @@
 //! `TablePort` storage helpers: size preflight, unprocessed retry, CAS conflict
-//! handling, durable generation lookup, and retired-row reclamation.
+//! handling, durable generation lookup.
 
 use std::collections::BTreeMap;
 
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
-    KeyCondition, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
-    QueryResp, ReturnValues, TableId, TableKey, TableRpcRequest, TransactWriteAction,
-    TransactWriteReq, encode_rpc_request, validate_item,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, GetItemReq, Item, KeyCondition,
+    MAX_BATCH_GET_ITEMS, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey, TableRpcRequest,
+    TransactWriteAction, TransactWriteReq, encode_rpc_request, validate_item,
 };
 use model::ErrorKind;
 
-use super::schema::{self, ATTR_SK, KeyMeta, Keyspace, META_SK};
+use super::schema::{self, ATTR_SK, KeyMeta, META_SK};
 use super::{KvEngine, QuerySkFilter};
 use crate::resp::RespValue;
 
@@ -25,27 +24,6 @@ const MAX_UNPROCESSED_RETRIES: usize = 8;
 pub(crate) enum WriteErr {
     Conflict,
     Fatal(RespValue),
-}
-
-/// Generation bound for classifying retired collection sub-rows during cleanup.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum RetiredBound {
-    /// Key is live at `live_v`: only strictly older generations (`row_v < live_v`) are retired.
-    StrictlyBefore(u64),
-    /// Key is dead (tombstoned or expired) at `dead_v`: generations `row_v <= dead_v` are retired.
-    UpTo(u64),
-}
-
-impl RetiredBound {
-    fn is_retired(self, sk: &str) -> bool {
-        let Some(row_v) = schema::parse_subrow_version(sk) else {
-            return false;
-        };
-        match self {
-            Self::StrictlyBefore(live_v) => row_v < live_v,
-            Self::UpTo(dead_v) => row_v <= dead_v,
-        }
-    }
 }
 
 /// Columns required by parse_meta for liveness and conditional writes.
@@ -129,129 +107,6 @@ impl KvEngine {
             }
         }
         Ok(highest)
-    }
-
-    /// Reclaim up to `max_deletes` retired collection sub-rows for `key`.
-    ///
-    /// If the key is currently tombstoned/expired and all sub-rows are reclaimed,
-    /// conditionally deletes the tombstone metadata row as well so zero orphan rows remain.
-    pub fn reclaim_retired_rows(
-        &self,
-        ks: &Keyspace,
-        key: &[u8],
-        max_deletes: usize,
-    ) -> Result<usize, RespValue> {
-        if max_deletes == 0 {
-            return Ok(0);
-        }
-        let pk = schema::data_pk(ks, key)?;
-        let raw_meta = self.get_raw_meta(&pk)?;
-        let now = self.now_ms();
-        let live_version = raw_meta
-            .as_ref()
-            .filter(|m| m.is_live(now))
-            .map(|m| m.version);
-        self.reclaim_retired_rows_pk(&pk, raw_meta.as_ref(), live_version, max_deletes)
-    }
-
-    pub(crate) fn reclaim_retired_rows_pk(
-        &self,
-        pk: &str,
-        raw_meta: Option<&KeyMeta>,
-        live_version: Option<u64>,
-        max_deletes: usize,
-    ) -> Result<usize, RespValue> {
-        if max_deletes == 0 {
-            return Ok(0);
-        }
-        let Some(bound) = self.fence_reclamation(pk, raw_meta, live_version)? else {
-            return Ok(0);
-        };
-        self.reclaim_with_bound(pk, raw_meta, bound, max_deletes)
-    }
-
-    pub(super) fn reclaim_with_bound(
-        &self,
-        pk: &str,
-        raw_meta: Option<&KeyMeta>,
-        bound: RetiredBound,
-        max_deletes: usize,
-    ) -> Result<usize, RespValue> {
-        let mut to_delete: Vec<TableKey> = Vec::new();
-        let mut start_key = None;
-        let mut hit_cap = false;
-        let mut has_non_retired = false;
-
-        loop {
-            let resp = self.query_pk(pk, QuerySkFilter::All, MAX_QUERY_LIMIT, start_key)?;
-            for item in &resp.items {
-                let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) else {
-                    continue;
-                };
-                if sk == META_SK || sk == schema::WATERMARK_SK {
-                    continue;
-                }
-                if bound.is_retired(sk) {
-                    to_delete.push(schema::table_key(pk.to_owned(), sk.clone()));
-                    if to_delete.len() >= max_deletes {
-                        hit_cap = true;
-                        break;
-                    }
-                } else {
-                    has_non_retired = true;
-                }
-            }
-            if hit_cap {
-                break;
-            }
-            match resp.last_evaluated_key {
-                Some(lk) => start_key = Some(lk),
-                None => break,
-            }
-        }
-
-        let fence_cond = schema::meta_cas_condition(raw_meta);
-        let delete_tombstone = !hit_cap
-            && !has_non_retired
-            && matches!(bound, RetiredBound::UpTo(_))
-            && raw_meta.is_some();
-        let meta_key = schema::table_key(pk.to_owned(), META_SK);
-
-        if to_delete.is_empty() {
-            if delete_tombstone {
-                let req = DeleteItemReq {
-                    table_id: self.table_id,
-                    key: meta_key,
-                    condition: Some(fence_cond),
-                    return_values: ReturnValues::None,
-                };
-                match self.table.delete_item(&req).map_err(map_write_err) {
-                    Ok(_) | Err(WriteErr::Conflict) => {}
-                    Err(WriteErr::Fatal(e)) => return Err(e),
-                }
-            }
-            return Ok(0);
-        }
-
-        let chunks = plan_fenced_deletes(
-            self.table_id,
-            meta_key,
-            fence_cond,
-            to_delete,
-            delete_tombstone,
-        )?;
-        let mut reclaimed = 0usize;
-        for req in chunks {
-            let chunk_len = req.items.len() - 1;
-            match self.table.transact_write(&req).map_err(map_write_err) {
-                Ok(_) => reclaimed += chunk_len,
-                // Concurrent writer mutated, recreated, or reaped `R`; stop immediately.
-                Err(WriteErr::Conflict) => break,
-                Err(WriteErr::Fatal(e)) => return Err(e),
-            }
-        }
-
-        Ok(reclaimed)
     }
 
     pub(super) fn batch_get_fences(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
@@ -441,100 +296,3 @@ fn map_write_err(err: model::Error) -> WriteErr {
         WriteErr::Fatal(map_table_err(err))
     }
 }
-
-fn plan_fenced_deletes(
-    table_id: TableId,
-    key: TableKey,
-    condition: ConditionExpr,
-    keys: Vec<TableKey>,
-    delete_tombstone: bool,
-) -> Result<Vec<TransactWriteReq>, RespValue> {
-    let deletes = keys.into_iter().map(|key| TransactWriteAction::Delete {
-        table_id,
-        key,
-        condition: None,
-    });
-    let request = |mut items: Vec<TransactWriteAction>, last: bool| {
-        let fence = if last && delete_tombstone {
-            TransactWriteAction::Delete {
-                table_id,
-                key: key.clone(),
-                condition: Some(condition.clone()),
-            }
-        } else {
-            TransactWriteAction::ConditionCheck {
-                table_id,
-                key: key.clone(),
-                condition: condition.clone(),
-            }
-        };
-        items.insert(0, fence);
-        TransactWriteReq {
-            client_request_token: None,
-            items,
-        }
-    };
-    let chunks = plan_chunks(deletes, MAX_TRANSACT_WRITE_ITEMS - 1, |items, last| {
-        let rpc = TableRpcRequest::TransactWrite(request(items, last));
-        let result = preflight_rpc(&rpc);
-        let TableRpcRequest::TransactWrite(mut req) = rpc else {
-            unreachable!()
-        };
-        req.items.remove(0);
-        (req.items, result)
-    })?;
-    let count = chunks.len();
-    Ok(chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, items)| request(items, i + 1 == count))
-        .collect())
-}
-
-/// Move each count-bounded candidate through the codec once. Only rejected
-/// candidates need a search for the longest valid prefix. Both size and
-/// per-operation validation failures persist when more operations are appended.
-fn plan_chunks<T>(
-    mut input: impl ExactSizeIterator<Item = T>,
-    limit: usize,
-    mut check: impl FnMut(Vec<T>, bool) -> (Vec<T>, Result<(), RespValue>),
-) -> Result<Vec<Vec<T>>, RespValue> {
-    let mut chunks = Vec::new();
-    let mut pending = Vec::new();
-    loop {
-        pending.extend(input.by_ref().take(limit - pending.len()));
-        if pending.is_empty() {
-            return Ok(chunks);
-        }
-        let (mut candidate, result) = check(pending, input.len() == 0);
-        if result.is_ok() {
-            chunks.push(candidate);
-            pending = Vec::new();
-            continue;
-        }
-        let mut good = 0;
-        let mut bad = candidate.len();
-        while good + 1 < bad {
-            let mid = (good + bad) / 2;
-            let suffix = candidate.split_off(mid);
-            let (prefix, result) = check(candidate, false);
-            if result.is_ok() {
-                good = mid;
-            } else {
-                bad = mid;
-            }
-            candidate = prefix;
-            candidate.extend(suffix);
-        }
-        if good == 0 {
-            return Err(RespValue::error(
-                "ERR write operation exceeds TablePort frame budget",
-            ));
-        }
-        pending = candidate.split_off(good);
-        chunks.push(candidate);
-    }
-}
-
-#[cfg(test)]
-mod tests;

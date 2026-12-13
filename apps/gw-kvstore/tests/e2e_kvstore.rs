@@ -350,6 +350,16 @@ async fn e2e_pipelined_data_types_ttl_del_zero_residual_k4() {
             .await,
         RespValue::integer(5)
     );
+    let (_, id) = stack.kvstore_data_table();
+    let rt = stack
+        .agent
+        .table_router()
+        .unwrap()
+        .engine_for_table(id)
+        .unwrap();
+    for _ in 0..16 {
+        rt.kv_retirement_step().unwrap();
+    }
     assert_eq!(
         stack.count_keyspace_rows(
             "tenant-pipe",

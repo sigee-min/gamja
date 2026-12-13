@@ -34,23 +34,23 @@ pub const MAX_CMD_KEYS: usize = 1_024;
 pub const MAX_TENANT_SEGMENT_BYTES: usize = 128;
 
 /// Primary key attribute names.
-pub const ATTR_PK: &str = "pk";
-pub const ATTR_SK: &str = "sk";
+pub use contracts::table::kv_retirement::ATTR_PK;
+pub use contracts::table::kv_retirement::ATTR_SK;
 
-/// Metadata root sort key.
-pub const META_SK: &str = "R";
 pub use super::generation::is_generation_watermark;
+/// Metadata root sort key.
+pub use contracts::table::kv_retirement::META_SK;
 
 /// Permanent generation fence occupies the original root slot.
-pub const WATERMARK_SK: &str = "M";
+pub use contracts::table::kv_retirement::WATERMARK_SK;
 
 /// Metadata and sub-row attribute names.
-pub const ATTR_TYPE: &str = "t";
-pub const ATTR_VERSION: &str = "v";
+pub use contracts::table::kv_retirement::ATTR_TYPE;
+pub use contracts::table::kv_retirement::ATTR_VERSION;
 pub const ATTR_REV: &str = "r";
-pub const ATTR_INCARNATION: &str = "inc";
-pub const ATTR_EXP_MS: &str = "exp_ms";
-pub const ATTR_TTL_SECS: &str = "ttl_secs";
+pub use contracts::table::kv_retirement::ATTR_EXP_MS;
+pub use contracts::table::kv_retirement::ATTR_INCARNATION;
+pub use contracts::table::kv_retirement::ATTR_TTL_SECS;
 pub const ATTR_VAL: &str = "val";
 pub const ATTR_HEAD: &str = "head";
 pub const ATTR_TAIL: &str = "tail";
@@ -174,21 +174,6 @@ impl KeyMeta {
             None => 1,
         }
     }
-
-    /// Build a durable tombstone preserving `version` and `incarnation`, and bumping `rev`.
-    pub const fn tombstone(&self) -> Self {
-        Self {
-            kind: KeyType::Deleted,
-            version: self.version,
-            rev: self.rev.saturating_add(1),
-            incarnation: self.incarnation,
-            exp_ms: None,
-            val: None,
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
 }
 
 /// Deterministic millisecond liveness check (`exp_ms > now_ms`).
@@ -224,22 +209,8 @@ pub fn decode_key_bytes(encoded: &str) -> Result<Vec<u8>, RespValue> {
     hex_decode(encoded).map_err(|_| RespValue::error("ERR corrupt key encoding"))
 }
 
-const HASH: &str = "H:";
-const LIST: &str = "L:";
-const SET: &str = "E:";
-const ZM: &str = "ZM:";
-const ZS: &str = "ZS:";
-pub(super) const SUBROW_PREFIXES: [&str; 5] = [HASH, LIST, SET, ZM, ZS];
-
-/// Extract the 16-hex-digit generation from any collection sub-row sort key.
-pub fn parse_subrow_version(sk: &str) -> Option<u64> {
-    let rest = SUBROW_PREFIXES
-        .iter()
-        .find_map(|prefix| sk.strip_prefix(prefix))?;
-    let hex = rest.get(..17)?.strip_suffix(':')?;
-    hex.bytes().all(|b| b.is_ascii_hexdigit()).then_some(())?;
-    u64::from_str_radix(hex, 16).ok()
-}
+pub use contracts::table::kv_retirement::parse_subrow_version;
+pub(super) use contracts::table::kv_retirement::{HASH, LIST, SET, SUBROW_PREFIXES, ZM, ZS};
 
 /// Build data partition key `d:{ns}:{cluster}:{db}:{key_hex}` with strict length validation.
 pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {

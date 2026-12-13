@@ -104,6 +104,12 @@ pub trait SlabPort: Send + Sync {
         ))
     }
 
+    /// Apply a replicated release only to references allocated by this
+    /// fabric. A single-owner adapter owns its full reference namespace.
+    fn release_owned_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        self.release_idempotent_batch(items)
+    }
+
     /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
     fn compact(&self) -> Result<CompactReport>;
 
@@ -142,6 +148,9 @@ macro_rules! delegate_slab_port {
                 }
                 fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
                     (**self).release_idempotent_batch(items)
+                }
+                fn release_owned_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+                    (**self).release_owned_batch(items)
                 }
                 fn compact(&self) -> Result<CompactReport> { (**self).compact() }
                 fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> { (**self).locate(slab_id) }

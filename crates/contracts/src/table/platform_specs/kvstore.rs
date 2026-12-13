@@ -1,6 +1,7 @@
 //! Canonical `_gamja.kvstore.*` platform table names and specifications.
 
 use super::{AttributeType, EnsurePlatformTableSpec, PlatformService, spec};
+use crate::table::kv_retirement::{ATTR_PK, ATTR_SK, ATTR_TTL_SECS};
 
 /// Canonical KVStore key-value data table name.
 pub const KVSTORE_DATA_TABLE: &str = "_gamja.kvstore.data";
@@ -14,10 +15,10 @@ pub fn kvstore_data_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Kvstore,
         KVSTORE_DATA_TABLE,
-        ("pk", AttributeType::String),
-        Some(("sk", AttributeType::String)),
+        (ATTR_PK, AttributeType::String),
+        Some((ATTR_SK, AttributeType::String)),
         Vec::new(),
-        Some("ttl_secs"),
+        Some(ATTR_TTL_SECS),
     )
 }
 

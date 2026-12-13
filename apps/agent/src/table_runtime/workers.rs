@@ -149,6 +149,24 @@ impl TableRuntime {
         }
     }
 
+    /// Read the durable outbox only on a writable primary. Every batch
+    /// takes a new read fence and rechecks write admission at publication.
+    pub fn kv_retirement_step(&self) -> Result<usize> {
+        if self.can_mutate().is_err() {
+            return Ok(0);
+        }
+        let name = contracts::table::TableName::parse(
+            contracts::table::platform_specs::KVSTORE_DATA_TABLE,
+        )?;
+        let schema = match self.engine.get_table_schema_by_name(&name) {
+            Ok(schema) => schema,
+            Err(Error::NotFound) => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        self.engine
+            .drain_kv_retirement_once(schema.id, self.config.ttl_batch_limit.max(1))
+    }
+
     /// Executes one bounded `TtlReaper` pass across all tables with TTL enabled, plus
     /// one bounded 2PC TTL sweep (`2pc/`, `2pc_done/`, `2pc_gc/`, `tx_token/`).
     pub fn ttl_reap_step(&self) -> Result<usize> {

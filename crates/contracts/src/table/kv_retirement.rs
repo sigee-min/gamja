@@ -1,0 +1,93 @@
+//! Shared KVStore root, generation and retirement schema. The partition key
+//! already contains namespace, cluster, database and the full binary key.
+use super::{AttributeValue, Item};
+use model::{Error, Result};
+
+pub const ATTR_PK: &str = "pk";
+pub const ATTR_SK: &str = "sk";
+pub const META_SK: &str = "R";
+pub const WATERMARK_SK: &str = "M";
+pub const ATTR_TYPE: &str = "t";
+pub const ATTR_VERSION: &str = "v";
+pub const ATTR_INCARNATION: &str = "inc";
+pub const ATTR_EXP_MS: &str = "exp_ms";
+pub const ATTR_TTL_SECS: &str = "ttl_secs";
+pub const HIGH: &str = "high";
+pub const HASH: &str = "H:";
+pub const LIST: &str = "L:";
+pub const SET: &str = "E:";
+pub const ZM: &str = "ZM:";
+pub const ZS: &str = "ZS:";
+pub const SUBROW_PREFIXES: [&str; 5] = [HASH, LIST, SET, ZM, ZS];
+
+/// Extract the 16-hex-digit generation from any collection sub-row sort key.
+pub fn parse_subrow_version(sk: &str) -> Option<u64> {
+    let rest = SUBROW_PREFIXES
+        .iter()
+        .find_map(|prefix| sk.strip_prefix(prefix))?;
+    let hex = rest.get(..17)?.strip_suffix(':')?;
+    hex.bytes().all(|b| b.is_ascii_hexdigit()).then_some(())?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// The task key includes the original incarnation even for adopted roots
+/// whose incarnation predates the numeric generation allocator.
+pub struct Retirement {
+    pub incarnation: u128,
+    pub through: u64,
+}
+
+pub fn number(item: &Item, attr: &str) -> Result<u64> {
+    match item.get(attr) {
+        Some(AttributeValue::N(n)) => n
+            .parse()
+            .map_err(|_| Error::corruption("invalid KVStore generation")),
+        _ => Err(Error::corruption("missing KVStore generation")),
+    }
+}
+
+impl Retirement {
+    /// Fixed-width task suffix sorts after canonical slab release intents.
+    pub fn suffix(&self) -> [u8; 25] {
+        let mut suffix = [0xff; 25];
+        suffix[1..17].copy_from_slice(&self.incarnation.to_be_bytes());
+        suffix[17..].copy_from_slice(&self.through.to_be_bytes());
+        suffix
+    }
+
+    pub fn bound(suffix: &[u8]) -> Result<u64> {
+        if suffix.len() != 25 || suffix[0] != 0xff {
+            return Err(Error::corruption("invalid retirement key"));
+        }
+        model::binary::read_u64_be(&suffix[17..])
+    }
+
+    pub fn from_root(root: &Item, through: u64) -> Result<Self> {
+        let Some(AttributeValue::S(inc)) = root.get(ATTR_INCARNATION) else {
+            return Err(Error::corruption("missing KVStore incarnation"));
+        };
+        if inc.len() != 32 || number(root, ATTR_VERSION)? > through {
+            return Err(Error::corruption("unfenced KVStore retirement"));
+        }
+        Ok(Self {
+            incarnation: u128::from_str_radix(inc, 16)
+                .map_err(|_| Error::corruption("invalid KVStore incarnation"))?,
+            through,
+        })
+    }
+}
+
+/// Table-local queue key tag, following the table id.
+pub const QUEUE_TAG: &[u8] = b"/kv_retire/";
+
+/// Recognize only a release acknowledgement in this dedicated keyspace.
+/// The partition scalar is self-terminating. The suffix has fixed length.
+pub fn release_suffix(key: &[u8]) -> Option<&[u8]> {
+    use crate::slab::release_intent::{RELEASE_INTENT_KEY_LEN, RELEASE_INTENT_PREFIX};
+    let body = key
+        .strip_prefix(super::TABLE_KEY_PREFIX)?
+        .get(8..)?
+        .strip_prefix(QUEUE_TAG)?;
+    let (pk, intent) = body.split_at_checked(body.len().checked_sub(RELEASE_INTENT_KEY_LEN)?)?;
+    (pk.ends_with(&[0, 0]) && intent.starts_with(RELEASE_INTENT_PREFIX)).then_some(intent)
+}

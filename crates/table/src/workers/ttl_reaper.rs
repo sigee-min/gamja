@@ -7,7 +7,7 @@ use crate::{
         projection::{ItemTransition, RowPreimage, apply_item_transition, load_row_preimage_tx},
         store_io::scan_snapshot_range,
         tx_2pc::enforce_no_active_2pc_lock,
-        write_tx::TableWriteTx,
+        write_tx::{TableWriteTx, is_write_op_limit_error},
     },
     keys,
 };
@@ -68,7 +68,16 @@ impl<'a> TtlReaper<'a> {
                 self.reap_chunk_tx(tx, table_id, chunk, chunk_limit, max_bytes, now_ms)
             });
             let (processed, count) = match attempt {
-                // Retry only a definite rejection from the shared approval page guard.
+                // Retry only definite budget rejections. A smaller transaction
+                // still commits the root, retirement and release intents together.
+                Err(error)
+                    if chunk_limit > 1
+                        && (is_write_op_limit_error(&error)
+                            || TableEngine::is_write_byte_limit_error(&error)) =>
+                {
+                    chunk_limit = chunk_limit.div_ceil(2);
+                    continue;
+                }
                 Err(error) if AppendedPageBudgetExceeded::from_error(&error).is_some() => {
                     if chunk_limit > 1 {
                         chunk_limit = chunk_limit.div_ceil(2);
@@ -166,6 +175,10 @@ impl<'a> TtlReaper<'a> {
         now_ms: u64,
     ) -> Result<(usize, usize)> {
         let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
+        let retirement = crate::engine::kv_retirement::owns(&schema);
+        if retirement {
+            self.engine.limit_table_write_ops(tx)?;
+        }
         let mut processed = 0usize;
         let mut chunk_reaped = 0usize;
         for (ttl_k, key) in expired.iter().take(max_per_tx) {
@@ -176,6 +189,10 @@ impl<'a> TtlReaper<'a> {
             if tx.estimated_tkv1_bytes() >= max_bytes {
                 break;
             }
+        }
+        if retirement {
+            self.engine
+                .validate_batch_write_bytes(tx, &mut Default::default(), processed > 1)?;
         }
         Ok((processed, chunk_reaped))
     }
@@ -191,6 +208,18 @@ impl<'a> TtlReaper<'a> {
         let Some(old) = load_expired_row_tx(tx, schema, ttl_k, key)? else {
             return Ok(false);
         };
+        let replacement = if crate::engine::kv_retirement::owns(schema)
+            && matches!(&key.sk,Some(contracts::table::KeyScalar::String(sk)) if sk==contracts::table::kv_retirement::WATERMARK_SK)
+        {
+            Some(crate::engine::kv_retirement::expire_legacy(
+                tx,
+                schema.id,
+                key,
+                old.item.as_ref().ok_or(model::Error::NotFound)?,
+            )?)
+        } else {
+            None
+        };
         apply_item_transition(
             tx,
             ItemTransition {
@@ -198,7 +227,7 @@ impl<'a> TtlReaper<'a> {
                 partition_id: self.engine.default_partition_id,
                 key,
                 old: &old,
-                new_item: None,
+                new_item: replacement.as_ref(),
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
                 cdc: CdcEmission::DemandGated,
@@ -225,6 +254,22 @@ fn load_expired_row_tx(
     }
     let row = load_row_preimage_tx(tx, &row_key, schema.max_item_bytes())?;
     if row.item.is_none() {
+        tx.delete(ttl_key)?;
+        return Ok(None);
+    }
+    // An index candidate is only a hint. Rebuild the exact deadline key
+    // from the locked row so renewal or recreation cannot retire a live root.
+    let attr = &schema.ttl.as_ref().ok_or(model::Error::NotFound)?.attr_name;
+    let current = crate::engine::projection::parse_ttl_secs(
+        row.item.as_ref().ok_or(model::Error::NotFound)?,
+        attr,
+    )?;
+    if current
+        .map(|ts| keys::ttl_key(schema.id, ts, key))
+        .transpose()?
+        .as_deref()
+        != Some(ttl_key)
+    {
         tx.delete(ttl_key)?;
         return Ok(None);
     }

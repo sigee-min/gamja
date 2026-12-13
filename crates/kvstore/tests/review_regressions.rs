@@ -106,11 +106,8 @@ fn durable_key_generations_across_del_immediate_expiry_and_root_reaping() {
         RespValue::Map(vec![(RespValue::bulk("fresh"), RespValue::bulk("ok"))])
     );
 
-    // Reclaim retired gen-1 row explicitly.
-    let reclaimed = engine.reclaim_retired_rows(&ks, b"h2", 100).unwrap();
-    assert_eq!(reclaimed, 1);
-    // Only M + live R + live gen-2 field remain under pk2.
-    assert_eq!(table.rows_for_pk(&pk2).len(), 3);
+    // The mock has no table worker. Both generations coexist until it runs.
+    assert_eq!(table.rows_for_pk(&pk2).len(), 4);
 }
 
 /// Finding #2: Single authoritative expiry for live collection rows across TTL extension.
@@ -332,7 +329,7 @@ fn pushes_budget_the_index_only_on_creation_and_leave_no_rejected_rows() {
             exec(&reopened, &mut sess, &["DEL", key]),
             RespValue::integer(1)
         );
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), len + 1);
     }
 }
 
@@ -381,7 +378,7 @@ fn full_live_push_replans_after_competing_writer_without_overwriting_slots() {
             exec(&reopened, &mut sess, &["DEL", key]),
             RespValue::integer(1)
         );
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), values.len() + 3);
     }
 }
 
@@ -471,7 +468,7 @@ fn push_frame_includes_metadata_condition_and_key_index() {
 }
 
 #[test]
-fn draining_recreated_list_reclaims_orphaned_slots() {
+fn draining_recreated_list_preserves_fence_before_worker_runs() {
     for command in ["LPOP", "RPOP"] {
         let (engine, table, _) = make_engine(1000);
         let mut sess = SessionState::new(1, "ns", "cl", false);
@@ -490,7 +487,7 @@ fn draining_recreated_list_reclaims_orphaned_slots() {
             exec(&engine, &mut sess, &[command, key]),
             RespValue::bulk("live")
         );
-        assert_eq!(table.row_count(), 1);
+        assert_eq!(table.row_count(), 2);
     }
 }
 

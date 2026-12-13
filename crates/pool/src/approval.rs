@@ -125,6 +125,7 @@ pub struct Shared<D, const SLOTS: usize> {
     merges: object_merge::View,
     pub executor: Executor<Footprint, D, SLOTS>,
     table_kv_observer: table_kv::ProjectObserverSlot,
+    slab: Arc<dyn contracts::slab::SlabPort>,
 }
 
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
@@ -141,6 +142,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 record,
                 decision,
                 ProjectionOptions {
+                    slab: pool.blob.slab().as_ref(),
                     router: None,
                     table_kv_observer: None,
                 },
@@ -157,6 +159,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             objects,
             merges,
             executor: Executor::new(journal)?,
+            slab: Arc::clone(pool.blob.slab()),
             table_kv_observer: parking_lot::RwLock::new(None),
         })
     }
@@ -178,6 +181,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             decision,
             ProjectionOptions {
                 router,
+                slab: self.slab.as_ref(),
                 table_kv_observer: Some(&self.table_kv_observer),
             },
         )
@@ -250,6 +254,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
 }
 
 struct ProjectionOptions<'a> {
+    slab: &'a dyn contracts::slab::SlabPort,
     router: Option<&'a ShardProjectHook>,
     table_kv_observer: Option<&'a table_kv::ProjectObserverSlot>,
 }
@@ -323,7 +328,14 @@ fn project_decision(
     } else if object_merge::matches(&decision) {
         merges.project(payload, record, decision)
     } else if table_kv::matches(&decision) {
-        table_kv::project(store, payload, record, decision, options.table_kv_observer)
+        table_kv::project(
+            store,
+            payload,
+            record,
+            decision,
+            options.table_kv_observer,
+            Some(options.slab),
+        )
     } else {
         Err(unknown_decision())
     }
