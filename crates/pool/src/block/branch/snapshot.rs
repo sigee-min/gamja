@@ -154,6 +154,7 @@ pub fn restore_volume_cow_branch(
         // and TKV1 commit against concurrent restores and branch catalog mutations on the same store.
         // Lock order: volume_locks -> BRANCH_CATALOG_LOCK (matches clone_volume_cow_branch).
         let _catalog_guard = crate::branch::lock_catalog();
+        let _frontier = branch_store.pin_cache().history_writer();
         durability.before_write(0)?;
         let snap = store.snapshot()?;
         let state_bytes = snap

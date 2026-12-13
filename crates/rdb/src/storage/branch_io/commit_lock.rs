@@ -101,7 +101,7 @@ impl StoreCommitLock {
 /// Type-level capability proof that the caller holds the exclusive per-store commit lock.
 pub struct StoreCommitGuard<'a> {
     store_id: [u8; 16],
-    _frontier: parking_lot::RwLockReadGuard<'a, ()>,
+    _frontier: parking_lot::RwLockWriteGuard<'a, ()>,
     _guard: MutexGuard<'a, ()>,
 }
 

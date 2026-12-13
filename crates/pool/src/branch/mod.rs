@@ -18,7 +18,9 @@ mod tests;
 
 pub use appliers::{S3MergeApplier, TableMergeApplier};
 #[cfg(feature = "test-raw-store")]
-pub use branch::pin_cache::before_next_history_write;
+pub use branch::pin_cache::{
+    after_next_history_allocation, before_next_history_write, on_history_contention,
+};
 pub use catalog::{AnchorPhase, BranchStore, ShardSnapshotAnchor, StackCutSample};
 pub(crate) use catalog::{
     BranchPinPresenceCache, allocate_main_generation, has_any_branch_pins_cached_tx,

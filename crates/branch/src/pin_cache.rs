@@ -71,12 +71,18 @@ pub fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
 /// exist in a backing `volume::Store`.
 pub struct BranchPinPresenceCache {
     frontier: RwLock<()>,
+    table_history: parking_lot::Mutex<()>,
     packed: CachePadded<AtomicU64>,
     scan_count: AtomicU64,
 }
 
 #[cfg(feature = "test-frontier")]
+type AllocationHook = Box<dyn FnOnce(u64)>;
+
+#[cfg(feature = "test-frontier")]
 thread_local! {
+    static AFTER_ALLOCATION: std::cell::RefCell<Option<AllocationHook>> = const { std::cell::RefCell::new(None) };
+    static ON_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -84,6 +90,26 @@ thread_local! {
 #[cfg(feature = "test-frontier")]
 pub fn before_next_history_write(hook: impl FnOnce() + 'static) {
     BEFORE_WRITE.set(Some(Box::new(hook)));
+}
+
+/// Pause this thread after staging the history batch, before submission.
+#[cfg(feature = "test-frontier")]
+pub fn after_next_history_allocation(hook: impl FnOnce(u64) + 'static) {
+    AFTER_ALLOCATION.set(Some(Box::new(hook)));
+}
+
+/// Observe a competing writer that actually encountered the held frontier.
+#[cfg(feature = "test-frontier")]
+pub fn on_history_contention(hook: impl FnOnce() + 'static) {
+    ON_CONTENTION.set(Some(Box::new(hook)));
+}
+
+#[inline]
+pub fn history_staged(_generation: u64) {
+    #[cfg(feature = "test-frontier")]
+    if let Some(hook) = AFTER_ALLOCATION.take() {
+        hook(_generation);
+    }
 }
 
 impl Default for BranchPinPresenceCache {
@@ -97,20 +123,41 @@ impl BranchPinPresenceCache {
     pub fn new() -> Self {
         Self {
             frontier: RwLock::new(()),
+            table_history: parking_lot::Mutex::new(()),
             packed: CachePadded::new(AtomicU64::new(pack(0, STATE_UNKNOWN))),
             scan_count: AtomicU64::new(0),
         }
     }
 
-    /// Keep stack reservation and publication out from the pin/floor read
-    /// through local commit or synchronous quorum projection. Writers share
-    /// this side so unrelated tables can still commit together.
-    pub fn history_writer(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+    /// Hold through submission so a cut or role transition cannot intervene.
+    pub fn table_writer(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
         #[cfg(feature = "test-frontier")]
         if let Some(hook) = BEFORE_WRITE.take() {
             hook();
         }
         self.frontier.read()
+    }
+
+    /// Table writers share the cut fence. Only those capturing history need
+    /// to serialize with each other, from a fresh snapshot through application.
+    pub fn table_history_writer(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.table_history.try_lock().unwrap_or_else(|| {
+            #[cfg(feature = "test-frontier")]
+            if let Some(hook) = ON_CONTENTION.take() {
+                hook();
+            }
+            self.table_history.lock()
+        })
+    }
+
+    /// Serialize the floor read, allocation and synchronous application across
+    /// history writers on this store, including writers on distinct tables.
+    pub fn history_writer(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        #[cfg(feature = "test-frontier")]
+        if let Some(hook) = BEFORE_WRITE.take() {
+            hook();
+        }
+        self.exclusive_frontier()
     }
 
     /// Enter before resampling the shard and hold through the cut decision.

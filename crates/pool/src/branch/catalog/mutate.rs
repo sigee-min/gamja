@@ -75,6 +75,7 @@ impl BranchStore {
         }
         let now_ms = self.now_ms();
         let _catalog_guard = lock_catalog();
+        let _frontier = self.pin_cache.history_writer();
         let snap = self.store.snapshot()?;
         let write_gen = contracts::branch_cow::next_history_generation(
             snap.generation(),

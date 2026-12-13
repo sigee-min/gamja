@@ -361,7 +361,9 @@ impl TableEngine {
         if stamp_marker {
             wtx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
         }
-        wtx.put_branch_kv(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())
+        wtx.put_branch_kv(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())?;
+        branch::pin_cache::history_staged(write_gen);
+        Ok(())
     }
 
     fn execute_branch_item_write<T>(

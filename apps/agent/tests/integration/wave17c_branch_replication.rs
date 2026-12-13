@@ -882,3 +882,174 @@ fn pinned_block_checkpoint_after_promotion_preserves_the_cut() -> Result<()> {
     }
     pair.shutdown()
 }
+
+mod competing_writers {
+    use super::super::replicated_pair::{
+        K4ReplicatedAgentPair, assert_zero_residual_storage, k4_table_spec,
+    };
+    use super::*;
+    use contracts::{
+        branch_cow::{
+            BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, branch_hist_pair_keys, branch_hist_prefix,
+        },
+        storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort},
+        table::{
+            AttributeValue, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey, TablePort,
+        },
+    };
+    use std::sync::{Arc, mpsc};
+
+    const PIN: &str = "competing-writers";
+    // Adjacent IDs select different write combiner shards.
+    const A: TableId = TableId(2249);
+    const B: TableId = TableId(2250);
+
+    fn run_writers(node: &AgentNode, standalone: bool) -> Result<()> {
+        let shard = node.microstore_router().shard_by_id(3).unwrap();
+        let store = shard.branch_store();
+        let durability: Arc<dyn KvDurabilityPort> = if standalone {
+            assert!(shard.runtime().quorum().is_none() && !shard.runtime().is_follower());
+            Arc::new(NoopKvDurabilityPort)
+        } else {
+            assert!(shard.runtime().quorum().is_some());
+            shard.kv_durability()
+        };
+        let table = table::engine::TableEngine::with_bridge(
+            store.store().clone(),
+            durability,
+            node.slab_fabric().clone(),
+            store.frame_format_source().clone(),
+        );
+        for (id, name) in [(A, "writer-a"), (B, "writer-b")] {
+            table.create_table(&k4_table_spec(name.into()).into_schema(id))?;
+        }
+        store.reserve_stack_cut(PIN, 1, &[], true)?;
+        shard.kv_durability().commit_replicated_batch(
+            0,
+            &[KvBatchOp::Put(BRANCH_MAIN_LAST_GEN, &100u64.to_be_bytes())],
+            64,
+        )?;
+        {
+            let snap = shard.snapshot()?;
+            assert!(snap.generation() < 100);
+            assert_eq!(
+                snap.scan_prefix(BRANCH_PIN_PREFIX, None, 2)?.entries.len(),
+                1
+            );
+            assert_eq!(
+                snap.get(BRANCH_MAIN_LAST_GEN)?.unwrap().as_slice(),
+                &100u64.to_be_bytes()
+            );
+        }
+        let put = |table_id, value: &str| -> Result<()> {
+            table.put_item(&PutItemReq {
+                table_id,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S("row".into())),
+                    ("sk".into(), AttributeValue::N("1".into())),
+                    ("value".into(), AttributeValue::S(value.into())),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+            Ok(())
+        };
+
+        // A cannot submit 101 until B has attempted to allocate from the
+        // same floor. Without serialization B can finish both puts first.
+        let (staged, start) = mpsc::channel();
+        let (blocked, resume) = mpsc::channel();
+        std::thread::scope(|scope| -> Result<()> {
+            let put = &put;
+            let first = scope.spawn(move || {
+                pool::branch::after_next_history_allocation(move |generation| {
+                    assert_eq!(generation, 101);
+                    staged.send(()).unwrap();
+                    resume.recv().expect("B must contend before A submits");
+                });
+                put(A, "first")
+            });
+            let second = scope.spawn(move || {
+                start.recv().unwrap();
+                pool::branch::on_history_contention(move || blocked.send(()).unwrap());
+                put(B, "second")?;
+                put(B, "third")
+            });
+            first.join().unwrap()?;
+            second.join().unwrap()
+        })?;
+        shard.runtime().read_fence()?;
+        verify(node)
+    }
+
+    fn verify(node: &AgentNode) -> Result<()> {
+        let shard = node.microstore_router().shard_by_id(3).unwrap();
+        let snap = shard.snapshot()?;
+        assert_eq!(
+            snap.get(BRANCH_MAIN_LAST_GEN)?.unwrap().as_slice(),
+            &103u64.to_be_bytes()
+        );
+        for (id, generations) in [(A, &[101][..]), (B, &[102, 103][..])] {
+            let key = table::keys::row_key(
+                id,
+                &TableKey {
+                    pk: KeyScalar::String("row".into()),
+                    sk: Some(KeyScalar::Number("1".into())),
+                },
+            )?;
+            assert!(snap.get(&key)?.is_some());
+            assert_eq!(
+                snap.scan_prefix(&branch_hist_prefix(&key)?, None, 4)?
+                    .entries
+                    .len(),
+                generations.len()
+            );
+            for &generation in generations {
+                let (history, change) = branch_hist_pair_keys(&key, generation)?;
+                assert!(snap.get(&history)?.is_some());
+                assert!(snap.get(&change)?.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_table_history_survives_promotion() -> Result<()> {
+        let mut pair = K4ReplicatedAgentPair::start("writers-repl", 97)?;
+        run_writers(pair.primary(), false)?;
+        pair.restart(true)?;
+        verify(pair.primary())?;
+        let shard = pair.primary().microstore_router().shard_by_id(3).unwrap();
+        shard.branch_store().release_snapshot_anchor(PIN, 1)?;
+        shard.runtime().read_fence()?;
+        for node in [pair.primary(), pair.follower()] {
+            assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+        }
+        pair.shutdown()
+    }
+
+    #[test]
+    fn ordered_table_history_survives_local_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = k4_agent_cfg(
+            "writers-local",
+            "rack-a",
+            &dir.path().join("data"),
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            false,
+            32,
+        );
+        let node = AgentNode::start(cfg.clone())?;
+        run_writers(&node, true)?;
+        node.shutdown()?;
+        let node = AgentNode::start(cfg)?;
+        verify(&node)?;
+        node.microstore_router()
+            .shard_by_id(3)
+            .unwrap()
+            .branch_store()
+            .release_snapshot_anchor(PIN, 1)?;
+        assert_zero_residual_storage(&node, &[BRANCH_PIN_PREFIX])?;
+        node.shutdown()
+    }
+}

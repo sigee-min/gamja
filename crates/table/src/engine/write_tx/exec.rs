@@ -160,12 +160,24 @@ impl TableEngine {
         // snapshot so admission needs no additional read permit. Keep the
         // immutable merge row shared with conflict checking and projections.
         let pins = branch::pin_cache_for_store(self.store.id());
-        let frontier = pins.history_writer();
+        let frontier = pins.table_writer();
         let merge_preimage = wtx.merge_preimage.take();
-        let current = self.validate_and_release_snapshot(ctx, &mut wtx)?;
-        let _branch_preimage_guard = (current.may_contain_prefix(branch::keys::PIN)
-            || current.may_contain_prefix(branch::keys::TS))
-        .then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
+        let mut current = self.validate_and_release_snapshot(ctx, &mut wtx)?;
+        let capture = current.may_contain_prefix(branch::keys::PIN)
+            || current.may_contain_prefix(branch::keys::TS);
+        let history = if capture {
+            // A peer may have advanced the floor since validation. Release
+            // the read permit before waiting, retaining both publication
+            // barriers, then sample the preimages and floor together.
+            drop(current);
+            let guard = pins.table_history_writer();
+            current = self.store.snapshot()?;
+            Some(guard)
+        } else {
+            None
+        };
+        let _branch_preimage_guard =
+            capture.then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
         wtx.snapshot = Some(current);
         wtx.merge_preimage = merge_preimage;
         self.stage_main_preimages_if_branched(&mut wtx)?;
@@ -266,7 +278,7 @@ impl TableEngine {
                 let _ = wtx.staged_extents.local.disarm_after_kv_commit();
             }
         })?;
-        drop((writer, reader, frontier));
+        drop((history, frontier, writer, reader));
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime
             .record_local_cold_index_bytes(cold_changes);
