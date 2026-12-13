@@ -47,7 +47,7 @@ impl Db<'_> {
     pub fn dep(&self) -> String {
         format!("dep/{}/{}", self.t.stack, self.t.target)
     }
-    fn key(&self, key: &str) -> TableKey {
+    pub(super) fn key(&self, key: &str) -> TableKey {
         TableKey {
             pk: KeyScalar::String(self.t.account.clone()),
             sk: Some(KeyScalar::String(key.into())),

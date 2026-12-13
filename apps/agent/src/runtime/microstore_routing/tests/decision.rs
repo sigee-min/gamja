@@ -9,6 +9,79 @@ fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Re
 }
 
 fn promotion(commit_before_ms: Option<u64>) -> Result<()> {
+    with_promotion(
+        |before| {
+            let resolver = MicroStoreTx2pcResolver(before);
+            let r = prepare_four(before, before, &resolver, "comet-nettle", commit_before_ms)?;
+            let winner = record(resolver.decision(&decide(&r, Outcome::Commit))?);
+            before.commit_transact(&commit_req(&r, 0))?;
+            let pending = expire(before, &r, 1)?;
+            Ok((r, winner, pending))
+        },
+        |before, (r, winner, pending)| {
+            let resolver = MicroStoreTx2pcResolver(before);
+            let lookup = DecisionRequest::Lookup(r.id);
+            assert!(matches!(
+                pending.sweep_expired_2pc_state_once(8),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            for req in [
+                lookup.clone(),
+                decide(&r, Outcome::Abort),
+                DecisionRequest::Unresolved {
+                    cursor: DecisionCursor::default(),
+                    limit: 1,
+                },
+            ] {
+                assert!(matches!(
+                    resolver.decision(&req),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+            }
+            Ok((r, winner))
+        },
+        |after, (r, winner)| {
+            let lookup = DecisionRequest::Lookup(r.id);
+            let promoted = MicroStoreTx2pcResolver(after);
+            assert_eq!(record(promoted.decision(&lookup)?), winner);
+            assert_eq!(
+                promoted.decision(&decide(&r, Outcome::Abort))?,
+                DecisionReply::Rejected
+            );
+            let ack = DecisionRequest::Ack {
+                reservation: r.clone(),
+                outcome: Outcome::Commit,
+                participant: r.participants[0],
+            };
+            assert_eq!(record(promoted.decision(&ack)?).revision, 3);
+            let delayed = expire(after, &r, 1)?;
+            assert!(matches!(
+                delayed.put_item(&PutItemReq {
+                    table_id: r.participants[1].table,
+                    item: item("home", "conflict"),
+                    condition: None,
+                    return_values: ReturnValues::None
+                }),
+                Err(Error::Conflict(_))
+            ));
+            delayed.commit_transact(&commit_req(&r, 1))?;
+            expire(after, &r, 2)?.commit_transact(&commit_req(&r, 2))?;
+            assert_eq!(expire(after, &r, 3)?.sweep_expired_2pc_state_once(8)?, 1);
+            after.recover_decisions(&mut DecisionCursor {
+                bucket: r.id.bucket(),
+                after: None,
+            })?;
+            check_committed(after, &r)?;
+            Ok(())
+        },
+    )
+}
+
+fn with_promotion<T, U>(
+    run: impl FnOnce(&MicroStoreTableRouter) -> Result<T>,
+    demoted: impl FnOnce(&MicroStoreTableRouter, T) -> Result<U>,
+    promoted: impl FnOnce(&MicroStoreTableRouter, U) -> Result<()>,
+) -> Result<()> {
     use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
     use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
     use std::time::Duration;
@@ -54,38 +127,11 @@ fn promotion(commit_before_ms: Option<u64>) -> Result<()> {
         )
     };
     let before = tables(&primary);
-    let resolver = MicroStoreTx2pcResolver(&before);
-    let r = prepare_four(
-        &before,
-        &before,
-        &resolver,
-        "comet-nettle",
-        commit_before_ms,
-    )?;
-    let lookup = DecisionRequest::Lookup(r.id);
-    let winner = record(resolver.decision(&decide(&r, Outcome::Commit))?);
-    before.commit_transact(&commit_req(&r, 0))?;
-    let pending = expire(&before, &r, 1)?;
+    let state = run(&before)?;
     let (_, order) = coordinator.planned_step_down(term, Duration::from_secs(5))?;
     primary.router.demote_all_shards_to_follower();
     coordinator.shutdown();
-    assert!(matches!(
-        pending.sweep_expired_2pc_state_once(8),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    for req in [
-        lookup.clone(),
-        decide(&r, Outcome::Abort),
-        DecisionRequest::Unresolved {
-            cursor: DecisionCursor::default(),
-            limit: 1,
-        },
-    ] {
-        assert!(matches!(
-            resolver.decision(&req),
-            Err(Error::OutcomeUnknown(_))
-        ));
-    }
+    let state = demoted(&before, state)?;
     let term = AuthorityTerm(2);
     f.promote_to_term(term, order)?;
     let next = f.assume_leadership(
@@ -98,36 +144,7 @@ fn promotion(commit_before_ms: Option<u64>) -> Result<()> {
     )?;
     follower.router.replace_quorum_all(&next);
     let after = tables(&follower);
-    let promoted = MicroStoreTx2pcResolver(&after);
-    assert_eq!(record(promoted.decision(&lookup)?), winner);
-    assert_eq!(
-        promoted.decision(&decide(&r, Outcome::Abort))?,
-        DecisionReply::Rejected
-    );
-    let ack = DecisionRequest::Ack {
-        reservation: r.clone(),
-        outcome: Outcome::Commit,
-        participant: r.participants[0],
-    };
-    assert_eq!(record(promoted.decision(&ack)?).revision, 3);
-    let delayed = expire(&after, &r, 1)?;
-    assert!(matches!(
-        delayed.put_item(&PutItemReq {
-            table_id: r.participants[1].table,
-            item: item("home", "conflict"),
-            condition: None,
-            return_values: ReturnValues::None
-        }),
-        Err(Error::Conflict(_))
-    ));
-    delayed.commit_transact(&commit_req(&r, 1))?;
-    expire(&after, &r, 2)?.commit_transact(&commit_req(&r, 2))?;
-    assert_eq!(expire(&after, &r, 3)?.sweep_expired_2pc_state_once(8)?, 1);
-    after.recover_decisions(&mut DecisionCursor {
-        bucket: r.id.bucket(),
-        after: None,
-    })?;
-    check_committed(&after, &r)?;
+    promoted(&after, state)?;
     next.shutdown();
     Ok(())
 }
@@ -673,3 +690,5 @@ fn expire(tables: &MicroStoreTableRouter, r: &Reservation, index: usize) -> Resu
 }
 
 mod expiry;
+
+mod publication;
