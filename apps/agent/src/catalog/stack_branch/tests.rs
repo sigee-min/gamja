@@ -1516,7 +1516,7 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
         Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
         Arc::clone(&fx.table_router) as Arc<dyn contracts::table::PartitionDirectoryPort>,
     );
-    let current_row = reg.get(&ctx.account, "fenced-stack").unwrap().unwrap();
+    let current_row = reg.get(&ctx, "fenced-stack").unwrap().unwrap();
     let mut forged_old = current_row.clone();
     forged_old.stack.stack_id = old_stack_id;
     assert!(
@@ -1528,12 +1528,7 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     );
     assert!(
         matches!(
-            reg.cas_delete(
-                &ctx.account,
-                "fenced-stack",
-                &forged_old.stack.stack_id,
-                current_row.row_etag,
-            ),
+            reg.cas_delete(&forged_old),
             Err(StackBranchError::StackBusy { .. })
         ),
         "CAS delete with stale stack_id incarnation must fail closed"
@@ -1597,6 +1592,20 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
     // Simulate process restart, advance lease, and run `reconcile_once()`.
     fx.reopen_clean();
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
+    let west = StackAuthContext::new("alice", &ctx.account, "us-west-2");
+    let missing = StackBranchError::StackNotFound(mid.name.clone());
+    assert_eq!(fx.stack.get(&west, &mid.name), Err(missing.clone()));
+    assert_eq!(fx.stack.delete(&west, &mid.name), Err(missing));
+    assert_eq!(
+        fx.stack
+            .registry
+            .get(&ctx, &mid.name)
+            .unwrap()
+            .unwrap()
+            .stack,
+        mid
+    );
+    assert!(!fx.branch_router.list_branches(None).unwrap().is_empty());
     let report = fx.stack.reconcile_once().unwrap();
     assert_eq!(
         report,
@@ -1707,4 +1716,224 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
         fx.branch_router.list_branches(None).unwrap().is_empty(),
         "compensation after identity mismatch must leave 0 member branches"
     );
+}
+
+fn scoped_req(name: &str) -> CreateStackReq {
+    CreateStackReq {
+        name: name.into(),
+        members: vec![MemberSpec::new(MemberService::S3, "scope-photos")],
+        as_of: AsOfPoint::Latest,
+    }
+}
+
+#[test]
+fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let east = alice_ctx();
+    let west = StackAuthContext::new("alice", "root", "us-west-2");
+    let other = StackAuthContext::new("alice", "other", "us-east-1");
+    let name = "scope-crash";
+    let crashing = StackBranchService::new(StackBranchDeps {
+        branch_router: fx.branch_router.clone(),
+        catalog: fx.catalog.clone(),
+        table_router: fx.table_router.clone(),
+        table_port: fx.table_router.clone(),
+        ensure_port: fx.table_router.clone(),
+    })
+    .with_clock(fx.clock.clone())
+    .with_fault_hook(Arc::new(|point| match point {
+        SagaFaultPoint::DeleteMember(..) | SagaFaultPoint::CreateMember(..) => {
+            SagaFaultAction::SimulateCrash
+        }
+        _ => SagaFaultAction::Continue,
+    }));
+    crashing.create(&east, scoped_req(name)).unwrap_err();
+    let reg = &fx.stack.registry;
+    let before = reg.get(&east, name).unwrap().unwrap();
+    assert_eq!(before.stack.state, StackState::Creating);
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    for denied in [&west, &other] {
+        let absent = StackBranchError::StackNotFound(name.into());
+        assert_eq!(fx.stack.get(denied, name), Err(absent.clone()));
+        assert_eq!(fx.stack.delete(denied, name), Err(absent));
+        assert!(
+            fx.stack
+                .list(denied, ListStackReq::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+    let unchanged = reg.get(&east, name).unwrap().unwrap();
+    assert_eq!(unchanged.row_etag, before.row_etag);
+    assert_eq!(unchanged.stack, before.stack);
+    assert_eq!(fx.stack.get(&east, name).unwrap().state, StackState::Ready);
+    assert_eq!(
+        fx.stack.create(&west, scoped_req(name)),
+        Err(StackBranchError::StackExists(name.into()))
+    );
+    let stale = reg.get(&east, name).unwrap().unwrap();
+    crashing.delete(&east, name).unwrap_err();
+    let deleting = reg.get(&east, name).unwrap().unwrap();
+    assert_eq!(deleting.stack.state, StackState::Deleting);
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    let absent = StackBranchError::StackNotFound(name.into());
+    assert_eq!(fx.stack.get(&west, name), Err(absent.clone()));
+    assert_eq!(fx.stack.delete(&west, name), Err(absent.clone()));
+    assert_eq!(
+        reg.get(&east, name).unwrap().unwrap().row_etag,
+        deleting.row_etag
+    );
+    assert_eq!(fx.branch_router.list_branches(None).unwrap().len(), 1);
+    assert_eq!(fx.stack.get(&east, name), Err(absent));
+    assert!(reg.get(&east, name).unwrap().is_none());
+    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+    let recreated = fx.stack.create(&west, scoped_req(name)).unwrap();
+    assert_ne!(stale.stack.stack_id, recreated.stack_id);
+    assert_eq!(
+        fx.stack.get(&east, name),
+        Err(StackBranchError::StackNotFound(name.into()))
+    );
+    let mut wrong_scope = reg.get(&west, name).unwrap().unwrap();
+    wrong_scope.stack.region.clone_from(&east.region);
+    for row in [stale, wrong_scope] {
+        assert!(matches!(
+            reg.cas_update(&row, row.row_etag),
+            Err(StackBranchError::StackBusy { .. })
+        ));
+        assert!(matches!(
+            reg.cas_delete(&row),
+            Err(StackBranchError::StackBusy { .. })
+        ));
+    }
+    assert_eq!(fx.stack.get(&west, name).unwrap(), recreated);
+    fx.stack.delete(&west, name).unwrap();
+    assert!(reg.get(&west, name).unwrap().is_none());
+    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+}
+
+#[test]
+fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let east = alice_ctx();
+    let west = StackAuthContext::new("alice", "root", "us-west-2");
+    let other = StackAuthContext::new("alice", "other", "us-east-1");
+    for (ctx, name) in [
+        (&west, "snap-a"),
+        (&east, "snap-b"),
+        (&west, "snap-c"),
+        (&east, "snap-d"),
+        (&west, "snap-e"),
+        (&other, "snap-b"),
+        (&east, "test-x"),
+    ] {
+        fx.stack.create(ctx, scoped_req(name)).unwrap();
+    }
+    let list = |ctx, prefix: &str, cursor| {
+        fx.stack.list(
+            ctx,
+            ListStackReq {
+                prefix: Some(prefix.into()),
+                page: PageReq {
+                    limit: Some(1),
+                    cursor,
+                },
+            },
+        )
+    };
+    let first = list(&east, "snap-", None).unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].name, "snap-b");
+    let token = first.next_cursor.unwrap();
+    for (ctx, prefix) in [(&west, "snap-"), (&other, "snap-"), (&east, "snap")] {
+        assert!(matches!(
+            list(ctx, prefix, Some(token.clone())),
+            Err(StackBranchError::InvalidArgument(_))
+        ));
+    }
+    let last = list(&east, "snap-", Some(token)).unwrap();
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].name, "snap-d");
+    assert!(last.next_cursor.is_none());
+    let own = list(&other, "snap-", None).unwrap();
+    assert_eq!(own.items.len(), 1);
+    assert_eq!(own.items[0].account, other.account);
+    assert!(own.next_cursor.is_none());
+}
+
+#[test]
+fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
+    use contracts::table::platform_specs::{branch_stack_attrs as attrs, branch_stack_pk};
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let ctx = StackAuthContext::new("alice", "root", "");
+    let name = "empty-region";
+    let created = fx.stack.create(&ctx, scoped_req(name)).unwrap();
+    assert_eq!(fx.stack.get(&ctx, name).unwrap(), created);
+    assert_eq!(
+        fx.stack.get(&alice_ctx(), name),
+        Err(StackBranchError::StackNotFound(name.into()))
+    );
+    let table_id = fx.stack.registry.existing_table_id().unwrap().unwrap();
+    let original = fx
+        .table_router
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String(branch_stack_pk(&ctx.account, name)),
+                sk: None,
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    for (field, value) in [
+        (attrs::REGION, None),
+        (attrs::REGION, Some(AttributeValue::N("1".into()))),
+        (attrs::ACCOUNT, Some(AttributeValue::S("other".into()))),
+    ] {
+        let mut item = original.clone();
+        item.remove(field);
+        if let Some(v) = value {
+            item.insert(field.into(), v);
+        }
+        item.insert(
+            attrs::MEMBERS_JSON.into(),
+            AttributeValue::S("invalid".into()),
+        );
+        fx.table_router
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+        let missing = StackBranchError::StackNotFound(name.into());
+        assert_eq!(fx.stack.get(&ctx, name), Err(missing.clone()));
+        assert_eq!(fx.stack.delete(&ctx, name), Err(missing));
+        assert!(
+            fx.stack
+                .list(&ctx, ListStackReq::default())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+    fx.table_router
+        .put_item(&PutItemReq {
+            table_id,
+            item: original,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+    fx.stack.delete(&ctx, name).unwrap();
+    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
 }
