@@ -4,8 +4,22 @@ use super::{
     format::{Block, Stage},
     keys,
 };
+use contracts::slab::release_intent::{
+    build_release_intent_entry_with_op_id, decode_release_intent_items, decode_release_intent_key,
+    new_release_intent_op_id,
+};
 use model::{DatasetId, OperationId, PreparedReceipt, Result};
 use volume::Transaction;
+
+// One outstanding batch per dataset. Keep this index outside the native blob
+// schema so that normal GC can independently finish the canonical intent.
+fn pending_release_key(dataset: DatasetId) -> Vec<u8> {
+    [
+        b"\x80pool/retire/release/v1/".as_slice(),
+        &dataset.0.to_be_bytes(),
+    ]
+    .concat()
+}
 
 fn transaction_stage(
     tx: &mut Transaction<'_>,
@@ -72,12 +86,45 @@ impl NativeBlob {
         }
     }
 
+    // Replay at most one batch, without scanning other datasets' release intents.
+    // The slab may need the Store writer itself, so never hold it across release.
+    fn finish_dataset_release(&self, pending: &[u8]) -> Result<()> {
+        let snap = self.inner.store.snapshot()?;
+        let Some(key) = snap.get(pending)? else {
+            return Ok(());
+        };
+        decode_release_intent_key(&key)?;
+        let value = snap.get(&key)?;
+        drop(snap);
+        // A missing intent means the shared GC drainer already acknowledged it.
+        if let Some(value) = value {
+            let items = decode_release_intent_items(&key, &value)?;
+            self.inner.slab.release_idempotent_batch(&items)?;
+        }
+        let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
+        if tx.get(pending)?.as_deref() != Some(key.as_slice()) {
+            // A concurrent retry already completed this batch.
+            return tx.abort();
+        }
+        tx.delete(&key)?;
+        tx.delete(pending)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Drain up to `limit` remaining native manifest/stage/shared-manifest/retired rows for
     /// `dataset` during dataset retirement, releasing all referenced slab `ExtentPtr`s.
     pub fn purge_dataset_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
         let limit = limit.clamp(1, 64);
         let _active = self.enter()?;
+        let pending = pending_release_key(dataset);
+        self.finish_dataset_release(&pending)?;
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
+        if tx.get(&pending)?.is_some() {
+            return Err(model::Error::Conflict(
+                "dataset release already in progress".into(),
+            ));
+        }
         let mut remaining = limit;
         let mut deleted = 0usize;
         let mut released_ptrs = Vec::new();
@@ -122,8 +169,24 @@ impl NativeBlob {
             deleted += 1;
         }
         if deleted > 0 {
+            let intent = if released_ptrs.is_empty() {
+                None
+            } else {
+                build_release_intent_entry_with_op_id(
+                    b"pool-dataset-retire",
+                    &del_keys[0],
+                    new_release_intent_op_id()?,
+                    &released_ptrs,
+                )?
+            };
+            if let Some((key, value)) = &intent {
+                tx.put(key, value)?;
+                tx.put(&pending, key)?;
+            }
             tx.commit()?;
-            release_extents(self.inner.slab.as_ref(), &released_ptrs);
+            if intent.is_some() {
+                self.finish_dataset_release(&pending)?;
+            }
         } else {
             tx.abort()?;
         }
@@ -133,7 +196,7 @@ impl NativeBlob {
     /// Count all remaining native blob KV entries belonging to `dataset`.
     pub fn dataset_key_count(&self, dataset: DatasetId) -> Result<usize> {
         let snap = self.inner.store.snapshot()?;
-        let mut total = 0usize;
+        let mut total = usize::from(snap.get(&pending_release_key(dataset))?.is_some());
         for pfx in [
             keys::dataset_prefix(keys::MANIFEST, dataset).as_slice(),
             keys::dataset_prefix(keys::SHARED_MANIFEST, dataset).as_slice(),

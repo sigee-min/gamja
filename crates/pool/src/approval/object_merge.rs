@@ -223,6 +223,20 @@ impl View {
             slots: SlotWindow::new(pool.store.clone(), "object merge")?,
         })
     }
+    pub(super) fn has_pending_dataset(&self, dataset: model::DatasetId) -> Result<bool> {
+        self.slots.read_slots(
+            || false,
+            |slots| {
+                for row in slots.iter().flatten() {
+                    if target(&row.progress)?.0 == dataset {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+    }
+
     pub(super) fn retire(&self, cut: &Checkpoint) -> Result<()> {
         self.slots.retire(cut)
     }

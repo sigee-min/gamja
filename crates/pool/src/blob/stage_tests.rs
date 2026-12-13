@@ -365,6 +365,7 @@ struct AbortSlab {
     live: std::sync::atomic::AtomicI64,
     applied: parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>,
     idempotent_calls: std::sync::atomic::AtomicUsize,
+    fail_before: std::sync::atomic::AtomicBool,
     fail_on: std::sync::atomic::AtomicUsize,
 }
 
@@ -428,6 +429,11 @@ impl contracts::slab::SlabPort for AbortSlab {
         items: &[([u8; 32], contracts::slab::ExtentPtr)],
     ) -> Result<()> {
         use std::sync::atomic::Ordering;
+        if self.fail_before.load(Ordering::SeqCst) {
+            return Err(Error::OutcomeUnknown(
+                "injected crash before release".into(),
+            ));
+        }
         self.inner.release_idempotent_batch(items)?;
         let mut seen = self.applied.lock();
         let fresh = items
@@ -472,6 +478,7 @@ fn abort_fixture(dataset: DatasetId, operation: OperationId) -> Result<AbortFixt
         live: 0.into(),
         applied: parking_lot::Mutex::new(std::collections::HashSet::new()),
         idempotent_calls: 0.into(),
+        fail_before: false.into(),
         fail_on: usize::MAX.into(),
     });
     let blob = NativeBlob::initialize_with_slab(
@@ -712,5 +719,94 @@ fn stream_put_outcomes_match_published_extents_including_restart_resume() -> Res
         .unwrap()
         .put_object_once(&resumable, &mut large.as_slice())?;
     assert!(matches!(replay, PutOutcome::Replayed { .. }));
+    Ok(())
+}
+
+#[test]
+fn dataset_purge_recovers_before_and_after_slab_release() -> Result<()> {
+    use contracts::slab::{SlabPort, release_intent::RELEASE_INTENT_PREFIX};
+    use std::sync::atomic::Ordering;
+
+    for before in [true, false] {
+        let (dataset, operation) = (DatasetId(21), OperationId(71));
+        let f = abort_fixture(dataset, operation)?;
+        let survivor = f.slab.pin(&f.ptrs[0])?;
+        f.slab.fail_before.store(before, Ordering::SeqCst);
+        f.slab.fail_on.store(1, Ordering::SeqCst);
+        assert!(matches!(
+            f.blob.purge_dataset_batch(dataset, 64),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(manifest_rows(&f, dataset, operation)?, 0);
+        assert_eq!(intent_rows(&f)?, 1);
+        // Only the pending release remains after the last stage and manifest.
+        assert_eq!(f.blob.dataset_key_count(dataset)?, 1);
+        assert_eq!(
+            f.slab.live(),
+            if before { ABORT_BLOCKS as i64 + 1 } else { 1 }
+        );
+        let AbortFixture {
+            _dir: dir,
+            store,
+            slab,
+            blob,
+            ptrs,
+        } = f;
+        drop((blob, slab, store));
+
+        let store = Arc::new(Store::new(
+            Group::open(&[dir.path().join("abort.img")])?,
+            Limits::default(),
+        )?);
+        let blob = NativeBlob::open(store.clone())?;
+        for _ in 0..2 {
+            assert_eq!(blob.purge_dataset_batch(dataset, 64)?, 0);
+            assert_eq!(blob.dataset_key_count(dataset)?, 0);
+            assert_eq!(prefix_rows(&store, RELEASE_INTENT_PREFIX)?, 0);
+            assert_eq!(
+                blob.slab().get(&survivor)?.as_ref(),
+                "abort-chunk-0000-".repeat(8).as_bytes()
+            );
+        }
+        blob.slab().release(&survivor)?;
+        let cas = blob.fabric().unwrap().cas_index();
+        assert!(
+            ptrs.iter()
+                .all(|ptr| cas.lookup_live_ptr(ptr.content_id).is_none())
+        );
+        assert_eq!(cas.live_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn dataset_purge_resumes_after_gc_acknowledges_a_partial_batch() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (dataset, operation) = (DatasetId(22), OperationId(72));
+    let f = abort_fixture(dataset, operation)?;
+    f.slab.fail_before.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.blob.purge_dataset_batch(dataset, 8),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(manifest_rows(&f, dataset, operation)?, ABORT_BLOCKS - 8);
+    f.slab.fail_before.store(false, Ordering::SeqCst);
+    assert_eq!(
+        crate::gc::drain_slab_release_intents(&f.store, f.slab.as_ref())?,
+        8
+    );
+    assert_eq!(intent_rows(&f)?, 0);
+    for (i, ptr) in f.ptrs.iter().enumerate() {
+        assert_eq!(is_live(&f, ptr), i >= 8);
+    }
+    for _ in 0..ABORT_BLOCKS.div_ceil(8) {
+        let deleted = f.blob.purge_dataset_batch(dataset, 8)?;
+        assert!((1..=8).contains(&deleted));
+    }
+    assert_eq!(f.blob.purge_dataset_batch(dataset, 8)?, 0);
+    assert_eq!(f.blob.dataset_key_count(dataset)?, 0);
+    assert_eq!(intent_rows(&f)?, 0);
+    assert_eq!(f.slab.live(), 0);
+    assert_eq!(f.slab.inner.cas_index().live_bytes(), 0);
     Ok(())
 }

@@ -89,6 +89,10 @@ impl View {
         self.slots.retire(checkpoint)
     }
 
+    pub(crate) fn has_pending_dataset(&self, dataset: DatasetId) -> Result<bool> {
+        self.slots.any(|row| row.object.dataset_id == dataset)
+    }
+
     pub fn has_pending_key(&self, dataset: DatasetId, key: &str) -> Result<bool> {
         self.slots
             .any(|row| row.object.dataset_id == dataset && row.object.key == key)
