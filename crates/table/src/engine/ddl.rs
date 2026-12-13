@@ -294,6 +294,8 @@ impl TableEngine {
         let id = ctx.table_id;
         let prefix = keys::table_prefix(id)?;
         let releases = drop_release_prefix(id)?;
+        let cdc = keys::cdc_prefix(id)?;
+        let cdc_releases = keys::cdc_release_prefix(id)?;
         let extents = [
             keys::vec_list_extent_table_prefix(id)?,
             keys::vec_raw_extent_table_prefix(id)?,
@@ -325,6 +327,7 @@ impl TableEngine {
             self.replay_drop(ctx, &prefix, &progress, &releases)?;
         }
         'pages: loop {
+            while self.drain_cdc_releases_locked(ctx)? {}
             let snap = self.store.snapshot()?;
             if plan.resume(&snap, &prefix)?.is_none() != fresh {
                 return Err(Error::Conflict("drop state changed".into()));
@@ -339,6 +342,7 @@ impl TableEngine {
             let mut tx = self.write_tx_from_snapshot(snap);
             let mut ptrs = Vec::new();
             let mut pinned = false;
+            let mut retired_cdc = false;
             let mut removed = 0u64;
             let mut more = page.next_cursor.is_some();
             for (key, raw) in &page.entries {
@@ -347,6 +351,7 @@ impl TableEngine {
                         && (more
                             || key == &progress
                             || key.starts_with(&releases)
+                            || key.starts_with(&cdc_releases)
                             || ColdManifestKind::from_key(key).is_some())
                     {
                         more = true;
@@ -390,6 +395,15 @@ impl TableEngine {
                             self.bridge.before_write(ctx)?;
                             slab.release_idempotent_batch(&items)?;
                         }
+                    } else if key.starts_with(&cdc)
+                        && super::cdc_gate::pins::retire(
+                            &mut tx,
+                            id,
+                            keys::decode_cdc_key(id, key)?,
+                            raw,
+                        )?
+                    {
+                        retired_cdc = true;
                     } else if !(keys::is_stored_row(key)
                         && contracts::slab::acquisition::row::owned(raw))
                     {
@@ -415,7 +429,7 @@ impl TableEngine {
             drop(page);
             // A complete inline drop is its own fence. Publish no intermediate
             // state. Paged deletes and release replay require a durable marker.
-            if fresh && (more || pinned || !ptrs.is_empty()) {
+            if fresh && (more || pinned || retired_cdc || !ptrs.is_empty()) {
                 drop(tx);
                 let snap = self.store.snapshot()?;
                 if plan.resume(&snap, &prefix)?.is_some() {

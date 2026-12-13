@@ -7,7 +7,7 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use batch::apply_batch_ops;
+use super::{TargetChange, TargetRevision};
 
 use super::object_digest_hex;
 use crate::engine::TableEngine;
@@ -27,12 +27,37 @@ pub use crate::auto_rag::schema::{default_rag_table_schema, ensure_rag_table};
 /// `MicroStoreTableRouter` in multi-shard `gamja-agent` nodes so indexing routes chunks directly
 /// to `policy.target_table`'s owning shard regardless of which shard stores the policy metadata.
 pub trait AutoRagTableTarget: TablePort + Send + Sync {
+    /// Standalone mutations require a durable metadata owner.
+    fn publication_owner(&self) -> Result<&TableEngine> {
+        Err(Error::FeatureNotActive)
+    }
+
+    fn target_revision(&self, table: TableId, object: &[u8; 32]) -> Result<TargetRevision>;
+
+    fn settle_publication(&self, table: TableId, operation: TargetRevision) -> Result<()>;
+
+    /// Apply all projections and the revision in one guarded transaction.
+    fn publish_object(&self, change: TargetChange<'_>) -> Result<()>;
+
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
 
     fn get_table_schema_by_id(&self, table_id: TableId) -> Result<TableSchema>;
 }
 
 impl AutoRagTableTarget for TableEngine {
+    fn publication_owner(&self) -> Result<&TableEngine> {
+        Ok(self)
+    }
+    fn target_revision(&self, table: TableId, object: &[u8; 32]) -> Result<TargetRevision> {
+        self.read_object_revision(table, object)
+    }
+    fn settle_publication(&self, table: TableId, operation: TargetRevision) -> Result<()> {
+        self.settle_object_pins(table, operation)
+    }
+    fn publish_object(&self, change: TargetChange<'_>) -> Result<()> {
+        self.apply_object_change(change)
+    }
+
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         TableEngine::get_table_schema_by_name(self, name).map(|s| (*s).clone())
     }

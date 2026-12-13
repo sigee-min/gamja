@@ -655,12 +655,12 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
 #[test]
 fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Result<()> {
     use crate::engine::{KvDurabilityPort, TableEngine};
+    use crate::test_support::{K4TableCluster, ReplicatedTableKvBridge};
     use contracts::auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX};
     use parking_lot::Mutex;
-    use std::time::Duration;
 
     struct FencingRagBridge {
-        store: Arc<volume::Store>,
+        replica: Arc<ReplicatedTableKvBridge>,
         fenced: AtomicBool,
         fail_commit: AtomicBool,
         before_writes: AtomicUsize,
@@ -669,9 +669,9 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     }
 
     impl FencingRagBridge {
-        fn new(store: Arc<volume::Store>) -> Self {
+        fn new(replica: Arc<ReplicatedTableKvBridge>) -> Self {
             Self {
-                store,
+                replica,
                 fenced: AtomicBool::new(false),
                 fail_commit: AtomicBool::new(false),
                 before_writes: AtomicUsize::new(0),
@@ -696,42 +696,21 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
             Ok(())
         }
 
+        fn commit_conditional_kv_ops(
+            &self,
+            scope_id: u64,
+            encoded: &[u8],
+        ) -> Result<contracts::storage::KvCommitStatus> {
+            self.commit_kv_ops(scope_id, encoded)?;
+            Ok(contracts::storage::KvCommitStatus::Committed)
+        }
+
         fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> Result<bool> {
-            let table_id = TableId(scope_id);
             if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("rag quorum lost".into()));
             }
-            assert_eq!(&buf[..4], b"TKV1");
-            let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
-            let (count, mut pos) = (u32_at(4) as usize, 8usize);
-            let mut ops = Vec::with_capacity(count);
-            for _ in 0..count {
-                let tag = buf[pos];
-                let klen = u32_at(pos + 1) as usize;
-                let key = buf[pos + 5..pos + 5 + klen].to_vec();
-                pos += 5 + klen;
-                match tag {
-                    1 => {
-                        let vl = u32_at(pos) as usize;
-                        ops.push((true, key, buf[pos + 4..pos + 4 + vl].to_vec()));
-                        pos += 4 + vl;
-                    }
-                    2 => ops.push((false, key, Vec::new())),
-                    other => panic!("unexpected TKV1 tag {other}"),
-                }
-            }
-            assert_eq!(pos, buf.len());
-            self.store.transaction_wait(Duration::from_secs(5), |tx| {
-                for (is_put, k, p) in &ops {
-                    if *is_put {
-                        tx.put(k, p)?;
-                    } else {
-                        tx.delete(k)?;
-                    }
-                }
-                Ok(())
-            })?;
-            self.commits.lock().push((table_id, buf.to_vec()));
+            self.replica.commit_kv_ops(scope_id, buf)?;
+            self.commits.lock().push((TableId(scope_id), buf.to_vec()));
             Ok(true)
         }
 
@@ -741,10 +720,17 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
         }
     }
 
-    let dir = tempfile::tempdir()?;
-    let store = crate::test_support::open_store(&dir.path().join("rag-bridge.img"));
-    let bridge = Arc::new(FencingRagBridge::new(Arc::clone(&store)));
-    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+    let cluster = K4TableCluster::new("rag-bridge")?;
+    let store = cluster.primary_stores[2].clone();
+    let replica =
+        ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[2].clone());
+    let bridge = Arc::new(FencingRagBridge::new(replica));
+    let engine = TableEngine::with_bridge(
+        store,
+        bridge.clone(),
+        cluster.slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let pol = mk_pol(
         "rag-bridge-1",
         "corpus",
@@ -815,6 +801,23 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
             .len(),
         1
     );
+
+    // 512 chunks plus secondary projections cannot fit the 512-op store.
+    // The failed atomic replay must leave the event retryable and no manifest.
+    let oversized = healthy.replay_dlq(Some(&pol.policy_id), 8)?;
+    assert_eq!((oversized.attempted, oversized.still_failing), (1, 1));
+    assert!(
+        healthy
+            .get_index_record_for_generation(&pol.policy_id, 0, "corpus", "docs/large.txt")?
+            .is_none()
+    );
+    let pending = healthy.list_dlq(Some(&pol.policy_id), DLQ_PAGE_SIZE, None)?;
+    assert_eq!(pending.entries.len(), 1);
+    assert_eq!(pending.entries[0].retry_count, 1);
+    let mut retry_policy = pol.clone();
+    retry_policy.chunk_tokens = 512;
+    retry_policy.updated_at_ms += 1;
+    healthy.upsert_policy(&retry_policy)?;
 
     // 3. DLQ replay commits recovery + DLQ clear through DurabilityBridge.
     bridge.reset();

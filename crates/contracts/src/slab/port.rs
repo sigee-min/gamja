@@ -91,6 +91,14 @@ pub trait SlabPort: Send + Sync {
             .ok_or_else(|| Error::corruption("missing staged reference"))
     }
 
+    /// Local MetaWal token and pin are one decision. Replicated owners use TableAcquisitions.
+    fn acquire_local(&self, _token: [u8; 32], _raw: &[u8]) -> Result<ExtentPtr> {
+        Err(Error::FeatureNotActive)
+    }
+    fn local_acquisition(&self, _token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+        Err(Error::FeatureNotActive)
+    }
+
     /// Store one raw chunk through `CAS -> Entropy/Delta/Zstd -> StripePacker -> EC`.
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr>;
 
@@ -191,6 +199,8 @@ macro_rules! delegate_slab_port {
                 fn put_idempotent(&self,id:Acquisition,raw:&[u8],approve:&mut dyn FnMut(ExtentPtr)->Result<ExtentPtr>)->Result<ExtentPtr>{
                     (**self).put_idempotent(id,raw,approve)
                 }
+                fn acquire_local(&self,token:[u8;32],raw:&[u8])->Result<ExtentPtr>{(**self).acquire_local(token,raw)}
+                fn local_acquisition(&self,token:&[u8;32])->Result<Option<ExtentPtr>>{(**self).local_acquisition(token)}
                 fn put(&self, raw: &[u8]) -> Result<ExtentPtr> { (**self).put(raw) }
                 fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
                     (**self).put_batch(chunks)

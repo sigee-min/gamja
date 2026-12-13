@@ -1,0 +1,507 @@
+//! Per-object publication. The metadata owner reserves the physical target
+//! before staging. A target revision CAS decides publication versus cancellation.
+//! Recovery can therefore finish either decision without replaying the embedder.
+pub(crate) mod intent;
+pub(crate) mod pins;
+mod target;
+use super::{
+    AutoRagTableTarget, AutoRagWorker, PolicyRevisionSuperseded, object_partition_key,
+    store::*,
+    worker::{WORKER_RMW_LOCKS, policy_rmw_shard},
+};
+use crate::engine::{TableEngine, codec::release_slab_blob_tx, write_tx::TableWriteTx};
+use contracts::{
+    auto_rag::{
+        AUTO_RAG_PUBLICATION_PREFIX, AutoRagDocMeta, AutoRagPolicy, DocChunkIndexRecord,
+        codec::{decode_bucket_job, encode_chunk_index},
+    },
+    slab::release_intent::new_release_intent_op_id,
+    table::{BatchWriteOp, TableId, TableSchema, codec::encode_item_into_with_limit},
+};
+use intent::Intent;
+use model::{Error, Result};
+use parking_lot::Mutex;
+use std::{collections::BTreeSet, sync::Arc};
+#[cfg(test)]
+pub(crate) use target::INTERRUPT_AFTER_BATCHES;
+pub use target::{TargetChange, TargetRevision};
+
+// Process-local admission only. Durable guards still arbitrate ownership
+// across engines and terms. Entries live exactly as long as their callers.
+pub(crate) type ActivePublications = Arc<Mutex<BTreeSet<[u8; 32]>>>;
+
+pub(super) struct ActiveIntent {
+    intent: Intent,
+    active: ActivePublications,
+}
+
+impl ActiveIntent {
+    fn claim(owner: &TableEngine, intent: Intent) -> Option<Self> {
+        let active = owner.active_publications.clone();
+        if !active.lock().insert(intent.next.0) {
+            return None;
+        }
+        Some(Self { intent, active })
+    }
+}
+
+impl std::ops::Deref for ActiveIntent {
+    type Target = Intent;
+    fn deref(&self) -> &Intent {
+        &self.intent
+    }
+}
+
+impl Drop for ActiveIntent {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.intent.next.0);
+    }
+}
+
+fn cleanup_prefix() -> Vec<u8> {
+    [AUTO_RAG_PUBLICATION_PREFIX, b"cleanup/"].concat()
+}
+fn pending_prefix() -> Vec<u8> {
+    [AUTO_RAG_PUBLICATION_PREFIX, b"pending/"].concat()
+}
+fn digest(raw: &[u8]) -> [u8; 32] {
+    *blake3::hash(raw).as_bytes()
+}
+fn object_id(bucket: &str, key: &str) -> [u8; 32] {
+    digest(object_partition_key(bucket, key).as_bytes())
+}
+
+pub(super) struct Publication<'a> {
+    pub owner: &'a TableEngine,
+    pub target: &'a dyn AutoRagTableTarget,
+    pub schema: &'a TableSchema,
+    pub policy: &'a AutoRagPolicy,
+    pub bucket: &'a str,
+    pub key: &'a str,
+    pub generation: u64,
+    pub repair: bool,
+}
+
+pub(super) struct Observation {
+    hidden: Option<contracts::table::TableGeneration>,
+    expected: TargetRevision,
+    prior: [u8; 32],
+    policy: Option<Vec<u8>>,
+    job: Option<Vec<u8>>,
+}
+
+pub(super) struct Plan {
+    pub ops: Vec<BatchWriteOp>,
+    pub record: Option<DocChunkIndexRecord>,
+    pub indexed: u64,
+    pub skipped: u64,
+    pub timestamp: u64,
+}
+
+impl Publication<'_> {
+    pub fn observe(&self) -> Result<Observation> {
+        let expected = self
+            .target
+            .target_revision(self.schema.id, &object_id(self.bucket, self.key))?;
+        self.owner.bridge.read_fence(TableId(0), None)?;
+        let snap = self.owner.store().snapshot()?;
+        let policy = snap
+            .get(&policy_key(&self.policy.policy_id))?
+            .map(|v| v.to_vec());
+        let job = snap.get(&job_key(self.bucket))?.map(|v| v.to_vec());
+        let current = load_policy_snap(&snap, &self.policy.policy_id)?;
+        let mut hidden = None;
+        if let Some(job) = job
+            .as_deref()
+            .map(decode_bucket_job)
+            .transpose()?
+            .filter(|j| j.policy_id == self.policy.policy_id)
+        {
+            let serving =
+                job.active_table_id == self.schema.id && job.active_generation == self.generation;
+            let pending = job
+                .pending_generation
+                .as_ref()
+                .is_some_and(|p| p.table_id == self.schema.id && p.generation == self.generation);
+            if !(serving || pending)
+                || current
+                    .as_ref()
+                    .is_none_or(|p| p.updated_at_ms != self.policy.updated_at_ms)
+            {
+                return Err(PolicyRevisionSuperseded.into_error());
+            }
+        } else if let Some(mut current) = current
+            && current != *self.policy
+        {
+            // Standalone hidden generations have no bucket job. Only the
+            // generation's bound provider may differ from the serving policy.
+            if self.generation == 0
+                || self.schema.name != self.policy.target_table
+                || !self
+                    .target
+                    .publication_owner()
+                    .is_ok_and(|target| Arc::ptr_eq(target.store(), self.owner.store()))
+            {
+                return Err(PolicyRevisionSuperseded.into_error());
+            }
+            let binding = snap.get_with(
+                &crate::engine::global_table_generation_key(self.schema.id)?,
+                contracts::table::TableGeneration::decode,
+            )?;
+            // The fingerprint covers the provider ID and dimensions. Keep
+            // endpoint, credentials and all other policy fields byte-for-byte.
+            current.provider_id.clone_from(&self.policy.provider_id);
+            if let (Some(active), Some(next)) = (&mut current.dense_embed, &self.policy.dense_embed)
+            {
+                active.dimensions = next.dimensions;
+            }
+            if current != *self.policy
+                || binding.as_ref().is_none_or(|g| {
+                    g.n != self.generation
+                        || g.activated_at_ms.is_some()
+                        || g.provider_fingerprint != self.policy.provider_fingerprint()
+                })
+            {
+                return Err(PolicyRevisionSuperseded.into_error());
+            }
+            hidden = binding;
+        }
+        let idx = idx_key_for_generation(
+            &self.policy.policy_id,
+            self.generation,
+            self.bucket,
+            self.key,
+        );
+        let prior = digest(snap.get(&idx)?.as_deref().unwrap_or_default());
+        Ok(Observation {
+            hidden,
+            expected,
+            prior,
+            policy,
+            job,
+        })
+    }
+
+    pub fn publish(&self, seen: Observation, plan: Plan) -> Result<ActiveIntent> {
+        let mut hash = blake3::Hasher::new();
+        let mut bytes = Vec::new();
+        for op in &plan.ops {
+            bytes.clear();
+            match op {
+                BatchWriteOp::Put(item) => {
+                    hash.update(&[1]);
+                    encode_item_into_with_limit(item, self.schema.max_item_bytes(), &mut bytes)?;
+                }
+                BatchWriteOp::Delete(key) => {
+                    hash.update(&[0]);
+                    bytes = crate::keys::row_key(self.schema.id, key)?;
+                }
+            }
+            hash.update(&(bytes.len() as u64).to_be_bytes());
+            hash.update(&bytes);
+        }
+        let intent = Intent {
+            policy: self.policy.policy_id.clone(),
+            bucket: self.bucket.into(),
+            key: self.key.into(),
+            generation: self.generation,
+            repair: self.repair,
+            table: self.schema.id,
+            expected: seen.expected,
+            next: TargetRevision(digest(&new_release_intent_op_id()?)),
+            prior: seen.prior,
+            policy_revision: digest(&encode_policy_inline(self.policy)?),
+            plan: *hash.finalize().as_bytes(),
+            index: plan
+                .record
+                .as_ref()
+                .map(encode_chunk_index)
+                .transpose()?
+                .as_deref()
+                .map(digest),
+            indexed: plan.indexed,
+            skipped: plan.skipped,
+            timestamp: plan.timestamp,
+        };
+        let intent = ActiveIntent::claim(self.owner, intent)
+            .ok_or_else(|| Error::conflict("duplicate publication operation"))?;
+        let key = intent.intent_key();
+        // The same physical object can be reached through several policies.
+        // The reservation is shared, while lifecycle lookups use a policy prefix.
+        let encoded = intent.encode()?;
+
+        let guard = WORKER_RMW_LOCKS[policy_rmw_shard(&intent.policy)].lock();
+        self.owner.commit_auto_rag_tx(|tx| {
+            for (k, value) in [
+                (policy_key(&intent.policy), seen.policy),
+                (job_key(&intent.bucket), seen.job),
+            ] {
+                if tx.get(&k)? != value {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                tx.guard_key(&k, None)?;
+            }
+            if tx.contains_key(&key)? {
+                return Err(Error::conflict("Auto-RAG publication pending"));
+            }
+            tx.guard_key(&key, None)?;
+            intent.check_prior(tx)?;
+            tx.put_auto_rag_kv(&intent.policy_reservation(), intent.next.0.to_vec())?;
+            tx.put_auto_rag_kv(&key, encoded.clone())
+        })?;
+        drop(guard);
+        let result = (|| {
+            if let Some(record) = plan.record {
+                let payload = encode_tagged_index(&record)?;
+                self.owner.commit_auto_rag_tx(|tx| {
+                    intent.guard(tx, &encoded)?;
+                    tx.journal_publication(pins::Journal::new(
+                        self.owner,
+                        TableId(0),
+                        intent.next,
+                        &key,
+                    ))?;
+                    let stored = payload.store_tx(tx, None)?;
+                    tx.put_auto_rag_kv(&intent.candidate(), stored)
+                })?;
+            }
+            self.target.publish_object(TargetChange {
+                table: intent.table,
+                object: intent.object(),
+                expected: intent.expected,
+                next: intent.next,
+                ops: plan.ops,
+                schema: Some(self.schema),
+                hidden: seen.hidden,
+            })
+        })();
+        if let Err(err) = result
+            && !intent.resolve(self.owner, self.target)?
+        {
+            return Err(err);
+        }
+        self.target.settle_publication(intent.table, intent.next)?;
+        self.owner.settle_object_pins(TableId(0), intent.next)?;
+        Ok(intent)
+    }
+}
+
+fn policy_reservations(id: &str) -> Vec<u8> {
+    [AUTO_RAG_PUBLICATION_PREFIX, b"policy/", id.as_bytes(), b"/"].concat()
+}
+
+pub(super) fn require_idle(tx: &TableWriteTx, id: &str) -> Result<()> {
+    if !tx
+        .snapshot_ref()
+        .ok_or(Error::NotFound)?
+        .scan_prefix(&policy_reservations(id), None, 1)?
+        .entries
+        .is_empty()
+    {
+        return Err(Error::conflict("Auto-RAG publication pending"));
+    }
+    Ok(())
+}
+
+impl Intent {
+    fn policy_reservation(&self) -> Vec<u8> {
+        [policy_reservations(&self.policy).as_slice(), &self.next.0].concat()
+    }
+
+    fn check_prior(&self, tx: &mut TableWriteTx) -> Result<()> {
+        let idx = self.index_key();
+        if digest(tx.get(&idx)?.as_deref().unwrap_or_default()) != self.prior {
+            return Err(Error::conflict("Auto-RAG prior manifest changed"));
+        }
+        tx.guard_key(&idx, None)
+    }
+
+    fn guard(&self, tx: &mut TableWriteTx, encoded: &[u8]) -> Result<()> {
+        let key = self.intent_key();
+        if !tx.value_equals(&key, encoded)? {
+            return Err(Error::conflict("Auto-RAG publication superseded"));
+        }
+        tx.guard_key(&key, None)
+    }
+
+    // A read of the old revision alone does not rule out a delayed commit.
+    // Race it with a guarded empty transition before reclaiming any candidate.
+    fn resolve(&self, owner: &TableEngine, target: &dyn AutoRagTableTarget) -> Result<bool> {
+        let object = self.object();
+        let mut revision = target.target_revision(self.table, &object)?;
+        if revision == self.expected {
+            let cancel = TargetRevision(digest(&new_release_intent_op_id()?));
+            target.publish_object(TargetChange {
+                table: self.table,
+                object,
+                expected: self.expected,
+                next: cancel,
+                ops: Vec::new(),
+                schema: None,
+                hidden: None,
+            })?;
+            revision = cancel;
+        }
+        target.settle_publication(self.table, self.next)?;
+
+        if revision == self.next {
+            owner.settle_object_pins(TableId(0), self.next)?;
+            return Ok(true);
+        }
+        owner.commit_auto_rag_tx(|tx| {
+            self.guard(tx, &self.encode()?)?;
+            let candidate = self.candidate();
+            tx.guard_key(&candidate, None)?;
+            if let Some(raw) = tx.get(&candidate)? {
+                release_slab_blob_tx(tx, Some(&raw))?;
+                tx.delete_auto_rag_kv(&candidate)?;
+            }
+            self.complete(tx)
+        })?;
+        self.drain(owner)?;
+        Ok(false)
+    }
+
+    fn complete(&self, tx: &mut TableWriteTx) -> Result<()> {
+        // Fence all pending candidate reservations before classifying pins.
+        // Transfer the cleanup obligation atomically with the metadata decision.
+        pins::retire(tx, TableId(0), self.next)?;
+        tx.delete_auto_rag_kv(&self.policy_reservation())?;
+        tx.delete_auto_rag_kv(&self.intent_key())?;
+        tx.put_auto_rag_kv(&self.cleanup_key(), self.encode()?)
+    }
+
+    fn cleanup_key(&self) -> Vec<u8> {
+        [cleanup_prefix().as_slice(), &self.next.0].concat()
+    }
+
+    fn drain(&self, owner: &TableEngine) -> Result<()> {
+        owner.settle_object_pins(TableId(0), self.next)?;
+        let key = self.cleanup_key();
+        owner.commit_auto_rag_tx(|tx| {
+            if !tx.contains_key(&key)? {
+                return Ok(());
+            }
+            if !tx.value_equals(&key, &self.encode()?)? {
+                return Err(Error::corruption("publication cleanup mismatch"));
+            }
+            tx.guard_key(&key, None)?;
+            tx.delete_auto_rag_kv(&key)
+        })
+    }
+
+    pub(super) fn finish(
+        &self,
+        owner: &TableEngine,
+        extra: impl FnOnce(&mut TableWriteTx, &mut contracts::auto_rag::AutoRagStats) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(&self.policy)].lock();
+        let result = owner.commit_auto_rag_tx(|tx| {
+            self.guard(tx, &self.encode()?)?;
+            self.check_prior(tx)?;
+            let idx = self.index_key();
+            let doc = doc_key(&self.policy, self.generation, &self.key);
+            release_slab_blob_tx(tx, tx.get(&idx)?.as_deref())?;
+            let skey = stats_key(&self.policy);
+            tx.guard_key(&skey, None)?;
+            let mut stats =
+                load_stats_snap(tx.snapshot_ref().ok_or(Error::NotFound)?, &self.policy)?;
+            if let Some(expected) = self.index {
+                let key = self.candidate();
+                let raw = tx
+                    .get(&key)?
+                    .ok_or_else(|| Error::corruption("missing Auto-RAG candidate"))?;
+                let record = read_tagged_index_snap(owner.slab_port().as_ref(), &raw)?;
+                if digest(&encode_chunk_index(&record)?) != expected {
+                    return Err(Error::corruption("Auto-RAG candidate mismatch"));
+                }
+                tx.guard_key(&key, None)?;
+                tx.put_auto_rag_kv(&idx, raw)?;
+                tx.delete_auto_rag_kv(&key)?;
+                tx.put_auto_rag_kv(
+                    &doc,
+                    encode_doc_meta_inline(&AutoRagDocMeta {
+                        etag: record.source_etag,
+                        indexed_at_ms: self.timestamp,
+                    })?,
+                )?;
+                stats.indexed_objects = stats.indexed_objects.saturating_add(1);
+                stats.indexed_chunks = stats.indexed_chunks.saturating_add(self.indexed);
+                stats.skipped_unchanged_chunks =
+                    stats.skipped_unchanged_chunks.saturating_add(self.skipped);
+            } else {
+                tx.delete_auto_rag_kv(&idx)?;
+                tx.delete_auto_rag_kv(&doc)?;
+                stats.deleted_objects = stats.deleted_objects.saturating_add(1);
+            }
+            stats.last_sync_ms = stats.last_sync_ms.max(self.timestamp);
+            extra(tx, &mut stats)?;
+            if self.repair {
+                tx.delete_auto_rag_kv(&super::catchup::dirty_key(
+                    &self.policy,
+                    self.generation,
+                    &self.key,
+                ))?;
+            } else {
+                tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)?;
+            }
+
+            self.complete(tx)
+        });
+        if let Err(err) = result {
+            // Only the matching cleanup record proves a lost commit response.
+            owner.bridge.read_fence(TableId(0), None)?;
+            if owner
+                .store()
+                .snapshot()?
+                .get(&self.cleanup_key())?
+                .as_deref()
+                != Some(self.encode()?.as_slice())
+            {
+                return Err(err);
+            }
+        }
+        self.drain(owner)
+    }
+}
+
+impl AutoRagWorker {
+    pub fn recover_publications(&self, limit: usize) -> Result<usize> {
+        self.engine.bridge.read_fence(TableId(0), None)?;
+        let cleanup = self.engine.store().snapshot()?.scan_prefix(
+            &cleanup_prefix(),
+            None,
+            limit.clamp(1, 16),
+        )?;
+        let mut recovered = 0;
+        for (key, value) in &cleanup.entries {
+            let intent = Intent::decode(value)?;
+            if key.as_slice() != intent.cleanup_key() {
+                return Err(Error::corruption("invalid Auto-RAG cleanup key"));
+            }
+            if let Some(intent) = ActiveIntent::claim(&self.engine, intent) {
+                intent.drain(&self.engine)?;
+                recovered += 1;
+            }
+        }
+        let page = self.engine.store().snapshot()?.scan_prefix(
+            &pending_prefix(),
+            None,
+            limit.clamp(1, 16),
+        )?;
+        for (key, bytes) in &page.entries {
+            let intent = Intent::decode(bytes)?;
+            if key.as_slice() != intent.intent_key() {
+                return Err(Error::corruption("Auto-RAG intent identity mismatch"));
+            }
+            let Some(intent) = ActiveIntent::claim(&self.engine, intent) else {
+                continue;
+            };
+            if intent.resolve(&self.engine, self.table_target.as_ref())? {
+                intent.finish(&self.engine, |_, _| Ok(()))?;
+            }
+            recovered += 1;
+        }
+        Ok(recovered)
+    }
+}

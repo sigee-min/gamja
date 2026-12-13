@@ -3,7 +3,7 @@
 
 use super::{
     AutoRagIndexer, ChunkEmbedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
-    batch::{ExistingItem, apply_batch_ops, build_chunk_write_ops, query_object_items},
+    batch::{ExistingItem, build_chunk_write_ops, query_object_items},
     chunk_sort_key, object_partition_key,
 };
 use crate::auto_rag::{
@@ -46,8 +46,31 @@ impl AutoRagIndexer<'_> {
         req: IndexObjectRequest<'_>,
         schema: &TableSchema,
     ) -> Result<IndexedObjectOutcome> {
+        use crate::auto_rag::publication::{Plan, Publication};
+        let owner = self.target.publication_owner()?;
+        let publication = Publication {
+            owner,
+            target: self.target,
+            schema,
+            policy: req.policy,
+            bucket: req.bucket,
+            key: req.object_key,
+            generation: 0,
+            repair: false,
+        };
+        let seen = publication.observe()?;
         let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
-        apply_batch_ops(self.target, schema.id, ops)?;
+        let intent = publication.publish(
+            seen,
+            Plan {
+                ops,
+                record: Some(outcome.record.clone()),
+                indexed: outcome.indexed_chunks,
+                skipped: outcome.skipped_unchanged_chunks,
+                timestamp: req.now_ms,
+            },
+        )?;
+        intent.finish(owner, |_, _| Ok(()))?;
         Ok(outcome)
     }
 

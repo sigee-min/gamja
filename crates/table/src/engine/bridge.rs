@@ -90,7 +90,29 @@ impl BridgeSlot {
         }
     }
 
-    pub(crate) fn commit_conditional_before(
+    pub(crate) fn commit_conditional(
+        &self,
+        table_id: TableId,
+        encoded: &[u8],
+        deadline: Option<model::KvCommitDeadline>,
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        if let Some(bound) = deadline {
+            return self.commit_conditional_before(table_id, encoded, bound);
+        }
+        match &self.0 {
+            // A configured table bridge must project conditional writes too.
+            // Local-only intents would disappear on follower promotion.
+            Some(port) => match port.commit_conditional_kv_ops(table_id.0, encoded)? {
+                contracts::storage::KvCommitStatus::Unbridged => {
+                    Err(model::Error::FeatureNotActive)
+                }
+                status => Ok(status),
+            },
+            None => Ok(contracts::storage::KvCommitStatus::Unbridged),
+        }
+    }
+
+    fn commit_conditional_before(
         &self,
         table_id: TableId,
         encoded: &[u8],

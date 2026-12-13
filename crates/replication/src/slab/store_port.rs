@@ -31,6 +31,19 @@ impl SlabPort for SlabFabric {
     fn lookup_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
         Ok(self.acquisition_marker(token))
     }
+    fn acquire_local(&self, token: [u8; 32], raw: &[u8]) -> Result<ExtentPtr> {
+        self.stage_acquisition(&[raw], |ptrs| {
+            let [ptr] = ptrs else {
+                return Err(Error::corruption("invalid staged reference count"));
+            };
+            let ptr = *ptr;
+            self.apply_acquisition(token, ptr)?;
+            Ok(ptr)
+        })
+    }
+    fn local_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+        Ok(self.acquisition_marker(token))
+    }
 
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
         if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {

@@ -145,9 +145,13 @@ fn index_object_request_indexes_and_skips_unchanged_payload() -> Result<()> {
     Ok(())
 }
 
-/// Applies all requested operations except the last one on a designated batch call.
-/// A later retry sees the actual partially updated state in the canonical in-memory fake.
+/// Simulate an interruption in a private batch before the revision CAS.
 struct PartialAckTarget {
+    owner: TableEngine,
+    admit: bool,
+    lose_reply: bool,
+    _dir: tempfile::TempDir,
+    revisions: Mutex<BTreeMap<[u8; 32], TargetRevision>>,
     table: MemTable,
     partial_on_batch: Mutex<Option<usize>>,
     before_batch: Option<Box<dyn Fn() + Send + Sync>>,
@@ -180,7 +184,13 @@ impl PartialAckTarget {
     fn with_schema(schema: &TableSchema, partial_on_batch: Option<usize>) -> Result<Self> {
         let table = MemTable::new();
         table.create_table(schema)?;
+        let (dir, _, owner) = crate::test_support::temp_engine("metadata.img")?;
         Ok(Self {
+            owner,
+            _dir: dir,
+            admit: true,
+            lose_reply: false,
+            revisions: Mutex::default(),
             table,
             partial_on_batch: Mutex::new(partial_on_batch),
             before_batch: None,
@@ -197,6 +207,70 @@ impl PartialAckTarget {
 }
 
 impl AutoRagTableTarget for PartialAckTarget {
+    fn publication_owner(&self) -> Result<&TableEngine> {
+        if !self.admit {
+            return Err(Error::FeatureNotActive);
+        }
+        Ok(&self.owner)
+    }
+    fn target_revision(&self, _: TableId, object: &[u8; 32]) -> Result<TargetRevision> {
+        Ok(self
+            .revisions
+            .lock()
+            .get(object)
+            .copied()
+            .unwrap_or_default())
+    }
+    fn settle_publication(&self, _: TableId, _: TargetRevision) -> Result<()> {
+        Ok(())
+    }
+    fn publish_object(&self, change: TargetChange<'_>) -> Result<()> {
+        let mut revisions = self.revisions.lock();
+        if revisions.get(&change.object).copied().unwrap_or_default() != change.expected {
+            return Err(Error::conflict("stale writer"));
+        }
+        let mut requests = Vec::new();
+        let mut ops = change.ops.into_iter();
+        while ops.len() > 0 {
+            let batch: Vec<_> = ops.by_ref().take(MAX_BATCH_WRITE_ITEMS).collect();
+            if let Some(allocations) = &self.payload_allocations {
+                allocations
+                    .lock()
+                    .written
+                    .extend(batch.iter().filter_map(|op| match op {
+                        BatchWriteOp::Put(item) => Some(payload_allocations(item)),
+                        BatchWriteOp::Delete(_) => None,
+                    }));
+            }
+            if let Some(check) = &self.before_batch {
+                check();
+            }
+            let mut sizes = self.batch_sizes.lock();
+            sizes.push(batch.len());
+            if *self.partial_on_batch.lock() == Some(sizes.len()) {
+                return Err(Error::backend_message(format!(
+                    "1 unprocessed operations in batch {} ({} requested)",
+                    requests.len() + 1,
+                    batch.len()
+                )));
+            }
+            requests.push(BatchWriteReq {
+                tables: vec![BatchWriteTableOps {
+                    table_id: change.table,
+                    ops: batch,
+                }],
+            });
+        }
+        for req in requests {
+            assert!(self.table.batch_write(&req)?.unprocessed.is_empty());
+        }
+        revisions.insert(change.object, change.next);
+        if self.lose_reply {
+            return Err(Error::OutcomeUnknown("lost target acknowledgement".into()));
+        }
+        Ok(())
+    }
+
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         self.table.get_table_schema_by_name(name)
     }
@@ -238,41 +312,8 @@ impl TablePort for PartialAckTarget {
         panic!("unexpected batch_get")
     }
 
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        req.validate()?;
-        let [entry] = req.tables.as_slice() else {
-            panic!("expected single-table batch");
-        };
-        if let Some(allocations) = &self.payload_allocations {
-            allocations
-                .lock()
-                .written
-                .extend(entry.ops.iter().filter_map(|op| match op {
-                    BatchWriteOp::Put(item) => Some(payload_allocations(item)),
-                    BatchWriteOp::Delete(_) => None,
-                }));
-        }
-        if let Some(check) = &self.before_batch {
-            check();
-        }
-        let mut sizes = self.batch_sizes.lock();
-        sizes.push(entry.ops.len());
-        if *self.partial_on_batch.lock() != Some(sizes.len()) {
-            return self.table.batch_write(req);
-        }
-        let mut applied = entry.clone();
-        let unprocessed = applied.ops.pop().expect("validated non-empty batch");
-        if !applied.ops.is_empty() {
-            self.table.batch_write(&BatchWriteReq {
-                tables: vec![applied],
-            })?;
-        }
-        Ok(BatchWriteResp {
-            unprocessed: vec![BatchWriteTableOps {
-                table_id: entry.table_id,
-                ops: vec![unprocessed],
-            }],
-        })
+    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+        panic!("unguarded write")
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -507,7 +548,7 @@ fn index_object_retries_unprocessed_stale_slot_delete() -> Result<()> {
         err.to_string().contains("1 unprocessed operations"),
         "{err}"
     );
-    assert_eq!(target.chunk_count(&req)?, 2);
+    assert_eq!(target.chunk_count(&req)?, 3);
 
     let recovered = indexer.index_object(shrink)?;
     assert_eq!(recovered.indexed_chunks, 0);
@@ -526,7 +567,7 @@ fn index_object_retries_unprocessed_stale_slot_delete() -> Result<()> {
         retained.get(&attrs.sk_attr),
         Some(&AttributeValue::S(chunk_sort_key(0)))
     );
-    assert_eq!(*target.batch_sizes.lock(), vec![3, 2, 1]);
+    assert_eq!(*target.batch_sizes.lock(), vec![3, 2, 2]);
     Ok(())
 }
 
@@ -556,7 +597,7 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
             *target.batch_sizes.lock(),
             vec![count.min(max); failed_batch]
         );
-        let acknowledged = (failed_batch * max).min(count) - 1;
+        let acknowledged = 0;
         assert_eq!(target.chunk_count(&req)?, acknowledged);
 
         // No record was returned on failure. Replanning against existing data counts only new writes.
@@ -614,7 +655,10 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         let check = read.clone();
         target.before_batch = Some(Box::new(move || {
             if let Some(record) = check().unwrap() {
-                assert!(!record.committed, "proof still valid during row writes");
+                assert!(
+                    record.committed,
+                    "old version remains visible during staging"
+                );
             }
         }));
         let target = Arc::new(target);
@@ -664,27 +708,18 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
                 0
             );
         }
-        let mixed = batch::query_object_items(target.as_ref(), &schema, &pk)?;
-        for value in [1.0, 2.0] {
-            assert!(
-                mixed
-                    .iter()
-                    .any(|row| row["emb"] == AttributeValue::V(vec![value; 3]))
-            );
-        }
+        let visible = batch::query_object_items(target.as_ref(), &schema, &pk)?;
+        assert!(
+            visible
+                .iter()
+                .all(|row| row["emb"] == AttributeValue::V(vec![1.0; 3]))
+        );
         let interrupted = read()?.unwrap();
-        assert_eq!(interrupted.source_etag, event.etag);
-        assert!(!skip(&interrupted));
-        assert!(!original.backfill_can_skip(&a, tid, true)?(
-            &interrupted,
-            Some("text/markdown"),
-            &event.object_key,
-            "unchanged",
-            100
-        ));
+        assert_eq!(interrupted, prior);
+        assert!(skip(&interrupted));
         assert_eq!(
             original.list_indexed_docs_page(&a.policy_id, generation, None, 1)?[0].1,
-            None
+            event.etag
         );
         if edit {
             event
@@ -694,7 +729,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
                 .extend_from_slice(b"New tail.");
             event.etag = Some("edited".into());
         }
-        // Even a direct caller retaining the old snapshot must repair B's rows.
+        // No private B row can enter the retry plan.
         let stale_request = IndexObjectRequest {
             policy: &a,
             bucket: &event.bucket,
@@ -709,7 +744,9 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         let (repairs, _) =
             AutoRagIndexer::new(target.as_ref(), &Constant(1.0), FastCdcParams::default())
                 .plan_object_write_ops(stale_request, &schema)?;
-        assert!(repairs.len() >= MAX_BATCH_WRITE_ITEMS);
+        if !edit {
+            assert!(repairs.is_empty());
+        }
         for op in repairs {
             if let BatchWriteOp::Put(row) = op {
                 assert_eq!(row["emb"], AttributeValue::V(vec![1.0; 3]));
@@ -723,7 +760,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
             generation,
             false,
         )?;
-        assert!(!read()?.unwrap().committed);
+        assert_eq!(read()?.unwrap(), prior);
         assert_eq!(
             recovered.commit_backfill_meta_for_generation(&a, vec![stage], generation)?,
             1
@@ -968,7 +1005,7 @@ fn index_object_full_ack_respects_batch_boundaries_and_no_op() -> Result<()> {
         })?;
         assert_eq!(unchanged.indexed_chunks, 0);
         assert_eq!(unchanged.skipped_unchanged_chunks, count as u64);
-        batch::apply_batch_ops(&target, TableId(910), Vec::new())?;
+
         assert_eq!(*target.batch_sizes.lock(), expected_batches);
     }
     Ok(())
@@ -994,7 +1031,7 @@ fn delete_object_chunks_rejects_partial_ack_above_transaction_limit() -> Result<
         "{err}"
     );
     assert_eq!(target.batch_sizes.lock().len(), index_batches + 2);
-    let remaining = count - (2 * max - 1);
+    let remaining = count;
     assert_eq!(target.chunk_count(&req)?, remaining);
 
     assert_eq!(
@@ -1006,7 +1043,7 @@ fn delete_object_chunks_rejects_partial_ack_above_transaction_limit() -> Result<
         indexer.delete_object_chunks(&policy, req.bucket, req.object_key, None)?,
         0
     );
-    assert_eq!(target.batch_sizes.lock().len(), index_batches + 2);
+    assert_eq!(target.batch_sizes.lock().len(), index_batches * 2 + 2);
     Ok(())
 }
 
@@ -2404,5 +2441,271 @@ fn hybrid_reuse_requires_matching_policy_even_when_text_equals_policy_id() -> Re
     assert_eq!(repeated.skipped_unchanged_chunks, 2);
     assert!(model_b.take_embedded_texts().is_empty());
     assert_eq!(batch::query_object_items(&target, &schema, &pk)?, expected);
+    Ok(())
+}
+
+#[test]
+fn standalone_requires_publication_and_resolves_lost_target_reply() -> Result<()> {
+    let policy = test_policy()?;
+    let chunks = exact_chunks(2 * MAX_BATCH_WRITE_ITEMS + 1);
+    let req = exact_chunk_request(&policy, &chunks);
+    let mut target = PartialAckTarget::new(&policy, None)?;
+    target.admit = false;
+    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+    assert!(indexer.index_object(req).is_err());
+    assert!(
+        indexer
+            .delete_object_chunks(&policy, req.bucket, req.object_key, None)
+            .is_err()
+    );
+    assert!(target.batch_sizes.lock().is_empty());
+    target.admit = true;
+    target.lose_reply = true;
+    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+    let record = indexer.index_object(req)?.record;
+    assert_eq!(target.chunk_count(&req)?, chunks.len());
+    assert_eq!(
+        indexer.delete_object_chunks(&policy, req.bucket, req.object_key, Some(&record))?,
+        chunks.len() as u64
+    );
+    assert_eq!(target.chunk_count(&req)?, 0);
+    Ok(())
+}
+
+#[test]
+fn interrupted_backfill_promotes_complete_object_and_fences_delayed_delete() -> Result<()> {
+    use crate::{
+        auto_rag::{AutoRagWorker, publication::intent::Intent},
+        test_support::{K4TableCluster, slab_live_extent_count},
+    };
+    use contracts::auto_rag::{AUTO_RAG_PUBLICATION_PREFIX, AutoRagEventKind, AutoRagObjectEvent};
+    use model::binary::contract::{assert_codec_contract, assert_rejects_legacy_json};
+    let tag = "rag-promotion";
+    let mut cluster = K4TableCluster::new(tag)?;
+    let mut policy = test_policy()?;
+    policy.policy_id = "nebula-orchards".into();
+    policy.prefix_filter = "orchards/rare/".into();
+    let table = TableId(910);
+    ensure_rag_table(&cluster.primary_engines[3], table, &policy)?;
+    let worker = |cluster: &K4TableCluster| {
+        AutoRagWorker::zero_egress(cluster.primary_engines[1].clone())
+            .with_table_target(Arc::new(cluster.primary_engines[3].clone()))
+    };
+    let mut event = AutoRagObjectEvent {
+        event_id: "pear".into(),
+        kind: AutoRagEventKind::Put,
+        bucket: policy.source_bucket.clone(),
+        object_key: "orchards/rare/pear.txt".into(),
+        etag: Some("first".into()),
+        content_type: Some("text/plain".into()),
+        timestamp_ms: 123,
+        payload: None,
+        source_chunks: Some(exact_chunks(2 * MAX_BATCH_WRITE_ITEMS + 1)),
+    };
+    let pk = object_partition_key(&event.bucket, &event.object_key);
+    let object = *blake3::hash(pk.as_bytes()).as_bytes();
+    let expected = cluster.primary_engines[3].target_revision(table, &object)?;
+    {
+        let w = worker(&cluster);
+        w.upsert_policy(&policy)?;
+        let stage = w.stage_backfill_chunk_for_generation(
+            &policy,
+            vec![(event.clone(), None)],
+            table,
+            0,
+            false,
+        )?;
+        assert_eq!(stage.failed, 0);
+        let page = cluster.primary_stores[1].snapshot()?.scan_prefix(
+            &[AUTO_RAG_PUBLICATION_PREFIX, b"pending/"].concat(),
+            None,
+            2,
+        )?;
+        assert_eq!(page.entries.len(), 1);
+        let intent = Intent::decode(&page.entries[0].1)?;
+        assert_codec_contract(&intent, Intent::encode, Intent::decode);
+        assert_rejects_legacy_json(Intent::decode);
+    }
+    let dir = cluster._owned_dir.take().unwrap();
+    drop(cluster);
+    let promoted = K4TableCluster::open_at(tag, Some(dir.path()), true)?;
+    let w = worker(&promoted);
+    assert_eq!(w.recover_publications(1)?, 1);
+    assert_eq!(w.recover_publications(1)?, 0);
+    let target = &promoted.primary_engines[3];
+    let schema = target.get_table_schema_by_id(table)?;
+    let rows = || batch::query_object_items(target, &schema, &pk);
+    let winning = rows()?;
+    assert_eq!(winning.len(), 2 * MAX_BATCH_WRITE_ITEMS + 1);
+    let stale = TargetChange {
+        table,
+        object,
+        expected,
+        next: TargetRevision([1; 32]),
+        hidden: None,
+        ops: vec![BatchWriteOp::Delete(TableKey::from_item(
+            &winning[0],
+            &schema.key_schema,
+        )?)],
+        schema: Some(&schema),
+    };
+    assert!(target.publish_object(stale).is_err());
+    assert_eq!(rows()?, winning);
+    assert_eq!(w.stats(&policy.policy_id)?.indexed_objects, 1);
+    event.event_id = "delete".into();
+    event.kind = AutoRagEventKind::Delete;
+    event.source_chunks = None;
+    assert!(
+        w.process_event_for_policy(&policy, &event)?
+            .unwrap()
+            .succeeded
+    );
+    assert!(rows()?.is_empty());
+    for store in promoted
+        .primary_stores
+        .iter()
+        .chain(&promoted.follower_stores)
+    {
+        assert!(
+            store
+                .snapshot()?
+                .scan_prefix(AUTO_RAG_PUBLICATION_PREFIX, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    assert_eq!(slab_live_extent_count(&promoted.slab), 0);
+    Ok(())
+}
+
+#[test]
+fn metadata_cas_interruptions_resolve_from_durable_state_once() -> Result<()> {
+    use crate::{
+        auto_rag::AutoRagWorker,
+        test_support::{K4TableCluster, ReplicatedTableKvBridge, slab_live_extent_count},
+    };
+    use contracts::{
+        auto_rag::AUTO_RAG_PUBLICATION_PREFIX,
+        storage::{KvCommitStatus, KvDurabilityPort},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct LostReply {
+        bridge: Arc<ReplicatedTableKvBridge>,
+        before: bool,
+        fired: AtomicBool,
+    }
+    impl KvDurabilityPort for LostReply {
+        fn commit_conditional_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<KvCommitStatus> {
+            let cleanup = [AUTO_RAG_PUBLICATION_PREFIX, b"cleanup/"].concat();
+            if encoded.windows(cleanup.len()).any(|w| w == cleanup)
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                if !self.before {
+                    self.bridge.commit_conditional_kv_ops(scope, encoded)?;
+                }
+                return Err(Error::OutcomeUnknown("interrupted metadata CAS".into()));
+            }
+            self.bridge.commit_conditional_kv_ops(scope, encoded)
+        }
+    }
+    for before in [true, false] {
+        let mut cluster = K4TableCluster::new("metadata-cas")?;
+        let policy = test_policy()?;
+        let table = TableId(910);
+        ensure_rag_table(&cluster.primary_engines[2], table, &policy)?;
+        let chunks = exact_chunks(2 * MAX_BATCH_WRITE_ITEMS + 1);
+        let req = exact_chunk_request(&policy, &chunks);
+        {
+            let bridge = Arc::new(LostReply {
+                bridge: ReplicatedTableKvBridge::primary(
+                    cluster.primary_stores[2].clone(),
+                    cluster.follower_stores[2].clone(),
+                ),
+                before,
+                fired: AtomicBool::new(false),
+            });
+            let engine = TableEngine::with_bridge(
+                cluster.primary_stores[2].clone(),
+                bridge.clone(),
+                cluster.slab.clone(),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            );
+            let result = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::default())
+                .index_object(req);
+            assert!(bridge.fired.load(Ordering::SeqCst));
+            assert_eq!(result.is_err(), before);
+        }
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        let engine = &cluster.primary_engines[2];
+        let worker = AutoRagWorker::zero_egress(engine.clone());
+        assert_eq!(worker.recover_publications(1)?, usize::from(before));
+        assert_eq!(worker.recover_publications(1)?, 0);
+        assert_eq!(worker.stats(&policy.policy_id)?.indexed_objects, 1);
+        let indexer = AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default());
+        assert_eq!(
+            indexer.delete_object_chunks(&policy, req.bucket, req.object_key, None)?,
+            chunks.len() as u64
+        );
+        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn private_batch_interruptions_preserve_the_previous_version_on_promotion() -> Result<()> {
+    use crate::{
+        auto_rag::{AutoRagWorker, publication::INTERRUPT_AFTER_BATCHES},
+        test_support::{K4TableCluster, slab_live_extent_count},
+    };
+    use contracts::auto_rag::AUTO_RAG_PUBLICATION_PREFIX;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut policy = test_policy()?;
+    policy.chunk_tokens = 4096;
+    let table = TableId(910);
+    let old = exact_chunks(1);
+    let mut chunks = exact_chunks(2 * MAX_BATCH_WRITE_ITEMS + 1);
+    chunks[0] = "orchard ".repeat(700).into_bytes();
+    let req = exact_chunk_request(&policy, &chunks);
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let mut cluster = K4TableCluster::new("private-batches")?;
+    let engine = &cluster.primary_engines[2];
+    ensure_rag_table(engine, table, &policy)?;
+    let schema = engine.get_table_schema_by_id(table)?;
+    AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default())
+        .index_object(exact_chunk_request(&policy, &old))?;
+    let initial = batch::query_object_items(engine, &schema, &pk)?;
+    assert_eq!(initial.len(), 1);
+    // The end of each batch is also the start of the following one.
+    for completed in 0..=chunks.len().div_ceil(MAX_BATCH_WRITE_ITEMS) {
+        let engine = &cluster.primary_engines[2];
+        INTERRUPT_AFTER_BATCHES.set(Some(completed));
+        let interruption = catch_unwind(AssertUnwindSafe(|| {
+            AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default()).index_object(req)
+        }))
+        .unwrap_err();
+        assert_eq!(
+            interruption.downcast_ref::<&str>(),
+            Some(&"interrupted private Auto-RAG batch")
+        );
+        assert_eq!(batch::query_object_items(engine, &schema, &pk)?, initial);
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        let engine = &cluster.primary_engines[2];
+        let worker = AutoRagWorker::zero_egress(engine.clone());
+        assert_eq!(worker.recover_publications(1)?, 1);
+        assert_eq!(worker.recover_publications(1)?, 0);
+        assert_eq!(batch::query_object_items(engine, &schema, &pk)?, initial);
+        for store in [&cluster.primary_stores[2], &cluster.follower_stores[2]] {
+            assert!(
+                store
+                    .snapshot()?
+                    .scan_prefix(AUTO_RAG_PUBLICATION_PREFIX, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+        }
+        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+    }
     Ok(())
 }

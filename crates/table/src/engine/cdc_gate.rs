@@ -1,5 +1,7 @@
 //! Demand-gated `/cdc/` emission policy and decoupled consumer watermark metadata.
 
+pub(crate) mod pins;
+
 use crate::{
     engine::{codec::tx_cdc::CdcRecordRef, projection::ItemTransition, write_tx::TableWriteTx},
     keys,
@@ -129,6 +131,9 @@ pub(crate) fn maybe_emit_cdc_tx(
     let rec = transition_record(transition, next_seq, kind);
     let c_key = keys::cdc_key(table_id, next_seq)?;
     let cdc_val = rec.encode_for_write_tx(tx, schema.max_item_bytes())?;
+    if tx.journaled() {
+        pins::record(tx, table_id, next_seq, &cdc_val)?;
+    }
     tx.put_owned(c_key, cdc_val)?;
     tx.put(&seq_key, &next_seq.to_be_bytes())?;
     Ok(true)

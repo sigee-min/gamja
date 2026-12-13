@@ -51,6 +51,19 @@ impl GsiApplier<'_> {
             return Ok(CdcReclaimStep::default());
         }
         let schema = self.engine.get_table_schema(table_id)?;
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::CdcAck,
+        };
+        {
+            let _guard = self.engine.lock_write_shard(table_id);
+            if self.engine.drain_cdc_releases_locked(&ctx)? {
+                return Ok(CdcReclaimStep {
+                    deleted: 0,
+                    has_more: true,
+                });
+            }
+        }
         let incarnation_fp = schema.incarnation_fingerprint();
         let snap = self.engine.store.snapshot()?;
         let high = read_u64_meta_snap(&snap, table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
@@ -151,10 +164,6 @@ impl GsiApplier<'_> {
                 has_more: false,
             });
         }
-        let ctx = WriteContext {
-            table_id,
-            kind: WriteOpKind::CdcAck,
-        };
         self.engine.bridge.before_write(&ctx)?;
         let deleted = self.engine.execute_write_tx(table_id, &ctx, |tx| {
             let current = self.engine.get_table_schema_for_write(tx, table_id)?;
@@ -171,7 +180,9 @@ impl GsiApplier<'_> {
                 if *seq <= upper
                     && let Some(raw) = tx.get(key)?
                 {
-                    release_slab_blob_tx(tx, Some(&raw))?;
+                    if !crate::engine::cdc_gate::pins::retire(tx, table_id, *seq, &raw)? {
+                        release_slab_blob_tx(tx, Some(&raw))?;
+                    }
                     tx.delete(key)?;
                     count += 1;
                 }
@@ -183,7 +194,12 @@ impl GsiApplier<'_> {
             }
             Ok(count as usize)
         })?;
+        let mut releases_pending = false;
         if deleted != 0 {
+            {
+                let _guard = self.engine.lock_write_shard(table_id);
+                releases_pending = self.engine.drain_cdc_releases_locked(&ctx)?;
+            }
             self.engine
                 .bridge
                 .after_commit(&ctx, self.engine.store.generation()?)?;
@@ -193,7 +209,7 @@ impl GsiApplier<'_> {
         }
         Ok(CdcReclaimStep {
             deleted,
-            has_more: deleted != 0 && !completed_full_pass,
+            has_more: releases_pending || (deleted != 0 && !completed_full_pass),
         })
     }
 

@@ -167,6 +167,7 @@ impl AutoRagWorker {
             ..AutoRagStats::default()
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::require_idle(tx, &policy.policy_id)?;
             tx.put_auto_rag_kv(&pkey, encoded_policy)?;
             if reserve_target {
                 tx.put_auto_rag_kv(&disabled_reservation_key(&policy.policy_id), Vec::new())?;
@@ -415,7 +416,17 @@ impl AutoRagWorker {
         validate_dlq_entry_key(key, &rec.entry)?;
         match self.execute_policy_event(&policy, &rec.event) {
             Ok(success) => {
-                self.commit_success_and_clear_dlq(&policy, &rec.event, &success, Some((key, raw)))?;
+                self.commit_success_for_generation(&success, Some((key, raw)))?;
+                report.recovered += 1;
+            }
+            Err(Error::NotFound)
+                if rec.event.kind == contracts::auto_rag::AutoRagEventKind::Delete
+                    && self
+                        .table_target
+                        .publication_owner()
+                        .is_ok_and(|target| Arc::ptr_eq(target.store(), self.engine.store())) =>
+            {
+                self.clear_absent_delete(&policy, &rec.event, key, raw)?;
                 report.recovered += 1;
             }
             Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
@@ -437,7 +448,7 @@ impl AutoRagWorker {
     ) -> Result<AutoRagProcessOutcome> {
         match self.execute_policy_event(policy, event) {
             Ok(success) => {
-                self.commit_success_and_clear_dlq(policy, event, &success, None)?;
+                self.commit_success_for_generation(&success, None)?;
                 Ok(AutoRagProcessOutcome {
                     policy_id: policy.policy_id.clone(),
                     succeeded: true,
@@ -490,22 +501,12 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
     ) -> Result<ExecutedOutcome> {
-        self.execute_policy_event_for_generation(policy, event, None, 0)
-    }
-
-    fn commit_success_and_clear_dlq(
-        &self,
-        policy: &AutoRagPolicy,
-        event: &AutoRagObjectEvent,
-        outcome: &ExecutedOutcome,
-        clear_dlq: Option<(&[u8], &[u8])>,
-    ) -> Result<()> {
-        self.commit_success_for_generation(policy, event, outcome, clear_dlq, 0, None)
+        self.execute_policy_event_for_generation(policy, event, None, 0, false)
     }
 }
 
 pub(super) struct ExecutedOutcome {
-    pub(super) new_record: Option<DocChunkIndexRecord>,
+    pub(super) intent: super::publication::ActiveIntent,
     pub(super) indexed_chunks: u64,
     pub(super) skipped_unchanged_chunks: u64,
     pub(super) deleted_chunks: u64,

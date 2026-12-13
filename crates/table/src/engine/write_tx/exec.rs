@@ -210,7 +210,7 @@ impl TableEngine {
                 write.abandon()?;
             }
             if let Some((first, imports)) = wtx.staged_extents.groups.split_first_mut() {
-                let deadline = wtx.guarded.as_ref().map(|g| g.deadline);
+                let deadline = wtx.guarded.as_ref().and_then(|g| g.deadline);
                 return match first.publish(
                     table_id.0,
                     contracts::slab::acquisition::TableBatch::Owner(&encoded),
@@ -236,17 +236,17 @@ impl TableEngine {
                     storage::KvCommitStatus,
                     table::{ConditionCheck, TableConflict},
                 };
-                let applied = match self.bridge.commit_conditional_before(
-                    table_id,
-                    &encoded,
-                    guard.deadline,
-                )? {
-                    KvCommitStatus::Unbridged => {
-                        wtx.apply_before(&self.store, table_id.0, self.write_timeout, guard)?
-                    }
-                    KvCommitStatus::Committed => true,
-                    KvCommitStatus::ConditionFailed => false,
-                };
+                let applied =
+                    match self
+                        .bridge
+                        .commit_conditional(table_id, &encoded, guard.deadline)?
+                    {
+                        KvCommitStatus::Unbridged => {
+                            wtx.apply_before(&self.store, table_id.0, self.write_timeout, guard)?
+                        }
+                        KvCommitStatus::Committed => true,
+                        KvCommitStatus::ConditionFailed => false,
+                    };
                 if !applied {
                     return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
                 }

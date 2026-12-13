@@ -11,7 +11,7 @@ use contracts::{
     },
     events::{CloudEvent, EventSeverity},
     replication::ReplicaGroupId,
-    storage::KvDurabilityPort,
+    storage::{KvCommitStatus, KvDurabilityPort},
     table::{
         AttributeValue, KeyCondition, PartitionId, QueryReq, TableId, TablePort,
         UnreachableTableIdAuthority,
@@ -426,15 +426,21 @@ fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> 
             (key != keys[0]).then(|| payload.to_vec()),
         )
     };
+    let store = owner.raw_store();
+    let pins = (0..store.limits().max_read_views)
+        .map(|_| store.snapshot())
+        .collect::<Result<Vec<_>>>()?;
+    assert!(matches!(
+        rag.step_once(keys.len()),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(rag.queue_stats().failed_events_total, 0);
+
     for key in keys {
         assert!(enqueue(key)?);
     }
     assert!(!enqueue("docs/full.md")?);
 
-    let store = owner.raw_store();
-    let pins = (0..store.limits().max_read_views)
-        .map(|_| store.snapshot())
-        .collect::<Result<Vec<_>>>()?;
     assert!(matches!(
         rag.step_once(keys.len()),
         Err(model::Error::ResourceExhausted(_))
@@ -591,22 +597,78 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     Ok(())
 }
 
-#[derive(Default)]
-struct FailNextDlqCommit(AtomicBool);
+type BeforeWrite = Box<dyn FnOnce() -> Result<()> + Send>;
 
-impl KvDurabilityPort for FailNextDlqCommit {
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-        if self.0.swap(false, Ordering::AcqRel) {
+// Keep guarded publication on the fixture's real Pool bridge. A configured
+// port that declines conditional commits must fail closed.
+pub(super) struct FaultBridge {
+    inner: Arc<crate::table_runtime::PoolDurabilityBridge>,
+    fail_next_commit: AtomicBool,
+    pub(super) before_write: Mutex<Option<BeforeWrite>>,
+}
+
+impl FaultBridge {
+    pub(super) fn new(runtime: &TableRuntime) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(runtime.bridge()),
+            fail_next_commit: AtomicBool::new(false),
+            before_write: Mutex::new(None),
+        })
+    }
+}
+
+impl KvDurabilityPort for FaultBridge {
+    fn table_acquisitions(
+        self: Arc<Self>,
+    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
+        Arc::clone(&self.inner).table_acquisitions()
+    }
+
+    fn read_fence(&self, scope_id: u64, key_hint: Option<&[u8]>) -> Result<()> {
+        self.inner.read_fence(scope_id, key_hint)
+    }
+
+    fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
+        self.inner.after_commit(scope_id, generation)
+    }
+
+    fn before_write(&self, scope_id: u64) -> Result<()> {
+        let hook = self.before_write.lock().take();
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        self.inner.before_write(scope_id)
+    }
+
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        if self.fail_next_commit.swap(false, Ordering::AcqRel) {
             return Err(std::io::Error::other("injected DLQ storage failure").into());
         }
-        Ok(false)
+        self.inner.commit_kv_ops(scope_id, encoded_ops)
+    }
+
+    fn commit_kv_ops_with_generation(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        self.inner
+            .commit_kv_ops_with_generation(scope_id, encoded_ops)
+    }
+
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<KvCommitStatus> {
+        self.inner.commit_conditional_kv_ops(scope_id, encoded_ops)
     }
 }
 
 #[test]
 fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
     let (_dir, owner, tr) = open_test_runtime()?;
-    let bridge = Arc::new(FailNextDlqCommit::default());
+    let bridge = FaultBridge::new(&tr);
     let engine = TableEngine::with_bridge(
         owner.raw_store(),
         bridge.clone(),
@@ -631,7 +693,7 @@ fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
         assert!(rag.enqueue_cloud_event(event, payload)?);
     }
 
-    bridge.0.store(true, Ordering::Release);
+    bridge.fail_next_commit.store(true, Ordering::Release);
     assert!(matches!(rag.step_once(2), Err(model::Error::Io(_))));
     assert_eq!(rag.queue_stats().queue_len, 2);
     assert_eq!(rag.queue_stats().processed_events_total, 0);

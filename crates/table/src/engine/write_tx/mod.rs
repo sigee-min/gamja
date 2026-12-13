@@ -79,6 +79,7 @@ pub struct TableWriteTx {
     guarded: Option<codec::GuardedCommit>,
     // One immutable row shared by the merge conflict check, projection and COW history.
     merge_preimage: Option<(Vec<u8>, Option<volume::Value>)>,
+    publication: Option<Box<crate::auto_rag::publication::pins::Journal>>,
     slab_port: Arc<dyn SlabPort>,
     pub(super) staged: BTreeMap<Vec<u8>, StagedValue>,
     pub(super) estimated_bytes: usize,
@@ -129,6 +130,7 @@ impl TableWriteTx {
             snapshot: Some(snapshot),
             guarded: None,
             merge_preimage: None,
+            publication: None,
             slab_port,
             staged: BTreeMap::new(),
             estimated_bytes: 8,
@@ -179,11 +181,47 @@ impl TableWriteTx {
         if let Some(write) = self.manifest.as_mut() {
             return write.put_batch(slices);
         }
+        if let Some(mut journal) = self.publication.take() {
+            let result = slices
+                .iter()
+                .map(|raw| journal.acquire(self, raw))
+                .collect();
+            self.publication = Some(journal);
+            return result;
+        }
         let batch: Vec<(&[u8], model::cdc::Sketch)> = slices
             .iter()
             .map(|&s| (s, model::cdc::GearTable::DEFAULT.sketch(s)))
             .collect();
         self.staged_extents.put_batch(&batch)
+    }
+
+    pub(crate) fn journal_publication(
+        &mut self,
+        journal: crate::auto_rag::publication::pins::Journal,
+    ) -> Result<()> {
+        // Pool publishes replicated receipts, predicates and retirements together.
+        // Only standalone slabs require the crash-safe local pin journal.
+        self.staged_extents.open()?;
+        if self.staged_extents.groups.is_empty() {
+            self.publication = Some(Box::new(journal));
+        }
+        Ok(())
+    }
+
+    pub(super) fn journaled(&self) -> bool {
+        self.publication.is_some()
+    }
+
+    pub(crate) fn take_local_releases(&mut self) -> Result<Vec<ExtentPtr>> {
+        if !self.pending_slab_releases.is_empty() {
+            self.staged_extents.open()?;
+        }
+        if self.staged_extents.groups.is_empty() {
+            Ok(std::mem::take(&mut self.pending_slab_releases))
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     pub(crate) fn schedule_slab_release(&mut self, ptr: ExtentPtr) {

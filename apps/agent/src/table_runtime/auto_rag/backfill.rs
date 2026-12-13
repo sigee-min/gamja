@@ -392,7 +392,6 @@ impl AutoRagRuntime {
                         target_table_id,
                         generation,
                     )?;
-                    ok_total = ok_total.saturating_add(staged.ok_fallback);
                     fail_total = fail_total
                         .saturating_add(read_fail)
                         .saturating_add(staged.failed);
@@ -414,7 +413,6 @@ impl AutoRagRuntime {
                 })?;
                 for res in results {
                     let (staged, read_fail) = res?;
-                    ok_total = ok_total.saturating_add(staged.ok_fallback);
                     fail_total = fail_total
                         .saturating_add(read_fail)
                         .saturating_add(staged.failed);

@@ -69,6 +69,7 @@
 ))
 | (package(gamja-agent) & binary(integration) & (
     test(/^asymmetric_replication::/)
+  | test(=auto_rag_multishard::replicated_publication_retires_replaced_pins_on_both_agents)
   | test(/^shared_approval::/)
   | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
 ))

@@ -8,7 +8,7 @@ use std::time::Duration;
 use volume::{KvOp, Store, tree::MAX_KEY_BYTES};
 
 pub(super) struct GuardedCommit {
-    pub(super) deadline: model::KvCommitDeadline,
+    pub(super) deadline: Option<model::KvCommitDeadline>,
     predicates: Vec<(Vec<u8>, Option<volume::Value>)>,
 }
 
@@ -19,6 +19,14 @@ impl TableWriteTx {
         &mut self,
         deadline: model::KvCommitDeadline,
         key: &[u8],
+    ) -> Result<()> {
+        self.guard_key(key, Some(deadline))
+    }
+
+    pub(crate) fn guard_key(
+        &mut self,
+        key: &[u8],
+        deadline: Option<model::KvCommitDeadline>,
     ) -> Result<()> {
         let expected = self
             .snapshot_ref()
@@ -50,7 +58,23 @@ impl TableWriteTx {
                 Some(v) => volume::KvGuard::Equal(key, v),
             })
             .collect();
-        store.commit_kv_ops_before(scope, guard.deadline, &guards, &self.kv_ops(), timeout)
+        match guard.deadline {
+            Some(deadline) => {
+                store.commit_kv_ops_before(scope, deadline, &guards, &self.kv_ops(), timeout)
+            }
+            None if self.requires_cow_generation() => store.transaction_wait(timeout, |tx| {
+                for (key, expected) in &guard.predicates {
+                    if tx.get(key)?.as_deref() != expected.as_deref() {
+                        return Ok(false);
+                    }
+                }
+                self.stage_cow(tx)?;
+                Ok(true)
+            }),
+            None => store
+                .commit_kv_ops_checked_with_generation(&guards, &self.kv_ops(), timeout)
+                .map(|generation| generation.is_some()),
+        }
     }
 
     fn kv_ops(&self) -> Vec<KvOp<'_>> {
@@ -70,7 +94,7 @@ impl TableWriteTx {
             StagedValue::Delete => TableKvOp::Delete(key.as_slice()),
         });
         if let Some(guard) = &self.guarded {
-            if self.requires_cow_generation() {
+            if guard.deadline.is_some() && self.requires_cow_generation() {
                 return Err(Error::FeatureNotActive);
             }
             let predicates = guard.predicates.iter().map(|(key, value)| match value {
