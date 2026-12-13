@@ -21,13 +21,12 @@ fn preview_blob(
     digest: &str,
     max: usize,
 ) -> wire::Result<(Vec<u8>, bool)> {
-    preview(state, &wire::blob_key(repo, digest), max).map_err(|error| {
-        if error.status == 404 {
-            wire::Error::missing_blob()
-        } else {
-            error
-        }
-    })
+    let live = storage::blobs::resolve(state, repo, digest)?;
+    let read = live.open(state)?;
+    let length = live.size.min(max as u64);
+    let mut bytes = Vec::with_capacity(length as usize);
+    read.body.copy(0, length, &mut bytes)?;
+    Ok((bytes, live.size > length))
 }
 pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<Manifest> {
     wire::repository(repo)?;

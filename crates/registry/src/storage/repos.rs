@@ -29,7 +29,11 @@ pub enum ImageTagMutability {
 pub struct RepoRecord {
     pub name: String,
     pub incarnation: String,
+    // Earlier writers require "dataset" and fail closed on the new schema.
+    #[serde(rename = "binding_dataset")]
     pub dataset: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) migrating_blobs: bool,
     #[serde(default)]
     tag_index: TagIndex,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,6 +78,7 @@ impl RepoRecord {
         Ok(Self {
             incarnation: wire::id()?,
             dataset: state.config.dataset.0,
+            migrating_blobs: false,
             tag_index: TagIndex::Ready,
             delete_operation: None,
             name: name.into(),
@@ -120,10 +125,22 @@ fn repo_record_item(record: &RepoRecord) -> Result<Item> {
 
 mod lifecycle;
 pub(super) use lifecycle::guard;
+
 use lifecycle::resolve;
-pub(crate) use lifecycle::{
-    active_repo, ensure_repo, indexed_repo, load_repo, mark_repo, repo_exists,
-};
+pub(crate) use lifecycle::{active_repo, ensure_repo, indexed_repo, load_repo, repo_exists};
+
+/// Inspect ownership during cleanup without triggering migration or rejecting
+/// a fenced repository that may still have bindings.
+pub(super) fn binding_owner(state: &State, name: &str) -> Result<Option<RepoRecord>> {
+    let Some(item) = lifecycle::read_marker(state, name)? else {
+        return Ok(None);
+    };
+    let (record, _) = lifecycle::current(state, &item)?.ok_or_else(lifecycle::invalid)?;
+    if record.name != name {
+        return Err(lifecycle::invalid());
+    }
+    Ok(Some(record))
+}
 
 pub(crate) fn create_repo(
     state: &State,
@@ -410,4 +427,4 @@ mod deletion;
 pub(crate) use deletion::{delete_repo, recover_deletes};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

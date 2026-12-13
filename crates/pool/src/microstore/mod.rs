@@ -154,7 +154,7 @@ impl MicroStoreShard {
         self.owner.tenant_protocol_objects(scope)
     }
 
-    /// Return a system-scoped protocol object service (`protocol:registry`).
+    /// Return a system-scoped protocol object service without shared approval.
     pub fn protocol_objects(&self, scope: &str) -> Result<Arc<dyn contracts::ObjectService>> {
         self.owner.protocol_objects(scope)
     }

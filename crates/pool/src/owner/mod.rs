@@ -191,6 +191,16 @@ pub struct Pool {
     pub(super) publication_retry: crate::storage::PublicationRetry,
 }
 
+impl Pool {
+    pub(crate) fn object_storage(&self, dataset: DatasetId) -> &Objects {
+        if dataset == DatasetId::SYSTEM {
+            &self.system_objects
+        } else {
+            &self.objects
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

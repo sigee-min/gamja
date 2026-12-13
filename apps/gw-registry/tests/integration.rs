@@ -425,7 +425,12 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
     );
 
     let hex = d.strip_prefix("sha256:").unwrap();
-    let repo_key = |repo: &str| format!("r/{}/blobs/{hex}", model::hex::encode(repo.as_bytes()));
+    let repo_key = |repo: &str| {
+        format!(
+            "private/blobs/{}/{hex}/",
+            model::hex::encode(repo.as_bytes())
+        )
+    };
     assert_eq!(
         objs.0
             .lock()
@@ -439,7 +444,9 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         objs.0
             .lock()
             .unwrap()
-            .contains_key(&(model::DatasetId::SYSTEM.0, repo_key("models/safetensors")))
+            .keys()
+            .any(|(ds, key)| *ds == model::DatasetId::SYSTEM.0
+                && key.starts_with(&repo_key("models/safetensors")))
     );
     let u2 = format!("{base}/models/safetensors-v2/blobs/uploads/?digest={d}");
     assert_eq!(
@@ -450,10 +457,14 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
             .status,
         201
     );
-    assert!(objs.0.lock().unwrap().contains_key(&(
-        model::DatasetId::SYSTEM.0,
-        repo_key("models/safetensors-v2")
-    )));
+    assert!(
+        objs.0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(ds, key)| *ds == model::DatasetId::SYSTEM.0
+                && key.starts_with(&repo_key("models/safetensors-v2")))
+    );
 
     let url = format!("{base_b}/models/safetensors/blobs/{d}");
     let part = client

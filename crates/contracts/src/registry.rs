@@ -3,6 +3,21 @@ use model::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Old gateways may have passed the catalog guard before migration.
+/// Reject writes to public layer keys while allowing migration reads and deletes.
+pub fn check_object_write(key: &str) -> Result<()> {
+    if key
+        .strip_prefix("r/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(_, suffix)| suffix.starts_with("blobs/"))
+    {
+        return Err(model::Error::conflict(
+            "public registry layer writes are fenced",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct Page<T> {
     pub items: Vec<T>,

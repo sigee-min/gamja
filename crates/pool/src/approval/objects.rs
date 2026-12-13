@@ -16,6 +16,24 @@ use std::{
 };
 
 impl Runtime {
+    /// System objects on the shared approval journal. The policy sees
+    /// scope-relative destinations before any write or preparation.
+    pub fn approved_protocol_objects(
+        self: &Arc<Self>,
+        scope: &str,
+        policy: fn(&str) -> Result<()>,
+    ) -> Result<Arc<dyn ObjectService>> {
+        Ok(Arc::new(
+            crate::protocol::ScopedObjects::new(
+                Arc::new(SharedObjects {
+                    runtime: self.clone(),
+                }),
+                scope,
+            )?
+            .with_write_policy(policy),
+        ))
+    }
+
     /// Ordinary user PUTs up to 1 MiB route through the shared approval journal.
     pub fn user_objects(self: &Arc<Self>) -> Arc<dyn ObjectService> {
         let service: Arc<dyn ObjectService> = Arc::new(SharedObjects {
@@ -132,28 +150,32 @@ impl SharedObjects {
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        self.runtime.bound.pool.objects.put_object_committing(
-            crate::storage::ObjectCommitParams {
-                dataset,
-                key,
-                condition,
-                metadata,
-                current: current.as_ref(),
-            },
-            input,
-            |namespace, request, receipt| {
-                let footprint = self.runtime.object_footprint(dataset, key)?;
-                let _barrier = self.runtime.enter_barrier(footprint)?;
-                self.runtime.settle_pending(|| {
-                    self.runtime
-                        .bound
-                        .shared
-                        .objects
-                        .has_pending_key(dataset, key)
-                })?;
-                namespace.commit_object(request, receipt, condition, metadata)
-            },
-        )
+        self.runtime
+            .bound
+            .pool
+            .object_storage(dataset)
+            .put_object_committing(
+                crate::storage::ObjectCommitParams {
+                    dataset,
+                    key,
+                    condition,
+                    metadata,
+                    current: current.as_ref(),
+                },
+                input,
+                |namespace, request, receipt| {
+                    let footprint = self.runtime.scoped_footprint(dataset, key)?;
+                    let _barrier = self.runtime.enter_barrier(footprint)?;
+                    self.runtime.settle_pending(|| {
+                        self.runtime
+                            .bound
+                            .shared
+                            .objects
+                            .has_pending_key(dataset, key)
+                    })?;
+                    namespace.commit_object(request, receipt, condition, metadata)
+                },
+            )
     }
 }
 
@@ -329,7 +351,7 @@ impl ObjectService for SharedObjects {
         condition: ObjectCondition,
     ) -> Result<()> {
         self.runtime.require_writable()?;
-        let footprint = self.runtime.object_footprint(dataset, key)?;
+        let footprint = self.runtime.scoped_footprint(dataset, key)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
         self.runtime.settle_pending(|| {
             self.runtime
@@ -338,6 +360,9 @@ impl ObjectService for SharedObjects {
                 .objects
                 .has_pending_key(dataset, key)
         })?;
+        if dataset == DatasetId::SYSTEM {
+            return self.runtime.approve_delete(dataset, key, condition);
+        }
         self.runtime
             .bound
             .pool

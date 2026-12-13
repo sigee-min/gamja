@@ -1,7 +1,8 @@
+pub(crate) mod blobs;
 mod gc;
 mod manifests;
 mod quota_stripes;
-mod repos;
+pub(crate) mod repos;
 mod tag_index;
 mod uploads;
 pub(crate) use repos::{indexed_repo, recover_deletes};
@@ -27,7 +28,7 @@ pub(crate) use quota_stripes::{load_counters, release_spool_bytes, reserve_spool
 pub use repos::{ImageTagMutability, RepoRecord};
 pub(crate) use repos::{
     RepoError, active_repo, create_repo, create_repo_strict, delete_repo, ensure_repo,
-    list_repo_records, list_repos, load_repo, mark_repo, repo_exists,
+    list_repo_records, list_repos, load_repo, repo_exists,
 };
 pub(crate) use uploads::{
     AppendPartCommit, CleanupQueue, bind_reservation, claim_intent, cleanup_page, cleanup_part_tx,
@@ -46,8 +47,13 @@ pub(crate) struct RegistryTables {
     pub before_delete: Hook,
     #[cfg(test)]
     pub before_stage: Hook,
+    #[cfg(test)]
+    pub after_blob_commit: Hook,
+    #[cfg(test)]
+    pub before_blob_commit: Hook,
     pub client: PlatformTableClient,
-    upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 3]>,
+    blob_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 4]>,
     repo_after: std::sync::Arc<parking_lot::Mutex<Option<contracts::table::TableKey>>>,
     pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
@@ -67,6 +73,7 @@ impl RegistryTables {
     pub fn lazy(client: PlatformTableClient) -> Self {
         Self {
             client,
+            blob_after: Default::default(),
             upload_after: Default::default(),
             repo_after: Default::default(),
             gc_after: Default::default(),
@@ -76,6 +83,10 @@ impl RegistryTables {
             before_delete: Default::default(),
             #[cfg(test)]
             before_stage: Default::default(),
+            #[cfg(test)]
+            after_blob_commit: Default::default(),
+            #[cfg(test)]
+            before_blob_commit: Default::default(),
         }
     }
 

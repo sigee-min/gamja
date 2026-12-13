@@ -31,31 +31,22 @@ pub(crate) fn cleanup_intent(
     }
 }
 
-pub(super) fn terminal(state: &State, value: &Upload, mut rev: ChunkId) -> Result<()> {
+pub(super) fn terminal(state: &State, value: &mut Upload, rev: ChunkId) -> Result<()> {
     let _counter = state.lock_counter();
-    for _ in 0..8 {
-        match storage::terminal_upload_tx(state, &key(&value.binding.id), rev, value) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                if let Some((stored, fresh_rev)) =
-                    storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
-                {
-                    if stored.binding != value.binding {
-                        return Err(Error::unknown());
-                    }
-                    if stored.phase == value.phase {
-                        return Ok(());
-                    }
-                    if matches!(error.status, 409) {
-                        rev = fresh_rev;
-                        continue;
-                    }
-                }
-                return Err(error);
-            }
+    let k = key(&value.binding.id);
+    if let Err(error) = storage::terminal_upload_tx(state, &k, rev, value) {
+        let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &k)? else {
+            return Err(error);
+        };
+        if stored.binding != value.binding
+            || stored.owner != value.owner
+            || stored.phase != "canceled"
+        {
+            return Err(error);
         }
+        *value = stored;
     }
-    Err(Error::busy())
+    Ok(())
 }
 
 pub(crate) fn cancel(state: &Arc<State>, repo: &str, id: &str, owner: &str) -> Result<()> {
@@ -65,7 +56,7 @@ pub(crate) fn cancel(state: &Arc<State>, repo: &str, id: &str, owner: &str) -> R
     }
     if value.phase != "canceled" {
         value.phase = "canceled".into();
-        terminal(state, &value, rev)?;
+        terminal(state, &mut value, rev)?;
     }
     let _ = cleanup_parts(state, &mut value, 32);
     Ok(())
@@ -168,6 +159,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
 }
 
 pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
+    storage::blobs::cleanup(state, limit)?;
     for entry in storage::cleanup_page(state, storage::CleanupQueue::Intent, limit)? {
         let expiry = Intent::expiry(&entry)?;
         if expiry > storage::now() {
@@ -235,7 +227,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
                 return Err(error);
             }
             value.phase = "canceled".into();
-            terminal(state, &value, rev)?;
+            terminal(state, &mut value, rev)?;
         }
         cleanup_parts(state, &mut value, 32)?;
         if value.cleanup == value.parts {
@@ -279,6 +271,7 @@ mod tests {
             phase: "active".into(),
             expires: 0,
             digest: None,
+            generation: None,
             cleanup: 0,
             sha256_state: None,
         };
@@ -443,6 +436,7 @@ mod tests {
             phase: "active".into(),
             expires: 0,
             digest: None,
+            generation: None,
             cleanup: 0,
             sha256_state: None,
         };

@@ -19,12 +19,19 @@ use volume::{budget::MemoryLease, journal::approval::Receipt};
 
 impl Runtime {
     pub(crate) fn object_footprint(&self, dataset: DatasetId, key: &str) -> Result<Footprint> {
-        crate::objects::journal::validate_key(key)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "dataset is reserved for protocol state".into(),
             ));
         }
+        self.scoped_footprint(dataset, key)
+    }
+    pub(in crate::approval) fn scoped_footprint(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<Footprint> {
+        crate::objects::journal::validate_key(key)?;
         Ok(Footprint::Single([volume::journal::approval::Access {
             resource: Resource::Object(
                 dataset.0,
@@ -109,7 +116,9 @@ impl Runtime {
         metadata: Vec<u8>,
         credit: Credit,
     ) -> Result<Put<'_>> {
-        self.admit_put_internal(dataset, key, condition, metadata, Some(credit), 0)
+        let request = s3::Request::new(&self.bound.pool, dataset, key, condition, metadata)?;
+        let pending = self.admit(request.footprint(), Some(credit), 0)?;
+        Ok(Put { pending, request })
     }
 
     pub(crate) fn admit_put_internal(
@@ -121,7 +130,7 @@ impl Runtime {
         credit: Option<Credit>,
         copied_bytes: usize,
     ) -> Result<Put<'_>> {
-        let request = s3::Request::new(&self.bound.pool, dataset, key, condition, metadata)?;
+        let request = s3::Request::scoped(&self.bound.pool, dataset, key, condition, metadata)?;
         let pending = self.admit(request.footprint(), credit, copied_bytes)?;
         Ok(Put { pending, request })
     }

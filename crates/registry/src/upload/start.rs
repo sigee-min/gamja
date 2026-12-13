@@ -46,6 +46,7 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
             phase: "active".into(),
             expires: storage::now() + state.config.upload_ttl.as_secs(),
             digest: None,
+            generation: None,
             cleanup: 0,
             sha256_state: Some(Sha256Checkpoint::new()),
         };

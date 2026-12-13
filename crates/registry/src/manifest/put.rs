@@ -192,19 +192,24 @@ fn verify_index_child(state: &State, repo: &str, descriptor: &json::Descriptor) 
 }
 
 fn resolve_dependency_size(state: &State, repo: &str, is_index: bool, digest: &str) -> Result<u64> {
-    let key = if is_index {
-        by_digest(state, repo, digest)?.key
+    let result = if is_index {
+        let key = by_digest(state, repo, digest)?.key;
+        state
+            .objects
+            .head_object(state.config.dataset, &key)
+            .map_err(Error::from)
+            .map(|o| o.size)
     } else {
-        wire::blob_key(repo, digest)
+        storage::blobs::resolve(state, repo, digest).map(|live| live.size)
     };
-    match state.objects.head_object(state.config.dataset, &key) {
-        Ok(object) => Ok(object.size),
-        Err(model::Error::NotFound) => Err(Error::new(
+    match result {
+        Ok(size) => Ok(size),
+        Err(e) if e.status == 404 => Err(Error::new(
             400,
             "MANIFEST_BLOB_UNKNOWN",
             "referenced content absent from repository",
         )),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 

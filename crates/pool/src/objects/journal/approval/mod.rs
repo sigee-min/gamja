@@ -47,16 +47,26 @@ impl Request {
         condition: ObjectCondition,
         metadata: Vec<u8>,
     ) -> Result<Self> {
-        validate_key(&key)?;
-        if pool.metadata.is_retired(dataset)? {
-            return Err(Error::DatasetRetiring);
-        }
-        validate_meta(&metadata)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "dataset is reserved for protocol state".into(),
             ));
         }
+        Self::scoped(pool, dataset, key, condition, metadata)
+    }
+
+    pub(crate) fn scoped(
+        pool: &Pool,
+        dataset: DatasetId,
+        key: String,
+        condition: ObjectCondition,
+        metadata: Vec<u8>,
+    ) -> Result<Self> {
+        validate_key(&key)?;
+        if pool.metadata.is_retired(dataset)? {
+            return Err(Error::DatasetRetiring);
+        }
+        validate_meta(&metadata)?;
         let memory = pool.store.reserve_memory(metadata.capacity())?;
         Ok(Self {
             dataset,
@@ -203,12 +213,14 @@ impl Mutation {
             .ok_or_else(|| Error::Conflict("namespace generation exhausted".into()))?;
         drop(current);
         let delta = contracts::ops::signed_usage_delta(self.logical_bytes, prev_size);
-        kv::check_guarded_u64_delta_preflight(
-            &pool.store,
-            &contracts::ops::quota_dataset_bytes_key(target.dataset),
-            contracts::ops::QUOTA_BASELINE_READY_KEY,
-            delta,
-        )?;
+        if target.dataset != DatasetId::SYSTEM {
+            kv::check_guarded_u64_delta_preflight(
+                &pool.store,
+                &contracts::ops::quota_dataset_bytes_key(target.dataset),
+                contracts::ops::QUOTA_BASELINE_READY_KEY,
+                delta,
+            )?;
+        }
         let epoch = validate_epoch()?;
         let receipt = PreparedReceipt {
             dataset_id: target.dataset,
@@ -267,7 +279,10 @@ fn checkpoint_cost(
     receipt: &PreparedReceipt,
     ptr_count: usize,
 ) -> Result<WriteCost> {
-    let (registry, object_cost) = pool.metadata.checkpoint_object_cost(object)?;
+    let (registry, object_cost) = pool
+        .object_storage(object.dataset_id)
+        .metadata
+        .checkpoint_object_cost(object)?;
     Ok(registry
         + object_cost
         + journal::checkpoint_cost(receipt, ptr_count)
@@ -301,7 +316,8 @@ pub fn checkpoint<'store>(
     if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
-    pool.metadata
+    pool.object_storage(description.object.dataset_id)
+        .metadata
         .stage_native_object(tx, &description.object, |raw| {
             pool.blob
                 .checkpoint_extents_in(raw, receipt, &description.ptrs)

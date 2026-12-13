@@ -38,7 +38,7 @@ pub(super) fn current(state: &State, item: &Item) -> Result<Option<(RepoRecord, 
     if json["name"].as_str() != Some(name) {
         return Err(invalid());
     }
-    if json.get("incarnation").is_some() {
+    if json.get("binding_dataset").is_some() {
         let record = serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?;
         if !wire::valid_id(&record.incarnation)
             || record.dataset != state.config.dataset.0
@@ -61,20 +61,47 @@ pub(super) fn resolve(state: &State, mut item: Item) -> Result<Option<(RepoRecor
         let Some(AttributeValue::B(raw)) = item.get("val") else {
             return Err(invalid());
         };
-        if let Some(record) = current(state, &item)? {
-            return Ok(Some(record));
-        }
-        let mut json = if raw == name.as_bytes() {
-            serde_json::json!({"name": name})
+        let record = if let Some((mut record, rev)) = current(state, &item)? {
+            if !record.migrating_blobs {
+                return Ok(Some((record, rev)));
+            }
+            match crate::storage::blobs::migrate(state, &record, rev) {
+                Ok(()) => record.migrating_blobs = false,
+                Err(error) => {
+                    let Some(latest) = read_marker(state, name)? else {
+                        return Ok(None);
+                    };
+                    if latest == item {
+                        return Err(error);
+                    }
+                    item = latest;
+                    continue;
+                }
+            }
+            record
         } else {
-            decode::<serde_json::Value>(raw)?.0
+            let mut json = if raw == name.as_bytes() {
+                serde_json::json!({"name":name})
+            } else {
+                decode::<serde_json::Value>(raw)?.0
+            };
+            if let Some(id) = json.get("incarnation") {
+                if !id.as_str().is_some_and(wire::valid_id)
+                    || json["dataset"].as_u64() != Some(state.config.dataset.0)
+                    || rev_from_item(&item, raw) != ChunkId::from_bytes(raw)
+                {
+                    return Err(invalid());
+                }
+            } else {
+                if json.get("dataset").is_some() || json.get("delete_operation").is_some() {
+                    return Err(invalid());
+                }
+                json["incarnation"] = wire::id()?.into();
+            }
+            json["binding_dataset"] = state.config.dataset.0.into();
+            json["migrating_blobs"] = true.into();
+            serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?
         };
-        if json.get("dataset").is_some() || json.get("delete_operation").is_some() {
-            return Err(invalid());
-        }
-        json["incarnation"] = wire::id()?.into();
-        json["dataset"] = state.config.dataset.0.into();
-        let record = serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?;
         let condition = ConditionExpr {
             expression: "val = :old".into(),
             expr_attr_names: BTreeMap::new(),
@@ -125,10 +152,6 @@ pub(crate) fn ensure_repo(state: &State, repo: &str) -> Result<RepoRecord> {
         Err(RepoError::Storage(e)) => Err(e),
         Err(_) => Err(invalid()),
     }
-}
-
-pub(crate) fn mark_repo(state: &State, repo: &str) -> Result<()> {
-    ensure_repo(state, repo).map(drop)
 }
 
 pub(crate) fn active_repo(state: &State, repo: &str, incarnation: &str) -> Result<ChunkId> {

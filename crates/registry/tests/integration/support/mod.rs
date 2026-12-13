@@ -136,6 +136,10 @@ impl ObjectCloning for HookObjects {
 }
 
 impl ObjectService for HookObjects {
+    fn durable_cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
+        self.inner.durable_cloning().and_then(|_| self.cloning())
+    }
+
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
         if self.on_clone_after.is_some() {
             Some(self)

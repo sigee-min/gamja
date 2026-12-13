@@ -1,6 +1,7 @@
 use super::*;
 use crate::manifest::{self, Orphan};
 use contracts::slab::SlabPort;
+use storage::blobs;
 
 fn registry(shard: &pool::MicroStoreShard) -> model::Result<State> {
     let (store, bridge) = shard.engine_composition_store();
@@ -13,8 +14,22 @@ fn registry(shard: &pool::MicroStoreShard) -> model::Result<State> {
     let client = contracts::table::PlatformTableClient::from_unified(Arc::new(engine));
     let mut state = test_state();
     state.tables = storage::RegistryTables::ensure(client)?;
-    state.objects = shard.user_objects();
+    state.config.dataset = model::DatasetId::SYSTEM;
+    state.objects = shard
+        .runtime()
+        .approved_protocol_objects("registry", contracts::registry::check_object_write)?;
     Ok(state)
+}
+
+fn novel_scope(shard: &pool::MicroStoreShard) -> model::Result<Arc<dyn contracts::ObjectService>> {
+    shard
+        .runtime()
+        .approved_protocol_objects("novel-scope", |key| {
+            if key == "reserved" {
+                return Err(model::Error::conflict("reserved"));
+            }
+            Ok(())
+        })
 }
 
 fn push(state: &State, name: &str, bytes: &[u8]) -> manifest::Record {
@@ -177,6 +192,15 @@ fn check_interrupted_upload(state: &Arc<State>, shard: usize, proof: &str) {
 
 #[test]
 fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<()> {
+    promotion(false)
+}
+
+#[test]
+fn interrupted_blob_publication_survives_four_shard_promotion() -> model::Result<()> {
+    promotion(true)
+}
+
+fn promotion(layers: bool) -> model::Result<()> {
     const ROOT: &str = "REGISTRY_RETIREMENT_CRASH_ROOT";
     const EXIT: i32 = 73;
     if let Some(root) = std::env::var_os(ROOT) {
@@ -205,6 +229,45 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
         for (i, shard) in primary.router.shards().iter().enumerate() {
             let mut state = registry(shard)?;
             state.config.upload_ttl = Duration::ZERO;
+            if layers {
+                if i == 3 {
+                    let other = novel_scope(shard)?;
+                    let ds = state.config.dataset;
+                    let public = wire::blob_key("team/test", &wire::sha(b""));
+                    assert!(matches!(
+                        other.put_object_bytes(
+                            ds,
+                            "reserved",
+                            b"",
+                            model::ObjectCondition::Any,
+                            &[]
+                        ),
+                        Err(model::Error::Conflict(_))
+                    ));
+                    other.put_object_bytes(
+                        ds,
+                        &public,
+                        b"",
+                        model::ObjectCondition::Missing,
+                        &[],
+                    )?;
+                    assert!(matches!(
+                        state.objects.put_object_bytes(
+                            ds,
+                            &public,
+                            b"",
+                            model::ObjectCondition::Missing,
+                            &[]
+                        ),
+                        Err(model::Error::Conflict(_))
+                    ));
+                }
+                let abandoned = interrupt_final(&state, i);
+                state.config.upload_ttl = Duration::from_secs(3600);
+                let proof = publish_layers(&Arc::new(state), i);
+                evidence.push((abandoned, proof, String::new()));
+                continue;
+            }
             let staged = stage_interrupted_upload(&state, i);
             let repo = ensure_repo(&state, "test/app").unwrap();
             let rec = push(&state, &repo.name, &payload(i));
@@ -246,6 +309,7 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
             deletion::fence(&state, pending, rev, false, None).unwrap();
             evidence.push((
                 staged,
+                Vec::new(),
                 wire::sha(
                     &serde_json::to_vec(&(&repo, &rows[0].0, &rows[0].1, rows[0].2.0)).unwrap(),
                 ),
@@ -271,9 +335,10 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
     }
     let dir = tempfile::tempdir()?;
     let path = dir.path();
-    const TEST: &str = "storage::repos::tests::retirement::interrupted_manifest_delete_survives_four_shard_promotion";
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
     let child = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env(ROOT, path)
         .env("TMPDIR", path)
         .output()?;
@@ -291,7 +356,15 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
         .lines()
         .next()
         .unwrap();
-    let (order, evidence): (u64, Vec<(String, String)>) = serde_json::from_str(proof).unwrap();
+    type Proof = (String, Vec<(String, String, String)>, String);
+    let (order, evidence): (u64, Vec<Proof>) = serde_json::from_str(proof).unwrap();
+    if layers {
+        let generations: std::collections::BTreeSet<_> = evidence
+            .iter()
+            .flat_map(|e| e.1.iter().map(|p| &p.2))
+            .collect();
+        assert_eq!(generations.len(), 5);
+    }
     let backing = pool::Pool::open(&[path.join("fabric.img")], volume::Limits::default())?;
     let fabric = backing.blob().fabric().unwrap().clone();
     assert!(fabric.cas_index().live_bytes() > 0);
@@ -317,6 +390,50 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
     let workers = promoted.start();
     for (i, shard) in promoted.router.shards().iter().enumerate() {
         let state = Arc::new(registry(shard)?);
+        if layers {
+            if i == 3 {
+                let other = novel_scope(shard)?;
+                let ds = state.config.dataset;
+                let public = wire::blob_key("team/test", &wire::sha(b""));
+                other.head_object(ds, &public)?;
+                assert!(matches!(
+                    state.objects.head_object(ds, &public),
+                    Err(model::Error::NotFound)
+                ));
+                other.delete_object(ds, &public, model::ObjectCondition::Any)?;
+            }
+            verify_layers(&state, &evidence[i].1);
+            let loser = &evidence[i].0;
+            if i == 1 {
+                assert!(matches!(
+                    state.objects.head_object(state.config.dataset, loser),
+                    Err(model::Error::NotFound)
+                ));
+            } else {
+                state.objects.head_object(state.config.dataset, loser)?;
+            }
+            assert!(
+                blobs::resolve(
+                    &state,
+                    &format!("interrupted/s{i}"),
+                    &wire::sha(b"interrupted")
+                )
+                .is_err()
+            );
+            upload::cleanup(&state, 16).unwrap();
+            objects.push(loser.clone());
+            assert!(matches!(
+                state.objects.head_object(state.config.dataset, loser),
+                Err(model::Error::NotFound)
+            ));
+            delete_repo(&state, &format!("interrupted/s{i}"), false, None, None).unwrap();
+            assert!(
+                storage::cleanup_page(&state, storage::CleanupQueue::Blob, 16)
+                    .unwrap()
+                    .is_empty()
+            );
+            continue;
+        }
         check_interrupted_upload(&state, i, &evidence[i].0);
         let (repo, _) = load_repo(&state, "test/app").unwrap().unwrap();
         let digest = wire::sha(&payload(i));
@@ -330,7 +447,7 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
         let (entry, task, task_rev) = &rows[0];
         assert_eq!(
             wire::sha(&serde_json::to_vec(&(&repo, entry, task, task_rev.0)).unwrap()),
-            evidence[i].1
+            evidence[i].2
         );
         assert_eq!(task.digest, digest);
         objects.push(task.key.clone());
@@ -601,4 +718,438 @@ fn mismatched_staging_addresses_cannot_move_ownership() {
         ir
     );
     assert!(upload::get(&state, &sibling.binding.repo, other, "writer").is_ok());
+}
+
+fn interrupt_final(state: &State, i: usize) -> String {
+    let name = format!("interrupted/s{i}");
+    let mut value = upload::create(state, &name, "writer").unwrap();
+    let k = upload::key(&value.binding.id);
+    let (_, rev) = storage::load_upload_kv::<Upload>(state, &k)
+        .unwrap()
+        .unwrap();
+    value.phase = "finalizing".into();
+    value.bytes = if i == 2 {
+        contracts::MAX_BUFFERED_PUT_BYTES as u64 + 1
+    } else {
+        11
+    };
+    let rev = storage::put_upload_kv_rev(state, &k, rev, &value).unwrap();
+    let stage = blobs::begin(state, &value, rev, &wire::sha(b"interrupted")).unwrap();
+    let key = stage.key();
+    // Stop before the first PUT or between the segment PUT and its row CAS.
+    if i == 1 {
+        return key;
+    }
+    let key = if i == 2 {
+        format!("{key}/s{:016}", 0)
+    } else {
+        key
+    };
+    state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &key,
+            b"interrupted",
+            model::ObjectCondition::Missing,
+            wire::sha(b"interrupted").as_bytes(),
+        )
+        .unwrap();
+    key
+}
+
+fn publish_layers(state: &Arc<State>, i: usize) -> Vec<(String, String, String)> {
+    let bytes = b"identical bytes in arbitrary user repositories";
+    let digest = wire::sha(bytes);
+    let mut proof = Vec::new();
+    // Two equal digests share one shard, three other repositories live on
+    // separate shards. Keep the combined approval payload within one ring.
+    let suffixes: &[&str] = match i {
+        0 => &["alpha.1", "bravo/sub-repo"],
+        1 => &["alpha.1", "alpha.1"],
+        _ => &["alpha.1"],
+    };
+    for suffix in suffixes {
+        let repo = format!("projects/s{i}/{suffix}");
+        let value = upload::create(state, &repo, "writer").unwrap();
+        let id = value.binding.id.clone();
+        let (_, rev) = upload::get(state, &repo, &id, "writer").unwrap();
+        upload::append_inline(state, &id, value, rev, bytes, true).unwrap();
+        *state.tables.after_blob_commit.lock() = Some(Box::new(|| {}));
+        let result = upload::finish(state, &repo, &id, "writer", &digest).unwrap();
+        assert!(state.tables.after_blob_commit.lock().is_none());
+        assert_eq!(result.cleanup, result.parts);
+        proof.push((repo, id, result.generation.unwrap()));
+    }
+
+    proof
+}
+fn verify_layers(state: &Arc<State>, proof: &[(String, String, String)]) {
+    let bytes = b"identical bytes in arbitrary user repositories";
+    let digest = wire::sha(bytes);
+    for (repo, id, generation) in proof {
+        let result = upload::finish(state, repo, id, "writer", &digest).unwrap();
+        assert_eq!(result.generation.as_ref(), Some(generation));
+    }
+    for group in proof.chunk_by(|a, b| a.0 == b.0) {
+        let repo = &group[0].0;
+        let live = blobs::resolve(state, repo, &digest).unwrap();
+        let read = live.open(state).unwrap();
+        blobs::delete(state, live).unwrap();
+        let mut out = vec![];
+        read.body.copy(0, read.object.size, &mut out).unwrap();
+        assert_eq!(out, bytes);
+        for (_, id, _) in group {
+            let (result, _) = upload::get(state, repo, id, "writer").unwrap();
+            assert!(upload::finish(state, repo, id, "writer", &digest).is_err());
+            storage::remove_upload_expired(
+                state,
+                &upload::key(id),
+                &format!("expiry/{:020}/{id}", result.expires),
+            )
+            .unwrap();
+        }
+        delete_repo(state, repo, true, None, None).unwrap();
+    }
+}
+
+#[test]
+fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backing = pool::Pool::create_image(
+        dir.path().join("layers.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let node = Node::with_fabric(dir.path(), 1, backing.blob().fabric().cloned())?;
+    let workers = node.start();
+    for (i, shard) in node.router.shards().iter().enumerate() {
+        let state = Arc::new(registry(shard)?);
+        for cancel in [true, false] {
+            let repo = format!("team/s{i}/case-{cancel}");
+            let upload = upload::create(&state, &repo, "writer").unwrap();
+            assert!(matches!(
+                state.objects.put_object_bytes(
+                    state.config.dataset,
+                    &wire::blob_key(&repo, &wire::sha(b"")),
+                    b"",
+                    model::ObjectCondition::Any,
+                    &[]
+                ),
+                Err(model::Error::Conflict(_))
+            ));
+            let id = upload.binding.id;
+            let other = state.clone();
+            let (r, u) = (repo.clone(), id.clone());
+            *state.tables.before_blob_commit.lock() = Some(Box::new(move || {
+                assert!(blobs::resolve(&other, &r, &wire::sha(b"")).is_err());
+                if cancel {
+                    upload::cancel(&other, &r, &u, "writer").unwrap()
+                } else {
+                    delete_repo(&other, &r, true, None, None).unwrap();
+                    ensure_repo(&other, &r).unwrap();
+                }
+            }));
+            assert!(upload::finish(&state, &repo, &id, "writer", &wire::sha(b"")).is_err());
+            assert!(state.tables.before_blob_commit.lock().is_none());
+            let (value, _) = storage::load_upload_kv::<Upload>(&state, &upload::key(&id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.phase, if cancel { "canceled" } else { "finalizing" });
+            assert!(blobs::resolve(&state, &repo, &wire::sha(b"")).is_err());
+            assert!(
+                !storage::cleanup_page(&state, storage::CleanupQueue::Blob, 8)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    node.stop(workers)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn migration_binds_all_consumers_and_reclamation_respects_readers() {
+    use crate::{ecr, server::Gateway};
+    use contracts::registry::Registry;
+    use http::Method;
+    use http_body_util::BodyExt;
+    let (a, b) = gateways();
+    let state = Arc::new(a);
+    let gateway = Gateway {
+        state: state.clone(),
+    };
+    let repo = "my-project/arbitrary/app";
+    let dest = "other/repo";
+    let config = br#"{"created":"2025-01-01T00:00:00Z","os":"linux","architecture":"arm64"}"#;
+    let digest = wire::sha(config);
+    let ds = state.config.dataset;
+    let key = wire::blob_key(repo, &digest);
+    let raw = || {
+        state
+            .objects
+            .put_object_bytes(ds, &key, config, model::ObjectCondition::Missing, &[])
+            .unwrap()
+    };
+    legacy(&state, repo);
+    raw();
+    let available = || {
+        ecr::ops::batch_check_layer_availability(
+            &state,
+            ecr::types::BatchCheckLayerAvailabilityReq {
+                repository_name: repo.into(),
+                layer_digests: vec![digest.clone()],
+            },
+        )
+        .unwrap()
+        .layers
+        .remove(0)
+        .layer_availability
+    };
+    assert_eq!(available(), "AVAILABLE");
+    assert!(matches!(
+        state.objects.head_object(ds, &key),
+        Err(model::Error::NotFound)
+    ));
+    let doc=serde_json::to_vec(&serde_json::json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":config.len(),"digest":digest},"layers":[]})).unwrap();
+    let record = push(&state, repo, &doc);
+    let preview = || {
+        gateway
+            .console()
+            .manifest(repo, &record.digest)
+            .unwrap()
+            .created
+    };
+    assert!(preview().is_some());
+    for method in [Method::GET, Method::HEAD] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("range", "bytes=2-7".parse().unwrap());
+        let reply = gateway
+            .blob(repo.into(), digest.clone(), method.clone(), headers)
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 206);
+        let body = reply.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            &body[..],
+            if method == Method::GET {
+                &config[2..8]
+            } else {
+                &[]
+            }
+        );
+    }
+    blobs::mount(&b, repo, dest, &digest).unwrap();
+    let winner = blobs::resolve(&state, dest, &digest).unwrap().object.key;
+    blobs::mount(&b, repo, dest, &digest).unwrap();
+    blobs::cleanup(&state, 32).unwrap();
+    assert_eq!(
+        blobs::resolve(&state, dest, &digest).unwrap().object.key,
+        winner
+    );
+    let stale = blobs::resolve(&state, repo, &digest).unwrap();
+    let pinned = stale.open(&state).unwrap();
+    let old_key = stale.object.key.clone();
+    gateway
+        .blob(
+            repo.into(),
+            digest.clone(),
+            Method::DELETE,
+            http::HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+    raw();
+    assert_eq!(available(), "UNAVAILABLE");
+    assert!(preview().is_none());
+    assert!(manifest::commit_manifest(&state, repo, "another".into(), &doc, None).is_err());
+    assert!(blobs::mount(&b, repo, "third", &digest).is_err());
+    for method in [Method::GET, Method::HEAD, Method::DELETE] {
+        assert!(
+            gateway
+                .blob(repo.into(), digest.clone(), method, http::HeaderMap::new())
+                .await
+                .is_err()
+        );
+    }
+    blobs::mount(&b, dest, repo, &digest).unwrap();
+    assert!(blobs::delete(&state, stale).is_err());
+    let mut out = vec![];
+    pinned.body.copy(0, config.len() as u64, &mut out).unwrap();
+    assert_eq!(out, config);
+    blobs::cleanup(&state, 32).unwrap();
+    assert!(matches!(
+        state.objects.head_object(ds, &old_key),
+        Err(model::Error::NotFound)
+    ));
+    assert_eq!(available(), "AVAILABLE");
+    delete_repo(&state, dest, true, None, None).unwrap();
+    assert_eq!(available(), "AVAILABLE");
+}
+
+#[test]
+fn migration_reads_across_approval_segments() {
+    let (state, _) = gateways();
+    let repo = "large/config";
+    let width = contracts::MAX_BUFFERED_PUT_BYTES;
+    let mut data = vec![17; width];
+    data.extend_from_slice(b"tail");
+    let digest = wire::sha(&data);
+    legacy(&state, repo);
+    state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &wire::blob_key(repo, &digest),
+            &data,
+            model::ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap();
+    let live = blobs::resolve(&state, repo, &digest).unwrap();
+    assert_eq!(live.size, data.len() as u64);
+    let mut out = vec![];
+    live.open(&state)
+        .unwrap()
+        .body
+        .copy(width as u64 - 2, 6, &mut out)
+        .unwrap();
+    assert_eq!(out, &data[width - 2..]);
+    let dest = "another/large";
+    blobs::mount(&state, repo, dest, &digest).unwrap();
+    blobs::delete(&state, live).unwrap();
+    let mounted = blobs::resolve(&state, dest, &digest).unwrap();
+    out.clear();
+    mounted
+        .open(&state)
+        .unwrap()
+        .body
+        .copy(0, mounted.size, &mut out)
+        .unwrap();
+    assert_eq!(out, data);
+    blobs::delete(&state, mounted).unwrap();
+    assert!(
+        state
+            .objects
+            .list_objects(state.config.dataset, "private/blobs/", None, 4)
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+}
+
+#[test]
+fn delayed_producer_cannot_revive_an_expired_reservation() {
+    let (mut state, worker) = gateways();
+    state.config.upload_ttl = Duration::ZERO;
+    let name = "late/producer";
+    let mut upload = upload::create(&state, name, "writer").unwrap();
+    let key = upload::key(&upload.binding.id);
+    let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key)
+        .unwrap()
+        .unwrap();
+    upload.phase = "finalizing".into();
+    let rev = storage::put_upload_kv_rev(&state, &key, rev, &upload).unwrap();
+    let digest = wire::sha(b"");
+    let stage = blobs::begin(&state, &upload, rev, &digest).unwrap();
+    blobs::cleanup(&worker, 1).unwrap();
+    assert!(
+        storage::cleanup_page(&worker, storage::CleanupQueue::Blob, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stage.materialize(&state, &[]).is_err());
+    // Simulate a previously dispatched PUT landing after the sweep and
+    // losing its reply. The reservation CAS must still reject publication.
+    let root = stage.key();
+    let object = state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &root,
+            b"",
+            model::ObjectCondition::Missing,
+            digest.as_bytes(),
+        )
+        .unwrap()
+        .into_info();
+    assert!(blobs::publish(&state, upload, rev, stage, &object).is_err());
+    let segment = format!("{root}/s{:016}", 0);
+    state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &segment,
+            b"late",
+            model::ObjectCondition::Missing,
+            digest.as_bytes(),
+        )
+        .unwrap();
+    blobs::cleanup(&worker, 1).unwrap();
+    blobs::cleanup(&worker, 1).unwrap();
+    assert!(matches!(
+        state.objects.head_object(state.config.dataset, &root),
+        Err(model::Error::NotFound)
+    ));
+    assert!(matches!(
+        state.objects.head_object(state.config.dataset, &segment),
+        Err(model::Error::NotFound)
+    ));
+    assert!(blobs::resolve(&state, name, &digest).is_err());
+    assert!(
+        storage::cleanup_page(&worker, storage::CleanupQueue::Blob, 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn duplicate_mount_requires_a_guarded_decision_after_a_lost_reply() {
+    let (mut mounting, other) = gateways();
+    mounting.config.upload_ttl = Duration::ZERO;
+    let other = Arc::new(other);
+    let source = "team/source";
+    let dest = "team/destination";
+    let digest = wire::sha(b"");
+    let publish = |state: &Arc<State>, repo: &str| {
+        let upload = upload::create(state, repo, "writer").unwrap();
+        upload::finish(state, repo, &upload.binding.id, "writer", &wire::sha(b"")).unwrap();
+    };
+    publish(&other, source);
+    let worker = other.clone();
+    *mounting.tables.before_blob_commit.lock() = Some(Box::new(move || {
+        // The copy is complete, but the destination has not been looked up.
+        let live = blobs::resolve(&worker, source, &wire::sha(b"")).unwrap();
+        blobs::delete(&worker, live).unwrap();
+        publish(&worker, dest);
+        // Lose the cleanup reply after expiry claims the copy, leaving its
+        // Retired row visible to mount recovery.
+        *worker.tables.after_blob_commit.lock() = Some(Box::new(|| {}));
+        blobs::cleanup(&worker, 32).unwrap();
+        assert!(worker.tables.after_blob_commit.lock().is_none());
+        assert_eq!(
+            storage::cleanup_page(&worker, storage::CleanupQueue::Blob, 32)
+                .unwrap()
+                .len(),
+            1
+        );
+    }));
+    assert!(blobs::mount(&mounting, source, dest, &digest).is_err());
+    assert!(mounting.tables.before_blob_commit.lock().is_none());
+    let winner = blobs::resolve(&other, dest, &digest).unwrap().object.key;
+
+    publish(&other, source);
+    *mounting.tables.after_blob_commit.lock() = Some(Box::new(|| {}));
+    blobs::mount(&mounting, source, dest, &digest).unwrap();
+    assert!(mounting.tables.after_blob_commit.lock().is_none());
+    blobs::cleanup(&other, 32).unwrap();
+    assert!(
+        storage::cleanup_page(&other, storage::CleanupQueue::Blob, 32)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        blobs::resolve(&other, dest, &digest).unwrap().object.key,
+        winner
+    );
 }

@@ -510,7 +510,10 @@ mod tests {
             _: Option<&str>,
             _: usize,
         ) -> DomainResult<ObjectPage> {
-            Err(model::Error::NotFound)
+            Ok(ObjectPage {
+                objects: vec![],
+                next_cursor: None,
+            })
         }
         fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> DomainResult<()> {
             Err(model::Error::NotFound)

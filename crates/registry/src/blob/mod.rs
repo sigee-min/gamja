@@ -3,20 +3,6 @@ use crate::{
     wire::{self, Error, Reply, Result},
 };
 mod read;
-pub(crate) fn channel(
-    state: &crate::server::State,
-    length: u64,
-) -> Result<(streaming::Writer, streaming::Receiver)> {
-    streaming::channel(
-        streaming::Config {
-            buffer_bytes: state.config.stream_buffer_bytes,
-            buffer_count: state.config.stream_buffer_count,
-        },
-        length,
-        state.config.memory_reserve.as_ref(),
-    )
-    .map_err(Into::into)
-}
 /// A HEAD response advertises the selected representation without opening a body stream.
 pub(crate) fn head_object_reply(
     total: u64,
@@ -38,53 +24,30 @@ impl Gateway {
         if headers.get_all("range").iter().count() > 1 {
             return Err(Error::new(416, "SIZE_INVALID", "ambiguous range"));
         }
+        let target = digest.clone();
+        let live = self
+            .work(move |state| crate::storage::blobs::resolve(&state, &repo, &target))
+            .await
+            .map_err(|err| {
+                if err.status == 404 {
+                    Error::missing_blob()
+                } else {
+                    err
+                }
+            })?;
         if method == http::Method::DELETE {
-            let key = wire::blob_key(&repo, &digest);
-            let object = self
-                .work(move |state| {
-                    state
-                        .objects
-                        .head_object(state.config.dataset, &key)
-                        .map_err(|error| {
-                            if matches!(error, model::Error::NotFound) {
-                                Error::missing_blob()
-                            } else {
-                                error.into()
-                            }
-                        })
-                })
+            self.work(move |state| crate::storage::blobs::delete(&state, live))
                 .await?;
-            let key = wire::blob_key(&repo, &digest);
-            self.work(move |state| {
-                let _repo = state.lock_repository(&repo);
-                state.objects.delete_object(
-                    state.config.dataset,
-                    &key,
-                    model::ObjectCondition::Version(object.version),
-                )?;
-                Ok(())
-            })
-            .await?;
             return Ok(wire::empty(202));
         }
-
-        if method == http::Method::GET {
-            let opened = self
-                .open_object(wire::blob_key(&repo, &digest))
-                .await
-                .map_err(|error| {
-                    if error.status == 404 {
-                        Error::missing_blob()
-                    } else {
-                        error
-                    }
-                })?;
-            let range = wire::range(headers.get("range"), opened.read.object.size).map_err(
-                |mut error| {
-                    error.range = Some(format!("bytes */{}", opened.read.object.size));
-                    error
-                },
-            )?;
+        let size = live.size;
+        let range = wire::range(headers.get("range"), size).map_err(|mut error| {
+            error.range = Some(format!("bytes */{}", size));
+            error
+        })?;
+        if method == http::Method::GET && size != 0 {
+            let mut opened = self.open_selected(move |state| live.open(state)).await?;
+            opened.total = size;
             return self.owned_object_reply(
                 opened,
                 "application/octet-stream".into(),
@@ -92,27 +55,8 @@ impl Gateway {
                 range,
             );
         }
-        let key = wire::blob_key(&repo, &digest);
-        let object = self
-            .work(move |state| {
-                state
-                    .objects
-                    .head_object(state.config.dataset, &key)
-                    .map_err(|error| {
-                        if matches!(error, model::Error::NotFound) {
-                            Error::missing_blob()
-                        } else {
-                            error.into()
-                        }
-                    })
-            })
-            .await?;
-        let range = wire::range(headers.get("range"), object.size).map_err(|mut error| {
-            error.range = Some(format!("bytes */{}", object.size));
-            error
-        })?;
         Ok(head_object_reply(
-            object.size,
+            size,
             "application/octet-stream",
             &digest,
             range,
