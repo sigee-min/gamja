@@ -33,13 +33,14 @@ fn command_key(ds: DatasetId) -> Vec<u8> {
     [PREFIX, &ds.0.to_be_bytes()].concat()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 enum Stage {
     Outbox,
     Metadata,
     Filesystem,
     Blobs,
+    Finish,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +69,7 @@ impl Cursor {
             1 => Stage::Metadata,
             2 => Stage::Filesystem,
             3 => Stage::Blobs,
+            4 => Stage::Finish,
             _ => return Err(Error::corruption("unknown purge stage")),
         };
         let deleted = r.read_u8()?;
@@ -102,6 +104,38 @@ fn fenced(pool: &Pool, ds: DatasetId) -> Result<()> {
     Ok(())
 }
 
+fn prepare_stage(pool: &Pool, ds: DatasetId, previous: Option<Cursor>, next: Stage) -> Result<()> {
+    // The proposer may have dropped uncheckpointed approvals while this
+    // replica checkpointed them. Keep the old cursor and projection origin
+    // until the next stage can commit. Replay resumes at the remaining prefix.
+    if let Some(prev) = previous {
+        match (prev.stage, next) {
+            (Stage::Metadata, Stage::Filesystem) if prev.deleted != 0 => {
+                while pool
+                    .metadata
+                    .purge_dataset_batch(ds, LIMIT, |_, _| Ok(()))?
+                    != 0
+                {}
+            }
+            (Stage::Filesystem, Stage::Blobs) if prev.deleted != 0 => {
+                while pool.apply_filesystem_purge(ds, LIMIT, |_| Vec::new())? != 0 {}
+            }
+            _ => {}
+        }
+    }
+    if next == Stage::Finish && !previous.is_some_and(|p| p.stage == Stage::Blobs) {
+        return Err(Error::corruption("dataset completion before blob purge"));
+    }
+    // A terminal marker is installed on the first metadata batch. Its
+    // presence alone does not prove that the last live root is gone.
+    if matches!(next, Stage::Filesystem | Stage::Blobs | Stage::Finish)
+        && (!pool.metadata.is_retired(ds)? || pool.metadata.dataset_key_count(ds)? != 0)
+    {
+        return Err(Error::Conflict("dataset metadata purge incomplete".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn project(
     pool: &Pool,
     key: &[u8],
@@ -117,9 +151,7 @@ pub(super) fn project(
     }
     if sequence + 1 != cmd.sequence
         || cmd.deleted != 0
-        || previous.is_some_and(|p| {
-            p.shard != cmd.shard || (p.stage != Stage::Outbox && cmd.stage == Stage::Outbox)
-        })
+        || previous.is_some_and(|p| p.shard != cmd.shard || p.stage > cmd.stage)
         || crate::microstore::read_persisted_shard_id(&pool.store)?
             .is_some_and(|id| id != cmd.shard)
     {
@@ -128,13 +160,7 @@ pub(super) fn project(
         ));
     }
     fenced(pool, ds)?;
-    // A terminal marker is installed on the first metadata batch. Its
-    // presence alone does not prove that the last live root is gone.
-    if matches!(cmd.stage, Stage::Filesystem | Stage::Blobs)
-        && (!pool.metadata.is_retired(ds)? || pool.metadata.dataset_key_count(ds)? != 0)
-    {
-        return Err(Error::Conflict("dataset metadata purge incomplete".into()));
-    }
+    prepare_stage(pool, ds, previous, cmd.stage)?;
     let marker = MetadataStore::retired_key(ds);
     let destination = if cmd.stage == Stage::Outbox {
         key
@@ -180,13 +206,27 @@ pub(super) fn project(
         Stage::Outbox => pool.metadata.purge_dataset_outbox_batch(ds, LIMIT, stage)?,
         Stage::Metadata => pool.metadata.purge_dataset_batch(ds, LIMIT, stage)?,
         Stage::Filesystem => pool.apply_filesystem_purge(ds, LIMIT, ack)?,
-        Stage::Blobs => {
+        Stage::Blobs | Stage::Finish => {
             if pool.contains_filesystem(ds)? || pool.dataset_payload_hold(ds)?.is_some() {
                 return Err(Error::Conflict(
                     "dataset still has live payload roots".into(),
                 ));
             }
-            pool.blob.apply_dataset_purge(ds, LIMIT, stage)?
+            // Only acknowledge Finish in the empty transaction. Every earlier
+            // batch persists its own release intent and the next call finishes
+            // any outstanding slab acknowledgement before scanning again.
+            loop {
+                let deleted = pool.blob.apply_dataset_purge(ds, LIMIT, |raw, count| {
+                    if cmd.stage == Stage::Finish && count != 0 {
+                        Ok(())
+                    } else {
+                        stage(raw, count)
+                    }
+                })?;
+                if cmd.stage != Stage::Finish || deleted == 0 {
+                    break deleted;
+                }
+            }
         }
     };
     Ok(())
@@ -202,7 +242,7 @@ impl Runtime {
         if previous.is_some_and(|p| p.shard != self.shard_id()) {
             return Err(Error::Conflict("purge shard changed".into()));
         }
-        if stage == Stage::Outbox && previous.is_some_and(|p| p.stage != Stage::Outbox) {
+        if previous.is_some_and(|p| p.stage > stage) {
             return Ok(0);
         }
         if previous.is_some_and(|p| p.stage == stage && p.deleted == 0) {
@@ -256,7 +296,11 @@ impl Runtime {
         if let Some(reason) = self.pool().dataset_payload_hold(ds)? {
             return Ok(BlobPurgeBatch::Deferred(reason));
         }
-        self.purge(ds, Stage::Blobs).map(BlobPurgeBatch::Purged)
+        let deleted = self.purge(ds, Stage::Blobs)?;
+        if deleted == 0 {
+            self.purge(ds, Stage::Finish)?;
+        }
+        Ok(BlobPurgeBatch::Purged(deleted))
     }
 }
 
@@ -273,6 +317,7 @@ mod tests {
             Stage::Metadata,
             Stage::Filesystem,
             Stage::Blobs,
+            Stage::Finish,
         ] {
             let sample = Cursor {
                 shard: 3,

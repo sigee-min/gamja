@@ -425,9 +425,6 @@ impl Catalog {
                     let counts = shard.pool().dataset_residual_counts(ds)?;
                     drained &=
                         counts.storage_is_zero() && shard.pool().metadata().is_retired(ds)?;
-                    if counts.quota_counter_present && !Arc::ptr_eq(&shard.owner, &owner) {
-                        shard.runtime().delete_dataset_quota_counter(ds)?;
-                    }
                 }
                 if !drained || !residuals.storage_is_zero() {
                     retired.phase = RetirePhase::DrainPayload;
@@ -437,14 +434,19 @@ impl Catalog {
                     ])?;
                     return Ok(RecordStep::Advanced(None));
                 }
+                // A replica may have checkpointed a counter the promoted
+                // owner never saw. Replicate deletes even for local misses.
+                for shard in &*shards {
+                    if !Arc::ptr_eq(&shard.owner, &owner) {
+                        shard.runtime().delete_dataset_quota_counter(ds)?;
+                    }
+                }
                 // The route pin stays until the counter is gone, so a failed or interrupted
                 // batch below retries against the same owner regardless of current placement.
                 let quota_key = quota_dataset_bytes_key(ds);
                 let colocated_on_catalog_shard = Arc::ptr_eq(&owner, &self.pool);
                 if !colocated_on_catalog_shard {
-                    if residuals.quota_counter_present {
-                        owner.runtime().delete_dataset_quota_counter(ds)?;
-                    }
+                    owner.runtime().delete_dataset_quota_counter(ds)?;
                     if !pool.dataset_residual_counts(ds)?.is_zero() {
                         retired.phase = RetirePhase::DrainPayload;
                         self.commit_retire(vec![
@@ -535,6 +537,11 @@ impl Catalog {
                 || pool.metadata().dataset_key_count(dataset)? != 0
             {
                 shard.runtime().purge_dataset_metadata_batch(dataset)?;
+                return Ok(PayloadPurgeStep::MoreWork);
+            }
+            // A new shard mounted during ReleaseRoute also needs the
+            // filesystem command to finish metadata replay on its peers.
+            if shard.runtime().purge_filesystem_dataset_batch(dataset)? != 0 {
                 return Ok(PayloadPurgeStep::MoreWork);
             }
             if let Some(reason) = pool.dataset_payload_hold(dataset)? {

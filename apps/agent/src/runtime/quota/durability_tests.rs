@@ -1641,7 +1641,7 @@ fn retirement_promotion(
     before: impl FnOnce(&MultiShardEnv, &MultiShardEnv) -> Result<DatasetId>,
     after: impl FnOnce(&MultiShardEnv, DatasetId) -> Result<()>,
 ) -> Result<()> {
-    let primary = MultiShardEnv::create_owned(4)?;
+    let (primary, primary_dir) = MultiShardEnv::create(4)?;
     let follower_dir = TempDir::new()?;
     let follower =
         MultiShardEnv::open_with_workers(follower_dir.path(), 4, true, !pause_checkpoint)?;
@@ -1717,10 +1717,12 @@ fn retirement_promotion(
     primary.shutdown()?;
     follower.shutdown()?;
     if pause_checkpoint {
-        let reopened = MultiShardEnv::open_in(follower_dir.path(), 4, false)?;
-        assert_retired_storage(&reopened, retired)?;
-        assert!(!reopened.catalog.retire_step_once()?);
-        reopened.shutdown()?;
+        for dir in [primary_dir, follower_dir] {
+            let reopened = MultiShardEnv::open_in(dir.path(), 4, false)?;
+            assert_retired_storage(&reopened, retired)?;
+            assert!(!reopened.catalog.retire_step_once()?);
+            reopened.shutdown()?;
+        }
     }
     Ok(())
 }
@@ -1980,33 +1982,24 @@ fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
                             && follower.router.shard_for_dataset(*ds).shard_id == 1
                     })
                     .unwrap();
-                // Both stores start with independent physical manifests for the same logical keys.
-                for node in [primary, follower] {
-                    let objects = node
-                        .router
-                        .shard_by_id(1)
-                        .unwrap()
-                        .pool()
-                        .offline_user_objects();
-                    for i in 0..36 {
-                        objects.put_object_bytes(
-                            ds,
-                            &format!("row-{i}"),
-                            &[i + 1; 4096],
-                            ObjectCondition::Missing,
-                            b"",
-                        )?;
-                    }
-                    assert!(
-                        node.router
-                            .shard_by_id(1)
-                            .unwrap()
-                            .pool()
-                            .blob()
-                            .dataset_key_count(ds)?
-                            > 64
-                    );
+                // Only the former leader has physical manifests. On promotion
+                // the peer drops journal approvals behind its retired marker.
+                let objects = primary
+                    .router
+                    .shard_by_id(1)
+                    .unwrap()
+                    .pool()
+                    .offline_user_objects();
+                for i in 0..100 {
+                    objects.put_object_bytes(
+                        ds,
+                        &format!("row-{i}"),
+                        &[i + 1; 4096],
+                        ObjectCondition::Missing,
+                        b"",
+                    )?;
                 }
+                drop(objects);
                 let shard = primary.router.shard_by_id(1).unwrap();
                 let rt = shard.runtime();
                 for i in 0..=rt.checkpoint_batch_limit() {
@@ -2044,6 +2037,17 @@ fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
                     .unwrap()
                     .pool()
                     .dataset_residual_counts(ds)?;
+                assert!(initial.blob_keys > 128);
+                assert!(
+                    shard
+                        .pool()
+                        .blob()
+                        .fabric()
+                        .unwrap()
+                        .cas_index()
+                        .live_bytes()
+                        > 0
+                );
                 if cut > 0 {
                     let mut interrupted = false;
                     for _ in 0..32 {
@@ -2061,6 +2065,11 @@ fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
                                 && counts.blob_keys > 0
                                 && counts.blob_keys < initial.blob_keys)
                         {
+                            if cut == 1 {
+                                assert!(shard.pool().metadata().is_retired(ds)?);
+                                assert!(counts.metadata_keys > 128, "{counts:?}");
+                            }
+                            assert!(counts.blob_keys > 64);
                             interrupted = true;
                             break;
                         }
@@ -2111,6 +2120,9 @@ fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
                 node.router.reconcile_routes()?;
                 if cut > 0 {
                     assert!(retired_dropped() > dropped + rt.checkpoint_batch_limit() as u64);
+                    let counts = shard.pool().dataset_residual_counts(ds)?;
+                    assert_eq!(counts.metadata_keys, 0);
+                    assert_eq!(counts.blob_keys, 0);
                 }
                 assert!(rt.pending_status()?.is_empty());
                 assert!(rt.checkpoint_for_retirement(ds)?);
