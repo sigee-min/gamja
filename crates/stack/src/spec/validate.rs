@@ -15,6 +15,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt, sync::LazyLock};
 
+pub(crate) fn validate_logical_name(name: &str) -> model::Result<()> {
+    validate_identifier_with(
+        name,
+        1,
+        MAX_TABLE_NAME_BYTES,
+        b"+=,@",
+        "invalid logical name",
+    )
+}
+
 pub const MAX_RESOURCES: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,15 +117,7 @@ impl Validator<'_> {
         // Permit the union of public resource name characters in logical
         // addresses, including IAM names and 255-byte table names. The
         // effective physical name is checked against its specific kind.
-        if validate_identifier_with(
-            logical,
-            1,
-            MAX_TABLE_NAME_BYTES,
-            b"+=,@",
-            "invalid logical name",
-        )
-        .is_err()
-        {
+        if validate_logical_name(logical).is_err() {
             self.error(path, SpecErrorKind::InvalidName, "invalid logical name");
         }
         if !valid(physical.unwrap_or(logical)) {

@@ -49,14 +49,7 @@ impl Db<'_> {
         let mut keys = BTreeSet::new();
         for entry in &entries {
             let a = entry.address();
-            contracts::validation::validate_identifier_with(
-                &a.logical,
-                1,
-                contracts::table::MAX_TABLE_NAME_BYTES,
-                b"+=,@",
-                "invalid logical address",
-            )
-            .map_err(storage)?;
+            a.validate_logical().map_err(storage)?;
             keys.insert(Key::Inventory(a.clone()));
             for id in entry.identities() {
                 if id.as_str().is_empty() {

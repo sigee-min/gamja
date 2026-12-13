@@ -37,6 +37,36 @@ impl TargetResolver for MainTarget<'_> {
     }
 }
 
+impl ResourceAddr {
+    // Neither logical database names nor role identifiers permit a colon.
+    const ROLE_SEPARATOR: char = ':';
+
+    fn rdb_role(database: &str, role: &str) -> model::Result<Self> {
+        let addr = Self::new(
+            K::RdbRole,
+            format!("{database}{}{role}", Self::ROLE_SEPARATOR),
+        );
+        addr.validate_logical()?;
+        Ok(addr)
+    }
+
+    /// Validate journal addresses with the same component limits as the spec.
+    pub fn validate_logical(&self) -> model::Result<()> {
+        if self.kind == K::RdbRole {
+            let (database, role) =
+                self.logical
+                    .split_once(Self::ROLE_SEPARATOR)
+                    .ok_or_else(|| {
+                        model::Error::InvalidArgument("invalid database role address".into())
+                    })?;
+            crate::spec::validate_logical_name(database)?;
+            contracts::validation::validate_segment_id(role)
+        } else {
+            crate::spec::validate_logical_name(&self.logical)
+        }
+    }
+}
+
 fn invalid(path: &str) -> EngineError {
     EngineError::Serialization(format!("invalid validated resource {path}"))
 }
@@ -48,7 +78,7 @@ fn address(path: &str) -> Result<ResourceAddr, EngineError> {
         ["buckets", n, "autoIndex"] => (K::AutoIndex, *n),
         ["tables", n] => (K::Table, *n),
         ["rdb", n] => (K::RdbDatabase, *n),
-        ["rdb", db, "roles", n] => return Ok(ResourceAddr::new(K::RdbRole, format!("{db}.{n}"))),
+        ["rdb", db, "roles", n] => return ResourceAddr::rdb_role(db, n).map_err(|_| invalid(path)),
         ["kv", n] => (K::KvCluster, *n),
         ["queues", n] => (K::Queue, *n),
         ["functions", n] => (K::Function, *n),

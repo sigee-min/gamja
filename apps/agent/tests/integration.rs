@@ -37,6 +37,8 @@ mod shared_approval;
 mod shield_sync;
 #[path = "integration/sqs_rpc.rs"]
 mod sqs_rpc;
+#[path = "integration/stack_deploy.rs"]
+mod stack_deploy;
 #[path = "integration/table_cdc.rs"]
 mod table_cdc;
 #[path = "integration/table_decision.rs"]
