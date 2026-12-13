@@ -166,18 +166,35 @@ fn pointer(store: &VaultStore) -> Result<Option<(Pointer, String)>> {
     store.get_json_with_raw(store.ids.idp_tokens, PK_JWKS_PREFIX, ACTIVE)
 }
 
-fn pointed_key(store: &VaultStore, ptr: &Pointer) -> Result<(StoredJwkKey, String)> {
-    let (key, raw) = store
-        .get_json_with_raw::<StoredJwkKey>(store.ids.idp_tokens, PK_JWKS_PREFIX, &ptr.kid)?
-        .ok_or_else(|| Error::corruption("missing JWKS signing key"))?;
-    if key.kid != ptr.kid
-        || ptr.generation == 0
-        || key.retired_at_ms.is_some()
-        || key.retirement_confirmed_at_ms.is_some()
-    {
-        return Err(Error::corruption("invalid JWKS pointer"));
+fn pointed_key(
+    store: &VaultStore,
+    current: &mut (Pointer, String),
+) -> Result<(StoredJwkKey, String)> {
+    const MAX_GENERATION_CHANGES: usize = 2;
+    for changes in 0..=MAX_GENERATION_CHANGES {
+        let ptr = &current.0;
+        let (key, raw) = store
+            .get_json_with_raw::<StoredJwkKey>(store.ids.idp_tokens, PK_JWKS_PREFIX, &ptr.kid)?
+            .ok_or_else(|| Error::corruption("missing JWKS signing key"))?;
+        if key.kid != ptr.kid || ptr.generation == 0 {
+            return Err(Error::corruption("invalid JWKS pointer"));
+        }
+        if key.retired_at_ms.is_none() && key.retirement_confirmed_at_ms.is_none() {
+            return Ok((key, raw));
+        }
+        // Rotation can commit between the ACTIVE and key reads. Advance the
+        // raw CAS expectation with the pointer only on a newer generation.
+        let next = pointer(store)?
+            .filter(|(next, _)| next.generation > ptr.generation && next.kid != ptr.kid)
+            .ok_or_else(|| Error::corruption("invalid JWKS pointer"))?;
+        if changes == MAX_GENERATION_CHANGES {
+            break;
+        }
+        *current = next;
     }
-    Ok((key, raw))
+    Err(Error::conflict(
+        "JWKS rotated repeatedly during signer selection",
+    ))
 }
 
 fn visit_keys(
@@ -226,7 +243,7 @@ fn snapshot(store: &VaultStore) -> Result<Snapshot> {
             scan?;
         }
     }
-    if let Some((ptr, _)) = &current {
+    if let Some(ptr) = &mut current {
         key = Some(pointed_key(store, ptr)?);
     }
     Ok(Snapshot {
@@ -356,16 +373,16 @@ fn publish(
             Ok(signer)
         }
         Err(e @ Error::Conflict(_)) => {
-            let Some((winner, raw)) = pointer(store)? else {
+            let Some(mut winner) = pointer(store)? else {
                 return Err(e);
             };
             // Adopting the legacy signer advances the pointer without rotating it.
-            if Some(raw.as_str()) == expected
-                || retired.as_ref().is_some_and(|old| old.kid == winner.kid)
+            if Some(winner.1.as_str()) == expected
+                || retired.as_ref().is_some_and(|old| old.kid == winner.0.kid)
             {
                 return Err(e);
             }
-            unseal(keys, pointed_key(store, &winner)?.0)
+            unseal(keys, pointed_key(store, &mut winner)?.0)
         }
         Err(e) => Err(e),
     }

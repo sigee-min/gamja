@@ -30,6 +30,39 @@ fn assert_keys(
 }
 
 #[tokio::test]
+async fn signer_follows_rotation_between_pointer_and_key_reads() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
+    h.svc.keys.try_bootstrap_auto_unseal()?;
+    let store = &h.svc.store;
+    let keys = &h.svc.keys;
+    let first = ensure_signing_key(store, keys)?;
+    let mut current = pointer(store)?.unwrap();
+    assert_eq!(current.0.kid, first.0);
+
+    let winner = rotate_signing_key(store, keys)?;
+    let (key, _) = pointed_key(store, &mut current)?;
+    assert!(unseal(keys, key)? == winner);
+    assert_eq!(current.0.kid, winner.0);
+    assert_eq!(current.0.generation, 2);
+    assert_eq!(current.1, pointer(store)?.unwrap().1);
+
+    // A stable pointer naming a retired key is still corruption.
+    current.0.kid = first.0;
+    store.put_json(
+        store.ids.idp_tokens,
+        PK_JWKS_PREFIX,
+        ACTIVE,
+        &current.0,
+        |_| {},
+    )?;
+    assert!(matches!(
+        ensure_signing_key(store, keys),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn adopting_a_legacy_signer_cannot_satisfy_a_concurrent_rotation() -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
     h.svc.keys.try_bootstrap_auto_unseal()?;
