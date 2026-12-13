@@ -19,6 +19,8 @@ from artifacts import (
     shard_content_bytes,
 )
 from ci_policy import (
+    DEPLOY_UNIT,
+    UI_DIST_DIRS,
     ARCHIVE_FILE,
     ARCHIVE_TOOL,
     ARCHIVE_ZSTD_ARGS,
@@ -149,7 +151,10 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
                 return rc
         overlay = workspace / shard_stage_dir(job)
         (overlay / PLAN_FILE).write_text(json.dumps({"job": job, **plan}, indent=2) + "\n", encoding="utf-8")
-        for rel in spec["runtime_files"]:
+        runtime = set(spec["runtime_files"])
+        if scope["smoke"] and DEPLOY_UNIT in plan["assignments"][job - 1]:
+            runtime.update(UI_DIST_DIRS)
+        for rel in sorted(runtime):
             shutil.copytree(workspace / rel, overlay / rel)
         return 0
 

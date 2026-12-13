@@ -2,24 +2,22 @@ from __future__ import annotations
 
 from typing import Any
 import argparse
+import hashlib
 import json
 import os
 import pathlib
+import re
 from ci_policy import (
     DEPLOY_UNIT,
     PHASE_SECONDS,
     METRICS_UNIT,
-    TEST_JOBS,
 )
 import affected
 import compiler
 import layout
 import tiers
 from ci_policy import CI_CARGO_PROFILE, MOLD_SHA256, TIMINGS_PATH
-from costs import placement, verify_partitions
-from costs import (
-    plan_test_jobs,
-)
+from costs import placement, plan_test_jobs, verify_partitions
 from timing import (
     load_timings,
     scoped_timings,
@@ -29,19 +27,17 @@ from timing import (
 
 def expected(scope, plan):
     active = [i for i, units in enumerate(plan["assignments"], 1) if units]
-    packed = (active == [1] and plan["loads_secs"][0] <= 90 and scope["lint"]
-              and not any(scope[k] for k in ("full", "web", "smoke", "console", "fixed_units")))
     return {
-        "packed": packed,
         "active_jobs": active,
-        "expected": {"lint": True, "web": scope["web"], "build": bool(active) and not packed,
-                     "test": bool(active) and not packed},
+        "expected": {"plan": True, "lint": True, "build": bool(active), "test": bool(active)},
+        "quality": {"format": scope["full"] or bool(scope["clippy_packages"]),
+                    "checks": scope["lint"], "web": scope["web"]},
         "tier": "standard",
         "phase_seconds": PHASE_SECONDS.copy(),
         "budgets": tiers.budgets(tiers.CONFIG.read_text()),
         "cache_inputs": {"profile": CI_CARGO_PROFILE, "mold": MOLD_SHA256, "compiler": compiler.SHA256,
                          "rustflags": os.getenv("RUSTFLAGS", ""), "incremental": os.getenv("CARGO_INCREMENTAL", "")},
-        "version": 1,
+        "version": 2,
     }
 
 
@@ -74,7 +70,19 @@ def create_plan(scope, path=TIMINGS_PATH, *, tier="standard"):
     return plan
 
 
+def digest(plan):
+    payload = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def validate(plan, timings=None, *, tier="standard"):
+    try:
+        _validate(plan, timings, tier)
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        raise SystemExit(f"Malformed execution plan: {error}") from error
+
+
+def _validate(plan, timings, tier):
     scope = plan["scope"]
     if tier == "nightly":
         verify_revision(scope)
@@ -83,20 +91,43 @@ def validate(plan, timings=None, *, tier="standard"):
         return
     if timings is None:
         verify_revision(scope)
+        if "CI_PLAN_DIGEST" in os.environ and digest(plan) != os.environ["CI_PLAN_DIGEST"]:
+            raise SystemExit("Execution plan digest mismatch")
         timings = scoped_timings(load_timings(), scope)
+    _validate_scope(scope)
     errors = verify_partitions(plan, set(scope["test_packages"]), timings, max_spread=1.0,
                                fixed_units=set(scope["fixed_units"]))
     if not errors:
-        for field, value in placement(plan["assignments"], timings).items():
-            if plan.get(field) != value:
+        contract = {**placement(plan["assignments"], timings), **expected(scope, plan)}
+        if set(plan) != {"scope", *contract}:
+            errors.append("invalid plan fields")
+        for field, value in contract.items():
+            # JSON distinguishes true from 1, unlike Python equality.
+            if json.dumps(plan.get(field), sort_keys=True) != json.dumps(value, sort_keys=True):
                 errors.append(f"inconsistent {field}")
-    for field, value in expected(scope, plan).items():
-        if plan.get(field) != value:
-            errors.append(f"inconsistent {field}")
-    if set(scope["test_packages"]) - set(scope["build_packages"]):
-        errors.append("affected test packages missing from build scope")
     if errors:
         raise SystemExit("invalid execution plan: " + "; ".join(errors))
+
+
+def _validate_scope(scope):
+    for key in ("test_packages", "clippy_packages", "build_packages", "fixed_units", "changed_paths",
+                "deploy_binaries", "metrics_binaries", "packages", "excluded", "excluded_checks"):
+        values = scope[key]
+        if (not isinstance(values, list) or not all(isinstance(v, str) and v for v in values)
+                or len(set(values)) != len(values)):
+            raise SystemExit(f"Invalid scope list: {key}")
+    for key in ("lint", "web", "full", "smoke", "lint_ui", "build_ui", "dag", "console",
+                "pipeline_tests", "affected_tests", "workflow", "metrics_hotpath"):
+        if type(scope[key]) is not bool:
+            raise SystemExit(f"Invalid scope flag: {key}")
+    if scope["deploy_checks"] not in ([], ["helm"], ["docker"], ["docker", "helm"]):
+        raise SystemExit("Invalid deploy checks")
+    if bool(scope["deploy_checks"] or scope["smoke"]) != (DEPLOY_UNIT in scope["fixed_units"]):
+        raise SystemExit("Inconsistent deploy selection")
+    if scope["smoke"] and not scope["build_ui"]:
+        raise SystemExit("Missing smoke assets")
+    if set(scope["test_packages"]) - set(scope["build_packages"]):
+        raise SystemExit("affected test packages missing from build scope")
 
 
 def format_ci_scope(scope: dict[str, object]) -> list[str]:
@@ -109,11 +140,12 @@ def job_outputs(plan):
     clippy_packages = scope["clippy_packages"]
     clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
     return [
-        f"packed={str(plan['packed']).lower()}",
+        f"digest={digest(plan)}",
+        f"compile={str(bool(scope['build_packages'])).lower()}",
         f"plan={json.dumps(plan, separators=(',', ':'))}",
         f"clippy_scope={clippy}",
         f"lint={str(scope['lint']).lower()}",
-        f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
+        f"build={str(plan['expected']['build']).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
         *(f"{key}={str(scope[key]).lower()}" for key in (
             "web", "lint_ui", "build_ui", "full", "pipeline_tests",
@@ -125,14 +157,16 @@ def emit(_args):
     layout.check()
     pr = os.getenv("GITHUB_EVENT_NAME") == "pull_request"
     scope = affected.committed_scope(os.getenv("CI_BASE_SHA"), os.getenv("CI_HEAD_SHA"), full=not pr)
-    for line in format_ci_scope(scope):
+    plan = create_plan(scope)
+    verify_publication(plan)
+    for line in job_outputs(plan):
         print(line)
     return 0
 
 
-def verify_revision(scope: dict[str, Any]) -> None:
+def verify_revision(scope: dict[str, Any], *, required=False) -> None:
     for key, env in (("base_sha", "CI_BASE_SHA"), ("head_sha", "CI_HEAD_SHA"), ("revision", "GITHUB_SHA")):
-        if scope[key] != os.environ.get(env, ""):
+        if scope[key] != os.environ.get(env, "") or (required and not re.fullmatch("[0-9a-f]{40}", scope[key])):
             raise SystemExit(f"Stale scope for {key}")
 
 
@@ -140,9 +174,12 @@ def load_shard_plan(path: pathlib.Path, job: int) -> dict[str, Any]:
     """The plan the `build` job cut test (job)'s archive from (`build-archive` writes it into
     every shard as PLAN_FILE). Test jobs run it as shipped and never re-derive the LPT plan."""
     plan = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(plan, dict) or type(plan.get("job")) is not int or plan["job"] != job:
+        raise SystemExit(f"{path}: shard plan is for another job, not test ({job})")
+    del plan["job"]
     validate(plan)
-    if plan.get("job") != job or len(plan.get("assignments", [])) != TEST_JOBS:
-        raise SystemExit(f"{path}: shard plan is for test ({plan.get('job')}), not test ({job})")
+    if job not in plan["active_jobs"]:
+        raise SystemExit(f"{path}: inactive shard {job}")
     return plan
 
 
@@ -162,7 +199,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
         return 0
     units = plan["assignments"][args.job - 1]
     out = {
-        "has_deploy": str(DEPLOY_UNIT in units).lower(),
+        "has_deploy": str(DEPLOY_UNIT in units and bool(plan["scope"]["deploy_checks"])).lower(),
+        "has_smoke": str(DEPLOY_UNIT in units and plan["scope"]["smoke"]).lower(),
+        "has_tests": str(any(u not in (DEPLOY_UNIT, METRICS_UNIT) for u in units)
+                         or (METRICS_UNIT in units and plan["scope"]["metrics_hotpath"])).lower(),
         "has_helm": str(DEPLOY_UNIT in units and
                         "helm" in plan["scope"]["deploy_checks"]).lower(),
         "has_metrics": str(METRICS_UNIT in units).lower(),
@@ -199,33 +239,63 @@ def _job_output(jobs, name, key, *, allow_empty=False):
 
 
 def verify_results(jobs):
-    _verify_result(jobs, "lint", True)
+    _verify_result(jobs, "plan", True)
     try:
-        plan = json.loads(_job_output(jobs, "lint", "plan"))
+        plan = json.loads(_job_output(jobs, "plan", "plan"))
     except json.JSONDecodeError as error:
-        raise SystemExit("Invalid lint output: plan") from error
+        raise SystemExit("Invalid plan output: plan") from error
     validate(plan)
+    verify_publication(plan)
+    for line in job_outputs(plan):
+        key, value = line.split("=", 1)
+        if _job_output(jobs, "plan", key, allow_empty=value == "") != value:
+            raise SystemExit(f"Inconsistent selection for {key}")
+    for name, selected in plan["expected"].items():
+        _verify_result(jobs, name, selected)
+    for step, selected in plan["quality"].items():
+        if _job_output(jobs, "lint", step) != ("success" if selected else "skipped"):
+            raise SystemExit(f"Invalid lint evidence: {step}")
+    if plan["active_jobs"]:
+        _verify_shards(jobs, plan)
+
+
+def verify_publication(plan):
     scope = plan["scope"]
+    verify_revision(scope, required=True)
+    if os.getenv("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch") and not scope["full"]:
+        raise SystemExit("Non-PR events require full coverage")
     build = bool(plan["active_jobs"])
     if build != bool(scope["build_packages"] or scope["fixed_units"]):
         raise SystemExit("Inconsistent build scope")
-    if scope["full"] and not (build and scope["web"] and scope["lint"]):
+    if scope["full"] and not (build and scope["web"] and scope["lint"] and scope["smoke"]
+                              and scope["dag"] and scope["console"] and scope["pipeline_tests"]
+                              and scope["affected_tests"] and scope["workflow"] and scope["metrics_hotpath"]
+                              and scope["deploy_checks"] == ["docker", "helm"]
+                              and METRICS_UNIT in scope["fixed_units"]):
         raise SystemExit("Incomplete full plan")
-    if not (build or scope["web"] or scope["lint"]) and not (scope["empty_reason"] and scope["changed_paths"]):
-        raise SystemExit("Unverified empty scope")
-    for line in job_outputs(plan):
-        key, value = line.split("=", 1)
-        if key in ("build", "web", "lint_ui", "build_ui", "lint", "metrics", "packed", "clippy_scope"):
-            if _job_output(jobs, "lint", key, allow_empty=value == "") != value:
-                raise SystemExit(f"Inconsistent selection for {key}")
-    if _job_output(jobs, "lint", "local_test") != ("success" if plan["packed"] else "skipped"):
-        raise SystemExit("Missing packed test result")
-    for name, selected in plan["expected"].items():
-        if name != "lint":
-            _verify_result(jobs, name, selected)
-    if plan["expected"]["build"]:
-        if _job_output(jobs, "build", "active_jobs") != json.dumps(plan["active_jobs"], separators=(",", ":")):
-            raise SystemExit("Invalid build output: active_jobs")
+    if not (build or scope["web"] or scope["lint"]):
+        if not scope.get("empty_reason") or not scope["changed_paths"] or any(
+            affected.input_owner(path) != affected.InputOwner() for path in scope["changed_paths"]
+        ):
+            raise SystemExit("Unverified empty scope")
+
+
+def _verify_shards(jobs, plan):
+    scope = plan["scope"]
+    fingerprint = digest(plan)
+    if _job_output(jobs, "build", "digest") != fingerprint:
+        raise SystemExit("Build consumed a different plan")
+    if _job_output(jobs, "build", "active_jobs") != json.dumps(plan["active_jobs"], separators=(",", ":")):
+        raise SystemExit("Invalid build output: active_jobs")
+    for job in plan["active_jobs"]:
+        if _job_output(jobs, "test", f"shard_{job}") != fingerprint:
+            raise SystemExit(f"Missing completion for shard {job}")
+    if not scope["smoke"] and jobs["test"]["outputs"].get("smoke"):
+        raise SystemExit("Unexpected smoke evidence")
+    if scope["smoke"]:
+        owner = next(i for i, units in enumerate(plan["assignments"], 1) if DEPLOY_UNIT in units)
+        if _job_output(jobs, "test", "smoke") != str(owner):
+            raise SystemExit("Invalid smoke evidence")
 
 
 if __name__ == "__main__":

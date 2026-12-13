@@ -30,6 +30,7 @@ from ci_policy import (
     unit_partition,
 )
 from planning import (
+    digest,
     load_shard_plan,
 )
 from runner import (
@@ -244,20 +245,21 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     def deploy_chain() -> int:
         env = {**base_env, "GAMJA_BIN_DIR": str(bin_dir)}
         components = scope["deploy_checks"]
-        if components not in (["helm"], ["docker"], ["docker", "helm"]):
-            raise SystemExit("Invalid deploy scope")
-        checks = [
-            ("run.sh --help", ["bash", "tools/ci/run.sh", "--help"]),
-        ] if scope["full"] else []
+        checks = []
+        if scope["full"]:
+            checks.append(("run.sh --help", ["bash", "tools/ci/run.sh", "--help"]))
         if "docker" in components:
             checks.append(("seccomp check", ["python3", "tools/ci/seccomp_profile.py", "--check"]))
-        checks.append(("deploy render", ["python3", "tools/ci/deploy.py",
-                                         *(components if len(components) == 1 else []),
-                                         "--binaries", ",".join(scope["deploy_binaries"])]))
+        if components:
+            checks.append(("deploy render", ["python3", "tools/ci/deploy.py",
+                                             *(components if len(components) == 1 else []),
+                                             "--binaries", ",".join(scope["deploy_binaries"])]))
         for name, cmd in checks:
             rc = runner.phase(f"deploy: {name}", cmd, env=env)
             if rc != 0:
                 return rc
+        if scope["smoke"]:
+            return runner.phase("smoke", ["bash", "tools/ci/smoke_edge.sh"], env=base_env)
         return 0
 
     report: dict[str, Any] = {"job": args.job, "units": units, "packages": packages, "shards": shards, "runner_cpus": cpus}
@@ -268,7 +270,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
         if DEPLOY_UNIT in units:
             tasks.append(("deploy", deploy_chain))
     results = run_parallel(tasks)
-    failed.extend(name for name, rc in results.items() if rc != 0)
+    failed.extend(name for name, _ in tasks if results.get(name) != 0)
 
     # The metrics tail runs alone: ci_metrics asserts wall-clock bounds.
     if METRICS_UNIT in units and "archive extract" not in failed:
@@ -351,4 +353,9 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     )
     pathlib.Path(args.report_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     write_job_summary(report)
+    if not failed and os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"shard_{args.job}={digest(plan)}", file=output)
+            if any(p["phase"] == "smoke" and p["exit_code"] == 0 for p in runner.phases):
+                print(f"smoke={args.job}", file=output)
     return 1 if failed else 0

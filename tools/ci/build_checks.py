@@ -21,7 +21,7 @@ from costs import (
 )
 from timing import (
     load_timings,
-    seed_packages,
+    scoped_timings,
 )
 from workflow_checks import (
     expanded_job_counts,
@@ -155,12 +155,14 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
                 "smoke_edge.sh `docker run ... cargo build` must bind-mount an isolated CARGO_HOME at /cargo-home"
             )
 
-    lint = job_blocks(ci_yml_text).get("lint", "")
-    fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if step.rstrip().endswith("run: python3 tools/ci/lint.py")]
-    if fanouts:
-        m = re.search(r"^\s+GAMJA_SMOKE_CARGO_HOME:\s*(.+?)\s*$", fanouts[0], re.MULTILINE)
+    test = job_blocks(ci_yml_text).get("test", "")
+    units = [step for _, step in workflow_steps(test) if "pipeline.py run-job" in step]
+    if len(units) != 1:
+        errors.append("expected one deploy execution step")
+    else:
+        m = re.search(r"^\s+GAMJA_SMOKE_CARGO_HOME:\s*(.+?)\s*$", units[0], re.MULTILINE)
         if not m:
-            errors.append("ci.yml `lint` fan-out step must set `GAMJA_SMOKE_CARGO_HOME` to an isolated path")
+            errors.append("ci.yml test step must set `GAMJA_SMOKE_CARGO_HOME` to an isolated path")
         elif re.search(r"(?:\$\{?HOME\}?|~)/\.cargo", m.group(1)):
             errors.append("ci.yml `GAMJA_SMOKE_CARGO_HOME` must not point inside `$HOME/.cargo`")
     if re.search(r"chown[^\n]*\.cargo/registry", ci_yml_text):
@@ -175,7 +177,11 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     metadata = affected.load_workspace_metadata(repo_root)
     packages = {pkg["name"] for pkg in metadata["packages"]} - {affected.WORKSPACE_HACK_PACKAGE}
     timings = load_timings(repo_root / "tools" / "ci" / "timings.json")
-    seed_packages(timings, packages)
+    scope = affected.ci_scope([], metadata, full=True)
+    stale = set(timings["units"]) - packages
+    if stale:
+        raise SystemExit(f"timing manifest has packages not in workspace: {sorted(stale)}")
+    timings = scoped_timings(timings, scope)
     plan = plan_test_jobs(timings)
     errors: list[str] = []
     errors.extend(validate_staged_binary_targets(metadata))

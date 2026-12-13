@@ -132,7 +132,7 @@ def run_parallel(tasks: list[tuple[str, Callable[[], int]]]) -> dict[str, int]:
     def wrap(name: str, fn: Callable[[], int]) -> None:
         try:
             results[name] = fn()
-        except Exception as exc:  # noqa: BLE001 - report and fail closed
+        except (Exception, SystemExit) as exc:  # report worker exits as failures
             with _PRINT_LOCK:
                 print(f"[{name}] ERROR: {exc}", file=sys.stderr)
             results[name] = 1

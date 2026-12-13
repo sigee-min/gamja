@@ -173,12 +173,12 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["metrics_binaries"], [], path)
             smoke = not path.startswith("tools/deploy/helm/")
             self.assertEqual(scope["smoke"], smoke, path)
-            self.assertEqual(scope["lint"], smoke, path)
+            self.assertEqual(scope["lint"], path == "tools/ci/deploy.py", path)
             self.assertFalse(scope["console"], path)
             self.assertFalse(scope["web"], path)
             outputs = planning.format_ci_scope(scope)
             metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
-            for output in (f"lint={str(smoke).lower()}", "clippy_scope=", "build=true", metrics_flag):
+            for output in (f"lint={str(scope['lint']).lower()}", "clippy_scope=", "build=true", metrics_flag):
                 self.assertIn(output, outputs, path)
 
     def test_helm_and_rust_change_keep_metrics_scoped_to_rust(self) -> None:
@@ -194,7 +194,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["packages"], ["contracts"])
         self.assertEqual(scope["build_packages"], ["contracts"])
         self.assertEqual(scope["clippy_packages"], [])
-        self.assertEqual(scope["fixed_units"], [])
+        self.assertEqual(scope["fixed_units"], ["deploy"])
         self.assertTrue(scope["smoke"])
         self.assertTrue(scope["lint"])
         self.assertFalse(scope["console"])
@@ -242,14 +242,14 @@ class CiScopeTest(unittest.TestCase):
             ("tools/deploy/docker/compose.yaml", ["contracts"], ["deploy"]),
             ("tools/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
             ("tools/ci/seccomp_profile.py", [], ["deploy"]),
-            ("tools/ci/smoke_edge.sh", ["contracts"], []),
+            ("tools/ci/smoke_edge.sh", ["contracts"], ["deploy"]),
         ):
             scope = affected.ci_scope([path], metadata)
             self.assertFalse(scope["full"], path)
             self.assertEqual(scope["packages"], expected_pkgs, path)
             self.assertEqual(scope["fixed_units"], expected_fixed, path)
             self.assertEqual(scope["clippy_packages"], [], path)
-            if "deploy" in expected_fixed:
+            if scope["deploy_checks"]:
                 expected_build = set(expected_pkgs) | set(affected.BINARY_PACKAGES.values())
                 expected_build.add(affected.WORKSPACE_HACK_PACKAGE)
                 self.assertEqual(scope["build_packages"], sorted(expected_build), path)

@@ -12,6 +12,7 @@ from ci_policy import PR_JOBS
 def attempt(jobs):
     durations = {}
     events = []
+    intervals = {}
     for job in jobs:
         if job["conclusion"] == "skipped":
             continue
@@ -21,6 +22,7 @@ def attempt(jobs):
         start, end = (datetime.fromisoformat(job[k]) for k in ("started_at", "completed_at"))
         if name in durations or end < start:
             raise ValueError(f"invalid interval for {name}")
+        intervals[name] = (start, end)
         durations[name] = (end - start).total_seconds()
         if start < end:
             events.extend([(start, 1), (end, -1)])
@@ -30,20 +32,28 @@ def attempt(jobs):
         peak = max(peak, current)
     lint = PR_JOBS["lint"]
     gate, = [name for name in durations if name.startswith(PR_JOBS["test-and-deploy"])]
-    web = PR_JOBS["web"]
+    plan = PR_JOBS["plan"]
     build = PR_JOBS["build"]
     tests = [name for name in durations if name.startswith("test (")]
-    if set(durations) - {lint, web, build, gate, *tests} or bool(tests) != (build in durations):
+    if set(durations) - {lint, plan, build, gate, *tests} or bool(tests) != (build in durations):
         raise ValueError("unexpected job graph")
-    paths = [[lint, gate]]
+    if not {plan, lint} <= durations.keys():
+        raise ValueError("missing plan or lint")
+    overlap = 0
     if tests:
-        paths.append([lint, build, max(tests, key=durations.get), gate])
-    if web in durations:
-        paths.append([lint, web, gate])
+        start = max(intervals[lint][0], intervals[build][0])
+        end = min(intervals[lint][1], intervals[build][1])
+        overlap = max(0, (end - start).total_seconds())
+    paths = [[plan, lint, gate]]
+    if tests:
+        paths.append([plan, build, max(tests, key=durations.get), gate])
+
     def wall(path):
         return sum(durations[name] for name in path)
     critical = max(paths, key=wall)
+    elapsed = (intervals[gate][1] - intervals[plan][0]).total_seconds()
     return dict(wall_secs=wall(critical), critical_path=critical, durations=durations,
+                plan_to_gate_secs=elapsed, lint_build_overlap_secs=overlap,
                 allocations=len(durations), peak=peak, runner_minutes=round(sum(durations.values()) / 60, 2))
 
 

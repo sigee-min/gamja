@@ -50,6 +50,7 @@ CONSOLE_AUDIT = (ci_policy.REPO_ROOT / "tools/ci/console_binary_audit.sh").read_
 
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
     t = {
+        "smoke_secs": 30.0,
         "job_setup_secs": 10.0,
         "archive_secs_per_mib": 0.5,
         "archive_mib": {},
@@ -253,7 +254,7 @@ def _workspace_timings() -> dict:
 
 class PlanTests(unittest.TestCase):
     def test_real_manifest_packs_two_jobs_within_spread_and_partitions_workspace(self) -> None:
-        timings = _workspace_timings()
+        timings = timing.scoped_timings(_workspace_timings(), affected.ci_scope([], _metadata(), full=True))
         plan = costs.plan_test_jobs(timings)
         errors = costs.verify_partitions(plan, ci_workspace.workspace_packages(), timings)
         self.assertEqual(errors, [])
@@ -569,6 +570,22 @@ class ShardArchiveTests(unittest.TestCase):
                 planning.load_shard_plan(path, 3)
 
 
+def _successful_jobs(plan):
+    outputs = dict(line.split("=", 1) for line in planning.job_outputs(plan))
+    jobs = {key: {"result": "success" if selected else "skipped"} for key, selected in plan["expected"].items()}
+    jobs["plan"]["outputs"] = outputs
+    jobs["lint"]["outputs"] = {key: "success" if selected else "skipped"
+                               for key, selected in plan["quality"].items()}
+    if plan["active_jobs"]:
+        jobs["build"]["outputs"] = {"digest": outputs["digest"],
+                                    "active_jobs": json.dumps(plan["active_jobs"], separators=(",", ":"))}
+        evidence = {f"shard_{i}": outputs["digest"] for i in plan["active_jobs"]}
+        if plan["scope"]["smoke"]:
+            evidence["smoke"] = next(str(i) for i, a in enumerate(plan["assignments"], 1) if "deploy" in a)
+        jobs["test"]["outputs"] = evidence
+    return jobs
+
+
 class WorkflowTests(unittest.TestCase):
     def test_real_plan_and_workflow_contract(self):
         self.assertEqual(pipeline.main(["check-workflow"]), 0)
@@ -586,7 +603,7 @@ class WorkflowTests(unittest.TestCase):
             input=CI_YML, text=True))
         jobs = workflow["jobs"]
         self.assertEqual(set(jobs), set(ci_policy.PR_JOBS))
-        self.assertEqual(jobs["test-and-deploy"]["needs"], ["lint", "build", "web", "test"])
+        self.assertEqual(jobs["test-and-deploy"]["needs"], ["plan", "lint", "build", "test"])
         for job in jobs.values():
             for step in job["steps"]:
                 if "id" in step:
@@ -597,16 +614,23 @@ class WorkflowTests(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in planning.job_outputs(plan))
         for key in outputs:
             self.assertIn("steps.scope.outputs." + key, CI_YML)
-        for key, value in jobs["lint"]["outputs"].items():
-            if key != "local_test":
-                self.assertEqual(value, "$"+"{{ steps.scope.outputs." + key + " }}")
-                self.assertIn(key, outputs)
+        self.assertNotIn("needs", jobs["plan"])
+        self.assertEqual(jobs["lint"]["needs"], ["plan"])
+        self.assertEqual(jobs["build"]["needs"], ["plan"])
+        self.assertEqual(jobs["test"]["needs"], ["build"])
+        self.assertEqual(set(jobs["plan"]["outputs"]), set(outputs))
+        for key, value in jobs["plan"]["outputs"].items():
+            self.assertEqual(value, "$"+"{{ steps.scope.outputs." + key + " }}")
         for shard in plan["active_jobs"]:
             steps = [step for step in jobs["build"]["steps"]
                      if step.get("with", {}).get("name") == ci_policy.shard_artifact_name(shard)]
             self.assertEqual([step["if"] for step in steps],
                              [f"contains(fromJSON(steps.build-archive.outputs.active_jobs), {shard})"])
-        for before, after in (("if: needs.build.result == 'success'", "if: always()"),
+        for before, after in (("needs: [plan]", "needs: [lint]"),
+                              ("steps.units.outputs.smoke", "steps.units.outcome"),
+                              ("steps.web.outcome", "steps.checks.outcome"),
+                              ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@main"),
+                              ("if: needs.build.result == 'success'", "if: always()"),
                               ("if: always()", "if: success()"),
                               ("run: python3 tools/ci/planning.py", "continue-on-error: true")):
             self.assertTrue(workflow_checks.validate_workflow_ssot(CI_YML.replace(before, after)))
@@ -637,8 +661,8 @@ class WorkflowTests(unittest.TestCase):
     def test_dashboard_artifacts_precede_smoke_independently_of_web_and_build(self) -> None:
         metadata = _metadata()
         for paths, expected in (
-            (["crates/kvstore/src/engine/hash.rs"], (True, True, False, False)),
-            (["tools/ci/smoke_edge.sh"], (True, True, False, False)),
+            (["crates/kvstore/src/engine/hash.rs"], (True, False, False, True)),
+            (["tools/ci/smoke_edge.sh"], (True, False, False, True)),
             (["README.md"], (False, False, False, False)),
             (["crates/dashboard/web/package-lock.json"], (False, False, True, True)),
             ([], (True, True, True, True)),
@@ -652,8 +676,7 @@ class WorkflowTests(unittest.TestCase):
         jobs = workflow_checks.job_blocks(CI_YML)
         lint = jobs["lint"]
         order = [
-            "Log dashboard bundles before restore",
-            "if: steps.scope.outputs.lint_ui == 'true'", "actions/cache/restore@",
+            "if: needs.plan.outputs.lint_ui == 'true'", "actions/cache/restore@",
             "if: steps.ui-cache.outcome == 'success'", "web.py probe",
             "if: steps.ui-dist.outputs.ready == 'false'", 'node-version: "22"',
             "if: steps.ui-dist.outputs.ready == 'false'", "python3 tools/ci/web.py build",
@@ -667,8 +690,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("with: &ui-restore-inputs", lint)
         self.assertIn("key: ui-dist-v2-", lint)
         self.assertIn("with: *ui-restore-inputs", jobs["build"])
-        self.assertIn("if: needs.lint.outputs.build_ui == 'true'", jobs["build"])
-        self.assertIn("if: needs.lint.outputs.web == 'true'", jobs["web"])
+        self.assertIn("if: needs.plan.outputs.build_ui == 'true'", jobs["build"])
+        self.assertIn("if: needs.plan.outputs.web == 'true'", jobs["lint"])
 
     def test_dashboard_cache_and_failed_prebuild(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -688,13 +711,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(probe(True), "ready=true")
             scope = affected.ci_scope(["tools/ci/smoke_edge.sh"], _metadata())
             plan = planning.create_plan(scope)
-            with mock.patch.dict(os.environ, GITHUB_JOB="lint"), mock.patch.object(web.JobRunner, "phase", return_value=0), \
+            with mock.patch.dict(os.environ, GITHUB_JOB="build"), mock.patch.object(web.JobRunner, "phase", return_value=0), \
                     mock.patch.object(web, "UI_DIST_DIRS", [pathlib.Path(tmp, d) for d in ci_policy.UI_DIST_DIRS]):
                 self.assertEqual(web.execute(plan, "build"), 0)
                 files[-1].write_text("")
                 self.assertEqual(web.execute(plan, "build"), 1)
                 files[-1].write_text("asset")
-            with mock.patch.dict(os.environ, GITHUB_JOB="build"), self.assertRaisesRegex(SystemExit, "unexpected dashboard"):
+            with mock.patch.dict(os.environ, GITHUB_JOB="lint"), self.assertRaisesRegex(SystemExit, "unexpected dashboard"):
                 web.execute(plan, "build")
             for path in files:
                 path.unlink()
@@ -703,7 +726,8 @@ class WorkflowTests(unittest.TestCase):
             files[-1].write_text("")
             self.assertEqual(probe(True), "ready=false")
 
-    @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
+    @mock.patch.dict(os.environ, CI_BASE_SHA="a" * 40, CI_HEAD_SHA="b" * 40, GITHUB_SHA="c" * 40,
+                     GITHUB_EVENT_NAME="pull_request")
     def test_scope_graph_and_gate(self) -> None:
         metadata = _metadata()
         backend = "crates/vector/src/lib.rs"
@@ -713,6 +737,9 @@ class WorkflowTests(unittest.TestCase):
 
         for paths, main, has_web, has_build in (
             ([backend], False, False, True),
+            (["tools/ci/sticky_comment.cjs"], False, True, False),
+            (["apps/website/app/components/docs/InstallTabs.tsx"], False, False, True),
+            (["tools/ci/sticky_comment.cjs", "tools/ci/smoke_edge.sh", backend], False, True, True),
             ([web], False, True, True),
             ([backend, web], False, True, True),
             (["README.md"], False, False, False),
@@ -726,7 +753,6 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(paths=paths, main=main):
                 scope = affected.ci_scope(paths, metadata, full=main)
                 outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
-                outputs.update(local_test="success" if outputs["packed"] == "true" else "skipped")
                 self.assertEqual(outputs["web"], str(has_web).lower())
                 self.assertEqual(outputs["build"], str(has_build).lower())
                 if paths in ([web], [website], ["README.md"]):
@@ -734,19 +760,26 @@ class WorkflowTests(unittest.TestCase):
                 plan = json.loads(outputs["plan"])
                 active = [i for i, a in enumerate(plan["assignments"], 1) if a]
                 self.assertEqual(bool(active), has_build)
-                self.assertLessEqual(2 + has_web + has_build + len(active), 6)
-                self.assertLessEqual(max(1, has_web + has_build, has_web + len(active)), 3)
-                has_build = has_build and outputs["packed"] == "false"
-                results = {k: {"result": "success" if v else "skipped"} for k, v in
-                           dict(lint=True, web=has_web, build=has_build, test=has_build).items()}
-                results["lint"]["outputs"] = outputs
-                results["build"]["outputs"] = {"active_jobs": json.dumps(active, separators=(",", ":"))}
+                self.assertLessEqual(4 + len(active), 6)
+                self.assertLessEqual(max(2, 1 + len(active)), 4)
+                self.assertEqual(sum(a.count("deploy") for a in plan["assignments"]),
+                                 int(scope["smoke"] or bool(scope["deploy_checks"])))
+                self.assertNotIn("smoke", lint.commands(scope))
+                results = _successful_jobs(plan)
                 verify(results)
                 for key in ("base_sha", "head_sha", "revision"):
                     stale = outputs | {"plan": json.dumps(plan | {"scope": scope | {key: "stale"}})}
                     with self.assertRaises(SystemExit):
-                        verify(results | {"lint": {"result": "success", "outputs": stale}})
+                        verify(results | {"plan": {"result": "success", "outputs": stale}})
+                if not scope["full"]:
+                    with mock.patch.dict(os.environ, GITHUB_EVENT_NAME="push"), self.assertRaises(SystemExit):
+                        verify(results)
                 if main:
+                    for invalid in ({}, [], None, plan | {"quality": {}},
+                                    plan | {"scope": scope | {"smoke": "false"}}):
+                        with self.assertRaises(SystemExit):
+                            verify(results | {"plan": {"result": "success",
+                                                       "outputs": outputs | {"plan": json.dumps(invalid)}}})
                     skipped = {"result": "skipped", "outputs": {}}
                     cascade = results | {"build": skipped, "test": skipped}
                     with self.assertRaisesRegex(SystemExit, "build ended with skipped, expected success"):
@@ -760,47 +793,31 @@ class WorkflowTests(unittest.TestCase):
 
     def _check_gate_results(self, results, active, main, has_build):
         verify = planning.verify_results
-        outputs = results["lint"]["outputs"]
-
-        def check_lint(values):
-            verify(results | {"lint": {"result": "success", "outputs": values}})
-
         for job in results:
             for status in ("cancelled", "failure", "skipped", "success"):
                 if status != results[job]["result"]:
                     with self.assertRaisesRegex(SystemExit, f"{job} ended with {status}"):
                         verify(results | {job: {"result": status, "outputs": {}}})
-        stripped = {k: v for k, v in outputs.items() if k != "clippy_scope"}
-        if outputs["clippy_scope"] == "":
-            check_lint(stripped)
-        else:
-            with self.assertRaisesRegex(SystemExit, "clippy_scope"):
-                check_lint(stripped)
-        for invalid_scope in (None, "-p unexpected"):
-            with self.assertRaisesRegex(SystemExit, "clippy_scope"):
-                check_lint(outputs | {"clippy_scope": invalid_scope})
-        for field in ("web", "build", "plan", "lint", "lint_ui", "build_ui", "metrics", "packed", "local_test"):
-            with self.assertRaisesRegex(SystemExit, f"lint output: {field}"):
-                check_lint({k: v for k, v in outputs.items() if k != field})
+            evidence = results[job].get("outputs", {})
+            for key, expected in evidence.items():
+                for bad in (None, "failure", "cancelled", "skipped", ""):
+                    if expected == bad:
+                        continue
+                    altered = evidence | {key: bad}
+                    if bad is None:
+                        del altered[key]
+                        if expected == "":
+                            verify(results | {job: results[job] | {"outputs": altered}})
+                            continue
+                    with self.subTest(job=job, key=key, bad=bad), self.assertRaises(SystemExit):
+                        verify(results | {job: results[job] | {"outputs": altered}})
         if main:
             for missing in (None, {}, {"plan": None}, {"plan": ""}, {"plan": "{"}):
-                with self.assertRaisesRegex(SystemExit, "lint output.*plan"):
-                    check_lint(missing)
-            for missing in ({}, {"outputs": {}}, {"outputs": {"active_jobs": None}}):
-                with self.assertRaisesRegex(SystemExit, "build output.*active_jobs"):
-                    verify(results | {"build": {"result": "success", **missing}})
-        if outputs["packed"] == "true":
-            packed = {**results, "build": {"result": "skipped"}, "test": {"result": "skipped"}}
-            for outcome in ("success", "failure", "skipped", "cancelled"):
-                packed["lint"] = {"result": "success", "outputs": outputs | dict(packed="true", local_test=outcome)}
-                if outcome == "success":
-                    verify(packed)
-                else:
-                    with self.assertRaises(SystemExit):
-                        verify(packed)
+                with self.assertRaisesRegex(SystemExit, "plan output.*plan"):
+                    verify(results | {"plan": {"result": "success", "outputs": missing}})
         if main:
             for source, job in (("format", "lint"), ("clippy", "lint"), ("archive", "build"),
-                                ("web", "web"), ("test (1)", "test"), ("test (2)", "test")):
+                                ("web", "lint"), ("test (1)", "test"), ("test (2)", "test")):
                 with self.subTest(failure=source), self.assertRaises(SystemExit):
                     verify(results | {job: results[job] | {"result": "failure"}})
         if has_build:
@@ -816,7 +833,8 @@ class WorkflowTests(unittest.TestCase):
                          ["Lint (DAG + clippy)", "Test & Deploy (fast, durability, helm, compose)"])
         for group in ("github.event.pull_request.number", "github.ref", "cancel-in-progress: true"):
             self.assertIn("cancel superseded", self._errors(CI_YML.replace(group, "false", 1)))
-        for token in ("if: always()", "needs: [lint, build, web, test]", "if: needs.lint.outputs.web",
+        for token in ("if: always()", "if: cancelled()", "needs: [plan, lint, build, test]",
+                      "if: needs.plan.outputs.web == 'true'\n        timeout-minutes",
                       "python3 tools/ci/lint.py format", "fail-fast: false", "run: python3 tools/ci/planning.py"):
             self.assertTrue(self._errors(CI_YML.replace(token, "bad", 1)), token)
         for needle in ("contents: read", "pull-requests: write", "types: [opened, reopened, synchronize]",
@@ -961,15 +979,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("apt-get", self._errors(with_apt))
         for job in ci_policy.COMPILE_JOBS:
             install = (
-                ("        if: steps.scope.outputs.lint == 'true'\n" if job == "lint" else "") +
+                ("        if: needs.plan.outputs.lint == 'true'\n" if job == "lint" else "        if: needs.plan.outputs.compile == 'true'\n") +
                 f"        run: {ci_policy.MOLD_INSTALL_STEP}"
             )
             self.assertIn(install, CI_YML)
             miss_only = install.replace(
                 " == 'true'", " == 'true' && steps.mold-cache.outputs.cache-hit != 'true'",
             )
-            if job == "build":
-                miss_only = "        if: steps.mold-cache.outputs.cache-hit != 'true'\n" + install
             with self.subTest(job=job):
                 self.assertIn("on hits and misses", self._errors(CI_YML.replace(install, miss_only)))
                 ignored_failure = install.replace("        run:", "        continue-on-error: true\n        run:")
@@ -1042,7 +1058,7 @@ class WorkflowTests(unittest.TestCase):
         commands = lint.commands(scope)
         self.assertEqual(commands["workspace-hack"], ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"])
         self.assertEqual(set(commands), {"workspace-hack", "dag", "workflow", "pipeline-tests", "affected-tests",
-                                        "filters", "audit", "deny", "clippy", "console", "smoke"})
+                                        "filters", "audit", "deny", "clippy", "console"})
         self.assertIn("required plan fan-out", self._errors(CI_YML.replace("run: python3 tools/ci/lint.py", "run: true")))
 
     def test_workflow_restores_metrics_baseline_before_run_job(self) -> None:
@@ -1100,7 +1116,7 @@ class WorkflowTests(unittest.TestCase):
             ("python3 tools/ci/compiler.py report", "true"),
             ("RUSTC_WRAPPER: sccache", "SCCACHE_DIR: local"),
             ("env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'", "true"),
-            ("actions.py packed", "echo $ACTIONS_RUNTIME_TOKEN"),
+            ("actions.py disk", "echo $ACTIONS_RUNTIME_TOKEN"),
         ]:
             self.assertTrue(self._errors(CI_YML.replace(original, replacement, 1)), original)
         widened = CI_YML.replace(ci_policy.CACHE_WRITE_EXPR, "${{ true }}")
@@ -1128,7 +1144,7 @@ class WorkflowTests(unittest.TestCase):
         dropped = CI_YML.replace('  CARGO_INCREMENTAL: "0"\n', "", 1)
         self.assertIn("compile fingerprint `CARGO_INCREMENTAL", self._errors(dropped))
         toolchain = CI_YML.replace(
-            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        with:\n          components: rustfmt, clippy",
+            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        if: needs.plan.outputs.lint == 'true'\n        with:\n          components: rustfmt, clippy",
             "dtolnay/rust-toolchain@0000000000000000000000000000000000000000 # 1.98.0\n        with:\n          components: clippy",
         )
         self.assertIn("exactly one Rust toolchain", self._errors(toolchain))
@@ -1136,7 +1152,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("must set `RUSTC_WRAPPER: sccache`", self._errors(unwrapped))
 
     def test_lint_has_no_serial_compile_tail(self) -> None:
-        # #976: the console audit and Compose smoke run inside the one lint fan-out.
+        # #976: the console audit runs inside the one lint fan-out.
         tail = CI_YML.replace(
             "      - name: Show sccache statistics",
             "      - name: Console audit\n        run: bash tools/ci/console_binary_audit.sh\n\n"
@@ -1159,12 +1175,12 @@ class WorkflowTests(unittest.TestCase):
         extra_build = CI_YML.replace("      - id: build-archive",
                                           "      - run: cargo build --bins\n      - id: build-archive", 1)
         self.assertIn("must compile only via build-archive", self._errors(extra_build))
-        extra = CI_YML.replace("      - id: local-build", "      - run: cargo clippy --workspace\n      - id: local-build")
+        extra = CI_YML.replace("      - id: checks", "      - run: cargo clippy --workspace\n      - id: checks")
         self.assertIn("exclusively in the lint adapter", self._errors(extra))
         no_dist_scan = CI_YML.replace("python3 tools/ci/web.py check", "true", 1)
         self.assertIn("tools/ci/web.py check", self._errors(no_dist_scan))
-        active_lint = CI_YML.replace("steps.scope.outputs.lint == 'true'", "steps.scope.outputs.active == 'true'", 1)
-        self.assertIn("must gate on steps.scope.outputs.lint", self._errors(active_lint))
+        active_lint = CI_YML.replace("needs.plan.outputs.lint == 'true'", "needs.plan.outputs.active == 'true'", 1)
+        self.assertIn("must gate on needs.plan.outputs.lint", self._errors(active_lint))
 
     def test_smoke_container_isolates_cargo_registry_from_host(self) -> None:
         self.assertEqual(build_checks.validate_smoke_isolation(CI_YML, SMOKE_EDGE), [])
@@ -1324,10 +1340,11 @@ class TierTests(unittest.TestCase):
                         completed_at=f"2026-12-12T00:00:{end:02d}Z")
 
         names = ci_policy.PR_JOBS
-        jobs = [job(names["lint"], 1, 5), job(names["web"], 10, 25), job(names["build"], 10, 16),
+        jobs = [job(names["plan"], 1, 5), job(names["lint"], 10, 25), job(names["build"], 10, 16),
                 job("test (1)", 16, 20), job("test (2)", 16, 30), job(names["test-and-deploy"], 40, 42)]
         row = evidence.attempt(jobs)
         self.assertEqual((row["allocations"], row["peak"], row["wall_secs"]), (6, 3, 26))
+        self.assertEqual((row["plan_to_gate_secs"], row["lint_build_overlap_secs"]), (41, 6))
         self.assertEqual(row["critical_path"][2], "test (2)")
         self.assertEqual(row["runner_minutes"], .75)
         summary = evidence.summarize([row, dict(wall_secs=42)])
@@ -1511,20 +1528,22 @@ class TierTests(unittest.TestCase):
 
     def test_golden_placement(self):
         metadata = _metadata()
-        for path, count, packed in (
-            ("crates/kv/tests/integration.rs", 1, True),
-            ("crates/auth/tests/identity_flow.rs", 1, True),
-            ("apps/csi/src/main.rs", 1, False),
-            ("README.md", 0, False),
+        for path, count in (
+            ("crates/kv/tests/integration.rs", 1),
+            ("crates/auth/tests/identity_flow.rs", 1),
+            ("apps/csi/src/main.rs", 1),
+            ("README.md", 0),
         ):
             scope = affected.ci_scope([path], metadata)
-            self.assertEqual((len(scope["test_packages"]), planning.create_plan(scope)["packed"]), (count, packed))
+            self.assertEqual(len(scope["test_packages"]), count)
+            self.assertEqual(planning.create_plan(scope)["expected"]["build"], bool(count))
         for path in ("Cargo.toml", "unknown/path"):
             scope = affected.ci_scope([path], metadata)
             self.assertTrue(scope["full"])
-            self.assertFalse(planning.create_plan(scope)["packed"])
+            self.assertTrue(planning.create_plan(scope)["expected"]["build"])
 
-    @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
+    @mock.patch.dict(os.environ, CI_BASE_SHA="a" * 40, CI_HEAD_SHA="b" * 40, GITHUB_SHA="c" * 40,
+                     GITHUB_EVENT_NAME="pull_request")
     def test_timeout_reaches_required_gate(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
@@ -1545,11 +1564,10 @@ class TierTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"custom deliberate_stall duration=.* budget=1s"):
                 tiers.executed(root / "target/nextest/fast/junit.xml", 1)
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
-        outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
-        outputs.update(packed="true", local_test="failure" if result.returncode else "success")
-        for status, message in (("failure", "lint ended with failure"), ("success", "packed")):
-            with self.assertRaisesRegex(SystemExit, message):
-                planning.verify_results({"lint": {"outputs": outputs, "result": status}})
+        jobs = _successful_jobs(planning.create_plan(scope))
+        jobs["test"]["result"] = "failure" if result.returncode else "success"
+        with self.assertRaisesRegex(SystemExit, "test ended with failure"):
+            planning.verify_results(jobs)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -1579,7 +1597,7 @@ class ExecutionTests(unittest.TestCase):
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
         plan = planning.create_plan(scope)
         self.assertEqual(plan, planning.create_plan(scope))
-        for field, value in (("phase_seconds", {}), ("budgets", {}), ("cache_inputs", {}), ("version", 2),
+        for field, value in (("phase_seconds", {}), ("budgets", {}), ("cache_inputs", {}), ("version", 1),
                              ("jobs", 9), ("loads_secs", [0, 0]), ("spread", -1),
                              ("active_jobs", []), ("assignments", [[], []]), ("tier", "heavy")):
             with self.subTest(field=field), self.assertRaises(SystemExit):
@@ -1726,7 +1744,8 @@ class ExecutionTests(unittest.TestCase):
             )
             report = {
                 "job": 1, "units": ["pool"], "packages": ["pool"], "runner_cpus": 4,
-                "phases": [{"phase": "archive extract", "secs": 7.0},
+                "phases": [{"phase": "smoke", "secs": 210.0},
+                           {"phase": "archive extract", "secs": 7.0},
                            {"phase": "nextest fast packages", "secs": 10.0}],
             }
             (rdir / "job-report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -1741,6 +1760,7 @@ class ExecutionTests(unittest.TestCase):
             out = timing.measure_timings(
                 _timings({"pool": (0.0, 0.0)}), [rdir / "job-report.json"], [log], [bdir / "build-report.json"]
             )
+            self.assertEqual(out["smoke_secs"], 210.0)
             pool = out["units"]["pool"]
             self.assertEqual((pool["fast"], pool["fast_max"]), (16.0, 12.0))
             self.assertNotIn("compile", pool)
@@ -1878,6 +1898,8 @@ class ExecutionTests(unittest.TestCase):
                 self.assertNotIn("-p", cmd, name)
         self.assertEqual(names[-1], "metrics: collect")
 
+    @mock.patch.dict(os.environ, CI_BASE_SHA="a" * 40, CI_HEAD_SHA="b" * 40, GITHUB_SHA="c" * 40,
+                     GITHUB_EVENT_NAME="pull_request")
     def test_missing_second_metric_fails_required_gate(self):
         rc, calls, _, report = self._run_job_with_fake_phases("omit metric")
         inventory = next(cmd for name, cmd, _ in calls if name == "inventory metrics")
@@ -1887,10 +1909,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(report["failed"], ["metrics"])
         scope = affected.ci_scope([], _metadata(), full=True)
         plan = planning.create_plan(scope)
-        outputs = dict(line.split("=", 1) for line in planning.job_outputs(plan))
-        jobs = {job: {"result": "success"} for job in plan["expected"]}
-        jobs["lint"]["outputs"] = dict(outputs, local_test="skipped")
-        jobs["build"]["outputs"] = {"active_jobs": json.dumps(plan["active_jobs"], separators=(",", ":"))}
+        jobs = _successful_jobs(plan)
         planning.verify_results(jobs)
         jobs["test"]["result"] = "failure" if rc else "success"
         with self.assertRaisesRegex(SystemExit, "test ended with failure"):
@@ -2036,7 +2055,7 @@ class ExecutionTests(unittest.TestCase):
             shipped = json.loads((overlay / ci_policy.PLAN_FILE).read_text(encoding="utf-8"))
             self.assertEqual(shipped, {"job": job, **plan})
             self.assertEqual(planning.load_shard_plan(overlay / ci_policy.PLAN_FILE, job)["assignments"], plan["assignments"])
-            wants_ui = "dashboard" in plan["assignments"][job - 1]
+            wants_ui = bool({"dashboard", "deploy"} & set(plan["assignments"][job - 1]))
             for rel in ci_policy.UI_DIST_DIRS:
                 self.assertEqual((overlay / rel / "index.html").is_file(), wants_ui, (job, rel))
         self.assertFalse(any(p.startswith(f"{ci_policy.SHARD_STAGE_DIR}/test-{ci_policy.TEST_JOBS + 1}") for p in staged))
@@ -2064,7 +2083,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_build_archive_only_plans_in_scope_units(self) -> None:
         scope = affected.ci_scope(["crates/model/src/lib.rs"], _metadata())
-        scope.update(packages=["model"], test_packages=["model"], build_packages=["model"], fixed_units=[], deploy_binaries=[], metrics_binaries=[], metrics_hotpath=False)
+        scope.update(packages=["model"], test_packages=["model"], build_packages=["model"], fixed_units=[], smoke=False, deploy_checks=[], deploy_binaries=[], metrics_binaries=[], metrics_hotpath=False)
         rc, calls, report, _, _ = self._build_archive(planning.create_plan(scope))
         self.assertEqual(rc, 0, report)
         self.assertEqual(sorted(u for a in report["shard_assignments"] for u in a), ["model"])
@@ -2104,6 +2123,35 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p"], expected_build)
             if "-E" in cmd:
                 self.assertNotIn(f"(({ci_policy.METRICS_TEST_FILTER}))", cmd[cmd.index("-E") + 1])
+
+    def test_smoke_only_stages_ui_and_runs_once_with_plan_bound_evidence(self):
+        scope = affected.ci_scope(["apps/website/app/components/docs/InstallTabs.tsx"], _metadata())
+        plan = planning.create_plan(scope)
+        self.assertEqual(plan["assignments"], [["deploy"], []])
+        self.assertFalse(scope["lint"] or scope["deploy_checks"] or scope["build_packages"])
+        timings = timing.load_timings()
+        self.assertEqual(timing.scoped_timings(timings, scope)["fixed_units"], {"deploy": timings["smoke_secs"]})
+        rc, calls, report, root, files = self._build_archive(plan)
+        self.assertEqual((rc, calls), (0, []), report)
+        overlay = root / ci_policy.shard_stage_dir(1)
+        for rel in ci_policy.UI_DIST_DIRS:
+            self.assertTrue((overlay / rel / "index.html").is_file())
+        args = argparse.Namespace(job=1, workspace=overlay, temp_dir=root / "tmp", report_out=root / "report")
+        output = root / "output"
+        with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST="stale"):
+            with self.assertRaisesRegex(SystemExit, "digest mismatch"):
+                execution.cmd_run_job(args)
+        for result in (1, 0):
+            with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST=planning.digest(plan)), \
+                    mock.patch.object(runner, "_run_prefixed", return_value=result) as phase:
+                self.assertEqual(execution.cmd_run_job(args), result)
+                phase.assert_called_once()
+                self.assertEqual(phase.call_args.args[:2], ("smoke", ["bash", "tools/ci/smoke_edge.sh"]))
+                self.assertEqual(phase.call_args.kwargs["budget"], ci_policy.PHASE_SECONDS["smoke"])
+                if result:
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(output.read_text().splitlines(), ["shard_1=" + planning.digest(plan), "smoke=1"])
 
     def test_fixed_only_build_ships_a_plan_without_cargo_or_archive(self) -> None:
         scope = affected.ci_scope(["tools/ci/metrics.py"], _metadata())
