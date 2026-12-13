@@ -1,3 +1,4 @@
+// CI timing replay for #2268.
 //! Bounded batched dispatch from admission through durable group commit and projection.
 
 mod barrier;

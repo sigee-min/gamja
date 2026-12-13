@@ -1,3 +1,4 @@
+// CI timing replay for #2268.
 //! Orders in-flight Store approvals by their complete logical footprints.
 mod executor;
 mod replay;
