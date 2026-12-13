@@ -122,6 +122,9 @@ mod tests {
         );
         let cloud_evt = r#"{"specversion":"1.0","id":"e1","source":"ctrl/a","type":"io.gamja.ops.test","time_ms":1700000000000,"subject":"s","severity":"info","data":{"ok":true}}"#;
 
+        let agent = format!(
+            r#"{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}"#
+        );
         let all_raw_commands: Vec<String> = vec![
             // Control (3)
             r#"{"cmd":"noop"}"#.into(),
@@ -140,10 +143,9 @@ mod tests {
             ),
             format!(r#"{{"cmd":"renew_cert","cert_record":{cert},"audit":{audit}}}"#),
             r#"{"cmd":"gc_expired_state","now_ms":1000}"#.into(),
-            // Topology (10)
-            format!(
-                r#"{{"cmd":"upsert_agent","record":{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}}}"#
-            ),
+            // Topology (11)
+            format!(r#"{{"cmd":"upsert_agent","record":{agent}}}"#),
+            format!(r#"{{"cmd":"clear_agent_fence","record":{agent}}}"#),
             format!(r#"{{"cmd":"upsert_replica_group","record":{grp}}}"#),
             format!(r#"{{"cmd":"admin_audit_and_state","audit":{audit}}}"#),
             r#"{"cmd":"commit_failover_update"}"#.into(),
@@ -237,7 +239,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 54);
+        assert_eq!(ControllerCommand::METADATA.len(), 55);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

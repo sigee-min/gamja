@@ -46,6 +46,15 @@ pub(super) fn handle_agent_heartbeat_batch(
     peer: PeerPrincipal,
     req: HeartbeatBatchRequest,
 ) -> ControllerHttpResponse {
+    process_heartbeat_batch(state, peer, req, |command| state.consensus.propose(command))
+}
+
+fn process_heartbeat_batch(
+    state: &ApiState,
+    peer: PeerPrincipal,
+    req: HeartbeatBatchRequest,
+    propose: impl FnOnce(ControllerCommand) -> Result<ApplyOutcome, crate::consensus::ProposeError>,
+) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
         return propose_error_response(err);
     }
@@ -325,9 +334,16 @@ pub(super) fn handle_agent_heartbeat_batch(
             // `apply_upsert_agent` reconciles replica group membership/leader inside the Raft
             // transaction against the latest committed tx state, keeping same-group batches and
             // rejected-agent limits atomic and consistent.
-            pending_commands.push(ControllerCommand::UpsertAgent {
-                record: Box::new(record),
-            });
+            let record = Box::new(record);
+            pending_commands.push(
+                if entry.desired_state == Some(NodeState::Fenced)
+                    && entry.effective_state == NodeState::Active
+                {
+                    ControllerCommand::ClearAgentFence { record }
+                } else {
+                    ControllerCommand::UpsertAgent { record }
+                },
+            );
         }
     }
 
@@ -346,7 +362,7 @@ pub(super) fn handle_agent_heartbeat_batch(
                 commands: pending_commands,
             }
         };
-        let committed = match state.consensus.propose(command) {
+        let committed = match propose(command) {
             Ok(o) => o,
             Err(err) => return propose_error_response(err),
         };
@@ -521,5 +537,150 @@ mod tests {
             mixed.into_result(),
             Err(model::Error::ResourceExhausted(_))
         ));
+    }
+
+    fn upgrade_request(
+        replica_id: ReplicaId,
+        version: &str,
+        count: usize,
+    ) -> HeartbeatBatchRequest {
+        let descriptor = NodeDescriptor {
+            node_id: "reader".into(),
+            pool_id: "11".repeat(16),
+            rpc_addr: "127.0.0.1:7000".into(),
+            version: version.into(),
+            ..Default::default()
+        };
+        let item = contracts::controller::HeartbeatItem {
+            replica_id,
+            descriptor_hash: descriptor.descriptor_hash().unwrap(),
+            descriptor: Some(descriptor),
+            node_state: NodeState::Active,
+            role: ReplicaRole::Standalone,
+            last_term: 1,
+            durable_order: 1,
+            in_flight_maintenance: 0,
+            capacity_bytes: 0,
+            committed_bytes: 0,
+            memory_used_bytes: 0,
+            memory_budget_bytes: 0,
+            activity_transactions: 0,
+            activity_read_views: 0,
+            activity_write_waiters: 0,
+            activity_journal_waiters: 0,
+            s3_fifo_hits_total: 0,
+            reconcile_report: None,
+        };
+        HeartbeatBatchRequest {
+            entries: vec![item; count],
+        }
+    }
+
+    #[test]
+    fn repeated_fence_clears_preserve_operator_state() -> model::Result<()> {
+        for restriction in [NodeState::Maintenance, NodeState::Cordoned] {
+            for overlap in [false, true] {
+                check_fence_clears(restriction, overlap)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_fence_clears(restriction: NodeState, overlap: bool) -> model::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gid = ReplicaGroupId([9; 16]);
+        let controller = ReplicaId([1; 16]);
+        let cfg = serde_json::from_value(serde_json::json!({
+            "cluster_id": "upgrade", "group_id": gid, "replica_id": controller,
+            "node_id": "ctrl", "bind": "127.0.0.1:7443",
+            "advertise_addr": "https://127.0.0.1:7443", "state_dir": dir.path()
+        }))
+        .unwrap();
+        let store = ControllerStore::open(dir.path(), gid, controller)?;
+        let consensus = crate::consensus::ConsensusEngine::new(
+            cfg,
+            Arc::new(store),
+            vec![],
+            vec![],
+            zeroize::Zeroizing::new(vec![]),
+        )?;
+        let state = ApiState {
+            ephemeral: Arc::clone(consensus.ephemeral()),
+            consensus,
+            k8s_enroll: None,
+            ca_sign_lock: parking_lot::Mutex::new(()),
+            descriptor_cache: model::cache::ShardedCache::new(64),
+        };
+        let peer = PeerPrincipal {
+            role: PeerRole::Agent,
+            node_id: "reader".into(),
+            fingerprint: [1; 16],
+        };
+        let admin = PeerPrincipal {
+            role: PeerRole::CliAdmin,
+            node_id: "admin".into(),
+            fingerprint: [2; 16],
+        };
+        let replica_id = ReplicaId([2; 16]);
+        let send = |version, count| {
+            handle_agent_heartbeat_batch(
+                &state,
+                peer.clone(),
+                upgrade_request(replica_id, version, count),
+            )
+        };
+        let check = |response: ControllerHttpResponse, desired_state, count| {
+            assert_eq!(response.status, 200);
+            let reply = binary_codec::decode_heartbeat_batch_reply(&response.body).unwrap();
+            assert_eq!(
+                reply.desired_states,
+                vec![
+                    DesiredNodeState {
+                        replica_id,
+                        desired_state
+                    };
+                    count
+                ]
+            );
+        };
+        assert_eq!(send("0.1.2", 1).status, 200);
+        assert!(
+            crate::svc::ops::verify_and_activate_upgrade(&state.consensus, &admin, "0.1.2")
+                .unwrap()
+                .verified
+        );
+        state
+            .consensus
+            .propose(ControllerCommand::SetAgentsState {
+                updates: vec![(replica_id, restriction)],
+                audit: None,
+            })
+            .unwrap()
+            .into_result()?;
+        check(send("0.1.1", 1), NodeState::Fenced, 1);
+        let before = state.consensus.store().raft_meta().revision;
+        if overlap {
+            // Commit the second request after the first has prepared its command,
+            // but before it proposes. Both see the same fenced snapshot.
+            let response = process_heartbeat_batch(
+                &state,
+                peer.clone(),
+                upgrade_request(replica_id, "0.1.2", 1),
+                |command| {
+                    check(send("0.1.2", 1), restriction, 1);
+                    state.consensus.propose(command)
+                },
+            );
+            check(response, restriction, 1);
+        } else {
+            check(send("0.1.2", 2), restriction, 2);
+        }
+        assert_eq!(state.consensus.store().raft_meta().revision, before + 2);
+        drop(state);
+        let reopened = ControllerStore::open(dir.path(), gid, controller)?;
+        let agent = reopened.find_agent_by_replica_id(replica_id)?.unwrap();
+        assert_eq!(agent.node_state, restriction);
+        assert_eq!(agent.last_status.as_ref().unwrap().version, "0.1.2");
+        Ok(())
     }
 }

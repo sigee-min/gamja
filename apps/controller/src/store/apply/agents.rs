@@ -34,6 +34,7 @@ pub(super) fn apply_upsert_agent(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
+    clear_fence: bool,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     let previous = {
@@ -61,8 +62,8 @@ pub(super) fn apply_upsert_agent(
         reconcile_agent_replica_group(tx, &gate, &mut record, &mut delta)?;
     }
 
-    // A fence masks an operator restriction until the fence clears. Outside
-    // that transition the upsert already carries the resolved state.
+    // Another heartbeat may already have cleared the fence in this transaction
+    // or a prior commit. Each clear still respects the current operator state.
     let was_fenced = previous
         .as_ref()
         .is_some_and(|prev| feature_gate::requires_fence(&gate, prev));
@@ -70,7 +71,7 @@ pub(super) fn apply_upsert_agent(
     if fenced {
         feature_gate::fence(&mut record);
     }
-    if (fenced || was_fenced)
+    if (fenced || was_fenced || clear_fence)
         && let Some(prev) = &previous
         && feature_gate::operator_restricted(prev.node_state)
     {
