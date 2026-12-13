@@ -3,7 +3,7 @@ use crate::{
         State,
         spool::{StagedBody, StagedObject, StagedPayload},
     },
-    storage::{self, encoded},
+    storage,
     wire::{self, Error, Result},
 };
 use model::ObjectCondition;
@@ -176,7 +176,7 @@ impl Intent {
 }
 
 mod append;
-mod cleanup;
+pub(crate) mod cleanup;
 mod finish;
 mod preflight;
 mod start;

@@ -77,7 +77,7 @@ pub(crate) fn append_inline(
     if finalizing {
         next.phase = "finalizing".into();
     }
-    state.reserve_spool_quota(byte_len)?;
+
     let intent_rev = match storage::put_intent(state, &intent_key, &intent, value.expires) {
         Ok(r) => r,
         Err(error) if matches!(error.status, 503 | 500) => {
@@ -97,7 +97,6 @@ pub(crate) fn append_inline(
             }
         }
         Err(error) => {
-            let _ = state.release_spool_quota(byte_len);
             return Err(error);
         }
     };
@@ -216,10 +215,6 @@ fn append_staged_object(
     if obj.intent.key != obj.object_key {
         return Err(Error::unknown());
     }
-    if let Err(err) = state.reserve_spool_quota(staged_bytes) {
-        staged.restore_object(obj);
-        return Err(err);
-    }
     obj.intent.bytes = staged_bytes;
 
     match storage::bind_reservation(
@@ -232,7 +227,6 @@ fn append_staged_object(
         Ok(rev) => obj.intent_rev = rev,
         Err(err) => {
             if err.status < 500 {
-                let _ = state.release_spool_quota(staged_bytes);
                 obj.intent.bytes = 0;
                 staged.restore_object(obj);
             }

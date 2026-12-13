@@ -1,7 +1,7 @@
 pub(crate) mod blobs;
 mod gc;
 mod manifests;
-mod quota_stripes;
+pub(crate) mod quota_stripes;
 pub(crate) mod repos;
 mod tag_index;
 mod uploads;
@@ -24,7 +24,7 @@ pub(crate) use manifests::{
     Publication, batch_get_manifests, delete_manifest_tx, delete_tag_if_rev, list_manifests,
     list_referrers, list_tags, load_manifest, load_tag, put_manifest_bundle,
 };
-pub(crate) use quota_stripes::{load_counters, release_spool_bytes, reserve_spool_bytes};
+pub(crate) use quota_stripes::load_counters;
 pub use repos::{ImageTagMutability, RepoRecord};
 pub(crate) use repos::{
     RepoError, active_repo, create_repo, create_repo_strict, delete_repo, ensure_repo,
@@ -32,8 +32,8 @@ pub(crate) use repos::{
 };
 pub(crate) use uploads::{
     AppendPartCommit, CleanupQueue, bind_reservation, claim_intent, cleanup_page, cleanup_part_tx,
-    clear_gc_marker, commit_append_part, create_upload_tx, delete_intent, load_upload_kv,
-    put_intent, put_upload_kv_rev, remove_upload_expired, terminal_upload_tx,
+    clear_gc_marker, commit_append_part, create_upload_tx, load_upload_kv, put_intent,
+    put_upload_kv_rev, remove_upload_expired, settle_intent, terminal_upload_tx,
 };
 
 #[cfg(test)]
@@ -51,9 +51,16 @@ pub(crate) struct RegistryTables {
     pub after_blob_commit: Hook,
     #[cfg(test)]
     pub before_blob_commit: Hook,
+    #[cfg(test)]
+    pub after_credit: Hook,
+    #[cfg(test)]
+    pub before_charge: Hook,
+    #[cfg(test)]
+    pub quota_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub client: PlatformTableClient,
+    pub(crate) part_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     blob_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
-    upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 4]>,
+    upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 5]>,
     repo_after: std::sync::Arc<parking_lot::Mutex<Option<contracts::table::TableKey>>>,
     pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
@@ -73,6 +80,7 @@ impl RegistryTables {
     pub fn lazy(client: PlatformTableClient) -> Self {
         Self {
             client,
+            part_after: Default::default(),
             blob_after: Default::default(),
             upload_after: Default::default(),
             repo_after: Default::default(),
@@ -87,6 +95,12 @@ impl RegistryTables {
             after_blob_commit: Default::default(),
             #[cfg(test)]
             before_blob_commit: Default::default(),
+            #[cfg(test)]
+            after_credit: Default::default(),
+            #[cfg(test)]
+            before_charge: Default::default(),
+            #[cfg(test)]
+            quota_writes: Default::default(),
         }
     }
 

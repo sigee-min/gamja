@@ -2,7 +2,7 @@
 //! Every object has exactly one owner: an outstanding stage, a binding, or
 //! a claimed retirement. Mounts own independent references to shared chunks.
 use super::{
-    uploads::{absent_cond, upload_item, upload_key},
+    uploads::{absent_cond, put, remove, upload_item, upload_key},
     *,
 };
 use crate::upload::{self, Upload};
@@ -43,25 +43,6 @@ enum Obligation {
     Duplicate(Binding),
 }
 
-fn put(
-    state: &State,
-    key: &str,
-    value: &impl Serialize,
-    previous: Option<ChunkId>,
-) -> Result<Action> {
-    Ok(Action::Put {
-        table_id: state.tables.uploads()?,
-        item: upload_item(key, &encoded(value)?)?,
-        condition: Some(previous.map_or_else(absent_cond, rev_cond)),
-    })
-}
-fn remove(state: &State, key: &str, rev: ChunkId) -> Result<Action> {
-    Ok(Action::Delete {
-        table_id: state.tables.uploads()?,
-        key: upload_key(key),
-        condition: Some(rev_cond(rev)),
-    })
-}
 fn partition(incarnation: &str) -> String {
     format!("blob-{incarnation}")
 }
