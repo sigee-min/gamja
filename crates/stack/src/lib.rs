@@ -4,3 +4,4 @@
 mod canonical;
 pub mod engine;
 pub mod spec;
+mod walk;

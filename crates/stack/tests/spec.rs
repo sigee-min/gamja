@@ -423,6 +423,34 @@ fn table_conversion_uses_canonical_validation_and_round_trips_contract() {
         TableSpec::from(table.clone()),
     ));
     assert_eq!(again, table);
+    use contracts::table::{StreamSpecification, StreamViewType as View};
+    for (source, expected) in [
+        (None, None),
+        (Some(None), None),
+        (Some(Some(View::KeysOnly)), Some(StreamViewType::KeysOnly)),
+        (Some(Some(View::NewImage)), Some(StreamViewType::NewImage)),
+        (Some(Some(View::OldImage)), Some(StreamViewType::OldImage)),
+        (
+            Some(Some(View::NewAndOldImages)),
+            Some(StreamViewType::NewAndOldImages),
+        ),
+    ] {
+        let mut input = table.clone();
+        input.stream_specification = source.map(|view_type| StreamSpecification {
+            enabled: view_type.is_some(),
+            view_type,
+            label_ms: 42,
+        });
+        let mut exported = spec.clone();
+        exported.tables.insert("orders".into(), input.into());
+        let parsed = parse_toml(&to_toml(&exported)).unwrap();
+        assert_eq!(parsed.tables["orders"].stream, expected);
+        let create = contracts::table::TableSpec::from(NamedTableSpec(
+            "orders".into(),
+            parsed.tables["orders"].clone(),
+        ));
+        assert_eq!(create, table);
+    }
     let mut spec = value();
     spec["tables"]["orders"]["vectorIndexes"] = json!([{
         "name":"vec", "vectorAttr":"embedding", "dimension":0,
@@ -659,4 +687,107 @@ fn logical_names_support_the_full_kind_specific_physical_bounds() {
     spec["iam"]["policies"]["reader@shop"] = policy;
     spec["iam"]["roles"]["worker"]["policies"] = json!(["reader@shop"]);
     assert!(validate(&decode(spec)).is_ok());
+}
+
+#[test]
+fn typed_export_accepts_exact_pretty_bytes_and_bounds_scratch() {
+    for mut spec in [shop(), decode(full())] {
+        spec.functions
+            .get_mut("ingest")
+            .unwrap()
+            .env
+            .insert("DATA".into(), "α\n'\"".into());
+        let padding = MAX_SPEC_BYTES - to_toml(&spec).len();
+        spec.functions
+            .get_mut("ingest")
+            .unwrap()
+            .env
+            .get_mut("DATA")
+            .unwrap()
+            .push_str(&"x".repeat(padding));
+        assert_eq!(to_toml(&spec).len(), MAX_SPEC_BYTES);
+        validate(&spec).unwrap();
+        spec.functions
+            .get_mut("ingest")
+            .unwrap()
+            .env
+            .get_mut("DATA")
+            .unwrap()
+            .push('x');
+        let stats = allocation_counter::measure(|| {
+            assert_error(
+                &validate(&spec).unwrap_err(),
+                SpecErrorKind::InputTooLarge,
+                "",
+            );
+        });
+        assert!(stats.bytes_max < MAX_SPEC_BYTES as u64 / 4, "{stats:?}");
+    }
+}
+
+#[test]
+fn nested_database_roles_preflight_before_export() {
+    let mut spec = decode(full());
+    let roles = &mut spec.rdb.get_mut("database").unwrap().roles;
+    let role = roles.values().next().unwrap().clone();
+    for i in 0..MAX_RESOURCES {
+        roles.insert(format!("role{i}"), role.clone());
+    }
+    let errors = validate(&spec).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert_error(&errors, SpecErrorKind::TooManyResources, "");
+}
+
+#[test]
+fn equivalent_policy_errors_follow_the_input_representation() {
+    let document = json!({"Statement":[{"Resource":"ref:bucket.missing"}]});
+    for (input, suffix) in [
+        (document.clone(), "/Statement/0/Resource"),
+        (json!(document.to_string()), ""),
+    ] {
+        let mut spec = value();
+        spec["buckets"]["assets"]["policy"] = input;
+        assert_error(
+            &errors(spec),
+            SpecErrorKind::UnresolvedReference,
+            &format!("/buckets/assets/policy{suffix}"),
+        );
+    }
+}
+
+#[test]
+fn oversized_policy_strings_and_keys_are_rejected_before_copying() {
+    let payload = "x".repeat(8 * MAX_SPEC_BYTES);
+    for policy in [
+        PolicyDocument::JsonString(format!(r#"{{"data":"{payload}"}}"#)),
+        PolicyDocument::JsonString(format!(
+            r#"{{"data":"{}"}}"#,
+            r"\uAC00".repeat(MAX_SPEC_BYTES / 2)
+        )),
+        PolicyDocument::Object(json!({(payload): true})),
+    ] {
+        let mut spec = shop();
+        spec.buckets.get_mut("assets").unwrap().policy = Some(policy);
+        let stats = allocation_counter::measure(|| {
+            assert_error(
+                &validate(&spec).unwrap_err(),
+                SpecErrorKind::InputTooLarge,
+                "",
+            );
+        });
+        assert!(stats.bytes_total < MAX_SPEC_BYTES as u64 / 4, "{stats:?}");
+    }
+}
+
+#[test]
+fn policy_budget_counts_normalized_json_and_preserves_string_whitespace() {
+    let mut spec = shop();
+    let padding = " ".repeat(MAX_SPEC_BYTES);
+    spec.buckets.get_mut("assets").unwrap().policy = Some(PolicyDocument::JsonString(format!(
+        r#"{{{padding}"data":{padding}"a \" b\u0020c"}}"#
+    )));
+    let validated = validate(&spec).unwrap();
+    spec.buckets.get_mut("assets").unwrap().policy =
+        Some(PolicyDocument::Object(json!({"data": "a \" b c"})));
+    assert_eq!(digest(&validated), digest(&validate(&spec).unwrap()));
 }
