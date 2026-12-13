@@ -1,30 +1,30 @@
-//! Internal participant only. The stack service owns authorization, the
-//! deadline-guarded decision and resolution. There is no public DDL override.
-use super::{
-    crud::initial_partition_bounds,
-    rpc::{resolve_group_primary_client, sync_schema_to_partition_primaries},
-};
+//! Internal agent-only publication. The controller asks the decision group's
+//! current primary for evidence. No client may choose the result.
+use super::crud::initial_partition_bounds;
+use crate::api::{error_response, ok_json, propose_error_response};
 use crate::{
     consensus::ConsensusEngine,
     store::{
         ControllerCommand,
-        publication::{Image, Pending, Step, fingerprint},
+        publication::{Image, Step, fingerprint},
     },
     table_split::assign_initial_partition_group,
 };
+use contracts::replication::ReplicaGroupId;
 use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TransactWriteAction,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId,
     ddl_publication::{Change, Plan},
-    decision::{DecisionId, Outcome},
+    decision::Outcome,
 };
 use model::{Error, Result};
 use stack::publication::{
-    Descriptor, Intent, PendingPage, Preparation, PublicationParticipant, table::descriptor,
+    Preparation,
+    table::{CatalogReply, CatalogRequest, PartitionReply, PartitionRequest},
 };
+use transport::ControllerHttpResponse;
 use transport::TableSplitPort;
 
-pub struct TableParticipant<'a> {
-    consensus: &'a ConsensusEngine,
+struct Projection {
     plan: Plan,
     placement: PartitionDirectorySnapshot,
 }
@@ -35,9 +35,9 @@ fn propose(c: &ConsensusEngine, step: Step) -> Result<()> {
     Ok(())
 }
 
-impl<'a> TableParticipant<'a> {
+impl Projection {
     pub fn create(
-        c: &'a ConsensusEngine,
+        c: &ConsensusEngine,
         req: transport::CreateTableRequest,
         transition_ms: u64,
     ) -> Result<Self> {
@@ -76,14 +76,10 @@ impl<'a> TableParticipant<'a> {
             partitions,
         };
         placement.validate()?;
-        Ok(Self {
-            consensus: c,
-            plan,
-            placement,
-        })
+        Ok(Self { plan, placement })
     }
     pub fn existing(
-        c: &'a ConsensusEngine,
+        c: &ConsensusEngine,
         id: TableId,
         expected: u64,
         change: Change,
@@ -104,85 +100,198 @@ impl<'a> TableParticipant<'a> {
             .store()
             .get_partition_directory(id)?
             .ok_or(Error::NotFound)?;
-        Ok(Self {
-            consensus: c,
-            plan,
-            placement,
-        })
+        Ok(Self { plan, placement })
     }
-    pub fn descriptor(&self, intent: Intent, region: &str) -> Result<Descriptor> {
-        descriptor(intent, region, &self.plan, &self.placement)
+
+    fn reply(self) -> CatalogReply {
+        CatalogReply::Planned(Box::new((self.plan, self.placement)))
     }
 }
 
-impl PublicationParticipant for TableParticipant<'_> {
-    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
-        if self.descriptor(d.intent.clone(), &d.region)? != *d {
-            return Err(Error::conflict("table plan changed"));
+fn primary(c: &ConsensusEngine, id: ReplicaGroupId) -> Result<transport::TableClient> {
+    let group = c.store().find_replica_group(id)?.ok_or(Error::NotFound)?;
+    let agent = c
+        .store()
+        .find_agent_by_replica_id(group.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    crate::table_split::binding::client(c, &group, &agent)
+}
+
+fn call(c: &ConsensusEngine, group: ReplicaGroupId, bytes: &[u8]) -> Result<PartitionReply> {
+    let reply = primary(c, group)?.table_publication(bytes)?;
+    serde_json::from_slice(&reply).map_err(Error::backend)
+}
+
+fn decision_group(c: &ConsensusEngine) -> Result<ReplicaGroupId> {
+    c.store()
+        .raft_meta()
+        .decision_home
+        .map(|h| h.0)
+        .ok_or_else(|| Error::outcome_unknown("decision group unavailable"))
+}
+
+fn evidence(c: &ConsensusEngine, p: &Preparation) -> Result<Option<Outcome>> {
+    p.validate_attempt()?;
+    let group = decision_group(c)?;
+    if p.decision.authority.is_some_and(|a| a.group != group) {
+        return Err(Error::Unauthorized);
+    }
+    let bytes = serde_json::to_vec(&PartitionRequest::Verify(Box::new(p.clone())))
+        .map_err(Error::backend)?;
+    match call(c, group, &bytes)? {
+        PartitionReply::Evidence(o) => Ok(o),
+        _ => Err(Error::outcome_unknown("missing decision evidence")),
+    }
+}
+
+fn project(c: &ConsensusEngine, image: &Image, request: PartitionRequest) -> Result<()> {
+    let bytes = serde_json::to_vec(&request).map_err(Error::backend)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for part in &image.placement.partitions {
+        if seen.insert(part.group_id)
+            && !matches!(call(c, part.group_id, &bytes)?, PartitionReply::Ack)
+        {
+            return Err(Error::outcome_unknown("partition has not acknowledged DDL"));
         }
-        Ok(vec![])
     }
-    fn prepare(&self, p: &Preparation) -> Result<()> {
-        propose(
-            self.consensus,
-            Step::Prepare(Box::new(Image {
-                reference: p.clone(),
-                plan: self.plan.clone(),
-                placement: self.placement.clone(),
-            })),
-        )
+    Ok(())
+}
+
+fn resolve(c: &ConsensusEngine, p: &Preparation) -> Result<Outcome> {
+    if let Some(outcome) = c.store().ddl_outcome(p)? {
+        return Ok(outcome);
     }
-    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
+    let work = c.store().ddl_by_reference(p);
+    let outcome = if work.as_ref().is_some_and(|w| w.committed) {
+        // A previous leader already replicated the exact decision.
+        Outcome::Commit
+    } else {
+        let outcome =
+            evidence(c, p)?.ok_or_else(|| Error::outcome_unknown("table decision pending"))?;
         propose(
-            self.consensus,
+            c,
             Step::Resolve {
                 reference: Box::new(p.clone()),
                 outcome,
             },
         )?;
+        outcome
+    };
+    if let Some(work) = work {
+        let image = &work.image;
         if outcome == Outcome::Commit {
-            for work in self.consensus.store().installing() {
-                if &work.image.reference == p {
-                    return install(self.consensus, &work);
+            project(c, image, PartitionRequest::Install(Box::new(image.clone())))?;
+            propose(
+                c,
+                Step::Activate {
+                    id: image.plan.schema.id,
+                    digest: fingerprint(p)?,
+                },
+            )?;
+        }
+        // A lost release is retried by the partition's durable work index.
+        project(
+            c,
+            image,
+            PartitionRequest::Release(Box::new(image.clone()), outcome),
+        )?;
+    }
+    c.store()
+        .ddl_outcome(p)?
+        .ok_or_else(|| Error::outcome_unknown("table activation pending"))
+}
+
+/// Independent of the optional failover detector. Never hold up elections,
+/// heartbeat processing or unrelated reservations on an unavailable owner.
+pub(crate) fn start(c: std::sync::Arc<ConsensusEngine>) -> Result<gateway_kit::SupervisedWorker> {
+    gateway_kit::SupervisedWorker::spawn("gamja-controller-ddl", move |signal| {
+        let mut cursor = None;
+        while signal.wait_interval(std::time::Duration::from_secs(1)) {
+            if !c.is_leader() || !c.has_active_quorum() {
+                continue;
+            }
+            let page = c.store().ddl_page(
+                cursor.as_deref(),
+                contracts::table::decision::MAX_DECISION_PAGE,
+            )?;
+            cursor = page.next;
+            for p in page.entries {
+                if signal.is_stopped() || !c.is_leader() {
+                    break;
                 }
+                // Unavailable or undecided entries stay on the durable index.
+                let _ = resolve(&c, &p);
             }
         }
         Ok(())
+    })
+}
+
+fn handle(
+    c: &ConsensusEngine,
+    peer: pki::PeerPrincipal,
+    req: CatalogRequest,
+) -> Result<CatalogReply> {
+    if let CatalogRequest::Closed(p) = req {
+        return Ok(CatalogReply::Closed(c.store().ddl_outcome(&p)?));
     }
-    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
-        self.consensus.require_leader()?;
-        self.consensus.store().ddl_page(after, limit)
+    let group = c
+        .store()
+        .find_replica_group(decision_group(c)?)?
+        .ok_or(Error::NotFound)?;
+    let agent = c
+        .store()
+        .find_agent_by_replica_id(group.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    if agent.node_id != peer.node_id
+        || group.sub_quorum_fail_closed
+        || agent.node_state != contracts::agent::NodeState::Active
+    {
+        return Err(Error::Unauthorized);
     }
-    fn released(&self, _: &Descriptor, id: DecisionId) -> Result<bool> {
-        self.consensus.require_leader()?;
-        self.consensus.store().ddl_closed(id)
+    match req {
+        CatalogRequest::Create { spec, partitions } => Ok(Projection::create(
+            c,
+            transport::CreateTableRequest {
+                spec: *spec,
+                initial_partitions: partitions,
+            },
+            model::time::now_ms(),
+        )?
+        .reply()),
+        CatalogRequest::Existing {
+            id,
+            revision,
+            change,
+        } => Ok(Projection::existing(c, id, revision, change, model::time::now_ms())?.reply()),
+        CatalogRequest::Prepare(image) => {
+            image.validate()?;
+            if evidence(c, &image.reference)?.is_some() {
+                return Err(Error::conflict("decision already terminal"));
+            }
+            propose(c, Step::Prepare(image.clone()))?;
+            project(c, &image, PartitionRequest::Stage(image.clone()))?;
+            Ok(CatalogReply::Ack)
+        }
+        CatalogRequest::Resolve(p) => Ok(CatalogReply::Closed(Some(resolve(c, &p)?))),
+        CatalogRequest::Pending(after, n) => Ok(CatalogReply::Pending(
+            c.store().ddl_page(after.as_deref(), n)?,
+        )),
+        CatalogRequest::Released(id) => Ok(CatalogReply::Released(c.store().ddl_closed(id)?)),
+        CatalogRequest::Closed(_) => Err(Error::Unauthorized),
     }
 }
 
-pub(crate) fn install(c: &ConsensusEngine, work: &Pending) -> Result<()> {
-    c.require_leader()?;
-    let dir = &work.image.placement;
-    let id = dir.table_id;
-    if !work.committed || c.store().ddl_work(id).as_deref() != Some(work) {
-        return Err(Error::conflict("stale table installation"));
+pub(super) fn dispatch(
+    c: &ConsensusEngine,
+    peer: pki::PeerPrincipal,
+    req: CatalogRequest,
+) -> ControllerHttpResponse {
+    if let Err(e) = c.require_read(crate::consensus::ReadConsistency::Linearizable) {
+        return propose_error_response(e);
     }
-    if let Some(target) = work.image.plan.target()? {
-        sync_schema_to_partition_primaries(c, dir, &target)?;
-    } else {
-        let mut seen = std::collections::BTreeSet::new();
-        for part in &dir.partitions {
-            if seen.insert(part.group_id) {
-                resolve_group_primary_client(c, part.group_id)?
-                    .1
-                    .drop_table_schema(id)?;
-            }
-        }
+    match handle(c, peer, req) {
+        Ok(r) => ok_json(&r),
+        Err(e) => error_response(e),
     }
-    propose(
-        c,
-        Step::Activate {
-            id,
-            digest: fingerprint(&work.image.reference)?,
-        },
-    )
 }

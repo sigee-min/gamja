@@ -100,6 +100,11 @@ fn prepare(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, image: Image) -> 
         }
         reserved += u64::from(old.image.plan.change == Change::Create);
     }
+    // Bound the conflict set and recovery work independently of catalog size.
+    if tx.open_table(PENDING.def())?.len()? >= contracts::table::decision::MAX_DECISION_PAGE as u64
+    {
+        return Err(ApplyRejection::resource_exhausted("table publication backlog full").into());
+    }
     let catalog = tx.open_table(TABLE_CATALOG_TABLE.def())?;
     let dirs = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let current = TABLE_CATALOG_TABLE.get_from(&catalog, s.name.as_bytes())?;
@@ -119,9 +124,8 @@ fn prepare(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, image: Image) -> 
             directories: &dirs,
             platform: &platform,
         };
-        let next =
-            TableIdCatalog::next_user_id(meta.next_table_id, 0).map_err(ApplyRejection::invalid)?;
-        if s.id != next
+        if !TableIdCatalog::is_next_user_id(meta.next_table_id, s.id)
+            .map_err(ApplyRejection::invalid)?
             || current.is_some()
             || owners.holder(s.id)?.is_some()
             || catalog.len()? + reserved >= MAX_RECORDS

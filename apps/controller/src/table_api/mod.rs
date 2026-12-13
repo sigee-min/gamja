@@ -71,6 +71,16 @@ pub(crate) async fn handle_request(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
+        transport::control::TABLE_PUBLICATION_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                &[PeerRole::Agent],
+                "publication worker failed",
+                publication::dispatch,
+            )
+            .await
+        }
         "/v1/ctrl/tables/create" => {
             dispatch_write(
                 consensus,

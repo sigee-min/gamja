@@ -56,18 +56,27 @@ pub(crate) fn fingerprint(p: &Preparation) -> Result<[u8; 32]> {
 }
 
 impl ControllerStore {
-    pub(crate) fn installing(&self) -> Vec<Arc<Pending>> {
-        self.snapshot
-            .load()
-            .catalog
-            .pending_ddl
-            .values()
-            .filter(|w| w.committed)
-            .cloned()
-            .collect()
+    pub(crate) fn ddl_outcome(&self, p: &Preparation) -> Result<Option<Outcome>> {
+        let Some((digest, outcome)) = CLOSED.get_read(&self.db.begin_read()?, &p.decision.key())?
+        else {
+            return Ok(None);
+        };
+        if digest != fingerprint(p)? {
+            return Err(Error::conflict("different publication reference"));
+        }
+        Ok(Some(outcome))
     }
-    pub(crate) fn ddl_work(&self, id: TableId) -> Option<Arc<Pending>> {
-        self.snapshot.load().catalog.pending_ddl.get(&id).cloned()
+    pub(crate) fn ddl_by_reference(&self, p: &Preparation) -> Option<Arc<Pending>> {
+        let snap = self.snapshot.load();
+        let id = snap
+            .catalog
+            .ddl_names
+            .get(p.descriptor.intent.name.as_str())?;
+        snap.catalog
+            .pending_ddl
+            .get(id)
+            .filter(|w| &w.image.reference == p)
+            .cloned()
     }
     pub(crate) fn ddl_closed(&self, id: DecisionId) -> Result<bool> {
         Ok(CLOSED

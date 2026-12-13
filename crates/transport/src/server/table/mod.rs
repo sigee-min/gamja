@@ -22,6 +22,10 @@ pub(super) use split::split;
 
 /// Partition-split and schema-sync maintenance callback port served under `/v1/table/split`.
 pub trait TableSplitPort: Send + Sync {
+    fn table_publication(&self, _request: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::Unauthorized)
+    }
+
     fn find_median_split_key(
         &self,
         table_id: TableId,

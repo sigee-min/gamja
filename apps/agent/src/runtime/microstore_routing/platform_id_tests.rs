@@ -27,6 +27,7 @@ pub(super) struct Node {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
     slab: Arc<dyn SlabPort>,
+    pub(super) fabric: Arc<replication::slab::SlabFabric>,
 }
 
 impl Node {
@@ -50,7 +51,7 @@ impl Node {
             MicroStoreConfig::default(),
             disks,
             16 << 20,
-            Some(fabric),
+            Some(fabric.clone()),
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let guard = router.shards();
@@ -61,6 +62,7 @@ impl Node {
             workers,
             router,
             slab,
+            fabric,
         })
     }
 

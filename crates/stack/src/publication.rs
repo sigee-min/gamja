@@ -75,6 +75,7 @@ pub struct Preparation {
     pub transaction_digest: [u8; 32],
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct PendingPage {
     pub entries: Vec<Preparation>,
     pub next: Option<Vec<u8>>,
@@ -107,6 +108,38 @@ pub trait PublicationParticipant: Send + Sync {
 }
 
 impl Preparation {
+    /// Match the durable guard, including its original authority term.
+    pub fn evidence(
+        &self,
+        authority: &dyn contracts::table::decision::DecisionPort,
+    ) -> Result<contracts::table::decision::DecisionRecord> {
+        use contracts::table::decision::{DecisionReply, DecisionRequest};
+        self.validate_attempt()?;
+        if let DecisionReply::Record(r) =
+            authority.decision(&DecisionRequest::Lookup(self.decision))?
+            && r.reservation.id == self.decision
+            && r.reservation.digest == self.transaction_digest
+            && r.reservation.commit_before_ms.is_some()
+        {
+            r.validate()?;
+            return Ok(r);
+        }
+        Err(Error::outcome_unknown("missing publication evidence"))
+    }
+
+    /// A commit cannot expose owner state until the receipt and ownership
+    /// rows are visible. An undecided reservation remains eligible to stage.
+    pub fn projection_evidence(
+        &self,
+        authority: &dyn contracts::table::decision::DecisionPort,
+    ) -> Result<Option<Outcome>> {
+        let record = self.evidence(authority)?;
+        if record.decision == Some(Outcome::Commit) && !record.settled() {
+            return Err(Error::outcome_unknown("publication delivery incomplete"));
+        }
+        Ok(record.decision)
+    }
+
     /// Check the logical attempt before asking the authority for its exact record.
     pub fn validate_attempt(&self) -> Result<()> {
         use crate::engine::canonical_json_digest;

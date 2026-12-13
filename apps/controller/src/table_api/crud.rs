@@ -221,27 +221,6 @@ pub(super) fn handle_describe_table(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    // Only the existing agent install check may observe a committed target
-    // during fan-out. A prepared or deleted descriptor never authorizes it.
-    if peer_role == PeerRole::Agent
-        && req.table_name.is_none()
-        && let Some(id) = req.table_id
-        && let Some(work) = consensus.store().ddl_work(id)
-        && work.committed
-    {
-        let schema = match work.image.plan.target() {
-            Ok(Some(s)) => s,
-            Ok(None) => return error_response(Error::NotFound),
-            Err(e) => return error_response(e),
-        };
-        if let Err(resp) = require_table_schema_peer(peer_role, &schema, false) {
-            return resp;
-        }
-        return ok_json(&DescribeTableReply {
-            schema,
-            directory: work.image.placement.clone(),
-        });
-    }
     let schema = match resolve_table_schema(consensus, req.table_id, req.table_name.as_deref()) {
         Ok(s) => s,
         Err(err) => return error_response(err),

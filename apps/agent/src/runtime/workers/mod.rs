@@ -302,6 +302,8 @@ pub(super) struct ControllerLoopContext<'a> {
 
 pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<()> {
     let interval = Duration::from_millis(ctx.config.network.heartbeat_interval_ms);
+    ctx.table_router
+        .attach_publication_client(ctx.controller.clone())?;
     let initial = perform_initial_controller_sync(&ctx)?;
     spawn_epoch_and_lifecycle_workers(&ctx)?;
     spawn_control_sync_and_heartbeat_workers(ctx, initial, interval)

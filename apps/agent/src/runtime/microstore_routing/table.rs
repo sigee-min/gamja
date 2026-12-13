@@ -24,6 +24,7 @@ const TABLE_NAME_CACHE_CAP: usize = 4096;
 #[derive(Clone)]
 pub struct MicroStoreTableRouter {
     pub(super) router: Arc<MicroStoreRouter>,
+    pub(super) publication_client: Arc<std::sync::OnceLock<transport::ControllerClient>>,
     pub(super) decision_routes: Arc<super::table_batch::DecisionRoutes>,
     pub(super) decision_clock: Arc<dyn model::time::Clock>,
     pub(super) config: TableRuntimeConfig,
@@ -52,6 +53,7 @@ impl MicroStoreTableRouter {
     ) -> Self {
         Self {
             router,
+            publication_client: Arc::default(),
             decision_routes: Arc::default(),
             decision_clock: Arc::new(model::time::SystemClock),
             config,

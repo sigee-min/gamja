@@ -2143,7 +2143,10 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
         }
     }
     fn submit(s: &ControllerStore, step: Step) -> model::Result<()> {
-        let batch = s.stage_leader_batch(AuthorityTerm(2), &Cmd::TablePublication { step })?;
+        submit_command(s, &Cmd::TablePublication { step })
+    }
+    fn submit_command(s: &ControllerStore, cmd: &Cmd) -> model::Result<()> {
+        let batch = s.stage_leader_batch(AuthorityTerm(2), cmd)?;
         s.apply_committed_up_to(batch.last_order())?
             .pop()
             .unwrap()
@@ -2172,6 +2175,10 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
         }
     };
     let rg = ReplicaGroupId([0x21; 16]);
+    replicate(de(&format!(
+        r#"{{"cmd":"upsert_agent","record":{}}}"#,
+        agent_json(2, "follower", Some(rg))
+    )));
     replicate(de(&format!(
         r#"{{"cmd":"upsert_agent","record":{}}}"#,
         agent_json(1, "primary", Some(rg))
@@ -2251,7 +2258,10 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
         "update",
     );
     submit(&s, prepare(&update)).unwrap();
-    apply_conflict_j(&s, r#"{"cmd":"delete_table","table_name":"orders"}"#);
+    assert!(matches!(
+        submit_command(&s, &de(r#"{"cmd":"delete_table","table_name":"orders"}"#)),
+        Err(Error::Conflict(_))
+    ));
     submit(&s, resolve(&update, Outcome::Commit)).unwrap();
     submit(&s, activate(&update)).unwrap();
     let stale = image(
@@ -2287,7 +2297,7 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
         part.table_id = next;
         part.id = PartitionId(part.id.get() + 4);
     }
-    apply(
+    submit_command(
         &s,
         &Cmd::CreateTable {
             schema: Box::new(new.clone()),
@@ -2295,8 +2305,110 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
             replica_groups: vec![],
             audit: None,
         },
-    );
+    )
+    .unwrap();
     submit(&s, resolve(&delete, Outcome::Commit)).unwrap();
     assert!(submit(&s, prepare(&delete)).is_err());
-    assert_eq!(s.get_table_by_name("orders").unwrap(), Some(new));
+    assert_eq!(s.get_table_by_name("orders").unwrap(), Some(new.clone()));
+    let directory = s.get_partition_directory(next).unwrap().unwrap();
+    let aborted = image(
+        Plan {
+            schema: new.clone(),
+            change: Change::Delete,
+            transition_ms: 180,
+        },
+        &directory,
+        "abort",
+    );
+    submit(&s, prepare(&aborted)).unwrap();
+    submit(&s, resolve(&aborted, Outcome::Abort)).unwrap();
+    assert_eq!(
+        s.ddl_outcome(&aborted.reference).unwrap(),
+        Some(Outcome::Abort)
+    );
+    assert!(submit(&s, prepare(&aborted)).is_err());
+    let mut forged = aborted.reference.clone();
+    forged.transaction_digest[0] ^= 1;
+    assert!(s.ddl_outcome(&forged).is_err());
+    assert_eq!(s.get_table_by_id(next).unwrap(), Some(new.clone()));
+
+    // Lose the second leader *after* its commit projection, while the
+    // directory is still fenced. Replicate the suffix into the old leader.
+    let last = image(
+        Plan {
+            schema: new,
+            change: Change::Delete,
+            transition_ms: 190,
+        },
+        &directory,
+        "final",
+    );
+    submit(&s, prepare(&last)).unwrap();
+    submit(&s, resolve(&last, Outcome::Commit)).unwrap();
+    let reopen_old =
+        || ControllerStore::open(leader_dir.path(), group, ReplicaId([1; 16])).unwrap();
+    let old = reopen_old();
+    let through = s.raft_meta().applied_order;
+    let after = old.raft_meta().applied_order;
+    for batch in s
+        .fetch_batches_after(
+            after,
+            contracts::replication::MAX_FETCH_LOG_ENTRIES,
+            MAX_CATCHUP_LOG_BYTES,
+        )
+        .unwrap()
+    {
+        let batch = batch.with_authority(AuthorityTerm(2), ReplicaId([2; 16]));
+        old.handle_replicate_batch(&batch).unwrap();
+        old.handle_replicate_batch(&batch).unwrap();
+    }
+    old.apply_committed_up_to(through).unwrap();
+    drop(old);
+    drop(s);
+    let next_leader = reopen_old();
+    assert!(next_leader.get_partition_directory(next).is_err());
+    assert!(
+        next_leader
+            .ddl_by_reference(&last.reference)
+            .unwrap()
+            .committed
+    );
+    assert_eq!(next_leader.ddl_outcome(&last.reference).unwrap(), None);
+    for _ in 0..2 {
+        let b = next_leader
+            .stage_leader_batch(
+                AuthorityTerm(3),
+                &Cmd::TablePublication {
+                    step: activate(&last),
+                },
+            )
+            .unwrap();
+        next_leader
+            .apply_committed_up_to(b.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .into_result()
+            .unwrap();
+    }
+    drop(next_leader);
+    let restarted = reopen_old();
+    assert_eq!(
+        restarted.ddl_outcome(&last.reference).unwrap(),
+        Some(Outcome::Commit)
+    );
+    assert!(restarted.ddl_page(None, 1).unwrap().entries.is_empty());
+    assert!(restarted.list_tables().unwrap().is_empty());
+    for deleted in [id, next] {
+        assert!(restarted.get_table_by_id(deleted).unwrap().is_none());
+        assert!(
+            restarted
+                .get_partition_directory(deleted)
+                .unwrap()
+                .is_none()
+        );
+        assert!(restarted.get_table_schema_publication(deleted).is_none());
+    }
+    assert_parity(&restarted);
 }

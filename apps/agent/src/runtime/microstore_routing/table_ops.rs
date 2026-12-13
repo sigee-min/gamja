@@ -330,18 +330,28 @@ impl MicroStoreTableRouter {
         })?;
 
         let ttl_interval = self.config.ttl_reap_interval;
-        if !ttl_interval.is_zero() {
+        {
+            // Decision delivery and partition release must run with TTL disabled.
+            let interval = if ttl_interval.is_zero() {
+                Duration::from_secs(1)
+            } else {
+                ttl_interval
+            };
             let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
                 let mut cursor = Default::default();
                 let mut ddl_cursor = (0, None);
-                run_sharded_loop(signal, ttl_interval, lease, || {
+                run_sharded_loop(signal, interval, lease, || {
                     let recovered = router.recover_decisions(&mut cursor);
                     // Visit one shard page per tick even if ordinary decision
                     // delivery stalls. A promotion starts with the same durable index.
                     let projected = router.recover_table_publications(&mut ddl_cursor);
-                    let swept = router.step_all_shards(|rt| rt.ttl_reap_step())?;
+                    let swept = if ttl_interval.is_zero() {
+                        0usize
+                    } else {
+                        router.step_all_shards(|rt| rt.ttl_reap_step())?
+                    };
                     Ok(swept.saturating_add(recovered?).saturating_add(projected?))
                 })
             })?;
@@ -440,10 +450,15 @@ impl MicroStoreTableRouter {
         let mut failure = None;
         for raw in page.images {
             let result = (|| {
+                if !self.owns_local_ddl() {
+                    count += self.recover_partition(&raw)?;
+                    return Ok(());
+                }
                 let image = decode_direct(&raw)?;
-                if let Ok(outcome) = service.resolve(&image.reference) {
+                if let Ok(outcome) = service.projection(&image.reference) {
+                    let owner = self.embedded_publication(image.plan.schema.id)?;
                     DirectTables {
-                        store,
+                        store: &owner,
                         plan: &image.plan,
                     }
                     .finalize(&image.reference, outcome)?;

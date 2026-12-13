@@ -69,7 +69,12 @@ pub(super) fn validate_catalog_write(
     }
     let now = engine.store.snapshot()?;
     let id = id_key(ctx.table_id)?;
-    let settling = tx.staged_table_ops().any(|(k, put)| k == id && !put);
+    // A partition may project under the fence, retaining its exact id
+    // reservation until the directory is atomically activated in Raft.
+    let settling = tx
+        .staged_table_ops()
+        .any(|(k, put)| k == id && (!put || before.may_contain_key(&id)))
+        && before.get(&id)?.is_some();
     let names = keys::global_meta_key(b"table_names/")?;
     let ddl = keys::global_meta_key(b"ddl/")?;
     let reserved_names = keys::global_meta_key(b"ddl/name/")?;
@@ -181,8 +186,16 @@ impl TableEngine {
     }
 }
 
-impl DirectDdlStore for TableEngine {
-    fn stage_ddl(&self, plan: &Plan, decision: DecisionId, image: &[u8]) -> Result<()> {
+impl TableEngine {
+    /// The caller owns allocation across shards. The local watermark can lag
+    /// the global allocator when successive ids map to different shards.
+    fn reserve_ddl(
+        &self,
+        plan: &Plan,
+        decision: DecisionId,
+        image: &[u8],
+        controller: bool,
+    ) -> Result<()> {
         plan.target()?;
         let s = &plan.schema;
         let a = Attempt::new(decision, image);
@@ -205,7 +218,8 @@ impl DirectDdlStore for TableEngine {
                     .unwrap_or(0);
                 if current.is_some()
                     || name.is_some()
-                    || s.id != TableIdCatalog::next_user_id(watermark, 0)?
+                    || (!controller
+                        && s.id.get() < watermark.max(contracts::table::USER_TABLE_ID_BASE))
                 {
                     return Err(Error::conflict("table allocation changed"));
                 }
@@ -226,6 +240,79 @@ impl DirectDdlStore for TableEngine {
             tx.put(&id_key(s.id)?, &a.hash)?;
             tx.put(&name_key(&s.name)?, &a.hash)
         })
+    }
+
+    pub fn stage_partition_ddl(
+        &self,
+        plan: &Plan,
+        decision: DecisionId,
+        image: &[u8],
+    ) -> Result<()> {
+        self.reserve_ddl(plan, decision, image, true)
+    }
+
+    /// Materialize on every primary while keeping cached routes fenced.
+    /// Deletes are terminal locally, since the id can never be reused.
+    pub fn install_partition_ddl(
+        &self,
+        plan: &Plan,
+        decision: DecisionId,
+        image: &[u8],
+    ) -> Result<()> {
+        if plan.change == Change::Delete {
+            return self.settle_ddl(plan, decision, image, Outcome::Commit);
+        }
+        let a = Attempt::new(decision, image);
+        let s = &plan.schema;
+        self.ddl_transaction(s, |tx| {
+            let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+            if snap.get(&done(decision)?)?.as_deref() == Some(a.proof(Outcome::Commit).as_slice()) {
+                return Ok(());
+            }
+            a.verify(snap, s)?;
+            let current = snap.get_with(&keys::meta_key(s.id, b"schema")?, decode_table_schema)?;
+            if current != plan.target()? {
+                self.project_ddl(tx, plan)?;
+            }
+            tx.put(&id_key(s.id)?, &a.hash)
+        })
+    }
+
+    pub fn release_partition_ddl(
+        &self,
+        plan: &Plan,
+        decision: DecisionId,
+        image: &[u8],
+        outcome: Outcome,
+    ) -> Result<()> {
+        if outcome == Outcome::Abort || plan.change == Change::Delete {
+            return self.settle_ddl(plan, decision, image, outcome);
+        }
+        let a = Attempt::new(decision, image);
+        let s = &plan.schema;
+        self.ddl_transaction(s, |tx| {
+            let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+            if snap.get(&done(decision)?)?.as_deref() == Some(a.proof(outcome).as_slice()) {
+                return Ok(());
+            }
+            a.verify(snap, s)?;
+            if snap.get_with(&keys::meta_key(s.id, b"schema")?, decode_table_schema)?
+                != plan.target()?
+            {
+                return Err(Error::conflict("partition not installed"));
+            }
+            a.release(tx, s, outcome)
+        })?;
+        if plan.change == Change::Create {
+            self.initialize_created_indexes(s);
+        }
+        Ok(())
+    }
+}
+
+impl DirectDdlStore for TableEngine {
+    fn stage_ddl(&self, plan: &Plan, decision: DecisionId, image: &[u8]) -> Result<()> {
+        self.reserve_ddl(plan, decision, image, false)
     }
 
     fn settle_ddl(

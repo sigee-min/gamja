@@ -63,7 +63,7 @@ impl MicroStoreTableRouter {
         let mut tables = BTreeMap::new();
         for shard in self.every_shard_healthy()? {
             let eng = self.resolve_shard_engine(&shard)?;
-            for schema in eng.list_tables()? {
+            for schema in eng.engine().list_all_tables_including_hidden()? {
                 if !schema.is_platform_managed() {
                     continue;
                 }
@@ -110,7 +110,12 @@ impl LocalTableIds for MicroStoreTableRouter {
         for shard in self.every_shard_healthy()? {
             let eng = self.resolve_shard_engine(&shard)?;
             watermark = watermark.max(eng.table_id_watermark()?);
-            let held = eng.list_tables()?.iter().map(|s| s.id.get()).max();
+            let held = eng
+                .engine()
+                .list_all_tables_including_hidden()?
+                .iter()
+                .map(|s| s.id.get())
+                .max();
             max_assigned = max_assigned.max(held.unwrap_or(0));
         }
         Ok((watermark, max_assigned))

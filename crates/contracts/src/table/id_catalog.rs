@@ -138,6 +138,11 @@ impl TableIdCatalog {
         Self::next_id(watermark.max(USER_TABLE_ID_BASE), max_assigned)
     }
 
+    /// Recheck the allocator floor inside a replicated catalog transaction.
+    pub fn is_next_user_id(watermark: u64, id: TableId) -> Result<bool> {
+        Ok(Self::next_user_id(watermark, 0)? == id)
+    }
+
     /// Watermark after `id` is committed, so no later [`Self::next_id`] can return it again.
     pub fn advance_watermark(watermark: u64, id: TableId) -> u64 {
         watermark.max(id.get().saturating_add(1))

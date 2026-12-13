@@ -19,6 +19,18 @@ pub struct PlatformDirectoryReply {
     pub groups: Vec<contracts::controller::ReplicaGroupRecord>,
 }
 
+pub const TABLE_PUBLICATION_PATH: &str = "/v1/ctrl/tables/publication";
+
+impl ControllerClient {
+    /// The owner types live in stack, above the transport layer.
+    pub fn table_publication<R: serde::de::DeserializeOwned>(
+        &self,
+        request: &impl Serialize,
+    ) -> Result<R> {
+        self.post_json(TABLE_PUBLICATION_PATH, request, None)
+    }
+}
+
 const MAX_LIST_TABLES_LIMIT: usize = 256;
 
 const fn default_initial_partitions() -> usize {

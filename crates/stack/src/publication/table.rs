@@ -128,3 +128,57 @@ impl PublicationParticipant for DirectTables<'_> {
         self.store.released_ddl(id)
     }
 }
+
+pub type Placement = contracts::table::PartitionDirectorySnapshot;
+pub type ClusterImage = PreparedTable<Placement>;
+
+/// Fixed, internal mTLS messages. The agent never selects a decision or
+/// submits a Raft command. Only the controller assigns the initial placement.
+#[derive(Serialize, Deserialize)]
+pub enum CatalogRequest {
+    Create {
+        spec: Box<contracts::table::TableSpec>,
+        partitions: usize,
+    },
+    Existing {
+        id: contracts::table::TableId,
+        revision: u64,
+        change: Change,
+    },
+    Prepare(Box<ClusterImage>),
+    Resolve(Box<Preparation>),
+    Closed(Box<Preparation>),
+    Released(DecisionId),
+    Pending(Option<Vec<u8>>, usize),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum CatalogReply {
+    Planned(Box<(Plan, Placement)>),
+    Ack,
+    Closed(Option<Outcome>),
+    Released(bool),
+    Pending(super::PendingPage),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum PartitionRequest {
+    Verify(Box<Preparation>),
+    Stage(Box<ClusterImage>),
+    Install(Box<ClusterImage>),
+    Release(Box<ClusterImage>, Outcome),
+}
+#[derive(Serialize, Deserialize)]
+pub enum PartitionReply {
+    Evidence(Option<Outcome>),
+    Ack,
+}
+
+pub fn encode_cluster(image: &ClusterImage) -> Result<Vec<u8>> {
+    image.validate()?;
+    image.placement.validate()?;
+    if image.placement.table_id != image.plan.schema.id {
+        return Err(Error::conflict("wrong table directory"));
+    }
+    serde_json::to_vec(image).map_err(|_| Error::conflict("invalid partition preparation"))
+}

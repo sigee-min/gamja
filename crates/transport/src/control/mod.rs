@@ -28,8 +28,8 @@ pub use tables::{
     DescribeTableReply, DescribeTableRequest, DropGenerationTableReply, DropGenerationTableRequest,
     ListTablesReply, ListTablesRequest, ListTablesScope, PlatformDirectoryReply,
     SWAP_TABLE_GENERATION_PATH, SplitPartitionReply, SplitPartitionRequest,
-    SwapTableGenerationReply, SwapTableGenerationRequest, TableDirectoryRequest,
-    UpdateTableSchemaRequest,
+    SwapTableGenerationReply, SwapTableGenerationRequest, TABLE_PUBLICATION_PATH,
+    TableDirectoryRequest, UpdateTableSchemaRequest,
 };
 pub use types::{
     ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply,
