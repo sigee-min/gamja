@@ -27,7 +27,7 @@ use model::{Error, Result};
 impl TableEngine {
     /// Returns the number of rows, release intents or completed barriers
     /// committed. A lost reply is resolved by the next read fence and a
-    /// fresh snapshot, never by advancing an in-memory cursor.
+    /// fresh snapshot. Only partition scheduling is volatile.
     pub fn drain_kv_retirement_once(&self, id: TableId, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
@@ -38,11 +38,23 @@ impl TableEngine {
         let prefix = keys::kv_retirement_prefix(id)?;
         self.bridge.read_fence(id, None)?;
         let mut limit = limit.min(volume::tree::MAX_SCAN);
-        let work = self.store.snapshot()?.scan_prefix(&prefix, None, limit)?;
+        let resume = self.kv_retirement_resume.lock().clone();
+        let after = resume.as_deref().filter(|key| key.starts_with(&prefix));
+        let snapshot = self.store.snapshot()?;
+        let mut work = snapshot.scan_prefix(&prefix, after, limit)?;
+        if work.entries.is_empty() && after.is_some() {
+            work = snapshot.scan_prefix_until(&prefix, None, after, limit)?;
+        }
+        drop(snapshot);
         let Some((first, value)) = work.entries.first() else {
             return Ok(0);
         };
         let (pk, suffix) = keys::decode_order_key(&first[prefix.len()..])?;
+        // Skip every suffix of this partition, including newly queued work.
+        // The prefix end is a synthetic boundary, never a suffixed work key.
+        // Rotate even on failure. A retry always starts at the partition head.
+        let partition = keys::kv_work_key(id, &pk, &[])?;
+        *self.kv_retirement_resume.lock() = keys::prefix_end(&partition);
         let ctx = WriteContext {
             table_id: id,
             kind: WriteOpKind::BatchWrite,
@@ -54,6 +66,9 @@ impl TableEngine {
         if suffix.starts_with(RELEASE_INTENT_PREFIX) {
             let mut items = Vec::new();
             for (key, raw) in &work.entries {
+                if !key.starts_with(&partition) {
+                    break;
+                }
                 let (_, intent) = keys::decode_order_key(&key[prefix.len()..])?;
                 if !intent.starts_with(RELEASE_INTENT_PREFIX) {
                     break;
@@ -86,7 +101,6 @@ impl TableEngine {
                     enforce_split_range_tx(tx, id, &pk)?;
                     // A competing cleaner could have staged new releases
                     // since discovery. Never pass a pending intent.
-                    let partition = keys::kv_work_key(id, &pk, &[])?;
                     let head = tx
                         .snapshot_ref()
                         .ok_or(Error::NotFound)?
@@ -175,7 +189,7 @@ impl TableEngine {
                 if &key.pk != pk || generation(&key)? > through {
                     return Err(Error::corruption("invalid retirement range"));
                 }
-                enforce_no_active_2pc_lock(tx, raw, None, now)?;
+                enforce_no_active_2pc_lock(tx, raw, None)?;
                 let old = load_row_preimage_tx(tx, raw, schema.max_item_bytes())?;
                 apply_item_transition(
                     tx,

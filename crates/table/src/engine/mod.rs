@@ -87,6 +87,8 @@ pub struct TableEngine {
     pub(crate) tx_lock_ttl_ms: u64,
     pub(crate) cdc_retention_ms: u64,
     pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64, u64)>>,
+    // One platform KVStore data table per engine. Shared across worker clones.
+    pub(crate) kv_retirement_resume: Arc<Mutex<Option<Vec<u8>>>>,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
     history_backfill_error: Arc<Mutex<Option<Arc<model::Error>>>>,
@@ -182,6 +184,7 @@ impl TableEngine {
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
             cdc_retention_ms: cdc_gate::CDC_STREAM_RETENTION_MS,
             cdc_reclaim_cursors: Arc::new(model::cache::ShardedCache::new(4096)),
+            kv_retirement_resume: Arc::default(),
             write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
             history_backfill_error: Arc::default(),
