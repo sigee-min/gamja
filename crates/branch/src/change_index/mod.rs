@@ -21,13 +21,14 @@ pub use backfill::{
 };
 pub use maintenance::{
     HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
-    min_active_pin_generation,
+    min_active_pin_generation, min_active_pin_generation_at, min_retained_history_generation,
+    retained_history_floor,
 };
 pub use prune::{
     DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,
     plan_prune_history_batch_from, prune_history_through, prune_history_through_with,
-    prune_unpinned_history, prune_unpinned_history_with, prune_unretained_history,
-    prune_unretained_history_with,
+    prune_history_with, prune_unpinned_history, prune_unpinned_history_with,
+    prune_unretained_history, prune_unretained_history_with,
 };
 
 /// Canonical retryable error detail for [`BranchHistoryIndexPending`].

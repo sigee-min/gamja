@@ -212,9 +212,10 @@ fn gjbr01_mutates_legacy_frames_and_refuses_new_branches() -> Result<()> {
         .blob()
         .prepare(ds, OperationId(2), &mut Cursor::new(vec![0x22; 64]))?;
     let view = BranchOverlayView::open(Arc::clone(&store), &b_ov, None, source.clone())?;
-    view.put_receipt(b"k/1", &r1, b"v1")?;
+    let key = contracts::branch_cow::branch_obj_key(ds, "k/1")?;
+    view.put_receipt(&key, &r1, b"v1")?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_ov)?, &b_ov);
-    view.put_receipt(b"k/1", &r2, b"v2")?;
+    view.put_receipt(&key, &r2, b"v2")?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_ov)?, &b_ov);
 
     // 3. The fenced path shares the admission rule, and can still delete legacy members.
@@ -391,9 +392,10 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
         .blob()
         .prepare(ds, OperationId(12), &mut Cursor::new(vec![0x44; 64]))?;
     let view = BranchOverlayView::open(Arc::clone(&store), &b_ov, None, source.clone())?;
-    view.put_receipt(b"k/ov", &r1, b"v1")?;
+    let key = contracts::branch_cow::branch_obj_key(ds, "k/ov")?;
+    view.put_receipt(&key, &r1, b"v1")?;
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_ov)?, &b_ov, Some(&alice));
-    view.put_receipt(b"k/ov", &r2, b"v2")?;
+    view.put_receipt(&key, &r2, b"v2")?;
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_ov)?, &b_ov, Some(&alice));
 
     // 2. Create / delete writes GJBR02 with owner.

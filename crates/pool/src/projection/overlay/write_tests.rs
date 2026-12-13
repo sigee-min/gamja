@@ -693,7 +693,11 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
             for (i, receipt) in keys::inode_receipts(&node).enumerate() {
                 let receipt = receipt?;
                 let key = keys::proj_overlay_receipt_key(&pid, inc, inode, receipt.operation_id.0);
-                view.put_receipt(&key, &receipt, &vec![0xA5; 18 * 1024 + i * 1024])?;
+                let payload = crate::branch::keys::encode_receipt_payload(
+                    &receipt,
+                    &vec![0xA5; 18 * 1024 + i * 1024],
+                )?;
+                view.put(&key, &payload)?;
             }
             BranchStore::new(
                 pool.raw_store(),

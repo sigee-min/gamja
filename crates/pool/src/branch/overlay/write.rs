@@ -31,7 +31,7 @@ impl BranchOverlayView {
         self.write_batch(&[(key, Some(value))])
     }
 
-    /// Publish a raw receipt for GC fixtures that do not use the object record format.
+    /// Publish a receipt with object metadata for test fixtures.
     #[cfg(test)]
     pub(crate) fn put_receipt(
         &self,
@@ -39,7 +39,8 @@ impl BranchOverlayView {
         receipt: &PreparedReceipt,
         app_meta: &[u8],
     ) -> Result<()> {
-        self.put_receipt_with(key, receipt, app_meta, |_| Ok(()))
+        let suffix = contracts::branch_cow::encode_receipt_entry_meta(None, app_meta)?;
+        self.put_receipt_with(key, receipt, &suffix, |_| Ok(()))
     }
 
     /// Commit a receipt-tracked value, returning the caller's interpretation of the previous
@@ -52,6 +53,11 @@ impl BranchOverlayView {
         app_meta: &[u8],
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T>,
     ) -> Result<T> {
+        if pool_keys::receipt_domain(key)? != pool_keys::ReceiptDomain::Object(receipt.dataset_id) {
+            return Err(Error::InvalidArgument(
+                "receipt requires a matching branch object key".into(),
+            ));
+        }
         let payload = pool_keys::encode_receipt_payload(receipt, app_meta)?;
         self.begin_mutation()
             .write_batch_inner(

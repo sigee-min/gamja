@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Online/offline GC root marking and generation pin inspection for active COW branches.
 
-use super::keys as pool_keys;
 use crate::{
     projection::keys as projection_keys,
     roots::{PinBounds, RootReason, RootReference, visit_pinned_stage_receipts},
@@ -74,7 +73,9 @@ pub(crate) fn visit_branch_owned_receipts(
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
     visit_overlay_receipts(source, keys::OVERLAY, None, emit)?;
-    if let Some(base) = branch::min_active_pin_generation(source)? {
+    if let Some(base) =
+        branch::change_index::min_retained_history_generation(source, model::time::now_ms())?
+    {
         visit_overlay_receipts(source, keys::HIST, Some(base), emit)?;
     }
     if pinned {
@@ -121,29 +122,35 @@ fn visit_overlay_receipts(
             keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
             _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
         };
-        let projection_record = projection_keys::classify_projection_record_key(user_key)?;
-        if projection_record == Some(projection_keys::ProjectionRecordKey::Inode) {
-            // The atomic namespace mutation changes reachability immediately. A pending
-            // retirement intent may leave receipt index rows behind, but those rows are never
-            // independent roots. Historical inode pre-images retain every pinned child's data.
-            let inode = projection_keys::decode_inode(payload)?;
-            let mut seen = HashSet::new();
-            for receipt in projection_keys::inode_receipts(&inode) {
-                let receipt = receipt?;
-                if seen.insert((receipt.dataset_id, receipt.operation_id)) {
+        match super::keys::receipt_domain(user_key)? {
+            super::keys::ReceiptDomain::Inode => {
+                // The atomic namespace mutation changes reachability immediately. A pending
+                // retirement intent may leave receipt index rows behind, but those rows are never
+                // independent roots. Historical inode pre-images retain every pinned child's data.
+                let inode = projection_keys::decode_inode(payload)?;
+                let mut seen = HashSet::new();
+                for receipt in projection_keys::inode_receipts(&inode) {
+                    let receipt = receipt?;
+                    if seen.insert((receipt.dataset_id, receipt.operation_id)) {
+                        emit(RootReference {
+                            receipt,
+                            reason: RootReason::Live,
+                        })?;
+                    }
+                }
+            }
+            super::keys::ReceiptDomain::Object(dataset) => {
+                if let Some(receipt) = objects::decode_branch_receipt(payload)? {
+                    if receipt.dataset_id != dataset {
+                        return Err(Error::corruption("branch receipt dataset mismatch"));
+                    }
                     emit(RootReference {
                         receipt,
                         reason: RootReason::Live,
                     })?;
                 }
             }
-        } else if projection_record != Some(projection_keys::ProjectionRecordKey::OverlayReceipt)
-            && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
-        {
-            emit(RootReference {
-                receipt,
-                reason: RootReason::Live,
-            })?;
+            super::keys::ReceiptDomain::Other => {}
         }
         Ok(())
     })

@@ -59,6 +59,8 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
         );
     }
     drop(before_prune);
+    assert_eq!(branches.prune_history_through(None)?, 0);
+    branches.release_snapshot_anchor("sk-object-index", 1)?;
 
     assert_eq!(
         branches.prune_history_through(Some(changes[0].generation))?,
@@ -85,7 +87,7 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
 }
 
 #[derive(Default)]
-struct InterruptAfterCutRelease(AtomicUsize);
+pub(super) struct InterruptAfterCutRelease(AtomicUsize);
 
 impl KvDurabilityPort for InterruptAfterCutRelease {
     fn before_write(&self, _scope_id: u64) -> model::Result<()> {
@@ -407,5 +409,101 @@ fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()>
             .collect::<Vec<_>>(),
         [HistoryChangeKind::Put, HistoryChangeKind::Delete]
     );
+    Ok(())
+}
+
+#[test]
+fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
+    use contracts::branch::{BranchScope, CreateBranchReq, DeleteBranchReq};
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("guide.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
+    let branches = BranchStore::with_clock(pool.raw_store(), Arc::new(|| 1_000), format.clone());
+    let ds = DatasetId(77);
+    let key = "runbook.txt";
+    pool.user_objects()
+        .put_object_bytes(ds, key, b"runbook", ObjectCondition::Any, &[])?;
+    let request = CreateBranchReq {
+        branch_id: BranchId::parse("runbook-snapshot")?,
+        parent_branch: Some(BranchId::main()),
+        scope: BranchScope::Bucket("docs".into()),
+        as_of: None,
+        owner: None,
+    };
+    let fork = branches.create_branch_for_dataset(&request, ds)?;
+    let at = AsOfPoint::TimestampMs(fork.base_timestamp_ms);
+    let main = BranchId::main();
+    assert_eq!(
+        branches.open_view(&main, Some(at))?.as_of_generation(),
+        fork.base_generation
+    );
+
+    pool.user_objects()
+        .put_object_bytes(ds, key, b"updated", ObjectCondition::Any, &[])?;
+    drop((branches, pool));
+    let pool = Pool::open(&[image], Limits::default())?;
+    let branches = BranchStore::new(pool.raw_store(), format);
+    let view = branches.open_view(&main, Some(at))?;
+    let raw = view
+        .get(&branch_obj_key(ds, key)?)?
+        .ok_or(model::Error::NotFound)?;
+    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(model::Error::NotFound)?;
+    let mut body = Vec::new();
+    pool.blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut body)?;
+    assert_eq!(body, b"runbook");
+    drop(view);
+    // At T3 the view must select the native mutation itself. An absent
+    // preimage then delegates to the current object, as in visible_object.
+    let after = AsOfPoint::TimestampMs(model::time::now_ms().saturating_add(1));
+    let user_key = branch_obj_key(ds, key)?;
+    let changes = branches.changed_since(Some(&user_key), fork.base_generation, None, 2)?;
+    assert_eq!(changes.keys.len(), 1);
+    let view = branches.open_view(&main, Some(after))?;
+    assert_eq!(view.as_of_generation(), changes.keys[0].generation);
+    assert!(view.get(&user_key)?.is_none());
+    let objects = pool.user_objects();
+    let info = objects.head_object(ds, key)?;
+    body.clear();
+    objects.get_range(&info, 0, info.size, &mut body)?;
+    assert_eq!(body, b"updated");
+    drop(view);
+
+    // A second fork shares the write lookup. Removing it must preserve
+    // the first fork's view of the overwrite.
+    let second = branches.create_branch_for_dataset(
+        &CreateBranchReq {
+            branch_id: BranchId::parse("second-snapshot")?,
+            ..request
+        },
+        ds,
+    )?;
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: second.branch_id,
+    })?;
+    assert_eq!(branches.resolve_as_of(after)?, changes.keys[0].generation);
+
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: fork.branch_id,
+    })?;
+    for point in [at, after] {
+        assert!(matches!(
+            branches.resolve_as_of(point),
+            Err(model::Error::NotFound)
+        ));
+    }
+    assert_eq!(branches.prune_unpinned_history()?, 1);
+    let snap = pool.raw_store().snapshot()?;
+    for prefix in [
+        branch::keys::TS,
+        branch::keys::FORK_TS,
+        branch::keys::FORK_WRITE_TS,
+        HIST,
+        HIST_GEN,
+    ] {
+        assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+    }
     Ok(())
 }

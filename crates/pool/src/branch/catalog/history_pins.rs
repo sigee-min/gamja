@@ -27,6 +27,18 @@ fn batch_full(keys: &[Vec<u8>]) -> ControlFlow<()> {
     }
 }
 
+// A scoped pin can be retired without deleting its branch descriptor.
+fn fork_key_for_pin(snap: &Snapshot, pin: pins::HistoryPin<'_>) -> Result<Option<Vec<u8>>> {
+    if pin.kind != HistoryPinKind::Branch {
+        return Ok(None);
+    }
+    let id = BranchId::parse(pin.id)?;
+    Ok(snap
+        .get_with(&keys::branch_meta_key(&id), decode_ref)?
+        .filter(|branch| branch.base_generation == pin.generation)
+        .map(|branch| keys::fork_timestamp_key(&branch)))
+}
+
 impl BranchStore {
     /// Atomically add a dataset pin if retirement has no shard-local fence.
     pub fn pin_history(
@@ -37,7 +49,7 @@ impl BranchStore {
         id: &BranchId,
     ) -> Result<()> {
         let _catalog = lock_catalog();
-        let key = pins::key(generation, dataset, kind, id.as_str());
+        let key = pins::key(generation, dataset, kind, id);
         let value = kind.value();
         self.commit_history_pins(&[dataset], &[KvOp::Put(&key, &value)])
     }
@@ -50,8 +62,22 @@ impl BranchStore {
         id: &BranchId,
     ) -> Result<()> {
         let _catalog = lock_catalog();
-        let key = pins::key(generation, dataset, kind, id.as_str());
-        commit_branch_ops(&self.store, self.bridge(), &[OwnedKvOp::Delete(key)], false)
+        let key = pins::key(generation, dataset, kind, id);
+        let mut ops = Vec::new();
+        if kind == HistoryPinKind::Branch {
+            let snap = self.store.snapshot()?;
+            if let Some(value) = snap.get(&key)?
+                && let Some(fork) = fork_key_for_pin(&snap, pins::decode(&key, &value)?)?
+            {
+                ops.push(OwnedKvOp::Delete(fork));
+            }
+        }
+        ops.push(OwnedKvOp::Delete(key));
+        commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+        if kind == HistoryPinKind::Branch {
+            self.cleanup_fork_writes()?;
+        }
+        Ok(())
     }
 
     pub(super) fn commit_history_pins(
@@ -112,7 +138,9 @@ impl BranchStore {
         let key = pins::retire_fence_key(dataset, kind);
         let mut deletes = Vec::new();
         crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
-            if pins::decode(key, value)?.dataset == dataset {
+            let pin = pins::decode(key, value)?;
+            if pin.dataset == dataset {
+                deletes.extend(fork_key_for_pin(&snap, pin)?);
                 deletes.push(key.to_vec());
             }
             Ok(())
@@ -121,10 +149,11 @@ impl BranchStore {
             crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
                 let branch = decode_ref(value)?;
                 if &branch.scope == scope {
-                    deletes.push(keys::branch_pin_key(
-                        branch.base_generation,
-                        &branch.branch_id,
-                    ));
+                    let pin = keys::branch_pin_key(branch.base_generation, &branch.branch_id);
+                    if snap.get(&pin)?.is_some() {
+                        deletes.push(keys::fork_timestamp_key(&branch));
+                        deletes.push(pin);
+                    }
                 }
                 Ok(())
             })?;
@@ -132,7 +161,7 @@ impl BranchStore {
         drop(snap);
         self.delete_fenced_keys(&key, &deletes)?;
         self.pin_cache.note_pin_deleted();
-        Ok(())
+        self.cleanup_fork_writes()
     }
 
     /// Remove private object roots before the operation and blob purges. Keep COW pairs together.
@@ -201,34 +230,22 @@ impl BranchStore {
     /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
     /// history untouched for their respective owners.
     pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
-        let _catalog_guard = lock_catalog();
-        let snap = self.store.snapshot()?;
-        let frontier = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
-        let ceiling = max_gen_inclusive.map_or(frontier, |requested| requested.min(frontier));
-        self.release_timestamps_through(&snap, ceiling)?;
-
-        // Only reclaim history visible when the timestamp releases were planned. Native writes
-        // can publish new cuts and pre-images while the catalog lock is held.
-        let batch_limit = DEFAULT_PRUNE_BATCH.min(self.store.limits().max_write_operations / 2);
-        let history_lock = branch::history_maintenance_lock(&self.store);
-        let mut cursor = None;
-        let mut total = 0usize;
-        loop {
-            let _history_guard = history_lock.lock();
-            let plan = branch::plan_prune_history_batch_from(
-                &snap,
-                PruneOwner::Pool,
-                Some(ceiling),
-                cursor.as_deref(),
-                batch_limit,
-            )?;
-            self.commit_delete_keys(&plan.delete_keys)?;
-            total = total.saturating_add(plan.pruned_entries);
-            if !plan.has_more {
-                return Ok(total);
-            }
-            cursor = plan.next_cursor;
-        }
+        branch::change_index::prune_history_with(
+            &self.store,
+            PruneOwner::Pool,
+            DEFAULT_PRUNE_BATCH,
+            |snap| {
+                let frontier = snap.generation().max(read_main_last_write_gen_snap(snap)?);
+                let requested = max_gen_inclusive.unwrap_or(frontier).min(frontier);
+                // A cut at g needs the first preimage strictly after g. Clamp
+                // release and reclamation before the first durable mutation.
+                let pin = branch::change_index::min_active_pin_generation_at(snap, self.now_ms())?;
+                let ceiling = pin.map_or(requested, |base| requested.min(base));
+                self.release_timestamps_through(snap, ceiling)?;
+                Ok(Some(ceiling))
+            },
+            |keys| self.commit_delete_keys(keys),
+        )
     }
 
     /// Atomically expire lapsed `\x82branch_ts_pin/` rows and prune Pool-owned `\x82branch_hist/`
@@ -241,13 +258,12 @@ impl BranchStore {
     /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
     /// history untouched for their respective owners.
     pub fn prune_unpinned_history(&self) -> Result<usize> {
-        let _catalog_guard = lock_catalog();
-        self.expire_history_pins()?;
-        branch::prune_unretained_history_with(
+        branch::change_index::prune_history_with(
             &self.store,
             PruneOwner::Pool,
             DEFAULT_PRUNE_BATCH,
-            |keys_to_del| self.commit_delete_keys(keys_to_del),
+            |snap| self.expire_history_pins(snap),
+            |keys| self.commit_delete_keys(keys),
         )
     }
 
@@ -262,24 +278,20 @@ impl BranchStore {
         commit_branch_ops(&self.store, self.bridge(), &owned, false)
     }
 
-    fn expire_history_pins(&self) -> Result<()> {
-        let snap = self.store.snapshot()?;
-        let now = self.now_ms();
+    fn expire_history_pins(&self, snap: &Snapshot) -> Result<Option<u64>> {
         let mut ops = Vec::new();
-        crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
-            if !pins::decode(key, value)?.kind.active(now) {
-                ops.push(OwnedKvOp::Delete(key.to_vec()));
-                if ops.len() == RETIRE_HISTORY_BATCH {
-                    commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
-                    ops.clear();
-                }
+        let floor = branch::change_index::retained_history_floor(snap, self.now_ms(), |key| {
+            ops.push(OwnedKvOp::Delete(key.to_vec()));
+            if ops.len() == RETIRE_HISTORY_BATCH {
+                commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+                ops.clear();
             }
             Ok(())
         })?;
         if !ops.is_empty() {
             commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
         }
-        Ok(())
+        Ok(floor)
     }
 
     fn release_timestamps_through(&self, snap: &Snapshot, ceiling: u64) -> Result<()> {
@@ -337,10 +349,7 @@ pub(super) fn history_pin_op(
     kind: HistoryPinKind,
     id: &BranchId,
 ) -> OwnedKvOp {
-    OwnedKvOp::Put(
-        pins::key(generation, dataset, kind, id.as_str()),
-        kind.value(),
-    )
+    OwnedKvOp::Put(pins::key(generation, dataset, kind, id), kind.value())
 }
 
 pub(in crate::branch) fn matching_history_pin_keys(

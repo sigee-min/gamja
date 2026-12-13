@@ -228,7 +228,16 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
+        // The branch pin owns this cut. Publishing it in the shared timestamp
+        // index would retain main history even after the branch is deleted.
         let mut ops = Vec::with_capacity(5);
+        // Only a fresh cut of main describes main at the creation time.
+        if parent_base_gen.is_none() && resolved_as_of_gen.is_none() {
+            ops.push(OwnedKvOp::Put(
+                keys::fork_timestamp_key(&branch_ref),
+                Vec::new(),
+            ));
+        }
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
         ops.push(scoped_branch_pin(
             base_generation,
@@ -239,10 +248,6 @@ impl BranchStore {
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
-        ));
-        ops.push(OwnedKvOp::Put(
-            keys::branch_ts_key(now_ms, base_generation).to_vec(),
-            base_generation.to_be_bytes().to_vec(),
         ));
         if stamp_marker {
             ops.push(OwnedKvOp::Put(
@@ -312,7 +317,10 @@ impl BranchStore {
             fenced.status = BranchStatus::Deleted;
             let meta_key = keys::branch_meta_key(&req.branch_id);
             let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
-            let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
+            let fence_ops = [
+                OwnedKvOp::Put(meta_key, encoded),
+                OwnedKvOp::Delete(keys::fork_timestamp_key(&branch_ref)),
+            ];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
 
@@ -371,6 +379,8 @@ impl BranchStore {
             return Err(Error::Unauthorized);
         }
         drop(snap_check);
+
+        self.cleanup_fork_writes()?;
 
         // Remove all overlay and overlay-history keys in bounded batches while GC pins remain
         // intact until empty.
@@ -489,6 +499,19 @@ impl BranchStore {
         );
         let entry_bytes = tkv1_put_batch_bytes(2, 2 * MAX_KEY_BYTES + 1);
         requested.min((budget.saturating_sub(progress_bytes) / entry_bytes).max(1))
+    }
+
+    // Called under the catalog lock after removing the lookup. Native writers
+    // recheck that same prefix inside their serialized transaction.
+    pub(super) fn cleanup_fork_writes(&self) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        if snap.may_contain_prefix(keys::FORK_WRITE_TS)
+            && snap.scan_prefix(keys::FORK_TS, None, 1)?.entries.is_empty()
+        {
+            drop(snap);
+            self.delete_prefix_batches(keys::FORK_WRITE_TS)?;
+        }
+        Ok(())
     }
 
     fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {

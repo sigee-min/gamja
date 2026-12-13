@@ -3,11 +3,11 @@
 
 use bytes::Bytes;
 pub use contracts::branch_cow::{
-    HIST_GEN, HistoryChangeKind, branch_hist_gen_key, branch_hist_key, branch_hist_pair_keys,
-    branch_hist_prefix, decode_history_change_kind,
+    FORK_TS, FORK_WRITE_TS, HIST_GEN, HistoryChangeKind, branch_hist_gen_key, branch_hist_key,
+    branch_hist_pair_keys, branch_hist_prefix, decode_history_change_kind,
 };
 use contracts::{
-    branch::BranchId,
+    branch::{BranchId, BranchRef},
     branch_cow::{
         BRANCH_ANCHOR_PREFIX, BRANCH_HIST_PREFIX, BRANCH_MAIN_LAST_GEN, BRANCH_META_PREFIX,
         BRANCH_OHIST_PREFIX, BRANCH_OVERLAY_PREFIX, BRANCH_PIN_PREFIX, BRANCH_STATE_PREFIX,
@@ -113,6 +113,8 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
     key.starts_with(META)
         || key.starts_with(PIN)
         || key.starts_with(TS)
+        || key.starts_with(FORK_TS)
+        || key.starts_with(FORK_WRITE_TS)
         || key.starts_with(contracts::branch_cow::pins::PREFIX)
         || key.starts_with(contracts::branch_cow::pins::RETIRE_FENCE_PREFIX)
         || key.starts_with(OVERLAY)
@@ -264,13 +266,51 @@ pub fn branch_ts_upper_bound(timestamp_ms: u64) -> [u8; 28] {
 
 /// Decode `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
 pub fn decode_branch_ts_key(key: &[u8]) -> Result<(u64, u64)> {
+    decode_cut(key, TS)
+}
+
+pub(crate) fn decode_fork_write_timestamp_key(key: &[u8]) -> Result<(u64, u64)> {
+    decode_cut(key, FORK_WRITE_TS)
+}
+
+fn decode_cut(key: &[u8], prefix: &[u8]) -> Result<(u64, u64)> {
     let rest = key
-        .strip_prefix(TS)
+        .strip_prefix(prefix)
         .filter(|r| r.len() == 16)
         .ok_or_else(|| Error::Corruption("invalid branch timestamp key".into()))?;
+    decode_timestamp(rest)
+}
+
+fn decode_timestamp(rest: &[u8]) -> Result<(u64, u64)> {
     let ts = model::binary::read_u64_be(&rest[..8])?;
     let gen_num = model::binary::read_u64_be(&rest[8..])?;
     Ok((ts, gen_num))
+}
+
+/// Include the branch id so equal timestamp/generation pairs can be deleted independently.
+pub fn fork_timestamp_key(fork: &BranchRef) -> Vec<u8> {
+    [
+        FORK_TS,
+        &fork.base_timestamp_ms.to_be_bytes(),
+        &fork.base_generation.to_be_bytes(),
+        fork.branch_id.as_bytes(),
+    ]
+    .concat()
+}
+
+pub(crate) fn timestamp_upper_bound(prefix: &[u8], ts: u64) -> Result<Vec<u8>> {
+    prefix_end(&[prefix, &ts.to_be_bytes()].concat())
+        .ok_or_else(|| Error::corruption("invalid timestamp bound"))
+}
+
+pub(crate) fn decode_fork_timestamp_key(key: &[u8]) -> Result<(u64, u64)> {
+    let rest = key
+        .strip_prefix(FORK_TS)
+        .filter(|r| r.len() > 16)
+        .ok_or_else(|| Error::corruption("invalid fork timestamp key"))?;
+    let id = std::str::from_utf8(&rest[16..]).map_err(|_| Error::corruption("non-UTF8 fork id"))?;
+    BranchId::validate_str(id).map_err(|_| Error::corruption("invalid fork id"))?;
+    decode_timestamp(&rest[..16])
 }
 
 /// Prefix for all overlay keys belonging to `branch_id`: `\x82br/<branch_id>\0`.

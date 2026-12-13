@@ -163,24 +163,32 @@ fn clamp_prune_batch_for_store(store: &Store, requested: usize) -> usize {
     requested.clamp(1, max_pairs.min(MAX_SCAN / 2))
 }
 
-fn prune_history_loop(
+/// Resolve the ceiling once under the catalog lock, then commit paired
+/// deletions from that same snapshot. The resolver may durably release cuts
+/// before reclamation. Neither callback may re-enter the catalog lock.
+pub fn prune_history_with(
     store: &Store,
     owner: PruneOwner,
     batch_limit: usize,
-    mut resolve_max_gen: impl FnMut(&Snapshot) -> Result<Option<u64>>,
+    resolve_max_gen: impl FnOnce(&Snapshot) -> Result<Option<u64>>,
     mut commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
+    // Serialize retroactive pin publication with the entire pass.
+    let _catalog = keys::lock_catalog();
     let effective = clamp_prune_batch_for_store(store, batch_limit);
     let hist_lock = history_maintenance_lock(store);
+    // Resolve anchors and enumerate pairs from the same immutable cut. Native
+    // writers can publish newer cuts between commits, even with the Pool
+    // catalog locked. Their pairs must never enter this pass, including when
+    // the initial retention floor was unbounded.
+    let snap = store.snapshot()?;
+    let max_gen = resolve_max_gen(&snap)?;
     let mut total = 0usize;
     let mut cursor: Option<Vec<u8>> = None;
     loop {
         let hist_guard = hist_lock.lock();
-        let snap = store.snapshot()?;
-        let max_gen = resolve_max_gen(&snap)?;
         let plan =
             plan_prune_history_batch_from(&snap, owner, max_gen, cursor.as_deref(), effective)?;
-        drop(snap);
         if plan.pruned_entries > 0 {
             commit(&plan.delete_keys)?;
             total = total.saturating_add(plan.pruned_entries);
@@ -194,8 +202,8 @@ fn prune_history_loop(
     Ok(total)
 }
 
-/// Prune `owner`-owned history entries with `write_gen <= max_gen_inclusive` (or all entries for
-/// `owner` when `None`), deleting each `_hist` and matching `hist_gen/` key in the exact same
+/// Prune through the requested ceiling, capped at the oldest active pin.
+/// With no ceiling or pins, prune all owned entries. Delete each `_hist` and matching `hist_gen/` key in the exact same
 /// atomic batch via `commit`.
 pub fn prune_history_through_with(
     store: &Store,
@@ -204,7 +212,18 @@ pub fn prune_history_through_with(
     batch_limit: usize,
     commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
-    prune_history_loop(store, owner, batch_limit, |_| Ok(max_gen_inclusive), commit)
+    prune_history_with(
+        store,
+        owner,
+        batch_limit,
+        |snap| {
+            Ok(max_gen_inclusive
+                .into_iter()
+                .chain(min_active_pin_generation(snap)?)
+                .min())
+        },
+        commit,
+    )
 }
 
 /// Prune unpinned `owner`-owned history entries (`write_gen <= min_active_pin_generation`, or all
@@ -216,7 +235,7 @@ pub fn prune_unpinned_history_with(
     batch_limit: usize,
     commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
-    prune_history_loop(store, owner, batch_limit, min_active_pin_generation, commit)
+    prune_history_through_with(store, owner, None, batch_limit, commit)
 }
 
 /// Prune `owner`-owned history entries not retained by live pins or recorded timestamps,
@@ -227,11 +246,11 @@ pub fn prune_unretained_history_with(
     batch_limit: usize,
     commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
-    prune_history_loop(
+    prune_history_with(
         store,
         owner,
         batch_limit,
-        min_retained_history_generation,
+        |snap| min_retained_history_generation(snap, model::time::now_ms()),
         commit,
     )
 }
@@ -241,8 +260,7 @@ fn commit_delete_keys_local(store: &Store, keys: &[Vec<u8>]) -> Result<()> {
     store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
 }
 
-/// Prune all `owner`-owned history entries with `write_gen <= max_gen_inclusive` directly on a
-/// local `Store`.
+/// Prune unpinned history through the requested ceiling on a local `Store`.
 pub fn prune_history_through(
     store: &Store,
     owner: PruneOwner,
@@ -270,4 +288,91 @@ pub fn prune_unretained_history(store: &Store, owner: PruneOwner) -> Result<usiz
     prune_unretained_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
         commit_delete_keys_local(store, keys)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::branch::BranchId;
+    use volume::{Limits, device::Group};
+
+    #[test]
+    fn one_floor_scan_for_many_batches_excludes_late_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stable.img");
+        let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
+        let pin = keys::branch_pin_key(64, &BranchId::parse("keep")?);
+        let ts = keys::branch_ts_key(1, 48);
+        store.transaction(|tx| {
+            tx.put(keys::HIST_GEN_MARKER, &keys::HIST_GEN_MARKER_VALUE)?;
+            tx.put(&pin, &[])?;
+            tx.put(&ts, &48u64.to_be_bytes())?;
+            for generation in 1..=64 {
+                let (h, i) = keys::branch_hist_pair_keys(b"k", generation)?;
+                tx.put(&h, &keys::encode_tombstone())?;
+                tx.put(&i, &keys::HistoryChangeKind::Put.encode())?;
+            }
+            Ok(())
+        })?;
+        let mut scans = 0;
+        let mut batches = 0;
+        let total = prune_history_with(
+            &store,
+            PruneOwner::Pool,
+            2,
+            |snap| {
+                scans += 1;
+                min_retained_history_generation(snap, model::time::now_ms())
+            },
+            |deletes| {
+                batches += 1;
+                assert_eq!(deletes.len(), 4);
+                commit_delete_keys_local(&store, deletes)
+            },
+        )?;
+        assert_eq!((scans, batches, total), (1, 24, 48));
+        commit_delete_keys_local(&store, &[pin, ts.to_vec()])?;
+        // Starting with no floor must still exclude pairs published after
+        // planning, even when their index sorts beyond the current cursor.
+        let late = keys::branch_ts_key(2, 64);
+        let (hist, index) = keys::branch_hist_pair_keys(b"k", 65)?;
+        let mut published = false;
+        let removed = prune_unretained_history_with(&store, PruneOwner::Pool, 2, |deletes| {
+            commit_delete_keys_local(&store, deletes)?;
+            if !published {
+                published = true;
+                store.commit_kv_ops(
+                    &[
+                        KvOp::Put(&late, &64u64.to_be_bytes()),
+                        KvOp::Put(&hist, &keys::encode_live_value(b"before")?),
+                        KvOp::Put(&index, &keys::HistoryChangeKind::Put.encode()),
+                    ],
+                    DEFAULT_KV_COMMIT_TIMEOUT,
+                )?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(removed, 16);
+        drop(store);
+        let store = Store::open(&[path], Limits::default())?;
+        let snap = store.snapshot()?;
+        assert!(snap.get(&hist)?.is_some() && snap.get(&index)?.is_some());
+        assert_eq!(
+            crate::read_base_at(&snap, None, 64, b"k")?.as_deref(),
+            Some(b"before".as_slice())
+        );
+        drop(snap);
+        commit_delete_keys_local(&store, &[late.to_vec()])?;
+        assert_eq!(prune_unretained_history(&store, PruneOwner::Pool)?, 1);
+        for prefix in [keys::HIST, keys::HIST_GEN, keys::TS, keys::PIN] {
+            assert!(
+                store
+                    .snapshot()?
+                    .scan_prefix(prefix, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
 }

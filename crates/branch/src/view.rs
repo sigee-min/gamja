@@ -28,52 +28,8 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
     selector.is_none_or(BranchSelector::is_main_latest)
 }
 
-fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
-    let mut latest = snap.generation();
-    if let Some(main_last) = snap.get_with(keys::MAIN_LAST_GEN, |raw| {
-        if raw.len() == 8 {
-            model::binary::read_u64_be(raw)
-        } else {
-            Err(Error::Corruption("invalid main last_write_gen".into()))
-        }
-    })? {
-        latest = latest.max(main_last);
-    }
-    Ok(latest)
-}
-
-/// Resolve an [`AsOfPoint`] against a `volume::Snapshot` into a store generation.
-pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> {
-    as_of.validate()?;
-    let current_gen = effective_latest_gen(snap)?;
-    match as_of {
-        AsOfPoint::Latest => Ok(current_gen),
-        AsOfPoint::Generation(g) => {
-            if g > current_gen {
-                return Err(Error::NotFound);
-            }
-            Ok(g)
-        }
-        AsOfPoint::TimestampMs(ts) => {
-            if !snap.may_contain_prefix(keys::TS) {
-                return Err(Error::NotFound);
-            }
-            let bound = keys::branch_ts_upper_bound(ts);
-            let page = snap.scan_reverse(Some(&bound), 1)?;
-            let Some((key, _)) = page.entries.first() else {
-                return Err(Error::NotFound);
-            };
-            if !key.starts_with(keys::TS) {
-                return Err(Error::NotFound);
-            }
-            let (entry_ts, entry_gen) = keys::decode_branch_ts_key(key)?;
-            if entry_ts > ts {
-                return Err(Error::NotFound);
-            }
-            Ok(entry_gen)
-        }
-    }
-}
+mod as_of;
+pub use as_of::resolve_as_of_snapshot;
 
 /// Fetch branch metadata from a snapshot (`"main"` synthesizes a live trunk descriptor).
 pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result<BranchRef> {
@@ -134,14 +90,26 @@ pub fn read_base_at(
     if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;
         let after = keys::branch_hist_key(key, as_of_gen)?;
-        let page = snap.scan_prefix(&hist_pfx, Some(&after), 1)?;
-        if let Some((hkey, hval)) = page.entries.first()
-            && hkey.starts_with(&hist_pfx)
-        {
-            return match keys::decode_overlay_value(hval)? {
-                OverlayEntry::Live(bytes) => Ok(Some(Bytes::copy_from_slice(bytes))),
-                OverlayEntry::Tombstone => Ok(None),
-            };
+        // Binary keys may contain the separator, so a prefix hit can belong
+        // to a longer key. Only interpret the matching preimage's value.
+        let found =
+            volume::PageCursorIter::from_fetcher(&hist_pfx, 8, |cursor: Option<&[u8]>, limit| {
+                snap.scan_prefix(&hist_pfx, cursor.or(Some(&after)), limit)
+            })
+            .visit_until(|candidate, value| {
+                let (user_key, generation) = keys::decode_branch_hist_key(candidate)?;
+                if user_key != key || generation <= as_of_gen {
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                Ok(std::ops::ControlFlow::Break(
+                    match keys::decode_overlay_value(value)? {
+                        OverlayEntry::Live(bytes) => Some(Bytes::copy_from_slice(bytes)),
+                        OverlayEntry::Tombstone => None,
+                    },
+                ))
+            })?;
+        if let Some(value) = found {
+            return Ok(value);
         }
     }
     Ok(snap.get(key)?.map(Bytes::from_owner))

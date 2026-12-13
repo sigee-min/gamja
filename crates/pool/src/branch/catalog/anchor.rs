@@ -391,7 +391,10 @@ impl BranchStore {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
             let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
-            let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
+            let fence_ops = [
+                OwnedKvOp::Put(meta_key, encoded),
+                OwnedKvOp::Delete(keys::fork_timestamp_key(&branch_ref)),
+            ];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
         self.finalize_fenced_branch_delete(&branch_ref)
