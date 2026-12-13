@@ -143,17 +143,26 @@ pub(super) fn start_rpc_and_metrics(
     {
         let map = handle.cluster_map().clone();
         let peers = storage.peer_pool.clone();
-        data.table_router.attach_decision_peers(move |group| {
-            let lookup = || map.read(|state| state.group_leader(group).map(|ep| ep.address));
-            let addr = match lookup() {
-                Some(addr) => addr,
+        let leader = move |group| -> Result<transport::AgentEndpoint> {
+            let lookup = || map.read(|state| state.group_leader(group));
+            Ok(match lookup() {
+                Some(endpoint) => endpoint,
                 None => {
                     map.sync(&ctrl, 0)?;
                     lookup()
                         .ok_or_else(|| Error::outcome_unknown("no live decision group leader"))?
                 }
-            };
-            peers.table_client(addr, Duration::from_secs(5))
+            })
+        };
+        if repl_shield.replication.is_none() {
+            let local = data.replica_id;
+            let resolve = leader.clone();
+            data.table_router.attach_standalone_owner(move |group| {
+                resolve(group).is_ok_and(|ep| ep.replica_id == Some(local))
+            })?;
+        }
+        data.table_router.attach_decision_peers(move |group| {
+            peers.table_client(leader(group)?.address, Duration::from_secs(5))
         })?;
     }
 

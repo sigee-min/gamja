@@ -352,8 +352,10 @@ pub enum DecisionReply {
 
 /// An ambiguous result must retain all participant fences until an authoritative lookup.
 pub trait DecisionPort: Send + Sync {
-    fn participant_group(&self) -> Option<ReplicaGroupId> {
-        None
+    /// Whether this participant owns the reserved route. Standalone agents can
+    /// lead several controller-assigned single-member groups.
+    fn owns_participant_group(&self, _group: ReplicaGroupId) -> bool {
+        false
     }
 
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply>;
