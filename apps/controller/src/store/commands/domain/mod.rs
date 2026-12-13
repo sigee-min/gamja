@@ -343,6 +343,8 @@ pub enum ControllerCommand {
         event: Box<CloudEvent>,
         created_at_ms: u64,
     },
+    /// Retain one bounded batch across outbox rollover until cursor commit.
+    PinHookBatch { first: u64 },
     /// Monotonically advance the persisted webhook outbox dispatch cursor (`RAFT_META`).
     SetOutboxDispatchCursor { seq: u64 },
     /// Persist or update a webhook configuration (`HOOK_CONFIGS`) with audit trail.
@@ -354,6 +356,11 @@ pub enum ControllerCommand {
     DeleteHook {
         hook_id: String,
         audit: Box<AuditInput>,
+    },
+    /// Record terminal progress atomically with any dead letter.
+    CompleteHookTarget {
+        target: Box<crate::store::HookTarget>,
+        entry: Option<Box<HookDlqEntry>>,
     },
     /// Persist a dead-letter queue entry (`HOOK_DLQ`) after failed hook delivery.
     UpsertHookDlq { entry: Box<HookDlqEntry> },

@@ -37,7 +37,12 @@ impl ControllerStore {
 
     /// Return `true` if at least one enabled webhook is configured in the replicated store.
     pub fn has_enabled_hooks(&self) -> bool {
-        self.snapshot.load().ops.hooks.values().any(|h| h.enabled)
+        self.snapshot
+            .load()
+            .ops
+            .hooks
+            .values()
+            .any(|h| h.hook.enabled)
     }
 
     pub fn list_outbox_events(
@@ -90,16 +95,18 @@ impl ControllerStore {
             .ops
             .hooks
             .values()
-            .map(|h| h.to_masked_config())
+            .map(|h| h.hook.to_masked_config())
             .collect())
     }
 
-    pub fn list_hooks_internal(&self) -> Result<Vec<Arc<HookUpsertRequest>>> {
-        Ok(self.snapshot.load().ops.hooks.values().cloned().collect())
-    }
-
     pub fn get_hook_internal(&self, hook_id: &str) -> Result<Option<Arc<HookUpsertRequest>>> {
-        Ok(self.snapshot.load().ops.hooks.get(hook_id).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .ops
+            .hooks
+            .get(hook_id)
+            .map(|r| Arc::new(r.hook.clone())))
     }
 
     pub fn list_hook_dlq(&self) -> Result<Vec<Arc<HookDlqEntry>>> {

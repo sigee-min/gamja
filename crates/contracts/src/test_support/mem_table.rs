@@ -888,9 +888,7 @@ impl TablePort for MemTable {
         if let Some(&holder) = st.locked_keys.get(&(table_id, enc_key.clone()))
             && holder != req.tx_id
         {
-            return Err(Error::Conflict(
-                "transaction conflict: item locked by another 2PC transaction".into(),
-            ));
+            return Err(crate::table::TableConflict::ItemLocked.into());
         }
         st.locked_keys
             .insert((table_id, enc_key.clone()), req.tx_id);

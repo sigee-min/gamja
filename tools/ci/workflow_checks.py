@@ -215,7 +215,7 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
                 f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned archive, not apt-get"
             )
         mold_caches = [step for step in steps if MOLD_CACHE_PATH in step and "actions/cache/restore@" in step]
-        flag = "lint" if job_id == "lint" else "compile"
+        flag = "lint_compile" if job_id == "lint" else "compile"
         active = f"        if: needs.plan.outputs.{flag} == 'true'"
         if len(mold_caches) != 1 or not all(
             line is None or line in mold_caches[0].splitlines() for line in (
@@ -330,15 +330,12 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     if "tools/ci/pipeline.py run-job" not in test:
         errors.append("ci.yml `test` must run `tools/ci/pipeline.py run-job`")
     steps = [step for _, step in workflow_steps(test)]
-    restore = [step for step in steps if "actions/cache/restore@" in step and "ci-metrics-baseline-" in step]
-    run = [step for step in steps if "tools/ci/pipeline.py run-job" in step]
-    if (len(restore) != 1 or len(run) != 1 or steps.index(restore[0]) >= steps.index(run[0])
-            or not all(token in restore[0] for token in (
-                "steps.plan.outputs.has_metrics == 'true'", "github.event_name == 'pull_request'",
-                "path: ${{ runner.temp }}/metrics-baseline", "github.event.pull_request.base.sha"))):
-        errors.append("ci.yml must restore the main metrics baseline before run-job on metrics PR shards")
-    if '--metrics-baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"' not in test:
-        errors.append("ci.yml run-job must receive the restored metrics baseline path")
+    sandbox = [step for step in steps if "setup-function-sandbox.sh" in step]
+    if (len(sandbox) != 1 or "if: steps.plan.outputs.has_sandbox == 'true'\n" not in sandbox[0]
+            or "CI_SANDBOX_OUTCOME: ${{ steps.sandbox.outcome }}" not in test):
+        errors.append("Bubblewrap requires a sandbox target in this shard")
+    if any("actions/cache/restore@" in step and "ci-metrics-baseline-" in step for step in steps):
+        errors.append("PRs must not download metrics baselines")
 
     if counts.get("test") != TEST_JOBS:
         errors.append(f"ci.yml `test` must expand to exactly {TEST_JOBS} checks")

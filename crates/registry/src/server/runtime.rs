@@ -71,8 +71,9 @@ impl Gateway {
             let state = self.state.clone();
             *maintenance = Some(tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let _ = crate::upload::cleanup(&state, 16)
-                    .and_then(|_| crate::manifest::cleanup(&state, 16));
+                let _ = crate::manifest::cleanup(&state, 16);
+                let _ = crate::upload::cleanup(&state, 16);
+                let _ = crate::storage::recover_deletes(&state, 16);
             }));
         }
     }

@@ -1,6 +1,7 @@
 //! Tier 1 `QuorumReplica` implementation for deterministic follower apply,
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
+use super::leader_match::LeaderMatch;
 use super::{
     ApprovalApplyPort, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
     ReplicatedLog,
@@ -49,31 +50,12 @@ pub struct ReplicaApplier {
     apply_lock: Mutex<LeaderMatch>,
 }
 
-/// The longest log prefix this replica has proven identical to the leader of `term`.
-///
-/// A leader's commit index is only safe to adopt within this prefix: below it every entry is the
-/// leader's own, so committing there can never make a deposed entry visible.
-#[derive(Clone, Copy, Debug, Default)]
-struct LeaderMatch {
-    term: AuthorityTerm,
-    order: u64,
-}
-
-impl LeaderMatch {
-    fn record(&mut self, term: AuthorityTerm, order: u64) {
-        if self.term != term {
-            *self = Self { term, order };
-        } else {
-            self.order = self.order.max(order);
-        }
-    }
-
-    fn through(self, term: AuthorityTerm, leader_commit: u64) -> Option<u64> {
-        (self.term == term).then(|| leader_commit.min(self.order))
-    }
-}
-
 impl ReplicaApplier {
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    fn trace_apply(&self, term: AuthorityTerm, order: u64, read: bool) -> crate::trace::ApplyProbe {
+        crate::trace::ApplyProbe::wait(self.group, self.replica, term, order, read)
+    }
+
     pub fn new(
         group: ReplicaGroupId,
         replica: ReplicaId,
@@ -148,7 +130,11 @@ impl ReplicaApplier {
     /// replica's vote for the old term) and depose any attached lower-term coordinator.
     pub fn observe_term(&self, term: AuthorityTerm) -> Result<AuthorityTerm> {
         term.validate()?;
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let probe = self.trace_apply(term, 0, false);
         let _guard = self.apply_lock.lock();
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _hold = probe.acquired();
         let meta = self.state.advance_term(term)?;
         self.notify_step_down(meta.current_term);
         Ok(meta.current_term)
@@ -180,7 +166,11 @@ impl ReplicaApplier {
     /// leadership barrier (see [`QuorumCoordinator::new`]).
     pub fn promote_to_term(&self, new_term: AuthorityTerm, min_required_order: u64) -> Result<u64> {
         new_term.validate()?;
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let probe = self.trace_apply(new_term, min_required_order, false);
         let _guard = self.apply_lock.lock();
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _hold = probe.acquired();
 
         let meta = self
             .state
@@ -404,7 +394,11 @@ impl ReplicaApplier {
             ));
         }
 
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let probe = self.trace_apply(rpc_term, batch.last_order(), false);
         let mut leader_match = self.apply_lock.lock();
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _hold = probe.acquired();
 
         let mut meta = self
             .state
@@ -523,7 +517,11 @@ impl QuorumReplica for ReplicaApplier {
         if request.group != self.group {
             return Err(Error::InvalidArgument("ReadFence group mismatch".into()));
         }
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let probe = self.trace_apply(request.term, request.read_order, true);
         let leader_match = self.apply_lock.lock();
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _hold = probe.acquired();
         let mut meta = self
             .state
             .load_meta()?
@@ -555,7 +553,11 @@ impl QuorumReplica for ReplicaApplier {
         if request.group != self.group {
             return Err(Error::InvalidArgument("vote request group mismatch".into()));
         }
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let probe = self.trace_apply(request.term, request.last_order, false);
         let _guard = self.apply_lock.lock();
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _hold = probe.acquired();
         let candidate_log = LogCursor::new(request.last_term, request.last_order);
         let up_to_date = crate::election::is_log_up_to_date(candidate_log, self.last_log());
         let (meta, granted) = self

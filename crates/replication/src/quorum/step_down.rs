@@ -128,6 +128,8 @@ impl QuorumCoordinator {
             leader: self.shared.identity.replica,
             read_order: committed,
         };
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _round = self.trace_round(committed, true);
         let votes = VoteState::new(reachable.len());
         let barrier = BarrierState::new(reachable.len());
         for peer in reachable {

@@ -1,8 +1,13 @@
 //! Controller-hosted webhook dispatcher backed by `crates/hooks` and persisted `HOOK_CONFIGS` / `HOOK_DLQ`.
 
+mod progress;
+#[cfg(test)]
+mod recovery;
+use progress::OutboxProgress;
+
 use crate::{
     consensus::{ConsensusEngine, ProposeError},
-    store::{ControllerCommand, ControllerStore},
+    store::{ControllerCommand, ControllerStore, OUTBOX_DISPATCH_BATCH_LIMIT},
 };
 use contracts::{
     events::{
@@ -68,17 +73,17 @@ impl ControllerHooks {
             return Ok(());
         }
         let _guard = self.sync_lock.lock();
-        let locked_rev = store.raft_meta().domain_revisions.hooks;
+        let (locked_rev, stored) = store.hook_registrations();
         if locked_rev != HOOKS_UNSYNCED_SENTINEL
             && self.last_synced_hooks_rev.load(Ordering::Acquire) == locked_rev
         {
             return Ok(());
         }
-        let stored = store.list_hooks_internal()?;
         let mut desired_ids = BTreeSet::new();
         for rec in &stored {
-            desired_ids.insert(rec.id.clone());
-            self.engine.upsert_hook(rec)?;
+            desired_ids.insert(rec.hook.id.clone());
+            self.engine
+                .upsert_registration(&rec.hook, rec.incarnation)?;
         }
         for existing in self.engine.list_hooks() {
             if !desired_ids.contains(&existing.id) {
@@ -207,13 +212,16 @@ impl ControllerHooks {
                         .map_err(after_delivery)?;
                 }
             } else {
-                let reports = self.engine.dispatch_event(&rec.event).await?;
-                for report in reports {
-                    if let Some(entry) = report.dlq_entry {
-                        persist_dlq_entry(consensus, entry)
-                            .await
-                            .map_err(after_delivery)?;
-                    }
+                let revision = self.last_synced_hooks_rev.load(Ordering::Acquire);
+                let progress = OutboxProgress::new(consensus, authority, rec);
+                progress.admit().await?;
+                self.engine
+                    .dispatch_with_progress(&rec.event, now_ms(), progress)
+                    .await?;
+                if consensus.store().raft_meta().domain_revisions.hooks != revision {
+                    return Err(Error::OutcomeUnknown(
+                        "hook registrations changed during dispatch".into(),
+                    ));
                 }
             }
         }
@@ -221,7 +229,6 @@ impl ControllerHooks {
     }
 }
 
-const OUTBOX_DISPATCH_BATCH_LIMIT: usize = 64;
 const OUTBOX_CATCHUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 trait OutboxDispatchDriver {
@@ -251,7 +258,7 @@ impl OutboxDispatchDriver for ConsensusOutboxDriver {
     }
 
     fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
-        self.consensus.store().list_outbox_events(cursor, limit)
+        self.consensus.store().hook_dispatch_batch(cursor, limit)
     }
 
     async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
@@ -530,7 +537,7 @@ mod tests {
         }
     }
 
-    fn make_test_outbox_event(seq: u64) -> OutboxEventRecord {
+    pub(super) fn make_test_outbox_event(seq: u64) -> OutboxEventRecord {
         let event = CloudEvent::new(
             format!("evt-{seq}"),
             "ctrl",
@@ -657,7 +664,7 @@ mod tests {
         }
     }
 
-    fn commit_store_cmd(store: &ControllerStore, cmd: &ControllerCommand) {
+    pub(super) fn commit_store_cmd(store: &ControllerStore, cmd: &ControllerCommand) {
         let batch = store
             .stage_leader_batch(contracts::replication::AuthorityTerm(1), cmd)
             .unwrap();

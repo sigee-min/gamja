@@ -1,4 +1,4 @@
-use crate::support::{IMAGE, Running, pool};
+use crate::support::{IMAGE, Running, load_upload_val, path, pool};
 use contracts::table::{
     AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, KeyCondition,
     KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
@@ -308,7 +308,7 @@ async fn ecr_standalone_get_authorization_token_fails_closed() {
 }
 
 #[tokio::test]
-async fn ecr_delete_repository_enforces_not_empty_and_zero_residual_force_cleanup() {
+async fn ecr_delete_repository_removes_catalog_but_retains_staging_ownership() {
     let dir = tempdir().unwrap();
     let p = pool(&dir.path().join("ecr-delete.img"));
     let srv = Running::start(&p).await;
@@ -364,8 +364,10 @@ async fn ecr_delete_repository_enforces_not_empty_and_zero_residual_force_cleanu
     let put_ref = srv.put_manifest("cleanup/app", &ref_d, &ref_m).await;
     assert_eq!(put_ref.status, 201);
 
-    // Also stage an upload session and a manifest-gc marker to prove force delete leaves 0 residuals.
-    let _upload_loc = srv.begin("cleanup/app").await;
+    // Also stage an upload session and a manifest-gc marker to distinguish private ownership from catalog cleanup.
+    let upload_loc = srv.begin("cleanup/app").await;
+    let key = format!("upload/{}", path(&upload_loc).rsplit('/').next().unwrap());
+    let staged = load_upload_val(&srv.tables, &key).unwrap();
     let gc_tid = srv
         .tables
         .ensure_table(&contracts::table::platform_specs::registry_gc_spec())
@@ -464,17 +466,8 @@ async fn ecr_delete_repository_enforces_not_empty_and_zero_residual_force_cleanu
         ),
         0
     );
-    assert_eq!(
-        count_repo_rows(
-            &srv.tables,
-            srv.tables
-                .ensure_or_resolve(&contracts::table::platform_specs::registry_uploads_spec())
-                .unwrap(),
-            "record_kind",
-            "upload",
-        ),
-        0
-    );
+    // Completed blob uploads can also have retained rows. Check the active session itself.
+    assert_eq!(load_upload_val(&srv.tables, &key).unwrap(), staged);
 
     // Deleting again returns RepositoryNotFoundException.
     let (status, _, body) = ecr_call(
@@ -955,7 +948,7 @@ async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
 }
 
 #[tokio::test]
-async fn ecr_force_delete_paginates_uploads_beyond_max_query_limit() {
+async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
     let dir = tempdir().unwrap();
     let p = pool(&dir.path().join("ecr-delete-paginated-uploads.img"));
     let srv = Running::start(&p).await;
@@ -1083,11 +1076,11 @@ async fn ecr_force_delete_paginates_uploads_beyond_max_query_limit() {
             .is_some()
     };
 
-    // Every upload row and marker belonging to `target/app` on page 2 must be deleted.
-    assert!(!has_row("upload", target_id));
-    assert!(!has_row("part", &target_part_sk));
-    assert!(!has_row("gc", target_id));
-    assert!(!has_row("expiry", &target_expiry_sk));
+    // Name-only legacy metadata cannot prove ownership. Keep all evidence.
+    assert!(has_row("upload", target_id));
+    assert!(has_row("part", &target_part_sk));
+    assert!(has_row("gc", target_id));
+    assert!(has_row("expiry", &target_expiry_sk));
 
     // Unrelated repository uploads remain intact.
     assert!(has_row("upload", "0000-0000"));

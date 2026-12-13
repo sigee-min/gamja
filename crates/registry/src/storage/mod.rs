@@ -2,37 +2,54 @@ mod gc;
 mod manifests;
 mod quota_stripes;
 mod repos;
+mod tag_index;
 mod uploads;
+pub(crate) use repos::{indexed_repo, recover_deletes};
+pub(crate) use tag_index::digest_tags;
 
 use crate::{
     server::State,
     wire::{self, Error, Result},
 };
-use contracts::table::{AttributeValue, ConditionExpr, Item, PlatformTableClient, TableId};
+use contracts::table::{
+    AttributeValue, ConditionExpr, Item, PlatformTableClient, TableConflict, TableId,
+};
 use model::ChunkId;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
 pub(crate) use gc::{delete_manifest_gc, list_manifest_gc, put_manifest_gc};
 pub(crate) use manifests::{
-    batch_get_manifests, delete_manifest_tx, delete_tag_if_rev, list_manifests, list_referrers,
-    list_tags, load_manifest, load_tag, put_manifest_bundle,
+    Publication, batch_get_manifests, delete_manifest_tx, delete_tag_if_rev, list_manifests,
+    list_referrers, list_tags, load_manifest, load_tag, put_manifest_bundle,
 };
 pub(crate) use quota_stripes::{load_counters, release_spool_bytes, reserve_spool_bytes};
 pub use repos::{ImageTagMutability, RepoRecord};
 pub(crate) use repos::{
-    RepoError, create_repo, create_repo_strict, delete_repo, list_repo_records, list_repos,
-    load_repo, mark_repo, repo_exists,
+    RepoError, active_repo, create_repo, create_repo_strict, delete_repo, ensure_repo,
+    list_repo_records, list_repos, load_repo, mark_repo, repo_exists,
 };
 pub(crate) use uploads::{
-    AppendPartCommit, cleanup_part_tx, clear_gc_marker, commit_append_part, create_upload_tx,
-    delete_intent, list_uploads_prefix, load_upload_kv, put_intent, put_upload_kv_rev,
-    remove_upload_expired, terminal_upload_tx,
+    AppendPartCommit, CleanupQueue, bind_reservation, claim_intent, cleanup_page, cleanup_part_tx,
+    clear_gc_marker, commit_append_part, create_upload_tx, delete_intent, load_upload_kv,
+    put_intent, put_upload_kv_rev, remove_upload_expired, terminal_upload_tx,
 };
+
+#[cfg(test)]
+type Hook = std::sync::Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 #[derive(Clone)]
 pub(crate) struct RegistryTables {
+    #[cfg(test)]
+    pub before_retire: Hook,
+    #[cfg(test)]
+    pub before_delete: Hook,
+    #[cfg(test)]
+    pub before_stage: Hook,
     pub client: PlatformTableClient,
+    upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 3]>,
+    repo_after: std::sync::Arc<parking_lot::Mutex<Option<contracts::table::TableKey>>>,
+    pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl RegistryTables {
@@ -44,11 +61,22 @@ impl RegistryTables {
             contracts::table::platform_specs::registry_repos_spec(),
             contracts::table::platform_specs::registry_gc_spec(),
         ])?;
-        Ok(Self { client })
+        Ok(Self::lazy(client))
     }
 
     pub fn lazy(client: PlatformTableClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            upload_after: Default::default(),
+            repo_after: Default::default(),
+            gc_after: Default::default(),
+            #[cfg(test)]
+            before_retire: Default::default(),
+            #[cfg(test)]
+            before_delete: Default::default(),
+            #[cfg(test)]
+            before_stage: Default::default(),
+        }
     }
 
     pub fn manifests_opt(&self) -> model::Result<Option<TableId>> {
@@ -158,6 +186,28 @@ pub(crate) fn tag_sk(tag: &str) -> String {
     format!("{}!{tag}", tag.to_ascii_lowercase())
 }
 
+/// Guarded uploads fan out to several RPC workers per prepare. Back off on
+/// lock contention or rejected admission, including for competing catalog reads.
+/// Never retry failed conditions or indeterminate outcomes.
+fn retry_table_contention<T>(operation: impl Fn() -> model::Result<T>) -> model::Result<T> {
+    let mut backoff = model::ExponentialBackoff::from_millis(8, 128);
+    loop {
+        match operation() {
+            Err(err)
+                if err.kind().is_backpressure()
+                    || TableConflict::of(&err) == Some(TableConflict::ItemLocked) =>
+            {
+                if backoff.attempt() >= 16 {
+                    return Err(model::Error::resource_exhausted("registry table busy"));
+                }
+                let mut jitter = model::JitterSchedule::new_random(backoff.next_delay(), 5_000);
+                std::thread::park_timeout(jitter.next_interval());
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn map_table_err(err: model::Error) -> Error {
     err.into()
 }
@@ -186,3 +236,6 @@ pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {
         expr_attr_values: BTreeMap::from([(":rev".to_owned(), AttributeValue::B(rev.0.to_vec()))]),
     }
 }
+
+#[cfg(test)]
+pub(crate) use manifests::seed_manifest;
