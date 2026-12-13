@@ -5,12 +5,77 @@ use model::{Error, Result};
 
 impl DecisionRecord {
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
         encode_framed(FrameKind::Decision, |w| w.write_record(self))
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         decode_framed(raw, FrameKind::Decision, |r| r.read_record())
     }
 }
+
+/// A validated row and the exact preimage needed for conditional updates.
+/// The reservation is immutable for the lifetime of an attempt.
+pub struct DecisionEvidence {
+    record: DecisionRecord,
+    raw: Vec<u8>,
+    state_offset: usize,
+}
+
+impl DecisionEvidence {
+    pub fn decode(raw: Vec<u8>) -> Result<Self> {
+        let (record, state_offset) = decode_framed(&raw, FrameKind::Decision, |r| {
+            let reservation = r.read_reservation()?;
+            let offset = raw.len() - r.buf.len();
+            Ok((r.read_state(reservation)?, offset))
+        })?;
+        Ok(Self {
+            record,
+            raw,
+            state_offset,
+        })
+    }
+
+    pub fn record(&self) -> &DecisionRecord {
+        &self.record
+    }
+
+    pub fn into_parts(self) -> (DecisionRecord, Vec<u8>) {
+        (self.record, self.raw)
+    }
+
+    /// Only encode the changed state header and the newly inserted participant.
+    /// Previously acknowledged participants retain their canonical wire order.
+    pub fn acknowledge(
+        &mut self,
+        participant: Participant,
+        now_ms: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.record.record_ack(participant, now_ms)? {
+            return Ok(None);
+        }
+        let index = self
+            .record
+            .acknowledged
+            .binary_search(&participant)
+            .map_err(|_| Error::corruption("missing staged acknowledgment"))?;
+        let mut out = Vec::with_capacity(self.raw.len() + PARTICIPANT_BYTES);
+        out.extend_from_slice(&self.raw[..self.state_offset]);
+        let mut w = Writer {
+            buf: &mut out,
+            max_item_bytes: super::MAX_ITEM_BYTES,
+        };
+        w.write_state_header(&self.record)?;
+        w.len_u32(self.record.acknowledged.len(), "acknowledgments")?;
+        let start = w.buf.len();
+        let at = start + index * PARTICIPANT_BYTES;
+        w.buf.extend_from_slice(&self.raw[start..at]);
+        w.write_participant(&participant)?;
+        w.buf.extend_from_slice(&self.raw[at..]);
+        Ok(Some(std::mem::replace(&mut self.raw, out)))
+    }
+}
+
+const PARTICIPANT_BYTES: usize = 8 + 8 + 16;
 
 impl Writer<'_> {
     pub(super) fn write_id(&mut self, id: &DecisionId) -> Result<()> {
@@ -28,7 +93,6 @@ impl Writer<'_> {
         Ok(())
     }
     fn write_reservation(&mut self, r: &Reservation) -> Result<()> {
-        r.validate()?;
         self.write_id(&r.id)?;
         self.buf.extend_from_slice(&r.digest);
         self.u64(r.attempt);
@@ -42,14 +106,20 @@ impl Writer<'_> {
         self.bool(*o == Outcome::Commit);
         Ok(())
     }
-    fn write_record(&mut self, r: &DecisionRecord) -> Result<()> {
-        self.write_reservation(&r.reservation)?;
+    fn write_state_header(&mut self, r: &DecisionRecord) -> Result<()> {
         self.u64(r.deadline_ms);
         self.u64(r.revision);
-        self.opt(r.decision.as_ref(), Self::write_outcome)?;
+        self.opt(r.decision.as_ref(), Self::write_outcome)
+    }
+    fn write_record(&mut self, r: &DecisionRecord) -> Result<()> {
+        self.write_reservation(&r.reservation)?;
+        self.write_state_header(r)?;
         self.vec(&r.acknowledged, Self::write_participant)
     }
     pub(super) fn write_decision_request(&mut self, request: &DecisionRequest) -> Result<()> {
+        if !request.is_valid() {
+            return Err(Error::InvalidArgument("invalid decision request".into()));
+        }
         match request {
             DecisionRequest::Reserve(r) => {
                 self.u8(0);
@@ -89,6 +159,19 @@ impl Writer<'_> {
         }
     }
     pub(super) fn write_decision_reply(&mut self, reply: &DecisionReply) -> Result<()> {
+        // Preflight the whole page before the first record grows the frame.
+        match reply {
+            DecisionReply::Record(r) | DecisionReply::Expired(r) => r.validate()?,
+            DecisionReply::Page { records, next } => {
+                if records.len() > MAX_DECISION_PAGE || next.is_some_and(|c| !c.is_valid()) {
+                    return Err(Error::InvalidArgument("invalid decision page".into()));
+                }
+                for r in records {
+                    r.validate()?;
+                }
+            }
+            DecisionReply::Absent | DecisionReply::Rejected => {}
+        }
         match reply {
             DecisionReply::Expired(r) => {
                 self.u8(4);
@@ -116,10 +199,14 @@ impl Reader<'_> {
         DecisionId::decode_from(&mut model::binary::ByteCursor::new(&bytes))
     }
     fn read_cursor(&mut self) -> Result<DecisionCursor> {
-        Ok(DecisionCursor {
+        let cursor = DecisionCursor {
             bucket: self.u8()?,
             after: self.opt(Self::read_id)?,
-        })
+        };
+        if !cursor.is_valid() {
+            return Err(Error::corruption("invalid decision cursor"));
+        }
+        Ok(cursor)
     }
     fn read_participant(&mut self) -> Result<Participant> {
         Ok(Participant {
@@ -132,7 +219,7 @@ impl Reader<'_> {
         self.vec(MAX_TRANSACT_WRITE_ITEMS, Self::read_participant)
     }
     fn read_reservation(&mut self) -> Result<Reservation> {
-        let r = Reservation {
+        Ok(Reservation {
             id: self.read_id()?,
             digest: self.take()?,
             attempt: self.u64()?,
@@ -140,10 +227,7 @@ impl Reader<'_> {
             groups: self.vec(MAX_TRANSACT_WRITE_ITEMS, |r| {
                 Ok(crate::replication::ReplicaGroupId(r.take()?))
             })?,
-        };
-        r.validate()
-            .map_err(|_| Error::corruption("invalid reservation"))?;
-        Ok(r)
+        })
     }
     fn read_outcome(&mut self) -> Result<Outcome> {
         Ok(if self.bool()? {
@@ -153,27 +237,23 @@ impl Reader<'_> {
         })
     }
     fn read_record(&mut self) -> Result<DecisionRecord> {
+        let reservation = self.read_reservation()?;
+        self.read_state(reservation)
+    }
+    fn read_state(&mut self, reservation: Reservation) -> Result<DecisionRecord> {
         let r = DecisionRecord {
-            reservation: self.read_reservation()?,
+            reservation,
             deadline_ms: self.u64()?,
             revision: self.u64()?,
             decision: self.opt(Self::read_outcome)?,
             acknowledged: self.read_participants()?,
         };
-        if r.deadline_ms == 0
-            || r.revision != 1 + u64::from(r.decision.is_some()) + r.acknowledged.len() as u64
-            || (r.decision.is_none() && !r.acknowledged.is_empty())
-            || !r.acknowledged.windows(2).all(|p| p[0] < p[1])
-            || r.acknowledged
-                .iter()
-                .any(|p| r.reservation.participants.binary_search(p).is_err())
-        {
-            return Err(Error::corruption("invalid decision state"));
-        }
+        r.validate()
+            .map_err(|_| Error::corruption("invalid decision state"))?;
         Ok(r)
     }
     pub(super) fn read_decision_request(&mut self) -> Result<DecisionRequest> {
-        Ok(match self.u8()? {
+        let request = match self.u8()? {
             0 => DecisionRequest::Reserve(self.read_reservation()?),
             1 => DecisionRequest::Lookup(self.read_id()?),
             2 => DecisionRequest::Decide {
@@ -192,7 +272,11 @@ impl Reader<'_> {
                 limit: self.u32()? as usize,
             },
             _ => return Err(Error::corruption("unknown decision request")),
-        })
+        };
+        if !request.is_valid() {
+            return Err(Error::corruption("invalid decision request"));
+        }
+        Ok(request)
     }
     pub(super) fn read_decision_reply(&mut self) -> Result<DecisionReply> {
         Ok(match self.u8()? {

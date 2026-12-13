@@ -42,3 +42,48 @@ fn check_target(bytes: &[u8], target: NlistTarget) -> Result<()> {
     }
     Ok(())
 }
+
+/// Only the owner activation path may strip a legacy embedded payload. Compare
+/// every byte first, then use the normal decoder to prove exact section sizes.
+pub fn upgrade_posting(
+    bytes: &[u8],
+    entry: &crate::spfresh::DirEntry,
+    config: &crate::spfresh::SpfreshConfig,
+    chunk_vecs: u32,
+    chunks: &[&[u8]],
+) -> Result<Option<Vec<u8>>> {
+    use crate::spfresh::{POSTING_MAGIC, PostingList};
+    let body = verify_blake3_frame(bytes, &POSTING_MAGIC, 4)?;
+    let converted = match read_u32_le(&body[..4])? {
+        super::FORMAT_VERSION => None,
+        LEGACY_VERSION => {
+            let mut codes = body;
+            for chunk in chunks.iter().rev() {
+                codes = codes
+                    .strip_suffix(*chunk)
+                    .ok_or_else(|| Error::corruption("legacy posting companion mismatch"))?;
+            }
+            let tail = codes
+                .get(4..)
+                .ok_or_else(|| Error::corruption("truncated legacy posting"))?;
+            Some(seal_blake3_frame_with(
+                &POSTING_MAGIC,
+                codes.len() + 4 + chunks.len() * 32,
+                |out| {
+                    out.extend_from_slice(&super::FORMAT_VERSION.to_le_bytes());
+                    out.extend_from_slice(tail);
+                    super::lists::write_binding(out, chunk_vecs, chunks.iter().copied());
+                    Ok::<(), Error>(())
+                },
+            )?)
+        }
+        _ => return Err(Error::corruption("unsupported SPFresh posting version")),
+    };
+    let list = PostingList::decode(converted.as_deref().unwrap_or(bytes))?;
+    list.check_binding(entry.list_id, chunk_vecs, chunks.len())?;
+    list.check_generation(entry, config)?;
+    for (i, chunk) in chunks.iter().enumerate() {
+        list.verify_raw_chunk(i, chunk)?;
+    }
+    Ok(converted)
+}

@@ -214,9 +214,14 @@ pub(crate) fn load_full_cold_posting_list(
     let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
     let bytes = slab.get(&entry.posting_ptr)?;
     let mut list = PostingList::decode(&bytes)?;
-    if list.raw_vecs.is_empty() && !entry.raw_ptrs.is_empty() {
+    list.check_binding(list_id, entry.raw_chunk_vecs, entry.raw_ptrs.len())?;
+    if !entry.raw_ptrs.is_empty() {
         let raw_chunks = slab.get_batch(&entry.raw_ptrs)?;
-        for chunk in raw_chunks {
+        if raw_chunks.len() != entry.raw_ptrs.len() {
+            return Err(Error::corruption("short cold companion batch"));
+        }
+        for (i, chunk) in raw_chunks.into_iter().enumerate() {
+            list.verify_raw_chunk(i, &chunk)?;
             list.raw_vecs.extend_from_slice(&chunk);
         }
     }
@@ -258,6 +263,7 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
+        let generation = self.posting_generation(table_id).upgradable_read();
         let snap = self.store.snapshot()?;
         let slab = self.slab_port().as_ref();
         let existing_cold = load_cold_manifest_snap(&snap, slab, table_id, vidx_id)?;
@@ -316,7 +322,6 @@ impl TableEngine {
 
         for &lid in &to_seal {
             let list = store_io::load_posting_list(&snap, slab, table_id, vidx_id, lid)?;
-            let encoded_codes = list.encode()?;
             let mut raw_count = 0usize;
             let mut raw_chunk_vecs = 1u32;
             if !list.raw_vecs.is_empty() && !list.record_ids.is_empty() {
@@ -329,6 +334,7 @@ impl TableEngine {
                     raw_count += 1;
                 }
             }
+            let encoded_codes = list.encode_chunked(raw_chunk_vecs)?;
             sealed_bytes = sealed_bytes.saturating_add(encoded_codes.len() as u64);
             pending_payloads.push(encoded_codes);
             pending_lists.push(PendingSealList {
@@ -377,25 +383,40 @@ impl TableEngine {
         let sealed_lists = to_seal.len();
         let mut deleted_hot_bytes = 0u64;
 
+        let generation = parking_lot::RwLockUpgradableReadGuard::upgrade(generation);
         self.execute_write_tx(table_id, &ctx, |tx| {
+            // Transfer rollback responsibility to the transaction, including
+            // its OutcomeUnknown protection for a possibly published manifest.
+            tx.track_staged_extents(&slab_guard.disarm_after_kv_commit());
             tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
             for &lid in &to_seal {
                 deleted_hot_bytes = deleted_hot_bytes
                     .saturating_add(store_io::delete_posting_list(tx, table_id, vidx_id, lid)?);
             }
+            let replaced_bytes = replaced_ptrs
+                .iter()
+                .map(|ptr| u64::from(ptr.raw_len))
+                .sum::<u64>();
+            store_io::update_vector_total(
+                tx,
+                table_id,
+                vidx_id,
+                deleted_hot_bytes.saturating_add(replaced_bytes),
+                sealed_bytes,
+            )?;
             for ptr in replaced_ptrs {
                 tx.schedule_slab_release(ptr);
             }
             Ok(())
         })?;
 
-        let _ = slab_guard.disarm_after_kv_commit();
         let post_gen = self.store.generation()?;
         self.invalidate_spfresh_index(table_id, vidx_id);
         let perf = self.cold_runtime.perf();
         if deleted_hot_bytes > 0 {
             perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
         }
+        drop(generation);
         self.bridge.after_commit(&ctx, post_gen)?;
 
         Ok(ColdSealReport {
@@ -417,15 +438,15 @@ impl TableEngine {
         let perf = self.cold_runtime.perf();
         if let Some(hit) = self.cold_runtime.cold_cache().get(&cache_key) {
             perf.cold_cache_hits_total.inc();
+            hit.check_binding(list_id, entry.raw_chunk_vecs, entry.raw_ptrs.len())?;
             return Ok(hit);
         }
 
         perf.cold_cache_misses_total.inc();
         let bytes = self.slab_port().get(&entry.posting_ptr)?;
         perf.cold_lrc_range_bytes_total.add(bytes.len() as u64);
-        let mut list = PostingList::decode(&bytes)?;
-        list.raw_vecs.clear();
-        list.raw_vecs.shrink_to_fit();
+        let list = PostingList::decode(&bytes)?;
+        list.check_binding(list_id, entry.raw_chunk_vecs, entry.raw_ptrs.len())?;
         let approx = list.estimated_heap_bytes();
         let arc = Arc::new(list);
         self.cold_runtime
@@ -456,7 +477,10 @@ impl TableEngine {
         let mut ptrs = Vec::new();
         for &(_, list_id, slot) in targets {
             let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
-            let chunk_vecs = usize::try_from(entry.raw_chunk_vecs.max(1)).unwrap_or(1);
+            let chunk_vecs = entry.raw_chunk_vecs as usize;
+            if chunk_vecs == 0 {
+                return Err(Error::corruption("invalid cold posting chunk width"));
+            }
             let sub_idx = slot / chunk_vecs;
             let already_loaded = meta
                 .get(&list_id)
@@ -471,6 +495,15 @@ impl TableEngine {
         }
         if !ptrs.is_empty() {
             let raw_chunks = self.slab_port().get_batch(&ptrs)?;
+            if raw_chunks.len() != missing_keys.len() {
+                return Err(Error::corruption("short cold companion batch"));
+            }
+            for (&(id, index), chunk) in missing_keys.iter().zip(&raw_chunks) {
+                meta.get(&id)
+                    .ok_or(Error::NotFound)?
+                    .list
+                    .verify_raw_chunk(index, chunk)?;
+            }
             let total_bytes: u64 = raw_chunks.iter().map(|b| b.len() as u64).sum();
             self.cold_runtime
                 .perf()
@@ -485,7 +518,7 @@ impl TableEngine {
 
         for &(out_idx, list_id, slot) in targets {
             let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
-            let chunk_vecs = usize::try_from(entry.raw_chunk_vecs.max(1)).unwrap_or(1);
+            let chunk_vecs = entry.raw_chunk_vecs as usize;
             let sub_idx = slot / chunk_vecs;
             let local_slot = slot % chunk_vecs;
             let raw_buf = meta

@@ -788,6 +788,8 @@ fn spfresh_rerank_exact_capacity_growth_and_chunked_filtered_co_batch() {
         rabitq1_codes: Vec::new(),
         std_codes: vec![0u8; TOTAL_VECS * quantizer.code_bytes()],
         std_metas: vec![0u8; TOTAL_VECS * quantizer.meta_bytes()],
+        raw_chunk_vecs: 0,
+        raw_digests: Vec::new(),
         raw_vecs: Vec::new(),
     });
     let query = vec![0.0f32; DIM];

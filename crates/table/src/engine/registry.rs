@@ -8,7 +8,7 @@ use crate::engine::{
 };
 use arc_swap::{ArcSwap, Guard};
 use contracts::table::TableId;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeMap, sync::Arc};
@@ -124,7 +124,7 @@ pub(crate) fn write_lock_shard_index(table_id: TableId) -> usize {
 /// Cohesive vector & hybrid index registry subsystem owned by [`crate::engine::TableEngine`].
 ///
 /// Groups all lock-free `CowMap` index caches, generation epochs, delta trackers, and the
-/// background maintenance mutex without altering lock ordering or wait-free read paths.
+/// background maintenance mutex and striped posting generation guards.
 #[derive(Clone)]
 pub(super) struct VectorIndexRegistry {
     spfresh_indexes: SpfreshIndexCache,
@@ -135,10 +135,20 @@ pub(super) struct VectorIndexRegistry {
     multivec_indexes: MultiVectorIndexCache,
     branch_deltas: Arc<BranchDeltaCache>,
     maint_lock: Arc<Mutex<()>>,
+    posting_generations: Arc<[RwLock<()>; WRITE_LOCK_SHARDS]>,
     #[cfg(test)]
     payload_rebuilds: Arc<AtomicUsize>,
     #[cfg(test)]
     multivec_rebuilds: Arc<AtomicUsize>,
+}
+
+impl super::TableEngine {
+    /// A volume snapshot pins KV pages, but not companion slab extents. Hold
+    /// the shared generation across snapshot acquisition and late reranking.
+    /// Publishers drain readers before replacing or retiring either half.
+    pub(crate) fn posting_generation(&self, table_id: TableId) -> &RwLock<()> {
+        &self.vector_registry.posting_generations[write_lock_shard_index(table_id)]
+    }
 }
 
 impl VectorIndexRegistry {
@@ -152,6 +162,7 @@ impl VectorIndexRegistry {
             multivec_indexes: Arc::new(CowMap::new()),
             branch_deltas: Arc::new(BranchDeltaCache::new()),
             maint_lock: Arc::new(Mutex::new(())),
+            posting_generations: Arc::new(std::array::from_fn(|_| RwLock::new(()))),
             #[cfg(test)]
             payload_rebuilds: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]

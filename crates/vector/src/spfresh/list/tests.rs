@@ -92,7 +92,9 @@ fn assert_aligned(list: &PostingList, expected: &HashMap<u64, (u64, u64, Vec<f32
         reference.append_vector(id, *ver, *pk, vec).unwrap();
     }
     assert_lists_eq(list, &reference);
-    let dec = PostingList::decode(&list.encode().unwrap()).unwrap();
+    let mut dec = PostingList::decode(&list.encode().unwrap()).unwrap();
+    assert_eq!(dec.raw_vecs.capacity(), 0);
+    dec.restore_raw(list.raw_vecs.clone()).unwrap();
     assert_eq!(
         (&dec.record_ids, &dec.rabitq1_codes, &dec.raw_vecs),
         (&list.record_ids, &list.rabitq1_codes, &list.raw_vecs)

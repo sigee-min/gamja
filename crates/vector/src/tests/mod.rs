@@ -305,7 +305,11 @@ fn spfresh_codec_roundtrip_and_tamper_checks() {
         &list_eq,
         model::binary::Magic::VectorSpfreshPosting,
         |w| w.0.encode(),
-        |bytes| PostingList::decode(bytes).map(PostingListEq),
+        |bytes| {
+            let mut decoded = PostingList::decode(bytes)?;
+            decoded.restore_raw(list.raw_vecs.clone())?;
+            Ok(PostingListEq(decoded))
+        },
     );
 
     let mut dir = CentroidDirectory::new(cfg).unwrap();

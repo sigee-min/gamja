@@ -195,7 +195,13 @@ impl TableEngine {
             )
         };
         let rerank_fetch = |targets: &[(PostingListId, usize, u64)], out_f32: &mut [f32]| {
-            self.fetch_raw_rerank_vectors(cached, &mut loaded_meta.borrow_mut(), targets, out_f32)
+            self.fetch_raw_rerank_vectors(
+                (snap, table_id, vidx_id),
+                cached,
+                &mut loaded_meta.borrow_mut(),
+                targets,
+                out_f32,
+            )
         };
         let (hits, probed, cascade_stats) = if check_visibility {
             // The predicate reads this query's borrowed snapshot while selecting candidates.

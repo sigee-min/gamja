@@ -362,8 +362,13 @@ fn score_spfresh_pending(
                 .get()
                 .max((targets.len(), size_of_val(raw_f32.as_slice()))),
         );
-        ctx.engine
-            .fetch_raw_rerank_vectors(cached, &mut loaded_meta, &targets, &mut raw_f32)?;
+        ctx.engine.fetch_raw_rerank_vectors(
+            (ctx.snap, ctx.table_id, spec.vidx_id),
+            cached,
+            &mut loaded_meta,
+            &targets,
+            &mut raw_f32,
+        )?;
         for (&doc_u64, vec_slice) in target_doc_ids.iter().zip(raw_f32.chunks_exact(spec.dim)) {
             scored.offer(doc_u64, spec.metric.distance(spec.query, vec_slice));
         }

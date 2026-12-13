@@ -44,6 +44,7 @@ pub(super) fn execute_hybrid_branch_query(
     budget: BranchSearchBudget,
 ) -> Result<HybridQueryResp> {
     req.validate()?;
+    let _generation = engine.posting_generation(req.table_id).read();
     let (schema, snap) = if req.consistent_read {
         let schema = engine.get_table_schema(req.table_id)?;
         engine.bridge.read_fence(req.table_id, None)?;

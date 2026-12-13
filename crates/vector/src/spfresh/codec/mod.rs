@@ -7,8 +7,9 @@
 mod header;
 mod lists;
 
-/// Durable owner stamp for the v2 SPFresh directory format.
-pub const DIRECTORY_FORMAT_STAMP: [u8; 4] = header::DIR_FORMAT_VERSION.to_le_bytes();
+/// Index activation covers both directory v2 and companion-only posting v2.
+pub const DIRECTORY_FORMAT_STAMP: [u8; 4] = 3u32.to_le_bytes();
+pub const DIRECTORY_ONLY_STAMP: [u8; 4] = header::DIR_FORMAT_VERSION.to_le_bytes();
 pub mod migration;
 
 pub(crate) use lists::{decode_posting_list, encode_posting_list};
@@ -16,7 +17,7 @@ pub(crate) use lists::{decode_posting_list, encode_posting_list};
 use crate::{Error, Result};
 use model::binary::ByteCursor;
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 fn write_f32_slice(src: &[f32], out: &mut Vec<u8>) {
     for &v in src {

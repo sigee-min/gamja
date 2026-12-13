@@ -233,6 +233,7 @@ impl TableEngine {
             .snapshot()?
             .get_with(&keys::meta_key(table_id, b"schema")?, decode_table_schema)?
             .is_some_and(|s| s.is_platform_managed());
+        let _generation = self.posting_generation(table_id).write();
         let run = || {
             let result = {
                 let _ddl_guard = self.schema_catalog.lock_ddl();

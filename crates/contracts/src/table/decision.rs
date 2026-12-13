@@ -35,6 +35,15 @@ impl DecisionId {
         }
     }
 
+    fn validate(&self) -> Result<()> {
+        self.transaction.validate()?;
+        if let Some(a) = self.authority {
+            a.group.validate()?;
+            a.term.validate()?;
+        }
+        Ok(())
+    }
+
     /// Attempts have disjoint action namespaces, including after token reuse.
     pub fn action(self, attempt: u64, index: usize) -> TransactId {
         let base = self.transaction;
@@ -43,7 +52,7 @@ impl DecisionId {
         } else {
             TransactId::from_token_and_digest(
                 "retry",
-                model::ChunkId::from_bytes(&[base.0.as_slice(), &attempt.to_be_bytes()].concat()).0,
+                model::ChunkId::from_parts([base.0.as_slice(), &attempt.to_be_bytes()]).0,
             )
         };
         root.derive_sub_tx_id(index)
@@ -86,7 +95,12 @@ impl DecisionId {
         [self.scope.as_slice(), &self.transaction.0].concat()
     }
     pub fn bucket(self) -> u8 {
-        model::ChunkId::from_bytes(&self.key()).0[0]
+        model::ChunkId::from_parts([self.scope.as_slice(), &self.transaction.0]).0[0]
+    }
+
+    /// Binary sort order of the durable key, independent of the serving term.
+    pub fn logical_key(&self) -> (&[u8; 32], &[u8; 16]) {
+        (&self.scope, &self.transaction.0)
     }
 }
 
@@ -111,7 +125,7 @@ pub struct Reservation {
 
 impl Reservation {
     pub fn validate(&self) -> Result<()> {
-        self.id.transaction.validate()?;
+        self.id.validate()?;
         if !self.groups.is_empty() && self.groups.len() != self.participants.len() {
             return Err(Error::invalid_input(
                 "groups",
@@ -169,6 +183,24 @@ pub struct DecisionRecord {
 }
 
 impl DecisionRecord {
+    pub fn validate(&self) -> Result<()> {
+        self.reservation.validate()?;
+        if self.deadline_ms == 0
+            || self.acknowledged.len() > self.reservation.participants.len()
+            || self.revision
+                != 1 + u64::from(self.decision.is_some()) + self.acknowledged.len() as u64
+            || (self.decision.is_none() && !self.acknowledged.is_empty())
+            || !self.acknowledged.windows(2).all(|p| p[0] < p[1])
+            || self
+                .acknowledged
+                .iter()
+                .any(|p| self.reservation.participants.binary_search(p).is_err())
+        {
+            return Err(Error::InvalidArgument("invalid decision state".into()));
+        }
+        Ok(())
+    }
+
     pub fn reserved(reservation: Reservation, now_ms: u64) -> Self {
         Self {
             reservation,
@@ -266,6 +298,13 @@ pub struct DecisionCursor {
     pub after: Option<DecisionId>,
 }
 
+impl DecisionCursor {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.after
+            .is_none_or(|id| id.bucket() == self.bucket && id.validate().is_ok())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionRequest {
     /// Must succeed before prepare. Identical reservations replay the existing state.
@@ -306,21 +345,19 @@ impl DecisionRequest {
     pub fn is_valid(&self) -> bool {
         use DecisionRequest::*;
         match self {
-            Lookup(id) => id.transaction.validate().is_ok(),
+            Lookup(id) => id.validate().is_ok(),
             Unresolved { cursor, limit } => {
-                (1..=MAX_DECISION_PAGE).contains(limit)
-                    && cursor.after.is_none_or(|id| {
-                        id.bucket() == cursor.bucket && id.transaction.validate().is_ok()
-                    })
+                (1..=MAX_DECISION_PAGE).contains(limit) && cursor.is_valid()
             }
             Reserve(r) => r.validate().is_ok(),
             Decide {
                 reservation: r,
                 outcome,
                 votes,
-                ..
+                revision,
             } => {
-                r.validate().is_ok()
+                *revision != 0
+                    && r.validate().is_ok()
                     && match outcome {
                         Outcome::Commit => votes == &r.participants,
                         Outcome::Abort => votes.is_empty(),

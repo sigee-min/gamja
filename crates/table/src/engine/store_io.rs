@@ -3,8 +3,8 @@
 use crate::{
     engine::{
         codec::{
-            decode_raw_or_slab, encode_raw_or_slab_owned_tx, release_slab_blob_tx,
-            stored_raw_or_slab_bytes,
+            VecIndexManifest, decode_raw_or_slab, encode_raw_or_slab_owned_tx,
+            release_slab_blob_tx, stored_raw_or_slab_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -278,12 +278,6 @@ pub fn scan_tx_prefix(
     Ok(())
 }
 
-/// Codes-only `PostingList` loaded into RAM alongside its companion serialized raw descriptor.
-pub struct LoadedPostingListCodes {
-    pub list: PostingList,
-    pub raw_stored: Option<Vec<u8>>,
-}
-
 /// Persists an encoded `PostingList` (`GJSPFR01`) under `\x82tbl/<tid>/vec_list/...` and its
 /// contiguous raw rerank vectors under `\x82tbl/<tid>/vec_raw/...` via `SlabPort`,
 /// returning `(old_logical_bytes, new_logical_bytes)` for incremental manifest byte accounting.
@@ -334,29 +328,59 @@ pub fn load_posting_list(
     vidx_id: u32,
     list_id: PostingListId,
 ) -> Result<PostingList> {
-    let key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
-    snap.get_with(&key, |raw| {
-        let bytes = decode_raw_or_slab(slab, raw)?;
-        PostingList::decode(&bytes)
-    })?
-    .ok_or(model::Error::NotFound)
+    let mut list = load_posting_list_codes_only(snap, slab, table_id, vidx_id, list_id)?;
+    if !list.is_empty() {
+        let bytes = load_hot_raw(snap, slab, table_id, vidx_id, &list)?;
+        list.raw_vecs = bytes.into();
+    }
+    Ok(list)
 }
 
-/// Loads a `PostingList` for search, stripping `raw_vecs` from RAM and returning the companion
-/// serialized `/vec_raw/` payload/pointer for lazy reranking via [`SlabPort`].
+/// Resolve the companion only when maintenance or a rerank needs exact vectors.
+pub(crate) fn load_hot_raw(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    table_id: TableId,
+    vidx_id: u32,
+    list: &PostingList,
+) -> Result<bytes::Bytes> {
+    use super::codec::RawOrSlab;
+    let key = keys::vec_raw_extent_key(table_id, vidx_id, list.list_id)?;
+    snap.get_with(&key, |raw| {
+        let payload = decode_raw_or_slab(slab, raw)?;
+        list.verify_raw_chunk(0, &payload)?;
+        Ok(match payload {
+            RawOrSlab::Inline(s) => bytes::Bytes::copy_from_slice(s),
+            RawOrSlab::Slab(b) => b,
+            RawOrSlab::Owned(v) => bytes::Bytes::from(v),
+        })
+    })?
+    .ok_or_else(|| model::Error::corruption("missing hot posting companion"))
+}
+
+pub(crate) fn decode_hot_codes(bytes: &[u8], list_id: PostingListId) -> Result<PostingList> {
+    let list = PostingList::decode(bytes)?;
+    list.check_binding(
+        list_id,
+        list.len().max(1) as u32,
+        usize::from(!list.is_empty()),
+    )?;
+    Ok(list)
+}
+
 pub fn load_posting_list_codes_only(
     snap: &Snapshot,
     slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
     list_id: PostingListId,
-) -> Result<LoadedPostingListCodes> {
-    let mut list = load_posting_list(snap, slab, table_id, vidx_id, list_id)?;
-    list.raw_vecs.clear();
-    list.raw_vecs.shrink_to_fit();
-    let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-    let raw_stored = snap.get_with(&raw_key, |v| Ok(v.to_vec()))?;
-    Ok(LoadedPostingListCodes { list, raw_stored })
+) -> Result<PostingList> {
+    let key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
+    snap.get_with(&key, |raw| {
+        let bytes = decode_raw_or_slab(slab, raw)?;
+        decode_hot_codes(&bytes, list_id)
+    })?
+    .ok_or(model::Error::NotFound)
 }
 
 /// Deletes both `\x82tbl/<tid>/vec_list/...` and `\x82tbl/<tid>/vec_raw/...` keys inside `tx`,
@@ -431,4 +455,23 @@ pub fn load_centroid_directory(
         }
         Ok(directory)
     })
+}
+
+pub(crate) fn update_vector_total(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    index_id: u32,
+    old_bytes: u64,
+    new_bytes: u64,
+) -> Result<()> {
+    let manifest_key = VecIndexManifest::meta_key(table_id, index_id)?;
+    if let Some(raw) = tx.get(&manifest_key)? {
+        let mut manifest = VecIndexManifest::decode(&raw)?;
+        manifest.total_bytes = manifest
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        tx.put(&manifest_key, &manifest.encode())?;
+    }
+    Ok(())
 }

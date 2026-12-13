@@ -19,7 +19,7 @@ use model::binary::{ByteCursor, seal_blake3_frame_with, verify_blake3_frame};
 //   + metric(1) + qkind(1) + raw(1) + pad(1) + seed(8) + count(4) = 44 bytes
 const POSTING_HEADER_LEN: usize = 44;
 
-pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
+pub(crate) fn encode_posting_list(list: &PostingList, chunk_vecs: u32) -> Result<Vec<u8>> {
     let spec = &list.spec;
     if spec.dim == 0 || spec.dim > u32::MAX as usize {
         return Err(Error::InvalidArgument(
@@ -40,7 +40,7 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
         ));
     }
     let raw_stride = spec.raw_encoding.bytes_per_vec(spec.dim);
-    if list.raw_vecs.len() != count * raw_stride {
+    if chunk_vecs == 0 || count.checked_mul(raw_stride) != Some(list.raw_vecs.len()) {
         return Err(Error::InvalidArgument(
             "posting list raw_vecs length mismatch".into(),
         ));
@@ -55,7 +55,8 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
         + list.rabitq4_metas.len()
         + list.std_codes.len()
         + list.std_metas.len()
-        + list.raw_vecs.len();
+        + 4
+        + 32 * count.div_ceil(chunk_vecs as usize);
 
     seal_blake3_frame_with(&POSTING_MAGIC, body_len, |out| {
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -85,9 +86,21 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
         out.extend_from_slice(&list.rabitq4_metas);
         out.extend_from_slice(&list.std_codes);
         out.extend_from_slice(&list.std_metas);
-        out.extend_from_slice(&list.raw_vecs);
+        let chunk_bytes = (chunk_vecs as usize).min(count.max(1)) * raw_stride;
+        write_binding(out, chunk_vecs, list.raw_vecs.chunks(chunk_bytes));
         Ok(())
     })
+}
+
+pub(super) fn write_binding<'a>(
+    out: &mut Vec<u8>,
+    chunk_vecs: u32,
+    chunks: impl Iterator<Item = &'a [u8]>,
+) {
+    out.extend_from_slice(&chunk_vecs.to_le_bytes());
+    for raw in chunks {
+        out.extend_from_slice(&model::ChunkId::from_bytes(raw).0);
+    }
 }
 
 pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
@@ -130,7 +143,7 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
     let ids_bytes = count
         .checked_mul(8)
         .ok_or_else(|| Error::Corruption("posting ids length overflow".into()))?;
-    let raw_bytes = count
+    count
         .checked_mul(raw_encoding.bytes_per_vec(dim))
         .ok_or_else(|| Error::Corruption("posting raw_vecs length overflow".into()))?;
 
@@ -150,10 +163,10 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
             .and_then(|v| v.checked_add(rq_meta_bytes))
             .and_then(|v| v.checked_add(std_code_bytes))
             .and_then(|v| v.checked_add(std_meta_bytes))
-            .and_then(|v| v.checked_add(raw_bytes))
+            .and_then(|v| v.checked_add(4))
             .ok_or_else(|| Error::Corruption("posting total length overflow".into()))?;
 
-    if cur.len() != expected_rem {
+    if cur.len() < expected_rem {
         return Err(Error::Corruption(
             format!(
                 "SPFresh posting length mismatch: expected {expected_rem} body bytes, got {}",
@@ -179,7 +192,20 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
     let rabitq4_metas = cur.read_slice(rq_meta_bytes)?.to_vec();
     let std_codes = cur.read_slice(std_code_bytes)?.to_vec();
     let std_metas = cur.read_slice(std_meta_bytes)?.to_vec();
-    let raw_vecs = cur.read_slice(raw_bytes)?.to_vec();
+    let raw_chunk_vecs = cur.read_u32_le()?;
+    if raw_chunk_vecs == 0
+        || count.div_ceil(raw_chunk_vecs as usize).checked_mul(32) != Some(cur.len())
+    {
+        return Err(Error::corruption("invalid posting companion binding"));
+    }
+    let raw_digests = cur
+        .read_slice(cur.len())?
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .copied()
+        .map(model::ChunkId)
+        .collect();
     cur.finish()?;
 
     let mut rabitq1_codes = Vec::new();
@@ -223,7 +249,9 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
         rabitq1_codes,
         std_codes,
         std_metas,
-        raw_vecs,
+        raw_chunk_vecs,
+        raw_digests,
+        raw_vecs: Vec::new(),
     })
 }
 

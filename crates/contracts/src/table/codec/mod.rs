@@ -4,6 +4,7 @@ mod batch;
 pub use batch::BatchGetBudget;
 mod cdc;
 mod decision;
+pub use decision::DecisionEvidence;
 mod frame;
 mod hybrid;
 mod input;

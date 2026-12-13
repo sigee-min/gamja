@@ -127,6 +127,7 @@ impl TableEngine {
         parallel_legs: bool,
     ) -> Result<HybridQueryResp> {
         req.validate()?;
+        let _generation = self.posting_generation(req.table_id).read();
         let (schema, snap) = if req.consistent_read {
             let schema = self.get_table_schema(req.table_id)?;
             self.bridge.read_fence(req.table_id, None)?;
