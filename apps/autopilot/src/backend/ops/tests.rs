@@ -15,7 +15,7 @@ use contracts::{
     },
     controller::{
         AdminOpKind, AdminOpReply, AdminOpRequest, AgentRecord, ClusterSnapshot,
-        PlacementPolicyRecord, ReplicaGroupRecord,
+        ErasurePolicyUpdate, PlacementPolicyRecord, ReplicaGroupRecord,
     },
     replication::{
         AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaGroupId, ReplicaId, ReplicaRole,
@@ -29,7 +29,7 @@ struct FakeControllerOps {
     admin_reply: Result<AdminOpReply, String>,
     policy_error: Option<String>,
     recorded_ops: Mutex<Vec<AdminOpRequest>>,
-    recorded_policies: Mutex<Vec<PlacementPolicyRecord>>,
+    recorded_policies: Mutex<Vec<ErasurePolicyUpdate>>,
     shield_calls: Mutex<Vec<String>>,
 }
 
@@ -56,7 +56,7 @@ impl FakeControllerOps {
         self.recorded_ops.lock().clone()
     }
 
-    fn policies(&self) -> Vec<PlacementPolicyRecord> {
+    fn policies(&self) -> Vec<ErasurePolicyUpdate> {
         self.recorded_policies.lock().clone()
     }
 
@@ -75,15 +75,20 @@ impl ControllerOpsPort for FakeControllerOps {
         self.admin_reply.clone()
     }
 
-    fn upsert_placement_policy(
+    fn update_erasure_policy(
         &self,
-        record: &PlacementPolicyRecord,
+        record: &ErasurePolicyUpdate,
     ) -> Result<PlacementPolicyRecord, String> {
         if let Some(err) = &self.policy_error {
             return Err(err.clone());
         }
         self.recorded_policies.lock().push(record.clone());
-        Ok(record.clone())
+        Ok(PlacementPolicyRecord {
+            policy_id: record.policy_id.clone(),
+            erasure_policy: record.erasure_policy,
+            required_zone: Some("zone-b".into()),
+            ..Default::default()
+        })
     }
 
     fn seal_worm_snapshot(
@@ -753,7 +758,14 @@ fn a25_change_erasure_policy_requires_and_records_audited_actor_and_reason() {
     assert_eq!(out["actor"], "human:alice");
     assert_eq!(out["on_behalf_of"], "human:alice");
     assert_eq!(out["reason"], "compliance policy");
-    assert_eq!(ctrl.policies().len(), 1);
+    assert_eq!(out["policy"]["required_zone"], "zone-b");
+    assert_eq!(
+        ctrl.policies(),
+        vec![ErasurePolicyUpdate {
+            policy_id: "bucket/archive".into(),
+            erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_4_2),
+        }]
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! Single Source of Truth for Phase A1 multi-resource stack branches (`_gamja.branch.stacks`).
 
 use crate::{
+    Ulid,
     authz::Arn,
     branch::{AsOfPoint, BranchId},
     iam_actions::{branch as branch_act, dynamodb, gamjavector, kvstore, rds_data, s3},
@@ -514,26 +515,14 @@ pub fn validate_stack_name(name: &str) -> StackBranchResult<()> {
 /// Generates a 26-character Crockford Base32 ULID encoding `timestamp_ms` (48 bits) and
 /// 80 bits of cryptographic randomness.
 pub fn generate_stack_ulid(timestamp_ms: u64) -> StackBranchResult<String> {
-    let mut rand_bytes = [0u8; 10];
-    getrandom::fill(&mut rand_bytes)
-        .map_err(|e| StackBranchError::Internal(format!("ulid csprng failure: {e}")))?;
-    Ok(encode_ulid_bytes(timestamp_ms, &rand_bytes))
+    Ulid::mint(timestamp_ms, getrandom::fill)
+        .map(|id| id.to_string())
+        .map_err(|_| StackBranchError::Internal("ulid csprng failure".into()))
 }
 
 /// Encodes a 48-bit timestamp + 80-bit random payload into a 26-char Crockford Base32 ULID.
 pub fn encode_ulid_bytes(timestamp_ms: u64, rand_bytes: &[u8; 10]) -> String {
-    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut val: u128 = ((timestamp_ms & 0xFFFF_FFFF_FFFF) as u128) << 80;
-    for (i, &byte) in rand_bytes.iter().enumerate() {
-        val |= (byte as u128) << (72 - i * 8);
-    }
-    let mut out = [0u8; 26];
-    for i in (0..26).rev() {
-        out[i] = ALPHABET[(val & 0x1F) as usize];
-        val >>= 5;
-    }
-    // SAFETY-free: ALPHABET is pure ASCII.
-    String::from_utf8(out.to_vec()).unwrap_or_default()
+    Ulid::from_entropy(timestamp_ms, *rand_bytes).to_string()
 }
 
 /// Derives the deterministic per-member `BranchId`: `stk/{stack_id}/{service}/{idx:02}`.

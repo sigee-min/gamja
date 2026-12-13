@@ -78,6 +78,9 @@ impl ControllerCommand {
 
     fn validate_topology(&self) -> std::result::Result<(), (RejectedKind, String)> {
         match self {
+            Self::UpdateErasurePolicy { update, .. } => {
+                update.validate().map_err(map_invalid_arg)?;
+            }
             Self::UpsertPlacementPolicy { policy, .. } => {
                 policy.validate().map_err(map_invalid_arg)?;
             }

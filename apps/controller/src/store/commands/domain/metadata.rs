@@ -239,6 +239,7 @@ register_controller_commands! {
         RestoreGroupQuorum(boxed) => ("restore_group_quorum", required),
         AdvanceClusterEpoch(boxed) => ("advance_cluster_epoch", required),
         RecordPromotionAudit(boxed) => ("record_promotion_audit", required),
+        UpdateErasurePolicy => ("update_erasure_policy", required),
         UpsertPlacementPolicy => ("upsert_placement_policy", required),
         SetAgentsState => ("set_agents_state", optional),
     },

@@ -68,17 +68,23 @@ impl Ulid {
         Self::mint(model::time::now_ms(), getrandom::fill)
     }
 
-    fn mint(
+    pub(crate) fn mint(
         timestamp_ms: u64,
         fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
     ) -> Result<Self, RequestIdError> {
         let mut rand = [0u8; 10];
         // Never issue a process-local substitute: a distinct process could mint the same ID.
         fill(&mut rand).map_err(|_| RequestIdError::EntropyUnavailable)?;
-        let mut bytes = [0u8; 16];
-        bytes[0..6].copy_from_slice(&timestamp_ms.to_be_bytes()[2..8]);
-        bytes[6..16].copy_from_slice(&rand);
-        Ok(Self(u128::from_be_bytes(bytes)))
+        Ok(Self::from_entropy(timestamp_ms, rand))
+    }
+
+    pub(crate) const fn from_entropy(timestamp_ms: u64, entropy: [u8; 10]) -> Self {
+        let [a, b, c, d, e, f, g, h, i, j] = entropy;
+        Self::from_parts(
+            timestamp_ms,
+            u16::from_be_bytes([a, b]),
+            u64::from_be_bytes([c, d, e, f, g, h, i, j]),
+        )
     }
 
     /// Construct a ULID from explicit 48-bit millisecond timestamp and 80-bit random payload.
@@ -143,7 +149,7 @@ impl Ulid {
 impl fmt::Display for Ulid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf = self.to_ascii_bytes();
-        let s = std::str::from_utf8(&buf).unwrap_or("");
+        let s = std::str::from_utf8(&buf).map_err(|_| fmt::Error)?;
         f.write_str(s)
     }
 }
@@ -165,7 +171,7 @@ impl FromStr for Ulid {
 impl Serialize for Ulid {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let buf = self.to_ascii_bytes();
-        let s = std::str::from_utf8(&buf).unwrap_or("");
+        let s = std::str::from_utf8(&buf).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(s)
     }
 }

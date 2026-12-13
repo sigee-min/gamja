@@ -14,7 +14,7 @@ use self::{
     agents::{apply_commit_failover_update, apply_restore_group_quorum, apply_upsert_agent},
     autopilot::{
         apply_admin_audit_and_state, apply_advance_cluster_epoch, apply_record_promotion_audit,
-        apply_set_agents_state, apply_upsert_placement_policy,
+        apply_set_agents_state, apply_update_erasure_policy, apply_upsert_placement_policy,
     },
     cluster::apply_upsert_replica_group,
     dedup::apply_deduplicated_command,
@@ -306,6 +306,9 @@ fn apply_topology_command(
             cmd.reported_at_ms,
             cmd.audit,
         ),
+        ControllerCommand::UpdateErasurePolicy { update, audit } => {
+            apply_update_erasure_policy(tx, meta, *update, *audit)
+        }
         ControllerCommand::UpsertPlacementPolicy { policy, audit } => {
             apply_upsert_placement_policy(tx, meta, *policy, *audit)
         }

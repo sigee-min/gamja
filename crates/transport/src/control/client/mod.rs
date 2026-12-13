@@ -17,9 +17,9 @@ use crate::rpc::http_ctrl::HttpCtrlClient;
 use contracts::{
     controller::{
         AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
-        ClusterSnapshot, DrainNodeReply, DrainNodeRequest, ForceRecoverReply, ForceRecoverRequest,
-        HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatReply, HeartbeatRequest,
-        IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord,
+        ClusterSnapshot, DrainNodeReply, DrainNodeRequest, ErasurePolicyUpdate, ForceRecoverReply,
+        ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatReply,
+        HeartbeatRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord,
         RevokeJoinTokenRequest, WatchTopologyDeltaReply, WatchTopologyDeltaRequest, binary_codec,
         validate_node_id,
     },
@@ -314,6 +314,14 @@ impl ControllerClient {
     ) -> Result<PlacementPolicyRecord> {
         policy.validate()?;
         self.post_json("/v1/ctrl/placement-policy", policy, None)
+    }
+
+    pub fn update_erasure_policy(
+        &self,
+        update: &ErasurePolicyUpdate,
+    ) -> Result<PlacementPolicyRecord> {
+        update.validate()?;
+        self.post_json("/v1/ctrl/placement-policy/erasure", update, None)
     }
 
     pub fn get_placement_policy(&self, policy_id: Option<&str>) -> Result<PlacementPolicyRecord> {

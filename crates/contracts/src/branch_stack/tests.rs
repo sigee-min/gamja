@@ -6,14 +6,35 @@ use crate::{
 use std::path::{Path, PathBuf};
 
 #[test]
+fn stack_and_request_ids_share_canonical_wire_vectors() {
+    for (timestamp, entropy, expected) in [
+        (0, [0; 10], "00000000000000000000000000"),
+        (1 << 48, [0; 10], "00000000000000000000000000"),
+        (
+            0xABCD_018B_CDEF_1234,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "01HF6YY4HM000G40R40M30E209",
+        ),
+        (u64::MAX, [255; 10], "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"),
+    ] {
+        let request = crate::RequestId::from_ulid(
+            Ulid::mint(timestamp, |buf| {
+                buf.copy_from_slice(&entropy);
+                Ok(())
+            })
+            .unwrap(),
+        );
+        assert_eq!(request.to_ascii_bytes().as_slice(), expected.as_bytes());
+        assert_eq!(encode_ulid_bytes(timestamp, &entropy), expected);
+        assert_eq!(request.to_string(), expected);
+    }
+}
+
+#[test]
 fn ulid_format_and_member_branch_id_are_valid() {
     let id = generate_stack_ulid(1_700_000_000_123).unwrap();
     assert_eq!(id.len(), 26);
     assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
-
-    let det = encode_ulid_bytes(0x018B_CDEF_1234, &[0xAB; 10]);
-    assert_eq!(det.len(), 26);
-    assert_eq!(det, encode_ulid_bytes(0x018B_CDEF_1234, &[0xAB; 10]));
 
     let bid = stack_member_branch_id(&id, MemberService::S3, 0).unwrap();
     assert!(bid.as_str().starts_with(&format!("stk/{id}/s3/00")));

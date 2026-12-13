@@ -22,9 +22,18 @@ pub const MAX_BRANCH_OWNER_BYTES: usize = 512;
 /// Holds the exact canonical principal string (`sub` -> `role_session_name` -> `userid`) used
 /// by Console and IAM authorization. Validates non-empty, bounded length, and canonical token
 /// form on construction and deserialization.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub struct BranchOwner(String);
+
+impl Serialize for BranchOwner {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
 
 impl BranchOwner {
     /// Parse and validate a canonical branch owner string.
@@ -195,6 +204,24 @@ mod tests {
     use super::*;
     use crate::authz::{AuthMethod, AuthenticatedPrincipalSpec, PrincipalKind};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn owner_round_trips_as_a_plain_string_in_json_and_rpc() -> Result<()> {
+        use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
+        use model::binary::Magic;
+        let raw = r#"team/감자"alice"#;
+        let owner = BranchOwner::parse(raw)?;
+        let json = serde_json::to_vec(&owner).unwrap();
+        assert_eq!(json, serde_json::to_vec(raw).unwrap());
+        assert_eq!(serde_json::from_slice::<BranchOwner>(&json).unwrap(), owner);
+        let wire = encode_rpc_wire(Magic::BranchRpcWire, &owner)?;
+        assert_eq!(wire, encode_rpc_wire(Magic::BranchRpcWire, &raw)?);
+        assert_eq!(
+            decode_rpc_wire::<BranchOwner>(Magic::BranchRpcWire, &wire)?,
+            owner
+        );
+        Ok(())
+    }
 
     #[test]
     fn branch_owner_validation_and_principal_conversion() -> Result<()> {
