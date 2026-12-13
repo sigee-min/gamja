@@ -1,5 +1,8 @@
 //! Each bounded page, including its retry checkpoint, is one SQL transaction.
-use super::{RdbBranchAdapter, delta::Delta};
+use super::{
+    RdbBranchAdapter,
+    delta::{Delta, DeltaCut},
+};
 use crate::mvcc::BeginTxParams;
 use branch::{
     codec::{MergeProgress, decode_merge_progress},
@@ -82,6 +85,7 @@ impl RdbBranchAdapter<'_> {
                 progress = prior;
             }
         }
+        let mut preflight = req.strategy == MergeStrategy::FailOnConflict;
         loop {
             // The checkpoint already binds the source id. Replace its overlay
             // prefix with the revision so even maximum-length keys still fit.
@@ -98,13 +102,13 @@ impl RdbBranchAdapter<'_> {
                     ))
                 })
                 .transpose()?;
-            let delta = self.delta(&DiffBranchReq {
+            let (cut, delta) = self.delta(&DiffBranchReq {
                 source_branch: req.source_branch.clone(),
                 target_branch: req.target_branch.clone(),
                 cursor: resume.as_ref().map(|(_, key)| key.clone()),
                 limit: None,
             })?;
-            if resume.is_some_and(|(revision, _)| revision != delta.source_revision) {
+            if resume.is_some_and(|(revision, _)| revision != cut.source_revision) {
                 return Err(Error::conflict(
                     "SQL merge source changed; start a new merge",
                 ));
@@ -118,16 +122,13 @@ impl RdbBranchAdapter<'_> {
                 return Err(Error::conflict("RdbSchemaDrift"));
             }
             if req.strategy == MergeStrategy::FailOnConflict {
-                let conflicts = delta
-                    .page
-                    .entries
-                    .iter()
-                    .filter(|e| conflict(e))
-                    .cloned()
-                    .collect::<Vec<_>>();
+                // Check the remaining rows once on the first publication cut.
+                // Later writes still need fresh page checks against concurrent DML.
+                let conflicts = self.merge_conflicts(&cut, &delta.page, preflight)?;
                 if !conflicts.is_empty() {
                     return Ok(report(progress, conflicts));
                 }
+                preflight = false;
             }
             progress.next_cursor = delta
                 .page
@@ -136,21 +137,51 @@ impl RdbBranchAdapter<'_> {
                 .map(|cursor| -> Result<_> {
                     let key = model::hex::decode_vec(cursor)?;
                     let (_, raw) = keys::decode_branch_overlay_key(&key)?;
-                    Ok([delta.source_revision.to_be_bytes().as_slice(), raw].concat())
+                    Ok([cut.source_revision.to_be_bytes().as_slice(), raw].concat())
                 })
                 .transpose()?;
             progress.completed = progress.next_cursor.is_none();
             progress.merged_at_ms = now_ms();
-            self.apply_page(&db, &delta, &mut progress)?;
+            self.apply_page(&db, &cut, &delta, &mut progress)?;
             if progress.completed {
                 return Ok(report(progress, vec![]));
             }
         }
     }
 
+    fn merge_conflicts(
+        &self,
+        cut: &DeltaCut,
+        first: &DiffPage,
+        preflight: bool,
+    ) -> Result<Vec<BranchDiffEntry>> {
+        let conflicts = |page: &DiffPage| {
+            page.entries
+                .iter()
+                .filter(|e| conflict(e))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let found = conflicts(first);
+        if !preflight || !found.is_empty() {
+            return Ok(found);
+        }
+        let mut cursor = first.next_cursor.clone();
+        while let Some(key) = cursor {
+            let page = self.scan_rows(cut, Some(&key), MAX_BRANCH_DIFF_LIMIT)?.page;
+            let found = conflicts(&page);
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            cursor = page.next_cursor;
+        }
+        Ok(vec![])
+    }
+
     fn apply_page(
         &self,
         db: &crate::catalog::DatabaseMeta,
+        cut: &DeltaCut,
         delta: &Delta,
         progress: &mut MergeProgress,
     ) -> Result<()> {
@@ -161,12 +192,9 @@ impl RdbBranchAdapter<'_> {
                 branch: None,
                 isolation: RdbIsolationLevel::Serializable,
                 read_only: false,
-                store: delta.store.clone(),
+                store: cut.store.clone(),
                 slab: self.engine.slab.clone(),
-                durability: self
-                    .engine
-                    .store_router
-                    .durability_for_store(&delta.store)?,
+                durability: self.engine.store_router.durability_for_store(&cut.store)?,
             })
             .map_err(Error::backend)?;
         let session = RdbSessionContext {
@@ -190,7 +218,7 @@ impl RdbBranchAdapter<'_> {
                 let DiffKey::Rdb { pk, .. } = &entry.key else {
                     return Err(Error::conflict("RdbSchemaDrift"));
                 };
-                let table = delta
+                let table = cut
                     .tables
                     .get(oid)
                     .ok_or_else(|| Error::conflict("RdbSchemaDrift"))?;
@@ -211,7 +239,7 @@ impl RdbBranchAdapter<'_> {
             }
             manager
                 .with_tx_mut(tx_id, |tx| {
-                    tx.merge = Some((delta.seq, progress.clone()));
+                    tx.merge = Some((cut.seq, progress.clone()));
                     Ok(())
                 })
                 .map_err(Error::backend)

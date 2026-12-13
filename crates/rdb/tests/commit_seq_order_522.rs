@@ -1545,6 +1545,75 @@ mod branch_port {
     }
 
     #[tokio::test]
+    async fn second_page_conflict_leaves_main_and_checkpoint_untouched() {
+        let c = TestCluster::with_config(RdbConfig {
+            max_query_bytes: 1024,
+            ..Default::default()
+        });
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(
+            &c,
+            "postgres",
+            "INSERT INTO docs VALUES (1,'first'),(2,'second')",
+        )
+        .await;
+        let (create, mut diff, merge) = requests();
+        assert_eq!(merge.strategy, MergeStrategy::FailOnConflict);
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        port.create_branch(&create).unwrap();
+        let value = "a".repeat(650);
+        sql(
+            &c,
+            "dev",
+            &format!("UPDATE docs SET val='{value}' WHERE id <= 2"),
+        )
+        .await;
+        sql(&c, "postgres", "UPDATE docs SET val='main' WHERE id=2").await;
+
+        let first = port.diff_branches(&diff).unwrap();
+        assert_eq!(first.entries.len(), 1);
+        diff.cursor = Some(first.next_cursor.unwrap());
+        let second = port.diff_branches(&diff).unwrap();
+        assert_eq!(second.entries.len(), 1);
+        assert!(second.next_cursor.is_none());
+
+        let store = c.store_for_db("postgres");
+        let durability = c.router.durability_for(&store);
+        durability.reset_metrics();
+        let report = port.merge_branch(&merge).unwrap();
+        assert_eq!(report.conflicts, second.entries);
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.committed_generation, None);
+        assert!(durability.published_scopes().is_empty());
+        let key = branch::keys::branch_merge_key(merge.merge_id.as_deref().unwrap()).unwrap();
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .get_with(&key, |_| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+        for (id, expected) in [(1, "first"), (2, "main")] {
+            assert_eq!(
+                query_single_text(
+                    &c.engine,
+                    &main,
+                    &format!("SELECT val FROM docs WHERE id={id}")
+                )
+                .await,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn page_two_retry_rejects_source_changes_across_cursor_after_restart() {
         let c = TestCluster::with_config(RdbConfig {
             max_query_bytes: 1024,

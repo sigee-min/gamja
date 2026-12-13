@@ -18,11 +18,18 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use volume::{Snapshot, Store};
 
-pub(super) struct Delta {
+pub(super) struct DeltaCut {
     pub store: Arc<Store>,
     pub seq: u64,
     pub source_revision: u64,
     pub tables: BTreeMap<u32, TableMeta>,
+    snap: Snapshot,
+    meta: BranchRef,
+    prefix: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Delta {
     pub page: DiffPage,
     pub rows: Vec<(u32, Option<Vec<SqlValue>>)>,
 }
@@ -34,7 +41,7 @@ fn hash(row: Option<&[SqlValue]>) -> Option<String> {
 impl RdbBranchAdapter<'_> {
     pub(super) fn diff(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         let _schema = self.engine.schema_guard.lock();
-        Ok(self.delta(req)?.page)
+        Ok(self.delta(req)?.1.page)
     }
 
     fn schema(
@@ -97,7 +104,7 @@ impl RdbBranchAdapter<'_> {
         Ok((tables, drift))
     }
 
-    pub(super) fn delta(&self, req: &DiffBranchReq) -> Result<Delta> {
+    pub(super) fn delta(&self, req: &DiffBranchReq) -> Result<(DeltaCut, Delta)> {
         req.validate()?;
         let meta = self.get_branch(&req.source_branch)?;
         let BranchScope::Database(name) = &meta.scope else {
@@ -127,17 +134,19 @@ impl RdbBranchAdapter<'_> {
             return Err(Error::conflict("branch changed"));
         }
         let (tables, drift) = self.schema(&main, &child)?;
-        let mut delta = Delta {
+        let cut = DeltaCut {
             store,
             source_revision: super::read_branch_state_snap(&snap, &req.source_branch)?
                 .last_overlay_gen,
             seq: read_persisted_commit_seq_snap(&snap)?,
             tables,
-            page: DiffPage::default(),
-            rows: vec![],
+            prefix: keys::branch_overlay_key(&req.source_branch, &db_row_prefix(main.db_id))?,
+            snap,
+            meta,
         };
         let limit = req.limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT);
         if !drift.is_empty() {
+            let mut delta = Delta::default();
             let offset = match req.cursor.as_deref() {
                 None => 0,
                 Some(c) => c
@@ -150,20 +159,29 @@ impl RdbBranchAdapter<'_> {
                 delta.page.next_cursor = Some(format!("ddl/{}", offset + limit));
             }
             delta.page.entries = drift.into_iter().skip(offset).take(limit).collect();
-            return Ok(delta);
+            return Ok((cut, delta));
         }
-        let prefix = keys::branch_overlay_key(&req.source_branch, &db_row_prefix(main.db_id))?;
-        let mut cursor = req
-            .cursor
-            .as_deref()
-            .map(model::hex::decode_vec)
-            .transpose()?;
-        if cursor.as_ref().is_some_and(|k| !k.starts_with(&prefix)) {
+        let delta = self.scan_rows(&cut, req.cursor.as_deref(), limit)?;
+        Ok((cut, delta))
+    }
+
+    pub(super) fn scan_rows(
+        &self,
+        cut: &DeltaCut,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Delta> {
+        let mut delta = Delta::default();
+        let prefix = &cut.prefix;
+        let mut cursor = cursor.map(model::hex::decode_vec).transpose()?;
+        if cursor.as_ref().is_some_and(|k| !k.starts_with(prefix)) {
             return Err(Error::InvalidArgument("invalid RDB cursor".into()));
         }
         let mut bytes = 0usize;
         loop {
-            let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit.min(64))?;
+            let page = cut
+                .snap
+                .scan_prefix(prefix, cursor.as_deref(), limit.min(64))?;
             if page.entries.is_empty() {
                 break;
             }
@@ -172,12 +190,12 @@ impl RdbBranchAdapter<'_> {
                     key.get(prefix.len()..prefix.len() + 4)
                         .ok_or_else(|| Error::corruption("short RDB overlay key"))?,
                 )?;
-                let t = delta
+                let t = cut
                     .tables
                     .get(&oid)
                     .ok_or_else(|| Error::conflict("RdbSchemaDrift"))?;
                 let (_, raw) = keys::decode_branch_overlay_key(key)?;
-                if let Some((entry, row)) = self.row(&snap, &meta, t, raw, value)? {
+                if let Some((entry, row)) = self.row(&cut.snap, &cut.meta, t, raw, value)? {
                     let size = row.as_ref().map_or(0, |r| encode_order_key(r).len()) + key.len();
                     bytes = bytes.saturating_add(size);
                     if delta.page.entries.len() == limit
