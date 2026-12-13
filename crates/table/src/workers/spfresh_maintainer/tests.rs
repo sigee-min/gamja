@@ -321,7 +321,7 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
         list_count: 2,
         next_record_id: old_manifest.next_record_id,
         max_seen_version: 3,
-        max_ops: 10, // Forces multi-batch deletion across directory tx + follow-up batches.
+        max_ops: 10, // Forces multi-batch deletion before the directory tx.
         max_bytes: 256 * 1024,
     };
     let mut state = PersistState::new(None, Vec::new(), initial_inventory);
@@ -420,8 +420,7 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
     }];
 
     // Interleave already-absent (e.g. cold-only) list IDs 99 and 100 with hot deleted lists.
-    // With max_ops = 5, the directory-publication tx writes CentroidDirectory + manifest with
-    // zero pre-manifest deletions, and every remaining list deletes in subsequent batches.
+    // With max_ops = 5, delete-only batches must prepare before publication.
     let outcome = LireOutcome {
         directory: new_dir,
         updated_lists: Vec::new(),
@@ -452,19 +451,22 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
     let mut state = PersistState::new(None, Vec::new(), initial_inventory);
 
     let mut tx_count = 0usize;
-    let mut observed_dir_tx_with_pending_deletes = false;
+
     while !state.is_complete(&plan) {
         let invalidated_now = engine.execute_write_tx(tid, &ctx, |tx| {
             stage_tx_batch(tx, &target, &plan, &mut state)
         })?;
         tx_count += 1;
         if invalidated_now {
-            engine.invalidate_spfresh_index(tid, vidx_id);
-            if state.del_list_idx < outcome.deleted_list_ids.len() {
-                observed_dir_tx_with_pending_deletes = true;
-            }
+            assert_eq!(state.del_list_idx, outcome.deleted_list_ids.len());
+            engine.drain_lire(&ctx)?;
+        } else {
+            assert!(!state.dir_written);
+            assert_eq!(
+                read_manifest(&store.snapshot()?, tid, vidx_id)?,
+                old_manifest
+            );
         }
-        assert!(state.dir_written);
         let snap = store.snapshot()?;
         let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
         let persisted = read_manifest(&snap, tid, vidx_id)?;
@@ -476,10 +478,6 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
         assert_eq!(state.final_total_bytes, persisted.total_bytes);
     }
 
-    assert!(
-        observed_dir_tx_with_pending_deletes,
-        "test must exercise post-directory deleted-list batches"
-    );
     assert!(tx_count >= 5, "expected >= 5 txs, got {tx_count}");
     assert_eq!(
         state.inventory.hot_extent_bytes,
@@ -729,6 +727,14 @@ fn reconciles_already_inflated_manifest_across_quiescent_noop_mutation_and_reope
     };
     assert!(baseline.list_keys >= 4);
 
+    use super::persist::INVENTORY_VISITS;
+    INVENTORY_VISITS.set(0);
+    assert_eq!(
+        maint.maintain_once(tid, "vec-idx")?.segment_bytes,
+        baseline.total_bytes()
+    );
+    assert_eq!(INVENTORY_VISITS.get(), 0);
+
     // 1. Simulate a pre-upgrade #1524 inflated manifest (+10 KiB) with no pending deltas.
     let inflated = overwrite_manifest_total_bytes(
         &engine,
@@ -743,6 +749,12 @@ fn reconciles_already_inflated_manifest_across_quiescent_noop_mutation_and_reope
 
     let r_quiescent = maint.maintain_once(tid, "vec-idx")?;
     assert_eq!(r_quiescent.segment_bytes, baseline.total_bytes());
+    assert_eq!(
+        INVENTORY_VISITS.replace(0),
+        baseline.list_keys + baseline.raw_keys
+    );
+    maint.maintain_once(tid, "vec-idx")?;
+    assert_eq!(INVENTORY_VISITS.get(), 0);
     {
         let snap = store.snapshot()?;
         assert_eq!(
@@ -1092,7 +1104,7 @@ fn stage_tx_batch_atomically_deducts_pruned_cold_extents_and_reconciles_inflated
         list_count: 2,
         next_record_id: old_manifest.next_record_id,
         max_seen_version: 3,
-        max_ops: 5, // Forces directory tx + separate follow-up hot-list delete txs.
+        max_ops: 5, // Force staging before the directory switch.
         max_bytes: 256 * 1024,
     };
     let mut state = PersistState::new(updated_cold_manifest, removed_cold_ptrs, initial_inventory);
@@ -1103,10 +1115,21 @@ fn stage_tx_batch_atomically_deducts_pruned_cold_extents_and_reconciles_inflated
             stage_tx_batch(tx, &target, &plan, &mut state)
         })?;
         tx_count += 1;
-        if invalidated_now {
-            engine.invalidate_spfresh_index(tid, vidx_id);
+        if !invalidated_now {
+            assert!(!state.dir_written);
+            let snap = store.snapshot()?;
+            assert_eq!(
+                measure_retained_logical_inventory(
+                    &snap,
+                    &target,
+                    load_cold_manifest_snap(&snap, slab.as_ref(), tid, vidx_id)?.as_ref()
+                )?,
+                initial_inventory
+            );
+            continue;
         }
         assert!(state.dir_written);
+        engine.drain_lire(&ctx)?;
         let snap = store.snapshot()?;
         let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
         let persisted = read_manifest(&snap, tid, vidx_id)?;
@@ -1396,7 +1419,7 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
         let (target, config) = maint.resolve_index(tid, "vec-idx")?;
         let snap = engine.store().snapshot()?;
         let old = super::load_index_state(&snap, cluster.slab.as_ref(), &target, config)?;
-        let batch = super::collect_delta_batch(&snap, &target, &old.old_manifest)?;
+        let batch = super::collect_delta_batch(&snap, &target, &old.old_manifest, None, 64 * 1024)?;
         let (outcome, cold, ptrs) = super::apply_delta_mutations(
             engine,
             &snap,
@@ -1472,5 +1495,533 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
         .env(ROOT, dir.path())
         .status()?;
     assert!(status.success() && dir.path().join("verified").is_file());
+    Ok(())
+}
+
+#[test]
+fn interrupted_delete_only_publication_recovers_before_maintenance() -> Result<()> {
+    use crate::test_support::{
+        K4TableCluster, assert_zero_residual_storage, slab_live_extent_count, vec_req,
+    };
+    use contracts::table::VectorSearchPort;
+    const ROOT: &str = "SPFRESH_DELETE_RECOVERY_ROOT";
+    const TAG: &str = "lire-delete";
+    let tid = TableId(721);
+    let index = keys::deterministic_index_id("vec-idx");
+    let ctx = WriteContext {
+        table_id: tid,
+        kind: WriteOpKind::VectorCompact,
+    };
+    let dim = 64;
+    let query = vec_req(tid, "vec-idx", unit_vec(77, dim), 1);
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.activate_vector_directory_format()?;
+            for replica in [engine, &cluster.follower_engines[shard]] {
+                let snap = replica.store().snapshot()?;
+                assert!(snap.get(&keys::lire_commit_key(tid)?)?.is_none());
+                for prefix in [
+                    keys::LireKeys::new(tid, index)?.prefix,
+                    keys::spfresh_dir_release_prefix(tid, index)?,
+                ] {
+                    assert!(snap.scan_prefix(&prefix, None, 1)?.entries.is_empty());
+                }
+                let retained =
+                    measure_retained_logical_bytes(&snap, cluster.slab.as_ref(), tid, index)?;
+                let count = if shard < 2 { 5 } else { 1 };
+                assert_eq!((retained.list_keys, retained.raw_keys), (count, count));
+                let manifest = read_manifest(&snap, tid, index)?;
+                assert_eq!(manifest.total_bytes, retained.total_bytes());
+                assert_eq!(manifest.list_count as usize, count);
+                if shard >= 2 {
+                    let hits = replica.vector_query(&query)?.hits;
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].key, tkey("live", Some(1)));
+                    assert!(hits[0].score.abs() < 1e-5);
+                }
+            }
+            // After the two rolled-back tables are dropped, all remaining
+            // live rows, lists and directories fit inline.
+            if shard == 3 {
+                assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+            }
+            engine.delete_table(tid)?;
+        }
+        assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+        assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
+        return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
+    }
+    let mut cluster = K4TableCluster::new(TAG)?;
+    assert!(cluster.shard_count() >= 4);
+    for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+        engine.create_table(&full_schema(
+            tid,
+            TAG,
+            QuantizationKind::Float32,
+            dim as u16,
+            1,
+        ))?;
+        put(
+            engine,
+            tid,
+            make_item("live", 1, 1, "c", "t", None, Some(query.vector.clone())),
+        )?;
+        let maint = SpfreshMaintainer::new(engine);
+        maint.maintain_once(tid, "vec-idx")?;
+        let (target, config) = maint.resolve_index(tid, "vec-idx")?;
+        let old = super::load_index_state(
+            &engine.store().snapshot()?,
+            cluster.slab.as_ref(),
+            &target,
+            config,
+        )?;
+        let mut dir = old.dir.clone();
+        let mut manifest = old.old_manifest;
+        let mut ids = Vec::new();
+        // Add four spilled lists without changing the real survivor's map.
+        for id in 10..14 {
+            let list = build_posting_list(&dir.config, id, 1, u64::from(id) * 100, 32)?;
+            ids.push(id);
+            dir.entries.push(DirEntry {
+                list_id: id,
+                version: 1,
+                count: 32,
+                centroid: list.centroid.clone(),
+            });
+            engine.execute_write_tx(tid, &ctx, |tx| {
+                store_io::write_posting_list(tx, tid, index, &list)
+            })?;
+        }
+        dir.next_list_id = 14;
+        engine.execute_write_tx(tid, &ctx, |tx| {
+            store_io::write_centroid_directory_tx(tx, tid, index, &dir)
+        })?;
+        let inventory =
+            measure_retained_logical_inventory(&engine.store().snapshot()?, &target, None)?;
+        manifest.list_count = 5;
+        manifest.vector_count += 128;
+        manifest.total_bytes = inventory.total_bytes();
+        engine.execute_write_tx(tid, &ctx, |tx| {
+            tx.put(&old.manifest_key, &manifest.encode())
+        })?;
+        let mut directory = old.dir;
+        directory.next_list_id = dir.next_list_id;
+        directory.global_version += 1;
+        let outcome = LireOutcome {
+            directory,
+            updated_lists: vec![],
+            deleted_list_ids: ids,
+            moved_records: vec![],
+            splits: 0,
+            merges: 4,
+            reassigned_vectors: 0,
+        };
+        let plan = PersistPlan {
+            manifest_key: &old.manifest_key,
+            outcome: &outcome,
+            kv_ops: &[],
+            delta_keys_to_clear: &[],
+            vector_count: 1,
+            list_count: 1,
+            next_record_id: manifest.next_record_id,
+            max_seen_version: manifest.next_record_version,
+            max_ops: 5,
+            max_bytes: 64 * 1024,
+        };
+        let mut state = PersistState::new(None, vec![], inventory);
+        while !state.dir_written {
+            engine.execute_write_tx(tid, &ctx, |tx| {
+                stage_tx_batch(tx, &target, &plan, &mut state)
+            })?;
+            if shard == 0 || (shard == 1 && state.del_list_idx == 4) {
+                break;
+            }
+        }
+        assert_eq!(state.dir_written, shard >= 2);
+        assert!(
+            engine
+                .store()
+                .snapshot()?
+                .get(&keys::lire_commit_key(tid)?)?
+                .is_some()
+        );
+        if shard == 3 {
+            TableEngine::interrupt_lire_after(2);
+            assert!(engine.recover_lire(&ctx).is_err());
+        }
+    }
+    let dir = cluster._owned_dir.take().unwrap();
+    drop(cluster);
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!(
+            "{module}::interrupted_delete_only_publication_recovers_before_maintenance"
+        ))
+        .env(ROOT, dir.path())
+        .status()?;
+    assert!(status.success() && dir.path().join("verified").is_file());
+    Ok(())
+}
+
+#[test]
+fn lire_visits_each_slab_replacement_once_and_resumes_mid_page() -> Result<()> {
+    use crate::engine::codec::encode_raw_or_slab_owned_tx;
+    use crate::test_support::{
+        K4TableCluster, assert_zero_residual_storage, slab_live_extent_count,
+    };
+    let mut cluster = K4TableCluster::new("lire-pages")?;
+    let tid = TableId(722);
+    let index = keys::deterministic_index_id("vec-idx");
+    let ctx = WriteContext {
+        table_id: tid,
+        kind: WriteOpKind::VectorCompact,
+    };
+    let log = keys::LireKeys::new(tid, index)?;
+    for (shard, count) in [1, 128, 256, 128].into_iter().enumerate() {
+        let engine = &cluster.primary_engines[shard];
+        engine.create_table(&full_schema(
+            tid,
+            "lire-pages",
+            QuantizationKind::Float32,
+            8,
+            1,
+        ))?;
+        for start in (0..count).step_by(16) {
+            engine.execute_write_tx(tid, &ctx, |tx| {
+                for id in start..(start + 16).min(count) {
+                    let live = keys::vec_raw_extent_key(tid, index, id)?;
+                    let stored = encode_raw_or_slab_owned_tx(tx, vec![42; 8192], None)?;
+                    tx.put(&live, &stored)?;
+                    tx.put(&log.staged(&live)?, b"replacement")?;
+                }
+                tx.mark_lire(tid, index, true)
+            })?;
+        }
+        assert!(slab_live_extent_count(&cluster.slab) > 0);
+        TableEngine::take_lire_visits();
+        if shard == 3 {
+            TableEngine::interrupt_lire_after(64);
+            assert!(engine.recover_lire(&ctx).is_err());
+            assert_eq!(TableEngine::take_lire_visits(), 128);
+            cluster.restart();
+            cluster.primary_engines[shard].recover_lire(&ctx)?;
+            assert_eq!(TableEngine::take_lire_visits(), 64);
+        } else {
+            engine.recover_lire(&ctx)?;
+            assert_eq!(TableEngine::take_lire_visits(), count as usize);
+        }
+        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+        for replica in [
+            &cluster.primary_engines[shard],
+            &cluster.follower_engines[shard],
+        ] {
+            let snap = replica.store().snapshot()?;
+            assert!(snap.scan_prefix(&log.prefix, None, 1)?.entries.is_empty());
+            assert!(
+                snap.scan_prefix(&keys::spfresh_dir_release_prefix(tid, index)?, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+            for id in 0..count {
+                assert_eq!(
+                    snap.get(&keys::vec_raw_extent_key(tid, index, id)?)?
+                        .as_deref(),
+                    Some(b"replacement".as_slice())
+                );
+            }
+        }
+        cluster.primary_engines[shard].delete_table(tid)?;
+    }
+    assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
+    Ok(())
+}
+
+#[test]
+fn bounded_delta_windows_survive_restart_and_follower_promotion() -> Result<()> {
+    use crate::test_support::{
+        K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage, vec_req,
+    };
+    use contracts::table::VectorSearchPort;
+    const ROOT: &str = "SPFRESH_WINDOW_RECOVERY_ROOT";
+    const TAG: &str = "windows";
+    // Overflow the default K4 transaction budget with a small number of rows.
+    const DIM: usize = 3072;
+    const ROWS: i64 = 40;
+    let tid = TableId(723);
+    let index = keys::deterministic_index_id("vec-idx");
+    let prefix = keys::vec_delta_index_prefix(tid, index)?;
+
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            let maint = SpfreshMaintainer::new(engine);
+            let first = read_manifest(&engine.store().snapshot()?, tid, index)?.vector_count as i64;
+            assert!((1..ROWS).contains(&first));
+            let mut replacement_score = None;
+            for compacted in [first, ROWS] {
+                for replica in [engine, &cluster.follower_engines[shard]] {
+                    let snap = replica.store().snapshot()?;
+                    assert_eq!(
+                        read_manifest(&snap, tid, index)?.vector_count,
+                        compacted as u64
+                    );
+
+                    let pending = snap.scan_prefix(&prefix, None, ROWS as usize + 1)?;
+                    assert_eq!(pending.entries.len(), (ROWS - compacted) as usize);
+                    for (i, (key, value)) in (compacted..ROWS).zip(&pending.entries) {
+                        assert_eq!(
+                            *key,
+                            keys::vec_delta_key(tid, index, &tkey("row", Some(i)))?
+                        );
+                        assert_eq!(
+                            *value,
+                            crate::engine::codec::encode_vec_delta_live(&unit_vec(i as u64, DIM))?
+                        );
+                    }
+                    // Row zero was overwritten. The remaining rows must win
+                    // their own searches both as deltas and as postings.
+                    for i in std::iter::once(0).chain(first..ROWS) {
+                        let seed = if i == 0 { 777 } else { i as u64 };
+                        let query = vec_req(tid, "vec-idx", unit_vec(seed, DIM), 1);
+                        let hits = replica.vector_query(&query)?.hits;
+                        assert_eq!(hits.len(), 1);
+                        assert_eq!(hits[0].key, tkey("row", Some(i)));
+                        assert!(hits[0].score.abs() < 1e-5);
+                        if i == 0 {
+                            assert_eq!(
+                                hits[0].score,
+                                *replacement_score.get_or_insert(hits[0].score)
+                            );
+                        }
+                    }
+                }
+                if compacted == first {
+                    assert_eq!(
+                        maint.maintain_once(tid, "vec-idx")?.compacted_vectors,
+                        ROWS as u64
+                    );
+                }
+            }
+            super::persist::INVENTORY_VISITS.set(0);
+            put(
+                engine,
+                tid,
+                make_item("row", ROWS, ROWS, "c", "t", None, Some(unit_vec(42, DIM))),
+            )?;
+            assert_eq!(
+                maint.maintain_once(tid, "vec-idx")?.compacted_vectors,
+                ROWS as u64 + 1
+            );
+            assert_eq!(super::persist::INVENTORY_VISITS.get(), 0);
+            engine.delete_table(tid)?;
+        }
+        assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+        assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
+        return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
+    }
+
+    struct StopAfterWindow {
+        replica: Arc<ReplicatedTableKvBridge>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+    impl KvDurabilityPort for StopAfterWindow {
+        fn before_write(&self, id: u64) -> Result<()> {
+            self.replica.before_write(id)
+        }
+        fn commit_kv_ops(&self, id: u64, ops: &[u8]) -> Result<bool> {
+            self.replica.commit_kv_ops(id, ops)
+        }
+        fn commit_kv_ops_with_generation(&self, id: u64, ops: &[u8]) -> Result<Option<u64>> {
+            self.replica.commit_kv_ops_with_generation(id, ops)
+        }
+        fn after_commit(&self, id: u64, generation: u64) -> Result<()> {
+            self.replica.after_commit(id, generation)?;
+            if self.armed.swap(false, Ordering::Relaxed) {
+                return Err(model::Error::backend_message("window interrupted"));
+            }
+            Ok(())
+        }
+    }
+    let mut cluster = K4TableCluster::new(TAG)?;
+    assert!(cluster.shard_count() >= 4);
+    for (store, follower) in cluster.primary_stores.iter().zip(&cluster.follower_stores) {
+        let stop = Arc::new(StopAfterWindow {
+            replica: ReplicatedTableKvBridge::primary(store.clone(), follower.clone()),
+            armed: Default::default(),
+        });
+        let engine = &TableEngine::with_bridge(
+            store.clone(),
+            stop.clone(),
+            cluster.slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
+        engine.create_table(&full_schema(
+            tid,
+            TAG,
+            QuantizationKind::Float32,
+            DIM as u16,
+            1,
+        ))?;
+        let maint = SpfreshMaintainer::new(engine);
+        let (target, _) = maint.resolve_index(tid, "vec-idx")?;
+        let (_, budget) = super::tx_batch_limits(engine);
+        for i in 0..ROWS {
+            put(
+                engine,
+                tid,
+                make_item("row", i, i, "c", "t", None, Some(unit_vec(i as u64, DIM))),
+            )?;
+        }
+        let batch = super::collect_delta_batch(
+            &store.snapshot()?,
+            &target,
+            &VecIndexManifest::default(),
+            None,
+            budget,
+        )?;
+        assert!(batch.resume.is_some());
+        let retained = batch
+            .delta_keys_to_clear
+            .iter()
+            .map(|d| d.key.capacity() + d.vector.as_ref().unwrap().capacity() * size_of::<f32>())
+            .sum::<usize>();
+        assert!(retained <= budget);
+        let replacement = unit_vec(777, DIM);
+        let first = &batch.delta_keys_to_clear[0];
+        assert_eq!(
+            first.key,
+            keys::vec_delta_key(tid, target.vidx_id, &tkey("row", Some(0)))?
+        );
+        put(
+            engine,
+            tid,
+            make_item("row", 0, 0, "c", "t", None, Some(replacement.clone())),
+        )?;
+        let ctx = WriteContext {
+            table_id: tid,
+            kind: WriteOpKind::VectorCompact,
+        };
+        super::clear_delta_keys(engine, tid, &ctx, std::slice::from_ref(first), None)?;
+        assert_eq!(
+            store.snapshot()?.get(&first.key)?.as_deref(),
+            Some(crate::engine::codec::encode_vec_delta_live(&replacement)?.as_slice())
+        );
+        let expected_first_window = batch.pending_upserts.len() as u64;
+
+        stop.armed.store(true, Ordering::Relaxed);
+        let err = maint.maintain_once(tid, "vec-idx").unwrap_err();
+        assert!(
+            matches!(err, model::Error::Backend(source) if source.to_string() == "window interrupted")
+        );
+        for replica in [store, follower] {
+            assert_eq!(
+                read_manifest(&replica.snapshot()?, tid, index)?.vector_count,
+                expected_first_window
+            );
+        }
+        assert!(
+            !engine
+                .vec_delta_tracker(tid, index)
+                .is_clean_empty_at(store.generation()?)
+        );
+    }
+    let dir = cluster._owned_dir.take().unwrap();
+    drop(cluster);
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!(
+            "{module}::bounded_delta_windows_survive_restart_and_follower_promotion"
+        ))
+        .env(ROOT, dir.path())
+        .status()?;
+    assert!(status.success() && dir.path().join("verified").is_file());
+    Ok(())
+}
+
+#[test]
+fn maintenance_defers_higher_keys_appended_between_windows() -> Result<()> {
+    use crate::test_support::vec_req;
+    use contracts::table::VectorSearchPort;
+    const DIM: usize = 1024;
+    const TID: TableId = TableId(724);
+
+    fn insert(engine: &TableEngine, i: i64) -> Result<()> {
+        put(
+            engine,
+            TID,
+            make_item("row", i, i, "c", "t", None, Some(unit_vec(i as u64, DIM))),
+        )
+    }
+
+    #[derive(Default)]
+    struct AppendOnce(parking_lot::Mutex<std::sync::Weak<TableEngine>>);
+    impl KvDurabilityPort for AppendOnce {
+        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            // Disarm before the inserts invoke their own commit callbacks.
+            let writer = std::mem::take(&mut *self.0.lock());
+            if let Some(engine) = writer.upgrade() {
+                let vidx = keys::deterministic_index_id("vec-idx");
+                let count = read_manifest(&engine.store.snapshot()?, TID, vidx)?.vector_count;
+                assert!((1..40).contains(&count));
+                insert(&engine, 40)?;
+                insert(&engine, 41)?;
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("append.img"), 32 << 20)?,
+        Limits {
+            max_transfer_bytes: 128 * 1024,
+            ..Limits::default()
+        },
+    )?);
+    let bridge = Arc::new(AppendOnce::default());
+    let engine = Arc::new(TableEngine::with_bridge_for_test(
+        store.clone(),
+        bridge.clone(),
+    ));
+    engine.create_table(&full_schema(
+        TID,
+        "append",
+        QuantizationKind::Float32,
+        DIM as u16,
+        1,
+    ))?;
+    for i in 0..40 {
+        insert(&engine, i)?;
+    }
+    let maint = SpfreshMaintainer::new(&engine);
+    let vidx = keys::deterministic_index_id("vec-idx");
+    let tracker = engine.vec_delta_tracker(TID, vidx);
+    let prefix = keys::vec_delta_index_prefix(TID, vidx)?;
+    *bridge.0.lock() = Arc::downgrade(&engine);
+    assert_eq!(maint.maintain_once(TID, "vec-idx")?.compacted_vectors, 40);
+    assert!(!tracker.is_clean_empty_at(store.generation()?));
+    let pending = store.snapshot()?.scan_prefix(&prefix, None, 3)?;
+    assert_eq!(pending.entries.len(), 2);
+    for (i, (key, _)) in (40..42).zip(&pending.entries) {
+        let expected = tkey("row", Some(i));
+        assert_eq!(*key, keys::vec_delta_key(TID, vidx, &expected)?);
+        let query = vec_req(TID, "vec-idx", unit_vec(i as u64, DIM), 1);
+        assert_eq!(engine.vector_query(&query)?.hits[0].key, expected);
+    }
+    assert_eq!(maint.maintain_once(TID, "vec-idx")?.compacted_vectors, 42);
+    assert!(
+        store
+            .snapshot()?
+            .scan_prefix(&prefix, None, 1)?
+            .entries
+            .is_empty()
+    );
+    assert!(tracker.is_clean_empty_at(store.generation()?));
     Ok(())
 }

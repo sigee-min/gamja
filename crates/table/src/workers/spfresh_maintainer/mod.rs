@@ -66,116 +66,109 @@ impl<'a> SpfreshMaintainer<'a> {
         let delta_tracker = self.engine.vec_delta_tracker(table_id, target.vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
 
-        let generation = self.engine.posting_generation(table_id).upgradable_read();
-        let snap = self.engine.store.snapshot()?;
-        let index_state =
-            load_index_state(&snap, self.engine.slab_port().as_ref(), &target, config)?;
-        let batch = collect_delta_batch(&snap, &target, &index_state.old_manifest)?;
-        let retained_total_bytes = index_state.retained_inventory.total_bytes();
-        let needs_reconcile = index_state.manifest_present
-            && index_state.old_manifest.total_bytes != retained_total_bytes;
-
-        if batch.delta_keys_to_clear.is_empty() {
-            if needs_reconcile {
-                drop(snap);
-                reconcile_manifest_total_bytes(
-                    self.engine,
-                    table_id,
-                    &ctx,
-                    ManifestReconcile {
-                        manifest_key: &index_state.manifest_key,
-                        old_manifest: &index_state.old_manifest,
-                        reconciled_total_bytes: retained_total_bytes,
-                    },
-                )?;
-                let post_gen = self.engine.store.generation()?;
-                delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
-                drop(generation);
-                self.engine.bridge.after_commit(&ctx, post_gen)?;
-            } else {
-                delta_tracker
-                    .mark_clean_empty_if_unchanged(observed_delta_state, snap.generation());
-            }
-            return Ok(CompactVectorsResp {
-                compacted_vectors: index_state.old_manifest.vector_count,
-                segment_bytes: retained_total_bytes,
-            });
-        }
-
-        if batch.pending_upserts.is_empty() && batch.deletes.is_empty() {
-            drop(snap);
-            let manifest_reconcile = needs_reconcile.then_some(ManifestReconcile {
+        let (max_ops, max_bytes) = tx_batch_limits(self.engine);
+        let mut resume = None;
+        loop {
+            let generation = self.engine.posting_generation(table_id).upgradable_read();
+            let snap = self.engine.store.snapshot()?;
+            let index_state = load_index_state(
+                &snap,
+                self.engine.slab_port().as_ref(),
+                &target,
+                config.clone(),
+            )?;
+            let batch =
+                collect_delta_batch(&snap, &target, &index_state.old_manifest, resume, max_bytes)?;
+            let reconcile = index_state.needs_reconcile.then_some(ManifestReconcile {
                 manifest_key: &index_state.manifest_key,
                 old_manifest: &index_state.old_manifest,
-                reconciled_total_bytes: retained_total_bytes,
+                inventory: index_state.retained_inventory,
+                target,
             });
-            clear_delta_keys(
-                self.engine,
-                table_id,
-                &ctx,
-                &batch.delta_keys_to_clear,
-                manifest_reconcile,
-            )?;
+            let result = if batch.pending_upserts.is_empty() && batch.deletes.is_empty() {
+                let result = CompactVectorsResp {
+                    compacted_vectors: index_state.old_manifest.vector_count,
+                    segment_bytes: index_state.retained_inventory.total_bytes(),
+                };
+                if batch.delta_keys_to_clear.is_empty() && reconcile.is_none() {
+                    delta_tracker
+                        .mark_clean_empty_if_unchanged(observed_delta_state, snap.generation());
+                    return Ok(result);
+                }
+                drop(snap);
+                if batch.delta_keys_to_clear.is_empty() {
+                    if let Some(reconcile) = reconcile {
+                        reconcile_manifest_total_bytes(self.engine, table_id, &ctx, reconcile)?;
+                    }
+                } else {
+                    clear_delta_keys(
+                        self.engine,
+                        table_id,
+                        &ctx,
+                        &batch.delta_keys_to_clear,
+                        reconcile,
+                    )?;
+                }
+                drop(generation);
+                result
+            } else {
+                let (outcome, updated_cold_manifest, removed_cold_ptrs) = apply_delta_mutations(
+                    self.engine,
+                    &snap,
+                    &target,
+                    &index_state.dir,
+                    index_state.cold_manifest,
+                    &batch,
+                )?;
+                let kv_batch = build_kv_ops(&snap, &target, &batch, &outcome.moved_records)?;
+                drop(snap);
+
+                let vector_count: u64 = outcome
+                    .directory
+                    .entries
+                    .iter()
+                    .map(|e| e.count as u64)
+                    .sum();
+                let list_count = u32::try_from(outcome.directory.entries.len())
+                    .map_err(|_| Error::InvalidArgument("SPFresh list count exceeds u32".into()))?;
+
+                let plan = PersistPlan {
+                    manifest_key: &index_state.manifest_key,
+                    outcome: &outcome,
+                    kv_ops: &kv_batch.ops,
+                    delta_keys_to_clear: &batch.delta_keys_to_clear,
+                    vector_count,
+                    list_count,
+                    next_record_id: batch.next_record_id,
+                    max_seen_version: kv_batch.max_seen_version,
+                    max_ops,
+                    max_bytes,
+                };
+                let mut state = PersistState::new(
+                    updated_cold_manifest,
+                    removed_cold_ptrs,
+                    index_state.retained_inventory,
+                );
+                let generation = parking_lot::RwLockUpgradableReadGuard::upgrade(generation);
+                persist_mutation_batches(self.engine, &target, &ctx, &plan, &mut state)?;
+                self.record_perf_metrics(&outcome, &state);
+
+                drop(generation);
+                CompactVectorsResp {
+                    compacted_vectors: vector_count,
+                    segment_bytes: state.final_total_bytes,
+                }
+            };
             let post_gen = self.engine.store.generation()?;
-            delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
-            drop(generation);
             self.engine.bridge.after_commit(&ctx, post_gen)?;
-            return Ok(CompactVectorsResp {
-                compacted_vectors: index_state.old_manifest.vector_count,
-                segment_bytes: retained_total_bytes,
-            });
+            // The write epoch spans all windows. Appends beyond the frozen
+            // tail and replacements behind the cursor prevent a false clean mark.
+            resume = batch.resume;
+            if resume.is_none() {
+                delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+                return Ok(result);
+            }
         }
-
-        let (outcome, updated_cold_manifest, removed_cold_ptrs) = apply_delta_mutations(
-            self.engine,
-            &snap,
-            &target,
-            &index_state.dir,
-            index_state.cold_manifest,
-            &batch,
-        )?;
-        let kv_batch = build_kv_ops(&snap, &target, &batch, &outcome.moved_records)?;
-        drop(snap);
-
-        let vector_count: u64 = outcome
-            .directory
-            .entries
-            .iter()
-            .map(|e| e.count as u64)
-            .sum();
-        let list_count = u32::try_from(outcome.directory.entries.len())
-            .map_err(|_| Error::InvalidArgument("SPFresh list count exceeds u32".into()))?;
-
-        let (max_ops, max_bytes) = tx_batch_limits(self.engine);
-        let plan = PersistPlan {
-            manifest_key: &index_state.manifest_key,
-            outcome: &outcome,
-            kv_ops: &kv_batch.ops,
-            delta_keys_to_clear: &batch.delta_keys_to_clear,
-            vector_count,
-            list_count,
-            next_record_id: batch.next_record_id,
-            max_seen_version: kv_batch.max_seen_version,
-            max_ops,
-            max_bytes,
-        };
-        let mut state = PersistState::new(
-            updated_cold_manifest,
-            removed_cold_ptrs,
-            index_state.retained_inventory,
-        );
-        let generation = parking_lot::RwLockUpgradableReadGuard::upgrade(generation);
-        persist_mutation_batches(self.engine, &target, &ctx, &plan, &mut state)?;
-        self.record_perf_metrics(&outcome, &state);
-
-        let post_gen = self.engine.store.generation()?;
-        delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
-        drop(generation);
-        self.engine.bridge.after_commit(&ctx, post_gen)?;
-        Ok(CompactVectorsResp {
-            compacted_vectors: vector_count,
-            segment_bytes: state.final_total_bytes,
-        })
     }
 
     fn resolve_index(

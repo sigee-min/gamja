@@ -394,6 +394,14 @@ impl TableEngine {
                 deleted_hot_bytes = deleted_hot_bytes
                     .saturating_add(store_io::delete_posting_list(tx, table_id, vidx_id, lid)?);
             }
+            let hot_key = keys::spfresh_hot_bytes_key(table_id, vidx_id)?;
+            if let Some(raw) = tx.get(&hot_key)? {
+                let hot = model::binary::read_u64_be(&raw)?;
+                let remaining = hot
+                    .checked_sub(deleted_hot_bytes)
+                    .ok_or_else(|| Error::corruption("SPFresh hot inventory underflow"))?;
+                tx.put(&hot_key, &remaining.to_be_bytes())?;
+            }
             let replaced_bytes = replaced_ptrs
                 .iter()
                 .map(|ptr| u64::from(ptr.raw_len))
