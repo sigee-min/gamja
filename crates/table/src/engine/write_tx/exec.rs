@@ -133,6 +133,11 @@ impl TableEngine {
         }
         let encoded = wtx.encode_tkv1()?;
         let barrier = self.publication_barrier();
+        if wtx.migration.is_some() && ctx.kind != WriteOpKind::MigrateTable {
+            return Err(Error::Corruption(
+                "migration permit outside migration commit".into(),
+            ));
+        }
         let exclusive = matches!(
             ctx.kind,
             WriteOpKind::DeleteTable
@@ -140,6 +145,13 @@ impl TableEngine {
                 | WriteOpKind::MigrateTable
                 | WriteOpKind::UpdateTableSchema
         );
+        // Serialize fence changes against peer imports while keeping row
+        // batches on the shared side of the publication barrier.
+        let exclusive = exclusive
+            || (matches!(ctx.kind, WriteOpKind::SplitImport | WriteOpKind::SplitSeal)
+                && wtx
+                    .staged
+                    .contains_key(&crate::keys::meta_key(table_id, b"split_state")?));
         let writer = exclusive.then(|| barrier.write());
         let reader = (!exclusive).then(|| barrier.read());
         self.validate_and_release_snapshot(ctx, &mut wtx)?;
@@ -189,10 +201,12 @@ impl TableEngine {
             }
         })()
         .inspect_err(|err| {
-            if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
-                && matches!(err, Error::OutcomeUnknown(_))
+            if matches!(
+                ctx.kind,
+                WriteOpKind::VectorDirectoryMigration | WriteOpKind::VectorCompact
+            ) && matches!(err, Error::OutcomeUnknown(_))
             {
-                // Replay may publish the staged directory and its old-extent release intent.
+                // Replay may publish a staged directory or cold manifest and its old-extent release intent.
                 // An unapplied commit leaves a staged reference on retry until
                 // https://github.com/sigee-hub/gamja/issues/1612.
                 let _ = wtx.staged_extents.disarm_after_kv_commit();

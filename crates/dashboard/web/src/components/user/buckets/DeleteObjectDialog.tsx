@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -51,8 +51,8 @@ export function DeleteObjectDialog({
       toast(t('buckets.object_deleted', { key: target.key }, locale), 'success');
       onTargetChange(null);
       await onReloadObjects();
-    } catch {
-      toast(t('buckets.object_delete_failed', undefined, locale), 'error');
+    } catch (err) {
+      toastFailure(toast, t('buckets.object_delete_failed', undefined, locale), err);
     } finally {
       setBusy(false);
     }

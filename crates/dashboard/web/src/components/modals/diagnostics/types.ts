@@ -23,7 +23,6 @@ export interface AdminOverlayController {
   setPilotOpen: React.Dispatch<React.SetStateAction<boolean>>;
   attachedPilotTarget: AutopilotContext | null;
   clearAttachedPilotTarget: () => void;
-  resetPilotOverlays: () => void;
   openDetail: (target: DetailTarget) => void;
   triggerAdminOp: (op: ConsoleAdminOp) => Promise<void>;
   handleDetailNodeAction: (action: DetailNodeAction, targetId: string) => void;

@@ -575,6 +575,7 @@ async fn reactive_long_polling_notify_and_visibility_wheel_wakeup() {
     // Explicit visibility extension -> reset to 0 wakes immediately
     engine
         .change_message_visibility(&ChangeMessageVisibilityReq {
+            execution: None,
             queue_url: q.queue_url.clone(),
             receipt_handle: rec.messages[0].receipt_handle.clone(),
             visibility_timeout: 0,

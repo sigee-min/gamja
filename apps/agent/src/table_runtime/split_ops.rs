@@ -99,8 +99,9 @@ impl TableRuntime {
         &self,
         header: SplitSnapshotHeader<'_>,
         op_id: u64,
+        pin_route: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
-        self.timed_import(|| self.engine.import_routed_snapshot(header, op_id))
+        self.timed_import(|| self.engine.import_routed_snapshot(header, op_id, pin_route))
     }
 
     fn timed_import(&self, import: impl FnOnce() -> Result<usize>) -> Result<usize> {

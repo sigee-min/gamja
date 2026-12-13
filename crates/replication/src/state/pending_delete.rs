@@ -3,7 +3,7 @@
 use super::{
     MAX_PENDING_DELETE_SCAN_LIMIT, PENDING_DELETE_BINARY_BYTES, PENDING_DELETE_KEY_BYTES,
     PENDING_SHARD_DELETE_COUNT_KEY, PENDING_SHARD_DELETE_PREFIX, PENDING_SHARD_DELETE_PREFIX_END,
-    PendingShardDelete, ReplState, StoredPendingShardDelete,
+    PendingShardDelete, PendingShardDeleteKey, ReplState, StoredPendingShardDelete,
     codec::{
         decode_pending_delete, decode_pending_delete_count, decode_pending_delete_key,
         encode_pending_delete, encode_pending_delete_count, pending_delete_key,
@@ -16,49 +16,12 @@ use contracts::{
     storage::{KvBatchOp, KvCommitStatus, encode_tkv1_ops},
 };
 use model::{DatasetId, Error, Result};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::Ordering as AtomicOrdering;
 use volume::{KvGuard, KvOp, Snapshot};
 
 const PENDING_DELETE_CAS_RETRIES: usize = 32;
-
-/// Canonical lexicographic key for `\x80repl/pending-shard-delete/v1/` entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PendingShardDeleteKey {
-    pub(crate) slab_id: SlabId,
-    pub(crate) shard_index: u8,
-    pub(crate) target_replica: ReplicaId,
-}
-
-impl PendingShardDeleteKey {
-    fn sort_tuple(self) -> (u64, u8, [u8; 16]) {
-        (self.slab_id.0, self.shard_index, self.target_replica.0)
-    }
-}
-
-impl Ord for PendingShardDeleteKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.sort_tuple().cmp(&other.sort_tuple())
-    }
-}
-
-impl PartialOrd for PendingShardDeleteKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl From<PendingShardDelete> for PendingShardDeleteKey {
-    fn from(entry: PendingShardDelete) -> Self {
-        Self {
-            slab_id: entry.slab_id,
-            shard_index: entry.shard_index,
-            target_replica: entry.target_replica,
-        }
-    }
-}
 
 /// Bounded page of pending shard deletes within a finite sweep pass.
 pub(crate) struct PendingDeletePage {
@@ -255,12 +218,14 @@ impl ReplState {
 
     /// List up to `limit` pending shard deletions in lexicographic order.
     pub fn list_pending_shard_deletes(&self, limit: usize) -> Result<Vec<PendingShardDelete>> {
-        Ok(self
-            .list_shard_deletes_page(None, None, limit, false)?
-            .entries
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect())
+        let page = self.list_shard_deletes_page(None, None, limit, false)?;
+        // Without a sweep bound or tail capture, only a short page signals exhaustion.
+        debug_assert_eq!(page.pass_tail, None);
+        debug_assert_eq!(
+            page.reached_pass_end,
+            page.entries.len() < limit.min(MAX_PENDING_DELETE_SCAN_LIMIT)
+        );
+        Ok(page.entries.into_iter().map(|(entry, _)| entry).collect())
     }
 
     /// List up to `limit` pending shard deletions strictly after `after` and at most `until`,

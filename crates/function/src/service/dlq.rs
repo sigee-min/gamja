@@ -108,9 +108,26 @@ where
     /// Non-blocking enqueue of one invocation attempt outcome to `_gamja.function.invocations`.
     /// Never awaits or blocks; increments `function_invocation_records_dropped_total` if saturated.
     pub fn record_invocation(&self, input: RecordInvocationInput<'_>) -> bool {
+        self.invocation_writer
+            .try_record(self.invocation_record(input))
+    }
+
+    /// Recover a lost admission reply without replacing a queued or durable outcome.
+    pub async fn recover_invocation(
+        &self,
+        input: RecordInvocationInput<'_>,
+    ) -> FunctionResult<bool> {
+        let record = self.invocation_record(input);
+        if self.invocation_writer.has_pending_outcome(&record) {
+            return Ok(false);
+        }
+        self.metadata.insert_missing_invocation(record).await
+    }
+
+    fn invocation_record(&self, input: RecordInvocationInput<'_>) -> InvocationRecord {
         let ttl_secs = self.invocation_writer.ttl_secs();
         let ttl = (input.started_ms / 1_000).saturating_add(ttl_secs);
-        self.invocation_writer.try_record(InvocationRecord {
+        InvocationRecord {
             namespace: input.namespace.to_owned(),
             function_name: input.function_name.to_owned(),
             function_instance_id: input.function_instance_id.to_owned(),
@@ -123,7 +140,7 @@ where
             error_type: input.error_type,
             payload_digest: payload_digest(input.payload),
             ttl,
-        })
+        }
     }
 
     /// Look up the live `instance_id` for `(namespace, function_name)` if the function still exists.
@@ -190,7 +207,7 @@ where
             MAX_FAILURE_ERROR_MESSAGE_BYTES,
         )
         .to_owned();
-        if failure.last_attempt_ms == 0 {
+        if failure.attempts > 0 && failure.last_attempt_ms == 0 {
             failure.last_attempt_ms = now_ms();
         }
         let mut dlq_envelope = envelope.clone();

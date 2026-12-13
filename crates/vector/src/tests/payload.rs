@@ -3,8 +3,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use crate::payload::{
-    DocBitset, DocIdAllocator, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType,
-    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadValue, plan_filter,
+    DocBitset, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType, PayloadIndex,
+    PayloadIndexLimits, PayloadPredicate, PayloadValue, plan_filter,
 };
 
 fn kw_eq(field: &str, v: &str) -> PayloadPredicate {
@@ -692,82 +692,72 @@ fn doc_id_set_mixed_and_and_arc_interning() {
 }
 
 #[test]
-fn doc_id_allocator_reuse_overflow_guard_and_compaction() {
-    // 1. Bounded allocator reuses freed IDs and fails closed on exhaustion without wraparound.
-    let mut alloc = DocIdAllocator::with_max_id(3);
-    let mut ids = Vec::new();
-    for _ in 0..4 {
-        ids.push(alloc.alloc().unwrap());
-    }
-    assert_eq!(ids, vec![0, 1, 2, 3]);
-    assert!(matches!(
-        alloc.alloc(),
-        Err(crate::Error::ResourceExhausted(_))
-    ));
-    assert!(alloc.free(99).is_err());
-    alloc.free(1).unwrap();
-    assert!(alloc.free(1).is_err());
-    alloc.free(3).unwrap();
-    assert_eq!(alloc.live_count(), 2);
-    assert_eq!(alloc.free_count(), 2);
-    assert_eq!(alloc.alloc().unwrap(), 3);
-    assert_eq!(alloc.alloc().unwrap(), 1);
-    assert!(matches!(
-        alloc.alloc(),
-        Err(crate::Error::ResourceExhausted(_))
-    ));
-
-    // 2. High-churn u64 upsert/delete reuses freed internal u32 IDs cleanly and compacts.
-    let limits = PayloadIndexLimits {
-        max_docs: 4,
+fn explicit_id_replacement_and_rejection_preserve_membership() {
+    let mut idx = PayloadIndex::with_limits(PayloadIndexLimits {
+        max_docs: 1,
         ..PayloadIndexLimits::default()
-    };
-    let mut idx = PayloadIndex::with_limits(limits).unwrap();
-    for round in 0..20u64 {
-        let ext = 10_000 + round;
-        let slot = idx
-            .upsert_doc_u64(
-                ext,
-                &[
-                    ("k", PayloadValue::Keyword(format!("v{round}"))),
-                    ("n", PayloadValue::Float(round as f64)),
-                ],
-            )
+    })
+    .unwrap();
+    let field = "alpine-sensor-zone";
+    for zone in ["ridge", "valley", "ridge", "ridge"] {
+        idx.upsert_doc(u32::MAX, &[(field, PayloadValue::Keyword(zone.into()))])
             .unwrap();
-        assert!(slot < 4);
-        assert_eq!(idx.resolve_external_id(slot), Some(ext));
-        assert_eq!(idx.resolve_internal_id(ext), Some(slot));
-        assert!(idx.remove_doc_u64(ext));
-        assert_eq!(idx.total_docs(), 0);
-        assert_eq!(idx.total_postings(), 0);
+        assert_eq!(idx.total_docs(), 1);
+        assert_eq!(idx.total_postings(), 1);
+        assert_eq!(
+            idx.evaluate(&kw_eq(field, zone)).unwrap().to_sorted_vec(),
+            [u32::MAX]
+        );
     }
-
-    let s0 = idx
-        .upsert_doc_u64(100, &[("k", PayloadValue::Keyword("keep-a".into()))])
-        .unwrap();
-    let s1 = idx
-        .upsert_doc_u64(200, &[("k", PayloadValue::Keyword("drop".into()))])
-        .unwrap();
-    let s2 = idx
-        .upsert_doc_u64(300, &[("k", PayloadValue::Keyword("keep-b".into()))])
-        .unwrap();
-    assert!(idx.remove_doc_u64(200));
-    assert_ne!(s0, s1);
-    assert_ne!(s1, s2);
-
-    let remapped = idx.compact_doc_ids().unwrap();
-    assert_eq!(remapped, vec![(100, 0), (300, 1)]);
-    assert_eq!(idx.total_docs(), 2);
+    assert!(matches!(
+        idx.upsert_doc(u32::MAX, &[(field, PayloadValue::Bool(true))]),
+        Err(crate::Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        idx.upsert_doc(0, &[(field, PayloadValue::Keyword("valley".into()))]),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+    assert!(!idx.remove_doc(0));
     assert_eq!(
-        idx.evaluate(&kw_eq("k", "keep-a")).unwrap().to_sorted_vec(),
-        vec![0]
+        idx.evaluate(&kw_eq(field, "ridge"))
+            .unwrap()
+            .to_sorted_vec(),
+        [u32::MAX]
     );
-    assert_eq!(
-        idx.evaluate(&kw_eq("k", "keep-b")).unwrap().to_sorted_vec(),
-        vec![1]
-    );
+    assert!(idx.evaluate(&kw_eq(field, "valley")).unwrap().is_empty());
+    assert!(idx.remove_doc(u32::MAX));
+    idx.assert_no_retired_docs();
+    idx.upsert_doc(0, &[]).unwrap();
+    assert!(idx.remove_doc(0));
+    idx.assert_no_retired_docs();
+}
 
-    // 3. Sparse extreme doc_ids work in DocBitset without 512 MiB allocation.
+#[test]
+fn sparse_explicit_id_churn_releases_all_occupancy() {
+    let mut idx = PayloadIndex::new();
+    let attrs = [("isotope", PayloadValue::Keyword("argon".into()))];
+    // Keep a neighbor in the same overflow word while retiring distinct words.
+    idx.upsert_doc(u32::MAX, &attrs).unwrap();
+    for word in 0..1024 {
+        let id = u32::MAX - 1 - word * u64::BITS;
+        idx.upsert_doc(id, &attrs).unwrap();
+        assert!(idx.remove_doc(id));
+        assert!(!idx.remove_doc(id));
+        assert_eq!(idx.total_docs(), 1);
+        assert_eq!(idx.total_postings(), 1);
+    }
+    assert_eq!(
+        idx.evaluate(&kw_eq("isotope", "argon"))
+            .unwrap()
+            .to_sorted_vec(),
+        [u32::MAX]
+    );
+    assert!(idx.remove_doc(u32::MAX));
+    idx.assert_no_retired_docs();
+}
+
+#[test]
+fn sparse_bitset_handles_extreme_ids() {
     let mut bs = DocBitset::from_sorted_ids(&[2, u32::MAX - 1, u32::MAX]);
     assert!(bs.contains(2) && bs.contains(u32::MAX - 1) && bs.contains(u32::MAX));
     assert_eq!(bs.to_sorted_vec(), vec![2, u32::MAX - 1, u32::MAX]);

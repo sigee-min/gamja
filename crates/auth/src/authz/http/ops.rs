@@ -344,12 +344,11 @@ impl Authority {
         wire::json(&res)
     }
 
-    async fn eval_capabilities_for_caller(
+    async fn resolve_capability_target(
         &self,
         caller: &CallerAuth,
         role_arn: Option<&str>,
-        checks: Vec<(String, String)>,
-    ) -> Result<Vec<crate::authz::CapabilityResult>> {
+    ) -> Result<Principal> {
         if let Some(ra) = role_arn
             && let Some(ref cp) = caller.principal
         {
@@ -368,14 +367,37 @@ impl Authority {
                 return Err(Error::Unauthorized);
             }
         }
-        let target_principal = resolve_target_principal(
+        resolve_target_principal(
             caller.principal.as_ref(),
             role_arn,
             None,
             None,
             BTreeMap::new(),
             BTreeMap::new(),
-        )?;
+        )
+    }
+
+    /// Resolve exactly the same session and target used by the Console capability gate.
+    pub async fn console_action_principal(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        role_arn: Option<&str>,
+    ) -> Result<Principal> {
+        let _permit = self.enter()?;
+        let caller = self
+            .authorize_authz_route_authenticated(cookie, Some(csrf))
+            .await?;
+        self.resolve_capability_target(&caller, role_arn).await
+    }
+
+    async fn eval_capabilities_for_caller(
+        &self,
+        caller: &CallerAuth,
+        role_arn: Option<&str>,
+        checks: Vec<(String, String)>,
+    ) -> Result<Vec<crate::authz::CapabilityResult>> {
+        let target_principal = self.resolve_capability_target(caller, role_arn).await?;
         let authorizer = self.authorizer().clone();
         self.run_authz_blocking(move || {
             let reqs: Vec<AuthzRequest<'_>> = checks

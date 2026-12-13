@@ -167,6 +167,7 @@ fn sample_denial(account: &str, principal_arn: &str, at_ms: u64) -> AccessDenial
         },
         truncated: false,
         source_ip: Some("10.20.0.5".into()),
+        context: None,
         ttl: AccessDenialRecord::ttl_for_at_ms(at_ms),
     }
 }
@@ -967,6 +968,8 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     .await?;
     assert_eq!(status, 200);
     let rec: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rec["is_owner"], true);
+    assert!(rec.get("owner_id").is_none());
     assert_eq!(rec["request_id"], json!(req_id.to_string()));
     assert_eq!(rec["action"], json!(s3::GET_OBJECT));
     assert_eq!(
@@ -1090,6 +1093,8 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     .await?;
     assert_eq!(status, 200);
     let blind_rec: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(blind_rec["is_owner"], false);
+    assert!(blind_rec.get("owner_id").is_none());
     for src in blind_rec["trace"]["sources"].as_array().unwrap() {
         assert_eq!(src["hidden"], json!(true));
         assert!(src.get("statements").is_none());
@@ -1252,6 +1257,8 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
         .await?;
 
     assert_eq!(next.items[0].request_id, req_id.to_string());
+    check_owner_scope(&auth).await?;
+    check_owner_replay(&auth, &req_id.to_string()).await?;
     auth.last_security_sync_ms.store(0, Ordering::Release);
     assert!(matches!(
         auth.get_access_denial(Some(&console_alice), &req_id.to_string())
@@ -1260,6 +1267,238 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     ));
 
     auth.quiesce(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_admin_can_read_legacy_detail_but_has_no_owner_identity() -> Result<()> {
+    let mut cfg = Config::from_network(AuthNetworkConfig::from_parts(
+        "http://127.0.0.1:9443",
+        true,
+        None,
+    )?);
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("Strong-Admin-Pass-9876!".into()));
+    let auth = Authority::new(mem_tables(), cfg).await?;
+    let session = auth.create_session(SessionPrincipal::LocalAdmin).await?;
+    let row = sample_denial("root", "arn:gamja:iam::root:root", model::time::now_ms());
+    auth.denial_store().put_denial(&row)?;
+    let response = auth
+        .handle_get_denial(&row.request_id, &session.cookie)
+        .await?;
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let detail: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(detail["is_owner"], false);
+    assert!(detail.get("owner_id").is_none());
+    assert!(matches!(
+        auth.handle_list_denials("own_only=true", &session.cookie)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    auth.quiesce(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+async fn check_owner_scope(auth: &Authority) -> Result<()> {
+    let viewer = role_principal("acme", "auditor-blind", "blind-subj");
+    let other = test_principal(
+        "acme",
+        "auditor-blind",
+        "blind-subj",
+        "blind-subj",
+        "https://other-idp.test",
+        AuthMethod::OidcCookie,
+    );
+    assert_eq!(viewer.arn(), other.arn());
+    let session = auth
+        .create_session(SessionPrincipal::External {
+            identity: Box::new(Identity {
+                provider: IdentityProvider::Oidc,
+                issuer: "https://idp.test".into(),
+                subject: "blind-subj".into(),
+                ..Identity::default()
+            }),
+            role_arn: Arn::iam_role("acme", "auditor-blind").to_gamja_arn(),
+        })
+        .await?;
+    let cookie = &session.cookie;
+    for invalid in [
+        "own_only",
+        "own_only=1",
+        "own_only=True",
+        "own_only=true&own%5Fonly=false",
+    ] {
+        assert!(matches!(
+            auth.handle_list_denials(invalid, cookie).await,
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    for missing in [None, Some(&Principal::anonymous())] {
+        assert!(matches!(
+            auth.list_access_denials(
+                missing,
+                ListDenialsQuery {
+                    own_only: true,
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(Error::Unauthorized)
+        ));
+    }
+
+    // Descending IDs put a different issuer, a legacy row and a filtered action first.
+    for (id, owner, action) in [
+        ("zz5", Some(&other), s3::GET_OBJECT),
+        ("zz4", None, s3::GET_OBJECT),
+        ("zz3", Some(&viewer), s3::PUT_OBJECT),
+        ("zz2", Some(&viewer), s3::GET_OBJECT),
+        ("zz1", Some(&viewer), s3::GET_OBJECT),
+    ] {
+        let mut row = sample_denial("acme", viewer.arn(), model::time::now_ms());
+        row.owner_id = owner.and_then(denial_owner_id);
+        row.request_id = id.into();
+        row.action = action.into();
+        auth.denial_store().put_denial(&row)?;
+        let response = auth.handle_get_denial(id, cookie).await?;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let detail: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(detail["is_owner"], matches!(id, "zz1" | "zz2" | "zz3"));
+        assert!(detail.get("owner_id").is_none());
+        assert_eq!(detail["trace"]["sources"][0]["hidden"], true);
+        assert!(!detail.to_string().contains("DecidingExplicitDeny"));
+        if id == "zz5" || id == "zz4" {
+            assert!(matches!(
+                auth.replay_access_denial(cookie, &session.csrf_token, id)
+                    .await,
+                Err(Error::NotFound)
+            ));
+        }
+    }
+
+    let list = |query: String| async move {
+        let response = auth.handle_list_denials(&query, cookie).await?;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        Ok::<Value, Error>(serde_json::from_slice(&bytes).unwrap())
+    };
+    let base = format!(
+        "limit=1&action={}&principal_arn={}",
+        s3::GET_OBJECT,
+        model::encoding::uri_encode(viewer.arn().as_bytes())
+    );
+    let own = format!("{base}&own_only=true");
+    let default = list(base.clone()).await?;
+    assert_eq!(default["items"][0]["request_id"], "zz5");
+    let first = list(own.clone()).await?;
+    assert_eq!(first["items"][0]["request_id"], "zz2");
+    assert_eq!(first["items"][0]["trace"]["sources"][0]["hidden"], true);
+    assert!(!first.to_string().contains("owner_id"));
+    assert!(!first.to_string().contains("is_owner"));
+    let cursor = first["next_page"].as_str().unwrap();
+    let other_cursor = default["next_page"].as_str().unwrap();
+    for query in [
+        format!("{base}&page={cursor}"),
+        format!("{own}&page={other_cursor}"),
+    ] {
+        assert!(matches!(list(query).await, Err(Error::InvalidArgument(_))));
+    }
+    let second = list(format!("{own}&page={cursor}")).await?;
+    assert_eq!(second["items"][0]["request_id"], "zz1");
+    Ok(())
+}
+
+async fn check_owner_replay(auth: &Authority, id: &str) -> Result<()> {
+    let login = |ns: &str, role: &str, subject: &str| {
+        auth.create_session(SessionPrincipal::External {
+            identity: Box::new(Identity {
+                provider: IdentityProvider::Oidc,
+                issuer: "https://idp.test".into(),
+                subject: subject.into(),
+                ..Identity::default()
+            }),
+            role_arn: Arn::iam_role(ns, role).to_gamja_arn(),
+        })
+    };
+    for (ns, role, sub) in [
+        ("acme", "bob", "bob-subj"),
+        ("acme", "auditor-full", "audit"),
+        ("beta", "beta-admin", "alice-subj"),
+    ] {
+        let viewer = login(ns, role, sub).await?;
+        for key in [id, "absent"] {
+            assert!(matches!(
+                auth.replay_access_denial(&viewer.cookie, &viewer.csrf_token, key)
+                    .await,
+                Err(Error::NotFound)
+            ));
+        }
+    }
+    let alice = login("acme", "alice", "alice-subj").await?;
+    let principal = auth
+        .console_action_principal(&alice.cookie, &alice.csrf_token, None)
+        .await?;
+    let resource = "arn:gamja:s3:::corp-bucket/restricted/report.pdf";
+    let cookie_id = RequestId::try_new().unwrap();
+    let mut request = AuthzRequest::new(s3::GET_OBJECT, resource).with_request_id(cookie_id);
+    request.secure_transport = Some(true);
+    assert!(
+        !auth
+            .authorizer()
+            .authorize(&principal, &request)?
+            .is_allow()
+    );
+    assert!(
+        auth.denial_writer()
+            .wait_drained(Duration::from_secs(5))
+            .await
+    );
+    let cookie_id = cookie_id.to_string();
+    let mut record = auth
+        .get_access_denial(Some(&principal), &cookie_id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        record.context.as_ref().unwrap().secure_transport,
+        Some(true)
+    );
+    let written = auth.denial_writer().metrics().written_total();
+    let denied = auth
+        .replay_access_denial(&alice.cookie, &alice.csrf_token, id)
+        .await?;
+    assert!(denied["decision"].get("deny").is_some());
+    assert!(
+        denied["trace"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["hidden"] == true && s.get("statements").is_none())
+    );
+    assert!(!denied.to_string().contains("SecretInternalRule"));
+    record.context = None;
+    record.request_id = "no-context".into();
+    auth.denial_store().put_denial(&record)?;
+    let legacy = auth
+        .replay_access_denial(&alice.cookie, &alice.csrf_token, "no-context")
+        .await?;
+    assert_eq!(legacy["unreproduced"], json!(["request_context"]));
+    auth.authz_store().upsert_policy(&ActorAuthority::root(), UpsertPolicyInput {
+        namespace: "acme".into(), name: "alice-s3-policy".into(), description: None,
+        policy_json: json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action": s3::GET_OBJECT, "Resource":resource}]}).to_string()
+    })?;
+    auth.sync_authz_epoch()?;
+    for key in [id, cookie_id.as_str()] {
+        let allowed = auth
+            .replay_access_denial(&alice.cookie, &alice.csrf_token, key)
+            .await?;
+        assert_eq!(allowed["decision"], "allow");
+        assert_eq!(allowed["unreproduced"], json!([]));
+    }
+    assert!(
+        auth.denial_writer()
+            .wait_drained(Duration::from_secs(5))
+            .await
+    );
+    assert_eq!(auth.denial_writer().metrics().written_total(), written);
     Ok(())
 }
 

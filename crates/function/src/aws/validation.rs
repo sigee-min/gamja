@@ -272,18 +272,28 @@ pub fn parse_runtime(raw: &str) -> FunctionResult<SupportedRuntime> {
 pub fn validate_environment(variables: &BTreeMap<String, String>) -> FunctionResult<()> {
     let mut total = 0;
     for (key, value) in variables {
-        total = validate_variable(total, key, value)?;
+        total = validate_variable_key(total, key)?;
+        total = validate_variable_value(total, value)?;
     }
     Ok(())
 }
 
-pub(super) fn validate_variable(total: usize, key: &str, value: &str) -> FunctionResult<usize> {
-    let total = total.saturating_add(key.len()).saturating_add(value.len());
+pub(super) fn environment_too_large() -> FunctionError {
+    FunctionError::invalid(format!(
+        "Lambda was unable to configure your environment variables because the environment variables you have provided exceeded the {MAX_ENVIRONMENT_BYTES} byte limit"
+    ))
+}
+
+fn environment_bytes(total: usize, added: usize) -> FunctionResult<usize> {
+    let total = total.saturating_add(added);
     if total > MAX_ENVIRONMENT_BYTES {
-        return Err(FunctionError::invalid(format!(
-            "Lambda was unable to configure your environment variables because the environment variables you have provided exceeded the {MAX_ENVIRONMENT_BYTES} byte limit"
-        )));
+        return Err(environment_too_large());
     }
+    Ok(total)
+}
+
+pub(super) fn validate_variable_key(total: usize, key: &str) -> FunctionResult<usize> {
+    let total = environment_bytes(total, key.len())?;
     if RESERVED_ENVIRONMENT_KEYS.contains(&key) {
         return Err(FunctionError::invalid(format!(
             "Lambda was unable to configure your environment variables because the environment variables you have provided contains reserved keys that are currently not supported for modification. Reserved keys used in this request: {key}"
@@ -300,6 +310,11 @@ pub(super) fn validate_variable(total: usize, key: &str, value: &str) -> Functio
             "Value at 'environment.variables' failed to satisfy constraint: Map keys must satisfy regular expression pattern: [a-zA-Z]([a-zA-Z0-9_])+",
         ));
     }
+    Ok(total)
+}
+
+pub(super) fn validate_variable_value(total: usize, value: &str) -> FunctionResult<usize> {
+    let total = environment_bytes(total, value.len())?;
     if value.contains('\0') {
         return Err(FunctionError::invalid(
             "Environment variable values cannot contain NUL",
@@ -320,26 +335,44 @@ pub(crate) fn validate_tag_count(count: usize) -> FunctionResult<()> {
 pub fn validate_tags(tags: &BTreeMap<String, String>) -> FunctionResult<()> {
     validate_tag_count(tags.len())?;
     for (key, value) in tags {
-        validate_tag(key, value)?;
+        validate_tag_key(key)?;
+        validate_tag_value(value)?;
     }
     Ok(())
 }
 
-pub(super) fn validate_tag(key: &str, value: &str) -> FunctionResult<()> {
-    let key_chars = key.chars().count();
-    if key_chars == 0
-        || key_chars > 128
-        || value.chars().count() > 256
-        || key.chars().chain(value.chars()).any(char::is_control)
+pub(super) const TAG_KEY_CHARS: usize = 128;
+pub(super) const TAG_VALUE_CHARS: usize = 256;
+
+pub(super) fn invalid_tag() -> FunctionError {
+    FunctionError::invalid(
+        "Tag keys must be 1-128 characters without the reserved 'aws:' prefix, and tag values at most 256 characters",
+    )
+}
+
+fn validate_tag_chars(chars: impl Iterator<Item = char>, limit: usize) -> FunctionResult<()> {
+    if chars
+        .enumerate()
+        .any(|(index, ch)| index == limit || ch.is_control())
+    {
+        return Err(invalid_tag());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_tag_key(key: &str) -> FunctionResult<()> {
+    if key.is_empty()
         || key
             .get(..4)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:"))
     {
-        return Err(FunctionError::invalid(
-            "Tag keys must be 1-128 characters without the reserved 'aws:' prefix, and tag values at most 256 characters",
-        ));
+        return Err(invalid_tag());
     }
-    Ok(())
+    validate_tag_chars(key.chars(), TAG_KEY_CHARS)
+}
+
+pub(super) fn validate_tag_value(value: &str) -> FunctionResult<()> {
+    validate_tag_chars(value.chars(), TAG_VALUE_CHARS)
 }
 
 /// Validated deployment code source from `CreateFunction` or `UpdateFunctionCode`.
@@ -539,6 +572,25 @@ fn validate_destination_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_checks_stop_at_first_excess_scalar() {
+        for unit in ["a", "界", "🦀"] {
+            let key = unit.repeat(TAG_KEY_CHARS);
+            let value = unit.repeat(TAG_VALUE_CHARS);
+            validate_tag_key(&key).unwrap();
+            validate_tag_value(&value).unwrap();
+            assert!(validate_tag_key(&format!("{key}{unit}")).is_err());
+            assert!(validate_tag_value(&format!("{value}{unit}")).is_err());
+            let long = unit.repeat(100_000);
+            for limit in [TAG_KEY_CHARS, TAG_VALUE_CHARS] {
+                let mut examined = 0;
+                let chars = long.chars().inspect(|_| examined += 1);
+                assert!(validate_tag_chars(chars, limit).is_err());
+                assert_eq!(examined, limit + 1);
+            }
+        }
+    }
 
     fn encoded_zip_of_size(size: usize) -> String {
         let mut raw = vec![0u8; size];

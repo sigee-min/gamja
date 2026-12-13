@@ -628,7 +628,7 @@ fn init_volumes_for_service(init_service: &str) -> &'static [&'static str] {
 
 fn repo_docker_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../deploy/docker")
+        .join("../../tools/deploy/docker")
         .canonicalize()
         .unwrap()
 }

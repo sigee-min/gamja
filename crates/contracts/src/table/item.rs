@@ -468,7 +468,21 @@ pub struct TableKey {
     pub sk: Option<KeyScalar>,
 }
 
+// A physical GSI position includes the index and base keys plus framing.
+// Keep the limit aligned with the storage tree's maximum key length.
+pub(crate) const MAX_GSI_POSITION_BYTES: usize = 8192;
+
 impl TableKey {
+    pub(crate) fn validate_query_cursor(&self) -> Result<()> {
+        if let Some(KeyScalar::Binary(bytes)) = &self.sk {
+            if !(1..=MAX_GSI_POSITION_BYTES).contains(&bytes.len()) {
+                return Err(Error::InvalidArgument("invalid query cursor length".into()));
+            }
+            return self.pk.validate();
+        }
+        self.validate()
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validated_parts().map(|_| ())
     }

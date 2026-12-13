@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Clock, GitBranch, Plus, X } from 'lucide-react';
 import { FormField } from '@/components/shared/FormField';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
@@ -118,11 +118,12 @@ export function BranchTimeTravelBar({
       await branches.scope.invalidate();
       if (branches.scope.isCurrent()) onSelectBranch(created.branch_id);
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('branches.toast_create_failed_status', { status: err.status }, locale)
           : t('branches.toast_create_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       if (branches.scope.isCurrent()) setBusy(false);

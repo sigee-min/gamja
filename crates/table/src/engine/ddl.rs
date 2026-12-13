@@ -19,6 +19,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
+mod install;
 pub(super) mod lifecycle;
 use lifecycle::DeleteTablePlan;
 
@@ -128,18 +129,6 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let encoded = encode_table_schema(schema)?;
-        let global_id_key = global_table_id_key(schema.id)?;
-        let global_name_key = global_table_name_key(&schema.name)?;
-        let global_gen_key = global_table_generation_key(schema.id)?;
-        let local_schema_key = keys::meta_key(schema.id, b"schema")?;
-        let counters_key = keys::meta_key(schema.id, b"counters")?;
-        let split_key = keys::meta_key(schema.id, b"split_state")?;
-        let id_bytes = schema.id.get().to_be_bytes();
-        let counters_bytes = TableCounters::default().encode();
-        let split_bytes = codec::SplitFenceState::default().encode()?;
-        let watermark_key = table_id_watermark_key()?;
-
         let (commit_gen, pending) = {
             // Serialize global schema directory / name-pointer DDL across all tables while
             // holding the target table's write shard across commit + catalog registration
@@ -147,43 +136,11 @@ impl TableEngine {
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(schema.id);
             let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
-                if tx.get(&global_id_key)?.is_some()
-                    || (bind_name && tx.get(&global_name_key)?.is_some())
-                {
-                    return Err(TableConflict::TableAlreadyExists.into());
-                }
-                tx.put(&global_id_key, &encoded)?;
-                if bind_name {
-                    tx.put(&global_name_key, &id_bytes)?;
-                }
-                if let Some(meta) = generation {
-                    let mut meta = meta.clone();
-                    if bind_name {
-                        meta.activated_at_ms = Some(clock());
-                    }
-                    tx.put(&global_gen_key, &meta.encode()?)?;
-                }
-                tx.put(&local_schema_key, &encoded)?;
-                tx.put(&counters_key, &counters_bytes)?;
-                tx.put(&split_key, &split_bytes)?;
-                if schema.stream_enabled() {
-                    stream_gen::record_stream_transition_tx(
-                        tx,
-                        schema.id,
-                        None,
-                        schema.stream_specification.as_ref(),
-                        (self.now_ms)(),
-                    )?;
-                }
-                // #889: the id watermark advances in the same commit that installs the table, so
-                // the embedded `TableIdCatalog` never mints this id again, even after a drop.
-                let watermark = match tx.get(&watermark_key)? {
-                    Some(raw) => decode_table_id_watermark(&raw)?,
-                    None => 0,
-                };
-                let advanced = TableIdCatalog::advance_watermark(watermark, schema.id);
-                tx.put(&watermark_key, &advanced.to_be_bytes())?;
-                Ok(())
+                self.stage_create(tx, schema, generation, bind_name, clock)?;
+                tx.put(
+                    &keys::meta_key(schema.id, b"split_state")?,
+                    &codec::SplitFenceState::default().encode()?,
+                )
             })?;
             let commit_gen = self.store.generation()?;
             self.schema_catalog.record_upserted(schema, commit_gen);
@@ -191,11 +148,7 @@ impl TableEngine {
         };
         pending.flush();
         self.bridge.after_commit(&ctx, commit_gen)?;
-        for vidx in &schema.vector_indexes {
-            let vidx_id = keys::deterministic_index_id(&vidx.name);
-            self.spfresh_gen_state(schema.id, vidx_id).bump();
-            self.vec_delta_tracker(schema.id, vidx_id).reset_unknown();
-        }
+        self.initialize_created_indexes(schema);
         Ok(())
     }
 
@@ -243,23 +196,9 @@ impl TableEngine {
         }
         self.ensure_no_prepared_rows(table_id)?;
         next.validate()?;
-        let encoded = encode_table_schema(&next)?;
-        let global_key = global_table_id_key(table_id)?;
-        let local_key = keys::meta_key(table_id, b"schema")?;
         self.schema_catalog.begin_delete(table_id);
         let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
-            tx.put(&global_key, &encoded)?;
-            tx.put(&local_key, &encoded)?;
-            if current.stream_specification != next.stream_specification {
-                stream_gen::record_stream_transition_tx(
-                    tx,
-                    table_id,
-                    current.stream_specification.as_ref(),
-                    next.stream_specification.as_ref(),
-                    (self.now_ms)(),
-                )?;
-            }
-            Ok(())
+            self.stage_revision(tx, &current, &next)
         })?;
         let commit_gen = self.store.generation()?;
         self.schema_catalog.record_upserted(&next, commit_gen);
@@ -1062,7 +1001,7 @@ mod tests {
             survivors.push(survivor);
             let encoded = ColdSparseManifest {
                 manifest_epoch: 1,
-                buckets: [(1, ptr)].into(),
+                buckets: [(1, vec![ptr])].into(),
             }
             .encode()?;
             let ctx = WriteContext {
@@ -1353,7 +1292,12 @@ mod tests {
             let mut cluster = K4TableCluster::new("drop-manifests")?;
             let primary = &cluster.primary_engines[s];
             primary.create_table(&simple_schema(tid, "manifest", "id", false))?;
-            let ptr = cluster.slab.put(&[42; 512])?;
+            let len = if s % 2 == 0 {
+                512
+            } else {
+                contracts::slab::MAX_CHUNK_BYTES as usize
+            };
+            let ptr = cluster.slab.put(&vec![42; len])?;
             let count = if s < 2 { 4352 } else { 5120 };
             let mut pins = vec![ptr];
             while pins.len() < count {
@@ -1380,7 +1324,7 @@ mod tests {
             } else {
                 let manifest = ColdSparseManifest {
                     manifest_epoch: 1,
-                    buckets: (0u32..).zip(pins).collect(),
+                    buckets: (0u32..).zip(pins.chunks(256).map(<[_]>::to_vec)).collect(),
                 };
                 (ColdSparseManifest::meta_key(tid, 1)?, manifest.encode()?)
             };

@@ -16,11 +16,17 @@ pub(super) fn policy(
     out_fmt: OutputFormat,
 ) -> Result<()> {
     let client = conn.connect_controller()?;
-    let mut policy = client.shield_status()?.policy;
+    let observed = client.shield_status()?;
+    let mut policy = observed.policy;
     if updates.has_any() {
         updates.apply_to(&mut policy);
         policy.validate()?;
-        policy = client.shield_update_policy(&policy)?;
+        policy = client
+            .shield_update_policy(&contracts::security_shield::ShieldPolicyUpdate {
+                expected_policy_revision: observed.policy_revision,
+                policy,
+            })?
+            .policy;
     }
     present_policy(out_fmt, &policy)
 }

@@ -4,13 +4,13 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::sqs::{
-    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DlqSourceReceiveMetadata,
+    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DlqSourceExecutionMetadata,
     FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME, GetQueueUrlReq,
     MAX_VISIBILITY_TIMEOUT_SECS, PeekMessagesReq, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE,
     SendMessageByIdReq, SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
     StartMessageMoveTaskReq, function_account_dlq_queue_name, queue_gamja_arn,
 };
-use model::{cache::ClockCache, time::now_ms};
+use model::cache::ClockCache;
 use parking_lot::Mutex;
 
 use super::{service_error, sqs_redrive::redrive_filtered_dead_letters};
@@ -184,6 +184,7 @@ impl SqsAsyncInvocationQueue {
             let _ = self
                 .sqs
                 .change_message_visibility(&ChangeMessageVisibilityReq {
+                    execution: None,
                     queue_url: queue_url.to_owned(),
                     receipt_handle: receipt_handle.clone(),
                     visibility_timeout: 0,
@@ -205,7 +206,7 @@ impl SqsAsyncInvocationQueue {
                     max_number_of_messages: Some(batch_size),
                     visibility_timeout: Some(30),
                     wait_time_seconds: Some(0),
-                    attribute_names: DlqSourceReceiveMetadata::attribute_names(),
+                    attribute_names: DlqSourceExecutionMetadata::attribute_names(),
                     ..Default::default()
                 })
                 .await
@@ -238,23 +239,20 @@ impl SqsAsyncInvocationQueue {
                         continue;
                     }
                 };
-                let source = DlqSourceReceiveMetadata::from_attributes(&msg.attributes);
+                let source = DlqSourceExecutionMetadata::from_attributes(&msg.attributes);
                 if envelope.failure.is_none() || source.is_some() {
                     if let Some(source) = source {
                         envelope.enqueued_at_ms = source.sent_ms;
+                        envelope.attempt = source.attempts;
+                        envelope.first_attempt_ms = source.first_ms;
                     }
-                    let attempts =
-                        source.map_or(ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT, |s| s.attempts);
-                    let first = source
-                        .and_then(|s| s.first_ms)
-                        .or(envelope.first_attempt_ms)
-                        .unwrap_or(envelope.enqueued_at_ms);
+                    let attempts = source.map_or(0, |s| s.attempts);
+                    let first = source.and_then(|s| s.first_ms).unwrap_or_default();
                     envelope.failure = Some(DeadLetterFailure {
                         attempts,
                         last_error_type: "MaxReceiveCountExceeded".into(),
-                        last_error_message: format!(
-                            "Async invocation exhausted the internal queue safety-net after {attempts} receives"
-                        ),
+                        last_error_message:
+                            "Async invocation exhausted the internal queue receive limit".into(),
                         first_attempt_ms: first,
                         // Pre-upgrade transfers cannot recover a missing original timestamp.
                         // Never substitute the safety-net drain time for an attempt.
@@ -338,11 +336,7 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
                 max_number_of_messages: Some(max_messages.clamp(1, 10) as u32),
                 visibility_timeout: Some(visibility_timeout_secs.min(MAX_VISIBILITY_TIMEOUT_SECS)),
                 wait_time_seconds: Some(wait_time_secs.min(20)),
-                attribute_names: vec![
-                    "ApproximateReceiveCount".into(),
-                    "SentTimestamp".into(),
-                    "ApproximateFirstReceiveTimestamp".into(),
-                ],
+                attribute_names: vec!["SentTimestamp".into()],
                 ..Default::default()
             })
             .await
@@ -352,31 +346,24 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
         for msg in resp.messages {
             match serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body) {
                 Ok(mut envelope) => {
-                    let receive_count = msg
-                        .attributes
-                        .get("ApproximateReceiveCount")
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .unwrap_or(1);
-                    let first_receive_ms = msg
-                        .attributes
-                        .get("ApproximateFirstReceiveTimestamp")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    envelope.attempt = receive_count.saturating_sub(1);
+                    envelope.attempt = msg.execution.map_or(0, |a| a.ordinal);
+                    envelope.first_attempt_ms = msg.execution.map(|a| a.first_ms);
                     if envelope.failure.is_some() {
                         // Moved back from DLQ via SQS StartMessageMoveTask: start a fresh lifecycle.
                         let sent_ms = msg
                             .attributes
                             .get("SentTimestamp")
                             .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or_else(now_ms);
+                            .ok_or_else(|| {
+                                FunctionError::Service("Redrive missing SentTimestamp".into())
+                            })?;
                         envelope.enqueued_at_ms = sent_ms;
-                        envelope.first_attempt_ms = first_receive_ms;
                         envelope.failure = None;
                         envelope.function_instance_id = None;
-                    } else if envelope.first_attempt_ms.is_none() {
-                        envelope.first_attempt_ms = first_receive_ms;
                     }
                     deliveries.push(AsyncInvocationDelivery {
+                        message_id: msg.message_id,
+                        last_attempt_ms: msg.execution.map(|a| a.last_ms),
                         receipt_handle: msg.receipt_handle,
                         envelope,
                     });
@@ -397,6 +384,37 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
         Ok(deliveries)
     }
 
+    async fn claim_execution(
+        &self,
+        delivery: &AsyncInvocationDelivery,
+        expires_at_ms: u64,
+        max_attempts: u32,
+        visibility_timeout: u32,
+    ) -> FunctionResult<contracts::sqs::ExecutionAdmission> {
+        let admission = self
+            .sqs
+            .claim_execution(&ChangeMessageVisibilityReq {
+                queue_url: self.queue_url.clone(),
+                receipt_handle: delivery.receipt_handle.clone(),
+                visibility_timeout,
+                execution: Some(contracts::sqs::ExecutionCondition {
+                    message_id: delivery.message_id.clone(),
+                    expires_at_ms,
+                    max_attempts,
+                }),
+            })
+            .await
+            .map_err(service_error)?;
+        if delivery.envelope.attempt.checked_add(1) != Some(admission.ordinal)
+            || admission.ordinal > max_attempts
+        {
+            return Err(FunctionError::Service(
+                "Unexpected execution ordinal".into(),
+            ));
+        }
+        Ok(admission)
+    }
+
     async fn ack(&self, receipt_handle: &str) -> FunctionResult<()> {
         self.sqs
             .delete_message(&DeleteMessageReq {
@@ -410,6 +428,7 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
     async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()> {
         self.sqs
             .change_message_visibility(&ChangeMessageVisibilityReq {
+                execution: None,
                 queue_url: self.queue_url.clone(),
                 receipt_handle: receipt_handle.to_owned(),
                 visibility_timeout: delay_secs.min(MAX_VISIBILITY_TIMEOUT_SECS),

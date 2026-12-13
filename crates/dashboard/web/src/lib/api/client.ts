@@ -2,48 +2,45 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly requestId?: string;
+  readonly denialId?: string;
 
-  constructor(status: number, message?: string, code?: string, requestId?: string) {
+  constructor(status: number, message?: string, code?: string, requestId?: string, denialId?: string) {
     super(message || `Request failed (${status})`);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.denialId = denialId;
   }
 }
 
-async function buildApiError(response: Response): Promise<ApiError> {
-  let message: string | undefined;
-  let code: string | undefined;
-  let requestId: string | undefined = response.headers?.get?.('x-amzn-requestid') ?? undefined;
+export function apiErrorFromBody(status: number, body: unknown, headerId?: string) {
+  const payload = body as Record<string, unknown> | null;
+  const field = (value: unknown) =>
+    typeof value === 'string' && value.trim() ? value : undefined;
+  const code = field(payload?.code);
+  const bodyId = field(payload?.request_id);
+  return new ApiError(
+    status,
+    field(payload?.error) ?? field(payload?.message),
+    code,
+    bodyId ?? field(payload?.RequestId) ?? headerId,
+    code === 'AccessDenied' ? bodyId : undefined,
+  );
+}
+
+export async function buildApiError(response: Response): Promise<ApiError> {
+  const headerId = response.headers?.get?.('x-amzn-requestid') ?? undefined;
   const ct = response.headers?.get?.('content-type') ?? '';
+  let body: unknown;
   if (ct.includes('application/json') && typeof response.json === 'function') {
     try {
-      const payload = (await response.json()) as {
-        error?: unknown;
-        message?: unknown;
-        code?: unknown;
-        request_id?: unknown;
-        RequestId?: unknown;
-      };
-      if (typeof payload?.error === 'string' && payload.error.trim()) {
-        message = payload.error;
-      } else if (typeof payload?.message === 'string' && payload.message.trim()) {
-        message = payload.message;
-      }
-      if (typeof payload?.code === 'string' && payload.code.trim()) {
-        code = payload.code;
-      }
-      if (typeof payload?.request_id === 'string' && payload.request_id.trim()) {
-        requestId = payload.request_id;
-      } else if (typeof payload?.RequestId === 'string' && payload.RequestId.trim()) {
-        requestId = payload.RequestId;
-      }
+      body = await response.json();
     } catch {
-      // Non-JSON or unreadable error body falls back to the HTTP status message.
+      // Keep the status and correlation header for unreadable error responses.
     }
   }
-  return new ApiError(response.status, message, code, requestId);
+  return apiErrorFromBody(response.status, body, headerId);
 }
 
 /** A local request deadline, not an HTTP status or intentional cancellation. */
@@ -183,20 +180,6 @@ export function jsonPut<T>(
   options: RequestOptions = {},
 ): Promise<T> {
   return jsonRequest<T>('PUT', path, body, csrf, options);
-}
-
-export async function withNotFoundFallback<T>(
-  primary: () => Promise<T>,
-  fallback: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await primary();
-  } catch (err) {
-    if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
-      return fallback();
-    }
-    throw err;
-  }
 }
 
 /** Outcome of a request whose failure must stay observable instead of collapsing to `null`. */

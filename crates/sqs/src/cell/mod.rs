@@ -409,6 +409,7 @@ impl QueueRuntime {
                 last_receive_ts_ms: None,
                 receipt_gen: initial_receipt_gen(),
                 move_claim: MoveClaim::None,
+                execution: None,
                 group_id: group_id.as_deref(),
                 dedup_id: fifo_dedup_id.as_deref(),
                 sequence_number: sequence_number.as_deref(),

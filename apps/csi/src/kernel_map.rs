@@ -97,7 +97,7 @@ mod tests {
             dir.path().join("original"),
         );
         let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let drv = ws.join("drivers/block");
+        let drv = ws.join("apps/csi/drivers/block");
         assert!(
             Command::new("cc")
                 .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-o"])
@@ -105,7 +105,7 @@ mod tests {
                 .arg(drv.join("map.c"))
                 .arg("-I")
                 .arg(&drv)
-                .arg(ws.join("drivers/block/tests/map_check.c"))
+                .arg(ws.join("apps/csi/drivers/block/tests/map_check.c"))
                 .status()
                 .unwrap()
                 .success()

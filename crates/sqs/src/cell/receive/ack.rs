@@ -3,6 +3,7 @@
 //! A failed durable write leaves the index, counters and visibility timer exactly as before, so
 //! a retry with the same receipt re-attempts the durable operation.
 
+mod execution;
 use super::super::{
     CellShard, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, StoredMessageRecord},
@@ -216,7 +217,7 @@ impl QueueRuntime {
                 return self.publish_visibility(
                     queue,
                     receipt,
-                    visibility_timeout,
+                    visibility_timeout > 0,
                     new_deadline,
                     move_claim,
                     exact,
@@ -331,11 +332,11 @@ impl QueueRuntime {
 
     /// Publish a committed visibility change under the cell lock (canonical cell -> wheel order):
     /// swap the visibility timer, or return the message to Ready for a zero timeout.
-    fn publish_visibility(
+    pub(in crate::cell) fn publish_visibility(
         &self,
         queue: &QueueRecord,
         (cell, seq, receipt_gen): (u16, u64, u64),
-        visibility_timeout: u32,
+        extend: bool,
         new_deadline: u64,
         move_claim: bool,
         exact: bool,
@@ -354,7 +355,7 @@ impl QueueRuntime {
         }
         let old_timer = idx.visibility_timer_id.take();
         idx.visible_at_ms = new_deadline;
-        if visibility_timeout > 0 {
+        if extend {
             let mut wheel = self.wheel.lock();
             idx.visibility_timer_id = Some(wheel.schedule(
                 new_deadline,

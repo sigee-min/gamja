@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::{
-    CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ETAG_BYTES, MAX_MODEL_OR_TYPE_BYTES, MAX_PREALLOC,
-};
+use super::{ENDIAN, MAX_BUCKET_BYTES, MAX_ETAG_BYTES, MAX_MODEL_OR_TYPE_BYTES, MAX_PREALLOC};
 use crate::{
     auto_rag::{DocChunkIndexRecord, MAX_AUTO_RAG_ID_BYTES},
     validation::MAX_OBJECT_KEY_BYTES,
@@ -15,6 +13,7 @@ use model::{
 /// Sealed frame magic for [`DocChunkIndexRecord`] records under `\x82rag_idx/`.
 pub const AUTO_RAG_IDX_MAGIC: &[u8; 8] = &Magic::AutoRagIndex.as_8();
 
+const INDEX_VERSION: u16 = 2;
 const MAX_CHUNK_HASH_COUNT: usize = 1_000_000;
 const MAX_CHUNK_ITEM_COUNT: usize = 1_000_000;
 
@@ -34,7 +33,7 @@ pub fn encode_chunk_index_with_prefix(
     seal_versioned_frame_with_prefix(
         prefix,
         AUTO_RAG_IDX_MAGIC,
-        CODEC_VERSION,
+        INDEX_VERSION,
         ENDIAN,
         hint,
         |w| {
@@ -77,6 +76,8 @@ pub fn encode_chunk_index_with_prefix(
                 w.write_str_u16(sk, MAX_OBJECT_KEY_BYTES, "chunk_item_sk", ENDIAN)?;
             }
             w.write_u64(record.updated_at_ms, ENDIAN);
+            w.write_bytes(&record.derivation.0);
+            w.write_u8(u8::from(record.committed));
             Ok(())
         },
     )
@@ -87,7 +88,7 @@ pub fn decode_chunk_index(bytes: &[u8]) -> Result<DocChunkIndexRecord> {
     let mut r = open_sealed_frame(
         bytes,
         AUTO_RAG_IDX_MAGIC,
-        CODEC_VERSION,
+        INDEX_VERSION,
         ENDIAN,
         "auto_rag chunk index",
     )?;
@@ -123,8 +124,16 @@ pub fn decode_chunk_index(bytes: &[u8]) -> Result<DocChunkIndexRecord> {
         chunk_item_keys.push((pk, sk));
     }
     let updated_at_ms = r.read_u64(ENDIAN)?;
+    let derivation = crate::auto_rag::DerivationFingerprint(r.read_bytes()?);
+    let committed = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(model::Error::corruption("invalid chunk index commit state")),
+    };
     r.finish()?;
     Ok(DocChunkIndexRecord {
+        derivation,
+        committed,
         policy_id,
         bucket,
         object_key,

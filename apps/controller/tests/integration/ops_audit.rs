@@ -878,8 +878,15 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
     };
     let ap = peer(PeerRole::CliAdmin, "bootstrap-admin");
     assert_eq!(
-        api.post_json(&ap, "/v1/ctrl/ops/shield/policy", &policy)
-            .status,
+        api.post_json(
+            &ap,
+            "/v1/ctrl/ops/shield/policy",
+            &contracts::security_shield::ShieldPolicyUpdate {
+                policy,
+                expected_policy_revision: 0
+            }
+        )
+        .status,
         200
     );
 

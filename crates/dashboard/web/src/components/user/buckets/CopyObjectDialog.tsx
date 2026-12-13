@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -71,11 +71,12 @@ export function CopyObjectDialog({
       onTargetChange(null);
       await onReloadObjects();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('buckets.copy_failed_status', { status: err.status }, locale)
           : t('buckets.copy_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);

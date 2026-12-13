@@ -468,10 +468,28 @@ impl RansomwareAlertPayload {
     }
 }
 
-/// Unified security shield control-plane status reply.
+/// Full policy replacement bound to the revision observed by the caller.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ShieldStatusReply {
+pub struct ShieldPolicyUpdate {
+    pub expected_policy_revision: u64,
+    pub policy: ShieldPolicy,
+}
+
+/// Policy and revision of one successful Raft command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShieldPolicyReply {
+    pub policy_revision: u64,
+    pub policy: ShieldPolicy,
+}
+
+/// Controller observations carry a revision. Agent-local diagnostics use unit
+/// because the detector has no authority to issue controller write tokens.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShieldStatusReply<R = u64> {
+    pub policy_revision: R,
     pub policy: ShieldPolicy,
     #[serde(default)]
     pub active_worm_locks: Vec<WormLockRecord>,
@@ -747,6 +765,7 @@ mod tests {
         assert!(serde_json::from_value::<QuarantinedPrincipal>(bad_qp_json).is_err());
 
         ShieldStatusReply {
+            policy_revision: 0_u64,
             policy: ShieldPolicy::default(),
             active_worm_locks: vec![lock],
             quarantined_principals: vec![qp],

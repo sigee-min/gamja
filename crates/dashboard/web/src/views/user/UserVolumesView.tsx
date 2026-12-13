@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import { loadUserVolumesInventory } from '@/hooks/useUserInventory';
 import {
@@ -67,11 +67,12 @@ export function UserVolumesView({
       await snapshotsResource.scope.invalidate();
       return true;
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('volumes.snapshot_failed_status', { status: err.status }, locale)
           : t('volumes.snapshot_failed', undefined, locale),
-        'error',
+        err,
       );
       return false;
     } finally {
@@ -89,11 +90,12 @@ export function UserVolumesView({
       await volumesResource.reload();
       return true;
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('volumes.restore_failed_status', { status: err.status }, locale)
           : t('volumes.restore_failed', undefined, locale),
-        'error',
+        err,
       );
       return false;
     } finally {

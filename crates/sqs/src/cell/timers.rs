@@ -143,6 +143,25 @@ impl QueueRuntime {
             self.forget_deleted(queue, cell_idx, entry.seq, entry.receipt_gen);
             return Ok(None);
         };
+        // A claim may have committed without a reply, leaving the previous timer
+        // installed. Honor the durable lease before exposing or moving the message.
+        if !is_move_claim
+            && stored
+                .execution
+                .is_some_and(|a| a.receipt_gen == entry.receipt_gen)
+            && stored.receipt_gen == entry.receipt_gen
+            && stored.visible_at_ms > self.clock.now_ms()
+        {
+            self.publish_visibility(
+                queue,
+                (entry.cell, entry.seq, entry.receipt_gen),
+                true,
+                stored.visible_at_ms,
+                false,
+                false,
+            )?;
+            return Ok(None);
+        }
         if !is_move_claim
             && let Some(ref rp) = queue.parsed_redrive_policy()
             && stored.receive_count >= rp.max_receive_count

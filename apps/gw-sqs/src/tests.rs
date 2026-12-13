@@ -202,6 +202,7 @@ impl SqsPort for StubSqsBackend {
             let md5 = "5d41402abc4b2a76b9719d911017c592".to_owned();
             let sequence_number = req.message_group_id.as_ref().map(|_| format!("{id:020}"));
             q.msgs.push_back(SqsMessage {
+                execution: None,
                 message_id: msg_id.clone(),
                 receipt_handle: receipt,
                 md5_of_body: md5.clone(),

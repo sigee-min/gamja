@@ -19,10 +19,6 @@ fn autorag_arn(policy_id: &str) -> String {
 }
 
 impl UserOpsService {
-    async fn is_autorag_admin(&self, auth: &UserHttpAuth, _write: bool) -> ApiResult<bool> {
-        self.authorize_authz(auth, "system:ConfigPut", "*").await
-    }
-
     /// Fail-closed authorization check verifying the caller can access BOTH
     /// `source_bucket` (`s3:ListBucket` + `s3:GetObject` under `prefix_filter`)
     /// AND `target_table` (`put` on mutations, `query` on reads).
@@ -64,7 +60,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         bucket: Option<&str>,
     ) -> ApiResult<Vec<AutoRagStatusReply>> {
-        let is_admin = self.is_autorag_admin(auth, false).await?;
+        let is_admin = self.authorize_authz(auth, "system:ConfigPut", "*").await?;
         let statuses = self.catalogs.autorag.list_statuses(bucket, None)?;
         let owners = self.catalogs.owners.load_autorag_owners()?;
         let mut out = Vec::new();
@@ -85,16 +81,15 @@ impl UserOpsService {
             {
                 continue;
             }
-            if self
-                .authorize_autorag_resources(
-                    auth,
-                    &status.policy.source_bucket,
-                    &status.policy.prefix_filter,
-                    &status.policy.target_table,
-                    false,
-                )
-                .await
-                .is_ok()
+            if crate::user_ops::list_filter(self.authorize_autorag_resources(
+                auth,
+                &status.policy.source_bucket,
+                &status.policy.prefix_filter,
+                &status.policy.target_table,
+                false,
+            ))
+            .await
+            .is_ok()
             {
                 out.push(status);
             }
@@ -118,11 +113,14 @@ impl UserOpsService {
         let owners = self.catalogs.owners.load_autorag_owners()?;
         if let Some(owner) = owners.get(policy_id)
             && owner != &auth.principal
-            && !self.is_autorag_admin(auth, false).await?
         {
-            return Err(UserApiError::Forbidden(
+            self.require_authz(
+                auth,
+                "system:ConfigPut",
+                "*",
                 "cross-tenant Auto-RAG policy access denied",
-            ));
+            )
+            .await?;
         }
         self.authorize_autorag_resources(
             auth,
@@ -151,12 +149,14 @@ impl UserOpsService {
         .await?;
         let owners = &self.catalogs.owners;
         let owner = owners.find_autorag_owner(policy_id)?;
-        if owner.as_ref().is_some_and(|owner| owner != &auth.principal)
-            && !self.is_autorag_admin(auth, false).await?
-        {
-            return Err(UserApiError::Forbidden(
+        if owner.as_ref().is_some_and(|owner| owner != &auth.principal) {
+            self.require_authz(
+                auth,
+                "system:ConfigPut",
+                "*",
                 "cross-tenant Auto-RAG policy access denied",
-            ));
+            )
+            .await?;
         }
         let reply = self
             .catalogs
@@ -195,11 +195,14 @@ impl UserOpsService {
         if self.catalogs.autorag.get_status(&req.policy_id).is_ok()
             && let Some(owner) = owners.get(&req.policy_id)
             && owner != &auth.principal
-            && !self.is_autorag_admin(auth, true).await?
         {
-            return Err(UserApiError::Forbidden(
+            self.require_authz(
+                auth,
+                "system:ConfigPut",
+                "*",
                 "cross-tenant Auto-RAG policy update denied",
-            ));
+            )
+            .await?;
         }
         self.authorize_autorag_resources(
             auth,
@@ -226,11 +229,14 @@ impl UserOpsService {
         let owners = self.catalogs.owners.load_autorag_owners()?;
         if let Some(owner) = owners.get(policy_id)
             && owner != &auth.principal
-            && !self.is_autorag_admin(auth, true).await?
         {
-            return Err(UserApiError::Forbidden(
+            self.require_authz(
+                auth,
+                "system:ConfigPut",
+                "*",
                 "cross-tenant Auto-RAG policy delete denied",
-            ));
+            )
+            .await?;
         }
         self.authorize_autorag_resources(
             auth,
@@ -261,11 +267,14 @@ impl UserOpsService {
         let owners = self.catalogs.owners.load_autorag_owners()?;
         if let Some(owner) = owners.get(policy_id)
             && owner != &auth.principal
-            && !self.is_autorag_admin(auth, true).await?
         {
-            return Err(UserApiError::Forbidden(
+            self.require_authz(
+                auth,
+                "system:ConfigPut",
+                "*",
                 "cross-tenant Auto-RAG DLQ replay denied",
-            ));
+            )
+            .await?;
         }
         self.authorize_autorag_resources(
             auth,

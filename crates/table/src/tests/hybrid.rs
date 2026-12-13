@@ -1061,3 +1061,5 @@ fn sparse_duplicate_term_projection_and_query_parity_with_vector() -> Result<()>
     }
     Ok(())
 }
+
+mod posting_mutation;

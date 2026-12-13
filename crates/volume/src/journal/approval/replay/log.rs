@@ -137,7 +137,9 @@ impl ApprovalJournal {
             }
             let order = decision.order;
             if !decision.is_barrier() {
+                let origin = super::ProjectionOrigin::from_decision(&decision)?;
                 project(payload, record, decision)?;
+                self.index_origin(lane, record.sequence(), origin);
             }
             advanced[lane] = record.sequence();
             projected = order;

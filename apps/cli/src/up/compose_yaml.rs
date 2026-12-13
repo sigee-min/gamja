@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Read each service's `GAMJA_JOIN_TOKEN: ${<ENV_KEY>:-}` variable name directly from the
-/// active `deploy/docker/compose*.yaml` files (SSOT).
+/// active `tools/deploy/docker/compose*.yaml` files (SSOT).
 pub fn resolve_service_token_env_keys(
     compose_dir: &Path,
     profile: StackProfile,
@@ -159,7 +159,7 @@ pub fn compose_project_name(compose_dir: &Path) -> String {
     DEFAULT_PROJECT_NAME.to_owned()
 }
 
-/// Locate the `deploy/docker` directory containing `compose.yaml` for a newly initialized stack.
+/// Locate the `tools/deploy/docker` directory containing `compose.yaml` for a newly initialized stack.
 pub fn discover_compose_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     let env_dir = read_env_compose_dir();
     discover_compose_dir_with_env(explicit, env_dir.as_deref())
@@ -187,7 +187,7 @@ pub(crate) fn discover_compose_dir_with_env(
         return Ok(found);
     }
     Err(Error::InvalidArgument(
-        "could not locate deploy/docker/compose.yaml (run inside the gamja repository or pass --compose-dir <dir>)"
+        "could not locate tools/deploy/docker/compose.yaml (run inside the gamja repository or pass --compose-dir <dir>)"
             .into(),
     ))
 }
@@ -373,7 +373,7 @@ fn search_ancestors_for_compose(start: &Path) -> Option<PathBuf> {
                     .unwrap_or_else(|_| ancestor.to_path_buf()),
             );
         }
-        let nested = ancestor.join("deploy/docker");
+        let nested = ancestor.join("tools/deploy/docker");
         if nested.join("compose.yaml").is_file() {
             return Some(nested.canonicalize().unwrap_or(nested));
         }

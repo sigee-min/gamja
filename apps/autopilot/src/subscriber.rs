@@ -127,6 +127,32 @@ impl EventSubscriberHandle {
     }
 }
 
+/// Delay service construction and approvals until a lease holder publishes policy.
+/// Retry acquisition so this same standby can finish bootstrap after expiry.
+pub(crate) async fn wait_for_policy(
+    store: &Arc<PlatformTableAutopilotStore>,
+    poll_interval: Duration,
+    clock: Arc<dyn model::time::Clock>,
+) -> model::Result<()> {
+    let retry = poll_base_interval(poll_interval).min(Duration::from_millis(250));
+    loop {
+        let replica = Arc::clone(store);
+        let clock = Arc::clone(&clock);
+        let outcome =
+            tokio::task::spawn_blocking(move || replica.try_become_leader(clock.now_ms()))
+                .await
+                .map_err(|_| {
+                    model::Error::ResourceExhausted("autopilot lease worker failed".into())
+                })??;
+        match outcome {
+            LeaseAcquireOutcome::PendingPolicy => tokio::time::sleep(retry).await,
+            LeaseAcquireOutcome::Leader { .. } | LeaseAcquireOutcome::Standby { .. } => {
+                return Ok(());
+            }
+        }
+    }
+}
+
 async fn initialize_subscriber_state<F>(
     state_store: &Arc<PlatformTableAutopilotStore>,
     fetch_batch: F,

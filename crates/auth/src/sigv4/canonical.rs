@@ -8,6 +8,7 @@ use model::{
     hex::{decode_array_exact, encode as hex_encode_lower},
 };
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) struct ParsedAuth<'a> {
     pub access_key: &'a str,
@@ -147,6 +148,87 @@ pub(super) fn build_string_to_sign(
     )
 }
 
+#[derive(Default)]
+pub(super) struct CanonicalHeaders(BTreeMap<String, String>);
+
+impl CanonicalHeaders {
+    pub(super) fn from_pairs(headers: &[(&str, &str)]) -> Self {
+        let mut grouped = Self::default();
+        for &(name, value) in headers {
+            grouped.append(name, value);
+        }
+        grouped
+    }
+
+    pub(super) fn ensure_host(&mut self, host: &str) {
+        if !self.0.contains_key("host") {
+            self.append("host", host);
+        }
+    }
+
+    fn append(&mut self, name: &str, value: &str) {
+        let joined = match self.0.entry(name.to_ascii_lowercase()) {
+            Entry::Vacant(entry) => entry.insert(String::with_capacity(value.len())),
+            Entry::Occupied(entry) => {
+                // Even an empty first field counts when joining wire values.
+                let joined = entry.into_mut();
+                joined.push(',');
+                joined
+            }
+        };
+        push_normalized_header_value(value, joined);
+    }
+
+    fn from_signed(headers: &HeaderMap, names: &[&str]) -> Result<Self, SigV4Error> {
+        let mut grouped = Self::default();
+        for &name in names {
+            let lower = name.to_ascii_lowercase();
+            if grouped.0.contains_key(&lower) {
+                return Err(SigV4Error::new(
+                    SigV4ErrorKind::MalformedAuthorization,
+                    format!("duplicate signed header '{lower}'"),
+                ));
+            }
+            let values = headers.get_all(lower.as_str());
+            if values.iter().next().is_none() {
+                return Err(SigV4Error::new(
+                    SigV4ErrorKind::MissingSignedHeader,
+                    format!("missing signed header '{name}'"),
+                ));
+            }
+            for value in values {
+                let raw = value.to_str().map_err(|_| {
+                    SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
+                })?;
+                grouped.append(&lower, raw);
+            }
+        }
+        Ok(grouped)
+    }
+
+    // Stream lines directly into the verifier's hash while collecting SignedHeaders.
+    fn write_lines(self, mut write: impl FnMut(&str)) -> String {
+        let mut names = String::new();
+        for (index, (name, value)) in self.0.into_iter().enumerate() {
+            write(&name);
+            write(":");
+            write(&value);
+            write("\n");
+            if index > 0 {
+                names.push(';');
+            }
+            names.push_str(&name);
+        }
+        names
+    }
+
+    pub(super) fn render(self) -> (String, String) {
+        let mut lines = String::new();
+        let names = self.write_lines(|part| lines.push_str(part));
+        (lines, names)
+    }
+}
+
 /// SHA-256 state after canonicalizing the request fields common to all payload hashes.
 #[derive(Clone)]
 pub(super) struct CanonicalRequestPrefix(Sha256);
@@ -169,40 +251,7 @@ impl CanonicalRequestPrefix {
         #[cfg(test)]
         PREFIX_BUILDS.set(PREFIX_BUILDS.get() + 1);
 
-        let mut header_entries: Vec<(String, String)> = Vec::with_capacity(signed_headers.len());
-        for h_name in signed_headers {
-            let lower = h_name.to_ascii_lowercase();
-            let mut joined_val = String::new();
-            let mut found = false;
-            for v in request.headers.get_all(lower.as_str()) {
-                let s = v.to_str().map_err(|_| {
-                    SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII signed header")
-                })?;
-                if found {
-                    joined_val.push(',');
-                }
-                push_normalized_header_value(s, &mut joined_val);
-                found = true;
-            }
-            if !found {
-                return Err(SigV4Error::new(
-                    SigV4ErrorKind::MissingSignedHeader,
-                    format!("missing signed header '{h_name}'"),
-                ));
-            }
-            header_entries.push((lower, joined_val));
-        }
-
-        header_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for pair in header_entries.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(SigV4Error::new(
-                    SigV4ErrorKind::MalformedAuthorization,
-                    format!("duplicate signed header '{}'", pair[0].0),
-                ));
-            }
-        }
-
+        let grouped = CanonicalHeaders::from_signed(request.headers, signed_headers)?;
         let mut hasher = Sha256::new();
         hasher.update(request.method.as_bytes());
         hasher.update(b"\n");
@@ -216,19 +265,9 @@ impl CanonicalRequestPrefix {
             hasher.update(canonical_query(request.query).as_bytes());
         }
         hasher.update(b"\n");
-        for (name, val) in &header_entries {
-            hasher.update(name.as_bytes());
-            hasher.update(b":");
-            hasher.update(val.as_bytes());
-            hasher.update(b"\n");
-        }
+        let names = grouped.write_lines(|part| hasher.update(part.as_bytes()));
         hasher.update(b"\n");
-        for (idx, (name, _)) in header_entries.iter().enumerate() {
-            if idx > 0 {
-                hasher.update(b";");
-            }
-            hasher.update(name.as_bytes());
-        }
+        hasher.update(names.as_bytes());
         hasher.update(b"\n");
         Ok(Self(hasher))
     }

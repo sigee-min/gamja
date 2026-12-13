@@ -679,6 +679,48 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
 }
 
 #[test]
+fn deleted_timestamp_hint_does_not_start_table_history() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("deleted-ts.img"));
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let tid = TableId(604);
+    engine.create_table(&branch_schema(tid, "deleted-ts"))?;
+
+    // A deleted timestamp still matches the tree Bloom filter while the WAL
+    // tombstone masks it. The hint alone must never start retaining history.
+    let ts = branch::keys::branch_ts_key(500, 1);
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&ts, &1u64.to_be_bytes())],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    store.flush_delta_overlay()?;
+    store.commit_kv_ops(
+        &[volume::KvOp::Delete(&ts)],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let snap = store.snapshot()?;
+    assert!(snap.may_contain_prefix(branch::keys::TS));
+    assert!(
+        snap.scan_prefix(branch::keys::TS, None, 1)?
+            .entries
+            .is_empty()
+    );
+    drop(snap);
+
+    put(
+        &engine,
+        tid,
+        bitem("p1", 1, "t1", "v1", "fin", [1.0, 0.0, 0.0, 0.0]),
+    )?;
+    let snap = store.snapshot()?;
+    for prefix in [branch::keys::HIST, branch::keys::HIST_GEN, branch::keys::TS] {
+        assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+    }
+    assert!(!branch::is_history_index_ready(&snap)?);
+    Ok(())
+}
+
+#[test]
 fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> model::Result<()> {
     struct FencedOnlyBridge;
     impl contracts::storage::KvDurabilityPort for FencedOnlyBridge {

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useResource } from '@/hooks/useResource';
 import {
@@ -153,11 +153,11 @@ export function useProjectionMount({
       await projections.scope.invalidate(affectsProjectionKey(source));
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
-        toast(t('projections.toast_source_denied'), 'error');
+        toastFailure(toast, t('projections.toast_source_denied'), err);
       } else if (err instanceof ApiError && err.status === 409) {
-        toast(t('projections.toast_exists'), 'error');
+        toastFailure(toast, t('projections.toast_exists'), err);
       } else {
-        toast(t('projections.toast_mount_failed'), 'error');
+        toastFailure(toast, t('projections.toast_mount_failed'), err);
       }
     } finally {
       setBusy(false);
@@ -173,11 +173,12 @@ export function useProjectionMount({
       toast(t('projections.toast_unmounted', { id }), 'success');
       await projections.scope.invalidate(affectsProjectionKey(projection.source));
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError && err.status === 403
           ? t('projections.toast_unmount_denied')
           : t('projections.toast_unmount_projection_failed'),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);

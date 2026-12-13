@@ -262,6 +262,7 @@ mod tests {
             },
             truncated: false,
             source_ip: None,
+            context: None,
             ttl: AccessDenialRecord::ttl_for_at_ms(at_ms),
         };
         insert.item = record.encode_item()?;

@@ -205,6 +205,7 @@ impl ControllerStore {
     pub fn shield_status(&self) -> ShieldStatusReply {
         let snap = self.snapshot.load();
         ShieldStatusReply {
+            policy_revision: snap.topology.meta.shield_policy_revision,
             policy: (*snap.security.shield_policy).clone(),
             active_worm_locks: snap
                 .security

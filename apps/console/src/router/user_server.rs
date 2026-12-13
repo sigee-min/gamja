@@ -3,6 +3,8 @@
 //! session/self-service `/auth/*` routes. Every Admin Console API and admin-only `/auth/*`
 //! identity route fails closed with `404` before any delegation to `Authority`.
 
+mod denials;
+
 use super::{
     ConsoleHttpServer, RouterConfig, SurfaceRouter, gate_delegated_request, into_http_reply,
     not_found_reply, reject_untrusted_transport, serve_surface,
@@ -104,6 +106,12 @@ pub(super) fn is_blocked_for_user(path: &str) -> bool {
 
 impl SurfaceRouter for UserRouterState {
     async fn route(&self, req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
+        denials::correlate(req, |req| self.dispatch(req, transport)).await
+    }
+}
+
+impl UserRouterState {
+    async fn dispatch(&self, req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
         if reject_untrusted_transport(transport) {
             return into_http_reply(super::boxed_text(403, "untrusted transport"));
         }
@@ -122,6 +130,13 @@ impl SurfaceRouter for UserRouterState {
             Ok(gate) => gate,
             Err(reply) => return *reply,
         };
+        if let Some(id) = denials::replay_id(&req) {
+            let id = id.to_owned();
+            return match denials::replay(&self.authority, &self.cfg, req, &id).await {
+                Ok(reply) => reply,
+                Err(error) => into_http_reply(super::map_error_response(&error)),
+            };
+        }
         if req.uri().path().starts_with("/console/api/user/")
             && let (Some(auth), Some(branch)) = (auth.as_ref(), branch.as_deref())
             && let Err(err) = self

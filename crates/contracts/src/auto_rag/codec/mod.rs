@@ -188,6 +188,8 @@ mod tests {
         )?;
 
         let idx = DocChunkIndexRecord {
+            derivation: crate::auto_rag::DerivationFingerprint([42; 32]),
+            committed: true,
             policy_id: "docs-hybrid".into(),
             bucket: "knowledge-base".into(),
             object_key: "guides/intro.md".into(),
@@ -206,6 +208,18 @@ mod tests {
             encode_chunk_index,
             decode_chunk_index,
         )?;
+
+        let encoded = encode_chunk_index(&idx)?;
+        let magic = model::binary::Magic::AutoRagIndex;
+        // Even a correctly sealed, current-version frame must carry the entire proof.
+        let body = &encoded[magic.len()..encoded.len() - 32];
+        for len in [body.len() - 33, body.len() - 1] {
+            let incomplete = model::binary::seal_blake3_frame(magic.as_bytes(), &body[..len]);
+            assert!(matches!(
+                decode_chunk_index(&incomplete),
+                Err(Error::Corruption(_))
+            ));
+        }
 
         let dlq_entry = AutoRagDlqEntry {
             entry_id: "dlq-1700000007000-000001".into(),

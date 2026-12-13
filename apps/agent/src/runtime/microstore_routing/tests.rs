@@ -30,6 +30,7 @@ use std::{
 use tempfile::TempDir;
 use transport::TableSplitPort;
 
+mod batch_candidates;
 mod decision;
 mod page_budget;
 
@@ -544,7 +545,10 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
 
     // Empty batch/transact requests fail validation cleanly (no primary fallback).
     assert!(matches!(
-        router.batch_get(&BatchGetReq { tables: Vec::new() }),
+        router.batch_get(&BatchGetReq {
+            page_bytes: None,
+            tables: Vec::new()
+        }),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
@@ -576,6 +580,7 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
 
     // Cross-shard BatchGet preserves requested table ordering [tid1, tid0].
     let bg = router.batch_get(&BatchGetReq {
+        page_bytes: None,
         tables: vec![
             BatchGetTableKeys {
                 table_id: tid1,

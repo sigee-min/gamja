@@ -2,12 +2,12 @@
 
 use crate::service::AutopilotService;
 use autopilot::{
-    ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, PolicyDecision,
-    PolicyGate, ScrubReport, Tier2Action, now_ms,
+    ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, ScrubReport,
+    Tier2Action, now_ms,
 };
 use model::{Error, Result};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 pub(crate) const CONVERSATIONAL_CONFIRM_WINDOW_MS: u64 = 60_000;
@@ -95,19 +95,6 @@ pub(crate) fn tier2_target_matches(action: &Tier2Action, target_id: &str) -> boo
     action.matches_target(target_id)
 }
 
-pub(crate) fn verify_tier2_policy_gate(
-    action: &Tier2Action,
-    maintenance_active: bool,
-) -> std::result::Result<(), String> {
-    let args = action.to_args_json();
-    match PolicyGate::evaluate(action.name(), &args, maintenance_active) {
-        PolicyDecision::RequiresHumanApproval { .. } => Ok(()),
-        PolicyDecision::SuppressedByMaintenance { reason, .. }
-        | PolicyDecision::ForbiddenDataRead { reason, .. } => Err(reason),
-        other => Err(format!("unexpected PolicyGate decision: {other:?}")),
-    }
-}
-
 pub(crate) fn build_suggested_prompts(
     pending_cards: &[&HumanApprovalCard],
     prescriptions: &VecDeque<Arc<DecisionPrescription>>,
@@ -138,19 +125,25 @@ pub(crate) fn collect_referenced_prescriptions(
     question: &str,
     answer: &str,
 ) -> Vec<String> {
+    let mut mentions: HashSet<_> = [question, answer]
+        .into_iter()
+        .flat_map(|text| text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')))
+        .filter(|token| token.starts_with("rx-"))
+        .collect();
     let mut ids = Vec::new();
-    for rx in prescriptions.iter().rev() {
-        if (question.contains(&rx.prescription_id) || answer.contains(&rx.prescription_id))
-            && !ids.contains(&rx.prescription_id)
-        {
-            ids.push(rx.prescription_id.clone());
+    // Keep the eight most recent context rows after explicit references.
+    let mut recent = Vec::new();
+    let mut seen_recent = HashSet::new();
+    for (index, rx) in prescriptions.iter().rev().enumerate() {
+        let id = rx.prescription_id.as_str();
+        let first_recent = index < 8 && seen_recent.insert(id);
+        if mentions.remove(id) {
+            ids.push(id.to_owned());
+        } else if first_recent {
+            recent.push(id.to_owned());
         }
     }
-    for rx in prescriptions.iter().rev().take(8) {
-        if !ids.contains(&rx.prescription_id) {
-            ids.push(rx.prescription_id.clone());
-        }
-    }
+    ids.extend(recent);
     ids
 }
 
@@ -227,14 +220,6 @@ async fn execute_confirm_directive(
             None,
             audit_seq,
         );
-    }
-    let maint_conflict = engine.maintenance_guard().has_conflict_for_action(
-        card.action.descriptor().maintenance_scope,
-        card.action.target_id(),
-        now_ms,
-    );
-    if let Err(reason) = verify_tier2_policy_gate(&card.action, maint_conflict) {
-        return Err(Error::Conflict(reason.into()));
     }
     let exec = match engine.approve_card(&card.card_id, actor_name, now_ms).await {
         Ok(exec) => exec,
@@ -442,6 +427,16 @@ mod tests {
                 "rx-000507"
             ]
         );
+        let mut overlapping = history.clone();
+        Arc::make_mut(&mut overlapping[1]).prescription_id = "rx-0000030".into();
+        let ids = collect_referenced_prescriptions(
+            &overlapping,
+            "(rx-0000030), rx-0000030! prefix_rx-000005",
+            "rx-000006. [rx-0000030] rx-000007-extra",
+        );
+        assert_eq!(&ids[..2], ["rx-000006", "rx-0000030"]);
+        assert_eq!(ids.len(), 10);
+        assert_eq!(ids[2], "rx-000514");
         let json = serde_json::to_vec(&engine.list_prescriptions()).unwrap();
         let saved: Vec<DecisionPrescription> = serde_json::from_slice(&json).unwrap();
         assert!(saved.iter().eq(history.iter().map(Arc::as_ref)));
@@ -455,6 +450,115 @@ mod tests {
             .map(|id| answer.find(&format!("rx-{id:06}")).unwrap());
         assert!(positions.is_sorted());
         assert!(!answer.contains("rx-000509"));
+    }
+
+    #[test]
+    fn cloud_event_scope_controls_coalescing() {
+        use crate::service::TicketIngestPayload;
+        use serde_json::json;
+        let event = contracts::events::CloudEvent::new(
+            "evt",
+            "test",
+            "test.alert",
+            1000,
+            "node-01",
+            EventSeverity::Critical,
+            json!({"cluster":"c","zone":"z"}),
+        );
+        let ingest = |value| {
+            serde_json::from_value::<TicketIngestPayload>(value)
+                .unwrap()
+                .into_alert()
+        };
+        let direct = ingest(json!(event));
+        let wrapped = ingest(json!({"event":event}));
+        assert_eq!(direct, wrapped);
+        assert_eq!((&*wrapped.cluster, &*wrapped.zone), ("c", "z"));
+        let cluster = ingest(json!({"event":event,"cluster":"default"}));
+        let zone = ingest(json!({"event":event,"zone":"other"}));
+        assert_eq!((&*cluster.cluster, &*cluster.zone), ("default", "z"));
+        assert_eq!((&*zone.cluster, &*zone.zone), ("c", "other"));
+        let mut coalescer = autopilot::IncidentCoalescer::new(60);
+        for input in [direct, wrapped, cluster, zone] {
+            coalescer.ingest(&input);
+        }
+        assert_eq!(coalescer.active_incidents().len(), 3);
+        let mut bare = json!(event);
+        bare["data"] = json!({});
+        let defaults = ingest(json!({"event":bare}));
+        assert_eq!(defaults, ingest(bare));
+        assert_eq!(
+            (&*defaults.cluster, &*defaults.zone),
+            ("default", "default")
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_routes_share_one_maintenance_audit() {
+        for active in [true, false] {
+            let mut outcomes = Vec::new();
+            for conversational in [false, true] {
+                let svc = AutopilotService::new_in_memory_for_test(
+                    AutopilotConfig::default(),
+                    Arc::new(MockDisconnectedBackend),
+                )
+                .unwrap();
+                let mut event = alert();
+                event.timestamp_ms = now_ms();
+                svc.ingest_alert(event).await.unwrap();
+                let mut engine = svc.engine_lock().await;
+                let id = engine.pending_cards()[0].card_id.clone();
+                engine
+                    .maintenance_guard_mut()
+                    .register_marker(autopilot::MaintenanceMarker {
+                        marker_id: "maintenance".into(),
+                        kind: autopilot::MaintenanceKind::RollingUpgrade,
+                        cluster: "c".into(),
+                        zone: None,
+                        subject: None,
+                        started_at_ms: 0,
+                        expires_at_ms: (!active).then_some(1),
+                        reason: "test".into(),
+                    });
+                let before = engine.audit_log().entries().len();
+                drop(engine);
+                let result = if conversational {
+                    svc.ask_with_actor(
+                        crate::AskRequest {
+                            question: format!("confirm {id}"),
+                            context: None,
+                        },
+                        Some("alice"),
+                    )
+                    .await
+                } else {
+                    svc.approve_card(&id, "alice").await
+                };
+                let error = result.unwrap_err().to_string();
+                let engine = svc.engine_lock().await;
+                assert_eq!(engine.pending_cards().len(), 1);
+                let rows = engine.audit_log().entries();
+                assert_eq!(rows.len(), before + usize::from(active));
+                if active {
+                    let row = rows.back().unwrap();
+                    assert_eq!(row.status, "suppressed_maintenance");
+                    outcomes.push((
+                        error,
+                        row.actor.clone(),
+                        row.action.clone(),
+                        row.detail.clone(),
+                    ));
+                } else {
+                    assert!(
+                        error.contains("controller endpoint not configured"),
+                        "{error}"
+                    );
+                }
+            }
+            if active {
+                assert_eq!(outcomes[0], outcomes[1]);
+            }
+        }
     }
 
     struct Snapshot(PersistedEngineState);

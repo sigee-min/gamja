@@ -83,7 +83,7 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<Option<u64>> {
-        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Local)
+        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Local, &[])
     }
 
     /// Apply already approved replicated KV mutations with optional guards.
@@ -105,7 +105,34 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<Option<u64>> {
-        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Approved)
+        self.commit_kv_ops_checked_with_page_budget(
+            guards,
+            ops,
+            timeout,
+            KvPageBudget::Approved,
+            &[],
+        )
+    }
+
+    /// The final edit is the approval cursor. Persist that edit even on
+    /// guard mismatch, under the same writer admission as guard evaluation.
+    pub fn commit_approved_projection(
+        &self,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+    ) -> Result<Option<u64>> {
+        let cursor = ops
+            .last()
+            .filter(|op| crate::journal::approval::ProjectionOrigin::is_cursor(op))
+            .ok_or_else(|| Error::corruption("missing projection cursor"))?;
+        self.commit_kv_ops_checked_with_page_budget(
+            guards,
+            ops,
+            timeout,
+            KvPageBudget::Approved,
+            std::slice::from_ref(cursor),
+        )
     }
 
     fn commit_kv_ops_checked_with_page_budget(
@@ -114,6 +141,7 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
         page_budget: KvPageBudget,
+        on_mismatch: &[KvOp<'_>],
     ) -> Result<Option<u64>> {
         if self.is_fenced() {
             return Err(fenced());
@@ -139,6 +167,7 @@ impl Store {
             return page_budget
                 .transaction(self, timeout, |tx| {
                     if !evaluate_guards_tx(tx, guards)? {
+                        apply_kv_ops_to_transaction(tx, on_mismatch)?;
                         return Ok(false);
                     }
                     apply_kv_ops_to_transaction(tx, ops)?;
@@ -164,6 +193,18 @@ impl Store {
                     )
                     .map_err(KvCommitFailure::into_error)?;
                 Ok(Some(generation))
+            }
+            Ok(false) if !on_mismatch.is_empty() => {
+                let (bytes, _) =
+                    validate_and_measure_ops(on_mismatch, self.overlay_wal_body_limit())?;
+                self.commit_locked_overlay_epoch(
+                    state,
+                    EpochBatch::Borrowed(on_mismatch),
+                    on_mismatch.len(),
+                    bytes,
+                )
+                .map_err(KvCommitFailure::into_error)?;
+                Ok(None)
             }
             Ok(false) => {
                 let _ = state.resize_staging_lease(0);

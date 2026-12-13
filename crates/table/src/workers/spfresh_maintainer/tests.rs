@@ -1264,8 +1264,8 @@ fn cold_bytes_reopen_and_sparse_prune_and_table_delete() -> Result<()> {
     );
     let cold = load_cold_sparse_manifest_snap(&store.snapshot()?, slab.as_ref(), table, index_id)?
         .expect("reopened sparse index must have a cold manifest");
-    let first = cold.buckets[&keys::sparse_bucket_id(1)];
-    let second = cold.buckets[&keys::sparse_bucket_id(2)];
+    let first = cold.buckets[&keys::sparse_bucket_id(1)][0];
+    let second = cold.buckets[&keys::sparse_bucket_id(2)][0];
 
     del(&engine, table, tkey("pk", Some(1)))?;
     assert_eq!(

@@ -136,6 +136,7 @@ async fn transfer_claimed_message(
 async fn release_source_claim(sqs: &dyn SqsPort, source_url: &str, receipt_handle: &str) {
     let _ = sqs
         .change_message_visibility(&ChangeMessageVisibilityReq {
+            execution: None,
             queue_url: source_url.to_owned(),
             receipt_handle: receipt_handle.to_owned(),
             visibility_timeout: 0,
@@ -193,6 +194,7 @@ async fn send_with_claim_renewal(
             _ = renew.tick() => {
                 let _ = sqs
                     .change_message_visibility(&ChangeMessageVisibilityReq {
+                        execution: None,
                         queue_url: source_url.to_owned(),
                         receipt_handle: receipt_handle.to_owned(),
                         visibility_timeout: CLAIM_VISIBILITY_TIMEOUT_SECS,

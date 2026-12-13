@@ -14,6 +14,10 @@ fn role_str(role: ReplicaRole) -> &'static str {
 }
 
 /// Render all Slice 5A OpenMetrics / Prometheus series into plain text (bounded to 256 KiB).
+///
+/// Store and table latency buckets use nine fractional digits. Update exact
+/// dashboard and query matchers from rounded labels such as `le="0.000001"`
+/// to the inclusive bound `le="0.000001024"`.
 pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
     let mut enc = PrometheusEncoder::with_capacity(8192);
 
@@ -255,8 +259,7 @@ mod tests {
         table::{TableId, TableMetricsSnapshot},
     };
 
-    #[test]
-    fn render_prometheus_preserves_full_openmetrics_format() {
+    fn sample_snapshot() -> MetricsSnapshot {
         let mut io = IoTelemetryCounters {
             reads: 4,
             writes: 2,
@@ -271,7 +274,7 @@ mod tests {
             ReplicaId([3; 16]),
             ReplicaGroupId([9; 16]),
         );
-        let snap = MetricsSnapshot {
+        MetricsSnapshot {
             ready: true,
             fenced: false,
             node_state: contracts::agent::NodeState::Active,
@@ -359,7 +362,13 @@ mod tests {
                 }],
                 ..Default::default()
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn render_prometheus_preserves_full_openmetrics_format() {
+        let snap = sample_snapshot();
+        let (r2, r3) = (ReplicaId([2; 16]), ReplicaId([3; 16]));
         let out = render_prometheus(&snap);
         for needle in [
             "gamja_node_ready 1\n".to_owned(),
@@ -367,7 +376,7 @@ mod tests {
             format!(
                 "gamja_agent_info{{node_id=\"node\\\"a\",pool_id=\"pool-1\",replica_id=\"{r2}\",role=\"primary\",version=\"1.0.0\"}} 1\n"
             ),
-            "gamja_store_op_latency_seconds_bucket{le=\"0.000001\"} 3\n".into(),
+            "gamja_store_op_latency_seconds_bucket{le=\"0.000001024\"} 3\n".into(),
             "gamja_store_op_latency_seconds_count 3\n".into(),
             "gamja_memory_bytes{kind=\"rss\"} 8192\n".into(),
             format!("gamja_repl_peer_reachable{{peer_node=\"peer-1\",peer_replica=\"{r3}\"}} 1\n"),
@@ -380,6 +389,44 @@ mod tests {
             "gamja_vector_recall_ratio 0.950000\n".into(),
         ] {
             assert!(out.contains(&needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn store_and_table_latency_bounds_are_exact_and_inclusive() {
+        let mut snap = sample_snapshot();
+        let io = &mut snap.telemetry.as_mut().unwrap().io;
+        io.latency.fill(0);
+        let table = crate::metrics::TableRpcMetrics::default();
+        for shift in POW2_LATENCY_SHIFTS {
+            let bound = 1u64 << shift;
+            for nanos in [bound - 1, bound, bound + 1] {
+                io.latency[model::histogram::latency_bucket_index(nanos)] += 1;
+                table.record_read(true, nanos);
+            }
+        }
+        snap.table = Some(table.snapshot());
+        let out = render_prometheus(&snap);
+        for family in [
+            "gamja_store_op_latency_seconds",
+            "gamja_table_op_latency_seconds",
+        ] {
+            let mut lines = out.lines().filter_map(|line| line.strip_prefix(family));
+            for (i, shift) in POW2_LATENCY_SHIFTS.into_iter().enumerate() {
+                let nanos = 1u64 << shift;
+                let seconds = nanos / 1_000_000_000;
+                let fraction = nanos % 1_000_000_000;
+                // All earlier triples plus the samples below and at this bound.
+                let expected = format!("_bucket{{le=\"{seconds}.{fraction:09}\"}} {}", i * 3 + 2);
+                assert_eq!(lines.next(), Some(expected.as_str()), "{family}");
+            }
+            let total = POW2_LATENCY_SHIFTS.len() * 3;
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("_bucket{{le=\"+Inf\"}} {total}")
+            );
+            assert_eq!(lines.next().unwrap(), format!("_count {total}"));
+            assert_eq!(lines.next(), None);
         }
     }
 }

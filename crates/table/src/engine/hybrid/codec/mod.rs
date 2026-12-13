@@ -8,6 +8,7 @@ pub use multivec::{
     FlatMultiVec, decode_mv_doc_tokens, encode_mv_doc_flat, encode_mv_doc_tokens, to_mv_compression,
 };
 pub use payload::{decode_payload_doc, encode_payload_doc, extract_payload_attrs};
+pub(crate) use sparse::bucket_chunks;
 pub use sparse::{
     ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
     encode_sparse_bucket,
@@ -131,7 +132,7 @@ mod tests {
         let mut buckets = BTreeMap::new();
         buckets.insert(
             3,
-            ExtentPtr {
+            vec![ExtentPtr {
                 content_id: ContentId::from_bytes(b"cold-sparse-sample"),
                 slab_id: SlabId(4),
                 byte_offset: 0,
@@ -139,7 +140,7 @@ mod tests {
                 raw_len: 256,
                 codec: Codec::Zstd,
                 delta_base: None,
-            },
+            }],
         );
         let manifest = ColdSparseManifest {
             manifest_epoch: 1,

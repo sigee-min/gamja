@@ -41,53 +41,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           REPO_OWNER: ${{ github.repository_owner }}
-        run: |
-          set -euo pipefail
-          raw=""
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
-            raw="${INPUT_TAG}"
-          elif [[ "${REF_TYPE}" == "tag" ]]; then
-            raw="${REF_NAME}"
-          else
-            raw="$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' deploy/helm/Chart.yaml | head -n1)"
-          fi
-
-          semver="${raw#v}"
-          if [[ ! "${semver}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release version '${raw}' (resolved '${semver}'). Expected SemVer such as v0.2.0 or 0.2.0." >&2
-            exit 1
-          fi
-
-          is_latest="true"
-          if [[ "${semver}" == *-* ]]; then
-            is_latest="false"
-          fi
-
-          owner="${REPO_OWNER,,}"
-          components_json="$(jq -c '
-            (.components // [])
-            | if length == 0 then error("deploy/components.json has no components") else . end
-            | map(
-                if (.id | type) != "string" or (.id | length) == 0
-                  or (.image | type) != "string" or (.image | length) == 0
-                  or (.dockerfile | type) != "string" or (.dockerfile | length) == 0
-                then error("invalid component entry in deploy/components.json")
-                else {id, image, dockerfile}
-                end
-              )
-          ' deploy/components.json)"
-          while IFS= read -r df; do
-            if [[ ! -f "${df}" ]]; then
-              echo "Missing Dockerfile referenced by deploy/components.json: ${df}" >&2
-              exit 1
-            fi
-          done < <(jq -r '.[].dockerfile' <<< "${components_json}")
-
-          echo "semver=${semver}" >> "${GITHUB_OUTPUT}"
-          echo "version_tag=v${semver}" >> "${GITHUB_OUTPUT}"
-          echo "is_latest=${is_latest}" >> "${GITHUB_OUTPUT}"
-          echo "owner=${owner}" >> "${GITHUB_OUTPUT}"
-          echo "components=${components_json}" >> "${GITHUB_OUTPUT}"
+        run: python3 tools/ci/release.py prepare
 
   build-images:
     name: Build (${{ matrix.component.id }} / ${{ matrix.platform.arch }})
@@ -143,16 +97,11 @@ jobs:
           outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.owner }}/${{ matrix.component.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Record pushed image digest
-        shell: bash
-        run: |
-          set -euo pipefail
-          digest="${{ steps.build.outputs.digest }}"
-          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Unexpected image digest output: '${digest}'" >&2
-            exit 1
-          fi
-          mkdir -p "${RUNNER_TEMP}/digests"
-          printf '%s\n' "${digest}" > "${RUNNER_TEMP}/digests/${{ matrix.component.id }}-${{ matrix.platform.arch }}.digest"
+        env:
+          COMPONENT: ${{ matrix.component.id }}
+          ARCH: ${{ matrix.platform.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: python3 tools/ci/release.py record
 
       - name: Upload digest artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -171,6 +120,10 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -196,31 +149,7 @@ jobs:
           VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
           IS_LATEST: ${{ needs.prepare.outputs.is_latest }}
           COMPONENTS_JSON: ${{ needs.prepare.outputs.components }}
-        run: |
-          set -euo pipefail
-          count="$(jq 'length' <<< "${COMPONENTS_JSON}")"
-          if [[ "${count}" -eq 0 ]]; then
-            echo "Empty component list from prepare job" >&2
-            exit 1
-          fi
-          while IFS=$'\t' read -r comp image_name; do
-            amd64_digest="$(tr -d '[:space:]' < "${RUNNER_TEMP}/digests/${comp}-amd64.digest")"
-            arm64_digest="$(tr -d '[:space:]' < "${RUNNER_TEMP}/digests/${comp}-arm64.digest")"
-            if [[ ! "${amd64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ ! "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Invalid digest for ${comp}: amd64='${amd64_digest}', arm64='${arm64_digest}'" >&2
-              exit 1
-            fi
-            image="ghcr.io/${OWNER}/${image_name}"
-            tag_args=(-t "${image}:${SEMVER}" -t "${image}:${VERSION_TAG}")
-            if [[ "${IS_LATEST}" == "true" ]]; then
-              tag_args+=(-t "${image}:latest")
-            fi
-            docker buildx imagetools create \
-              "${tag_args[@]}" \
-              "${image}@${amd64_digest}" \
-              "${image}@${arm64_digest}"
-            docker buildx imagetools inspect "${image}:${VERSION_TAG}"
-          done < <(jq -r '.[] | [.id, .image] | @tsv' <<< "${COMPONENTS_JSON}")
+        run: python3 tools/ci/release.py merge
 
   publish-charts:
     name: Publish OCI Helm Charts
@@ -234,15 +163,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Helm v4.3.1
-        run: |
-          set -euo pipefail
-          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
-          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
-          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
-          sudo tar -xzf "${helm_tar}" --strip-components=1 -C /usr/local/bin linux-amd64/helm
-          rm -f "${helm_tar}"
-          sudo chmod 0755 /usr/local/bin/helm
-          helm version
+        run: bash tools/ci/install-helm.sh
 
       - name: Log in to GHCR Helm OCI registry
         env:
@@ -259,7 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           chart_out="${RUNNER_TEMP}/charts"
-          bash scripts/ci/package-helm.sh "${SEMVER}" "${chart_out}"
+          bash tools/ci/package-helm.sh "${SEMVER}" "${chart_out}"
 
           helm push "${chart_out}/gamja-controller-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"
           helm push "${chart_out}/gamja-${SEMVER}.tgz" "oci://ghcr.io/${OWNER}/charts"

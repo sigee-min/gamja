@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
@@ -83,13 +83,14 @@ export function useAutoRagPolicies({
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 403) {
-          toast(t('autorag.toast_save_denied'), 'error');
+          toastFailure(toast, t('autorag.toast_save_denied'), err);
         } else {
-          toast(
+          toastFailure(
+            toast,
             err instanceof ApiError
               ? t('autorag.toast_save_failed_status', { status: err.status })
               : t('autorag.toast_save_failed'),
-            'error',
+            err,
           );
         }
         return false;
@@ -114,11 +115,12 @@ export function useAutoRagPolicies({
         toast(t('autorag.toast_deleted', { id }), 'success');
         await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError && err.status === 403
             ? t('autorag.toast_delete_denied')
             : t('autorag.toast_delete_failed'),
-          'error',
+          err,
         );
       } finally {
         setBusy(false);
@@ -140,11 +142,12 @@ export function useAutoRagPolicies({
         toast(t('autorag.toast_replayed', { n: res.recovered, id }), 'success');
         await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
-        toast(
+        toastFailure(
+          toast,
           err instanceof ApiError
             ? t('autorag.toast_replay_failed_status', { status: err.status })
             : t('autorag.toast_replay_failed'),
-          'error',
+          err,
         );
       } finally {
         setBusy(false);

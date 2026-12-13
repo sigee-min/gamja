@@ -1,0 +1,61 @@
+[tools]
+rust = "1.99.1"
+python = "3.13.18"
+helm = "4.3.1"
+docker-compose = "2.40.3"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
+
+# Unified 3-verb command grammar: build | test | check
+# Scopes: affected, changed, <component|crate>, all (see `bash tools/ci/run.sh --help`)
+
+[tasks.build]
+description = "Build MSA bins (default), affected, changed, web, <component|crate>, all, or docker"
+run = "bash tools/ci/run.sh build"
+
+[tasks.test]
+description = "Test affected crates (default), changed, web, <component|crate>, e2e, fast, durability, heavy, or all"
+run = "bash tools/ci/run.sh test"
+
+[tasks."test:e2e"]
+description = "Run real multi-process MSA E2E suite"
+run = "bash tools/ci/run.sh test e2e"
+
+[tasks."test:fast"]
+description = "Workspace Gate 1: Run all workspace tests with dev/test-only fast-sync"
+run = "bash tools/ci/run.sh test fast"
+
+[tasks."test:durability"]
+description = "Workspace Gate 2: Run crash, SIGKILL, flush-barrier, recovery & MSA E2E with real OS sync"
+run = "bash tools/ci/run.sh test durability"
+
+[tasks."test:heavy"]
+description = "Workspace Gate 3: Run nightly soak & throughput stress tests with real OS sync"
+run = "bash tools/ci/run.sh test heavy"
+
+[tasks.check]
+description = "Check affected crates (default), changed, fmt, lint, web, deploy [docker|helm], <component|crate>, or all"
+run = "bash tools/ci/run.sh check"
+
+[tasks."check:web"]
+description = "Run dashboard web typecheck, Vitest suite, and Vite production build"
+run = "bash tools/ci/run.sh check web"
+
+[tasks."check:fmt"]
+description = "Check Rust workspace formatting"
+run = "bash tools/ci/run.sh check fmt"
+
+[tasks."check:lint"]
+description = "Verify MSA Cargo DAG isolation and workspace clippy (-D warnings)"
+run = "bash tools/ci/run.sh check lint"
+
+[tasks."check:deploy"]
+description = "Validate MSA Helm charts and Docker Compose profiles with real binaries"
+run = "bash tools/ci/run.sh check deploy"
+
+[tasks."check:all"]
+description = "Run all check pillars sequentially (fmt -> lint -> deploy)"
+run = "bash tools/ci/run.sh check all"
+
+[tasks."check:deny"]
+description = "Audit Cargo dependencies"
+run = "bash tools/ci/run.sh check deny"

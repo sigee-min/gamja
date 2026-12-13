@@ -59,11 +59,25 @@ gamja mount delete train-s3 --json
 
 ### 3. Lazy-pull a byte range from an OCI model layer
 
+Use a pushed single-platform OCI manifest for `models/llama:v1`. Configure curl's
+`~/.netrc` with registry credentials for `localhost` that have `registry:Pull`.
+Select the first layer large enough for the range with `jq`. The digest belongs
+to the layer, so it changes with the image. For example, the Linux amd64 manifest
+`alpine@sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117`
+references the layer
+`sha256:871d48e9bf6b789a439a4a19c1e152009924d818e60f7c51e498573223cd7cda`.
+
 ```sh
-curl --cacert ./local-ca.crt -i \
-  -H "Range: bytes=0-65535" \
-  https://localhost/v2/models/llama/blobs/sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904
-# Returns HTTP/1.1 206 Partial Content with Accept-Ranges: bytes and Content-Range
+set -eu
+repo=https://localhost/v2/models/llama
+digest=$(curl -fsS --netrc --cacert ./local-ca.crt \
+  -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$repo/manifests/v1" |
+  jq -er 'first(.layers[] | select(.size >= 65536) | .digest |
+    select(test("^sha256:[0-9a-f]{64}$")))')
+result=$(curl -fsSL --netrc --cacert ./local-ca.crt \
+  -H 'Range: bytes=0-65535' -o layer-prefix.bin \
+  -w '%{http_code} %{size_download}' "$repo/blobs/$digest")
+test "$result" = "206 65536"
 ```
 
 ## Reference & guarantees

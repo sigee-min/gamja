@@ -269,7 +269,7 @@ impl PlatformFunctionMetadataStore {
         max_items: usize,
     ) -> FunctionResult<Page<TableKey>> {
         let mut query = QueryReq {
-            table_id: self.invocations_table_id,
+            table_id: self.invocations.id,
             index_name: None,
             key_condition: KeyCondition {
                 expression: "#pk = :pk".into(),
@@ -318,28 +318,35 @@ impl PlatformFunctionMetadataStore {
         &self,
         record: InvocationRecord,
     ) -> FunctionResult<()> {
+        if self.write_invocation(&record, None)? {
+            Ok(())
+        } else {
+            Err(not_found("Function", &record.function_name))
+        }
+    }
+
+    fn write_invocation(
+        &self,
+        record: &InvocationRecord,
+        condition: Option<contracts::table::ConditionExpr>,
+    ) -> FunctionResult<bool> {
         if record.function_instance_id.is_empty() {
             return Err(not_found("Function", &record.function_name));
         }
         let key = FunctionKey::new(&record.namespace, &record.function_name);
-        let item = encode_record(&record);
-        let committed = self.transact(
+        let item = encode_record(record);
+        self.transact(
             vec![TransactWriteAction::Put {
-                table_id: self.invocations_table_id,
+                table_id: self.invocations.id,
                 item,
-                condition: None,
+                condition,
             }],
             self.functions.check_attr_eq(
                 key.parent(self),
                 FUNCTION_INSTANCE_ID_ATTR,
                 &record.function_instance_id,
             ),
-        )?;
-        if committed {
-            Ok(())
-        } else {
-            Err(not_found("Function", &record.function_name))
-        }
+        )
     }
 
     /// Delete up to `MAX_PURGE_BATCHES_PER_PASS * MAX_TRANSACT_WRITE_ITEMS` invocation rows in
@@ -354,7 +361,7 @@ impl PlatformFunctionMetadataStore {
                 .items
                 .into_iter()
                 .map(|key| TransactWriteAction::Delete {
-                    table_id: self.invocations_table_id,
+                    table_id: self.invocations.id,
                     key,
                     condition: None,
                 })
@@ -401,6 +408,13 @@ impl PlatformFunctionMetadataStore {
 
 #[async_trait]
 impl InvocationRecordStore for PlatformFunctionMetadataStore {
+    async fn insert_missing_invocation(&self, record: InvocationRecord) -> FunctionResult<bool> {
+        self.blocking(move |store| {
+            store.write_invocation(&record, Some(store.invocations.existence(false)))
+        })
+        .await
+    }
+
     async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
         let (fut, _cancel) = self.spawn_put_invocation_record(record).into_parts();
         fut.await

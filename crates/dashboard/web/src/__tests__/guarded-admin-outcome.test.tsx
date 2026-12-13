@@ -84,7 +84,11 @@ describe('guarded audited admin operations', () => {
     render(<AdminApp />);
     fireEvent.click(await screen.findByRole('button', { name: 'Cordon test node' }));
     const dialog = await screen.findByRole('alertdialog');
-    expect(api.previewAdminOp).toHaveBeenCalledExactlyOnceWith(OP, ADMIN_SESSION.csrf_token);
+    expect(api.previewAdminOp).toHaveBeenCalledExactlyOnceWith(
+      OP,
+      ADMIN_SESSION.csrf_token,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     const execute = within(dialog).getByRole('button', { name: 'Execute' });
     expect(execute).toBeDisabled();
     const input = within(dialog).getByPlaceholderText(PREVIEW.expected_confirmation);
@@ -99,7 +103,7 @@ describe('guarded audited admin operations', () => {
       PREVIEW.confirmation_token,
       PREVIEW.expected_confirmation,
       ADMIN_SESSION.csrf_token,
-      { signal: expect.any(AbortSignal) },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   }
 
