@@ -243,6 +243,7 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
         }
         "ChangeMessageVisibility" => Ok(SqsRpcRequest::ChangeMessageVisibility(
             ChangeMessageVisibilityReq {
+                execution: None,
                 queue_url: req_str(obj, "QueueUrl")?,
                 receipt_handle: req_str(obj, "ReceiptHandle")?,
                 visibility_timeout: opt_u32(obj, "VisibilityTimeout")?
@@ -477,7 +478,9 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
                 .collect();
             json!({ "Results": arr })
         }
-        SqsRpcResponse::PeekMessages(_) | SqsRpcResponse::ClaimMessageByCursor(_) => {
+        SqsRpcResponse::ExecutionAdmitted(_)
+        | SqsRpcResponse::PeekMessages(_)
+        | SqsRpcResponse::ClaimMessageByCursor(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Internal SQS response has no AWS JSON representation",

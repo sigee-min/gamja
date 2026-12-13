@@ -112,6 +112,28 @@ fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
 
 #[async_trait]
 impl function::invocations::InvocationRecordStore for MemMetadata {
+    async fn insert_missing_invocation(
+        &self,
+        record: function::record::InvocationRecord,
+    ) -> FunctionResult<bool> {
+        let mut t = self.0.lock();
+        if t.functions
+            .get(&key(&record.namespace, &record.function_name))
+            .is_none_or(|f| f.instance_id != record.function_instance_id)
+            || t.invocations.iter().any(|r| {
+                r.namespace == record.namespace
+                    && r.function_name == record.function_name
+                    && r.function_instance_id == record.function_instance_id
+                    && r.started_ms == record.started_ms
+                    && r.request_id == record.request_id
+            })
+        {
+            return Ok(false);
+        }
+        t.invocations.push(record);
+        Ok(true)
+    }
+
     async fn put_invocation_record(
         &self,
         record: function::record::InvocationRecord,

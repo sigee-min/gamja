@@ -79,6 +79,7 @@ impl QueueRuntime {
                 let body = self.durable.load_payload(&rec.payload)?;
                 let attributes = build_system_attributes(&rec, queue.fifo);
                 let msg = SqsMessage {
+                    execution: None,
                     message_id: rec.message_id,
                     receipt_handle: String::new(),
                     md5_of_body: rec.md5_of_body,

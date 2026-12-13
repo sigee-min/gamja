@@ -316,6 +316,7 @@ impl QueueRuntime {
                 filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
 
                 let mut candidate = SqsMessage {
+                    execution: stored.execution,
                     message_id: stored.message_id.clone(),
                     receipt_handle: encode_receipt_handle(
                         &self.pk,

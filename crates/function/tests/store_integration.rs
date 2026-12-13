@@ -1539,6 +1539,13 @@ fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_qu
 
     #[async_trait]
     impl InvocationRecordStore for NotifyOnBeginStore {
+        async fn insert_missing_invocation(
+            &self,
+            record: InvocationRecord,
+        ) -> FunctionResult<bool> {
+            self.inner.insert_missing_invocation(record).await
+        }
+
         async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
             self.inner.put_invocation_record(record).await
         }

@@ -367,6 +367,24 @@ impl SqsPort for SqsRpcClient {
         PATH_SQS_DELETE_MESSAGE_BATCH,
         DeleteMessageBatch
     );
+    fn claim_execution<'a>(
+        &'a self,
+        req: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, contracts::sqs::ExecutionAdmission> {
+        Box::pin(async move {
+            match self
+                .call_raw(
+                    PATH_SQS_CHANGE_VISIBILITY,
+                    &SqsRpcRequest::ChangeMessageVisibility(req.clone()),
+                )
+                .await?
+            {
+                SqsRpcResponse::ExecutionAdmitted(admission) => Ok(admission),
+                _ => Err(unexpected_resp()),
+            }
+        })
+    }
+
     sqs_ack!(
         change_message_visibility,
         ChangeMessageVisibilityReq,

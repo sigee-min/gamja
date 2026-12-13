@@ -115,11 +115,11 @@ impl SqsEngine {
             // The DLQ message has its own receive lifecycle; keep the source attempt
             // timestamps separately, without changing its body or the destination counters.
             if is_system_queue(&source.namespace, &source.queue_name) {
-                contracts::sqs::DlqSourceReceiveMetadata {
+                contracts::sqs::DlqSourceExecutionMetadata {
                     sent_ms: cand.record.sent_ts_ms,
-                    attempts: cand.record.receive_count,
-                    first_ms: cand.record.first_receive_ts_ms,
-                    last_ms: cand.record.last_receive_ts_ms,
+                    attempts: cand.record.execution.map_or(0, |a| a.ordinal),
+                    first_ms: cand.record.execution.map(|a| a.first_ms),
+                    last_ms: cand.record.execution.map(|a| a.last_ms),
                 }
                 .insert_system_attributes(&mut sys_attrs);
             }

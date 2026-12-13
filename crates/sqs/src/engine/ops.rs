@@ -265,6 +265,23 @@ impl SqsPort for SqsEngine {
         })
     }
 
+    fn claim_execution<'a>(
+        &'a self,
+        req: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, contracts::sqs::ExecutionAdmission> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            if queue.namespace != contracts::sqs::SYSTEM_QUEUE_NAMESPACE
+                || queue.queue_name != contracts::sqs::FUNCTION_ASYNC_QUEUE_NAME
+            {
+                return Err(SqsError::access_denied(
+                    "Execution requires the internal async queue",
+                ));
+            }
+            rt.claim_execution(&queue, req)
+        })
+    }
+
     fn change_message_visibility<'a>(
         &'a self,
         req: &'a ChangeMessageVisibilityReq,
