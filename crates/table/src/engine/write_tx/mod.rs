@@ -4,7 +4,9 @@ mod child;
 mod codec;
 pub(crate) mod combiner;
 mod exec;
+mod staging;
 pub(crate) use exec::PendingSlabRelease;
+pub(super) use staging::Staging;
 
 #[cfg(test)]
 mod multivec_tests;
@@ -83,7 +85,7 @@ pub struct TableWriteTx {
     payload_deltas: Vec<PayloadDelta>,
     multivec_cache: Option<MultiVectorIndexCache>,
     multivec_deltas: Vec<MultiVecDelta>,
-    pub(super) staged_extents: StagedExtents,
+    pub(super) staged_extents: Staging,
     pending_slab_releases: Vec<ExtentPtr>,
     pub(super) migration: Option<super::platform_migration::MigrationPermit>,
     savepoints: Vec<child::SavepointUndo>,
@@ -130,7 +132,11 @@ impl TableWriteTx {
             payload_deltas: Vec::new(),
             multivec_cache: None,
             multivec_deltas: Vec::new(),
-            staged_extents,
+            staged_extents: Staging {
+                local: staged_extents,
+                bridge: super::BridgeSlot::none(),
+                groups: Vec::new(),
+            },
             pending_slab_releases: Vec::new(),
             migration: None,
             savepoints: Vec::new(),
@@ -167,10 +173,6 @@ impl TableWriteTx {
         self.staged_extents.put_batch(&batch)
     }
 
-    pub(crate) fn track_staged_extents(&mut self, ptrs: &[ExtentPtr]) {
-        self.staged_extents.track_batch(ptrs);
-    }
-
     pub(crate) fn schedule_slab_release(&mut self, ptr: ExtentPtr) {
         self.pending_slab_releases.push(ptr);
     }
@@ -195,7 +197,7 @@ impl TableWriteTx {
     }
 
     pub(crate) fn commit_slab_actions(&mut self) -> Vec<ExtentPtr> {
-        let _ = self.staged_extents.disarm_after_kv_commit();
+        let _ = self.staged_extents.local.disarm_after_kv_commit();
         #[cfg(test)]
         preimage_tests::record_releases(&self.pending_slab_releases);
         std::mem::take(&mut self.pending_slab_releases)

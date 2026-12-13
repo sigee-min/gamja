@@ -520,11 +520,13 @@ impl TableEngine {
             };
             let items = decode_release_intent_items(&key[prefix.len()..], value)?;
             self.bridge.before_write(ctx)?;
-            self.cold_runtime
-                .slab_port()
-                .release_idempotent_batch(&items)?;
-            let (_, pending) =
-                self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| tx.delete(key))?;
+            let (_, pending) = self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| {
+                if tx.value_equals(key, value)? {
+                    tx.drain_intents(&items)?;
+                    tx.delete(key)?;
+                }
+                Ok(())
+            })?;
             pending.flush();
         }
     }

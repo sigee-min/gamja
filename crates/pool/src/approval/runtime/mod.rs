@@ -66,6 +66,7 @@ const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
+    pub(super) table_acquisitions: super::acquisition::TableRecovery,
     shard_id: AtomicU32,
     shard_router: parking_lot::RwLock<Option<ShardProjectHook>>,
     routed_apply_lock: parking_lot::Mutex<()>,
@@ -88,6 +89,7 @@ impl Runtime {
         let has_recovered_pending = !bound.shared.executor.pending_status()?.is_empty();
         let runtime = Arc::new(Self {
             bound,
+            table_acquisitions: Default::default(),
             shard_id: AtomicU32::new(0),
             shard_router: parking_lot::RwLock::new(None),
             routed_apply_lock: parking_lot::Mutex::new(()),

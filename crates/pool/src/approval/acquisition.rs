@@ -16,6 +16,11 @@ use model::{
 use replication::slab::SlabFabric;
 use volume::Store;
 
+mod retirement;
+pub(super) use retirement::{release_key, release_on_ack};
+mod table;
+pub(super) use table::TableRecovery;
+
 const PREFIX: &[u8] = b"\x80repl/slab/acquisition/v1/";
 
 pub(super) fn ledger_key(key: &[u8]) -> bool {
@@ -23,7 +28,7 @@ pub(super) fn ledger_key(key: &[u8]) -> bool {
 }
 
 pub(super) fn projection_key(key: &[u8]) -> bool {
-    ledger_key(key) || table_kv::is_allowed_tkv1_kv_key(key)
+    ledger_key(key) || release_key(key) || table_kv::is_allowed_tkv1_kv_key(key)
 }
 
 fn key(id: Acquisition) -> Vec<u8> {

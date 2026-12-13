@@ -284,7 +284,6 @@ fn apply_ops_to_store(
         guards,
         ops: mut kv_ops,
         needs_cow,
-        receipt,
     } = decode_edits(decoder, usize::from(origin.is_some()), allowed)?;
     if let [KvOp::Put(k, v)] = kv_ops.as_slice()
         && guards.is_empty()
@@ -296,9 +295,20 @@ fn apply_ops_to_store(
         dataset::project(pool, k, v, origin.copied())?;
         return store.generation().map(Some);
     }
+    let fabric = slabs.pool.and_then(|p| p.blob.fabric().map(Arc::as_ref));
     let key = origin.map(ProjectionOrigin::key);
     if let Some(slab) = slabs.replay {
         retirement::release_replayed_intents(store, slab, &kv_ops, &guards)?;
+    }
+    for op in &kv_ops {
+        if let KvOp::Delete(k) = op
+            && acquisition::release_key(k)
+        {
+            if !guards.is_empty() || kv_ops.len() != 1 {
+                return Err(Error::corruption("invalid table release acknowledgement"));
+            }
+            acquisition::release_on_ack(store, fabric, k)?;
+        }
     }
     let user_edits = kv_ops.len();
     if let Some((mark, key)) = origin.zip(key.as_ref()) {
@@ -336,12 +346,12 @@ fn apply_ops_to_store(
     };
     // A crash may have persisted the KV guard transition but not its
     // MetaWal side effect. Replay the winning row even on a CAS miss.
-    if let Some(key) = receipt {
-        acquisition::project(
-            store,
-            slabs.pool.and_then(|p| p.blob.fabric().map(Arc::as_ref)),
-            key,
-        )?;
+    for op in &kv_ops {
+        if let KvOp::Put(key, _) = op
+            && acquisition::ledger_key(key)
+        {
+            acquisition::project(store, fabric, key)?;
+        }
     }
     if applied.is_some()
         && let Some(observer) = observer

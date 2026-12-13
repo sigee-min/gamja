@@ -214,6 +214,21 @@ impl Runtime {
 }
 
 impl contracts::storage::KvDurabilityPort for Runtime {
+    fn table_acquisitions(
+        self: Arc<Self>,
+    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
+        self.require_writable()?;
+        match self.quorum_mode()? {
+            QuorumMode::Primary(coord) if coord.quorum_size() >= 2 => {
+                self.begin_table_acquisitions(coord.term()).map(Some)
+            }
+            QuorumMode::Follower => {
+                Err(Error::Conflict("follower cannot stage table writes".into()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         Some(
             crate::approval::table_kv::tkv1_limits_for_store(&self.bound.pool.store)
@@ -231,7 +246,8 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     }
 
     fn before_write(&self, _scope_id: u64) -> Result<()> {
-        self.require_writable()
+        self.require_writable()?;
+        self.reconcile_table_acquisitions()
     }
 
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
@@ -264,6 +280,7 @@ impl contracts::storage::KvDurabilityPort for Runtime {
             Bytes::copy_from_slice(encoded_ops),
             deadline,
             standalone,
+            None,
         )?;
         Ok(if applied {
             contracts::storage::KvCommitStatus::Committed

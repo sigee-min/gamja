@@ -14,10 +14,7 @@ use crate::{
     engine::{TableEngine, WriteContext, WriteOpKind, codec::decode_raw_or_slab, store_io},
     keys,
 };
-use contracts::{
-    slab::{ScopedSlabWrite, SlabPort},
-    table::TableId,
-};
+use contracts::{slab::SlabPort, table::TableId};
 use model::{
     Error, Result, ShardedCounter,
     cdc::{GearTable, Sketch},
@@ -307,7 +304,7 @@ impl TableEngine {
         let mut lists = existing_cold
             .as_ref()
             .map_or_else(BTreeMap::new, |c| c.lists.clone());
-        let mut slab_guard = ScopedSlabWrite::new(slab);
+        let mut slab_guard = self.slab_staging();
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
@@ -388,7 +385,7 @@ impl TableEngine {
         self.execute_write_tx(table_id, &ctx, |tx| {
             // Transfer rollback responsibility to the transaction, including
             // its OutcomeUnknown protection for a possibly published manifest.
-            tx.track_staged_extents(&slab_guard.disarm_after_kv_commit());
+            tx.adopt(slab_guard)?;
             tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
             for &lid in &to_seal {
                 deleted_hot_bytes = deleted_hot_bytes

@@ -81,14 +81,14 @@ pub(in crate::approval) fn decide_batch(
         let _reservation = ApplyReservation::new(store, decoder.operation_count())?;
         // Ordinary approved entries in the prefix can include acquisition receipts.
         let allowed = if mutation.len() == GUARDED_BYTES {
-            is_allowed_tkv1_kv_key
+            acquisition::projection_key
         } else {
             super::approved_key
         };
         let Edits { guards, ops, .. } = decode_edits(decoder, 0, allowed)?;
         let applied = if mutation.len() == GUARDED_BYTES {
             let (scope, deadline) = binding(mutation)?;
-            let mut receipt = DeadlineReceipt::new(scope, deadline, &guards, &ops);
+            let mut receipt = owner_receipt(scope, deadline, &guards, &ops);
             let previous = snapshot
                 .get(receipt.key())?
                 .ok_or_else(|| Error::outcome_unknown("missing quorum intent"))?;
@@ -112,6 +112,26 @@ pub(in crate::approval) fn decide_batch(
         }
     }
     Ok(())
+}
+
+// The application deadline identifies the logical KV request. A retry
+// may have freshly staged acquisitions, whose guards still participate in
+// the ordered decision but must not change the request binding.
+fn owner_receipt(
+    scope: u64,
+    deadline: KvCommitDeadline,
+    guards: &[KvGuard<'_>],
+    ops: &[KvOp<'_>],
+) -> DeadlineReceipt {
+    let owner_guards = guards
+        .iter()
+        .take_while(|g| !matches!(g,KvGuard::Equal(k,_) if acquisition::ledger_key(k) || acquisition::release_key(k)))
+        .count();
+    let owner_ops = ops
+        .iter()
+        .take_while(|op| !matches!(op,KvOp::Put(k,_) if acquisition::ledger_key(k) || acquisition::release_key(k)))
+        .count();
+    DeadlineReceipt::new(scope, deadline, &guards[..owner_guards], &ops[..owner_ops])
 }
 
 fn is_intent(mutation: &[u8]) -> bool {
@@ -147,6 +167,7 @@ pub(in crate::approval) fn commit_before(
     payload: Bytes,
     deadline: KvCommitDeadline,
     standalone: bool,
+    term: Option<contracts::replication::AuthorityTerm>,
 ) -> Result<bool> {
     let store = &runtime.bound.pool.store;
     let decoder = tkv1_decoder(store, &payload)?;
@@ -156,7 +177,15 @@ pub(in crate::approval) fn commit_before(
         ops,
         needs_cow: physical,
         ..
-    } = decode_edits(decoder, 0, is_allowed_tkv1_kv_key)?;
+    } = decode_edits(
+        decoder,
+        0,
+        if term.is_some() {
+            acquisition::projection_key
+        } else {
+            is_allowed_tkv1_kv_key
+        },
+    )?;
     if physical || ops.is_empty() {
         return Err(Error::InvalidArgument(
             "commit deadline requires pure KV edits".into(),
@@ -165,7 +194,7 @@ pub(in crate::approval) fn commit_before(
     if standalone {
         return store.commit_kv_ops_before(scope, deadline, &guards, &ops, Duration::from_secs(10));
     }
-    let receipt = DeadlineReceipt::new(scope, deadline, &guards, &ops);
+    let receipt = owner_receipt(scope, deadline, &guards, &ops);
     drop((guards, ops, reservation));
     // Terminal receipts are immutable. A missing receipt is never proof of
     // abort: the intent round must first commit and project any earlier tail.
@@ -184,7 +213,10 @@ pub(in crate::approval) fn commit_before(
         DeadlinePhase::Intent(deadline),
         DeadlinePhase::Decide(deadline),
     ] {
-        let mut batch = ValidatedTableKvBatch::new(store, payload.clone())?;
+        let mut batch = match term {
+            Some(term) => ValidatedTableKvBatch::acquisition(store, payload.clone(), term)?,
+            None => ValidatedTableKvBatch::new(store, payload.clone())?,
+        };
         batch.deadline = Some(phase);
         runtime.submit_table_batch(scope, batch)?;
         if let Some(applied) = read()? {
@@ -208,11 +240,11 @@ pub(super) fn project(
         mut ops,
         needs_cow: physical,
         ..
-    } = decode_edits(decoder, 2, is_allowed_tkv1_kv_key)?;
+    } = decode_edits(decoder, 2, acquisition::projection_key)?;
     if physical || ops.is_empty() {
         return Err(Error::corruption("invalid guarded edits"));
     }
-    let mut receipt = DeadlineReceipt::new(scope, deadline, &guards, &ops);
+    let mut receipt = owner_receipt(scope, deadline, &guards, &ops);
     let pending = receipt.clone();
     let stamp = &mutation[STAMP..];
     let (predicate, apply) = if stamp == [0; 9] {

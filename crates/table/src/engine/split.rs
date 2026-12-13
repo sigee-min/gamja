@@ -37,7 +37,7 @@ use std::sync::Arc;
 struct VerifiedSlabRow<'a> {
     key: TableKey,
     raw: &'a [u8],
-    pin: ScopedSlabPin<'a>,
+    pin: ScopedSlabPin,
 }
 
 const MAX_MEDIAN_RESERVOIR_KEYS: usize = 1024;
@@ -387,7 +387,7 @@ impl TableEngine {
                 continue;
             };
             let ptrs = decode_slab_row_ptrs(raw)?;
-            let pin = ScopedSlabPin::pin_batch(slab, &ptrs)?;
+            let pin = ScopedSlabPin::pin_batch(self, &ptrs)?;
             let item =
                 crate::engine::codec::decode_row_with(raw, slab, page.schema.max_item_bytes())?;
             let key = verified_split_key(&page.schema, key, &item)?;
@@ -453,9 +453,7 @@ impl TableEngine {
                 },
             )?;
         }
-        let pinned = row.pin.transfer_to_tx();
-        tx.track_staged_extents(&pinned);
-        Ok(())
+        tx.adopt(row.pin.0)
     }
 
     /// Boundedly reclaims one write-budget batch of rows (plus LSI, TTL, `vec_delta`, hybrid

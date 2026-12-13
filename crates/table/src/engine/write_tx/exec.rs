@@ -72,10 +72,17 @@ impl TableEngine {
     }
 
     pub(super) fn begin_write_tx(&self) -> Result<TableWriteTx> {
-        let mut tx =
-            TableWriteTx::new(self.store.snapshot()?, self.cold_runtime.slab_port_cloned());
+        Ok(self.write_tx_from_snapshot(self.store.snapshot()?))
+    }
+
+    pub(in crate::engine) fn write_tx_from_snapshot(
+        &self,
+        snapshot: volume::Snapshot,
+    ) -> TableWriteTx {
+        let mut tx = TableWriteTx::new(snapshot, self.cold_runtime.slab_port_cloned());
+        tx.staged_extents.bridge = self.bridge.clone();
         tx.multivec_cache = Some(Arc::clone(self.vector_registry.multivec_indexes()));
-        Ok(tx)
+        tx
     }
 
     pub(crate) fn run_write_tx_locked_deferred<T>(
@@ -131,6 +138,9 @@ impl TableEngine {
                 cold_changes.push((key.clone(), bytes));
             }
         }
+        if !wtx.pending_slab_releases.is_empty() {
+            wtx.staged_extents.open()?;
+        }
         let encoded = wtx.encode_tkv1()?;
         let barrier = self.publication_barrier();
         if wtx.migration.is_some() && ctx.kind != WriteOpKind::MigrateTable {
@@ -156,6 +166,28 @@ impl TableEngine {
         let reader = (!exclusive).then(|| barrier.read());
         self.validate_and_release_snapshot(ctx, &mut wtx)?;
         let generation = (|| {
+            if let Some((first, imports)) = wtx.staged_extents.groups.split_first_mut() {
+                let deadline = wtx.guarded.as_ref().map(|g| g.deadline);
+                return match first.publish(
+                    table_id.0,
+                    &encoded,
+                    deadline,
+                    &wtx.pending_slab_releases,
+                    imports,
+                )? {
+                    Some(generation) => {
+                        wtx.pending_slab_releases.clear();
+                        Ok(Some(generation))
+                    }
+                    None if deadline.is_some() => Err(contracts::table::TableConflict::Condition(
+                        contracts::table::ConditionCheck::TxConditionCheck,
+                    )
+                    .into()),
+                    None => Err(Error::Conflict(
+                        "table acquisition lost publication guard".into(),
+                    )),
+                };
+            }
             if let Some(guard) = &wtx.guarded {
                 use contracts::{
                     storage::KvCommitStatus,
@@ -222,17 +254,10 @@ impl TableEngine {
             }
         })()
         .inspect_err(|err| {
-            if (wtx.guarded.is_some()
-                || matches!(
-                    ctx.kind,
-                    WriteOpKind::VectorDirectoryMigration | WriteOpKind::VectorCompact
-                ))
-                && matches!(err, Error::OutcomeUnknown(_))
-            {
-                // Replay may publish a staged directory or cold manifest and its old-extent release intent.
-                // An unapplied commit leaves a staged reference on retry until
-                // https://github.com/sigee-hub/gamja/issues/1612.
-                let _ = wtx.staged_extents.disarm_after_kv_commit();
+            // Local adapters lack a replay ledger. An ambiguous write
+            // never authorizes a destructive rollback of a possible owner.
+            if matches!(err, Error::OutcomeUnknown(_)) {
+                let _ = wtx.staged_extents.local.disarm_after_kv_commit();
             }
         })?;
         drop((writer, reader));
