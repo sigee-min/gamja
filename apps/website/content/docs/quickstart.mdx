@@ -22,11 +22,14 @@ Select your deployment target below, then validate readiness on `:9090/readyz` a
 
 <InstallTabs />
 
-Export `gamja-edge`'s local TLS certificate and verify the Console and S3 endpoint in Docker Compose:
+After a fresh Compose install, verify the User Portal and Admin Console with their respective edge certificates. Run from the repository root.
 
 ```sh
+cd tools/deploy/docker
 docker compose --env-file .env cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt ./local-data-ca.crt
-curl --cacert ./local-data-ca.crt https://localhost/console/
+docker compose --env-file .env cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt ./local-control-ca.crt
+curl -fsS --cacert ./local-data-ca.crt https://localhost/console/
+curl -fsS --resolve admin.localhost:8445:127.0.0.1 --cacert ./local-control-ca.crt https://admin.localhost:8445/console/
 ```
 
 Run day-2 diagnostics and safe staged upgrades (`ClusterFeatureGate`) with `gamja`:

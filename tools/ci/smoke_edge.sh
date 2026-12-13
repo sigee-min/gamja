@@ -52,21 +52,6 @@ COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-co
   gw-rdb:gamja-gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
   gw-kvstore:gamja-gw-kvstore:gamja-gw-kvstore:gamja-gw-kvstore:local
   id-vault:gamja-id:gamja-id:gamja-id:local)
-# service -> PeerRole join-token role : node id : .env token key.
-ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
-  gamja-console-user:console:gamja-console-user-1:GAMJA_CONSOLE_USER_JOIN_TOKEN
-  gamja-console-admin:console:gamja-console-admin-1:GAMJA_CONSOLE_ADMIN_JOIN_TOKEN
-  gamja-gw-s3:gateway-s3:gamja-gw-s3-1:GAMJA_GW_S3_JOIN_TOKEN
-  gamja-edge-data:edge:gamja-edge-data-1:GAMJA_EDGE_DATA_JOIN_TOKEN
-  gamja-edge-control:edge:gamja-edge-control-1:GAMJA_EDGE_CONTROL_JOIN_TOKEN
-  gamja-gw-registry:gateway-registry:gamja-gw-registry-1:GAMJA_GW_REGISTRY_JOIN_TOKEN
-  gamja-gw-webdav:gateway-webdav:gamja-gw-webdav-1:GAMJA_GW_WEBDAV_JOIN_TOKEN
-  gamja-gw-table:gateway-table:gamja-gw-table-1:GAMJA_GW_TABLE_JOIN_TOKEN
-  gamja-gw-sqs:gateway-sqs:gamja-gw-sqs-1:GAMJA_GW_SQS_JOIN_TOKEN
-  gamja-gw-function:gateway-function:gamja-gw-function-1:GAMJA_GW_FUNCTION_JOIN_TOKEN
-  gamja-gw-rdb:gateway-rdb:gamja-gw-rdb-1:GAMJA_GW_RDB_JOIN_TOKEN
-  gamja-gw-kvstore:gateway-kvstore:gamja-gw-kvstore-1:GAMJA_GW_KVSTORE_JOIN_TOKEN
-  gamja-id:id-vault:gamja-id-vault-1:GAMJA_ID_VAULT_JOIN_TOKEN)
 
 log() { printf '[smoke-edge] %s\n' "$*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
@@ -225,29 +210,44 @@ assert_stack_running() {
   [[ ${#bad[@]} -eq 0 ]] || fail "services crash-looping or exited non-zero: ${bad[*]}"
 }
 
-start_stack() {
+start_stack() (
   init_run init-storage
   init_run init-controller
   if ! compose up -d --wait --wait-timeout 120 gamja-controller; then
     assert_stack_running
     fail "gamja-controller did not become healthy (see diagnostics below)"
   fi
-  local entry svc role node key token
-  for entry in "${ENROLL[@]}"; do
-    IFS=: read -r svc role node key <<<"${entry}"
-    token="$(compose exec -T gamja-controller /usr/local/bin/gamja-controller join-token issue \
-      https://gamja-controller:7443 /var/lib/gamja/controller/pki "${role}" "${node}" 900 1 \
-      | grep -Eo 'gjt1\.[A-Za-z0-9._-]+' | head -n1)"
-    [[ -n "${token}" ]] || fail "no join token issued for ${svc} (${role})"
-    set_env "${key}" "${token}"
-  done
+  # Run the site's enrollment block in this subshell, using the smoke project's compose().
+  # The TS template literal doubles the shell continuation backslash.
+  local snippet="${WORK}/enroll.sh"
+  sed -n '/^enroll() {$/,/^compose up -d --wait$/{
+    /^compose up -d --wait$/d
+    s/\\\\$/\\/
+    p
+  }' "${ROOT}/apps/website/app/components/docs/InstallTabs.tsx" >"${snippet}"
+  [[ $(grep -c '^enroll ' "${snippet}") == 6 ]] || fail "missing website enrollment steps"
+  source "${snippet}"
+  local key
+  while read -r _ key _; do
+    [[ ${!key:-} == gjt1.* ]] || fail "website enrollment did not extract ${key}"
+  done < <(grep '^enroll ' "${snippet}")
+
+  # Extra profiles enabled only by this smoke suite use the same token extraction.
+  enroll GAMJA_GW_REGISTRY_JOIN_TOKEN gateway-registry gamja-gw-registry-1
+  enroll GAMJA_GW_WEBDAV_JOIN_TOKEN gateway-webdav gamja-gw-webdav-1
+  enroll GAMJA_GW_TABLE_JOIN_TOKEN gateway-table gamja-gw-table-1
+  enroll GAMJA_GW_SQS_JOIN_TOKEN gateway-sqs gamja-gw-sqs-1
+  enroll GAMJA_GW_FUNCTION_JOIN_TOKEN gateway-function gamja-gw-function-1
+  enroll GAMJA_GW_RDB_JOIN_TOKEN gateway-rdb gamja-gw-rdb-1
+  enroll GAMJA_GW_KVSTORE_JOIN_TOKEN gateway-kvstore gamja-gw-kvstore-1
+  enroll GAMJA_ID_VAULT_JOIN_TOKEN id-vault gamja-id-vault-1
   if ! compose up -d --wait --wait-timeout 240; then
     assert_stack_running
     fail "compose up --wait failed (see diagnostics below)"
   fi
   assert_stack_running
   log "all long-running services up; none restarting or exited non-zero"
-}
+)
 
 # Plaintext HTTP/1.0 GET from inside gamja-internal using the locally-built gamja-edge image.
 internal_http_get() {
@@ -267,6 +267,9 @@ RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1"
 export_edge_bundles() {
   compose cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${WORK}/data-ca.crt"
   compose cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${WORK}/control-ca.crt"
+  if cmp -s "${WORK}/data-ca.crt" "${WORK}/control-ca.crt"; then
+    fail "the two portals unexpectedly share a certificate"
+  fi
 }
 
 assert_public_tls_hostname() {

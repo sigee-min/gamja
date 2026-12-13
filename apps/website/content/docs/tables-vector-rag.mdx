@@ -25,10 +25,10 @@ curl -sS -X POST http://127.0.0.1:8000/ \
   -H 'X-Amz-Target: DynamoDB_20120810.CreateTable' \
   -d '{
     "TableName": "docs_index",
-    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
-    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+    "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
     "VectorIndexes": [{
-      "IndexName": "dense_idx",
+      "IndexName": "rag_dense_idx",
       "VectorAttribute": "emb",
       "Dimension": 4,
       "DistanceMetric": "COSINE",
@@ -36,7 +36,7 @@ curl -sS -X POST http://127.0.0.1:8000/ \
       "Nlist": 16
     }],
     "SparseIndexes": [{
-      "IndexName": "bm25_idx",
+      "IndexName": "rag_bm25_idx",
       "Attribute": "body",
       "Metric": "BM25",
       "K1Millis": 1200,
@@ -44,7 +44,7 @@ curl -sS -X POST http://127.0.0.1:8000/ \
       "Tokenizer": "UNICODE_WORD_CJK_2GRAM"
     }],
     "PayloadIndexes": [
-      {"IndexName": "env_idx", "Attribute": "env", "FieldType": "KEYWORD"}
+      {"IndexName": "p_bucket", "Attribute": "bucket", "FieldType": "KEYWORD"}
     ]
   }'
 ```
@@ -53,13 +53,15 @@ Or create and query tables from the CLI:
 
 ```sh
 gamja table vector create docs_index \
-  --pk pk:string \
-  --dense dense_idx:emb:4:cosine:rabitq4:16 \
-  --sparse bm25_idx:body:bm25:unicode \
-  --payload env_idx:env:keyword
+  --pk pk:string --sk sk:string \
+  --dense rag_dense_idx:emb:4:cosine:rabitq4:16 \
+  --sparse rag_bm25_idx:body:bm25:unicode \
+  --payload p_bucket:bucket:keyword
 ```
 
 ### 2. Attach an Auto-RAG indexing policy to an S3 bucket
+
+Choose one policy for an existing `docs` bucket. Both use the default Auto-RAG index names. For hybrid search, replace the example URL and model with an endpoint that returns four components per embedding.
 
 ```sh
 # Mode 1: Zero-Egress local BM25 ($0 external API calls)
@@ -71,27 +73,29 @@ gamja rag create \
   --bucket docs \
   --table docs_index \
   --embed-url https://api.example.com/v1/embeddings \
-  --embed-model text-embedding-3-small \
-  --embed-dims 1536 \
+  --embed-model example-4d \
+  --embed-dims 4 \
   --json
 
-# Inspect stats, skipped unchanged chunks, and DLQ status
+# Inspect the hybrid policy (use docs-bm25 for Mode 1)
 gamja rag status docs-hybrid --json
 ```
 
 ### 3. Run Hybrid RRF search with payload filtering
+
+Upload a document to `docs` and wait for indexing. For Mode 2, substitute the four values from the same model for the sample query vector. For Mode 1, omit `DenseIndex` and `DenseVector` for a text-only search.
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8000/v1/vector/hybrid \
   -H 'Content-Type: application/json' \
   -d '{
     "TableName": "docs_index",
-    "DenseIndex": "dense_idx",
+    "DenseIndex": "rag_dense_idx",
     "DenseVector": [0.9, 0.1, 0.0, 0.0],
-    "SparseIndex": "bm25_idx",
+    "SparseIndex": "rag_bm25_idx",
     "TextQuery": "disaster recovery failover",
     "Fusion": {"Rrf": {"k": 60}},
-    "PayloadFilter": {"Eq": {"attribute": "env", "value": "prod"}},
+    "PayloadFilter": {"Eq": {"attribute": "bucket", "value": "docs"}},
     "TopK": 5,
     "IncludeItem": true,
     "Explain": true
@@ -106,7 +110,7 @@ For multi-vector late interaction (`ColBERT MaxSim`), query `POST /v1/vector/mul
 | --- | --- | --- |
 | DynamoDB JSON 1.0 | `POST /` (`X-Amz-Target`) | 2PC atomic items, LSI/GSI, TTL, CDC, `BatchWriteItem`, `TransactWriteItems` |
 | Hybrid Search API | `POST /v1/vector/hybrid` or `/v1/tables/{t}/vectors/hybrid` | `RRF(k=60)` or `WeightedLinear` fusion across dense `V` and BM25/SPLADE `SV` |
-| Filtered Vector Search | `PayloadFilter` + `"IncludeItem": false` | `42,438 QPS` / `25.0 us p99` at `Recall@10 = 1.0` (`< 1%` selectivity) |
+| Filtered Vector Search | `PayloadFilter` + `"IncludeItem": false` | <RetrievalMetric workload="prefilter" field="after" /> QPS / <RetrievalMetric workload="prefilter" field="latency" /> at `Recall@10 = 1.0` (`< 1%` selectivity) |
 | Cost-Based Optimizer | `"Explain": true` | Routes `< 1%` filters to `PayloadPreFilterExact` and broad filters to IVF bitmap |
 | Auto-RAG Policies | `gamja rag` / `/console/api/{admin,user}/autorag*` | Incremental FastCDC/BLAKE3 diffing, `403` tenant isolation, atomic `DeleteObject` cleanup |
 | Auto-RAG DLQ & Limits | `/console/api/admin/autorag/{id}/dlq/replay` | Bounded `256 MiB` max object cap (`16 MiB` default), replayable DLQ, zeroized API keys |

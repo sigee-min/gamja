@@ -213,3 +213,35 @@ fn parse_weighted_linear(obj: &Map<String, Value>) -> Result<FusionStrategy, Dyn
         sparse_weight,
     })
 }
+
+// The engine test consumes these same typed requests, across the gateway/storage boundary.
+#[test]
+fn website_rag_query_requests() {
+    let guide = include_str!("../../../../website/content/docs/tables-vector-rag.mdx");
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../website/tests/rag-guide.json")).unwrap();
+    let mut expected: HybridQueryReq = serde_json::from_value(fixture["query"].clone()).unwrap();
+    let mut bodies = guide
+        .split("-d '")
+        .skip(1)
+        .map(|part| serde_json::from_str::<Value>(part.split_once('\'').unwrap().0).unwrap());
+    let (spec, _) =
+        crate::dynamo::decode_create_table(&bodies.next().unwrap(), 1_700_000_000_000).unwrap();
+    let schema = spec.into_schema(expected.table_id);
+    let mut body = bodies.next().unwrap();
+    assert_eq!(body["TableName"], schema.name);
+    assert_eq!(
+        decode_hybrid_query_req(&body, &schema).unwrap(),
+        (expected.clone(), None)
+    );
+
+    let text = body.as_object_mut().unwrap();
+    text.remove("DenseIndex").unwrap();
+    text.remove("DenseVector").unwrap();
+    expected.dense_index = None;
+    expected.dense_vector = None;
+    assert_eq!(
+        decode_hybrid_query_req(&body, &schema).unwrap(),
+        (expected, None)
+    );
+}

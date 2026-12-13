@@ -1,3 +1,4 @@
+import { retrieval } from "../../../lib/retrieval";
 export function BentoGrid() {
   return (
     <div className="g-apple-bento">
@@ -163,7 +164,7 @@ export function BentoGrid() {
           <div className="g-spotlight-box" aria-label="Search preview">
             <div className="g-spotlight-input">
               <span>&quot;disaster recovery failover plan&quot;</span>
-              <span className="g-spotlight-ms">25 µs p99</span>
+              <span className="g-spotlight-ms">{retrieval.hybrid.latency}</span>
             </div>
             <div className="g-spotlight-hit">
               <span>s3://docs/dr-runbook.pdf · §2</span>

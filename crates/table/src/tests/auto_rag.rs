@@ -93,6 +93,93 @@ fn s3_ev(id: &str, kind: &str, ts: u64, bkt: &str, key: &str, etag: Option<&str>
     )
 }
 
+// The CLI and gateway tests compare their decoded MDX examples to this shared fixture.
+#[test]
+fn website_rag_policies_index_and_search_after_failover() -> Result<()> {
+    use crate::{
+        auto_rag::{AutoRagIndexer, IndexObjectRequest, object_partition_key, validate_rag_target},
+        test_support::K4TableCluster,
+    };
+    use contracts::table::{AttributeValue, HybridQueryReq, json_codec::decode_create_table};
+
+    let guide = include_str!("../../../../apps/website/content/docs/tables-vector-rag.mdx");
+    let create = guide
+        .split_once("-d '")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0;
+    let now = 1_700_000_000_000;
+    let (spec, _) = decode_create_table(&serde_json::from_str(create).unwrap(), now)?;
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../apps/website/tests/rag-guide.json"
+    ))
+    .unwrap();
+    let policies: [CreateAutoRagPolicyReq; 2] =
+        serde_json::from_value(fixture["policies"].clone()).unwrap();
+    let hybrid: HybridQueryReq = serde_json::from_value(fixture["query"].clone()).unwrap();
+    assert_eq!(hybrid.dense_vector.as_ref().unwrap().len(), 4);
+    let schema = spec.into_schema(hybrid.table_id);
+
+    for (dense, request) in [false, true].into_iter().zip(policies) {
+        let policy = request.into_policy(now)?;
+        assert_eq!(policy.target_table, schema.name);
+        assert_eq!(policy.dense_embed.is_some(), dense);
+        validate_rag_target(&schema, &policy)?;
+        let mut query = hybrid.clone();
+        if !dense {
+            query.dense_index = None;
+            query.dense_vector = None;
+        }
+        query.validate()?;
+
+        let mut cluster = K4TableCluster::new(&policy.policy_id)?;
+        let embedder = MockEmbedder::new(4, false);
+        let bucket = &policy.source_bucket;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.create_table(&schema)?;
+            let key = (0..256)
+                .map(|i| format!("recovery-{i}.txt"))
+                .find(|key| cluster.shard_for_pk(&object_partition_key(bucket, key)) == shard)
+                .unwrap();
+            let indexer =
+                AutoRagIndexer::new(engine, &embedder, FastCdcParams::new(2048, 4096, 8192));
+            let outcome = indexer.index_object(IndexObjectRequest {
+                policy: &policy,
+                bucket,
+                object_key: &key,
+                etag: None,
+                content_type: Some("text/plain"),
+                payload: b"Disaster recovery and failover procedures",
+                exact_source_chunks: None,
+                prev_record: None,
+                now_ms: now,
+            })?;
+            assert_eq!(outcome.indexed_chunks, 1);
+        }
+        let check_hits = |cluster: &K4TableCluster| -> Result<()> {
+            for engine in &cluster.primary_engines {
+                let response = engine.hybrid_query(&query)?;
+                assert_eq!(response.items.len(), 1);
+                let hit = &response.items[0];
+                assert_eq!(hit.sparse_rank, Some(1));
+                assert_eq!(hit.dense_rank, dense.then_some(1));
+                assert_eq!(
+                    hit.item.as_ref().unwrap()["policy_id"],
+                    AttributeValue::S(policy.policy_id.clone())
+                );
+            }
+            Ok(())
+        };
+        check_hits(&cluster)?;
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        check_hits(&cluster)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()> {
     // 1. CJK/Markdown/JSON/binary/max-bytes chunker safety.

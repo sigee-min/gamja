@@ -1,3 +1,4 @@
+import { retrieval } from "../../../lib/retrieval";
 import type { ReactNode } from "react";
 
 function DiagramFrame({
@@ -157,7 +158,7 @@ export function AutoRagPipelineDiagram() {
         <rect x="500" y="24" width="192" height="84" rx="12" fill="#1d1d1f" />
         <text x="596" y="55" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="13" fontWeight="600" textAnchor="middle">3. Hybrid Search Table</text>
         <text x="596" y="76" fill="#64d2ff" fontFamily="ui-monospace, monospace" fontSize="10.5" textAnchor="middle">BM25 ($0) or /v1/embeddings</text>
-        <text x="596" y="94" fill="#a1a1a6" fontFamily="ui-monospace, monospace" fontSize="10.5" textAnchor="middle">25.0 us p99 · 100% Recall</text>
+        <text x="596" y="94" fill="#a1a1a6" fontFamily="ui-monospace, monospace" fontSize="10.5" textAnchor="middle">Hybrid · {retrieval.hybrid.latency}</text>
       </svg>
     </DiagramFrame>
   );
@@ -225,14 +226,23 @@ export function SecurityShieldDiagram() {
   );
 }
 
+function retrievalRow(workload: keyof typeof retrieval) {
+  const result = retrieval[workload];
+  return {
+    ...result,
+    max: 45000,
+    speedup: (result.after / result.before).toFixed(2) + "x QPS · " + result.latency,
+  };
+}
+
 export function BenchmarkCompareChart() {
   const rows = [
-    { label: "Payload Pre-Filter (<1%)", before: 9242, after: 42438, max: 45000, speedup: "4.59x QPS · 25.0 us p99" },
+    retrievalRow("prefilter"),
     { label: "Cascade Early-Stop ANN", before: 7890, after: 22830, max: 45000, speedup: "2.89x QPS · 49.8 us p99" },
     { label: "Dense RaBitQ4 + FastScan32", before: 7890, after: 17195, max: 45000, speedup: "2.18x QPS · 46.0 us p50" },
     { label: "Multi-Vector MaxSim (RaBitQ4)", before: 7513, after: 9861, max: 45000, speedup: "1.31x QPS · 1.78x p99" },
-    { label: "Hybrid Dense + BM25 RRF", before: 1278, after: 5983, max: 45000, speedup: "4.68x QPS · 5.06x p99" },
-    { label: "4-Shard Pushdown", before: 2113, after: 4341, max: 45000, speedup: "2.05x QPS · -61.85% bytes" },
+    retrievalRow("hybrid"),
+    retrievalRow("pushdown"),
   ];
 
   return (
