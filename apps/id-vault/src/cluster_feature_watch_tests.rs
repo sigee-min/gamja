@@ -1,8 +1,9 @@
 //! A real controller and two enrolled agent nodes in the cross-service test harness.
 use contracts::{
+    agent::{PromoteTermRequest, StepDownRequest},
     branch::{BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
     controller::{CTRL_BINARY_CONTENT_TYPE, JoinTokenSpec, PeerRole, binary_codec},
-    replication::{ReplicaGroupId, ReplicaId},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use gamja_controller::{
@@ -11,6 +12,7 @@ use gamja_controller::{
 };
 use model::{Error, Result, binary::Magic};
 use std::{
+    net::SocketAddr,
     path::Path,
     time::{Duration, Instant},
 };
@@ -19,7 +21,17 @@ use transport::{
     bootstrap::{SharedClusterMap, write_pki_files_atomic},
 };
 
-fn enroll(dir: &Path, admin: &ControllerClient, seeds: &[String], id: u8) -> Result<AgentConfig> {
+const GROUP: ReplicaGroupId = ReplicaGroupId([9; 16]);
+
+fn enroll(
+    dir: &Path,
+    admin: &ControllerClient,
+    seeds: &[String],
+    (id, address): (u8, SocketAddr),
+    (peer, peer_address): (u8, SocketAddr),
+    role: &str,
+) -> Result<AgentConfig> {
+    let replica = ReplicaId([id; 16]).to_hex();
     let name = format!("agent-{id}");
     let token = admin.issue_join_token(&JoinTokenSpec {
         role: PeerRole::Agent,
@@ -50,9 +62,10 @@ fn enroll(dir: &Path, admin: &ControllerClient, seeds: &[String], id: u8) -> Res
     let mut cfg: AgentConfig = toml::from_str(&format!(
         r#"
         node_id="{name}"
-        rack="rack-a"
+        rack="rack-{id}"
+        replica_id="{replica}"
         devices=[{image:?}]
-        rpc_bind="127.0.0.1:0"
+        rpc_bind="{address}"
         heartbeat_interval_ms=100
         max_blocking_workers=2
         drain_timeout_seconds=5
@@ -67,7 +80,21 @@ fn enroll(dir: &Path, admin: &ControllerClient, seeds: &[String], id: u8) -> Res
         [gc]
         interval_secs=0
         scrub_interval_secs=0
-    "#
+        [replication]
+        replica_id="{replica}"
+        group_id="{}"
+        role="{role}"
+        catchup_directory={:?}
+        rpc_timeout_ms=1000
+        [[replication.peers]]
+        replica_id="{}"
+        node="agent-{peer}"
+        rack="rack-{peer}"
+        address="{peer_address}"
+    "#,
+        GROUP.to_hex(),
+        dir.join(format!("{name}-catchup")),
+        ReplicaId([peer; 16]).to_hex(),
     ))
     .expect("agent config");
     cfg.network.metrics_bind = None;
@@ -78,6 +105,16 @@ fn assert_frame(agent: &AgentNode, meta: &BranchRef, magic: Magic) -> Result<()>
     let frame =
         branch::codec::encode_branch_ref(meta, agent.branch_store()?.branch_frame_format()?)?;
     assert!(frame.starts_with(magic.as_bytes()));
+    Ok(())
+}
+
+fn assert_stored(agent: &AgentNode, expected: &BranchRef) -> Result<()> {
+    let snapshot = agent.read_snapshot().expect("running agent").snapshot()?;
+    let raw = snapshot
+        .get(&branch::keys::branch_meta_key(&expected.branch_id))?
+        .expect("replicated branch");
+    assert!(raw.starts_with(Magic::BranchRefV2.as_bytes()));
+    assert_eq!(&branch::codec::decode_ref(&raw)?, expected);
     Ok(())
 }
 
@@ -100,9 +137,14 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
         init.admin_cert_pem.as_bytes(),
         init.admin_key_pem.as_bytes(),
     )?;
-    let first_cfg = enroll(dir.path(), &admin, &seeds, 2)?;
-    let first = AgentNode::start(first_cfg.clone())?;
-    let second = AgentNode::start(enroll(dir.path(), &admin, &seeds, 3)?)?;
+    let primary = PreboundListener::bind_loopback_ephemeral(false)?;
+    let follower = PreboundListener::bind_loopback_ephemeral(false)?;
+    let a = (2, primary.addr());
+    let b = (3, follower.addr());
+    let first_cfg = enroll(dir.path(), &admin, &seeds, a, b, "primary")?;
+    let second_cfg = enroll(dir.path(), &admin, &seeds, b, a, "follower")?;
+    let first = AgentNode::start_with_listener(first_cfg, primary)?;
+    let second = AgentNode::start_with_listener(second_cfg.clone(), follower)?;
     let request = CreateBranchReq {
         branch_id: BranchId::parse("release")?,
         parent_branch: None,
@@ -122,6 +164,7 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
         owner: None,
     };
     for agent in [&first, &second] {
+        assert_eq!(agent.replication_cluster().unwrap().lane_count(), 4);
         assert_frame(agent, &legacy, Magic::BranchRef)?;
         assert!(matches!(
             agent.branch_store()?.create_branch(&request),
@@ -155,13 +198,27 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
             runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
         }
         assert_frame(agent, &legacy, Magic::BranchRefV2)?;
-        let created = store.create_branch(&request)?;
-        let snapshot = agent.read_snapshot().expect("running agent").snapshot()?;
-        let raw = snapshot
-            .get(&branch::keys::branch_meta_key(&created.branch_id))?
-            .expect("created branch");
-        assert!(raw.starts_with(Magic::BranchRefV2.as_bytes()));
     }
+    let created = first.branch_store()?.create_branch(&request)?;
+    assert_stored(&first, &created)?;
+    // Both replicas must acknowledge the committed order in this two-member group.
+    let leader = first.replication_cluster().unwrap();
+    leader.runtime().read_fence()?;
+    let drained = leader.planned_step_down(StepDownRequest {
+        group: GROUP,
+        expected_term: AuthorityTerm(1),
+        drain_timeout_ms: 5000,
+    })?;
+    assert!(drained.final_order > 0);
+    assert!(
+        second
+            .replication_cluster()
+            .unwrap()
+            .status()?
+            .applied_order
+            >= drained.final_order
+    );
+    assert_stored(&second, &created)?;
     // An unadvertised request must still produce the original sealed wire image.
     let reconnect = SharedClusterMap::default();
     let req = reconnect.read(|s| s.watch_request(0));
@@ -185,17 +242,48 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
         binary_codec::encode_watch_topology_delta_reply(&old)?,
         response.body
     );
-    first.shutdown()?;
-    let restarted = AgentNode::start(first_cfg)?;
+    let successor = second.replication_cluster().unwrap();
+    let promoted = successor.promote_term(PromoteTermRequest {
+        group: GROUP,
+        new_term: AuthorityTerm(2),
+        min_required_order: drained.final_order,
+        peers: vec![],
+        force_subquorum: false,
+    })?;
+    assert_eq!(promoted.leader, second.replica_id());
+    assert!(promoted.durable_order >= drained.final_order);
+    let store = second.branch_store()?;
+    assert_eq!(store.get_branch(&request.branch_id)?, created);
+    assert_stored(&second, &created)?;
+    store
+        .open_view(&request.branch_id, None)?
+        .put(b"release/key", b"updated")?;
+    let updated = BranchRef {
+        overlay_key_count: 1,
+        ..created
+    };
+    assert_eq!(store.get_branch(&request.branch_id)?, updated);
+    assert_stored(&second, &updated)?;
+    successor.runtime().read_fence()?;
+    assert_stored(&first, &updated)?;
+    assert_eq!(
+        first
+            .branch_store()?
+            .open_view(&request.branch_id, None)?
+            .get(b"release/key")?
+            .as_deref(),
+        Some(b"updated".as_slice())
+    );
+    drop(store);
+    second.shutdown()?;
+    let restarted = AgentNode::start(second_cfg)?;
     assert_frame(&restarted, &legacy, Magic::BranchRefV2)?;
     assert_eq!(
-        restarted
-            .branch_store()?
-            .get_branch(&request.branch_id)?
-            .branch_id,
-        request.branch_id
+        restarted.branch_store()?.get_branch(&request.branch_id)?,
+        updated
     );
+    assert_stored(&restarted, &updated)?;
     restarted.shutdown()?;
-    second.shutdown()?;
+    first.shutdown()?;
     node.shutdown()
 }
