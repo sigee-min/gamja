@@ -7,7 +7,6 @@ use std::{
     borrow::Cow,
     io::{self, Write},
 };
-use toml_writer::WriteTomlValue;
 
 #[derive(Default)]
 struct HashWriter(Sha256);
@@ -105,7 +104,7 @@ impl Json<'_> {
 }
 
 impl Sink for Json<'_> {
-    fn scalar<T: Serialize + WriteTomlValue + ?Sized>(&mut self, value: &T) -> Result<()> {
+    fn scalar<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         serde_json::to_writer(&mut self.out, value)
     }
     fn null(&mut self) -> Result<()> {

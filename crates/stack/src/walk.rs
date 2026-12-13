@@ -2,10 +2,9 @@
 //! Keep fields generic so sinks can skip or revisit them without owning their contents.
 use serde::{Serialize, ser};
 use serde_json::{Error, Result};
-use toml_writer::WriteTomlValue;
 
 pub(crate) trait Sink {
-    fn scalar<T: Serialize + WriteTomlValue + ?Sized>(&mut self, value: &T) -> Result<()>;
+    fn scalar<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()>;
     fn string(&mut self, value: &str) -> Result<()> {
         self.scalar(value)
     }

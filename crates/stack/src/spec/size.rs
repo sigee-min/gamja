@@ -1,18 +1,18 @@
 //! Measure the pretty TOML document before constructing a validated snapshot.
-//! toml::ser::Buffer owns the full document. Use its scalar/key encoder with a
-//! counting writer and account for table framing without storing section bodies.
+//! Count strings and section framing in place so a single oversized string
+//! cannot force a document-sized allocation during validation.
 use super::{MAX_SPEC_BYTES, PolicyDocument, StackSpec};
 use crate::walk::{Sink, Walk};
 use serde::{Serialize, ser::Error as _};
 use serde_json::{Error, Result, Value};
-use std::{fmt, io};
-use toml_writer::{TomlWrite, WriteTomlValue};
+use std::io;
 
 pub(super) fn check(spec: &StackSpec) -> Result<Vec<Option<Value>>> {
     let mut budget = Budget {
         remaining: MAX_SPEC_BYTES,
         policies: Box::new(spec.policies()),
         parsed: Vec::new(),
+        scalar: String::new(),
     };
     spec.serialize(Walk(&mut Section::new(&mut budget, 0)))?;
     debug_assert!(budget.policies.next().is_none());
@@ -27,6 +27,7 @@ struct Budget<'a> {
     remaining: usize,
     policies: Box<dyn Iterator<Item = &'a PolicyDocument> + 'a>,
     parsed: Vec<Option<Value>>,
+    scalar: String,
 }
 
 impl Budget<'_> {
@@ -42,7 +43,7 @@ impl Budget<'_> {
             PolicyDocument::JsonString(raw) => {
                 self.parsed.push(serde_json::from_str(raw).ok());
                 let Some(Some(value)) = self.parsed.last() else {
-                    return self.value(raw);
+                    return self.string(raw);
                 };
                 value
             }
@@ -54,17 +55,14 @@ impl Budget<'_> {
             limit: self.remaining,
         };
         crate::canonical::emit(&mut text, value)?;
-        self.value(std::str::from_utf8(&text.bytes).map_err(|_| oversized())?)
+        self.string(std::str::from_utf8(&text.bytes).map_err(|_| oversized())?)
     }
 
-    fn value<T: WriteTomlValue + ?Sized>(&mut self, value: &T) -> Result<()> {
-        TomlWrite::value(self, value).map_err(|_| oversized())
-    }
-}
-
-impl fmt::Write for Budget<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.charge(s.len()).map_err(|_| fmt::Error)
+    fn string(&mut self, text: &str) -> Result<()> {
+        if text.len() > self.remaining {
+            return Err(oversized());
+        }
+        self.charge(quoted_len(text, false))
     }
 }
 
@@ -86,23 +84,60 @@ impl io::Write for PolicyText {
     }
 }
 
-#[derive(Default)]
-struct KeyLength(usize);
-
-impl fmt::Write for KeyLength {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0 += s.len();
-        if self.0 > MAX_SPEC_BYTES {
-            return Err(fmt::Error);
-        }
-        Ok(())
+fn key_len(key: &str) -> Result<usize> {
+    if key.len() > MAX_SPEC_BYTES {
+        return Err(oversized());
     }
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(key.len());
+    }
+    Ok(quoted_len(key, true))
 }
 
-fn key_len(key: &str) -> Result<usize> {
-    let mut len = KeyLength::default();
-    len.key(key).map_err(|_| oversized())?;
-    Ok(len.0)
+// Mirror the pretty printer's choice of delimiters without rendering a string.
+// Keys only allow single-line forms. Multiline values with newlines get a
+// leading newline immediately after the opening triple quote.
+fn quoted_len(text: &str, key: bool) -> usize {
+    let newline = text.contains('\n');
+    let controls = text
+        .bytes()
+        .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n'));
+    let basic = !text.contains('\\') && !text.contains('"');
+    if !controls {
+        if !newline && (basic || !text.contains('\'')) {
+            return text.len() + 2 + if basic { text.matches('\t').count() } else { 0 };
+        }
+        if !key {
+            let framing = 6 + usize::from(newline);
+            if !text.contains('\\') && !text.contains("\"\"\"") {
+                return text.len() + framing + text.matches('\t').count();
+            }
+            if !text.contains("'''") {
+                return text.len() + framing;
+            }
+        }
+    }
+
+    // Only escaped basic strings remain. In multiline strings every third
+    // consecutive double quote needs a backslash.
+    let multiline = newline && !key;
+    let mut len = text.len() + if multiline { 7 } else { 2 };
+    let mut quotes = 0;
+    for b in text.bytes() {
+        quotes = if b == b'"' { quotes + 1 } else { 0 };
+        len += match b {
+            b'"' => usize::from(!multiline || quotes % 3 == 0),
+            b'\n' => usize::from(!multiline),
+            b'\\' | 8 | 9 | 12 | 13 => 1,
+            b if b.is_ascii_control() => 5,
+            _ => 0,
+        };
+    }
+    len
 }
 
 struct Section<'a, 'b> {
@@ -143,8 +178,12 @@ impl<'a, 'b> Section<'a, 'b> {
 }
 
 impl Sink for Section<'_, '_> {
-    fn scalar<T: Serialize + WriteTomlValue + ?Sized>(&mut self, value: &T) -> Result<()> {
-        self.budget.value(value)
+    fn scalar<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.budget.scalar.clear();
+        value
+            .serialize(toml::ser::ValueSerializer::new(&mut self.budget.scalar))
+            .map_err(|_| oversized())?;
+        self.budget.charge(self.budget.scalar.len())
     }
     fn null(&mut self) -> Result<()> {
         Err(oversized())
@@ -184,7 +223,7 @@ impl Sink for Section<'_, '_> {
             self.key = key_len(value)?;
             Ok(())
         } else {
-            self.budget.value(value)
+            self.budget.string(value)
         }
     }
     fn field<T: Serialize + ?Sized>(
@@ -235,5 +274,41 @@ impl Sink for Section<'_, '_> {
             self.budget.charge(self.path + framing.len())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_lengths_match_pretty_toml() {
+        for prefix in [
+            "",
+            "key_1",
+            "α",
+            "'",
+            "'''",
+            "\\",
+            "\"",
+            "\"\"\"\"\"\"",
+            "\t",
+            "\n",
+            "\r",
+            "\0",
+            "\x7f",
+        ] {
+            for suffix in ["", "\t", "\n", "'\\", "\"\"\"", "\n'''\"\"\""] {
+                let text = format!("{prefix}{suffix}");
+                let doc =
+                    toml::to_string_pretty(&std::collections::BTreeMap::from([(&text, &text)]))
+                        .unwrap();
+                assert_eq!(
+                    key_len(&text).unwrap() + " = \n".len() + quoted_len(&text, false),
+                    doc.len(),
+                    "{doc:?}"
+                );
+            }
+        }
     }
 }
