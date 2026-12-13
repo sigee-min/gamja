@@ -1,7 +1,9 @@
 //! Metrics for `TableRuntime` consumed by `:7000` `/v1/agent/telemetry`
 //! and `:9090` `MetricsSource`.
 
-use contracts::table::{TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary};
+use contracts::table::{
+    TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary, platform_specs,
+};
 use parking_lot::Mutex;
 use std::{
     ops::Deref,
@@ -240,7 +242,11 @@ impl TableRuntimeMetrics {
 
         for schema in &schemas {
             if let Ok(tm) = engine.table_metrics(schema.id) {
-                items = items.saturating_add(tm.item_count);
+                // A retained 2PC decision is replay evidence, even for a single-row
+                // write. Keep its per-table metrics without inflating live item counts.
+                if schema.name != platform_specs::TX_DECISIONS_TABLE {
+                    items = items.saturating_add(tm.item_count);
+                }
                 bytes = bytes.saturating_add(tm.total_bytes);
                 cdc_pending = cdc_pending.saturating_add(tm.cdc_events_pending);
                 if per_table.len() < MAX_METRICS_TABLES {
