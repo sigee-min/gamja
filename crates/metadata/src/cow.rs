@@ -7,8 +7,9 @@
 
 use crate::{MetadataStore, format::OperationRecord};
 use contracts::branch_cow::{
-    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, HistoryChangeKind,
-    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_object_preimage, pins,
+    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, FORK_TS, HistoryChangeKind,
+    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_object_preimage,
+    fork_write_timestamp_key, pins,
 };
 use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
 
@@ -180,6 +181,9 @@ impl MetadataStore {
             if has_timestamps {
                 let ts_key = branch_ts_key(now_ms(), write_gen);
                 raw.put(&ts_key, &gen_bytes)?;
+            } else if has_raw_prefix(raw, FORK_TS)? {
+                // Keep the write discoverable without seeding shared retention.
+                raw.put(&fork_write_timestamp_key(now_ms(), write_gen), &[])?;
             }
             Ok(())
         })

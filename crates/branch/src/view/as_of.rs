@@ -33,30 +33,25 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
             Ok(g)
         }
         AsOfPoint::TimestampMs(ts) => {
-            // Both indexes sort by (timestamp, generation). A live fork can
+            // All indexes sort by (timestamp, generation). A live fork can
             // be newer than the last independently retained timestamp.
-            let shared = if snap.may_contain_prefix(keys::TS) {
+            let shared = latest_cut(snap, keys::TS, ts, keys::decode_branch_ts_key)?;
+            let fork = latest_cut(snap, keys::FORK_TS, ts, keys::decode_fork_timestamp_key)?;
+            // A deletion fence makes temporary writes invisible immediately,
+            // even if bounded cleanup is interrupted before its first batch.
+            let write = if fork.is_some() {
                 latest_cut(
                     snap,
-                    keys::TS,
-                    &keys::branch_ts_upper_bound(ts),
-                    keys::decode_branch_ts_key,
-                )?
-            } else {
-                None
-            };
-            let fork = if snap.may_contain_prefix(keys::FORK_TS) {
-                latest_cut(
-                    snap,
-                    keys::FORK_TS,
-                    &keys::fork_timestamp_upper_bound(ts)?,
-                    keys::decode_fork_timestamp_key,
+                    keys::FORK_WRITE_TS,
+                    ts,
+                    keys::decode_fork_write_timestamp_key,
                 )?
             } else {
                 None
             };
             shared
                 .max(fork)
+                .max(write)
                 .map(|(_, generation)| generation)
                 .ok_or(Error::NotFound)
         }
@@ -66,10 +61,14 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
 fn latest_cut(
     snap: &Snapshot,
     prefix: &[u8],
-    bound: &[u8],
+    ts: u64,
     decode: fn(&[u8]) -> Result<(u64, u64)>,
 ) -> Result<Option<(u64, u64)>> {
-    let page = snap.scan_reverse(Some(bound), 1)?;
+    if !snap.may_contain_prefix(prefix) {
+        return Ok(None);
+    }
+    let bound = keys::timestamp_upper_bound(prefix, ts)?;
+    let page = snap.scan_reverse(Some(&bound), 1)?;
     page.entries
         .first()
         .filter(|(key, _)| key.starts_with(prefix))

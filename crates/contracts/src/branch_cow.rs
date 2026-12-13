@@ -16,6 +16,21 @@ pub const BRANCH_META_PREFIX: &[u8] = b"\x82branch/";
 pub const BRANCH_PIN_PREFIX: &[u8] = b"\x82branch_pin/";
 /// Timestamp-to-generation index prefix: `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
 pub const BRANCH_TS_PREFIX: &[u8] = b"\x82branch_ts/";
+/// Live main forks. Only their generation pins own retention.
+pub const FORK_TS: &[u8] = b"\x82branch_fork/";
+/// Native mutations indexed only while a main fork exists.
+pub const FORK_WRITE_TS: &[u8] = b"\x82branch_fork_write/";
+
+/// One lookup per mutation, shared by all overlapping forks.
+pub fn fork_write_timestamp_key(timestamp_ms: u64, generation: u64) -> Vec<u8> {
+    [
+        FORK_WRITE_TS,
+        &timestamp_ms.to_be_bytes(),
+        &generation.to_be_bytes(),
+    ]
+    .concat()
+}
+
 /// Per-branch overlay key prefix: `\x82br/<branch_id>\0<user_key>`.
 pub const BRANCH_OVERLAY_PREFIX: &[u8] = b"\x82br/";
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hist/<user_key>\0<gen_u64_be>`.

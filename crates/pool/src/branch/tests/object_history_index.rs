@@ -425,16 +425,14 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
     let key = "runbook.txt";
     pool.user_objects()
         .put_object_bytes(ds, key, b"runbook", ObjectCondition::Any, &[])?;
-    let fork = branches.create_branch_for_dataset(
-        &CreateBranchReq {
-            branch_id: BranchId::parse("runbook-snapshot")?,
-            parent_branch: Some(BranchId::main()),
-            scope: BranchScope::Bucket("docs".into()),
-            as_of: None,
-            owner: None,
-        },
-        ds,
-    )?;
+    let request = CreateBranchReq {
+        branch_id: BranchId::parse("runbook-snapshot")?,
+        parent_branch: Some(BranchId::main()),
+        scope: BranchScope::Bucket("docs".into()),
+        as_of: None,
+        owner: None,
+    };
+    let fork = branches.create_branch_for_dataset(&request, ds)?;
     let at = AsOfPoint::TimestampMs(fork.base_timestamp_ms);
     let main = BranchId::main();
     assert_eq!(
@@ -457,12 +455,55 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
         .read_range(&receipt, 0, receipt.logical_bytes, &mut body)?;
     assert_eq!(body, b"runbook");
     drop(view);
+    // At T3 the view must select the native mutation itself. An absent
+    // preimage then delegates to the current object, as in visible_object.
+    let after = AsOfPoint::TimestampMs(model::time::now_ms().saturating_add(1));
+    let user_key = branch_obj_key(ds, key)?;
+    let changes = branches.changed_since(Some(&user_key), fork.base_generation, None, 2)?;
+    assert_eq!(changes.keys.len(), 1);
+    let view = branches.open_view(&main, Some(after))?;
+    assert_eq!(view.as_of_generation(), changes.keys[0].generation);
+    assert!(view.get(&user_key)?.is_none());
+    let objects = pool.user_objects();
+    let info = objects.head_object(ds, key)?;
+    body.clear();
+    objects.get_range(&info, 0, info.size, &mut body)?;
+    assert_eq!(body, b"updated");
+    drop(view);
+
+    // A second fork shares the write lookup. Removing it must preserve
+    // the first fork's view of the overwrite.
+    let second = branches.create_branch_for_dataset(
+        &CreateBranchReq {
+            branch_id: BranchId::parse("second-snapshot")?,
+            ..request
+        },
+        ds,
+    )?;
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: second.branch_id,
+    })?;
+    assert_eq!(branches.resolve_as_of(after)?, changes.keys[0].generation);
+
     branches.delete_branch(&DeleteBranchReq {
         branch_id: fork.branch_id,
     })?;
-    assert!(matches!(
-        branches.resolve_as_of(at),
-        Err(model::Error::NotFound)
-    ));
+    for point in [at, after] {
+        assert!(matches!(
+            branches.resolve_as_of(point),
+            Err(model::Error::NotFound)
+        ));
+    }
+    assert_eq!(branches.prune_unpinned_history()?, 1);
+    let snap = pool.raw_store().snapshot()?;
+    for prefix in [
+        branch::keys::TS,
+        branch::keys::FORK_TS,
+        branch::keys::FORK_WRITE_TS,
+        HIST,
+        HIST_GEN,
+    ] {
+        assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+    }
     Ok(())
 }

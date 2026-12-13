@@ -73,7 +73,11 @@ impl BranchStore {
             }
         }
         ops.push(OwnedKvOp::Delete(key));
-        commit_branch_ops(&self.store, self.bridge(), &ops, false)
+        commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+        if kind == HistoryPinKind::Branch {
+            self.cleanup_fork_writes()?;
+        }
+        Ok(())
     }
 
     pub(super) fn commit_history_pins(
@@ -157,7 +161,7 @@ impl BranchStore {
         drop(snap);
         self.delete_fenced_keys(&key, &deletes)?;
         self.pin_cache.note_pin_deleted();
-        Ok(())
+        self.cleanup_fork_writes()
     }
 
     /// Remove private object roots before the operation and blob purges. Keep COW pairs together.

@@ -380,6 +380,8 @@ impl BranchStore {
         }
         drop(snap_check);
 
+        self.cleanup_fork_writes()?;
+
         // Remove all overlay and overlay-history keys in bounded batches while GC pins remain
         // intact until empty.
         for prefix in [
@@ -497,6 +499,19 @@ impl BranchStore {
         );
         let entry_bytes = tkv1_put_batch_bytes(2, 2 * MAX_KEY_BYTES + 1);
         requested.min((budget.saturating_sub(progress_bytes) / entry_bytes).max(1))
+    }
+
+    // Called under the catalog lock after removing the lookup. Native writers
+    // recheck that same prefix inside their serialized transaction.
+    pub(super) fn cleanup_fork_writes(&self) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        if snap.may_contain_prefix(keys::FORK_WRITE_TS)
+            && snap.scan_prefix(keys::FORK_TS, None, 1)?.entries.is_empty()
+        {
+            drop(snap);
+            self.delete_prefix_batches(keys::FORK_WRITE_TS)?;
+        }
+        Ok(())
     }
 
     fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {
