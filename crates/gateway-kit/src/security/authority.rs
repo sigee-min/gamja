@@ -312,30 +312,34 @@ mod tests {
         ));
         let (stop_tx, stop_rx) = watch::channel(false);
 
+        let applied = Arc::new(tokio::sync::Notify::new());
+        let notify_applied = Arc::clone(&applied);
         let handle = spawn_authority_security_sync(
             "test-gw",
             stop_rx,
             Arc::clone(&tracker),
             fx.pool.clone(),
             Arc::clone(&fx.authority),
-            Authority::replace_quarantine_list,
+            move |authority, records| {
+                authority.replace_quarantine_list(records)?;
+                notify_applied.notify_one();
+                Ok(())
+            },
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !fx.authority.is_quarantined("charlie") {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "spawned security-sync loop did not apply initial state in time"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(tracker.last_sync_at_ms() > 0);
+        tokio::time::timeout(Duration::from_secs(2), applied.notified())
+            .await
+            .expect("spawned security-sync loop did not apply initial state in time");
+        assert!(fx.authority.is_quarantined("charlie"));
 
+        // Quarantine is applied before the epoch reads. Joining drains the in-flight
+        // pass before we check that the composite sync succeeded.
         let _ = stop_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("spawned security-sync loop did not stop cleanly on shutdown")
             .expect("spawned security-sync task panicked");
+        assert!(tracker.last_sync_at_ms() > 0);
         Ok(())
     }
 
