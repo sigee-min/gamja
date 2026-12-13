@@ -14,7 +14,7 @@ use crate::{
 };
 use branch::{codec::row_etag, keys, view::read_base_at};
 use contracts::branch::*;
-use model::{Error, Result, hex};
+use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use volume::{Snapshot, Store};
 
@@ -150,7 +150,11 @@ impl RdbBranchAdapter<'_> {
             return Ok(delta);
         }
         let prefix = keys::branch_overlay_key(&req.source_branch, &db_row_prefix(main.db_id))?;
-        let mut cursor = req.cursor.as_deref().map(hex::decode_vec).transpose()?;
+        let mut cursor = req
+            .cursor
+            .as_deref()
+            .map(model::hex::decode_vec)
+            .transpose()?;
         if cursor.as_ref().is_some_and(|k| !k.starts_with(&prefix)) {
             return Err(Error::InvalidArgument("invalid RDB cursor".into()));
         }
@@ -181,7 +185,7 @@ impl RdbBranchAdapter<'_> {
                                 "RDB diff row exceeds page budget",
                             ));
                         }
-                        delta.page.next_cursor = cursor.map(|k| hex::encode(&k));
+                        delta.page.next_cursor = cursor.as_deref().map(model::hex::encode);
                         return Ok(delta);
                     }
                     delta.page.entries.push(entry);
