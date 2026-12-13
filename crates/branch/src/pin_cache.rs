@@ -70,8 +70,20 @@ pub fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
 /// Epoch-guarded tri-state atomic cache tracking whether any `\x82branch_pin/` entries
 /// exist in a backing `volume::Store`.
 pub struct BranchPinPresenceCache {
+    frontier: RwLock<()>,
     packed: CachePadded<AtomicU64>,
     scan_count: AtomicU64,
+}
+
+#[cfg(feature = "test-frontier")]
+thread_local! {
+    static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Interleave a cut just before this thread enters the serialized allocation phase.
+#[cfg(feature = "test-frontier")]
+pub fn before_next_history_write(hook: impl FnOnce() + 'static) {
+    BEFORE_WRITE.set(Some(Box::new(hook)));
 }
 
 impl Default for BranchPinPresenceCache {
@@ -84,9 +96,27 @@ impl BranchPinPresenceCache {
     /// Construct a cache initialized to [`STATE_UNKNOWN`] (fail-closed until verified).
     pub fn new() -> Self {
         Self {
+            frontier: RwLock::new(()),
             packed: CachePadded::new(AtomicU64::new(pack(0, STATE_UNKNOWN))),
             scan_count: AtomicU64::new(0),
         }
+    }
+
+    /// Keep stack reservation and publication out from the pin/floor read
+    /// through local commit or synchronous quorum projection. Writers share
+    /// this side so unrelated tables can still commit together.
+    pub fn history_writer(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        #[cfg(feature = "test-frontier")]
+        if let Some(hook) = BEFORE_WRITE.take() {
+            hook();
+        }
+        self.frontier.read()
+    }
+
+    /// Enter before resampling the shard and hold through the cut decision.
+    /// Projection itself never reacquires this lock.
+    pub fn exclusive_frontier(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.frontier.write()
     }
 
     /// Record that a `\x82branch_pin/` entry is about to be committed.

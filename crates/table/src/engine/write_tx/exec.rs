@@ -111,13 +111,6 @@ impl TableEngine {
             });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
-        let _branch_preimage_guard = wtx
-            .snapshot_ref()
-            .is_some_and(|s| {
-                s.may_contain_prefix(branch::keys::PIN) || s.may_contain_prefix(branch::keys::TS)
-            })
-            .then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
-        self.stage_main_preimages_if_branched(&mut wtx)?;
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let (payload_deltas, multivec_deltas) = wtx.take_hybrid_deltas();
         let touched_deltas = wtx.take_touched_vec_deltas();
@@ -141,7 +134,6 @@ impl TableEngine {
         if !wtx.pending_slab_releases.is_empty() {
             wtx.staged_extents.open()?;
         }
-        let encoded = wtx.encode_tkv1()?;
         let barrier = self.publication_barrier();
         if wtx.migration.is_some() && ctx.kind != WriteOpKind::MigrateTable {
             return Err(Error::Corruption(
@@ -164,7 +156,21 @@ impl TableEngine {
                     .contains_key(&crate::keys::meta_key(table_id, b"split_state")?));
         let writer = exclusive.then(|| barrier.write());
         let reader = (!exclusive).then(|| barrier.read());
-        self.validate_and_release_snapshot(ctx, &mut wtx)?;
+        // Only logical edits have been staged. Reuse the lifecycle validation
+        // snapshot so admission needs no additional read permit. Keep the
+        // immutable merge row shared with conflict checking and projections.
+        let pins = branch::pin_cache_for_store(self.store.id());
+        let frontier = pins.history_writer();
+        let merge_preimage = wtx.merge_preimage.take();
+        let current = self.validate_and_release_snapshot(ctx, &mut wtx)?;
+        let _branch_preimage_guard = (current.may_contain_prefix(branch::keys::PIN)
+            || current.may_contain_prefix(branch::keys::TS))
+        .then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
+        wtx.snapshot = Some(current);
+        wtx.merge_preimage = merge_preimage;
+        self.stage_main_preimages_if_branched(&mut wtx)?;
+        wtx.drop_snapshot();
+        let encoded = wtx.encode_tkv1()?;
         let generation = (|| {
             if let Some((first, imports)) = wtx.staged_extents.groups.split_first_mut() {
                 let deadline = wtx.guarded.as_ref().map(|g| g.deadline);
@@ -260,7 +266,7 @@ impl TableEngine {
                 let _ = wtx.staged_extents.local.disarm_after_kv_commit();
             }
         })?;
-        drop((writer, reader));
+        drop((writer, reader, frontier));
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime
             .record_local_cold_index_bytes(cold_changes);

@@ -564,3 +564,321 @@ fn promoted_cut_survives_typed_bucket_diff_and_merge() -> Result<()> {
     }
     pair.shutdown()
 }
+
+// Run the publisher synchronously on the paused writer's thread. The hook fires
+// after logical staging and before taking the shared frontier guard.
+fn publish_during_write(
+    store: &pool::branch::BranchStore,
+    id: &'static str,
+    reserve_first: bool,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<contracts::branch_stack::StackShardCut> {
+    use std::sync::{Arc, OnceLock};
+    if reserve_first {
+        store.reserve_stack_cut(id, 1, &[], true)?;
+    }
+    let publisher = store.clone();
+    let published = Arc::new(OnceLock::new());
+    let result = published.clone();
+    pool::branch::before_next_history_write(move || {
+        if reserve_first {
+            // Advance beyond the generation a writer could have staged on
+            // entry. Scratch is local, so the peer must use the proven floor.
+            let previous = publisher
+                .resolve_as_of(contracts::branch::AsOfPoint::Latest)
+                .unwrap();
+            for _ in 0..4 {
+                publisher.put_main(b"scratch", b"local").unwrap();
+            }
+            assert!(
+                publisher
+                    .resolve_as_of(contracts::branch::AsOfPoint::Latest)
+                    .unwrap()
+                    > previous + 1
+            );
+        } else {
+            publisher.reserve_stack_cut(id, 1, &[], true).unwrap();
+        }
+        let sample = publisher.sample_stack_cut(id, 1).unwrap().unwrap();
+        let cut = publisher.commit_stack_cut(&sample, 42).unwrap();
+        publisher.verify_stack_cut_publication(id, &cut, 1).unwrap();
+        result.set(cut).unwrap();
+    });
+    write()?;
+    Ok(published
+        .get()
+        .expect("publisher ran before allocation")
+        .clone())
+}
+
+struct CutWrite {
+    id: &'static str,
+    key: Vec<u8>,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    cut: contracts::branch_stack::StackShardCut,
+}
+
+fn cross_publication(node: &AgentNode, standalone: bool) -> Result<Vec<CutWrite>> {
+    use super::replicated_pair::k4_table_spec;
+    use contracts::{
+        storage::{KvDurabilityPort, NoopKvDurabilityPort},
+        table::{
+            AttributeValue, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey, TablePort,
+        },
+    };
+    use rdb::storage::{
+        branch_io::{LogicalMutation, read_persisted_commit_seq},
+        keys::sequence_key,
+    };
+
+    let mut expected = Vec::new();
+    for (index, id) in ["first-pin", "table-floor", "sql-floor"]
+        .into_iter()
+        .enumerate()
+    {
+        let shard = node.microstore_router().shard_by_id(index as u32).unwrap();
+        let store = shard.branch_store();
+        let durability: std::sync::Arc<dyn KvDurabilityPort> = if standalone {
+            assert!(shard.runtime().quorum().is_none() && !shard.runtime().is_follower());
+            std::sync::Arc::new(NoopKvDurabilityPort)
+        } else {
+            shard.kv_durability()
+        };
+        let (key, old, cut) = if index == 2 {
+            let key = sequence_key(17, 42, 0);
+            let manager = rdb::mvcc::TxManager::new();
+            let put = |n: u64| {
+                manager
+                    .commit_ddl_mutations(
+                        store.store(),
+                        durability.as_ref(),
+                        None,
+                        None,
+                        &[LogicalMutation::Put(key.clone(), n.to_be_bytes().to_vec())],
+                    )
+                    .unwrap();
+                Ok(())
+            };
+            put(1)?;
+            let cut = publish_during_write(&store, id, true, || put(2))?;
+            let seq = read_persisted_commit_seq(store.store())?;
+            assert_eq!(seq, manager.current_commit_seq());
+            assert!(seq > cut.base_generation);
+            (key, 1u64.to_be_bytes().to_vec(), cut)
+        } else {
+            let table_id = TableId(2249);
+            let table = table::engine::TableEngine::with_bridge(
+                store.store().clone(),
+                durability,
+                node.slab_fabric().clone(),
+                store.frame_format_source().clone(),
+            );
+            table.create_table(&k4_table_spec(id.into()).into_schema(table_id))?;
+            let key = table::keys::row_key(
+                table_id,
+                &TableKey {
+                    pk: KeyScalar::String("row".into()),
+                    sk: Some(KeyScalar::Number("1".into())),
+                },
+            )?;
+            let put = |value: &str| {
+                table.put_item(&PutItemReq {
+                    table_id,
+                    item: BTreeMap::from([
+                        ("pk".into(), AttributeValue::S("row".into())),
+                        ("sk".into(), AttributeValue::N("1".into())),
+                        ("value".into(), AttributeValue::S(value.into())),
+                    ]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })?;
+                Ok(())
+            };
+            put("old")?;
+            let old = shard.get(&key)?.unwrap().to_vec();
+            let cut = publish_during_write(&store, id, index == 1, || put("new"))?;
+            (key, old, cut)
+        };
+        let new = shard.get(&key)?.unwrap().to_vec();
+        assert_ne!(new, old);
+        shard.runtime().read_fence()?;
+        expected.push(CutWrite {
+            id,
+            key,
+            old,
+            new,
+            cut,
+        });
+    }
+    Ok(expected)
+}
+
+fn check_cut_writes(node: &AgentNode, expected: Vec<CutWrite>) -> Result<()> {
+    use contracts::branch::AsOfPoint;
+    for CutWrite {
+        id,
+        key,
+        old,
+        new,
+        cut,
+    } in expected
+    {
+        let shard = node.microstore_router().shard_by_id(cut.shard_id).unwrap();
+        let store = shard.branch_store();
+        store.activate_stack_cut(id, &cut, 2, &[], true)?;
+        let point = AsOfPoint::Generation(cut.base_generation);
+        assert_eq!(
+            store
+                .open_view(&BranchId::main(), Some(point))?
+                .get(&key)?
+                .unwrap(),
+            old
+        );
+        assert_eq!(shard.get(&key)?.unwrap().as_slice(), new);
+        let changes = store.changed_since(Some(&key), cut.base_generation, None, 2)?;
+        assert_eq!(changes.keys.len(), 1);
+        assert_eq!(changes.keys[0].key, key);
+        assert!(changes.keys[0].generation > cut.base_generation);
+        store.release_snapshot_anchor(id, 2)?;
+        shard.runtime().read_fence()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn table_and_rdb_writers_crossing_publication_preserve_the_cut() -> Result<()> {
+    use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+    use contracts::branch_cow::BRANCH_PIN_PREFIX;
+    let mut pair = K4ReplicatedAgentPair::start("cut-writers", 95)?;
+    let expected = cross_publication(pair.primary(), false)?;
+    pair.restart(true)?;
+    check_cut_writes(pair.primary(), expected)?;
+    for node in [pair.primary(), pair.follower()] {
+        assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+    }
+    pair.shutdown()
+}
+
+#[test]
+fn standalone_table_and_rdb_writers_crossing_publication_preserve_the_cut() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = k4_agent_cfg(
+        "cut-local",
+        "rack-a",
+        &dir.path().join("data"),
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        false,
+        32,
+    );
+    let node = AgentNode::start(cfg.clone())?;
+    let expected = cross_publication(&node, true)?;
+    node.shutdown()?;
+    let node = AgentNode::start(cfg)?;
+    check_cut_writes(&node, expected)?;
+    super::replicated_pair::assert_zero_residual_storage(
+        &node,
+        &[contracts::branch_cow::BRANCH_PIN_PREFIX],
+    )?;
+    node.shutdown()
+}
+
+#[test]
+fn pinned_block_checkpoint_after_promotion_preserves_the_cut() -> Result<()> {
+    use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+    use contracts::{
+        block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+        branch::AsOfPoint,
+        branch_cow::BRANCH_PIN_PREFIX,
+        routing::{OwnerEpoch, ShardId},
+        storage::BLOCK_KEY_PREFIX,
+    };
+    let mut pair = K4ReplicatedAgentPair::start("cut-block", 96)?;
+    let access = Access {
+        volume: VolumeId([42; 16]),
+        shard: ShardId(1),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [3; 16],
+        },
+    };
+    let id = "block-cut";
+    let cut = {
+        let shard = pair.primary().microstore_router().shard_by_id(1).unwrap();
+        let owner = shard.block_owner(access.shard);
+        owner.create(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
+        owner.grant(access.volume, access.owner_epoch, access.attachment)?;
+        owner.write_and_flush(access, 0, &[1; SECTOR_BYTES])?;
+        let store = shard.branch_store();
+        store.settle_stack_cut()?;
+        shard.runtime().read_fence()?;
+        // Start both nodes with the same materialized sector. Checkpointing
+        // is independent of learning the committed approval order.
+        pair.follower()
+            .microstore_router()
+            .shard_by_id(1)
+            .unwrap()
+            .branch_store()
+            .settle_stack_cut()?;
+        for _ in 0..24 {
+            store.put_main(b"scratch", b"local")?;
+        }
+        store.reserve_stack_cut(id, 1, &[], true)?;
+        let sample = store.sample_stack_cut(id, 1)?.unwrap();
+        store.commit_stack_cut(&sample, 42)?
+    };
+    pair.restart(true)?;
+    let old = access;
+    let access = Access {
+        attachment: Attachment {
+            generation: 2,
+            writer: [4; 16],
+        },
+        ..old
+    };
+    {
+        let shard = pair.primary().microstore_router().shard_by_id(1).unwrap();
+        let store = shard.branch_store();
+        store.activate_stack_cut(id, &cut, 2, &[], true)?;
+        assert!(shard.snapshot()?.generation() < cut.base_generation);
+        // Block provisioning and attachment grants are owner-local barriers.
+        // Only sector data travels in the replicated approval stream.
+        let owner = shard.block_owner(access.shard);
+        owner.create(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
+        owner.grant(access.volume, access.owner_epoch, access.attachment)?;
+        let mut before = [0; SECTOR_BYTES];
+        owner.read(access, 0, &mut before)?;
+        assert_eq!(before, [1; SECTOR_BYTES]);
+        assert!(owner.write(old, 0, &[3; SECTOR_BYTES]).is_err());
+        owner.write_and_flush(access, 0, &[2; SECTOR_BYTES])?;
+        store.settle_stack_cut()?;
+        let changes = store.changed_since(Some(BLOCK_KEY_PREFIX), cut.base_generation, None, 2)?;
+        assert_eq!(changes.keys.len(), 1);
+        assert!(changes.keys[0].generation > cut.base_generation);
+    }
+    pair.restart(false)?;
+    {
+        let shard = pair.primary().microstore_router().shard_by_id(1).unwrap();
+        let owner = shard.block_owner(access.shard);
+        let mut bytes = [0; SECTOR_BYTES];
+        owner.read(access, 0, &mut bytes)?;
+        assert_eq!(bytes, [2; SECTOR_BYTES]);
+        let clone = shard.clone_volume_cow_branch(
+            access.shard,
+            access.volume,
+            BranchId::parse("block-snapshot")?,
+            Some(AsOfPoint::Generation(cut.base_generation)),
+            owner.slab_port().clone(),
+        )?;
+        clone.read(0, &mut bytes)?;
+        assert_eq!(bytes, [1; SECTOR_BYTES]);
+        clone.delete()?;
+        shard.branch_store().release_snapshot_anchor(id, 2)?;
+        shard.runtime().read_fence()?;
+    }
+    for node in [pair.primary(), pair.follower()] {
+        assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+    }
+    pair.shutdown()
+}

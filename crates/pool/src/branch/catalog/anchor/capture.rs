@@ -143,6 +143,7 @@ impl BranchStore {
 
         let now_ms = timestamp_ms.unwrap_or_else(|| self.now_ms());
         let _catalog_guard = lock_catalog();
+        let _frontier = self.pin_cache.exclusive_frontier();
         let snap = self.store.snapshot()?;
         let anchor_key = keys::branch_anchor_key(stack_id);
 

@@ -129,6 +129,7 @@ impl BranchStore {
         let _role = (proof.leadership_term == 0 && self.runtime.is_some())
             .then(crate::WormRetentionFence::enter);
         let _catalog = lock_catalog();
+        let _frontier = self.pin_cache.exclusive_frontier();
         if self
             .sample_stack_cut(&sample.stack_id, proof.sampling_epoch)?
             .as_ref()

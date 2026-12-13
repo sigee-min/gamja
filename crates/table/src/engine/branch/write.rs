@@ -328,9 +328,7 @@ impl TableEngine {
     /// Stage COW pre-images and generation-ordered change index entries into `wtx` for mutated
     /// `main` keys when active branches or timestamps exist.
     pub(crate) fn stage_main_preimages_if_branched(&self, wtx: &mut TableWriteTx) -> Result<()> {
-        let Some(snap) = wtx.snapshot_ref() else {
-            return Ok(());
-        };
+        let snap = wtx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         if !main_history_active(snap)? {
             return Ok(());
         }
@@ -349,13 +347,10 @@ impl TableEngine {
             return Ok(());
         }
         let now_ms = (self.now_ms)();
-        let current = self.store.snapshot()?;
         let write_gen = contracts::branch_cow::next_history_generation(
-            branch::view::effective_latest_gen(&current)?,
-            // The current snapshot already includes the monotonic history watermark.
-            snap.generation(),
+            branch::view::effective_latest_gen(snap)?,
+            0,
         )?;
-        drop(current);
         wtx.put_branch_kv(branch::keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
         for (k, encoded_opt, change) in &keys_to_capture {
             let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;

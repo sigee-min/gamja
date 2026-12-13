@@ -52,6 +52,10 @@ impl Runtime {
     pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
         self.require_healthy()?;
         let _retention = retention_change();
+        // A writer admitted before demotion must finish or fail as a
+        // follower before it could submit under a new primary term.
+        let pins = branch::pin_cache_for_store(self.bound.pool.store.id());
+        let _frontier = pins.exclusive_frontier();
         let mut guard = self
             .quorum
             .write()
@@ -72,6 +76,10 @@ impl Runtime {
         coordinator: Arc<replication::QuorumCoordinator>,
     ) -> Option<Arc<replication::QuorumCoordinator>> {
         let _retention = retention_change();
+        // A writer admitted before demotion must finish or fail as a
+        // follower before it could submit under a new primary term.
+        let pins = branch::pin_cache_for_store(self.bound.pool.store.id());
+        let _frontier = pins.exclusive_frontier();
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
             return None;
