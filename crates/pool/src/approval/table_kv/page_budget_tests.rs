@@ -20,7 +20,17 @@ fn encode(ops: &[TableKvOp<'_>]) -> Bytes {
 }
 
 fn submit(runtime: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
-    let batch = ValidatedTableKvBatch::new(&runtime.pool().raw_store(), body)?;
+    submit_validated(
+        runtime,
+        table,
+        ValidatedTableKvBatch::new(&runtime.pool().raw_store(), body)?,
+    )
+}
+fn submit_validated(
+    runtime: &Runtime,
+    table: u64,
+    batch: ValidatedTableKvBatch,
+) -> Result<Completion> {
     let pending = runtime.admit(
         Footprint::Single([Access {
             resource: Resource::TableKv(table),
@@ -577,4 +587,386 @@ fn routed_cow_reserves_cursor_before_append_and_replays_at_both_limits() -> Resu
         assert!(store.get(RIGHT)?.is_none());
     }
     Ok(())
+}
+
+mod exclusive_deadline {
+    use super::*;
+    use contracts::storage::{
+        KvCommitDeadline, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort,
+    };
+    use model::OperationId;
+
+    struct TestClock(AtomicU64);
+    impl model::time::Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    fn set_time(now: u64) {
+        DeadlineReceipt::set_test_clock(Arc::new(TestClock(AtomicU64::new(now))));
+    }
+
+    #[test]
+    fn blocked_writer_samples_after_admission_alongside_ordinary_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let store = cluster.writers[0].pool().raw_store();
+        let writer = store.begin_write()?;
+        let clock = Arc::new(TestClock(AtomicU64::new(99)));
+        let guarded = store.clone();
+        let delayed = clock.clone();
+        let pending = std::thread::spawn(move || {
+            DeadlineReceipt::set_test_clock(delayed);
+            guarded.commit_kv_ops_before(
+                1,
+                bound(7),
+                &[],
+                &[KvOp::Put(LEFT, b"too late")],
+                Duration::from_secs(10),
+            )
+        });
+        let ordinary = store.clone();
+        let neighbor = std::thread::spawn(move || {
+            ordinary.commit_kv_ops(&[KvOp::Put(RIGHT, b"ordinary")], Duration::from_secs(10))
+        });
+        while store.test_overlay_waiters()? < 2 {
+            assert!(!pending.is_finished() && !neighbor.is_finished());
+            std::thread::yield_now();
+        }
+        clock.0.store(101, Ordering::Release);
+        drop(writer);
+        assert!(!pending.join().unwrap()?);
+        neighbor.join().unwrap()?;
+        assert!(store.get(LEFT)?.is_none());
+        assert_eq!(store.get(RIGHT)?.as_deref(), Some(b"ordinary".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn lost_wal_ack_replays_without_reapplying() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let frame = encode(&[
+            TableKvOp::AssertAbsent(LEFT),
+            TableKvOp::Put(LEFT, b"first"),
+        ]);
+        {
+            let cluster = RoutedCluster::open(dir.path())?;
+            let rt = &cluster.writers[0];
+            set_time(99);
+            rt.pool()
+                .raw_store()
+                .inject_overlay_wal_sync_failure_after_write()?;
+            assert!(matches!(
+                rt.commit_conditional_before(1, &frame, bound(8)),
+                Err(Error::OutcomeUnknown(_))
+            ));
+        }
+        let cluster = RoutedCluster::open(dir.path())?;
+        let rt = &cluster.writers[0];
+        set_time(101);
+        assert_eq!(
+            rt.pool().raw_store().get(LEFT)?.as_deref(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(
+            rt.commit_conditional_before(1, &frame, bound(8))?,
+            KvCommitStatus::Committed
+        );
+        Ok(())
+    }
+
+    fn bound(id: u128) -> KvCommitDeadline {
+        KvCommitDeadline {
+            operation: OperationId(id),
+            before_ms: 100,
+        }
+    }
+
+    #[test]
+    fn local_boundary_untrusted_time_retry_and_restart() -> Result<()> {
+        struct Unsupported;
+        impl KvDurabilityPort for Unsupported {}
+        let dir = tempfile::tempdir()?;
+        let batch = encode(&[
+            TableKvOp::AssertAbsent(LEFT),
+            TableKvOp::Put(LEFT, b"first"),
+        ]);
+        assert!(
+            Unsupported
+                .commit_conditional_before(1, &batch, bound(1))
+                .is_err()
+        );
+        assert_eq!(
+            NoopKvDurabilityPort.commit_conditional_before(1, &batch, bound(1))?,
+            KvCommitStatus::Unbridged
+        );
+        {
+            let cluster = RoutedCluster::open(dir.path())?;
+            let rt = &cluster.writers[0];
+            for (id, now) in [(1, 100), (2, 101), (3, 0)] {
+                set_time(now);
+                assert_eq!(
+                    rt.commit_conditional_before(1, &batch, bound(id))?,
+                    KvCommitStatus::ConditionFailed
+                );
+                assert!(rt.pool().raw_store().get(LEFT)?.is_none());
+            }
+            set_time(99);
+            assert_eq!(
+                rt.commit_conditional_before(1, &batch, bound(1))?,
+                KvCommitStatus::ConditionFailed
+            );
+            assert_eq!(
+                rt.commit_conditional_before(1, &batch, bound(4))?,
+                KvCommitStatus::Committed
+            );
+            rt.commit_kv_ops(1, &encode(&[TableKvOp::Put(LEFT, b"later")]))?;
+        }
+        let cluster = RoutedCluster::open(dir.path())?;
+        let rt = &cluster.writers[0];
+        set_time(500);
+        assert_eq!(
+            rt.commit_conditional_before(1, &batch, bound(4))?,
+            KvCommitStatus::Committed
+        );
+        assert!(matches!(
+            rt.commit_conditional_before(
+                1,
+                &batch,
+                KvCommitDeadline {
+                    before_ms: 501,
+                    ..bound(4)
+                }
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            rt.commit_conditional_before(1, &encode(&[TableKvOp::Put(LEFT, b"other")]), bound(4)),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            rt.pool().raw_store().get(LEFT)?.as_deref(),
+            Some(b"later".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_writer_rejects_at_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let store = cluster.writers[0].pool().raw_store();
+        let limit = store
+            .block_container()
+            .ring_wal(RingLane::OverlayWal)
+            .max_payload_len();
+        let value = vec![42; MAX_VALUE_BYTES];
+        let keys: Vec<_> = (0..=limit / MAX_VALUE_BYTES)
+            .map(|i| format!("oversize-{i}"))
+            .collect();
+        let ops: Vec<_> = keys
+            .iter()
+            .map(|k| KvOp::Put(k.as_bytes(), &value))
+            .collect();
+        set_time(100);
+        assert!(!store.commit_kv_ops_before(1, bound(1), &[], &ops, Duration::from_secs(10))?);
+        assert_eq!(store.overlay_pending_ops(), 0);
+        for k in keys {
+            assert!(store.get(k.as_bytes())?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_attempts_share_one_decision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads = [99, 100].map(|now| {
+            let rt = cluster.writers[0].clone();
+            let gate = barrier.clone();
+            std::thread::spawn(move || {
+                let batch = encode(&[TableKvOp::AssertAbsent(LEFT), TableKvOp::Put(LEFT, b"one")]);
+                set_time(now);
+                gate.wait();
+                rt.commit_conditional_before(1, &batch, bound(5))
+            })
+        });
+        let [first, second] = threads.map(|t| t.join().unwrap().unwrap());
+        assert_eq!(first, second);
+        assert_eq!(
+            cluster.writers[0].pool().raw_store().get(LEFT)?.is_some(),
+            first == KvCommitStatus::Committed
+        );
+        Ok(())
+    }
+
+    fn dispatch(
+        rt: &Arc<Runtime>,
+        id: u128,
+        batch: Bytes,
+        times: &[u64],
+    ) -> Result<KvCommitStatus> {
+        let submitter = rt.clone();
+        let handle =
+            std::thread::spawn(move || submitter.commit_conditional_before(1, &batch, bound(id)));
+        for &time in times {
+            set_time(time);
+            assert_eq!(rt.dispatch_batch(Duration::from_secs(3))?, 1);
+        }
+        handle.join().unwrap()
+    }
+
+    #[test]
+    fn expired_quorum_entry_preserves_ordinary_neighbor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        let rt = &cluster.writers[0];
+        let frame = encode(&[TableKvOp::Put(LEFT, b"expired")]);
+        let queue = |phase| {
+            let mut batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), frame.clone())?;
+            batch.deadline = Some(phase);
+            submit_validated(rt, 1, batch)
+        };
+        set_time(99);
+        let intent = queue(deadline::DeadlinePhase::Intent(bound(31)))?;
+        assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
+        intent.blocking_wait()?;
+        let guarded = queue(deadline::DeadlinePhase::Decide(bound(31)))?;
+        let ordinary = submit(rt, 2, encode(&[TableKvOp::Put(RIGHT, b"ordinary")]))?;
+        set_time(100);
+        assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 2);
+        guarded.blocking_wait()?;
+        ordinary.blocking_wait()?;
+        set_time(1);
+        assert_eq!(
+            rt.commit_conditional_before(1, &frame, bound(31))?,
+            KvCommitStatus::ConditionFailed
+        );
+        for peer in followers {
+            peer.replicated_log()
+                .commit_through(coord.committed_order())?;
+        }
+        for replica in &cluster.writers {
+            let store = replica.pool().raw_store();
+            assert!(store.get(LEFT)?.is_none());
+            assert_eq!(store.get(RIGHT)?.as_deref(), Some(b"ordinary".as_slice()));
+        }
+        cluster.routers[0]
+            .demote_all_to_follower()
+            .unwrap()
+            .shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn restart_with_only_intent_requires_new_decision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let frame = encode(&[TableKvOp::Put(LEFT, b"guarded")]);
+        {
+            let cluster = RoutedCluster::open(dir.path())?;
+            let (_coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+            let primary = &cluster.writers[0];
+            let mut batch = ValidatedTableKvBatch::new(&primary.pool().raw_store(), frame.clone())?;
+            batch.deadline = Some(deadline::DeadlinePhase::Intent(bound(12)));
+            let rt = primary.clone();
+            let handle = std::thread::spawn(move || rt.submit_table_batch(1, batch));
+            set_time(99);
+            assert_eq!(primary.dispatch_batch(Duration::from_secs(3))?, 1);
+            assert_eq!(handle.join().unwrap()?, None);
+            assert!(primary.pool().raw_store().get(LEFT)?.is_none());
+            for peer in followers {
+                peer.replicated_log()
+                    .commit_through(_coord.committed_order())?;
+            }
+            cluster.routers[0]
+                .demote_all_to_follower()
+                .unwrap()
+                .shutdown();
+        }
+        let cluster = RoutedCluster::open(dir.path())?;
+        for router in &cluster.routers {
+            router.project_secondary_tails()?;
+        }
+        let (_coord, _followers) = cluster.attach(dir.path(), 0, AuthorityTerm(2))?;
+        let rt = &cluster.writers[0];
+        assert_eq!(
+            dispatch(rt, 12, frame, &[101, 101])?,
+            KvCommitStatus::ConditionFailed
+        );
+        assert!(rt.pool().raw_store().get(LEFT)?.is_none());
+        cluster.routers[0]
+            .demote_all_to_follower()
+            .unwrap()
+            .shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_quorum_projection_promotion_and_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let batch = encode(&[
+            TableKvOp::AssertAbsent(LEFT),
+            TableKvOp::Put(LEFT, b"original"),
+        ]);
+        {
+            let cluster = RoutedCluster::open(dir.path())?;
+            let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+            let primary = &cluster.writers[0];
+            for (id, time) in [(1, 100), (2, 101)] {
+                assert_eq!(
+                    dispatch(primary, id, batch.clone(), &[99, time])?,
+                    KvCommitStatus::ConditionFailed
+                );
+                assert!(primary.pool().raw_store().get(LEFT)?.is_none());
+            }
+            assert_eq!(
+                dispatch(primary, 3, batch.clone(), &[99, 99])?,
+                KvCommitStatus::Committed
+            );
+            set_time(999);
+            let order = coord.committed_order();
+            for follower in &followers {
+                follower.replicated_log().commit_through(order)?;
+            }
+            for writer in &cluster.writers {
+                assert_eq!(
+                    writer.pool().raw_store().get(LEFT)?.as_deref(),
+                    Some(b"original".as_slice())
+                );
+            }
+            cluster.routers[0]
+                .demote_all_to_follower()
+                .unwrap()
+                .shutdown();
+            followers[0].promote_to_term(AuthorityTerm(2), order)?;
+            drop((coord, followers));
+            let (_coord, _followers) = cluster.attach(dir.path(), 1, AuthorityTerm(2))?;
+            let new_primary = &cluster.writers[1];
+            let job = submit(new_primary, 1, encode(&[TableKvOp::Put(LEFT, b"later")]))?;
+            new_primary.dispatch_batch(Duration::ZERO)?;
+            job.blocking_wait()?;
+            assert_eq!(
+                dispatch(new_primary, 3, batch.clone(), &[])?,
+                KvCommitStatus::Committed
+            );
+            cluster.routers[1]
+                .demote_all_to_follower()
+                .unwrap()
+                .shutdown();
+        }
+        let cluster = RoutedCluster::open(dir.path())?;
+        cluster.routers[1].project_secondary_tails()?;
+        let rt = &cluster.writers[1];
+        assert_eq!(
+            rt.commit_conditional_before(1, &batch, bound(3))?,
+            KvCommitStatus::Committed
+        );
+        assert_eq!(
+            rt.pool().raw_store().get(LEFT)?.as_deref(),
+            Some(b"later".as_slice())
+        );
+        Ok(())
+    }
 }

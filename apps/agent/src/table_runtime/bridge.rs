@@ -86,14 +86,18 @@ impl KvDurabilityPort for PoolDurabilityBridge {
         scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<contracts::storage::KvCommitStatus> {
-        let applied = self
-            .runtime
-            .commit_table_kv_batch_conditional(scope_id, Bytes::copy_from_slice(encoded_ops))?;
-        Ok(if applied {
-            contracts::storage::KvCommitStatus::Committed
-        } else {
-            contracts::storage::KvCommitStatus::ConditionFailed
-        })
+        self.runtime
+            .commit_conditional_kv_ops(scope_id, encoded_ops)
+    }
+
+    fn commit_conditional_before(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+        deadline: contracts::storage::KvCommitDeadline,
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        self.runtime
+            .commit_conditional_before(scope_id, encoded_ops, deadline)
     }
 
     fn after_commit(&self, _scope_id: u64, generation: u64) -> Result<()> {

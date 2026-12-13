@@ -4,6 +4,7 @@ use super::{
     super::{Outcome, QuorumMode, Runtime},
     BatchQuorum, PreparedContext, PreparedMutations, PreparedStage,
 };
+use crate::approval::table_kv;
 use bytes::Bytes;
 use contracts::replication::{AuthorityTerm, ReplicatedEntry};
 use model::{ChunkId, Error, Result, io};
@@ -182,6 +183,9 @@ impl Runtime {
                 fast_wire,
                 project_fn,
             ),
+            BatchQuorum::Standalone if records.iter().any(table_kv::has_deadline) => {
+                Err(Error::Conflict("guarded quorum authority detached".into()))
+            }
             BatchQuorum::Standalone => publication.commit_batch(records, project_fn),
         }
     }
@@ -228,6 +232,7 @@ impl Runtime {
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
         let _order_guard = coord.lock_batch_order();
+        table_kv::decide_batch(&self.bound.pool.store, coord, records)?;
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {

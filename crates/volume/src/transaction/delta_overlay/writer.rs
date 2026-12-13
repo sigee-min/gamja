@@ -22,6 +22,13 @@ use crate::{
     },
 };
 
+impl Snapshot {
+    /// Evaluate predicates against this exact ordered projection.
+    pub fn kv_guards_hold(&self, guards: &[KvGuard<'_>]) -> Result<bool> {
+        evaluate_guards_snapshot(self, guards)
+    }
+}
+
 pub(super) fn evaluate_guards_snapshot(snap: &Snapshot, guards: &[KvGuard<'_>]) -> Result<bool> {
     for &guard in guards {
         let ok = match guard {
@@ -368,6 +375,32 @@ impl Store {
         self.commit_locked_overlay_epoch(state, batch, op_count, added_bytes)
     }
 
+    pub(super) fn prepare_wal_space(
+        &self,
+        state: &mut DeltaOverlayState,
+        op_count: usize,
+        added_bytes: usize,
+        batch_wal_bytes: usize,
+    ) -> std::result::Result<(), KvCommitFailure> {
+        if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
+            // Release incoming staging before preflush so it neither competes
+            // with B+Tree workspace budget nor leaks if the preflush fails.
+            state
+                .resize_staging_lease(0)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            self.flush_overlay_state(state)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            let needed = state
+                .staging_bytes_for_batch(op_count, added_bytes)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+            state
+                .resize_staging_lease(needed)
+                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
+        }
+
+        Ok(())
+    }
+
     pub(super) fn commit_locked_overlay_epoch(
         &self,
         mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
@@ -382,22 +415,7 @@ impl Store {
                 .sum(),
             EpochBatch::Arena { wal_bytes, .. } => *wal_bytes,
         };
-        if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
-            // Release incoming staging before preflush so it neither competes
-            // with B+Tree workspace budget nor leaks if the preflush fails.
-            state
-                .resize_staging_lease(0)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            self.flush_overlay_state(&mut state)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            let needed = state
-                .staging_bytes_for_batch(op_count, added_bytes)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            state
-                .resize_staging_lease(needed)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        }
-
+        self.prepare_wal_space(&mut state, op_count, added_bytes, batch_wal_bytes)?;
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
             EpochBatch::Arena { batch, wal_bytes } => {
