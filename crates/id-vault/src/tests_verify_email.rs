@@ -49,6 +49,7 @@ struct BarrierTablePort {
     target_table: TableId,
     get_barrier: Mutex<Option<GetBarrier>>,
     before_write: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    transaction_failure: Mutex<Option<Error>>,
     put_conflicts: AtomicUsize,
 }
 
@@ -59,6 +60,7 @@ impl BarrierTablePort {
             target_table,
             get_barrier: Mutex::new(None),
             before_write: Mutex::new(None),
+            transaction_failure: Mutex::new(None),
             put_conflicts: AtomicUsize::new(0),
         }
     }
@@ -161,6 +163,9 @@ impl TablePort for BarrierTablePort {
             .any(|action| action.table_id() == self.target_table)
         {
             self.pause_before_write();
+            if let Some(err) = self.transaction_failure.lock().take() {
+                return Err(err);
+            }
         }
         self.inner.transact_write(req)
     }
@@ -859,3 +864,5 @@ async fn directory_email_proof_is_bound_across_scim_and_idp_restarts() -> Result
     }
     Ok(())
 }
+
+mod directory_transactions;

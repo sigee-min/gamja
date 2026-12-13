@@ -162,7 +162,7 @@ impl OidcIdp {
             return Err(Error::InvalidArgument("missing role".into()));
         }
         let claims = self.verify_access_token(subject_token)?;
-        let user = self
+        let mut user = self
             .dir
             .get_user(&claims.tenant, &claims.sub)?
             .ok_or(Error::Unauthorized)?;
@@ -173,8 +173,8 @@ impl OidcIdp {
 
         let (groups, tags) =
             self.dir
-                .user_groups_and_tags(&claims.tenant, &user.user_id, user.principal_tags)?;
-        let source = self.scope_client(&claims.tenant, &claims.aud)?;
+                .user_groups_and_tags(&claims.tenant, &claims.sub, &mut user)?;
+        let (source, check) = self.dir.enabled_client(&claims.tenant, &claims.aud)?;
         let scope = source.granted_scope(
             scope,
             OAuthClientRecord::INTERACTIVE_DEFAULT,
@@ -201,6 +201,7 @@ impl OidcIdp {
             transitive_tag_keys: &user.transitive_tag_keys,
         })?;
         let access_token = jwks::sign_jwt(&self.store, &self.keys, &vault_claims)?;
+        self.commit_grant(vec![check])?;
         self.audit.record(AuditInput {
             tenant: &claims.tenant,
             actor: &user.user_id,
@@ -296,7 +297,7 @@ impl OidcIdp {
         scope: &str,
     ) -> Result<TokenResponse> {
         // Verification may outlive a policy update or credential rotation.
-        let client = self.scope_client(tenant, client_id)?;
+        let (client, check) = self.dir.enabled_client(tenant, client_id)?;
         if !client.confidential || client.client_secret_hash.as_deref() != Some(verified_hash) {
             return Err(Error::Unauthorized);
         }
@@ -324,6 +325,7 @@ impl OidcIdp {
             transitive_tag_keys: &client.transitive_tag_keys,
         })?;
         let jwt = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
+        self.commit_grant(vec![check])?;
         self.audit.record(AuditInput {
             tenant,
             actor: client_id,

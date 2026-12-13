@@ -41,15 +41,15 @@ pub fn simulate_token(
     iam: &IamBridge,
     req: &SimulateTokenReq,
 ) -> Result<SimulateTokenResp> {
-    let user = idp
+    let mut user = idp
         .dir
         .get_user(&req.tenant, &req.user_id)?
         .ok_or(Error::NotFound)?;
     let tenant = idp.dir.get_or_default_tenant(&req.tenant)?;
     let email_allowed = is_email_allowed(&user.email, &tenant.email_policy.allowed_email_domains)?;
-    let (groups, tags) =
-        idp.dir
-            .user_groups_and_tags(&req.tenant, &req.user_id, user.principal_tags)?;
+    let (groups, tags) = idp
+        .dir
+        .user_groups_and_tags(&req.tenant, &req.user_id, &mut user)?;
     let scope = if req.scopes.is_empty() {
         "openid profile email".to_owned()
     } else {

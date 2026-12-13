@@ -86,6 +86,8 @@ pub struct PasskeyCredential {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) membership_id: Option<[u8; 16]>,
     pub tenant: String,
     pub user_id: String,
     #[serde(default)]
@@ -129,6 +131,8 @@ pub struct UserRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) membership_id: Option<[u8; 16]>,
     pub tenant: String,
     pub group_name: String,
     #[serde(default)]

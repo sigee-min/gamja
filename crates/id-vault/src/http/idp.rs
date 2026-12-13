@@ -1,6 +1,8 @@
 //! OIDC 1.0 / OAuth 2.1, Directory, Mail Settings, Email Verification, and Simulator HTTP routes.
 
 mod created_user;
+mod oauth_client;
+
 use super::{
     IdpAuthzReq, bearer_or_vault_token, idp_oauth, json_error_response, json_resp,
     parse_form_urlencoded, parse_json, req_str, require_admin_or_sigv4,
@@ -11,7 +13,7 @@ use crate::{
     idp::{
         directory::CreateUserReq,
         mail::{PutEmailSettingsReq, load_email_settings, redact_settings, save_email_settings},
-        types::{EmailDomainPolicy, OAuthClientRecord, SimulateTokenReq},
+        types::{EmailDomainPolicy, SimulateTokenReq},
         vault_token::RECENT_SESSION_MAX_AGE_SECS,
         verify_email::{SendVerificationReq, VerifyEmailReq},
     },
@@ -22,6 +24,7 @@ use contracts::iam_actions::iam as iam_act;
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::Full;
 use model::{Error, Result};
+use oauth_client::{handle_upsert_client, split_client};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -143,7 +146,10 @@ pub async fn handle_idp_route(
                     .dir
                     .create_group(&req.tenant, &req.group_name, req.principal_tags)
                 {
-                    Ok(g) => json_resp(StatusCode::OK, &g),
+                    Ok(mut g) => {
+                        g.membership_id = None;
+                        json_resp(StatusCode::OK, &g)
+                    }
                     Err(e) => json_error_response(&e),
                 }
             }
@@ -182,7 +188,10 @@ pub async fn handle_idp_route(
         }),
         (Method::POST, "/v1/idp/clients") => Some(match parse_json(body) {
             Ok(v) => {
-                let (client_val, secret) = split_client(v);
+                let (client_val, secret) = match split_client(v) {
+                    Ok(parts) => parts,
+                    Err(e) => return Some(json_error_response(&e)),
+                };
                 let tenant = client_val.get("tenant").and_then(Value::as_str);
                 if let Err(e) = require_operator_or_tenant_iam(
                     svc,
@@ -495,90 +504,6 @@ fn present_ttl<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<u64>, D::Error> {
     <u64 as serde::Deserialize>::deserialize(d).map(Some)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateOAuthClientInput {
-    tenant: String,
-    client_id: String,
-    #[serde(default)]
-    confidential: bool,
-    #[serde(default)]
-    redirect_uris: Vec<String>,
-    #[serde(default)]
-    allowed_scopes: Vec<String>,
-    #[serde(default)]
-    principal_tags: BTreeMap<String, String>,
-    #[serde(default)]
-    transitive_tag_keys: Vec<String>,
-    #[serde(default)]
-    revocation_webhook_url: Option<String>,
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default)]
-    created_at_ms: u64,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn split_client(mut body: Value) -> (Value, Option<String>) {
-    let Some(fields) = body.as_object_mut() else {
-        return (body, None);
-    };
-    // Only the outer secret is used, even when the client is wrapped.
-    let secret = match fields.remove("client_secret") {
-        Some(Value::String(raw)) => Some(raw),
-        _ => None,
-    };
-    let mut client = fields.remove("client").unwrap_or(body);
-    if let Some(fields) = client.as_object_mut() {
-        fields.remove("client_secret");
-    }
-    (client, secret)
-}
-
-fn decode_client(client: Value) -> Result<CreateOAuthClientInput> {
-    serde_json::from_value(client)
-        .map_err(|_| Error::InvalidArgument("invalid OAuthClientRecord".into()))
-}
-
-async fn handle_upsert_client(
-    svc: &IdVaultService,
-    client_val: Value,
-    secret: Option<String>,
-    remote: FrontDoorTransport,
-) -> Result<Value> {
-    let input = decode_client(client_val)?;
-    let client = OAuthClientRecord {
-        tenant: input.tenant,
-        client_id: input.client_id,
-        client_secret_hash: None,
-        confidential: input.confidential,
-        redirect_uris: input.redirect_uris,
-        allowed_scopes: input.allowed_scopes,
-        principal_tags: input.principal_tags,
-        transitive_tag_keys: input.transitive_tag_keys,
-        revocation_webhook_url: input.revocation_webhook_url,
-        enabled: input.enabled,
-        created_at_ms: input.created_at_ms,
-    };
-    let secret_hash = match secret {
-        Some(raw) => {
-            let key = format!("client-secret:{}:{}", client.tenant, client.client_id);
-            Some(
-                svc.password_guard
-                    .hash_password(&key, remote.source_ip, raw)
-                    .await?,
-            )
-        }
-        None => None,
-    };
-    let mut out = svc.dir.upsert_client_with_hash(client, secret_hash)?;
-    out.client_secret_hash = None;
-    serde_json::to_value(out).map_err(Error::backend)
 }
 
 fn require_recent_session(

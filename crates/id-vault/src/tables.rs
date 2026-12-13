@@ -580,7 +580,7 @@ pub fn decode_payload<T: DeserializeOwned>(item: &Item) -> Result<T> {
 }
 
 /// CAS conditions need the exact stored JSON, including whitespace and escapes.
-fn decode_payload_with_raw<T: DeserializeOwned>(mut item: Item) -> Result<(T, String)> {
+pub(crate) fn decode_payload_with_raw<T: DeserializeOwned>(mut item: Item) -> Result<(T, String)> {
     let Some(AttributeValue::S(raw)) = item.remove("payload") else {
         return Err(Error::corruption("missing JSON payload attribute"));
     };

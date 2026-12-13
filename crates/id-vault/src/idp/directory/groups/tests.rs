@@ -11,6 +11,7 @@ async fn group_create_preserves_populated_group_and_membership() -> Result<()> {
     let table = dir.store.ids.idp_directory;
     let pk = format!("{PK_GROUP_PREFIX}acme#ops");
     let original = GroupRecord {
+        membership_id: Some(new_membership_id()?),
         tenant: "acme".into(),
         group_name: "ops".into(),
         principal_tags: BTreeMap::from([("team".into(), "ops".into())]),
@@ -21,6 +22,12 @@ async fn group_create_preserves_populated_group_and_membership() -> Result<()> {
     };
     dir.store
         .put_json_if_absent(table, &pk, SK_META, &original, |_| {})?;
+    dir.create_user(
+        &serde_json::from_value(
+            serde_json::json!({"tenant":"acme","user_id":"alice","email":"a@example.com"}),
+        )
+        .unwrap(),
+    )?;
     let membership = dir.add_group_membership("acme", "alice", "ops", None)?;
     let replacement = BTreeMap::from([("team".into(), "admin".into())]);
     let err = dir

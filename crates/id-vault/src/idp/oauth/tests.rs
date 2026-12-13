@@ -204,7 +204,9 @@ async fn code_device_and_machine_scopes_follow_registration() -> Result<()> {
             let pending = authorize(idp, Some("email"))?;
             let code = device(Some("email"))?;
             approve(idp, &code)?;
-            idp.dir.upsert_client(registration("client", &[]), None)?;
+            let mut narrowed = registration("client", &[]);
+            narrowed.confidential = true;
+            idp.dir.upsert_client(narrowed, None)?;
             assert_scope(idp, &redeem(idp, &pending)?, "")?;
             assert_scope(
                 idp,

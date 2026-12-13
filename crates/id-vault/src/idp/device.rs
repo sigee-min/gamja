@@ -5,7 +5,7 @@ use crate::{
     tables::{VaultStore, set_ttl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::{AttributeValue, ConditionExpr};
+use contracts::table::{AttributeValue, ConditionExpr, TransactWriteAction};
 use model::{Error, Result, crypto::ct_eq, time::now_secs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -222,9 +222,11 @@ pub(super) struct DeviceGrant {
     pub user_id: String,
     pub scope: String,
     pub auth_time: u64,
+    pub consume: TransactWriteAction,
+    pub expires_at_sec: u64,
 }
 
-pub(super) fn consume_device_code(
+pub(super) fn device_grant(
     store: &VaultStore,
     device_code: &str,
     client_id: &str,
@@ -246,19 +248,13 @@ pub(super) fn consume_device_code(
         .authorized_user_id
         .ok_or_else(|| Error::Conflict("authorization_pending".into()))?;
     let auth_time = decision.auth_time.ok_or(Error::Unauthorized)?;
-    store
-        .delete_item_if_returning_old::<StoredDeviceCode>(
-            store.ids.idp_tokens,
-            &pk,
-            SK_META,
-            unchanged(raw),
-        )
-        .map_err(reject_race)?
-        .ok_or(Error::Unauthorized)?;
-    if rec.expires_at_sec <= now_secs() {
-        return Err(Error::Unauthorized);
-    }
     Ok(DeviceGrant {
+        consume: TransactWriteAction::Delete {
+            table_id: store.ids.idp_tokens,
+            key: super::directory::meta_key(pk),
+            condition: Some(unchanged(raw)),
+        },
+        expires_at_sec: rec.expires_at_sec,
         tenant: rec.tenant,
         user_id,
         scope: rec.scope,

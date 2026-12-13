@@ -3,12 +3,13 @@
 use crate::{
     audit::{AuditInput, AuditLog},
     idp::{
-        directory::DirectoryService,
+        directory::{DirectoryService, PK_USER_PREFIX, check_row, meta_key},
         domain::{canonicalize_email, is_email_allowed},
         mail::{MailMessage, MailSender, load_email_settings, send_with_settings},
     },
     tables::{VaultStore, encode_json_item, set_ttl},
 };
+use contracts::table::{AttributeValue, TransactWriteAction, TransactWriteReq};
 use model::{
     Error, Result,
     cache::{DEFAULT_SHARDS, TtlCache},
@@ -158,10 +159,7 @@ impl EmailVerifier {
         req: &SendVerificationReq,
         source_ip: std::net::IpAddr,
     ) -> Result<SendVerificationResp> {
-        let user = self
-            .dir
-            .get_user(&req.tenant, &req.user_id)?
-            .ok_or(Error::NotFound)?;
+        let (user, user_raw) = self.dir.user_snapshot(&req.tenant, &req.user_id)?;
         let raw_email = req.email.as_deref().unwrap_or(&user.email);
         let (target_email, _) = canonicalize_email(raw_email)?;
 
@@ -200,23 +198,27 @@ impl EmailVerifier {
             consumed: false,
         };
         let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
-        self.dir
-            .update_email(&req.tenant, &req.user_id, |mut email| {
-                if *email.address != user.email || *email.challenge != user.email_challenge {
-                    return Err(Error::Conflict(
-                        "email changed during verification request".into(),
-                    ));
-                }
-                email.issue(&target_email, salt);
-                encode_json_item(&pk, SK_META, &rec, |item| {
-                    set_ttl(item, Some(exp));
-                    item.insert(
-                        "consumed".to_owned(),
-                        contracts::table::AttributeValue::Bool(false),
-                    );
-                })
-                .map(Some)
-            })?;
+        // Reserve a generation without replacing the last delivered proof. A
+        // newer reservation supersedes this one even while SMTP is in flight.
+        let pending = format!("EMAIL_PENDING#{}#{}", req.tenant, req.user_id);
+        let table = self.store.ids.idp_tokens;
+        let candidate = encode_json_item(&pending, SK_META, &rec, |item| set_ttl(item, Some(exp)))?;
+        let Some(AttributeValue::S(payload)) = candidate.get("payload") else {
+            return Err(Error::corruption("missing verification payload"));
+        };
+        let generation = auth::scim::user_row_condition(Some(payload));
+        let user_pk = format!("{PK_USER_PREFIX}{}#{}", req.tenant, req.user_id);
+        self.store.table.transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                check_row(self.store.ids.idp_directory, user_pk, &user_raw),
+                TransactWriteAction::Put {
+                    table_id: table,
+                    item: candidate,
+                    condition: None,
+                },
+            ],
+        })?;
 
         let settings = load_email_settings(&self.store, &req.tenant)?;
         let from = settings
@@ -248,6 +250,24 @@ impl EmailVerifier {
                 "email delivery settings not configured".into(),
             ));
         }
+
+        self.dir
+            .update_email(&req.tenant, &req.user_id, |mut email, current| {
+                if exp <= now_secs() || current != user_raw {
+                    return Err(Error::Conflict(
+                        "email changed during verification request".into(),
+                    ));
+                }
+                email.issue(&target_email, salt);
+                Ok(vec![
+                    TransactWriteAction::Delete {
+                        table_id: table,
+                        key: meta_key(pending.clone()),
+                        condition: Some(generation.clone()),
+                    },
+                    rec.write(table, &pk, None)?,
+                ])
+            })?;
 
         self.audit.record(AuditInput {
             tenant: &req.tenant,
@@ -302,34 +322,23 @@ impl EmailVerifier {
         }
 
         rec.consumed = true;
-        let exp = Some(rec.expires_at_sec);
-        let cond = exact_unconsumed_condition(&raw_prev);
-        self.store
-            .put_json_if(
-                self.store.ids.idp_tokens,
-                &pk,
-                SK_META,
-                &rec,
-                cond,
-                |item| {
-                    set_ttl(item, exp);
-                    item.insert(
-                        "consumed".to_owned(),
-                        contracts::table::AttributeValue::Bool(true),
-                    );
-                },
-            )
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })?;
-
         let verified_at = now_ms();
         let updated = self
             .dir
-            .update_email(&req.tenant, &req.user_id, |mut email| {
+            .update_email(&req.tenant, &req.user_id, |mut email, _| {
+                if rec.expires_at_sec <= now_secs() {
+                    return Err(Error::Unauthorized);
+                }
                 email.confirm(&rec.target_email, rec.salt, verified_at)?;
-                Ok(None)
+                Ok(vec![rec.write(
+                    self.store.ids.idp_tokens,
+                    &pk,
+                    Some(exact_unconsumed_condition(&raw_prev)),
+                )?])
+            })
+            .map_err(|e| match e {
+                Error::Conflict(_) => Error::Unauthorized,
+                other => other,
             })?;
 
         self.audit.record(AuditInput {
@@ -412,6 +421,25 @@ impl EmailVerifier {
                 Err(_) => return,
             }
         }
+    }
+}
+
+impl StoredEmailVerification {
+    fn write(
+        &self,
+        table_id: contracts::table::TableId,
+        pk: &str,
+        condition: Option<contracts::table::ConditionExpr>,
+    ) -> Result<TransactWriteAction> {
+        let item = encode_json_item(pk, SK_META, self, |item| {
+            set_ttl(item, Some(self.expires_at_sec));
+            item.insert("consumed".into(), AttributeValue::Bool(self.consumed));
+        })?;
+        Ok(TransactWriteAction::Put {
+            table_id,
+            item,
+            condition,
+        })
     }
 }
 

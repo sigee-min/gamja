@@ -1,5 +1,6 @@
 //! Directory CRUD over `_gamja.idp.directory` (Tenants, Users, Groups, JIT memberships, M2M Clients).
 
+mod clients;
 mod groups;
 
 use crate::{
@@ -34,7 +35,7 @@ use std::{
 };
 
 const PK_TENANT_PREFIX: &str = "TENANT#";
-const PK_USER_PREFIX: &str = "USER#";
+pub(super) const PK_USER_PREFIX: &str = "USER#";
 const PK_CLIENT_PREFIX: &str = "CLIENT#";
 const SK_META: &str = "META";
 use crate::tables::SYSTEM_TENANT;
@@ -154,6 +155,7 @@ impl DirectoryService {
         }
         let now = now_ms();
         let user = UserRecord {
+            membership_id: Some(groups::new_membership_id()?),
             tenant: req.tenant.clone(),
             user_id: req.user_id.clone(),
             email,
@@ -184,7 +186,7 @@ impl DirectoryService {
         &self,
         user: &UserRecord,
         prev: Option<(&UserRecord, &str)>,
-        verification_token: Option<Item>,
+        verification: Vec<TransactWriteAction>,
     ) -> Result<()> {
         let condition = auth::scim::user_row_condition(prev.map(|(_, raw)| raw));
         validate_principal_tags(&user.principal_tags)?;
@@ -229,15 +231,9 @@ impl DirectoryService {
             &old_pks,
             &mut actions,
         );
-        // A competing send that loses the USER CAS must also lose its token write.
-        if let Some(item) = verification_token {
-            let token_put = TransactWriteAction::Put {
-                table_id: self.store.ids.idp_tokens,
-                item,
-                condition: None,
-            };
-            token_put.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-            actions.push(token_put);
+        for action in verification {
+            action.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+            actions.push(action);
         }
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,
@@ -255,7 +251,19 @@ impl DirectoryService {
                 "reserved local IdP client subject namespace".into(),
             ));
         }
-        self.put_user_transact(user, None, None)
+        self.put_user_transact(user, None, vec![])
+    }
+
+    pub(super) fn user_snapshot(
+        &self,
+        tenant: &str,
+        user_id: &str,
+    ) -> Result<(UserRecord, String)> {
+        let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
+        self.store
+            .get_json_with_raw::<UserRecord>(self.store.ids.idp_directory, &pk, SK_META)?
+            .filter(|(u, _)| u.tenant == tenant && u.user_id == user_id)
+            .ok_or(Error::NotFound)
     }
 
     pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
@@ -377,9 +385,10 @@ impl DirectoryService {
     where
         F: FnMut(&mut UserRecord) -> Result<()>,
     {
-        self.mutate_user(tenant, user_id, |user, prev| {
+        self.mutate_user(tenant, user_id, |user, prev, _| {
             f(user)?;
-            if user.email_verified != prev.email_verified
+            if user.membership_id != prev.membership_id
+                || user.email_verified != prev.email_verified
                 || user.email_verified_at_ms != prev.email_verified_at_ms
                 || user.pending_email != prev.pending_email
                 || user.email_challenge != prev.email_challenge
@@ -390,7 +399,7 @@ impl DirectoryService {
                 let next = std::mem::replace(&mut user.email, prev.email.clone());
                 user.directory_email().replace(&next)?;
             }
-            Ok(None)
+            Ok(vec![])
         })
     }
 
@@ -401,23 +410,24 @@ impl DirectoryService {
         mut f: F,
     ) -> Result<UserRecord>
     where
-        F: FnMut(contracts::directory::DirectoryEmail<'_>) -> Result<Option<Item>>,
+        F: FnMut(
+            contracts::directory::DirectoryEmail<'_>,
+            &str,
+        ) -> Result<Vec<TransactWriteAction>>,
     {
-        self.mutate_user(tenant, user_id, |user, _| f(user.directory_email()))
+        self.mutate_user(tenant, user_id, |user, _, raw| {
+            f(user.directory_email(), raw)
+        })
     }
 
     fn mutate_user<F>(&self, tenant: &str, user_id: &str, mut f: F) -> Result<UserRecord>
     where
-        F: FnMut(&mut UserRecord, &UserRecord) -> Result<Option<Item>>,
+        F: FnMut(&mut UserRecord, &UserRecord, &str) -> Result<Vec<TransactWriteAction>>,
     {
-        let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
         for _ in 0..8 {
-            let (mut user, raw_prev): (UserRecord, String) = self
-                .store
-                .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
-                .ok_or(Error::NotFound)?;
+            let (mut user, raw_prev) = self.user_snapshot(tenant, user_id)?;
             let prev_snapshot = user.clone();
-            let verification_token = f(&mut user, &prev_snapshot)?;
+            let verification = f(&mut user, &prev_snapshot, &raw_prev)?;
             if user.tenant != prev_snapshot.tenant || user.user_id != prev_snapshot.user_id {
                 return Err(Error::InvalidArgument("user identity is immutable".into()));
             }
@@ -432,11 +442,7 @@ impl DirectoryService {
                     .checked_add(1)
                     .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
             );
-            match self.put_user_transact(
-                &user,
-                Some((&prev_snapshot, &raw_prev)),
-                verification_token,
-            ) {
+            match self.put_user_transact(&user, Some((&prev_snapshot, &raw_prev)), verification) {
                 Ok(()) => return Ok(user),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
@@ -493,43 +499,21 @@ impl DirectoryService {
         }
         Ok(updated)
     }
+}
 
-    pub fn upsert_client(
-        &self,
-        client: OAuthClientRecord,
-        raw_secret: Option<&str>,
-    ) -> Result<OAuthClientRecord> {
-        let hash = raw_secret.map(hash_password).transpose()?;
-        self.upsert_client_with_hash(client, hash)
+pub(super) fn meta_key(pk: String) -> contracts::table::TableKey {
+    use contracts::table::{KeyScalar, TableKey};
+    TableKey {
+        pk: KeyScalar::String(pk),
+        sk: Some(KeyScalar::String(SK_META.into())),
     }
+}
 
-    pub fn upsert_client_with_hash(
-        &self,
-        mut client: OAuthClientRecord,
-        client_secret_hash: Option<String>,
-    ) -> Result<OAuthClientRecord> {
-        validate_principal_tags(&client.principal_tags)?;
-        if let Some(hash) = client_secret_hash {
-            client.client_secret_hash = Some(hash);
-        }
-        let pk = format!("{PK_CLIENT_PREFIX}{}#{}", client.tenant, client.client_id);
-        let gsi_cid = format!("{}#{}", client.tenant, client.client_id);
-        self.store.put_json(
-            self.store.ids.idp_directory,
-            &pk,
-            SK_META,
-            &client,
-            |item| {
-                item.insert("gsi_client_id_pk".to_owned(), AttributeValue::S(gsi_cid));
-            },
-        )?;
-        Ok(client)
-    }
-
-    pub fn get_client(&self, tenant: &str, client_id: &str) -> Result<Option<OAuthClientRecord>> {
-        let pk = format!("{PK_CLIENT_PREFIX}{tenant}#{client_id}");
-        self.store
-            .get_json(self.store.ids.idp_directory, &pk, SK_META)
+pub(super) fn check_row(table_id: TableId, pk: String, raw: &str) -> TransactWriteAction {
+    TransactWriteAction::ConditionCheck {
+        table_id,
+        key: meta_key(pk),
+        condition: auth::scim::user_row_condition(Some(raw)),
     }
 }
 
