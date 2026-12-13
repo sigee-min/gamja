@@ -1,6 +1,7 @@
 //! Tier 1 `QuorumReplica` implementation for deterministic follower apply,
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
+use super::leader_match::LeaderMatch;
 use super::{
     ApprovalApplyPort, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
     ReplicatedLog,
@@ -47,30 +48,6 @@ pub struct ReplicaApplier {
     on_step_down: Mutex<Option<StepDownHook>>,
     /// Serializes log mutation and holds the prefix proven to match the current term's leader.
     apply_lock: Mutex<LeaderMatch>,
-}
-
-/// The longest log prefix this replica has proven identical to the leader of `term`.
-///
-/// A leader's commit index is only safe to adopt within this prefix: below it every entry is the
-/// leader's own, so committing there can never make a deposed entry visible.
-#[derive(Clone, Copy, Debug, Default)]
-struct LeaderMatch {
-    term: AuthorityTerm,
-    order: u64,
-}
-
-impl LeaderMatch {
-    fn record(&mut self, term: AuthorityTerm, order: u64) {
-        if self.term != term {
-            *self = Self { term, order };
-        } else {
-            self.order = self.order.max(order);
-        }
-    }
-
-    fn through(self, term: AuthorityTerm, leader_commit: u64) -> Option<u64> {
-        (self.term == term).then(|| leader_commit.min(self.order))
-    }
 }
 
 impl ReplicaApplier {
