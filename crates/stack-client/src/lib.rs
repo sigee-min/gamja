@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Stack state over the internal, mutually authenticated agent connection pool.
+//! Stack state over the mutually authenticated agent RPC or signed public HTTP.
 #[cfg(feature = "conformance")]
 pub mod conformance;
 use async_trait::async_trait;
@@ -13,18 +13,34 @@ use stack::{
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
-use transport::{AgentPool, ext_rpc::stack::REQUEST_LIMIT};
+use transport::{AgentPool, ext_rpc::stack::REQUEST_LIMIT, public_client::PublicClient};
 
 type Result<T> = std::result::Result<T, StateError>;
 
 #[derive(Clone)]
+enum Endpoint {
+    Agent(AgentPool),
+    Public(Arc<PublicClient>),
+}
+
+#[derive(Clone)]
 pub struct StackRegistryClient {
-    pool: AgentPool,
+    endpoint: Endpoint,
     spec: Arc<Vec<u8>>,
     manager: String,
     takeover: bool,
     destroy: bool,
     writes: Arc<Mutex<()>>,
+}
+fn checked_frame(req: &Call<Registry>) -> Result<Vec<u8>> {
+    let body = contracts::stack_rpc::encode(req).map_err(storage)?;
+    if body.len() > REQUEST_LIMIT {
+        return Err(StateError::SpecTooLarge {
+            bytes: body.len(),
+            limit: REQUEST_LIMIT,
+        });
+    }
+    Ok(body)
 }
 fn storage(e: impl std::fmt::Display) -> StateError {
     StateError::Storage(e.to_string())
@@ -47,8 +63,17 @@ fn lease_reply(r: Response<Row>) -> Result<Lease> {
 
 impl StackRegistryClient {
     pub fn new(pool: AgentPool, spec_toml_gz: Vec<u8>) -> Self {
+        Self::from_endpoint(Endpoint::Agent(pool), spec_toml_gz)
+    }
+
+    /// Use the caller's credential provider and SigV4 signer for every request.
+    pub fn public(client: Arc<PublicClient>, spec_toml_gz: Vec<u8>) -> Self {
+        Self::from_endpoint(Endpoint::Public(client), spec_toml_gz)
+    }
+
+    fn from_endpoint(endpoint: Endpoint, spec_toml_gz: Vec<u8>) -> Self {
         Self {
-            pool,
+            endpoint,
             spec: Arc::new(spec_toml_gz),
             manager: "cli".into(),
             takeover: false,
@@ -67,25 +92,40 @@ impl StackRegistryClient {
             target: t.clone(),
             op,
         };
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Operation::Commit { spec_toml_gz, .. } = &req.op {
-                let limit = REQUEST_LIMIT;
-                if spec_toml_gz.len() > limit {
-                    return Err(StateError::SpecTooLarge {
-                        bytes: spec_toml_gz.len(),
-                        limit,
-                    });
-                }
-                let bytes = contracts::stack_rpc::encode(&req).map_err(storage)?.len();
-                if bytes > limit {
-                    return Err(StateError::SpecTooLarge { bytes, limit });
-                }
+        if let Operation::Commit { spec_toml_gz, .. } = &req.op
+            && spec_toml_gz.len() > REQUEST_LIMIT
+        {
+            return Err(StateError::SpecTooLarge {
+                bytes: spec_toml_gz.len(),
+                limit: REQUEST_LIMIT,
+            });
+        }
+        match &self.endpoint {
+            Endpoint::Agent(pool) => {
+                let pool = pool.clone();
+                tokio::task::spawn_blocking(move || {
+                    if matches!(req.op, Operation::Commit { .. }) {
+                        checked_frame(&req)?;
+                    }
+                    transport::ext_rpc::stack::call::<Registry>(&pool, &req).map_err(storage)?
+                })
+                .await
+                .map_err(storage)?
             }
-            transport::ext_rpc::stack::call::<Registry>(&pool, &req).map_err(storage)?
-        })
-        .await
-        .map_err(storage)?
+            Endpoint::Public(client) => {
+                let body = checked_frame(&req)?;
+                let response = client.stack_call(body.into()).await.map_err(storage)?;
+                let reply: contracts::stack_rpc::Reply<Registry> =
+                    contracts::stack_rpc::decode(&response.body)
+                        .map_err(|_| storage(response.status))?;
+                if response.status.as_u16()
+                    != reply.as_ref().err().map_or(200, StateError::http_status)
+                {
+                    return Err(storage("stack status does not match frame"));
+                }
+                reply
+            }
+        }
     }
     pub async fn get(&self, t: &StackTarget) -> Result<(Summary, DeploymentRecord, Vec<u8>)> {
         let mut rows = Rows::default();

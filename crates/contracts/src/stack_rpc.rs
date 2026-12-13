@@ -4,6 +4,8 @@ use model::binary::Magic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 
+/// Dedicated mTLS route for calls authorized by ID Vault.
+pub const PATH_STACK_DELEGATED: &str = "/v1/stack/delegated";
 pub const PATH_STACK: &str = "/v1/stack/registry";
 
 /// Deployment target coordinate `(account, stack, target)` identifying one state record & lease.
@@ -58,6 +60,24 @@ pub enum StackError<A, I> {
     PendingNotEmpty(usize),
     PhysicalOwnershipConflict { addr: A, other: A, id: I },
     Storage(String),
+}
+
+impl<A, I> StackError<A, I> {
+    /// The typed frame retains the exact variant even for shared HTTP statuses.
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            Self::SpecTooLarge { .. } => 413,
+            Self::Storage(_) => 500,
+            Self::ManagedElsewhere { .. }
+            | Self::OwnedByOther { .. }
+            | Self::NotEmpty
+            | Self::StackBusy { .. }
+            | Self::LeaseLost { .. }
+            | Self::GenerationConflict { .. }
+            | Self::PendingNotEmpty(_)
+            | Self::PhysicalOwnershipConflict { .. } => 409,
+        }
+    }
 }
 
 impl<A: fmt::Display, I: fmt::Display> fmt::Display for StackError<A, I> {

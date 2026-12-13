@@ -411,6 +411,24 @@ fn route_data(
         };
     }
 
+    if path_is_or_under(req.path, contracts::public_api::STACK_PATH) {
+        return if req.method == "POST"
+            && contracts::public_api::is_stack_path(req.path)
+            && sigv4_svc == Some(ServiceId::Stack.sigv4_name())
+            && req.authorization.is_some()
+            && req.amz_target.is_none()
+            && req.query.is_none_or(str::is_empty)
+            && host_svc.is_none_or(|s| s == UpstreamService::IdVault)
+        {
+            RouteTarget::Proxy(UpstreamService::IdVault)
+        } else {
+            RouteTarget::Deny {
+                status: 404,
+                reason: "invalid stack routing signals",
+            }
+        };
+    }
+
     // 2. Native IdVault data endpoints paired with their accepted SigV4 scopes
     //    (e.g. signed PKI `/v1/pki/issue/*` with `pki` scope, SSH `/v1/ssh/sign/*` with `ssh` scope).
     if let Some(native) = route_native_id_vault_data(req, sigv4_svc, host_svc, amz_target_svc) {

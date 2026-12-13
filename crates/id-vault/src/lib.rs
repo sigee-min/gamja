@@ -109,6 +109,7 @@ pub struct ServiceReadiness {
 /// Complete `id-vault` service wired uniformly over `VaultStore` (`Arc<dyn TablePort>`).
 #[derive(Clone)]
 pub struct IdVaultService {
+    stack_pool: Option<transport::AgentPool>,
     pub store: VaultStore,
     pub authority: Arc<Authority>,
     pub keys: Arc<KeyHierarchy>,
@@ -214,6 +215,7 @@ impl IdVaultService {
             cfg.body_read_timeout
         };
         Arc::new(Self {
+            stack_pool: None,
             store,
             authority,
             keys,
@@ -234,6 +236,12 @@ impl IdVaultService {
             ready_flag: Arc::new(AtomicBool::new(true)),
             readiness_policy,
         })
+    }
+
+    /// Bind the enrolled ID Vault peer to the registry extension.
+    pub fn with_stack_pool(mut self: Arc<Self>, pool: transport::AgentPool) -> Arc<Self> {
+        Arc::make_mut(&mut self).stack_pool = Some(pool);
+        self
     }
 
     /// Shared readiness authority for the in-process dispatcher and daemon probes.

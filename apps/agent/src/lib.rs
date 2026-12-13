@@ -12,6 +12,8 @@ pub mod lifecycle;
 pub mod runtime;
 pub mod table_runtime;
 
+#[cfg(feature = "stack-test-support")]
+pub use catalog::stack_deploy::TestRegistry;
 pub use config::AgentConfig;
 pub use runtime::AgentNode;
 

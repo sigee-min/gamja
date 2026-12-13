@@ -296,7 +296,8 @@ async fn activate_cluster_vault(
         svc_cfg,
         None,
         Some(Arc::clone(&tracker)),
-    );
+    )
+    .with_stack_pool(pool.clone());
     let svc_boot = Arc::clone(&svc);
     tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
         .await

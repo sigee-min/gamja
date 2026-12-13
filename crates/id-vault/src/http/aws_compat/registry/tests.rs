@@ -1,0 +1,433 @@
+use super::*;
+use crate::{
+    crypto::StaticAutoUnseal,
+    tests::{k4::K4TableCluster, open_test_vault},
+};
+use auth::{
+    authz::{ActorAuthority, UpsertNamespaceInput},
+    sigv4::{SigV4Request, SigV4Signer, SigV4Verifier, sign_request},
+    static_key::CreateStaticKeyRequest,
+};
+use contracts::{
+    public_api::STACK_PATH, stack_rpc::Request, table::platform_specs::stack_registry_spec,
+};
+use gateway_kit::http::{HttpServerConfig, serve_api_http, test_support::ClusterTestPki};
+use http_body_util::BodyExt;
+use pki::PeerRole;
+use stack::engine::{StackStatePort, StateError};
+use stack_client::{StackRegistryClient, conformance};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use transport::{
+    AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig,
+    ext_rpc::stack::{Extension, Handler},
+    http_client::{HttpClient, HttpClientConfig},
+    public_client::{
+        PublicClient,
+        credentials::{CredentialError, CredentialProvider, Credentials},
+    },
+    start_multiplex_tls,
+};
+
+const REGION: &str = "us-east-1";
+const TENANT: &str = "suite";
+
+#[derive(Clone)]
+struct Key(Credentials);
+#[async_trait::async_trait]
+impl CredentialProvider for Key {
+    async fn credentials(&self) -> std::result::Result<Credentials, CredentialError> {
+        Ok(self.0.clone())
+    }
+}
+
+impl Key {
+    async fn new(
+        svc: &IdVaultService,
+        ns: &str,
+        name: &str,
+        statements: serde_json::Value,
+    ) -> Result<Self> {
+        let key = svc
+            .authority
+            .create_static_key_as_root(CreateStaticKeyRequest {
+                name: name.into(),
+                namespace: Some(ns.into()),
+                role_arn: Some(Arn::iam_role(ns, "StackRole").to_gamja_arn()),
+                policy_json: Some(
+                    serde_json::json!({"Version":"2012-10-17","Statement":statements}).to_string(),
+                ),
+                ..Default::default()
+            })
+            .await?;
+        Ok(Self(Credentials {
+            access_key_id: key.access_key,
+            secret_access_key: key.secret_access_key,
+            session_token: None,
+            expires_at: None,
+        }))
+    }
+    fn signed(&self, req: &Call<Registry>, service: &str, now: u64) -> http::Request<Bytes> {
+        let mut request = http::Request::post(STACK_PATH)
+            .header("host", "edge.test")
+            .body(stack_rpc::encode(req).unwrap().into())
+            .unwrap();
+        sign_request(&mut request, &self.0, REGION, service, now).unwrap();
+        request
+    }
+    fn client(&self, endpoint: &str) -> StackRegistryClient {
+        let http = PublicClient::new(
+            endpoint,
+            REGION,
+            Arc::new(self.clone()),
+            Arc::new(SigV4Signer),
+            HttpClient::new(HttpClientConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast())
+            .finish()
+            .unwrap();
+        StackRegistryClient::public(Arc::new(http), gz)
+    }
+}
+
+fn target(stack: &str) -> StackTarget {
+    StackTarget::new(TENANT, stack, "main")
+}
+fn acquire(destroy: bool) -> Call<Registry> {
+    Request {
+        target: target("secure"),
+        op: Operation::AcquireLease {
+            holder: "owner".into(),
+            manager: "cli".into(),
+            ttl_ms: 60000,
+            takeover: false,
+            destroy,
+        },
+    }
+}
+fn allow(action: &str, resource: &str) -> serde_json::Value {
+    serde_json::json!({"Effect":"Allow","Action":action,"Resource":resource})
+}
+async fn send(svc: &IdVaultService, request: http::Request<Bytes>, expected: StatusCode) -> Bytes {
+    let (parts, body) = request.into_parts();
+    let reply = svc
+        .handle_raw(&parts.method, parts.uri.path(), &parts.headers, body, None)
+        .await;
+    let status = reply.status();
+    let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+    bytes
+}
+
+#[test]
+fn exact_skew_boundaries() {
+    let key = Key(Credentials {
+        access_key_id: "AKIDEXAMPLE".into(),
+        secret_access_key: contracts::SecretString::new("secret"),
+        session_token: None,
+        expires_at: None,
+    });
+    let now = 1_800_000_000;
+    let service = ServiceId::Stack.sigv4_name();
+    let request = key.signed(&acquire(false), service, now);
+    let verifier = SigV4Verifier::new(REGION, &[service], 300);
+    for (at, ok) in [
+        (now - 301, false),
+        (now - 300, true),
+        (now, true),
+        (now + 300, true),
+        (now + 301, false),
+    ] {
+        let input = SigV4Request {
+            method: "POST",
+            path: STACK_PATH,
+            query: "",
+            headers: request.headers(),
+            body: request.body(),
+        };
+        assert_eq!(verifier.verify_at("secret", input, at).is_ok(), ok);
+    }
+}
+
+#[tokio::test]
+async fn every_typed_error_round_trips_with_its_status() {
+    use StackError::*;
+    let errors: [(StateError, u16); 10] = [
+        (
+            ManagedElsewhere {
+                manager: "cli".into(),
+            },
+            409,
+        ),
+        (
+            OwnedByOther {
+                stack: "s".into(),
+                target: "main".into(),
+            },
+            409,
+        ),
+        (NotEmpty, 409),
+        (SpecTooLarge { bytes: 2, limit: 1 }, 413),
+        (
+            StackBusy {
+                holder: "h".into(),
+                expires_at_ms: 9,
+            },
+            409,
+        ),
+        (LeaseLost { holder: "h".into() }, 409),
+        (
+            GenerationConflict {
+                expected: 1,
+                actual: 2,
+            },
+            409,
+        ),
+        (PendingNotEmpty(1), 409),
+        (
+            PhysicalOwnershipConflict {
+                addr: conformance::addr(1),
+                other: conformance::addr(2),
+                id: "id".into(),
+            },
+            409,
+        ),
+        (Storage("unavailable".into()), 500),
+    ];
+    for (error, status) in errors {
+        let reply = response(Err(error.clone())).unwrap();
+        assert_eq!(reply.status().as_u16(), status);
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        let decoded: Reply<Registry> = stack_rpc::decode(&bytes).unwrap();
+        assert_eq!(decoded.unwrap_err(), error);
+    }
+}
+
+struct Routed {
+    cluster: K4TableCluster,
+    id: contracts::table::TableId,
+    calls: Arc<parking_lot::Mutex<Vec<usize>>>,
+}
+impl Handler for Routed {
+    type Api = Registry;
+    fn handle(&self, req: Call<Registry>) -> Reply<Registry> {
+        if let Operation::Journal { entries, .. } = &req.op {
+            self.calls.lock().push(entries.len());
+        }
+        let shard = self.cluster.shard_for_pk(&req.target.account);
+        gamja_agent::TestRegistry(
+            Arc::new(self.cluster.primary_engines[shard].clone()),
+            self.id,
+        )
+        .handle(req)
+    }
+}
+
+fn namespace(svc: &IdVaultService, name: &str) -> Result<()> {
+    svc.authority.authz_store().upsert_namespace(
+        &ActorAuthority::root(),
+        UpsertNamespaceInput {
+            namespace: name.into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    svc.authority.authz_store().upsert_role(&ActorAuthority::root(),auth::authz::UpsertRoleInput{
+        namespace:name.into(), name:"StackRole".into(), description:None,
+        trust_policy_json:serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"https://id.gamja.test"},"Action":"sts:AssumeRoleWithWebIdentity"}]}).to_string(),
+        attached_policies:vec![],
+        inline_policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[allow(actions::ALL,"*")]}).to_string()),
+        permission_boundary:None,max_session_secs:3600,allow_console_admin:false,enabled:true,
+    })?;
+    svc.authority.sync_authz_epoch()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_registry_boundary() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([45; 32]))).await?;
+    h.svc.bootstrap_auto_unseal()?;
+    namespace(&h.svc, TENANT)?;
+    let spec = stack_registry_spec();
+    let id = h.platform_tables.ensure_table(&spec)?;
+    let cluster = K4TableCluster::new("stack-http")?;
+    assert!(cluster.shard_count() >= 4);
+    for engine in &cluster.primary_engines {
+        engine.create_table(&spec.to_table_schema(id, model::time::now_ms())?)?;
+    }
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let ext = Extension(Arc::new(Routed {
+        cluster,
+        id,
+        calls: calls.clone(),
+    }));
+    let services = MultiplexServices::builder().with_extension(&ext)?.build();
+    let pki = ClusterTestPki::new();
+    let (cert, key) = pki.leaf(PeerRole::Agent, "agent");
+    let ca = pki.ca_pem().as_bytes();
+    let server = start_multiplex_tls(
+        ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
+        services,
+        cert.as_bytes(),
+        key.as_bytes(),
+        ca,
+    )?;
+    let pool = |role| -> Result<AgentPool> {
+        let (cert, key) = pki.leaf(role, "client");
+        AgentPool::direct(
+            AgentEndpoint::direct(server.address()),
+            AgentPoolConfig::mtls(ca, cert.as_bytes(), key.as_bytes())?,
+        )
+    };
+    let vault = pool(PeerRole::IdVault)?;
+    assert!(transport::ext_rpc::stack::call::<Registry>(&vault, &acquire(false)).is_err());
+    assert!(delegated_call::<Registry>(&pool(PeerRole::CliAdmin)?, &acquire(false)).is_err());
+    let svc = h.svc.clone().with_stack_pool(vault);
+    let full = Key::new(
+        &svc,
+        TENANT,
+        "all",
+        serde_json::json!([allow(actions::ALL, "*")]),
+    )
+    .await?;
+    let arn = Arn::stack(REGION, TENANT, "secure", None).to_gamja_arn();
+    let read = Key::new(
+        &svc,
+        TENANT,
+        "read",
+        serde_json::json!([
+            allow(actions::GET_STACK, &arn),
+            allow(actions::LIST_STACKS, "*")
+        ]),
+    )
+    .await?;
+    let apply = Key::new(
+        &svc,
+        TENANT,
+        "apply",
+        serde_json::json!([allow(actions::APPLY_STACK, &arn)]),
+    )
+    .await?;
+    let service = ServiceId::Stack.sigv4_name();
+    let now = now_secs();
+    let req = acquire(false);
+    let deny = StatusCode::FORBIDDEN;
+    for invalid in [
+        full.signed(&req, "kms", now),
+        full.signed(&req, service, now - 301),
+        read.signed(&req, service, now),
+        apply.signed(&acquire(true), service, now),
+    ] {
+        send(&svc, invalid, deny).await;
+    }
+    let mut bad = full.signed(&req, service, now);
+    *bad.body_mut() = stack_rpc::encode(&acquire(true))?.into();
+    send(&svc, bad, deny).await;
+    let mut bad_key = full.clone();
+    bad_key.0.secret_access_key = contracts::SecretString::new("wrong");
+    send(&svc, bad_key.signed(&req, service, now), deny).await;
+    let mut unsigned = full.signed(&req, service, now);
+    unsigned.headers_mut().remove(http::header::AUTHORIZATION);
+    send(&svc, unsigned, deny).await;
+    let mut foreign = acquire(false);
+    foreign.target.account = "other".into();
+    send(&svc, full.signed(&foreign, service, now), deny).await;
+    let signed = apply.signed(&req, service, now);
+    let body = send(&svc, signed.clone(), StatusCode::OK).await;
+    send(&svc, signed, deny).await;
+    let Ok(Response::Lease(lease)) = stack_rpc::decode::<Reply<Registry>>(&body)? else {
+        panic!("lease")
+    };
+    for op in [
+        Operation::Journal {
+            lease: lease.clone(),
+            entries: vec![conformance::publish(0, "id")],
+        },
+        Operation::Commit {
+            lease: lease.clone(),
+            generation: 1,
+            spec_digest: "spec".into(),
+            spec_toml_gz: vec![],
+        },
+    ] {
+        let mut r = Request {
+            target: target("secure"),
+            op,
+        };
+        send(&svc, full.signed(&r, service, now), deny).await;
+        r.target = target("other");
+        send(&svc, apply.signed(&r, service, now), deny).await;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let http_svc = svc.clone();
+    let http = tokio::spawn(serve_api_http(
+        listener,
+        None,
+        HttpServerConfig::api(8, Duration::from_secs(5), Duration::from_millis(200)),
+        stopping,
+        move |request, peer| {
+            crate::http::handle_hyper_request(
+                http_svc.clone(),
+                request,
+                peer.map(|addr| addr.ip()),
+                None,
+            )
+        },
+    ));
+    let client = full.client(&endpoint);
+    conformance::lifecycle(&client).await.unwrap();
+    let reader = read.client(&endpoint);
+    reader.get(&target("secure")).await.unwrap();
+    assert!(reader.get(&target("a")).await.is_err());
+    let (items, _) = reader.list(TENANT, String::new(), None).await.unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["secure/main"]
+    );
+    apply
+        .client(&endpoint)
+        .release_lease(&target("secure"), &lease)
+        .await
+        .unwrap();
+    for n in [24, 25, 48, 49] {
+        let ns = format!("packing-{n}");
+        namespace(&svc, &ns)?;
+        let key = Key::new(
+            &svc,
+            &ns,
+            &ns,
+            serde_json::json!([allow(actions::ALL, "*")]),
+        )
+        .await?;
+        conformance::packing_case(
+            &key.client(&endpoint),
+            || std::mem::take(&mut *calls.lock()),
+            n,
+        )
+        .await
+        .unwrap();
+    }
+    // Seed 56 includes a graph transition with a small deterministic inventory.
+    namespace(&svc, "prop-56")?;
+    let graph = Key::new(
+        &svc,
+        "prop-56",
+        "graph",
+        serde_json::json!([allow(actions::ALL, "*")]),
+    )
+    .await?
+    .client(&endpoint);
+    conformance::property::run_range(|| graph.clone(), 56..57)
+        .await
+        .unwrap();
+    stop.send(true).expect("stop HTTP listener");
+    http.await.unwrap()?;
+    server.shutdown()?;
+    Ok(())
+}
