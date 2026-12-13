@@ -200,6 +200,37 @@ Use one directory per successful attempt with the Actions jobs API response in `
 
 Main run 48982446750 (full scope, one live baseline sample) took 2,562 seconds queue-free at both p50 and p95. Six allocations peaked at two runners and consumed 48.30 runner-minutes. Lint (1,257s), archive build (885s), shard 1 (415s) and aggregation (5s) dominated. This full run cannot establish ordinary PR latency.
 
+#### Phase 2 hosted comparison
+
+**Trigger to gate fell by 14:46 (40.9%)** in this full-scope pair. Both runs passed with the same 51 packages, two test shards, deploy, metrics, Compose smoke and Console Web. The main push tested the PR’s exact base and started before the PR run. Their execution overlapped.
+
+- [Base · main push 49095043102](https://github.com/sigee-min/gamja/actions/runs/49095043102) at `87296324d6954840b2e086ffcc1b09a873388488`
+- [Head · PR #2218 run 49095864252](https://github.com/sigee-min/gamja/actions/runs/49095864252) at `e30b5619aaf9796696712f24cc98270eaf00c058` (before rebase), tested as merge revision `71094656643f5e6f0d18bcac88ba294161f14056`
+
+Use `gh run view RUN_ID --json createdAt,headSha,jobs` for timestamps and `gh run view RUN_ID --log` for package lists, caches and smoke phases. Times are UTC on 2026-12-13 with durations in minutes and seconds. Wall time runs from workflow creation through Test & Deploy completion, including queues. Peak counts overlapping job intervals, excluding end instants. Runner-minutes sum job runtimes before rounding.
+
+| Job or metric | Base | Head |
+| --- | --- | --- |
+| Trigger | 09:52:21 | 10:01:18 |
+| Plan CI | — | 10:01:21–10:01:39 (0:18) |
+| Lint | 09:52:56–10:13:12 (20:16) | 10:01:41–10:09:32 (7:51) |
+| Build test archive | 10:13:14–10:23:01 (9:47) | 10:01:41–10:10:41 (9:00) |
+| Console Web | 10:13:15–10:15:09 (1:54) | Passed in Lint |
+| test (1) | 10:23:04–10:28:17 (5:13) | 10:10:43–10:19:53 (9:10) |
+| test (2) | 10:23:03–10:27:14 (4:11) | 10:10:43–10:22:25 (11:42) |
+| Test & Deploy gate | 10:28:19–10:28:25 (0:06) | 10:22:27–10:22:36 (0:09) |
+| Lint / Build overlap | 0:00 | 7:51 |
+| First job start to gate | 35:29 | 21:15 |
+| Trigger to gate | 36:04 | 21:18 |
+| Jobs / peak runners | 6 / 2 | 6 / 2 |
+| Runner-minutes | 41.45 | 38.17 |
+
+**Cache state.** Both restored the same Cargo registry, mold and Helm keys and missed the same initial UI bundle key. On main, Lint saved the bundle and Build restored it. On the PR, Lint ran Web directly and parallel Build rebuilt the missing bundle. Only the PR restored a metrics baseline. Compiler hits/misses were 537/55 in both Builds and 1,102/180 versus 1,268/14 in Lint (main writable, PR read-only).
+
+**Critical path.** On main, Lint included 1,143.7s of Compose smoke before Build could start. Web passed alongside Build, and test (1) finished last among the shards. On the PR, Plan CI → Build → test (2) → gate took 21:15 including handoffs. Build covered all 7:51 of Lint. The deploy shard ran 613.9s of smoke within its 11:42 and finished 2:32 after test (1), which now ran metrics.
+
+**Target gap.** The measured 21:18 wall time exceeds 15 minutes by 6:18 and 12 minutes by 9:18. Even the observed Build and shorter shard alone total 18:10. Smoke duration, cache behavior and shard assignments also changed, so the pair cannot isolate scheduling gains, establish a new p50 or predict ordinary PR latency.
+
 #### Cache replay and limits of the sample
 
 The macOS loopback unit run used sccache 0.21.0 and three temporary Rust library targets. Each row is one observation. Transfer counts cover the fixture cache payloads. They exclude HTTP overhead. These figures measure the replay harness, separate from the full main baseline above.
@@ -214,4 +245,4 @@ The macOS loopback unit run used sccache 0.21.0 and three temporary Rust library
 | Corrupt response | 0 / 3 | 31 | 0.493 |
 | Service outage | 0 / 3 | 13 | 0.475 |
 
-The read-only cases checked that the service received only lookup requests. Reproduce with `mise exec -- python -m unittest tools.ci.test_pipeline.CacheReplayTests` with the pinned compiler cache on PATH. A live candidate sample is still needed to assess remote transfer time, cache hit rate, and the ordinary PR wall and runner targets.
+The read-only cases checked that the service received only lookup requests. Reproduce with `mise exec -- python -m unittest tools.ci.test_pipeline.CacheReplayTests` with the pinned compiler cache on PATH. Assess ordinary PR wall time and runner usage with repeated live samples grouped by change class and cache state.
