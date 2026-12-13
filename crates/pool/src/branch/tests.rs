@@ -93,6 +93,12 @@ fn branch_creation_is_o1_zero_copy_and_main_fast_path_bypasses() -> model::Resul
     );
 
     let snap = store.snapshot()?;
+    assert!(
+        snap.scan_prefix(branch::keys::TS, None, 1)?
+            .entries
+            .is_empty(),
+        "a branch pin must not create an independently retained timestamp"
+    );
     let fast_none = branch::BranchView::open(&store, &snap, None, None)?;
     let fast_main = branch::BranchView::open(
         &store,
@@ -2687,6 +2693,7 @@ fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Resu
     })?;
     assert!(branch::is_history_index_ready(&store.snapshot()?)?);
 
+    branches.record_timestamp(1_000)?;
     let g1 = branches.put_main(b"ns1/a", b"v1")?;
     let g2 = branches.put_main(b"ns1/b", b"v2")?;
     let g3 = branches.delete_main(b"ns1/a")?;
@@ -2857,6 +2864,7 @@ fn branch_store_prune_scopes_to_pool_and_preserves_rdb_and_table_history() -> mo
         as_of: Some(AsOfPoint::Latest),
         owner: None,
     })?;
+    branches.record_timestamp(1_000)?;
     branches.put_main(b"ns1/pool-a", b"v1")?;
     branches.put_main(b"ns1/pool-b", b"v2")?;
 

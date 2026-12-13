@@ -228,7 +228,9 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
-        let mut ops = Vec::with_capacity(5);
+        // The branch pin owns this cut. Publishing it in the shared timestamp
+        // index would retain main history even after the branch is deleted.
+        let mut ops = Vec::with_capacity(4);
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
         ops.push(scoped_branch_pin(
             base_generation,
@@ -239,10 +241,6 @@ impl BranchStore {
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
-        ));
-        ops.push(OwnedKvOp::Put(
-            keys::branch_ts_key(now_ms, base_generation).to_vec(),
-            base_generation.to_be_bytes().to_vec(),
         ));
         if stamp_marker {
             ops.push(OwnedKvOp::Put(
