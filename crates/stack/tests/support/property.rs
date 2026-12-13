@@ -16,15 +16,23 @@ pub async fn run(
     factory: impl Fn() -> TestAuthority,
     iterations: usize,
 ) -> Result<(), EngineError> {
-    let mut seed: u64 = 0x57AC_1501_2026_0001;
-    let mut next_u64 = || {
-        seed = splitmix64(seed.wrapping_add(model::hash::SPLITMIX_GAMMA));
-        seed
-    };
+    run_range(factory, 0..iterations).await
+}
 
+/// Each case has its own seed so both backends exercise the same graphs
+/// regardless of how the transport fixture partitions them across tests.
+pub async fn run_range(
+    factory: impl Fn() -> TestAuthority,
+    cases: std::ops::Range<usize>,
+) -> Result<(), EngineError> {
     let cluster_template_kinds = ResourceKind::ALL;
 
-    for iter in 0..iterations {
+    for iter in cases {
+        let mut seed = 0x57AC_1501_2026_0001_u64.wrapping_add(iter as u64);
+        let mut next_u64 = || {
+            seed = splitmix64(seed.wrapping_add(model::hash::SPLITMIX_GAMMA));
+            seed
+        };
         let cluster = Arc::new(FakeCluster::new());
         // Register all 12 kinds with varied replace strategies (default mix of CreateBeforeDelete & DeleteBeforeCreate).
         let state = factory();
