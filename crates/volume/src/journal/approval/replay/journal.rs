@@ -107,7 +107,7 @@ impl ApprovalJournal {
     /// Opens the exact pair of lanes and derives the next order from durable state.
     /// The caller publishes the replayed view only after recovery succeeds.
     pub fn recover(
-        lanes: [Shard; 2],
+        mut lanes: [Shard; 2],
         mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<Self> {
         if !Arc::ptr_eq(&lanes[0].store, &lanes[1].store)
@@ -117,6 +117,9 @@ impl ApprovalJournal {
                 "approval lanes must be distinct in one Store".into(),
             ));
         }
+        // Both lanes must publish the same first cause before either fence
+        // becomes observable, including failures inside physical batch I/O.
+        lanes[1].sync.first_failure = lanes[0].sync.first_failure.clone();
         let snapshot = lanes[0].store.snapshot()?;
         let mut streams = durable_streams(&lanes)?;
         let key = checkpoint_key(&lanes);
@@ -335,7 +338,7 @@ impl ApprovalJournal {
         }
         if let Err(error) = tx.commit() {
             if store.is_fenced() || must_fence(&error, WritePhase::Staged) {
-                self.fence();
+                self.fence_with("checkpoint_commit", &error);
             }
             return Err(error);
         }
@@ -343,7 +346,7 @@ impl ApprovalJournal {
         // The root is durable, but neither proof ring may reuse the committed
         // slots until the caller has retired both sides of the read view.
         if let Err(error) = retire(&cut) {
-            self.fence();
+            self.fence_with("checkpoint_retire", &error);
             return Err(Error::OutcomeUnknown(
                 format!("approval checkpoint committed but projection retirement failed: {error}")
                     .into(),
@@ -361,7 +364,7 @@ impl ApprovalJournal {
             match shard.state() {
                 Ok(mut state) => state.checkpointed = end,
                 Err(error) => {
-                    self.fence();
+                    self.fence_with("checkpoint_advance", &error);
                     return Err(Error::OutcomeUnknown(
                         format!("approval checkpoint committed but needs recovery: {error}").into(),
                     ));
@@ -379,6 +382,11 @@ impl ApprovalJournal {
             }),
             count,
         }
+    }
+
+    pub(in crate::journal::approval) fn fence_with(&self, operation: &'static str, error: &Error) {
+        self.lanes[0].fence_with(operation, error);
+        self.lanes[1].fence();
     }
 
     pub(in crate::journal::approval) fn fence(&self) {

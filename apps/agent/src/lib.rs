@@ -5,6 +5,14 @@
 //! `UploadActivity`), 2-Tier Quorum + EC/SelfHealer replication, Block RPC + BlockAdmin, and
 //! `AgentAdmin` observability & operator RPCs — with ZERO protocol gateway or UI dependencies.
 
+// Share the integration harness with lifecycle tests that need private supervisor access.
+#[cfg(test)]
+extern crate self as gamja_agent;
+#[cfg(test)]
+#[path = "../tests/integration/replicated_pair.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub mod replicated_pair;
+
 mod block;
 mod catalog;
 pub mod config;
@@ -50,7 +58,47 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {
-    let node = AgentNode::start(config)?;
+    supervise(
+        || AgentNode::start(config.clone()),
+        serve_owner,
+        AgentNode::shutdown,
+        AgentNode::shutdown_for_reopen,
+    )
+}
+
+fn supervise<N>(
+    mut start: impl FnMut() -> Result<N>,
+    mut serve: impl FnMut(&N) -> Result<Stop>,
+    shutdown: impl FnOnce(N) -> Result<()>,
+    mut shutdown_for_reopen: impl FnMut(N) -> Result<()>,
+) -> Result<()> {
+    let mut reopened = false;
+    loop {
+        let node = start()?;
+        match serve(&node) {
+            Ok(Stop::JournalFenced) => {
+                // Consume the old owner and require a successful drain before
+                // replay. Never resubmit the request with unknown outcome.
+                shutdown_for_reopen(node)?;
+                if reopened {
+                    return Err(model::Error::outcome_unknown(
+                        "approval journal fenced after reopen",
+                    ));
+                }
+                model::log::warn("gamja-agent", "reopening fenced approval journal", &[]);
+                reopened = true;
+            }
+            result => return result.and(shutdown(node)),
+        }
+    }
+}
+
+enum Stop {
+    Shutdown,
+    JournalFenced,
+}
+
+fn serve_owner(node: &AgentNode) -> Result<Stop> {
     let pool_id = node.pool_id_hex();
     let rpc_addr = node.rpc_addr();
     let metrics_addr = node.metrics_addr();
@@ -64,23 +112,15 @@ fn serve_blocking(config: AgentConfig) -> Result<()> {
             model::log::Field::debug("metrics", &metrics_addr),
         ],
     );
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            let _ = node.shutdown();
-            return Err(err.into());
-        }
-    };
-    let signal_result = runtime.block_on(wait_for_shutdown_signal(&node));
+        .build()?;
+    let signal_result = runtime.block_on(wait_for_shutdown_signal(node));
     runtime.shutdown_timeout(Duration::from_secs(5));
-    let shutdown_result = node.shutdown();
-    signal_result.and(shutdown_result)
+    signal_result
 }
 
-async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
+async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<Stop> {
     let mut watch = tokio::time::interval(Duration::from_secs(1));
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let shutdown = gateway_kit::wait_shutdown_signal();
@@ -88,8 +128,11 @@ async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
     loop {
         tokio::select! {
             biased;
-            res = &mut shutdown => return res,
+            res = &mut shutdown => return res.map(|()| Stop::Shutdown),
             _ = watch.tick() => {
+                if node.journal_fenced() {
+                    return Ok(Stop::JournalFenced);
+                }
                 if let Some(reason) = node.fatal_error() {
                     return Err(reason);
                 }

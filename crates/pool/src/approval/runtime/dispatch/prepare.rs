@@ -56,7 +56,7 @@ impl Runtime {
                     // Prepare runs before the lane publication is attempted: fence now,
                     // before any survivor publishes, only when the fence policy says so.
                     if must_fence(&error, WritePhase::Admission) {
-                        publication.fence();
+                        publication.fence_admission(&error);
                     }
                     prepared.outcomes[idx] = Some(Err(error));
                 }

@@ -77,8 +77,27 @@ pub(crate) fn open_device_file(path: &Path, flags: DirectOpenFlags) -> Result<Fi
     platform::open_device_file(path, flags)
 }
 
+#[cfg(test)]
+type CancelSelector = fn(&[DirectOp<'_>]) -> Option<usize>;
+
+#[cfg(test)]
+thread_local! {
+    // Cancel a selected SQE and its linked suffix after executing the prefix.
+    pub(crate) static CANCEL_AT: std::cell::Cell<Option<CancelSelector>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[forbid(unsafe_code)]
 pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
+    #[cfg(test)]
+    if let Some(index) = CANCEL_AT.get().and_then(|select| select(ops)) {
+        let prefix = platform::submit_batch(&mut ops[..index])?;
+        let mut codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
+        for (idx, code) in codes[..index].iter_mut().enumerate() {
+            *code = prefix.result(idx)? as i32;
+        }
+        return Ok(BatchResults::new(codes, ops.len()));
+    }
     platform::submit_batch(ops)
 }
 

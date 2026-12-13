@@ -38,6 +38,10 @@ impl BatchPublication<'_> {
         self.journal.healthy()
     }
 
+    pub fn fence_admission(&self, error: &Error) {
+        self.journal.fence_with("admission", error);
+    }
+
     pub fn fence(&self) {
         self.journal.fence();
     }

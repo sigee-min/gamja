@@ -188,7 +188,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 Ok(_) => {}
                 Err(error) => {
                     if must_fence(error, phase) {
-                        self.journal.fence();
+                        self.journal.fence_with("reconcile", error);
                     }
                     if phase == WritePhase::Published {
                         let message = format!("worker failed after approval: {error}");

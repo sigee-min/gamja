@@ -414,6 +414,13 @@ impl AgentNode {
             .scrub_once(Some(self.data.slab_plane.fabric.as_ref()))
     }
 
+    pub(crate) fn journal_fenced(&self) -> bool {
+        self.runtime
+            .approval_workers
+            .as_ref()
+            .is_some_and(ApprovalWorkers::journal_fenced)
+    }
+
     pub fn fatal_error(&self) -> Option<Error> {
         if self
             .runtime
@@ -448,10 +455,17 @@ impl AgentNode {
     /// 6. `Owner::drain_arc_for_maintenance`
     /// 7. Stop bootstrap workers and `:9090` metrics server
     pub fn shutdown(mut self) -> Result<()> {
-        self.shutdown_inner()
+        self.shutdown_inner(ApprovalWorkers::shutdown)
     }
 
-    fn shutdown_inner(&mut self) -> Result<()> {
+    pub(crate) fn shutdown_for_reopen(mut self) -> Result<()> {
+        self.shutdown_inner(ApprovalWorkers::stop_and_join)
+    }
+
+    fn shutdown_inner(
+        &mut self,
+        stop_approval: fn(&mut ApprovalWorkers) -> Result<()>,
+    ) -> Result<()> {
         let mut failure = None;
         let deadline = Instant::now() + self.runtime.drain_timeout;
 
@@ -495,7 +509,7 @@ impl AgentNode {
         drop(self.data.catalog.take());
 
         if let Some(mut workers) = self.runtime.approval_workers.take() {
-            capture(&mut failure, workers.shutdown());
+            capture(&mut failure, stop_approval(&mut workers));
         }
         if let Some(repl) = self.data.replication.take() {
             repl.shutdown_coordinator();
@@ -505,18 +519,48 @@ impl AgentNode {
         if !self.runtime.shut_down {
             self.runtime.shut_down = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let drain_wait = remaining.max(Duration::from_secs(1));
-            for shard in self.data.microstore.shards().iter() {
-                if shard.shard_id == 0 {
-                    capture(&mut failure, shard.drain(drain_wait).map(|_| ()));
-                } else {
-                    let _ = shard.drain(remaining.max(Duration::from_millis(100)));
-                }
-            }
+            return drain_shards(&self.data.microstore, remaining, failure);
         }
 
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// Attempt every drain even after earlier shutdown failures. Report shard
+/// identities and error classes without exposing private storage messages.
+pub(crate) fn drain_shards(
+    router: &MicroStoreRouter,
+    remaining: Duration,
+    prior: Option<Error>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for shard in router.shards().iter() {
+        let minimum = if shard.shard_id == 0 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(100)
+        };
+        if let Err(error) = shard.drain(remaining.max(minimum)) {
+            failures.push(format!(
+                "shard {} ({})",
+                shard.shard_id,
+                error.kind().code()
+            ));
+        }
+    }
+    if failures.is_empty() {
+        return prior.map_or(Ok(()), Err);
+    }
+    if let Some(error) = prior {
+        failures.push(format!(
+            "earlier shutdown failure ({})",
+            error.kind().code()
+        ));
+    }
+    Err(Error::outcome_unknown(format!(
+        "agent drain failed: {}",
+        failures.join(", ")
+    )))
 }
 
 impl Drop for AgentNode {
@@ -526,7 +570,7 @@ impl Drop for AgentNode {
             || self.runtime.bootstrap.is_some()
             || !self.runtime.workers.is_empty()
         {
-            let _ = self.shutdown_inner();
+            let _ = self.shutdown_inner(ApprovalWorkers::shutdown);
         }
     }
 }

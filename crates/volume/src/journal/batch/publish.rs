@@ -24,8 +24,9 @@ pub(super) enum FusedPublish<S> {
 }
 
 impl Shard {
-    /// Fused single-syscall linked batch hot path:
-    /// `[WRITE(payload)|LINK -> FSYNC(payload, DATASYNC)|LINK -> WRITE(proof...)|LINK -> FSYNC(proof, DATASYNC)]`
+    /// Link data-synchronous writes so proof I/O cannot start before durable
+    /// payload completion. Separate io_uring fsync requests always need a
+    /// blocking worker and can be cancelled even after a full write.
     pub(super) fn try_publish_fused<S>(
         &self,
         items: &mut [BatchPayload<'_>],
@@ -46,7 +47,7 @@ impl Shard {
         let segment = match self.io.segments.append_file(first_offset) {
             Ok(segment) => segment,
             Err(error) => {
-                self.sync.fenced.store(true, Ordering::Release);
+                self.fence_with("payload", &error);
                 return Err(error);
             }
         };
@@ -120,7 +121,6 @@ impl Shard {
     ) -> Result<()> {
         let count = records.len();
         let group_padded = payload_buf.len();
-        let proof_bytes = proof_buf.len();
         let start_slot = proof_slot(records[0].sequence()) as usize;
         let first_run = count.min(SLOTS as usize - start_slot);
         let second_run = count - first_run;
@@ -128,93 +128,47 @@ impl Shard {
         let second_bytes = second_run * 2 * PAGE_BYTES;
         let at0 = offsets(records[0].sequence())[0];
 
-        let mut batch_res = None;
+        let mut operation = "fused_submit";
+        let mut payload_durable = false;
         let submit_result = self.io.log.observe_journal_phase(JournalPhase::Proof, || {
             self.io.log.queued(IoOp::DurableWrite, total_bytes, || {
-                let res = if second_run == 0 {
-                    let mut ops = [
-                        DirectOp::Write {
-                            file: segment,
-                            offset: seg_at,
-                            buf: payload_buf,
-                            link: true,
-                        },
-                        DirectOp::Fsync {
-                            file: segment,
-                            datasync: true,
-                            link: true,
-                        },
-                        DirectOp::Write {
-                            file: &self.io.log,
-                            offset: at0,
-                            buf: proof_buf,
-                            link: true,
-                        },
-                        DirectOp::Fsync {
-                            file: &self.io.log,
-                            datasync: true,
-                            link: false,
-                        },
-                    ];
-                    direct_io::submit_batch(&mut ops)?
-                } else {
-                    let at1 = offsets(records[first_run].sequence())[0];
-                    let mut ops = [
-                        DirectOp::Write {
-                            file: segment,
-                            offset: seg_at,
-                            buf: payload_buf,
-                            link: true,
-                        },
-                        DirectOp::Fsync {
-                            file: segment,
-                            datasync: true,
-                            link: true,
-                        },
-                        DirectOp::Write {
-                            file: &self.io.log,
-                            offset: at0,
-                            buf: &proof_buf[..first_bytes],
-                            link: true,
-                        },
-                        DirectOp::Write {
-                            file: &self.io.log,
-                            offset: at1,
-                            buf: &proof_buf[first_bytes..],
-                            link: true,
-                        },
-                        DirectOp::Fsync {
-                            file: &self.io.log,
-                            datasync: true,
-                            link: false,
-                        },
-                    ];
-                    direct_io::submit_batch(&mut ops)?
-                };
-                let check = (|| -> std::io::Result<()> {
-                    res.check_exact(0, group_padded)?;
-                    res.result(1)?;
-                    if second_run == 0 {
-                        res.check_exact(2, proof_bytes)?;
-                        res.result(3)?;
-                    } else {
-                        res.check_exact(2, first_bytes)?;
-                        res.check_exact(3, second_bytes)?;
-                        res.result(4)?;
-                    }
-                    Ok(())
-                })();
-                batch_res = Some(res);
-                check.map(|()| total_bytes)
+                let mut ops = [
+                    DirectOp::DurableWrite {
+                        file: segment,
+                        offset: seg_at,
+                        buf: payload_buf,
+                        link: true,
+                    },
+                    DirectOp::DurableWrite {
+                        file: &self.io.log,
+                        offset: at0,
+                        buf: &proof_buf[..first_bytes],
+                        link: second_run != 0,
+                    },
+                    DirectOp::DurableWrite {
+                        file: &self.io.log,
+                        offset: offsets(1)[0],
+                        buf: &proof_buf[first_bytes..],
+                        link: false,
+                    },
+                ];
+                let res = direct_io::submit_batch(&mut ops[..2 + usize::from(second_run != 0)])?;
+                operation = "fused_payload_dsync";
+                res.check_exact(0, group_padded)?;
+                payload_durable = true;
+                operation = "fused_proof_dsync";
+                res.check_exact(1, first_bytes)?;
+                if second_run != 0 {
+                    operation = "fused_wrap_dsync";
+                    res.check_exact(2, second_bytes)?;
+                }
+                Ok(total_bytes)
             })
         });
 
         if let Err(io_err) = submit_result {
-            self.sync.fenced.store(true, Ordering::Release);
-            let pre_proof = batch_res.as_ref().is_none_or(|res| {
-                res.check_exact(0, group_padded).is_err() || res.result(1).is_err()
-            });
-            if pre_proof {
+            self.fence_io(operation, &io_err);
+            if !payload_durable {
                 return Err(Error::Io(io_err));
             }
             self.barriers.payload.fetch_add(1, Ordering::Relaxed);
@@ -277,7 +231,7 @@ impl Shard {
                 Ok(())
             })();
             if let Err(error) = stage_result {
-                self.sync.fenced.store(true, Ordering::Release);
+                self.fence_with("payload", &error);
                 return Err(error);
             }
             pos = end_pos;
@@ -289,7 +243,7 @@ impl Shard {
 
         let (records, running_cut) = self.build_batch_records(items, plan)?;
         if let Err(e) = self.write_approval_batch(&records) {
-            self.sync.fenced.store(true, Ordering::Release);
+            self.fence_io("proof", &e);
             return Err(Error::OutcomeUnknown(
                 format!("shard publication may have reached storage: {e}").into(),
             ));

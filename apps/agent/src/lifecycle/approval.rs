@@ -6,10 +6,7 @@ use pool::{
     approval::{Owner, Runtime},
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -78,9 +75,46 @@ impl CheckpointSignal {
     }
 }
 
+#[derive(Default)]
+struct WorkerFailure(OnceLock<Error>);
+
+impl WorkerFailure {
+    fn record(&self, runtime: &Runtime, operation: &'static str, error: Error) {
+        use model::log::Field;
+
+        // Publish the failed state only after the first diagnostic. A peer
+        // observing a generic fence can still recover its original cause.
+        self.0.get_or_init(|| {
+            let (operation, cause) = match runtime.journal_failure() {
+                Some(cause) => (cause.operation, &cause.error),
+                None => (operation, &error),
+            };
+            let worker = thread::current();
+            let (io_kind, errno) = match cause {
+                Error::Io(e) => (Some(e.kind()), e.raw_os_error()),
+                _ => (None, None),
+            };
+            // Never format the error itself, even borrowed messages may contain private data.
+            model::log::error(
+                "gamja-agent",
+                "shared approval worker failed",
+                &[
+                    Field::u64("shard_id", runtime.shard_id().into()),
+                    Field::str("worker", worker.name().unwrap_or("approval")),
+                    Field::str("operation", operation),
+                    Field::str("kind", cause.kind().code()),
+                    Field::debug("io_kind", &io_kind),
+                    Field::debug("errno", &errno),
+                ],
+            );
+            cause.duplicate()
+        });
+    }
+}
+
 pub struct ApprovalWorkers {
     workers: Mutex<Vec<RuntimeWorkers>>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<WorkerFailure>,
 }
 
 struct RuntimeWorkers {
@@ -92,7 +126,7 @@ struct RuntimeWorkers {
 }
 
 struct PanicGuard<'a> {
-    failed: &'a AtomicBool,
+    failed: &'a WorkerFailure,
     runtime: &'a Runtime,
     checkpoint_signal: &'a CheckpointSignal,
     armed: bool,
@@ -100,7 +134,7 @@ struct PanicGuard<'a> {
 
 impl<'a> PanicGuard<'a> {
     fn new(
-        failed: &'a AtomicBool,
+        failed: &'a WorkerFailure,
         runtime: &'a Runtime,
         checkpoint_signal: &'a CheckpointSignal,
     ) -> Self {
@@ -120,7 +154,11 @@ impl<'a> PanicGuard<'a> {
 impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.failed.store(true, Ordering::Release);
+            self.failed.record(
+                self.runtime,
+                "panic",
+                Error::outcome_unknown("approval worker panicked"),
+            );
             self.checkpoint_signal.signal_failed();
             self.runtime.notify_checkpoint();
         }
@@ -129,7 +167,7 @@ impl Drop for PanicGuard<'_> {
 
 impl ApprovalWorkers {
     pub fn start(owners: &[(&Owner, usize)]) -> Result<Self> {
-        let failed = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(WorkerFailure::default());
         let set = Self {
             workers: Mutex::new(Vec::new()),
             failed,
@@ -143,6 +181,7 @@ impl ApprovalWorkers {
     pub fn attach_owner(&self, owner: &Owner, requested_dispatch: usize) -> Result<()> {
         let index = self.workers.lock().len();
         let runtime = owner.runtime();
+        runtime.require_healthy()?;
         let dispatch_count = requested_dispatch.clamp(1, 2);
         let memory = runtime.reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
         let checkpoint_signal = Arc::new(CheckpointSignal::new());
@@ -187,20 +226,30 @@ impl ApprovalWorkers {
     }
 
     pub fn has_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.failed.0.get().is_some()
+    }
+
+    pub(crate) fn journal_fenced(&self) -> bool {
+        self.workers
+            .lock()
+            .iter()
+            .any(|worker| worker.runtime.require_healthy().is_err())
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        let workers = std::mem::take(&mut *self.workers.lock());
-        if workers.is_empty() {
-            return if self.has_failed() {
-                Err(Error::OutcomeUnknown(
-                    "shared approval worker stopped; reopen the Store".into(),
-                ))
-            } else {
-                Ok(())
-            };
+        self.stop_and_join()?;
+        if self.has_failed() {
+            return Err(Error::outcome_unknown(
+                "shared approval worker stopped; reopen the Store",
+            ));
         }
+        Ok(())
+    }
+
+    /// During recovery the supervisor already knows about the fence. Still
+    /// propagate failures closing admission or joining any worker.
+    pub(crate) fn stop_and_join(&mut self) -> Result<()> {
+        let workers = std::mem::take(&mut *self.workers.lock());
         let mut failure = None;
         for worker in &workers {
             capture(&mut failure, worker.runtime.close_admission());
@@ -208,7 +257,11 @@ impl ApprovalWorkers {
         for mut worker in workers {
             for handle in worker.dispatch.drain(..) {
                 if handle.join().is_err() {
-                    self.failed.store(true, Ordering::Release);
+                    self.failed.record(
+                        &worker.runtime,
+                        "dispatch_join",
+                        Error::outcome_unknown("dispatch worker panicked"),
+                    );
                     capture(
                         &mut failure,
                         Err(Error::ResourceExhausted(
@@ -222,7 +275,11 @@ impl ApprovalWorkers {
             if let Some(handle) = worker.checkpoint.take()
                 && handle.join().is_err()
             {
-                self.failed.store(true, Ordering::Release);
+                self.failed.record(
+                    &worker.runtime,
+                    "checkpoint_join",
+                    Error::outcome_unknown("checkpoint worker panicked"),
+                );
                 capture(
                     &mut failure,
                     Err(Error::ResourceExhausted(
@@ -230,14 +287,6 @@ impl ApprovalWorkers {
                     )),
                 );
             }
-        }
-        if self.has_failed() {
-            capture(
-                &mut failure,
-                Err(Error::OutcomeUnknown(
-                    "shared approval worker stopped; reopen the Store".into(),
-                )),
-            );
         }
         failure.map_or(Ok(()), Err)
     }
@@ -254,7 +303,7 @@ impl Drop for ApprovalWorkers {
 fn dispatch_loop(
     runtime: Arc<Runtime>,
     checkpoint_signal: Arc<CheckpointSignal>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<WorkerFailure>,
 ) {
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
     loop {
@@ -270,15 +319,15 @@ fn dispatch_loop(
                         runtime.notify_checkpoint();
                     }
                 }
-                Err(_) => {
-                    failed.store(true, Ordering::Release);
+                Err(error) => {
+                    failed.record(&runtime, "dispatch_idle", error);
                     checkpoint_signal.signal_failed();
                     runtime.notify_checkpoint();
                     break;
                 }
             },
-            Err(_) => {
-                failed.store(true, Ordering::Release);
+            Err(error) => {
+                failed.record(&runtime, "dispatch", error);
                 checkpoint_signal.signal_failed();
                 runtime.notify_checkpoint();
                 break;
@@ -343,24 +392,22 @@ impl CheckpointDriver for Runtime {
 fn checkpoint_loop(
     runtime: Arc<Runtime>,
     checkpoint_signal: Arc<CheckpointSignal>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<WorkerFailure>,
 ) {
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
-    run_checkpoint_loop(
-        &*runtime,
-        &checkpoint_signal,
-        &failed,
-        PUBLICATION_RETRY_INTERVAL,
-    );
+    if let Err(error) =
+        run_checkpoint_loop(&*runtime, &checkpoint_signal, PUBLICATION_RETRY_INTERVAL)
+    {
+        failed.record(&runtime, "checkpoint", error);
+    }
     guard.disarm();
 }
 
 fn run_checkpoint_loop(
     driver: &impl CheckpointDriver,
     checkpoint_signal: &CheckpointSignal,
-    failed: &AtomicBool,
     publication_retry_interval: Duration,
-) {
+) -> Result<()> {
     let batch = driver.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
     let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;
@@ -369,21 +416,12 @@ fn run_checkpoint_loop(
     let mut next_publication_retry = Instant::now();
     loop {
         let stopping = checkpoint_signal.is_stopped();
-        let pending = match driver.pending_total() {
-            Ok(total) => total,
-            Err(_) => {
-                failed.store(true, Ordering::Release);
-                break;
-            }
-        };
+        let pending = driver.pending_total()?;
         if pending > 0 {
             if !stopping {
                 let now = Instant::now();
                 if now >= next_publication_retry {
-                    if driver.require_healthy().is_err() {
-                        failed.store(true, Ordering::Release);
-                        break;
-                    }
+                    driver.require_healthy()?;
                     driver.retry_deferred_publications(now);
                     next_publication_retry = Instant::now() + publication_retry_interval;
                 }
@@ -424,9 +462,9 @@ fn run_checkpoint_loop(
                     checkpoint_signal.wait_backoff(resource_backoff.next_delay(), false);
                     continue;
                 }
-                Err(_) => {
-                    if !(stopping && driver.require_healthy().is_ok()) {
-                        failed.store(true, Ordering::Release);
+                Err(error) => {
+                    if !stopping || driver.require_healthy().is_err() {
+                        return Err(error);
                     }
                     break;
                 }
@@ -438,14 +476,12 @@ fn run_checkpoint_loop(
         if stopping {
             break;
         }
-        if driver.require_healthy().is_err() {
-            failed.store(true, Ordering::Release);
-            break;
-        }
+        driver.require_healthy()?;
         driver.retry_deferred_publications(Instant::now());
         next_publication_retry = Instant::now() + publication_retry_interval;
         driver.wait_checkpoint(CHECKPOINT_WAIT);
     }
+    Ok(())
 }
 
 /// Drive the owner's bounded live outbox retry so deferred publication notifications and
@@ -486,7 +522,11 @@ fn retry_deferred_publications(runtime: &Runtime, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use crate::config::ReplicationRole;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
 
     #[test]
     fn checkpoint_retries_only_backpressure() {
@@ -639,12 +679,9 @@ mod tests {
             CheckpointBehavior::Backpressure,
         ] {
             let signal = Arc::new(CheckpointSignal::new());
-            let failed = AtomicBool::new(false);
             let driver = BusyCheckpointDriver::new(signal.clone(), behavior, 1);
 
-            run_checkpoint_loop(&driver, &signal, &failed, Duration::from_millis(5));
-
-            assert!(!failed.load(Ordering::Acquire));
+            run_checkpoint_loop(&driver, &signal, Duration::from_millis(5)).unwrap();
             assert!(driver.recovered.load(Ordering::Acquire));
             assert!(driver.retry_attempts.load(Ordering::Acquire) >= 2);
             assert!(driver.checkpoints.load(Ordering::Acquire) >= 2);
@@ -654,14 +691,255 @@ mod tests {
     #[test]
     fn checkpoint_loop_fails_closed_when_unhealthy_under_continuous_checkpoints() {
         let signal = Arc::new(CheckpointSignal::new());
-        let failed = AtomicBool::new(false);
         let driver = BusyCheckpointDriver::new(signal.clone(), CheckpointBehavior::Progress, 0);
         driver.healthy.store(false, Ordering::Release);
 
-        run_checkpoint_loop(&driver, &signal, &failed, Duration::from_millis(5));
-
-        assert!(failed.load(Ordering::Acquire));
+        assert!(matches!(
+            run_checkpoint_loop(&driver, &signal, Duration::from_millis(5)),
+            Err(Error::OutcomeUnknown(_))
+        ));
         assert_eq!(driver.retry_attempts.load(Ordering::Acquire), 0);
         assert_eq!(driver.checkpoints.load(Ordering::Acquire), 0);
+    }
+
+    fn open_router(dir: &tempfile::TempDir) -> Result<pool::MicroStoreRouter> {
+        use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+        MicroStoreRouter::open_with_image_capacity(
+            MicroStoreConfig::default(),
+            vec![DiskSpec {
+                disk_id: "approval".into(),
+                control_path: dir.path().join("disk"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+            16 << 20,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+    }
+
+    #[test]
+    fn supervisor_refuses_reopen_after_nonzero_shard_drain_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut starts = 0;
+        let result = crate::supervise(
+            || {
+                starts += 1;
+                open_router(&dir)
+            },
+            |_| Ok(crate::Stop::JournalFenced),
+            |_| panic!("expected fenced shutdown"),
+            |router| {
+                let shards = router.shards();
+                // Pin readers until drain returns so the timeout is deterministic.
+                let _pins = [shards[1].snapshot()?, shards[3].snapshot()?];
+                let result = crate::runtime::drain_shards(&router, Duration::ZERO, None);
+                assert!(shards.iter().all(|shard| shard.is_draining()));
+                result
+            },
+        );
+        assert_eq!(starts, 1);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("shard 1 (resource_exhausted)"), "{error}");
+        assert!(error.contains("shard 3 (resource_exhausted)"), "{error}");
+        assert!(!error.contains("shard 0"), "{error}");
+        Ok(())
+    }
+
+    fn fence_projection(runtime: &Runtime, term: u64) -> Result<()> {
+        use contracts::replication::encode_shard_route;
+        use volume::journal::approval::ReplicatedRecord;
+
+        // Advance one proof before failing the routed projection. A partial
+        // projection must fence even though the hook returned a conflict.
+        runtime.set_shard_project_hook(Arc::new(|_| {
+            Err(Error::conflict(String::from(
+                "secret-token object-key private-payload",
+            )))
+        }));
+        let order = runtime.append_leadership_barrier(term)? + 1;
+        let mutation =
+            encode_shard_route(3, model::binary::Magic::VolumeApprovalBarrier.as_bytes());
+        runtime.append_replicated_batch(&[ReplicatedRecord {
+            order,
+            epoch: 1,
+            term,
+            origin_incarnation: [7; 16],
+            origin_sequence: 1,
+            mutation: &mutation,
+            payload: &[],
+        }])?;
+        assert!(matches!(
+            runtime.project_through(order),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            runtime.require_writable(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+
+        assert_eq!(runtime.journal_failure().unwrap().operation, "project_log");
+        Ok(())
+    }
+
+    #[test]
+    fn journal_fence_requires_reopen_before_worker_restart() -> Result<()> {
+        use pool::MicroStoreRouter;
+        let dir = tempfile::tempdir()?;
+        let start = |router: &MicroStoreRouter| {
+            let shards = router.shards();
+            assert_eq!(shards.len(), 4);
+            ApprovalWorkers::start(
+                &shards
+                    .iter()
+                    .map(|s| (s.owner.as_ref(), 2))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+
+        let router = open_router(&dir)?;
+        let mut workers = start(&router)?;
+        let shards = router.shards();
+        fence_projection(shards[0].runtime(), 1)?;
+        assert!(workers.journal_fenced());
+        workers.stop_and_join()?;
+        assert!(workers.has_failed());
+        let logs = capture.snapshot();
+        let mut diagnostics = logs.lines().filter(|line| {
+            line.contains("shared approval worker failed") && line.contains("project_log")
+        });
+        let diagnostic = diagnostics.next().expect("missing original failure");
+        assert!(diagnostic.contains("gamja-apv-"));
+        assert!(diagnostic.contains("shard_id"));
+        assert!(diagnostic.contains("conflict"));
+        for private in ["secret-token", "object-key", "private-payload"] {
+            assert!(!logs.contains(private));
+        }
+        assert!(diagnostics.next().is_none(), "duplicate failure diagnostic");
+        let failure = workers.failed.0.get().unwrap();
+        assert!(
+            matches!(failure, Error::Conflict(message) if message == "secret-token object-key private-payload")
+        );
+        shards[3].owner.runtime().require_healthy()?;
+        assert!(matches!(start(&router), Err(Error::OutcomeUnknown(_))));
+
+        crate::runtime::drain_shards(&router, Duration::ZERO, None)
+    }
+
+    fn check_replica(node: &crate::AgentNode, role: ReplicationRole, value: &[u8]) -> Result<()> {
+        use crate::replicated_pair::DEFAULT_TEST_SHARD_COUNT;
+        use contracts::storage::{KvBatchOp, encode_tkv1_ops};
+        assert_eq!(node.replication_cluster().unwrap().role(), role);
+        let primary = role == ReplicationRole::Primary;
+        let router = node.microstore_router();
+        let shards = router.shards();
+        assert_eq!(shards.len(), DEFAULT_TEST_SHARD_COUNT);
+        for shard in shards.iter() {
+            let mut key = b"\x82ops/snap_sched/fence-".to_vec();
+            key.extend_from_slice(&shard.shard_id.to_be_bytes());
+            let encoded = encode_tkv1_ops(
+                [KvBatchOp::Put(
+                    &key,
+                    if primary { value } else { b"denied" },
+                )],
+                128,
+            )?;
+            let write = shard
+                .kv_durability()
+                .commit_kv_ops(u64::from(shard.shard_id) + 1, &encoded);
+            if primary {
+                assert!(write?);
+                shard.runtime().read_fence()?;
+            } else {
+                assert!(matches!(write, Err(Error::Conflict(_))), "{write:?}");
+            }
+            assert_eq!(shard.snapshot()?.get(&key)?.as_deref(), Some(value));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fenced_agent_replays_after_live_demotion_and_process_restart() -> Result<()> {
+        use crate::{
+            AgentNode, Stop,
+            config::ReplicationRole::{Follower, Primary},
+            replicated_pair::{K4ReplicatedAgentPair, gid},
+        };
+        use contracts::{agent::PromoteTermRequest, replication::AuthorityTerm};
+
+        const ROOT: &str = "FENCED_AGENT_TEST_ROOT";
+        let Some(root) = std::env::var_os(ROOT) else {
+            let dir = tempfile::tempdir()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("--exact")
+                .arg("lifecycle::approval::tests::fenced_agent_replays_after_live_demotion_and_process_restart")
+                .arg("--nocapture")
+                .env(ROOT, dir.path())
+                .env("TMPDIR", dir.path())
+                .status()?;
+            assert!(status.success());
+            // The peer has exited. Only local durable term and journal state can
+            // keep this stale Primary fenced and supply the committed values.
+            let cfg = crate::AgentConfig::read(&dir.path().join("primary.toml"))?;
+            let node = AgentNode::start(cfg)?;
+            check_replica(&node, Follower, b"after-reopen")?;
+            return node.shutdown();
+        };
+        let root = std::path::Path::new(&root);
+        let mut pair = K4ReplicatedAgentPair::start_in(root, "fenced", 27, 1, false)?;
+        let cfg = pair.primary_cfg.clone();
+        model::fs::atomic_write(
+            &root.join("primary.toml"),
+            toml::to_string(&cfg).unwrap().as_bytes(),
+            Some(0o600),
+        )?;
+        let mut first = pair.primary.take();
+        let mut starts = 0;
+        let mut committed = None;
+        crate::supervise(
+            || {
+                starts += 1;
+                match first.take() {
+                    Some(node) => Ok(node),
+                    None => AgentNode::start(cfg.clone()),
+                }
+            },
+            |node| {
+                assert_eq!(node.rpc_addr(), cfg.network.rpc_bind);
+                let runtime = node.pool_runtime().unwrap();
+                if let Some(order) = committed {
+                    assert!(runtime.journal_failure().is_none());
+                    assert_eq!(runtime.projected_order(), order);
+                    assert_eq!(runtime.last_order(), order + 2);
+                    check_replica(node, Follower, b"original")?;
+                    check_replica(pair.follower(), Primary, b"after-reopen")?;
+                    check_replica(node, Follower, b"after-reopen")?;
+                    return Ok(Stop::Shutdown);
+                }
+                check_replica(node, Primary, b"original")?;
+                check_replica(pair.follower(), Follower, b"original")?;
+                pair.follower()
+                    .replication_cluster()
+                    .unwrap()
+                    .promote_term(PromoteTermRequest {
+                        group: gid(27),
+                        new_term: AuthorityTerm(2),
+                        min_required_order: runtime.projected_order(),
+                        peers: vec![],
+                        force_subquorum: false,
+                    })?;
+                check_replica(node, Follower, b"original")?;
+                // Simulate a partial projection of a stale term-1 suffix. Only
+                // the prefix committed by quorum may be visible on reopen.
+                committed = Some(runtime.projected_order());
+                fence_projection(&runtime, 1)?;
+                crate::serve_owner(node)
+            },
+            AgentNode::shutdown,
+            AgentNode::shutdown_for_reopen,
+        )?;
+        assert_eq!(starts, 2);
+        pair.shutdown()
     }
 }
