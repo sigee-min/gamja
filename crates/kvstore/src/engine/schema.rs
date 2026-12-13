@@ -162,9 +162,33 @@ pub struct KeyMeta {
 }
 
 impl KeyMeta {
+    pub(super) fn fresh(kind: KeyType, version: u64, prev: Option<&Self>) -> Self {
+        KeyMeta {
+            kind,
+            version,
+            rev: KeyMeta::next_rev(prev),
+            incarnation: u128::from(version),
+            exp_ms: None,
+            val: None,
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
     /// Deterministic millisecond liveness check (`kind != Deleted && exp_ms > now_ms`).
     pub const fn is_live(&self, now_ms: u64) -> bool {
         !matches!(self.kind, KeyType::Deleted) && is_live(self.exp_ms, now_ms)
+    }
+
+    /// A saturated revision no longer proves the absence of intervening edits.
+    pub(super) fn same_fence(&self, other: &Self) -> bool {
+        self.rev != u64::MAX
+            && self.rev == other.rev
+            && self.version == other.version
+            && self.incarnation == other.incarnation
+            && self.kind == other.kind
+            && self.exp_ms == other.exp_ms
     }
 
     /// Monotonic revision bump for optimistic CAS concurrency control.

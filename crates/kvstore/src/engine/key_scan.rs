@@ -16,7 +16,6 @@ use crate::resp::RespValue;
 mod pattern;
 
 const DEFAULT_SCAN_COUNT: usize = 10;
-const MAX_SCAN_PAGES_PER_CALL: usize = 16;
 
 /// `DEL key [key ...]`
 pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
@@ -117,26 +116,21 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
         pk_by_arg.push(pk);
     }
 
-    let items = match engine.batch_get_fences(&meta_keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-
-    let now = engine.now_ms();
-    let mut live_pks = HashSet::with_capacity(items.len());
-    for item in items {
-        let (pk, meta) = match super::multi_get::parse_batch_meta(item) {
-            Ok(pair) => pair,
-            Err(e) => return e,
-        };
-        if meta.is_live(now) {
-            live_pks.insert(pk);
-        }
+    let mut view = super::multi_get::RootView::default();
+    if let Err(e) = view.collect(engine, &meta_keys, None) {
+        return e;
     }
-
+    let now = engine.now_ms();
+    if let Err(e) = view.validate(engine) {
+        return e;
+    }
     let count = pk_by_arg
         .iter()
-        .filter(|pk| live_pks.contains(pk.as_str()))
+        .filter(|pk| {
+            view.roots
+                .get(pk.as_str())
+                .is_some_and(|meta| meta.is_live(now))
+        })
         .count();
     RespValue::integer(count as i64)
 }
@@ -324,27 +318,26 @@ pub(super) fn cmd_scan(
     let pattern = pattern.map(pattern::ScanPattern::compile);
     let now = engine.now_ms();
     let mut results = Vec::new();
-    let mut pages_queried = 0usize;
     // Reserve the outer array and shortest cursor. The nested array grows
     // through push(), and a continuation can require extra cursor digits.
     let terminal = RespValue::bulk("0");
     if let Err(e) = budget.reserve_scan_frame(&terminal) {
         return e;
     }
-    while stripe < KEYSPACE_STRIPES {
+    // The stripe index has no revision fence. Return a single query page,
+    // including empty pages after MATCH or expiry.
+    if stripe < KEYSPACE_STRIPES {
         let pk = match schema::stripe_pk(ks, stripe) {
             Ok(pk) => pk,
             Err(e) => return e,
         };
         let exclusive_start = start_sk.take().map(|sk| schema::table_key(pk.clone(), sk));
-        let remaining = count.saturating_sub(results.len()).max(1);
-        let page_limit = budget.page_limit(remaining.min(MAX_QUERY_LIMIT));
+        let page_limit = budget.page_limit(count);
 
         let resp = match engine.query_pk(&pk, QuerySkFilter::All, page_limit, exclusive_start) {
             Ok(r) => r,
             Err(e) => return e,
         };
-        pages_queried += 1;
 
         for mut item in resp.items {
             let exp_ms = match schema::get_u64_attr(&item, ATTR_EXP_MS) {
@@ -381,9 +374,6 @@ pub(super) fn cmd_scan(
             });
         } else {
             stripe += 1;
-        }
-        if results.len() >= count || pages_queried >= MAX_SCAN_PAGES_PER_CALL {
-            break;
         }
     }
 

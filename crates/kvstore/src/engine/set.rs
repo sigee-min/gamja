@@ -273,7 +273,7 @@ pub(super) fn cmd_smembers(
             None => break,
         }
     }
-    RespValue::Set(out)
+    engine.finish_collection(&pk, &meta, RespValue::Set(out))
 }
 
 /// `SISMEMBER key member`
@@ -298,11 +298,12 @@ pub fn cmd_sismember(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespVa
         Ok(sk) => sk,
         Err(e) => return e,
     };
-    match engine.get_item(schema::table_key(pk, sk)) {
+    let reply = match engine.get_item(schema::table_key(&pk, sk)) {
         Ok(Some(_)) => RespValue::integer(1),
         Ok(None) => RespValue::integer(0),
         Err(e) => e,
-    }
+    };
+    engine.finish_collection(&pk, &meta, reply)
 }
 
 /// `SCARD key`

@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use contracts::table::{AttributeValue, Item, TableKey};
+use std::collections::BTreeMap;
 
 use super::{
     KvEngine, ReplyBudget, aggregate_header_len,
@@ -18,15 +19,83 @@ pub(super) fn parse_batch_meta(mut item: Item) -> Result<(String, KeyMeta), Resp
     Ok((pk, schema::parse_meta(item)?))
 }
 
+/// Optimistic command snapshot. Each first observation precedes the start
+/// of validation. Matching revisions prove a common cut at that instant,
+/// including across shards and retries. A missing R also needs its permanent
+/// M fence to exclude create/delete ABA between the two observations.
+#[derive(Default)]
+pub(super) struct RootView {
+    pub roots: BTreeMap<String, KeyMeta>,
+    absent: BTreeMap<String, Option<u64>>,
+}
+
+impl RootView {
+    pub fn collect(
+        &mut self,
+        engine: &KvEngine,
+        keys: &[TableKey],
+        string_time: Option<u64>,
+    ) -> Result<Vec<(String, Bytes)>, RespValue> {
+        let projection = string_time
+            .is_none()
+            .then(|| format!("{ATTR_PK},{}", super::storage::fence_columns()));
+        let rows = engine.read_roots(keys, projection.as_deref(), &mut self.absent)?;
+        let mut values = Vec::new();
+        for item in rows {
+            let (pk, mut meta) = parse_batch_meta(item)?;
+            self.absent.remove(&pk);
+            let payload = meta.val.take();
+            if let Some(now) = string_time
+                && meta.is_live(now)
+                && meta.kind == schema::KeyType::String
+            {
+                values.push((pk.clone(), Bytes::from(payload.unwrap_or_default())));
+            }
+            self.roots.insert(pk, meta);
+        }
+        Ok(values)
+    }
+
+    pub fn validate(&self, engine: &KvEngine) -> Result<(), RespValue> {
+        if self.roots.len() + self.absent.len() <= 1 {
+            return Ok(());
+        }
+        let keys: Vec<_> = self
+            .roots
+            .keys()
+            .chain(self.absent.keys())
+            .map(|pk| schema::table_key(pk, schema::META_SK))
+            .collect();
+        for chunk in keys.chunks(contracts::table::MAX_BATCH_GET_ITEMS) {
+            let mut check = Self::default();
+            check.collect(engine, chunk, None)?;
+            for (pk, current) in check.roots {
+                if !self
+                    .roots
+                    .get(&pk)
+                    .is_some_and(|old| old.same_fence(&current))
+                {
+                    return Err(super::storage::conflict_err());
+                }
+            }
+            for (pk, mark) in check.absent {
+                if self.absent.get(&pk) != Some(&mark) {
+                    return Err(super::storage::conflict_err());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ReplyBudget {
     /// Remember the first output slot even for misses. Only the current
     /// bounded batch needs scratch values, and duplicates share Bytes.
     pub(super) fn multi_get(
         mut self,
-        engine: &KvEngine,
+        mut read: impl FnMut(&[TableKey]) -> Result<Vec<(String, Bytes)>, RespValue>,
         mut rest: &[Bytes],
         key: impl Fn(&Bytes) -> Result<(String, TableKey), RespValue>,
-        decode: impl Fn(Item) -> Result<Option<(String, Bytes)>, RespValue>,
     ) -> RespValue {
         use std::collections::{HashMap, hash_map::Entry};
         let mut first = HashMap::new();
@@ -50,19 +119,11 @@ impl ReplyBudget {
             }
             let mut values = HashMap::new();
             if !keys.is_empty() {
-                let rows = match engine.batch_get_chunked(&keys) {
+                let rows = match read(&keys) {
                     Ok(rows) => rows,
                     Err(e) => return e,
                 };
-                for row in rows {
-                    match decode(row) {
-                        Ok(Some((id, value))) => {
-                            values.insert(id, value);
-                        }
-                        Ok(None) => {}
-                        Err(e) => return e,
-                    }
-                }
+                values.extend(rows);
             }
             let mut ids = ids.into_iter();
             for raw in chunk {

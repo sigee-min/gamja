@@ -1,7 +1,7 @@
 mod common;
 
 use common::{InMemoryTablePort, MockClock, exec};
-use contracts::table::{MAX_ITEM_BYTES, TableId, validated_item_bytes};
+use contracts::table::{MAX_BATCH_GET_ITEMS, MAX_ITEM_BYTES, TableId, validated_item_bytes};
 use kvstore::{
     KvEngine, RespValue, SessionState,
     engine::schema::{ERR_WRONGTYPE, MAX_CMD_KEYS},
@@ -38,24 +38,33 @@ fn retained_bytes(size: usize) -> usize {
             RespValue::ok()
         );
     }
-    // read_batch retains every returned item until the last chunk completes.
+    // The initial read retains its rows through the final chunk. Validation
+    // releases each projected page separately, so measure the larger pass.
     let retained = Arc::new(AtomicUsize::new(0));
-    let total = retained.clone();
+    let peak = retained.clone();
+    let mut total = 0;
+    let mut rows = 0;
     *table.read_observer.lock() = Some(Box::new(move |projection, items| {
         assert_eq!(projection, Some("pk,t,v,r,inc,exp_ms"));
         for item in items {
             assert!(!item.contains_key("val"));
-            total.fetch_add(
-                validated_item_bytes(item, MAX_ITEM_BYTES).unwrap_or_else(|e| panic!("{e}")),
-                SeqCst,
-            );
+            total += validated_item_bytes(item, MAX_ITEM_BYTES).unwrap_or_else(|e| panic!("{e}"));
+            rows += 1;
+            if rows == MAX_CMD_KEYS {
+                peak.fetch_max(total, SeqCst);
+                rows = 0;
+                total = 0;
+            }
         }
     }));
     table.unprocessed_get_remaining.store(1, SeqCst);
     let mut args = vec!["EXISTS"];
     args.extend(keys.iter().map(String::as_str));
     assert_eq!(exec(&engine, &mut session, &args), RespValue::integer(1024));
-    assert_eq!(table.batch_get_calls.load(SeqCst), 12);
+    assert_eq!(
+        table.batch_get_calls.load(SeqCst),
+        2 * MAX_CMD_KEYS.div_ceil(MAX_BATCH_GET_ITEMS) + 1
+    );
     retained.load(SeqCst)
 }
 
