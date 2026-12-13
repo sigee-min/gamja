@@ -110,6 +110,8 @@ pub struct PlatformTableAutopilotStore {
     lease_ttl_ms: u64,
     bootstrap_mode: Tier2ApprovalMode,
     held_epoch: AtomicU64,
+    // A failed policy put may still arrive. Only a higher epoch can retire it.
+    uncertain_policy_epoch: AtomicU64,
     audit_mirror: Mutex<AuditMirrorDiagnostics>,
 }
 
@@ -159,6 +161,7 @@ impl PlatformTableAutopilotStore {
             lease_ttl_ms,
             bootstrap_mode: Tier2ApprovalMode::default(),
             held_epoch: AtomicU64::new(0),
+            uncertain_policy_epoch: AtomicU64::new(0),
             audit_mirror: Mutex::default(),
         })
     }
@@ -176,6 +179,13 @@ impl PlatformTableAutopilotStore {
     pub fn held_epoch(&self) -> Option<u64> {
         let epoch = self.held_epoch.load(Ordering::Acquire);
         (epoch > 0).then_some(epoch)
+    }
+
+    // Keep the held epoch visible for release and for the engine's reload
+    // guard. Only a reconciled epoch may authorize work or be renewed.
+    fn usable_epoch(&self) -> Option<u64> {
+        self.held_epoch()
+            .filter(|&epoch| epoch > self.uncertain_policy_epoch.load(Ordering::Acquire))
     }
 
     fn read_lease(&self) -> std::result::Result<Option<ReplicaLeaseRecord>, String> {
@@ -218,7 +228,7 @@ impl PlatformTableAutopilotStore {
 
     /// Atomically verify and renew this replica's leader lease at `at_ms` via CAS.
     pub fn verify_lease_at(&self, at_ms: u64) -> std::result::Result<u64, String> {
-        let Some(my_epoch) = self.held_epoch() else {
+        let Some(my_epoch) = self.usable_epoch() else {
             return Err(format!(
                 "autopilot replica '{}' does not hold the active leader lease",
                 self.holder_id
@@ -523,6 +533,7 @@ mod tests {
     use crate::{
         ApprovalCardStatus, AutopilotConfig, AutopilotEngine, BoxFuture, ClusterBackend,
         PrescriptionStatus, Tier0Tool, Tier1Action, Tier2Action, coalescer::AlertEvent,
+        playbooks::ExecutionContext,
     };
     use contracts::{
         events::EventSeverity,
@@ -540,12 +551,18 @@ mod tests {
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
+    enum PolicyFault {
+        Delay,
+        LoseReply,
+    }
+
     #[derive(Default)]
     struct MockCasPlatformTable {
         tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
         fail_audit_once: AtomicU64,
-        fail_policy: AtomicU64,
+        policy_fault: Mutex<Option<PolicyFault>>,
+        delayed_policy: Mutex<Option<PutItemReq>>,
         before_lease_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         before_policy_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         items: Mutex<BTreeMap<(TableId, String), Item>>,
@@ -558,7 +575,8 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 items: Mutex::new(BTreeMap::new()),
                 fail_audit_once: AtomicU64::default(),
-                fail_policy: AtomicU64::default(),
+                policy_fault: Mutex::default(),
+                delayed_policy: Mutex::default(),
                 before_lease_put: Mutex::default(),
                 before_policy_put: Mutex::default(),
             })
@@ -662,8 +680,12 @@ mod tests {
                     pause();
                 }
             }
+            let mut lose_reply = false;
             if req.item.contains_key("mode") {
-                if self.fail_policy.swap(0, Ordering::Relaxed) != 0 {
+                let fault = self.policy_fault.lock().take();
+                lose_reply = matches!(fault, Some(PolicyFault::LoseReply));
+                if matches!(fault, Some(PolicyFault::Delay)) {
+                    *self.delayed_policy.lock() = Some(req.clone());
                     return Err(Error::backend_message("interrupted policy write"));
                 }
                 let pause = self.before_policy_put.lock().take();
@@ -687,6 +709,9 @@ mod tests {
                 return Err(Error::Conflict("ConditionalCheckFailedException".into()));
             }
             guard.insert(k, req.item.clone());
+            if lose_reply {
+                return Err(Error::backend_message("policy reply lost"));
+            }
             Ok(PutItemResp { attributes: None })
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -814,7 +839,7 @@ mod tests {
         use Tier2ApprovalMode::{Advisory, ManualOnly};
         let table = MockCasPlatformTable::new();
         let a = replica(&table, "a", Advisory);
-        table.fail_policy.store(1, Ordering::Relaxed);
+        *table.policy_fault.lock() = Some(PolicyFault::Delay);
         assert!(a.try_become_leader(100).is_err());
         assert_eq!(a.held_epoch(), None);
         assert_eq!(a.read_lease().unwrap().unwrap().policy_init_epoch, 0);
@@ -1145,40 +1170,110 @@ mod tests {
         assert_eq!(backend.calls.load(AtomicOrdering::Acquire), 1);
     }
 
+    struct NoopBackend;
+    impl ClusterBackend for NoopBackend {
+        fn execute_tier0<'a>(
+            &'a self,
+            _: &'a Tier0Tool,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+        fn execute_tier1<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _: &'a Tier2Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+    }
+
+    fn durable_engine(store: &Arc<PlatformTableAutopilotStore>) -> AutopilotEngine {
+        AutopilotEngine::with_durability(
+            AutopilotConfig::default(),
+            Arc::new(NoopBackend),
+            store.clone(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lost_policy_reply_blocks_auto_review_until_same_holder_reacquires_and_reloads() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", AutoApprove));
+        store.try_become_leader(now_ms()).unwrap();
+        let mut engine = durable_engine(&store);
+        assert_eq!(engine.tier2_approval_mode(), AutoApprove);
+        *table.policy_fault.lock() = Some(PolicyFault::LoseReply);
+        assert!(engine.set_tier2_approval_mode(ManualOnly).is_err());
+        assert_eq!(engine.policy_epoch(), None);
+        assert_eq!(engine.tier2_approval_mode(), ManualOnly);
+        assert!(store.verify_replica_fence().is_err());
+        let alert = AlertEvent {
+            event_id: "uncertain-policy".into(),
+            cluster: "prod".into(),
+            zone: "az-a".into(),
+            subject: "node-01".into(),
+            event_type: "io.gamja.cluster.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: now_ms(),
+            summary: "node degraded".into(),
+            details: serde_json::json!({ "offline_nodes": 1 }),
+        };
+        assert!(engine.decide_now(alert.clone()).await.is_err());
+        assert!(engine.approval_cards().is_empty());
+        assert!(engine.reload_from_durability().is_err());
+        assert!(engine.set_tier2_approval_mode(AutoApprove).is_err());
+
+        assert_eq!(
+            store.try_become_leader(now_ms()).unwrap(),
+            LeaseAcquireOutcome::Leader { fence_epoch: 2 }
+        );
+        assert!(engine.set_tier2_approval_mode(AutoApprove).is_err());
+        engine.reload_from_durability().unwrap();
+        assert_eq!(engine.policy_epoch(), Some(2));
+        assert_eq!(engine.tier2_approval_mode(), ManualOnly);
+        let decision = engine.decide_now(alert).await.unwrap();
+        assert_eq!(
+            decision.blocked_cards[0].status,
+            ApprovalCardStatus::Pending
+        );
+        assert!(decision.blocked_cards[0].ai_review.is_none());
+        store.release_lease().unwrap();
+        let restarted = Arc::new(replica(&table, "b", AutoApprove));
+        restarted.try_become_leader(now_ms()).unwrap();
+        assert_eq!(durable_engine(&restarted).tier2_approval_mode(), ManualOnly);
+    }
+
+    #[test]
+    fn delayed_policy_write_cannot_overwrite_later_acknowledged_selection() {
+        use Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", ManualOnly));
+        store.try_become_leader(now_ms()).unwrap();
+        let mut engine = durable_engine(&store);
+        *table.policy_fault.lock() = Some(PolicyFault::Delay);
+        assert!(engine.set_tier2_approval_mode(AutoApprove).is_err());
+        let delayed = table.delayed_policy.lock().take().unwrap();
+        assert!(store.save_mode(Advisory).is_err());
+        store.try_become_leader(now_ms()).unwrap();
+        engine.reload_from_durability().unwrap();
+        assert_eq!(engine.tier2_approval_mode(), ManualOnly);
+        engine.set_tier2_approval_mode(Advisory).unwrap();
+        assert!(matches!(table.put_item(&delayed), Err(Error::Conflict(_))));
+        assert_eq!(store.load_mode().unwrap(), Some(Advisory));
+        assert_eq!(engine.tier2_approval_mode(), Advisory);
+    }
+
     #[tokio::test]
     async fn audit_checkpoint_persists_across_eviction_and_rejects_tamper_on_restart() {
-        use crate::{
-            AlertEvent, AutopilotConfig, AutopilotEngine,
-            playbooks::{BoxFuture, ClusterBackend, ExecutionContext},
-            policy::{Tier0Tool, Tier1Action, Tier2Action},
-        };
-        use contracts::events::EventSeverity;
-        use std::sync::Arc;
-
-        struct NoopBackend;
-        impl ClusterBackend for NoopBackend {
-            fn execute_tier0<'a>(
-                &'a self,
-                _: &'a Tier0Tool,
-            ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-                Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-            }
-            fn execute_tier1<'a>(
-                &'a self,
-                _: &'a Tier1Action,
-                _: &'a ExecutionContext,
-            ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-                Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-            }
-            fn execute_tier2_approved<'a>(
-                &'a self,
-                _: &'a Tier2Action,
-                _: &'a ExecutionContext,
-            ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
-                Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
-            }
-        }
-
         let mock = MockCasPlatformTable::new();
         let store1 =
             Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
