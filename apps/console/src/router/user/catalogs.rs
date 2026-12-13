@@ -36,7 +36,7 @@ impl UserRouterState {
     ) -> ApiResult<serde_json::Value> {
         match (is_get, is_post, path) {
             (true, false, "/console/api/user/branches") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let scope = parse_scope_query(&params)?;
                 let list = self
                     .user_ops
@@ -49,7 +49,7 @@ impl UserRouterState {
                 Ok(to_val(self.user_ops.user_create_branch(auth, req).await?)?)
             }
             (true, false, "/console/api/user/branches/diff") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let req = parse_diff_from_query(&params)?;
                 let entries = self.user_ops.user_diff_branches(auth, &req).await?;
                 Ok(serde_json::json!({
@@ -80,7 +80,7 @@ impl UserRouterState {
                 }))
             }
             (true, false, "/console/api/user/branches/resolve-as-of") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let pt = parse_as_of_from_query(&params)?;
                 let generation = self.user_ops.user_resolve_as_of(auth, pt).await?;
                 Ok(serde_json::json!({ "generation": generation }))
@@ -105,7 +105,7 @@ impl UserRouterState {
     ) -> ApiResult<serde_json::Value> {
         match (is_get, is_post, path) {
             (true, false, "/console/api/user/projections") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let source_kind = query_param(&params, "source_kind");
                 let list = self
                     .user_ops
@@ -154,7 +154,7 @@ impl UserRouterState {
     ) -> ApiResult<serde_json::Value> {
         match (is_get, is_post, path) {
             (true, false, "/console/api/user/autorag") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let bucket = query_param(&params, "bucket");
                 let policies = self.user_ops.user_list_autorag(auth, bucket).await?;
                 Ok(serde_json::json!({ "policies": policies }))
@@ -163,7 +163,7 @@ impl UserRouterState {
                 if p.starts_with("/console/api/user/autorag/") && p.ends_with("/dlq") =>
             {
                 let policy_id = parse_dlq_get_policy_id(p, "/console/api/user/autorag/")?;
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let limit = parse_dlq_limit(&params)?;
                 let after = query_param(&params, "after");
                 let page = self

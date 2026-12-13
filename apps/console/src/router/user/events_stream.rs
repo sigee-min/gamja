@@ -219,7 +219,7 @@ pub(super) fn parse_last_event_id(headers: &http::HeaderMap) -> Result<Option<St
 }
 
 fn parse_stream_query(query: &str) -> Result<(Option<String>, Option<String>)> {
-    let params = parse_query(query);
+    let params = parse_query(query)?;
     let types = validate_query_opt("types", query_param(&params, "types"))?;
     let function = validate_query_opt("function", query_param(&params, "function"))?;
     Ok((types, function))

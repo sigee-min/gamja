@@ -30,7 +30,7 @@ impl UserRouterState {
                 Ok(to_val(self.user_ops.presign_object(ctx.auth, req).await?)?)
             }
             UserExactRoute::ObjectsSummary => {
-                let params = parse_query(ctx.query);
+                let params = parse_query(ctx.query)?;
                 let bucket = query_param(&params, "bucket").ok_or(Error::InvalidArgument(
                     "bucket query parameter required".into(),
                 ))?;

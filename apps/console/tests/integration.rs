@@ -1138,6 +1138,22 @@ async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<(
     let body = serde_json::to_string(&req).unwrap();
     let path = "/console/api/user/stack-branches";
 
+    let full = (0..16)
+        .map(|i| format!("k{i}=v"))
+        .collect::<Vec<_>>()
+        .join("&");
+    for suffix in [
+        format!("?{full}&cursor=next"),
+        format!("?{full}&prefix=restricted"),
+        "?cursor=a&%63ursor=b".into(),
+        "?limit=1&limit=2".into(),
+        "/get?name=a&name=b".into(),
+    ] {
+        let response = fx.a.get(&format!("{path}{suffix}")).await;
+        assert_eq!(response.status, 400, "{suffix}");
+        assert_eq!(fx.h.branch_state.stack_calls.load(Ordering::SeqCst), 0);
+    }
+
     for (role, can_create, can_read_second, status, call_count) in [
         ("stack-no-create", false, true, 403, 0),
         ("stack-no-second-read", true, false, 403, 0),

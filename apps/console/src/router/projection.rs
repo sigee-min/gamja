@@ -23,7 +23,7 @@ impl AdminRouterState {
         let projections = &self.catalogs.projections;
         match (is_get, is_post, path) {
             (true, false, "/console/api/admin/projections") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let source_kind = query_param(&params, "source_kind");
                 let list = projections.list_projections(source_kind)?;
                 Ok(serde_json::json!({ "projections": list }))

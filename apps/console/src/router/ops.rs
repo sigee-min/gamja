@@ -63,7 +63,7 @@ impl AdminRouterState {
     pub(super) async fn handle_ops(&self, ctx: AdminRouteCtx<'_>) -> Result<serde_json::Value> {
         match (ctx.method, ctx.path) {
             (AdminRouteMethod::Get, "/console/api/ops/telemetry") => {
-                let params = parse_query(ctx.query);
+                let params = parse_query(ctx.query)?;
                 let window = match params.get("window").map(String::as_str) {
                     Some("5m") => RollupWindow::FiveMin,
                     Some("1h") => RollupWindow::OneHour,

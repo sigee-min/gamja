@@ -25,7 +25,7 @@ impl AdminRouterState {
         let branches = &self.catalogs.branches;
         match (is_get, is_post, path) {
             (true, false, "/console/api/admin/branches") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let scope = parse_scope_query(&params)?;
                 let list = branches.list_branches(scope.as_ref())?;
                 Ok(serde_json::json!({ "branches": list }))
@@ -38,7 +38,7 @@ impl AdminRouterState {
                 to_val(branches.create_branch(&req)?)
             }
             (true, false, "/console/api/admin/branches/diff") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let req = parse_diff_from_query(&params)?;
                 let entries = branches.diff_branches(&req)?;
                 Ok(serde_json::json!({
@@ -69,7 +69,7 @@ impl AdminRouterState {
                 }))
             }
             (true, false, "/console/api/admin/branches/resolve-as-of") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let pt = parse_as_of_from_query(&params)?;
                 let generation = branches.resolve_as_of(pt)?;
                 Ok(serde_json::json!({ "generation": generation }))

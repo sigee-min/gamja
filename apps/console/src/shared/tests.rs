@@ -149,7 +149,7 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
             && M::user_to_response(&UserApiError::Core(Error::NotFound)).status() == S::NOT_FOUND
     );
 
-    let p = parse_query("since_seq=42&limit=25&bucket=logs&empty=");
+    let p = parse_query("since_seq=42&limit=25&bucket=logs&empty=").unwrap();
     #[derive(Default, Deserialize, PartialEq, Debug)]
     struct Opt {
         flag: bool,
@@ -159,7 +159,8 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
             && query_param(&p, "bucket") == Some("logs")
             && query_param(&p, "empty").is_none()
             && query_param(&p, "missing").is_none()
-            && parse_seq_limit_query(&parse_query("since_seq=bad&limit=nope"), 50) == (0, 50)
+            && parse_seq_limit_query(&parse_query("since_seq=bad&limit=nope").unwrap(), 50)
+                == (0, 50)
             && parse_bounded_limit(None, 100, 1024, "b").unwrap() == 100
             && parse_bounded_limit(Some(0), 100, 1024, "b").is_err()
             && parse_bounded_limit(Some(1025), 100, 1024, "b").is_err()

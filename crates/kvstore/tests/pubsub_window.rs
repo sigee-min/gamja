@@ -75,7 +75,7 @@ async fn wait_until(what: &str, mut cond: impl AsyncFnMut() -> bool) {
     }
 }
 
-/// Wait until the broker completed at least two more poll queries (one full cycle).
+/// Wait for two more page queries to start. This can be less than one full cycle.
 async fn settle(broker: &PubSubBroker) {
     let start = broker.ddb_poll_count();
     wait_until("poll cycle", async || broker.ddb_poll_count() >= start + 2).await;
@@ -326,13 +326,15 @@ async fn same_timestamp_rows_spanning_pages_are_delivered_once_up_to_the_band_ed
 
     // Advance until the rows' millisecond is exactly the observation-band floor (still
     // read and remembered), then one millisecond past it (pruned and no longer queried).
-    for _ in 0..4 {
-        clock.advance_ms(SKEW / 2);
-        settle(&reader).await;
+    // A new subscriber on this stripe is confirmed only after a full pass that
+    // started after registration. Counting page queries can advance the clock
+    // mid-pass and manufacture a window gap on a slow runner.
+    for step in [SKEW / 2, SKEW / 2, SKEW / 2, SKEW / 2, 1] {
+        clock.advance_ms(step);
+        let probe = subscribe(&reader, "orders").await.unwrap();
+        reader.disconnect(probe.id()).await;
+        assert!(sub.try_recv().is_err(), "unexpected delivery");
     }
-    assert_quiet(&reader, &mut sub).await;
-    clock.advance_ms(1);
-    assert_quiet(&reader, &mut sub).await;
     assert_eq!(reader.counters().skew_dropped, 0);
     assert!(!sub.is_disconnected());
     reader.shutdown().await;

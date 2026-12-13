@@ -45,22 +45,26 @@ pub const OVERLAY_LIVE: u8 = 0x01;
 /// Overlay-history absent marker byte (`0x02`: key was not in the parent overlay at cutoff).
 pub const OVERLAY_ABSENT: u8 = 0x02;
 
-/// Encode the dataset prefix for object branch keys: `\x82obj/<dataset_be8>/`.
-pub fn branch_obj_prefix(dataset: DatasetId) -> Vec<u8> {
-    let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9);
+const OBJ_PREFIX_LEN: usize = BRANCH_OBJ_PREFIX.len() + size_of::<u64>() + 1;
+
+fn append_obj_prefix(out: &mut Vec<u8>, dataset: DatasetId) {
     out.extend_from_slice(BRANCH_OBJ_PREFIX);
     out.extend_from_slice(&dataset.0.to_be_bytes());
     out.push(b'/');
+}
+
+/// Encode the dataset prefix for object branch keys: `\x82obj/<dataset_be8>/`.
+pub fn branch_obj_prefix(dataset: DatasetId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(OBJ_PREFIX_LEN);
+    append_obj_prefix(&mut out, dataset);
     out
 }
 
 /// Encode the canonical object branch key: `\x82obj/<dataset_be8>/<key>`.
 pub fn branch_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
     validate_object_key_len(key)?;
-    let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9 + key.len());
-    out.extend_from_slice(BRANCH_OBJ_PREFIX);
-    out.extend_from_slice(&dataset.0.to_be_bytes());
-    out.push(b'/');
+    let mut out = Vec::with_capacity(OBJ_PREFIX_LEN + key.len());
+    append_obj_prefix(&mut out, dataset);
     out.extend_from_slice(key.as_bytes());
     Ok(out)
 }
@@ -200,16 +204,8 @@ pub fn encode_receipt_entry_meta(
 ) -> Result<Vec<u8>> {
     model::validate_meta(application_metadata)?;
     let mut out = Vec::with_capacity(1 + 8 + 4 + application_metadata.len());
-    match modified_secs {
-        Some(ts) => {
-            out.push(1);
-            out.extend_from_slice(&ts.to_be_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0u64.to_be_bytes());
-        }
-    }
+    out.push(u8::from(modified_secs.is_some()));
+    out.extend_from_slice(&modified_secs.unwrap_or_default().to_be_bytes());
     out.extend_from_slice(
         &model::binary::checked_u32_len(
             application_metadata.len(),
@@ -246,5 +242,58 @@ pub fn encode_object_preimage_bytes(
     match preimage {
         None => Ok(encode_deleted_object_entry()),
         Some((receipt, metadata)) => encode_object_receipt_preimage(receipt, metadata),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_prefix_appends_in_place_and_matches_full_key() -> Result<()> {
+        for (id, expected) in [
+            (0, b"\x82obj/\0\0\0\0\0\0\0\0/"),
+            (
+                0x0102030405060708,
+                b"\x82obj/\x01\x02\x03\x04\x05\x06\x07\x08/",
+            ),
+            (u64::MAX, b"\x82obj/\xff\xff\xff\xff\xff\xff\xff\xff/"),
+        ] {
+            let dataset = DatasetId(id);
+            let mut buf = Vec::with_capacity(1 + expected.len());
+            buf.push(42);
+            let ptr = buf.as_ptr();
+            append_obj_prefix(&mut buf, dataset);
+            assert_eq!(ptr, buf.as_ptr());
+            assert_eq!(buf[0], 42);
+            assert_eq!(&buf[1..], expected);
+            let prefix = branch_obj_prefix(dataset);
+            assert_eq!(prefix, expected);
+            let key = branch_obj_key(dataset, "a/b")?;
+            assert_eq!(key.strip_prefix(prefix.as_slice()), Some(b"a/b".as_slice()));
+            assert!(branch_obj_key(dataset, "").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_timestamp_preserves_presence_and_width() -> Result<()> {
+        for (stamp, header) in [
+            (None, b"\0\0\0\0\0\0\0\0\0"),
+            (Some(0), b"\x01\0\0\0\0\0\0\0\0"),
+            (
+                Some(0x0102030405060708),
+                b"\x01\x01\x02\x03\x04\x05\x06\x07\x08",
+            ),
+            (Some(u64::MAX), b"\x01\xff\xff\xff\xff\xff\xff\xff\xff"),
+        ] {
+            let bytes = encode_receipt_entry_meta(stamp, b"m")?;
+            assert_eq!(&bytes[..9], header);
+            assert_eq!(&bytes[9..], b"\0\0\0\x01m");
+            let mut reader = model::binary::BinaryReader::new(&bytes, "receipt");
+            assert_eq!(reader.read_bool()?.then_some(reader.read_u64_be()?), stamp);
+        }
+        assert!(encode_receipt_entry_meta(None, &vec![0; model::MAX_META_BYTES + 1]).is_err());
+        Ok(())
     }
 }

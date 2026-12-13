@@ -21,7 +21,7 @@ impl AdminRouterState {
     ) -> Result<serde_json::Value> {
         match (is_get, is_post, path) {
             (true, false, "/console/api/events/outbox") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let (since_seq, limit) = parse_seq_limit_query(&params, 50);
                 let list = run_ops(&self.ops, move |ops| ops.list_outbox(since_seq, limit)).await?;
                 Ok(serde_json::json!({ "events": list }))
@@ -70,7 +70,7 @@ impl AdminRouterState {
         query: &str,
         last_event_id: Option<u64>,
     ) -> Result<Response<BoxBody>> {
-        let params = parse_query(query);
+        let params = parse_query(query)?;
         let (initial_seq, _) = parse_seq_limit_query(&params, 32);
         let since_seq = initial_seq.max(last_event_id.unwrap_or(0));
         let once = params.get("once").is_some_and(|v| v == "1" || v == "true");

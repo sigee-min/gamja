@@ -13,7 +13,8 @@
 //!    (`mark_branch_owner_migration_done`).
 
 use crate::{
-    branch_ops::BranchCatalogService, shared::owner_state::OwnerStateBackend,
+    branch_ops::BranchCatalogService,
+    shared::owner_state::{OwnerPage, OwnerStateBackend},
     user_ops::UserOpsService,
 };
 use contracts::branch::{BranchFrameFormat, BranchId, BranchOwner};
@@ -108,78 +109,108 @@ fn parse_legacy_owner_bytes(raw: &[u8]) -> Option<BranchOwner> {
 #[cfg(test)]
 type PostAdoptHook<'a> = Option<&'a dyn Fn(&BranchId) -> Result<()>>;
 
-fn migrate_legacy_branch_owners_inner(
-    branches: &BranchCatalogService,
-    owners: &dyn OwnerStateBackend,
-    metrics: &BranchMigrationMetrics,
-    #[cfg(test)] post_adopt_hook: PostAdoptHook<'_>,
-) -> Result<MigrationOutcome> {
-    if owners.branch_owner_migration_done()? {
-        return Ok(MigrationOutcome::AlreadyDone);
-    }
-    if branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
-        return Ok(MigrationOutcome::DeferredGjbr01);
-    }
+/// Keep at most one page of lookahead. Fetch it while the continuation row still exists.
+/// Restarting discards this state and replays only rows that have not been retired.
+#[derive(Default)]
+struct MigrationPass {
+    pending: Option<OwnerPage>,
+    unresolved: bool,
+}
 
-    let legacy_rows = owners.load_legacy_branch_owners()?;
-    let mut unresolved = false;
-    for (raw_branch_id, raw_owner) in legacy_rows {
-        let Ok(branch_id) = BranchId::parse(&raw_branch_id) else {
-            unresolved = true;
-            metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
-            model::log::warn(
-                "console::branch_migration",
-                "skipping legacy branch owner row with invalid branch_id",
-                &[model::log::Field::str("branch_id", &raw_branch_id)],
-            );
-            continue;
-        };
-        let Some(owner) = parse_legacy_owner_bytes(&raw_owner) else {
-            unresolved = true;
-            metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
-            model::log::warn(
-                "console::branch_migration",
-                "skipping unparseable legacy branch owner; leaving row in legacy state",
-                &[model::log::Field::str("branch_id", branch_id.as_str())],
-            );
-            continue;
-        };
-
-        match branches.adopt_legacy_owner(&branch_id, &owner) {
-            Ok(_) => {
-                metrics.adopted_total.fetch_add(1, Ordering::Relaxed);
-                #[cfg(test)]
-                if let Some(hook) = post_adopt_hook {
-                    hook(&branch_id)?;
-                }
-                owners.remove_legacy_branch_owner(&raw_branch_id)?;
-                metrics.deleted_total.fetch_add(1, Ordering::Relaxed);
+impl MigrationPass {
+    fn step(
+        &mut self,
+        branches: &BranchCatalogService,
+        owners: &dyn OwnerStateBackend,
+        metrics: &BranchMigrationMetrics,
+        #[cfg(test)] post_adopt_hook: PostAdoptHook<'_>,
+    ) -> Result<Option<MigrationOutcome>> {
+        let page = if let Some(page) = self.pending.take() {
+            page
+        } else {
+            if owners.branch_owner_migration_done()? {
+                return Ok(Some(MigrationOutcome::AlreadyDone));
             }
-            Err(Error::NotFound) => {
-                unresolved = true;
-                metrics.missing_branch_total.fetch_add(1, Ordering::Relaxed);
+            if branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
+                return Ok(Some(MigrationOutcome::DeferredGjbr01));
             }
-            Err(Error::Conflict(_)) => {
-                unresolved = true;
-                metrics.conflict_total.fetch_add(1, Ordering::Relaxed);
+            owners.legacy_branch_page(None)?
+        };
+        self.pending = page
+            .next
+            .map(|key| owners.legacy_branch_page(Some(key)))
+            .transpose()?;
+        for row in page.rows {
+            let Ok((raw_branch_id, raw_owner)) = row else {
+                self.unresolved = true;
+                metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Ok(branch_id) = BranchId::parse(&raw_branch_id) else {
+                self.unresolved = true;
+                metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
                 model::log::warn(
                     "console::branch_migration",
-                    "legacy branch owner conflicts with existing branch owner; leaving row intact",
+                    "skipping legacy branch owner row with invalid branch_id",
+                    &[model::log::Field::str("branch_id", &raw_branch_id)],
+                );
+                continue;
+            };
+            let Some(owner) = parse_legacy_owner_bytes(&raw_owner) else {
+                self.unresolved = true;
+                metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
+                model::log::warn(
+                    "console::branch_migration",
+                    "skipping unparseable legacy branch owner; leaving row in legacy state",
                     &[model::log::Field::str("branch_id", branch_id.as_str())],
                 );
-            }
-            Err(Error::FeatureNotActive) => {
-                return Ok(MigrationOutcome::DeferredGjbr01);
-            }
-            Err(err) => return Err(err),
-        }
-    }
+                continue;
+            };
 
-    if unresolved {
-        return Ok(MigrationOutcome::Unresolved);
+            match branches.adopt_legacy_owner(&branch_id, &owner) {
+                Ok(_) => {
+                    metrics.adopted_total.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    if let Some(hook) = post_adopt_hook {
+                        hook(&branch_id)?;
+                    }
+                    owners.remove_legacy_branch_owner(&raw_branch_id)?;
+                    metrics.deleted_total.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(Error::NotFound) => {
+                    self.unresolved = true;
+                    metrics.missing_branch_total.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(Error::Conflict(_)) => {
+                    self.unresolved = true;
+                    metrics.conflict_total.fetch_add(1, Ordering::Relaxed);
+                    model::log::warn(
+                        "console::branch_migration",
+                        "legacy branch owner conflicts with existing branch owner; leaving row intact",
+                        &[model::log::Field::str("branch_id", branch_id.as_str())],
+                    );
+                }
+                Err(Error::FeatureNotActive) => {
+                    return Ok(Some(MigrationOutcome::DeferredGjbr01));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        if self.unresolved {
+            return Ok(Some(MigrationOutcome::Unresolved));
+        }
+        // A continuation can miss retained or repaired rows before its start key.
+        let check = owners.legacy_branch_page(None)?;
+        if !check.rows.is_empty() || check.next.is_some() {
+            return Ok(Some(MigrationOutcome::Unresolved));
+        }
+        owners.mark_branch_owner_migration_done()?;
+        Ok(Some(MigrationOutcome::Completed))
     }
-    owners.mark_branch_owner_migration_done()?;
-    Ok(MigrationOutcome::Completed)
 }
 
 impl UserOpsService {
@@ -223,19 +254,27 @@ impl UserOpsService {
 
     /// Run the crash-resumable one-shot legacy branch owner migration off the async reactor.
     pub(crate) async fn run_branch_owner_migration(&self) -> Result<MigrationOutcome> {
-        let branches = self.catalogs.branches.clone();
-        let owners = Arc::clone(&self.catalogs.owners);
-        let metrics = Arc::clone(&self.branch_migration_metrics);
-        let outcome = spawn_blocking_mutation("branch owner migration", move || {
-            migrate_legacy_branch_owners_inner(
-                &branches,
-                owners.as_ref(),
-                &metrics,
-                #[cfg(test)]
-                None,
-            )
-        })
-        .await?;
+        let mut pass = MigrationPass::default();
+        let outcome = loop {
+            let branches = self.catalogs.branches.clone();
+            let owners = Arc::clone(&self.catalogs.owners);
+            let metrics = Arc::clone(&self.branch_migration_metrics);
+            let (next, outcome) = spawn_blocking_mutation("branch owner migration", move || {
+                let outcome = pass.step(
+                    &branches,
+                    owners.as_ref(),
+                    &metrics,
+                    #[cfg(test)]
+                    None,
+                )?;
+                Ok((pass, outcome))
+            })
+            .await?;
+            if let Some(outcome) = outcome {
+                break outcome;
+            }
+            pass = next;
+        };
         if matches!(
             outcome,
             MigrationOutcome::AlreadyDone | MigrationOutcome::Completed
@@ -252,12 +291,17 @@ impl UserOpsService {
         &self,
         hook: &dyn Fn(&BranchId) -> Result<()>,
     ) -> Result<MigrationOutcome> {
-        let outcome = migrate_legacy_branch_owners_inner(
-            &self.catalogs.branches,
-            self.catalogs.owners.as_ref(),
-            &self.branch_migration_metrics,
-            Some(hook),
-        )?;
+        let mut pass = MigrationPass::default();
+        let outcome = loop {
+            if let Some(outcome) = pass.step(
+                &self.catalogs.branches,
+                self.catalogs.owners.as_ref(),
+                &self.branch_migration_metrics,
+                Some(hook),
+            )? {
+                break outcome;
+            }
+        };
         if matches!(
             outcome,
             MigrationOutcome::AlreadyDone | MigrationOutcome::Completed
@@ -296,6 +340,158 @@ mod tests {
         AgentEndpoint, AgentPool, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
         MultiplexRouter, MultiplexServices,
     };
+
+    fn seed_branch(branches: &InMemoryBranchBackend, id: &str) -> Result<()> {
+        branches.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse(id)?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("shared-bucket".into()),
+            as_of: None,
+            owner: None,
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_crosses_short_pages_after_restart_with_unresolved_prefix() -> Result<()> {
+        use crate::shared::owner_state::{
+            TableOwnerStateBackend, tests::test_paginated_owner_tables,
+        };
+        let (tables, queries) = test_paginated_owner_tables(0, false);
+        let owners = Arc::new(TableOwnerStateBackend::new(tables));
+        let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
+            BranchFrameFormat::Gjbr02,
+        ));
+        for i in 0..70 {
+            let id = format!("branch-{i:03}");
+            seed_branch(&branches, &id)?;
+            owners.save_legacy_branch_owner(&id, if i == 0 { b"bad\nowner" } else { b"alice" })?;
+        }
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        let crash = ops.run_branch_owner_migration_with_hook(&|id| {
+            if id.as_str() == "branch-010" {
+                return Err(Error::backend_message("simulated mid-pass crash"));
+            }
+            Ok(())
+        });
+        assert!(crash.is_err());
+        assert!(owners.find_legacy_branch_owner("branch-009")?.is_none());
+        assert!(owners.find_legacy_branch_owner("branch-010")?.is_some());
+        assert!(!owners.branch_owner_migration_done()?);
+        drop(ops);
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        let before = queries.load(Ordering::SeqCst);
+        assert_eq!(
+            ops.run_branch_owner_migration().await?,
+            MigrationOutcome::Unresolved
+        );
+        assert!(queries.load(Ordering::SeqCst) - before > 32);
+        assert!(!ops.branch_migration_done_cached());
+        assert!(!owners.branch_owner_migration_done()?);
+        assert_eq!(owners.load_legacy_branch_owners()?.len(), 1);
+        assert_eq!(
+            branches.get_branch(&BranchId::parse("branch-069")?)?.owner,
+            Some(BranchOwner::parse("alice")?)
+        );
+        owners.save_legacy_branch_owner("branch-000", b"alice")?;
+        // A row inserted behind the cursor must be observed by the final check.
+        seed_branch(&branches, "a")?;
+        assert_eq!(
+            ops.run_branch_owner_migration_with_hook(
+                &|_| owners.save_legacy_branch_owner("a", b"alice")
+            )?,
+            MigrationOutcome::Unresolved
+        );
+        assert!(!owners.branch_owner_migration_done()?);
+        assert_eq!(
+            ops.run_branch_owner_migration().await?,
+            MigrationOutcome::Completed
+        );
+        assert!(ops.branch_migration_done_cached());
+        assert!(owners.load_legacy_branch_owners()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_retains_missing_and_nonbinary_values_until_repaired() -> Result<()> {
+        use crate::shared::owner_state::TableOwnerStateBackend;
+        use contracts::{
+            table::{
+                AttributeValue, Item, PlatformTableClient, PutItemReq, ReturnValues,
+                platform_specs::console_owners_spec,
+            },
+            test_support::MemTable,
+        };
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let table_id = tables.ensure_table(&console_owners_spec())?;
+        let owners = Arc::new(TableOwnerStateBackend::new(tables.clone()));
+        let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
+            BranchFrameFormat::Gjbr02,
+        ));
+        for (id, value) in [
+            ("a", None),
+            ("b", Some(AttributeValue::B(b"alice".to_vec()))),
+            ("c", Some(AttributeValue::S("alice".into()))),
+        ] {
+            seed_branch(&branches, id)?;
+            let mut item = Item::new();
+            item.insert("resource_kind".into(), AttributeValue::S("branch".into()));
+            item.insert("resource_id".into(), AttributeValue::S(id.into()));
+            if let Some(value) = value {
+                item.insert("val".into(), value);
+            }
+            tables.tables().put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        for id in ["a", "c"] {
+            let ops = test_user_ops(None)
+                .await
+                .with_branch_catalog(branches.clone())
+                .with_owner_state_backend(owners.clone());
+            assert_eq!(
+                ops.run_branch_owner_migration().await?,
+                MigrationOutcome::Unresolved
+            );
+            assert!(!ops.branch_migration_done_cached());
+            assert!(!owners.branch_owner_migration_done()?);
+            assert!(matches!(
+                owners.find_legacy_branch_owner(id),
+                Err(Error::Corruption(_))
+            ));
+            assert!(owners.find_legacy_branch_owner("b")?.is_none());
+            assert!(branches.get_branch(&BranchId::parse(id)?)?.owner.is_none());
+            owners.save_legacy_branch_owner(id, b"alice")?;
+        }
+        let owners = Arc::new(TableOwnerStateBackend::new(tables));
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        assert_eq!(
+            ops.run_branch_owner_migration().await?,
+            MigrationOutcome::Completed
+        );
+        assert!(owners.branch_owner_migration_done()?);
+        assert!(ops.branch_migration_done_cached());
+        assert!(owners.load_legacy_branch_owners()?.is_empty());
+        for id in ["a", "b", "c"] {
+            assert_eq!(
+                branches.get_branch(&BranchId::parse(id)?)?.owner,
+                Some(BranchOwner::parse("alice")?)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn upgrade_migration_adopts_unrelated_prefix_and_no_prefix_and_resumes_after_crash()
