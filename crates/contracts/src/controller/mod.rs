@@ -8,6 +8,7 @@ mod admin;
 pub mod binary_codec;
 mod consensus;
 mod delta_wire;
+mod drain;
 mod pki;
 mod placement;
 pub use placement::{FailureDomain, MediaClass, PlacementConstraints};
@@ -38,16 +39,16 @@ pub use delta_wire::{
     MAX_CTRL_UNAVAILABLE_PER_FRAME, MAX_FULL_RESYNC_RECORDS, MAX_HEARTBEAT_BATCH, NodeDescriptor,
     SnapshotResyncCursor, maintenance_kinds_to_mask, maintenance_mask_to_kinds,
 };
+pub use drain::{DrainNodeReply, DrainNodeRequest};
 pub use pki::{
     EnrollK8sRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
     RenewReply, RenewRequest, RevokeJoinTokenRequest,
 };
 pub use topology::{
     AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot,
-    ControlDomainRevisions, ControllerPeerStatus, DrainNodeReply, DrainNodeRequest,
-    ErasurePolicyUpdate, HeartbeatReply, HeartbeatRequest, MAX_LIVENESS_NODES,
-    PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta, WatchTopologyDeltaReply,
-    WatchTopologyDeltaRequest,
+    ControlDomainRevisions, ControllerPeerStatus, ErasurePolicyUpdate, HeartbeatReply,
+    HeartbeatRequest, MAX_LIVENESS_NODES, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
+    WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
 };
 pub use tree::{TREE_FANOUT, TreePosition, compute_tree_position};
 
