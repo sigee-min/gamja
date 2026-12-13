@@ -31,55 +31,80 @@ env:
   RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
   CARGO_INCREMENTAL: "0"
 
-# Lint owns scope and format. Build publishes one plan and one overlay per active shard.
 jobs:
-  lint:
-    name: Lint (DAG + clippy)
+  plan:
+    name: Plan CI
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      RUSTC_WRAPPER: sccache
+    timeout-minutes: 5
     outputs:
+      plan: ${{ steps.scope.outputs.plan }}
+      digest: ${{ steps.scope.outputs.digest }}
+      compile: ${{ steps.scope.outputs.compile }}
       lint_ui: ${{ steps.scope.outputs.lint_ui }}
       build_ui: ${{ steps.scope.outputs.build_ui }}
-      plan: ${{ steps.scope.outputs.plan }}
       clippy_scope: ${{ steps.scope.outputs.clippy_scope }}
       lint: ${{ steps.scope.outputs.lint }}
       build: ${{ steps.scope.outputs.build }}
       metrics: ${{ steps.scope.outputs.metrics }}
       web: ${{ steps.scope.outputs.web }}
-      packed: ${{ steps.scope.outputs.packed }}
-      local_test: ${{ steps.local-test.outcome }}
+      full: ${{ steps.scope.outputs.full }}
+      pipeline_tests: ${{ steps.scope.outputs.pipeline_tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        with:
-          components: rustfmt, clippy
 
       - id: scope
         name: Compute shared affected scope (full on main pushes)
-        env:
-          RUSTC_WRAPPER: ""
         run: python3 tools/ci/pipeline.py ci-scope >> "$GITHUB_OUTPUT"
 
+  lint:
+    name: Lint (DAG + clippy)
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RUSTC_WRAPPER: sccache
+      CI_PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
+    outputs:
+      format: ${{ steps.format.outcome }}
+      checks: ${{ steps.checks.outcome }}
+      web: ${{ steps.web.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        if: needs.plan.outputs.lint == 'true'
+        with:
+          components: rustfmt, clippy
+
       - name: Check Rust formatting
+        id: format
         env:
           RUSTC_WRAPPER: ""
-          CI_PLAN: ${{ steps.scope.outputs.plan }}
-        if: steps.scope.outputs.clippy_scope != ''
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
+        if: needs.plan.outputs.clippy_scope != ''
         run: python3 tools/ci/lint.py format
 
-      - name: Log dashboard bundles before restore
-        run: |
-          for dir in crates/dashboard/ui/dist-{user,admin}; do
-            if [[ -d "$dir" ]]; then echo "$dir present"; else echo "$dir absent"; fi
-          done
+      - name: Setup Node.js for Console Web
+        if: needs.plan.outputs.web == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - id: web
+        name: Console Web (typecheck, build, test)
+        if: needs.plan.outputs.web == 'true'
+        timeout-minutes: 15
+        env:
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
+        run: python3 tools/ci/web.py check
 
       - id: ui-cache
-        if: steps.scope.outputs.lint_ui == 'true'
+        if: needs.plan.outputs.lint_ui == 'true' && needs.plan.outputs.web == 'false'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: &ui-restore-inputs
@@ -107,28 +132,27 @@ jobs:
       - name: Build & verify dashboard UI dist (on cache miss)
         if: steps.ui-dist.outputs.ready == 'false'
         env:
-          CI_PLAN: ${{ steps.scope.outputs.plan }}
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
         run: python3 tools/ci/web.py build
 
-      - id: mold-cache
-        if: steps.scope.outputs.lint == 'true'
-        name: Cache pinned mold v3.0.0 release archive
+      - name: Restore pinned mold v3.0.0 release archive
+        if: needs.plan.outputs.lint == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
           key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
       - name: Verify pinned mold archive and install linker
-        if: steps.scope.outputs.lint == 'true'
+        if: needs.plan.outputs.lint == 'true'
         run: python3 tools/ci/pipeline.py install-mold
 
       - name: Install cargo-audit and cargo-deny
-        if: steps.scope.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit,cargo-deny
 
-      - if: steps.scope.outputs.lint == 'true'
+      - if: needs.plan.outputs.lint == 'true'
         name: Restore Cargo registry and git dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -140,103 +164,42 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
-      - name: Install nextest for a local shard or harness self-test
-        if: steps.scope.outputs.packed == 'true' || steps.scope.outputs.pipeline_tests == 'true'
+      - name: Install nextest for harness self-test
+        if: needs.plan.outputs.pipeline_tests == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.152
 
       - name: Start verified compiler cache
-        if: steps.scope.outputs.lint == 'true'
+        if: needs.plan.outputs.lint == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with: &compiler-cache
           script: await require('./tools/ci/compiler_cache.cjs')(core)
 
-      # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
-      # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
-      # using an isolated CARGO_HOME seeded before the fan-out so it never races with host cargo.
-      - name: Scoped clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
-        if: steps.scope.outputs.lint == 'true'
+      - id: checks
+        name: Scoped clippy, DAG, workflow, supply chain and console audit
+        if: needs.plan.outputs.lint == 'true'
         env:
-          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
-          CI_PLAN: ${{ steps.scope.outputs.plan }}
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
         run: python3 tools/ci/lint.py
 
-      - id: local-build
-        if: steps.scope.outputs.packed == 'true'
-        env:
-          CI_PLAN: ${{ steps.scope.outputs.plan }}
-        run: |
-          sudo apt-get update
-          bash tools/ci/setup-function-sandbox.sh
-          python3 tools/ci/pipeline.py build-archive --workspace "$GITHUB_WORKSPACE" \
-            --plan "$CI_PLAN" --report-out "$RUNNER_TEMP/gamja-ci/build-report.json"
-
       - name: Show sccache statistics
-        if: ${{ steps.scope.outputs.lint == 'true' && (always()) }}
+        if: ${{ needs.plan.outputs.lint == 'true' && (always()) }}
         run: python3 tools/ci/compiler.py report
-
-      - id: local-test
-        if: steps.scope.outputs.packed == 'true'
-        env:
-          ACTIVE: ${{ steps.local-build.outputs.active_jobs }}
-          CI_PLAN: ${{ steps.scope.outputs.plan }}
-          RUSTC_WRAPPER: ""
-        run: python3 tools/ci/actions.py packed
-
-      - &main-head
-        id: main-head
-        if: success() && env.CI_CACHE_WRITE == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 tools/ci/actions.py main-head
-
-      - name: Save ui cache
-        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            crates/dashboard/ui/dist-user
-            crates/dashboard/ui/dist-admin
-          key: ${{ steps.ui-cache.outputs.cache-primary-key }}
-
-      - name: Save mold cache
-        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.mold-cache.outcome == 'success' && steps.mold-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
-          key: ${{ steps.mold-cache.outputs.cache-primary-key }}
-
-  web:
-    name: Console Web (typecheck, build, test)
-    needs: [lint]
-    if: needs.lint.outputs.web == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          package-manager-cache: false
-
-      - name: Verify dashboard and CI scripts
-        env:
-          CI_PLAN: ${{ needs.lint.outputs.plan }}
-        run: python3 tools/ci/web.py check
 
   build:
     name: Build test archive (nextest)
-    needs: [lint]
-    if: needs.lint.outputs.build == 'true' && needs.lint.outputs.packed == 'false'
+    needs: [plan]
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       RUSTC_WRAPPER: sccache
+      CI_PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
     outputs:
+      digest: ${{ needs.plan.outputs.digest }}
       active_jobs: ${{ steps.build-archive.outputs.active_jobs }}
-      metrics: ${{ needs.lint.outputs.metrics }}
+      metrics: ${{ needs.plan.outputs.metrics }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -244,7 +207,7 @@ jobs:
         run: python3 tools/ci/actions.py disk
 
       - id: ui-cache
-        if: needs.lint.outputs.build_ui == 'true'
+        if: needs.plan.outputs.build_ui == 'true'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *ui-restore-inputs
@@ -254,10 +217,11 @@ jobs:
       - name: Build & verify dashboard UI dist (on cache miss)
         if: steps.ui-dist.outputs.ready == 'false'
         env:
-          CI_PLAN: ${{ needs.lint.outputs.plan }}
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
         run: python3 tools/ci/web.py build
 
       - id: mold-cache
+        if: needs.plan.outputs.compile == 'true'
         name: Cache pinned mold v3.0.0 release archive
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -265,16 +229,20 @@ jobs:
           key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
       - name: Verify pinned mold archive and install linker
+        if: needs.plan.outputs.compile == 'true'
         run: python3 tools/ci/pipeline.py install-mold
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        if: needs.plan.outputs.compile == 'true'
 
       - name: Install cargo-nextest v0.9.152
+        if: needs.plan.outputs.compile == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.152
 
       - name: Restore Cargo registry and git dependencies
+        if: needs.plan.outputs.compile == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -286,13 +254,14 @@ jobs:
             cargo-registry-${{ runner.os }}-
 
       - name: Start verified compiler cache
+        if: needs.plan.outputs.compile == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with: *compiler-cache
 
       - id: build-archive
         name: Compile affected CI graph once (per-shard nextest archives)
         env:
-          CI_PLAN: ${{ needs.lint.outputs.plan }}
+          CI_PLAN: ${{ needs.plan.outputs.plan }}
         run: |
           python3 tools/ci/pipeline.py build-archive \
             --workspace "$GITHUB_WORKSPACE" \
@@ -334,10 +303,15 @@ jobs:
           retention-days: 30
 
       - name: Show sccache statistics
-        if: ${{ always() }}
+        if: ${{ always() && needs.plan.outputs.compile == 'true' }}
         run: python3 tools/ci/compiler.py report
 
-      - *main-head
+      - &main-head
+        id: main-head
+        if: success() && env.CI_CACHE_WRITE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/actions.py main-head
 
       - name: Save ui cache
         if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
@@ -360,6 +334,12 @@ jobs:
     if: needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    env:
+      CI_PLAN_DIGEST: ${{ needs.build.outputs.digest }}
+    outputs:
+      shard_1: ${{ steps.units.outputs.shard_1 }}
+      shard_2: ${{ steps.units.outputs.shard_2 }}
+      smoke: ${{ steps.units.outputs.smoke }}
     permissions:
       contents: read
       pull-requests: write
@@ -383,21 +363,33 @@ jobs:
         name: Resolve this job's units from the build's shard plan
         run: python3 tools/ci/pipeline.py plan --job "${{ matrix.job }}" --plan-file target/ci-archive/plan.json --github-output
 
-      - name: Install Function sandbox (Bubblewrap)
-        run: |
-          sudo apt-get update
-          bash tools/ci/setup-function-sandbox.sh
+      - name: Refresh package index
+        if: steps.plan.outputs.has_tests == 'true' || steps.plan.outputs.has_deploy == 'true'
+        run: sudo apt-get update
 
-      # Toolchain only for `cargo metadata --no-deps` in the deploy unit; run-job fences rustc off.
+      - name: Install Function sandbox (Bubblewrap)
+        if: steps.plan.outputs.has_tests == 'true'
+        run: bash tools/ci/setup-function-sandbox.sh
+
+      - name: Check Compose smoke prerequisites
+        if: steps.plan.outputs.has_smoke == 'true'
+        run: |
+          docker compose version
+          jq --version
+          curl --version
+
+      # Host rustc stays fenced. Smoke compiles inside the Bookworm toolchain.
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        if: steps.plan.outputs.has_tests == 'true' || steps.plan.outputs.has_deploy == 'true'
 
       - name: Install cargo-nextest v0.9.152
+        if: steps.plan.outputs.has_tests == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.152
 
       - name: Install Ruby (deploy unit)
-        if: ${{ steps.plan.outputs.has_deploy == 'true' }}
+        if: steps.plan.outputs.has_deploy == 'true'
         run: sudo apt-get install -y --no-install-recommends ruby
 
       - id: helm-cache
@@ -422,6 +414,9 @@ jobs:
             ci-metrics-baseline-${{ runner.os }}-
 
       - name: Run test (${{ matrix.job }}) units from the archive (fast + durability, deploy, metrics)
+        id: units
+        env:
+          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
@@ -504,7 +499,7 @@ jobs:
 
   test-and-deploy:
     name: Test & Deploy (fast, durability, helm, compose)
-    needs: [lint, build, web, test]
+    needs: [plan, lint, build, test]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -516,6 +511,9 @@ jobs:
             tools/ci
             tools/deploy
             .config
+      - name: Reject cancelled workflow
+        if: cancelled()
+        run: exit 1
       - name: Verify scope and planned results
         env:
           RESULTS: ${{ toJSON(needs) }}

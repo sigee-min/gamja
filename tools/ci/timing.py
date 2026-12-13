@@ -41,6 +41,7 @@ def checked_seconds(value):
 def validate_timings(data):
     if type(data["runner_cpus"]) is not int or data["runner_cpus"] < 1:
         raise ValueError("invalid CPU count")
+    checked_seconds(data["smoke_secs"])
     for field in ("job_setup_secs", "archive_secs_per_mib"):
         checked_seconds(data[field])
     for field in ("fixed_units", "archive_mib"):
@@ -103,10 +104,14 @@ def scoped_timings(timings: dict[str, Any], scope: dict[str, Any]) -> dict[str, 
     fixed = scope["fixed_units"]
     timings = {**timings, "units": timings["units"].copy()}
     seed_packages(timings, set(packages))
+    costs = {u: timings["fixed_units"][u] for u in fixed}
+    if scope["smoke"]:
+        render = costs[DEPLOY_UNIT] if scope["deploy_checks"] else 0
+        costs[DEPLOY_UNIT] = render + timings["smoke_secs"]
     return {
         **timings,
         "units": {p: timings["units"][p] for p in packages},
-        "fixed_units": {u: timings["fixed_units"][u] for u in fixed},
+        "fixed_units": costs,
         "metrics_hotpath": scope["metrics_hotpath"],
         "staged": bool(staged_binaries(scope)),
     }
@@ -229,6 +234,7 @@ def measure_timings(
                 if key.startswith(INCLUDE_KEY_PREFIX) and key not in include_keys:
                     continue
                 archive_mib[key] = max(archive_mib.get(key, 0.0), size / MIB)
+    smoke_samples = []
     archive_secs, archive_total_mib = 0.0, 0.0
     for blocks in log_jobs:
         overhead.extend(b["overhead_secs"] for b in blocks.values() if "overhead_secs" in b)
@@ -245,6 +251,8 @@ def measure_timings(
         if build and matching and build.get("shard_assignments", [])[job - 1 : job] == [units]:
             archive_secs += max(b["download_secs"] for b in matching) + _phase_sum(report["phases"], "archive extract")
             archive_total_mib += build["shard_archive_bytes"][job - 1] / MIB
+        if _phase_sum(report["phases"], "smoke"):
+            smoke_samples.append(max(_phase_sum(src, "smoke") for src in sources))
         for unit, prefix in ((DEPLOY_UNIT, "deploy: "), (METRICS_UNIT, "metrics: ")):
             if _phase_sum(report["phases"], prefix):
                 fixed[unit].append(max(_phase_sum(src, prefix) for src in sources))
@@ -277,6 +285,8 @@ def measure_timings(
     for unit in out["units"].values():
         for k in list(unit):
             unit[k] = round(float(unit[k]), 1)
+    if smoke_samples:
+        out["smoke_secs"] = round(max(smoke_samples), 1)
     if archive_mib:
         out["archive_mib"].update({k: round(v, 1) for k, v in archive_mib.items()})
         out["archive_mib"] = dict(sorted(out["archive_mib"].items()))

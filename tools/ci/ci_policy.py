@@ -25,7 +25,7 @@ TEST_MATRIX = "job: ${{ fromJSON(needs.build.outputs.active_jobs) }}"
 MAX_SPREAD = 0.15
 CPU_TARGET_PCT = 85.0
 PR_JOBS: dict[str, str | None] = {
-    "web": "Console Web (typecheck, build, test)",
+    "plan": "Plan CI",
     "lint": "Lint (DAG + clippy)",
     "build": "Build test archive (nextest)",
     "test": None,  # matrix job: GitHub names the checks `test (1)` .. `test (2)`
@@ -47,8 +47,8 @@ FIXED_UNITS = (DEPLOY_UNIT, METRICS_UNIT)
 # unsharded list.
 SPLIT_THRESHOLD_SECS = 90.0
 
-# Per-shard build -> test hand-off (#934, #976). The `build` job compiles once, computes the LPT
-# plan once, and stages one workspace overlay per test job under SHARD_STAGE_DIR/test-<N>: that
+# Per-shard build -> test hand-off (#934, #976). The `build` job consumes the LPT
+# plan, compiles once and stages one workspace overlay per test job under SHARD_STAGE_DIR/test-<N>: that
 # job's nextest archive (only its own test binaries, `archive_filterset`), the plan it was cut
 # from (PLAN_FILE) and the runtime files its units read (RUNTIME_FILES). Each overlay is
 # uploaded as `test-archive-<N>`; `test (N)` downloads only its own into the workspace, which

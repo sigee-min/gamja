@@ -215,7 +215,8 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
                 f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned archive, not apt-get"
             )
         mold_caches = [step for step in steps if MOLD_CACHE_PATH in step and "actions/cache/restore@" in step]
-        active = "        if: steps.scope.outputs.lint == 'true'" if job_id == "lint" else None
+        flag = "lint" if job_id == "lint" else "compile"
+        active = f"        if: needs.plan.outputs.{flag} == 'true'"
         if len(mold_caches) != 1 or not all(
             line is None or line in mold_caches[0].splitlines() for line in (
                 active,
@@ -228,8 +229,7 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             )
         installs = [step for step in steps if MOLD_INSTALL_STEP in step]
         if (len(installs) != 1 or len(mold_caches) != 1
-                or (active and active not in installs[0].splitlines())
-                or (not active and "if:" in installs[0])
+                or active not in installs[0].splitlines()
                 or f"        run: {MOLD_INSTALL_STEP}" not in installs[0].splitlines()
                 or "continue-on-error:" in installs[0]
                 or steps.index(installs[0]) != steps.index(mold_caches[0]) + 1
@@ -274,9 +274,9 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
                 f"fail-fast: false\n      matrix:\n        {TEST_MATRIX}"):
             errors.append(f"ci.yml unexpected matrix strategy in {job}")
     guards = {
+        "plan": [],
         "lint": [],
-        "web": ["needs.lint.outputs.web == 'true'"],
-        "build": ["needs.lint.outputs.build == 'true' && needs.lint.outputs.packed == 'false'"],
+        "build": ["needs.plan.outputs.build == 'true'"],
         "test": ["needs.build.result == 'success'"],
         "test-and-deploy": ["always()"],
     }
@@ -301,16 +301,22 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         if name is not None and not re.search(rf"^    name:\s*{re.escape(name)}\s*$", block, re.MULTILINE):
             errors.append(f"ci.yml job `{job_id}` must keep check name `{name}`")
 
-    # Shared build: scope comes from lint, compiled once and handed to every test job.
+    for action in re.findall(r"(?m)^ +(?:- )?uses: (\S+)", ci_yml_text):
+        if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", action):
+            errors.append(f"action must be SHA pinned: {action}")
     build = blocks.get("build", "")
-    if "tools/ci/pipeline.py build-archive" not in build:
-        errors.append("ci.yml `build` must run `tools/ci/pipeline.py build-archive`")
-    if not re.search(r"^    needs:\s*\[lint\]\s*$", build, re.MULTILINE):
-        errors.append("ci.yml `build` must need [lint], the shared scope producer")
+    if ci_yml_text.count("tools/ci/pipeline.py build-archive") != 1 or "tools/ci/pipeline.py build-archive" not in build:
+        errors.append("ci.yml build must own the only build-archive command")
+    for job in ("lint", "build"):
+        body = blocks.get(job, "")
+        if re.findall(r"(?m)^    needs: (.*)$", body) != ["[plan]"]:
+            errors.append(f"{job} must need only plan")
+        if "CI_PLAN_DIGEST: ${{ needs.plan.outputs.digest }}" not in body:
+            errors.append(f"{job} must consume plan digest")
     for token in COMPILE_TOKENS:
         if token.startswith("cargo ") and token in build:
             errors.append(f"ci.yml `build` must compile only via build-archive (found `{token}`)")
-    if "CI_PLAN: ${{ needs.lint.outputs.plan }}" not in build or '--plan "$CI_PLAN"' not in build:
+    if "CI_PLAN: ${{ needs.plan.outputs.plan }}" not in build or '--plan "$CI_PLAN"' not in build:
         errors.append("ci.yml `build` must consume the shared affected scope output")
 
     test = blocks.get("test", "")
@@ -367,8 +373,10 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml must not run on schedule (nightly soak lives in nightly.yml)")
 
     agg = blocks.get("test-and-deploy", "")
-    if "    needs: [lint, build, web, test]\n    if: always()" not in agg or "persist-credentials: false" not in agg:
+    if "    needs: [plan, lint, build, test]\n    if: always()" not in agg or "persist-credentials: false" not in agg:
         errors.append("ci.yml must always aggregate all direct results with read-only checkout")
+    if "if: cancelled()\n        run: exit 1" not in agg:
+        errors.append("ci.yml must reject workflow cancellation")
     if "toJSON(needs)" not in agg or "run: python3 tools/ci/planning.py" not in agg:
         errors.append("ci.yml gate must verify each planned result")
     if ("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n"
@@ -376,40 +384,38 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml must cancel superseded PR and main heads")
     if "run: python3 tools/ci/actions.py main-head" not in ci_yml_text:
         errors.append("ci.yml must verify the current main head before cache publication")
-    if ("needs.lint.outputs.packed == 'false'" not in build
-            or "local_test: ${{ steps.local-test.outcome }}" not in ci_yml_text
-            or "run: python3 tools/ci/actions.py packed" not in ci_yml_text):
-        errors.append("packed tests must reach the required result")
-    for job in ("web", "build"):
-        if f"    needs: [lint]\n    if: needs.lint.outputs.{job} == 'true'" not in blocks.get(job, ""):
-            errors.append(f"ci.yml must gate {job} at job level on lint scope")
+    plan = blocks.get("plan", "")
     lint = blocks.get("lint", "")
-    for needle in (
-        SCOPE_COMMAND,
-        "plan: ${{ steps.scope.outputs.plan }}",
-        "lint: ${{ steps.scope.outputs.lint }}",
-    ):
-        if needle not in lint:
-            errors.append(f"ci.yml `lint` must produce shared scope: `{needle}`")
-    web = blocks.get("web", "")
-    if "python3 tools/ci/web.py check" not in web:
-        errors.append("ci.yml `web` must run `python3 tools/ci/web.py check`")
-    if ci_yml_text.count("tools/ci/pipeline.py ci-scope") != 1 or "git diff" in build or "git diff" in test:
-        errors.append("ci.yml must compute affected scope once, in lint")
+    if (SCOPE_COMMAND not in plan or ci_yml_text.count(SCOPE_COMMAND) != 1
+            or "    needs:" in plan or "git diff" in ci_yml_text
+            or "plan: ${{ steps.scope.outputs.plan }}" not in plan):
+        errors.append(f"ci.yml must run {SCOPE_COMMAND} once in the initial job")
+    web_steps = [step for _, step in workflow_steps(lint) if "run: python3 tools/ci/web.py check" in step]
+    if (len(web_steps) != 1 or "if: needs.plan.outputs.web == 'true'" not in web_steps[0]
+            or "id: web" not in web_steps[0] or ci_yml_text.count("tools/ci/web.py check") != 1):
+        errors.append("lint must run tools/ci/web.py check once when selected")
+    for key in ("format", "checks", "web"):
+        if key + ": ${{ steps." + key + ".outcome }}" not in lint:
+            errors.append(f"lint must publish {key} evidence")
+    for key in ["smoke", *(f"shard_{i}" for i in range(1, TEST_JOBS + 1))]:
+        if key + ": ${{ steps.units.outputs." + key + " }}" not in test:
+            errors.append(f"test must publish {key} evidence")
+    if "CI_PLAN_DIGEST: ${{ needs.build.outputs.digest }}" not in test:
+        errors.append("test must verify the shared plan digest")
     fmt = "run: python3 tools/ci/lint.py format"
     adapter = "run: python3 tools/ci/lint.py\n"
-    if not (0 <= lint.find(SCOPE_COMMAND) < lint.find(fmt) < lint.find(adapter)):
+    if not (0 <= lint.find(fmt) < lint.find(adapter)):
         errors.append("ci.yml lint must format active changes before the fan-out")
     steps = [step for _, step in workflow_steps(lint) if adapter in step]
     if (len(steps) != 1 or "continue-on-error:" in steps[0]
-            or "CI_PLAN: ${{ steps.scope.outputs.plan }}" not in steps[0]
-            or "if: steps.scope.outputs.lint == 'true'" not in steps[0]):
+            or "CI_PLAN: ${{ needs.plan.outputs.plan }}" not in steps[0]
+            or "if: needs.plan.outputs.lint == 'true'" not in steps[0]):
         errors.append("lint must run the required plan fan-out once")
     for script in ("console_binary_audit.sh", "smoke_edge.sh", "test_workspace_hack.py", "cargo clippy"):
         if script in lint:
             errors.append(f"{script} must run exclusively in the lint adapter")
-    if "git diff" in lint or "steps.scope.outputs.active" in lint.partition("    steps:")[2]:
-        errors.append("ci.yml lint fan-out must gate on steps.scope.outputs.lint")
+    if "needs.plan.outputs.active" in lint or "GAMJA_SMOKE" in lint:
+        errors.append("ci.yml lint fan-out must gate on needs.plan.outputs.lint")
     for token in ("cargo build", "cargo test", "cargo nextest list", "cargo nextest archive"):
         if token in lint:
             errors.append(f"ci.yml `lint` must not add an unscoped compile command: `{token}`")

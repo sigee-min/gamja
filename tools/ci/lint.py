@@ -2,8 +2,6 @@
 import json
 import os
 import sys
-from pathlib import Path
-import shutil
 
 from ci_policy import CI_CARGO_PROFILE
 from planning import validate
@@ -31,14 +29,14 @@ def commands(scope):
                               *packages, "--all-targets", "--", "-D", "warnings"]
     if scope["console"]:
         selected["console"] = ["bash", "tools/ci/console_binary_audit.sh"]
-    if scope["smoke"]:
-        selected["smoke"] = ["bash", "tools/ci/smoke_edge.sh"]
     return selected
 
 
 def main():
     plan = json.loads(os.environ["CI_PLAN"])
     validate(plan)
+    # The harness constructs its own fixture plans in child processes.
+    os.environ.pop("CI_PLAN_DIGEST", None)
     if sys.argv[1:] == ["format"]:
         scope = plan["scope"]
         packages = ["--all"] if scope["full"] else [
@@ -51,13 +49,6 @@ def main():
         raise SystemExit("lint selected without any commands")
     if JobRunner(plan["phase_seconds"]).phase("fetch", ["cargo", "fetch", "--locked"]):
         return 1
-    if "smoke" in selected:
-        home = Path(os.environ["GAMJA_SMOKE_CARGO_HOME"])
-        home.mkdir()
-        for folder in ("registry/index", "registry/cache", "git/db"):
-            source = Path.home() / ".cargo" / folder
-            if source.is_dir():
-                shutil.copytree(source, home / folder)
     # Keep the Cargo fixtures out of contention with the other lint commands.
     return run_commands(selected, plan["phase_seconds"], first="pipeline-tests")
 
