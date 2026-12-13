@@ -820,7 +820,7 @@ pub(crate) mod tests {
                 &DiffBranchReq {
                     source_branch: a_bucket_id.clone(),
                     target_branch: BranchId::main(),
-                    prefix_hex: None,
+                    cursor: None,
                     limit: Some(16),
                 }
             )
