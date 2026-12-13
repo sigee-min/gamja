@@ -108,7 +108,12 @@ impl TableWriteTx {
         Ok(value.to_vec())
     }
 
-    pub(super) fn track_row(&mut self, key: &[u8], next: &StagedValue) -> Result<()> {
+    pub(super) fn track_row(
+        &mut self,
+        key: &[u8],
+        next: &StagedValue,
+        preimage: Option<&super::RowPreimage>,
+    ) -> Result<()> {
         if !self.staged_extents.bridge.configured() {
             return Ok(());
         }
@@ -123,13 +128,24 @@ impl TableWriteTx {
             )
             .then(|| v.to_vec()))
         };
-        let previous = match self.staged.get(key) {
-            Some(entry) => entry.as_slice().map(spilled).transpose()?.flatten(),
-            None => self
-                .snapshot_ref()
-                .ok_or(contracts::table::TableConflict::SnapshotReleased)?
-                .get_with(key, spilled)?
-                .flatten(),
+        let previous = match (self.staged.get(key), preimage) {
+            (Some(entry), _) => entry.as_slice().map(spilled).transpose()?.flatten(),
+            // Projection already decoded the physical row, including expired rows.
+            (None, Some(old)) => old.descriptor.clone(),
+            (None, None) => {
+                let snapshot = self
+                    .snapshot_ref()
+                    .ok_or(contracts::table::TableConflict::SnapshotReleased)?;
+                // Main history is appended under the next write generation. Only
+                // pruning or rewriting an existing generation can displace a pin.
+                if next.as_slice().is_some()
+                    && key.starts_with(br::HIST)
+                    && br::decode_branch_hist_key(key)?.1 > snapshot.generation()
+                {
+                    return Ok(());
+                }
+                snapshot.get_with(key, spilled)?.flatten()
+            }
         };
         let Some(previous) = previous else {
             return Ok(());

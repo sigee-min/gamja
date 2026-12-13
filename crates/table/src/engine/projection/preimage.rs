@@ -18,7 +18,8 @@ pub(crate) struct RowPreimage {
     pub(crate) item: Option<Item>,
     pub(crate) logical_bytes: usize,
     expired: bool,
-    pub(super) acquired: bool,
+    // Keep only the physical slab descriptor for release guards, never inline item bytes.
+    pub(in crate::engine) descriptor: Option<Vec<u8>>,
     pub(in crate::engine) releases: Vec<ExtentPtr>,
 }
 
@@ -64,9 +65,9 @@ pub(crate) fn load_row_preimage_tx(
             Ok(RowPreimage {
                 item: Some(item),
                 logical_bytes,
+                descriptor: (!releases.is_empty()).then(|| raw.to_vec()),
                 releases,
                 expired: row_is_expired(raw),
-                acquired: contracts::slab::acquisition::row::owned(raw),
             })
         })?
         .unwrap_or_default())

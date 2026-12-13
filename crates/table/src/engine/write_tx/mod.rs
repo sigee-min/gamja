@@ -20,6 +20,7 @@ use self::codec::{
     entry_wire_len, entry_wire_len_parts, validate_auto_rag_key, validate_branch_key,
     validate_table_key,
 };
+use super::projection::RowPreimage;
 #[cfg(test)]
 use crate::engine::TableEngine;
 use crate::engine::hybrid::{
@@ -401,7 +402,7 @@ impl TableWriteTx {
 
     /// Stages an owned `(key, value)` put without copying either buffer.
     pub(crate) fn put_owned(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        self.stage_owned_put(key, value, None)
+        self.stage_owned_put(key, value, None, None)
     }
 
     pub(crate) fn put_cold_manifest(
@@ -413,7 +414,22 @@ impl TableWriteTx {
         let old_raw = self.get(&key)?;
         let stored =
             crate::engine::codec::encode_raw_or_slab_owned_tx(self, encoded, old_raw.as_deref())?;
-        self.stage_owned_put(key, stored, Some(logical_bytes))
+        self.stage_owned_put(key, stored, Some(logical_bytes), None)
+    }
+
+    pub(super) fn stage_projected_row(
+        &mut self,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+        old: &RowPreimage,
+    ) -> Result<()> {
+        match value {
+            Some(value) => self.stage_owned_put(key, value, None, Some(old)),
+            None => {
+                validate_table_key(&key)?;
+                self.stage_entry_owned(key, StagedValue::Delete, Some(old))
+            }
+        }
     }
 
     fn stage_owned_put(
@@ -421,6 +437,7 @@ impl TableWriteTx {
         key: Vec<u8>,
         value: Vec<u8>,
         cold_manifest_bytes: Option<u64>,
+        old: Option<&RowPreimage>,
     ) -> Result<()> {
         validate_table_key(&key)?;
         if value.len() > MAX_VALUE_BYTES {
@@ -434,6 +451,7 @@ impl TableWriteTx {
                 bytes: value,
                 cold_manifest_bytes,
             },
+            old,
         )
     }
 
@@ -450,7 +468,7 @@ impl TableWriteTx {
     /// Stages an owned key deletion without cloning the key buffer.
     pub(crate) fn delete_owned(&mut self, key: Vec<u8>) -> Result<()> {
         validate_table_key(&key)?;
-        self.stage_entry_owned(key, StagedValue::Delete)
+        self.stage_entry_owned(key, StagedValue::Delete, None)
     }
 
     pub(crate) fn set_table_op_limit(&mut self, limit: usize) {
@@ -471,7 +489,7 @@ impl TableWriteTx {
 
     fn stage_entry(&mut self, key: &[u8], next: StagedValue) -> Result<()> {
         self.check_table_op_limit(key)?;
-        self.track_row(key, &next)?;
+        self.track_row(key, &next, None)?;
         let next_cost = entry_wire_len(key, &next);
         let next_ops = next.tx_ops();
         if let Some(old) = self.staged.get_mut(key) {
@@ -494,9 +512,14 @@ impl TableWriteTx {
         Ok(())
     }
 
-    fn stage_entry_owned(&mut self, key: Vec<u8>, next: StagedValue) -> Result<()> {
+    fn stage_entry_owned(
+        &mut self,
+        key: Vec<u8>,
+        next: StagedValue,
+        old: Option<&RowPreimage>,
+    ) -> Result<()> {
         self.check_table_op_limit(&key)?;
-        self.track_row(&key, &next)?;
+        self.track_row(&key, &next, old)?;
         let key_len = key.len();
         let next_cost = entry_wire_len_parts(key_len, &next);
         let next_ops = next.tx_ops();

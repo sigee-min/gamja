@@ -1340,6 +1340,8 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         // staging preimages. The source branch stays pinned throughout merge,
         // so each row transaction reads exactly one PIN (scan limit 1) and
         // returns before probing TS, regardless of the base table size.
+        // Release tracking must reuse the row preimage and append fresh history
+        // without looking up either key again, even with the durability bridge.
         let pin_reads = report.applied;
         assert_eq!(
             merge,

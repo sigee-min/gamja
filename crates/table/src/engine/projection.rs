@@ -115,8 +115,13 @@ fn project_transition(
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
     let retirement = super::kv_retirement::owns(schema);
+    let acquired = transition
+        .old
+        .descriptor
+        .as_deref()
+        .is_some_and(contracts::slab::acquisition::row::owned);
     if retirement {
-        if !transition.old.acquired {
+        if !acquired {
             super::kv_retirement::release_preimage(tx, &transition, &r_key)?;
         }
         if matches!(kind, TransitionKind::Logical) {
@@ -140,16 +145,16 @@ fn project_transition(
         if retirement && !contracts::slab::acquisition::row::owned(&encoded) {
             super::kv_retirement::record_pin(tx, &transition, &encoded)?;
         }
-        tx.put_owned(r_key, encoded)?;
+        tx.stage_projected_row(r_key, Some(encoded), transition.old)?;
         logical
     } else {
         if old_item.is_some() {
-            tx.delete_owned(r_key)?;
+            tx.stage_projected_row(r_key, None, transition.old)?;
         }
         0
     };
 
-    if !retirement && !transition.old.acquired {
+    if !retirement && !acquired {
         transition.old.schedule_releases(tx);
     }
 
