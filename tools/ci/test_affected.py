@@ -255,9 +255,9 @@ class RealWorkspaceScopeTest(unittest.TestCase):
 
     def test_tool_owners_and_shard_outputs(self):
         for path, tools in (
-            ("apps/console/src/lib.rs", ["web"]),
+            ("apps/console/src/lib.rs", ["web", "sandbox"]),
             ("crates/dashboard/web/src/App.tsx", ["web"]),
-            ("docs/openapi/gamja-console.yaml", ["web"]),
+            ("docs/openapi/gamja-console.yaml", ["web", "sandbox"]),
             ("tools/deploy/controller/Chart.yaml", ["helm"]),
             ("tools/deploy/helm/values.yaml", ["helm"]),
             ("tools/deploy/docker/compose.yaml", ["docker"]),
@@ -284,11 +284,17 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                     units = plan["assignments"][job - 1]
                     self.assertEqual(flags["has_helm"] == "true", "deploy" in units and "helm" in tools)
                     if flags["has_sandbox"] == "true":
-                        self.assertTrue(set(units) & targets.SANDBOX.keys())
+                        self.assertTrue(set(units) & targets.SANDBOX_TARGETS.keys())
                         if "sandbox" not in selected:
                             selected.append("sandbox")
                 self.assertEqual(selected, tools)
                 self.assertEqual(scope["build_ui"], "web" in tools)
+
+    def test_console_trace_sandbox_follows_library_shard_on_broad_diff(self):
+        scope = affected.ci_scope(["Cargo.lock", "apps/console/src/user/branches.rs"], self.metadata)
+        self.assertIn("lib", scope["targets"]["gamja-console"])
+        self.assertTrue(targets.needs_sandbox(scope, ["gamja-console"]))
+        self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
 
     def test_global_plus_non_sandbox_fixture_keeps_sandbox_off(self):
         scope = affected.ci_scope(["Cargo.lock", "crates/function/tests/aws_contract.rs"], self.metadata)
