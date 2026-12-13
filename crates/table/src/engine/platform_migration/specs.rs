@@ -10,7 +10,7 @@ use contracts::table::{
     PlatformService, ProvisionedThroughput, TableId, TableKey, TableOwnership, TableSchema,
     platform_specs::{
         FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_ROW_PAYLOAD_ATTR,
-        function_alias_target_key_from_payload,
+        TX_DECISIONS_TABLE, function_alias_target_key_from_payload, tx_decisions_spec,
     },
 };
 use model::{
@@ -154,6 +154,7 @@ pub(crate) enum MigrationKind {
     SqsQueuesCanonicalArn = 4,
     /// SQS move-task partition keys and destination ARNs canonicalized.
     SqsMoveTasksCanonicalArn = 5,
+    TxPendingIndex = 6,
 }
 
 impl MigrationKind {
@@ -164,6 +165,7 @@ impl MigrationKind {
             3 => Ok(Self::FunctionAliasesV1ToV2),
             4 => Ok(Self::SqsQueuesCanonicalArn),
             5 => Ok(Self::SqsMoveTasksCanonicalArn),
+            6 => Ok(Self::TxPendingIndex),
             other => Err(Error::Corruption(
                 format!("unknown platform migration kind {other}").into(),
             )),
@@ -278,6 +280,16 @@ pub(super) fn detect_migration(
     if existing.name != spec.name {
         return None;
     }
+    if spec.name == TX_DECISIONS_TABLE
+        && *spec == tx_decisions_spec()
+        && existing.stream_specification.is_none()
+    {
+        let mut source = spec.clone();
+        source.lsis.clear();
+        return source
+            .matches_existing(existing)
+            .then_some(MigrationKind::TxPendingIndex);
+    }
     if spec.service == PlatformService::Sqs {
         return super::sqs_arns::detect_sqs_migration(existing, spec);
     }
@@ -313,6 +325,13 @@ fn attr_string(item: &Item, name: &str) -> Option<String> {
 
 pub(super) fn transform_item(kind: MigrationKind, mut item: Item) -> Result<(TableKey, Item)> {
     match kind {
+        MigrationKind::TxPendingIndex => {
+            let (record, raw) =
+                contracts::table::codec::DecisionEvidence::from_item(item)?.into_parts();
+            let item = record.decision_item(raw);
+            let key = TableKey::from_item(&item, &tx_decisions_spec().key_schema)?;
+            Ok((key, item))
+        }
         MigrationKind::SqsQueuesV1ToV2 | MigrationKind::SqsQueuesCanonicalArn => {
             let (namespace, queue_name) = match (
                 attr_string(&item, "namespace").filter(|s| !s.is_empty()),

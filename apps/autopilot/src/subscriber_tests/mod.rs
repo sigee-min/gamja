@@ -5,6 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 mod cases;
 mod recovery;
 
+enum ModeWriteFault {
+    Reject,
+    LoseReply,
+    Delay,
+}
+
 #[derive(Default)]
 pub(super) struct FaultInjectingPlatformTable {
     tables: parking_lot::Mutex<BTreeMap<String, contracts::table::TableId>>,
@@ -12,7 +18,8 @@ pub(super) struct FaultInjectingPlatformTable {
     items:
         parking_lot::Mutex<BTreeMap<(contracts::table::TableId, String), contracts::table::Item>>,
     pub(super) fail_engine_read: AtomicBool,
-    pub(super) fail_mode_write: AtomicBool,
+    mode_fault: parking_lot::Mutex<Option<ModeWriteFault>>,
+    delayed_mode: parking_lot::Mutex<Option<contracts::table::PutItemReq>>,
     pub(super) fail_cursor_read: AtomicBool,
     pub(super) fail_cursor_write: AtomicBool,
 }
@@ -20,13 +27,8 @@ pub(super) struct FaultInjectingPlatformTable {
 impl FaultInjectingPlatformTable {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            tables: parking_lot::Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
-            items: parking_lot::Mutex::new(BTreeMap::new()),
-            fail_engine_read: AtomicBool::default(),
-            fail_mode_write: AtomicBool::default(),
-            fail_cursor_read: AtomicBool::new(false),
-            fail_cursor_write: AtomicBool::new(false),
+            ..Self::default()
         })
     }
 
@@ -132,8 +134,20 @@ impl contracts::table::TablePort for FaultInjectingPlatformTable {
         req: &contracts::table::PutItemReq,
     ) -> model::Result<contracts::table::PutItemResp> {
         let key_str = Self::item_key_str(&req.item);
-        if req.item.contains_key("mode") && self.fail_mode_write.load(Ordering::Acquire) {
-            return Err(model::Error::backend_message("injected mode write failure"));
+        let fault = if req.item.contains_key("mode") {
+            self.mode_fault.lock().take()
+        } else {
+            None
+        };
+        match fault {
+            Some(ModeWriteFault::Reject) => {
+                return Err(model::Error::backend_message("injected mode write failure"));
+            }
+            Some(ModeWriteFault::Delay) => {
+                *self.delayed_mode.lock() = Some(req.clone());
+                return Err(model::Error::backend_message("delayed mode write"));
+            }
+            _ => {}
         }
         if key_str == "outbox-cursor" && self.fail_cursor_write.load(Ordering::Acquire) {
             return Err(model::Error::backend_message(
@@ -150,6 +164,9 @@ impl contracts::table::TablePort for FaultInjectingPlatformTable {
             ));
         }
         guard.insert(k, req.item.clone());
+        if matches!(fault, Some(ModeWriteFault::LoseReply)) {
+            return Err(model::Error::backend_message("lost mode write reply"));
+        }
         Ok(contracts::table::PutItemResp { attributes: None })
     }
 

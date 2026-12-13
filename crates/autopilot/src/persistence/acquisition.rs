@@ -27,7 +27,7 @@ impl PlatformTableAutopilotStore {
             return Ok(rec.standby_outcome());
         }
 
-        let my_epoch = self.held_epoch();
+        let my_epoch = self.usable_epoch();
         let (next_epoch, acquired_at_ms, condition) = match &existing {
             None => (
                 1,

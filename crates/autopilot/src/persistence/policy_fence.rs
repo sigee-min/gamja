@@ -3,6 +3,11 @@ use super::*;
 
 impl PlatformTableAutopilotStore {
     pub(super) fn read_policy(&self) -> Result<Option<Tier2ApprovalMode>> {
+        if self.held_epoch().is_some() && self.usable_epoch().is_none() {
+            return Err(Error::Conflict(
+                "autopilot policy requires a new lease epoch".into(),
+            ));
+        }
         let item = self
             .read_state(MODE_STATE_KEY)
             .map_err(Error::backend_message)?;
@@ -38,6 +43,12 @@ impl PlatformTableAutopilotStore {
                 )]),
             },
         )
+        .inspect_err(|_| {
+            // A read cannot exclude a late commit. Force acquisition through
+            // advance_policy_epoch even if the holder and lease are unchanged.
+            self.uncertain_policy_epoch
+                .fetch_max(epoch, Ordering::AcqRel);
+        })
     }
 
     // Preserve the exact selection observed, even during interrupted bootstrap.

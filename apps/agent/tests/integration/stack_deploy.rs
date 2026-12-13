@@ -70,13 +70,17 @@ fn lowering_preserves_dotted_and_maximum_role_components() {
 
 #[test]
 fn dotted_and_maximum_roles_round_trip_over_gjrpc() -> Result<(), Box<dyn std::error::Error>> {
-    let pair = K4ReplicatedAgentPair::start("roles", 81)?;
+    let mut pair = K4ReplicatedAgentPair::start("roles", 81)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let s = client(&pair, &[])?;
-    rt.block_on(async {
-        let t = StackTarget::new("acme", "roles", "main");
+    let t = StackTarget::new(
+        "acme",
+        "s".repeat(128),
+        format!("branch/{}", "b".repeat(128)),
+    );
+    let (lease, expected) = rt.block_on(async {
         let lease = s.acquire_lease(&t, "admin", TTL).await?;
         let mut expected = DeploymentRecord::default();
         for node in role_graph()
@@ -110,9 +114,56 @@ fn dotted_and_maximum_roles_round_trip_over_gjrpc() -> Result<(), Box<dyn std::e
         }
         assert_eq!(expected.inventory().len(), 4);
         assert_eq!(s.load(&t).await?, expected);
-        s.release_lease(&t, &lease).await
+        let addr = ResourceAddr::rdb_role(&"a".repeat(255), &"r".repeat(128)).unwrap();
+        let replacement = JournalEntry::ReplacementCreated {
+            old: expected.inventory()[&addr].clone(),
+            item: item("x".repeat(1100)),
+            addr,
+        };
+        expected.apply_journal(replacement.clone())?;
+        s.journal(&t, &lease, replacement).await?;
+        Ok::<_, StateError>((lease, expected))
     })?;
     drop(s);
+    pair.restart(true)?;
+    let s = client(&pair, &[])?;
+    rt.block_on(async {
+        assert_eq!(s.load(&t).await?, expected);
+        for (addr, id) in expected.retiring().keys() {
+            s.journal(
+                &t,
+                &lease,
+                JournalEntry::Retired {
+                    addr: addr.clone(),
+                    id: id.clone(),
+                },
+            )
+            .await?;
+        }
+        for addr in expected.inventory().keys() {
+            s.journal(&t, &lease, JournalEntry::Removed { addr: addr.clone() })
+                .await?;
+        }
+        s.release_lease(&t, &lease).await?;
+        s.delete(&t).await?;
+        assert_eq!(s.load(&t).await?, DeploymentRecord::default());
+        Ok::<_, StateError>(())
+    })?;
+    drop(s);
+    let name = TableName::parse(STACK_REGISTRY_TABLE)?;
+    let id = pair
+        .primary()
+        .table_router()
+        .unwrap()
+        .get_table_schema_by_name(&name)?
+        .id;
+    pair.primary()
+        .microstore_shard_for_key(&id.0.to_be_bytes())
+        .runtime()
+        .read_fence()?;
+    for node in [pair.primary(), pair.follower()] {
+        assert_zero_residual_storage(node, &[&table::keys::row_prefix(id)?])?;
+    }
     pair.shutdown()?;
     Ok(())
 }

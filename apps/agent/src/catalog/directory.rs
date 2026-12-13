@@ -332,6 +332,7 @@ impl Directory for Catalog {
                     phase: RetirePhase::FenceHistory,
                     history_fenced: false,
                     owner_shard: None,
+                    history_shard: None,
                 })?,
             ));
         }

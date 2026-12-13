@@ -1,9 +1,26 @@
 //! Decision rows and the internal Table RPC share the bounded Table wire primitives.
 use super::{FrameKind, Reader, Writer, decode_framed, encode_framed};
-use crate::table::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId, decision::*};
+use crate::table::{
+    AttributeValue, Item, MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId, decision::*,
+    platform_specs::TX_PENDING_ID,
+};
 use model::{Error, Result};
 
 impl DecisionRecord {
+    /// A full replacement removes the sparse LSI entry in the final acknowledgment CAS.
+    pub fn decision_item(&self, encoded: Vec<u8>) -> Item {
+        let id = self.reservation.id;
+        let mut item = Item::from([
+            ("bucket".into(), AttributeValue::B(vec![id.bucket()])),
+            ("logical_id".into(), AttributeValue::B(id.key())),
+            ("evidence".into(), AttributeValue::B(encoded)),
+        ]);
+        if !self.settled() {
+            item.insert(TX_PENDING_ID.into(), AttributeValue::B(id.key()));
+        }
+        item
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         encode_framed(FrameKind::Decision, |w| w.write_record(self))
@@ -22,6 +39,22 @@ pub struct DecisionEvidence {
 }
 
 impl DecisionEvidence {
+    /// Validate the base key before using evidence for recovery or index backfill.
+    pub fn from_item(mut item: Item) -> Result<Self> {
+        let Some(AttributeValue::B(raw)) = item.remove("evidence") else {
+            return Err(Error::corruption("missing decision evidence"));
+        };
+        let evidence = Self::decode(raw)?;
+        let id = evidence.record().reservation.id;
+        if !matches!(item.get("logical_id"), Some(AttributeValue::B(key))
+        if key.strip_prefix(id.scope.as_slice()) == Some(id.transaction.0.as_slice()))
+            || !matches!(item.get("bucket"), Some(AttributeValue::B(bucket)) if bucket.as_slice() == [id.bucket()])
+        {
+            return Err(Error::corruption("misaddressed decision"));
+        }
+        Ok(evidence)
+    }
+
     pub fn decode(raw: Vec<u8>) -> Result<Self> {
         let (record, state_offset) = decode_framed(&raw, FrameKind::Decision, |r| {
             let reservation = r.read_reservation()?;

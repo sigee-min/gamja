@@ -1,3 +1,4 @@
+use super::schedule::{fire_slot, schedule_request};
 use crate::support::{
     ALLOWED_DEST_ARN, DELETED_DEST_ARN, DENIED_DEST_ARN, EVENT_INVOKE_FUNCTIONS, FUNCTIONS,
     Fixture, PassRole, ROLE, assert_status, json_body, zip,
@@ -513,6 +514,7 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
         StatusCode::OK,
     );
 
+    let mut traces = fixture.traces.subscribe();
     // Unfiltered RedriveDeadLetters uses StartMessageMoveTask (returns task_handle).
     let redrive = fixture
         .request(
@@ -552,6 +554,10 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
     assert_status(&after_list, StatusCode::OK);
     assert_eq!(json_body(&after_list)["dead_letters"], json!([]));
 
+    fixture
+        .service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
     let records_after = fixture
         .service
         .list_invocations("root", "async-default-dlq".into())
@@ -560,6 +566,20 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
         .invocations;
     assert_eq!(records_after.len(), 3);
     assert_eq!(records_after[0].status, InvocationStatus::Succeeded);
+    let started = traces.try_recv().unwrap();
+    assert_eq!(
+        started.event_type,
+        contracts::events::TraceEventType::FunctionInvocationStarted
+    );
+    let success = traces.try_recv().unwrap();
+    assert_eq!(
+        success.event_type,
+        contracts::events::TraceEventType::FunctionInvocationSucceeded
+    );
+    assert_eq!(
+        success.data.invocation_id.as_deref(),
+        Some(records_after[0].request_id.as_str())
+    );
 }
 
 #[tokio::test]
@@ -1129,4 +1149,97 @@ async fn unknown_admission_and_lost_ack_exhaust_the_last_slot_without_another_ex
         );
         assert_eq!(*fixture.queue_stub.attempts.lock(), [1]);
     }
+}
+
+async fn fire_first_slot(fixture: &Fixture) -> (String, String) {
+    let response = fixture
+        .request(
+            Method::POST,
+            "/2015-03-31/event-source-mappings",
+            Some(schedule_request()),
+            &[],
+        )
+        .await;
+    assert_status(&response, StatusCode::ACCEPTED);
+    let created = json_body(&response);
+    let uuid = created["UUID"].as_str().unwrap();
+
+    (uuid.to_owned(), fire_slot(fixture, uuid).await)
+}
+
+#[tokio::test]
+async fn scheduled_invocation_links_fired_and_sandbox_traces_to_signed_history() {
+    use contracts::events::TraceEventType;
+
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    let mut traces = fixture.traces.subscribe();
+    let handler = r#"exports.handler = (event, context) => {
+        if (event.source !== "gamja.scheduler" || event.id !== context.awsRequestId)
+            throw new Error("unexpected scheduled invocation");
+        return event.id;
+    };"#;
+    assert_status(
+        &fixture
+            .create("scheduled", ROLE, 5, &[("index.js", handler)])
+            .await,
+        StatusCode::CREATED,
+    );
+    let (uuid, request_id) = fire_first_slot(&fixture).await;
+    // Acknowledgement follows submission of the history row. Drain before querying it.
+    tokio::time::timeout(Duration::from_secs(5), fixture.queue_stub.acked.notified())
+        .await
+        .unwrap();
+    fixture
+        .service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+    // Dispatch completion and worker admission can race after queue acceptance.
+    let events = [(); 3].map(|_| traces.try_recv().unwrap());
+    let find = |kind| {
+        events
+            .iter()
+            .find(|event| event.event_type == kind)
+            .unwrap()
+    };
+    let fired = find(TraceEventType::ScheduleFired);
+    let started = find(TraceEventType::FunctionInvocationStarted);
+    let succeeded = find(TraceEventType::FunctionInvocationSucceeded);
+    assert_eq!(fired.data.schedule_id.as_deref(), Some(uuid.as_str()));
+    for trace in &events {
+        trace.validate().unwrap();
+        assert_eq!(trace.data.function_name, "scheduled");
+        assert_eq!(
+            trace.data.invocation_id.as_deref(),
+            Some(request_id.as_str())
+        );
+    }
+    let started_ms = started.data.started_ms.unwrap();
+    assert_eq!(succeeded.data.started_ms, Some(started_ms));
+    assert_eq!(succeeded.data.attempt, Some(1));
+
+    let list = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({"function":"scheduled"})),
+            &[("x-amz-target", "GamjaFunction_20260101.ListInvocations")],
+        )
+        .await;
+    assert_status(&list, StatusCode::OK);
+    let detail = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({
+                "function":"scheduled", "request_id":request_id, "started_ms":started_ms
+            })),
+            &[("x-amz-target", "GamjaFunction_20260101.GetInvocation")],
+        )
+        .await;
+    assert_status(&detail, StatusCode::OK);
+    let detail = json_body(&detail);
+    assert_eq!(detail["request_id"], request_id);
+    assert_eq!(detail["function_name"], "scheduled");
+    assert_eq!(detail["status"], "Succeeded");
+    assert_eq!(json_body(&list)["invocations"], json!([detail]));
 }

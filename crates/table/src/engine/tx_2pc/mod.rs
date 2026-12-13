@@ -3,8 +3,14 @@
 mod actions;
 mod gc;
 mod recovery;
+
+pub(super) type GcCursor = (u64, Vec<u8>);
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use crate::engine::codec::{decode_lock_holder, encode_lock_holder};
 
 pub use self::gc::{TX_DONE_TTL_MS, TX_TOKEN_TTL_MS};
 
@@ -17,7 +23,7 @@ use self::gc::{
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{PreparedTxRecord, decode_lock_holder, encode_lock_holder, hash_opt_item},
+        codec::{PreparedTxRecord, hash_opt_item, tx_cdc::RowLock},
         projection::{enforce_split_range_tx, load_row_preimage_tx},
         write_tx::TableWriteTx,
     },
@@ -36,6 +42,23 @@ pub const DEFAULT_2PC_LOCK_TTL_MS: u64 = 30_000;
 
 /// Maximum configurable 2PC prepared-item lock lease TTL (5 minutes).
 pub const MAX_2PC_LOCK_TTL_MS: u64 = 300_000;
+
+/// A point helper can race another writer while consulting the authority.
+/// Recheck the exact lock inside the apply transaction before reading Slab.
+#[derive(Clone, Copy)]
+struct LockWitness<'a> {
+    key: &'a [u8],
+    holder: RowLock,
+}
+
+impl LockWitness<'_> {
+    fn check(self, tx: &TableWriteTx) -> Result<()> {
+        if tx.with_value(self.key, RowLock::decode)? != Some(self.holder) {
+            return Err(TableConflict::PreparedItemChanged.into());
+        }
+        Ok(())
+    }
+}
 
 enum CommitOutcome {
     AlreadyCommitted,
@@ -74,8 +97,8 @@ pub(crate) fn enforce_no_active_2pc_lock(
     current_holder: Option<(TransactId, PartitionId)>,
 ) -> Result<()> {
     let lock_key = PreparedTxRecord::global_lock_key(r_key)?;
-    if let Some(holder) = tx.with_value(&lock_key, decode_lock_holder)?
-        && current_holder != Some(holder)
+    if let Some(holder) = tx.with_value(&lock_key, RowLock::decode)?
+        && current_holder != Some((holder.participant.action, holder.participant.partition))
     {
         return Err(TableConflict::ItemLocked.into());
     }
@@ -279,7 +302,6 @@ impl TableEngine {
 
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-        let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
@@ -343,7 +365,7 @@ impl TableEngine {
                 self.validate_batch_write_bytes(probe, &mut Default::default(), false)
             })?;
 
-            tx.put(&lock_key, &expected_lock_holder)?;
+            tx.put(&lock_key, &record.row_lock().encode()?)?;
             record.store_tx(tx, &rec_key)?;
             tx.put(
                 &gc_prepare_key(expires_at_ms, req.tx_id, req.partition_id)?,
@@ -366,10 +388,13 @@ impl TableEngine {
         )
     }
 
-    fn apply_commit(&self, req: &CommitTransactReq) -> Result<()> {
+    fn apply_commit(
+        &self,
+        req: &CommitTransactReq,
+        witness: Option<LockWitness<'_>>,
+    ) -> Result<()> {
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-        let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
         if let Some((committed, _)) = snap.get_with(&done_key, decode_done_marker)? {
@@ -398,8 +423,15 @@ impl TableEngine {
                     Err(TableConflict::TransactionAborted.into())
                 };
             }
+            if let Some(witness) = witness {
+                witness.check(tx)?;
+            }
             let rec = PreparedTxRecord::load_tx(tx, &rec_key)?.ok_or(Error::NotFound)?;
-            if rec.decision_id != req.decision_id || rec.table_id != req.table_id {
+            if rec.tx_id != req.tx_id
+                || rec.partition_id != req.partition_id
+                || rec.decision_id != req.decision_id
+                || rec.table_id != req.table_id
+            {
                 return Err(Error::InvalidArgument(
                     "commit_transact table_id mismatches prepared record".into(),
                 ));
@@ -409,7 +441,7 @@ impl TableEngine {
             if schema.schema_version != rec.schema_version
                 || schema.max_item_bytes() != rec.max_item_bytes
                 || schema.incarnation_fingerprint() != rec.incarnation
-                || !tx.value_equals(&rec.lock_key, &expected_lock_holder)?
+                || !tx.value_equals(&rec.lock_key, &rec.row_lock().encode()?)?
             {
                 return Err(TableConflict::PreparedItemChanged.into());
             }
@@ -457,10 +489,9 @@ impl TableEngine {
         )
     }
 
-    fn apply_abort(&self, req: &AbortTransactReq) -> Result<()> {
+    fn apply_abort(&self, req: &AbortTransactReq, witness: Option<LockWitness<'_>>) -> Result<()> {
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-        let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
         if let Some((committed, _)) = snap.get_with(&done_key, decode_done_marker)? {
@@ -487,11 +518,18 @@ impl TableEngine {
                     Ok(false)
                 };
             }
+            if let Some(witness) = witness {
+                witness.check(tx)?;
+            }
             if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
-                if rec.decision_id != req.decision_id || rec.table_id != req.table_id {
+                if rec.tx_id != req.tx_id
+                    || rec.partition_id != req.partition_id
+                    || rec.decision_id != req.decision_id
+                    || rec.table_id != req.table_id
+                {
                     return Err(Error::corruption("abort identity mismatch"));
                 }
-                abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
+                abort_prepared_record_tx(tx, &rec, &rec_key, now_ms)?;
             } else {
                 write_done_marker_tx(
                     tx,

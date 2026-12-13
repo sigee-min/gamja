@@ -48,7 +48,7 @@ impl batch_read::BatchRoute for ShardReads {
 
 type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
 
-pub(super) struct MicroStoreTx2pcResolver<'a>(pub(super) &'a MicroStoreTableRouter);
+pub(crate) struct MicroStoreTx2pcResolver<'a>(pub(crate) &'a MicroStoreTableRouter);
 impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
         transport::table_2pc::decision::DecisionStore {
@@ -319,6 +319,8 @@ impl MicroStoreTableRouter {
         let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
         match self.get_table_schema_by_name(&name) {
             Err(Error::NotFound) => return Ok(0),
+            // Let the decision authority resume an interrupted index migration.
+            Err(e) if TableConflict::of(&e) == Some(TableConflict::ItemLocked) => (),
             other => {
                 other?;
             }

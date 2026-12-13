@@ -24,7 +24,7 @@ pub(super) struct Probe {
 }
 impl Clock for Probe {
     fn now_ms(&self) -> u64 {
-        self.now.load(Ordering::Relaxed)
+        model::time::now_ms() + self.now.load(Ordering::Relaxed)
     }
 }
 struct Agent(Service, Arc<Probe>);

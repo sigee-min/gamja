@@ -92,6 +92,9 @@ pub(super) struct RetiredRecord {
     pub(super) history_fenced: bool,
     #[serde(default)]
     pub(super) owner_shard: Option<u32>,
+    /// Stable ID of the next shard to drain, independent of mount order.
+    #[serde(default)]
+    pub(super) history_shard: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]

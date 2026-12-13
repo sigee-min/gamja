@@ -177,6 +177,7 @@ write_env() {
   set_env GAMJA_EDGE_PGWIRE_PORT "${PGWIRE_PORT}"
   set_env GAMJA_EDGE_KVSTORE_TCP_PORT "${KVSTORE_PORT}"
   set_env GAMJA_PUBLIC_ORIGIN "${DATA_ORIGIN}"
+  set_env GAMJA_FUNCTION_ENDPOINT https://gamja-gw-function:8087
   set_env GAMJA_PUBLIC_HOST "${PUBLIC_HOST}"
   set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
@@ -625,11 +626,87 @@ guide_operator() {
     gamja-cli:local --output json "$@"
 }
 
+# Compose cannot launch Bubblewrap. Check dispatch over Console SSE here and
+# exercise execution and history in the gateway's host e2e_function test.
+assert_schedule_fired() {
+  local uuid="$1" deadline=$((SECONDS + 75))
+  while (( SECONDS < deadline )); do
+    if jq -Rne --arg uuid "${uuid}" '
+      any(inputs | select(startswith("data: ")) | .[6:] | fromjson?;
+        .type == "gamja.schedule.fired" and .data.function_name == "console-scheduled"
+        and .data.schedule_id == $uuid and ((.data.invocation_id // "") | startswith($uuid + "-")))
+    ' "${WORK}/functions.sse" >/dev/null; then
+      return
+    fi
+    sleep 1
+  done
+  fail "no schedule-fired trace for console-scheduled mapping ${uuid}"
+}
+
+assert_function_pipeline() (
+  set -euo pipefail
+  local role=arn:gamja:iam::root:role/lambda-exec
+  local base="${DATA_ORIGIN}/2015-03-31/functions" key policy code uuid
+  local session=(-b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json')
+  route function-namespace 200 '' -b "${admin_jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" \
+    -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"display_name":"Function Smoke"}' "${ADMIN_ORIGIN}/auth/v1/authz/namespaces/root"
+  route function-role 200 '' -b "${admin_jar}" -X PUT -H "Origin: ${ADMIN_ORIGIN}" \
+    -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]},"attached_policies":[],"max_session_secs":3600}' \
+    "${ADMIN_ORIGIN}/auth/v1/authz/roles/root/lambda-exec"
+  policy="$(jq -cn --arg role "${role}" '{Version:"2012-10-17",Statement:[
+    {Effect:"Allow",Action:"lambda:*",Resource:"*"},
+    {Effect:"Allow",Action:"iam:PassRole",Resource:$role,Condition:{StringEquals:{"iam:PassedToService":"lambda.amazonaws.com"}}}
+  ]}')"
+  route function-key 201 secret_access_key "${session[@]}" \
+    --data "$(jq -cn --arg policy "${policy}" '{name:"function-smoke",policy_json:$policy}')" \
+    "${DATA_ORIGIN}/auth/v1/static-keys"
+  key="$(jq -er '.access_key + ":" + .secret_access_key' "${WORK}/function-key.body")"
+  local signed=(--user "${key}" --aws-sigv4 aws:amz:us-east-1:lambda -H 'Content-Type: application/json')
+  # Wait for the new key to propagate before the first non-idempotent request.
+  local status
+  for _ in {1..6}; do
+    status="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+      --max-time 20 -o /dev/null -w '%{http_code}' "${signed[@]}" "${base}")" || status=000
+    if [[ "${status}" == 200 ]]; then break; fi
+    sleep 2
+  done
+  [[ "${status}" == 200 ]] || fail "Lambda key probe returned ${status}"
+  code="$(python3 - <<'ZIP'
+import base64, io, zipfile
+archive = io.BytesIO()
+with zipfile.ZipFile(archive, 'w') as bundle:
+    bundle.writestr('index.js', 'exports.handler = () => ({ok:true});')
+print(base64.b64encode(archive.getvalue()).decode())
+ZIP
+)"
+  route create-console-scheduled 201 FunctionArn "${signed[@]}" \
+    --data "$(jq -cn --arg role "${role}" --arg code "${code}" \
+      '{FunctionName:"console-scheduled",Role:$role,Runtime:"nodejs22.x",Handler:"index.handler",Timeout:5,Code:{ZipFile:$code}}')" "${base}"
+  curl -fsSN --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+    -b "${user_jar}" "${DATA_ORIGIN}/console/api/user/events/stream" >"${WORK}/functions.sse" &
+  local stream=$!
+  trap "kill ${stream} 2>/dev/null || true; wait ${stream} 2>/dev/null || true" EXIT
+  local mappings="${DATA_ORIGIN}/2015-03-31/event-source-mappings"
+  local schedule='{"FunctionName":"console-scheduled","EventSourceArn":"arn:gamja:scheduler:us-east-1:root:schedule/console","ScheduleExpression":"rate(1 minute)"}'
+  # Even with valid CSRF, local admin must not acquire a Function role via the proxy.
+  route schedule-local 401 'request denied' "${session[@]}" --data "${schedule}" \
+    "${DATA_ORIGIN}/console/api/user/functions/triggers/create"
+  route schedule 202 UUID "${signed[@]}" --data "${schedule}" "${mappings}"
+  uuid="$(jq -er '.UUID' "${WORK}/schedule.body")"
+  assert_schedule_fired "${uuid}"
+  route unschedule 202 UUID "${signed[@]}" -X DELETE "${mappings}/${uuid}"
+  route permission 200 '' "${session[@]}" --data '{}' \
+    "${DATA_ORIGIN}/console/api/user/functions/dead-letters/permission"
+  jq -e '.allowed == true and .resource == "arn:gamja:function:us-east-1:root:function:*"' "${WORK}/permission.body" >/dev/null
+)
+
 assert_website_guides() {
   # The all-profile route checks are complete. Release their persistent RPC
   # connections so signed writes can reach the single, connection-limited agent
-  # with just the profiles used by the guides (NFS, Registry and Table).
-  compose stop gamja-gw-webdav gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-id
+  # while retaining Function, SQS and IdP until the live pipeline has completed.
+  compose stop gamja-gw-webdav gamja-gw-rdb gamja-gw-kvstore
   local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
   # Activate the branch format before provisioning the guide data.
   local agent_version
@@ -640,6 +717,8 @@ assert_website_guides() {
   local admin_csrf user_csrf ak sk as_of
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
     '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'
+  assert_function_pipeline
+  compose stop gamja-gw-function gamja-gw-sqs gamja-id
   create_smoke_bucket "${DATA_ORIGIN}" datasets guide-create-bucket
   local s3=(--user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:s3)
   route guide-upload 200 '' "${s3[@]}" -X PUT --data-binary training "${DATA_ORIGIN}/datasets/train/sample"

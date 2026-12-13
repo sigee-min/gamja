@@ -198,9 +198,21 @@ impl FunctionRuntime for V8FunctionRuntime {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let capture_logs = req.log_type == LogType::Tail;
-            let (result, logs) =
-                sandbox::run(&worker, &invocation, &req, services, capture_logs)
-                    .map_err(|e| FunctionError::Service(format!("sandbox worker failed: {e}")))?;
+            let execution = sandbox::run(&worker, &invocation, &req, services, capture_logs);
+            let (result, logs) = execution.map_err(|error| {
+                // Only setup and readiness errors escape run. Launcher stderr is
+                // capped before any tenant code or credentials reach the worker.
+                // Async traces intentionally expose only the failure category.
+                model::log::warn(
+                    "function",
+                    "sandbox worker startup failed",
+                    &[
+                        model::log::Field::str("request_id", &req.request_id),
+                        model::log::Field::display("error", &error),
+                    ],
+                );
+                FunctionError::Service(format!("sandbox worker failed: {error}"))
+            })?;
             Ok(finish(req, result, Some(logs)))
         })
         .await
