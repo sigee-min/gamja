@@ -32,13 +32,15 @@ pub(in crate::approval) fn release_on_ack(
     fabric: Option<&SlabFabric>,
     key: &[u8],
 ) -> Result<()> {
-    if let Some(value) = store.get(key)? {
-        let suffix = &key[RELEASE.len()..];
-        let items = if let Ok(token) = suffix.try_into() {
-            vec![(token, ExtentPtr::decode(&value)?)]
+    let suffix = &key[RELEASE.len()..];
+    let items = store.read_projection_value(key, |value| {
+        if let Ok(token) = suffix.try_into() {
+            Ok(vec![(token, ExtentPtr::decode(value)?)])
         } else {
-            decode_release_intent_items(suffix, &value)?
-        };
+            decode_release_intent_items(suffix, value)
+        }
+    })?;
+    if let Some(items) = items {
         fabric
             .ok_or_else(conflict)?
             .release_idempotent_batch(&items)?;

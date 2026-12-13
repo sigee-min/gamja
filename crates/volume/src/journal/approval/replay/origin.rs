@@ -68,7 +68,7 @@ impl ProjectionOrigin {
 
     pub fn persisted(&self, store: &Store) -> Result<bool> {
         Ok(store
-            .read_projection_cursor(&self.key(), |v| self.covered(v))?
+            .read_projection_value(&self.key(), |v| self.covered(v))?
             .unwrap_or(false))
     }
 

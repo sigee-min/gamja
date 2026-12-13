@@ -19,9 +19,8 @@ pub(super) fn release_replayed_intents(
             if !guards.is_empty() {
                 return Err(Error::corruption("conditional retirement acknowledgement"));
             }
-            if let Some(batch) = store
-                .snapshot()?
-                .get_with(key, |raw| local_release_items(slab, intent, raw))?
+            if let Some(batch) =
+                store.read_projection_value(key, |raw| local_release_items(slab, intent, raw))?
             {
                 items.extend(batch);
             }

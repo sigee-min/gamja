@@ -43,7 +43,10 @@ impl Store {
     /// Approval delivery must progress even when all client read views are pinned.
     /// Admit a WAL session for drain safety and hold the Group across the point
     /// read so publication and reclamation cannot move the root under us.
-    pub(crate) fn read_projection_cursor<R>(
+    /// Callers must serialize the projection with other edits to this key.
+    /// The visitor may run under the Group lock, so decode only and perform
+    /// any side effects after this method returns.
+    pub fn read_projection_value<R>(
         &self,
         key: &[u8],
         visit: impl FnOnce(&[u8]) -> Result<R>,

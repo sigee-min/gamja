@@ -80,9 +80,6 @@ impl Runtime {
         while let Some(page) = pages.next_page()? {
             for (k, v) in &page.entries {
                 let Receipt(id, state) = Receipt::decode(k, v)?;
-                if key(id) != *k {
-                    return Err(Error::corruption("slab acquisition key mismatch"));
-                }
                 if !matches!(state, State::Prepared | State::Acquired(_))
                     || id.owner != owner(&id.operation)
                     || recovery.active.lock().get(&id.operation) == Some(&term)
