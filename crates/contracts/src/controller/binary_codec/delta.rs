@@ -382,7 +382,7 @@ pub fn encode_watch_topology_delta_reply(reply: &WatchTopologyDeltaReply) -> Res
     }
     let frame = seal_versioned_frame(
         Magic::CtrlWatchDeltaRep.as_bytes(),
-        CTRL_WIRE_VERSION,
+        super::WATCH_REPLY_VERSION,
         WIRE_ENDIAN,
         48,
         |writer| {
@@ -431,7 +431,7 @@ pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDe
     let mut reader = open_sealed_frame(
         bytes,
         Magic::CtrlWatchDeltaRep.as_bytes(),
-        CTRL_WIRE_VERSION,
+        super::WATCH_REPLY_VERSION,
         WIRE_ENDIAN,
         "WatchTopologyDeltaReply",
     )?;

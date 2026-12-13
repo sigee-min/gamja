@@ -194,6 +194,10 @@ pub(super) fn write_cluster_map_epoch(
     writer.write_u64(epoch.epoch, WIRE_ENDIAN);
     writer.write_u64(epoch.revision, WIRE_ENDIAN);
     writer.write_u64(epoch.min_term, WIRE_ENDIAN);
+    writer.write_bool(epoch.decision_group.is_some());
+    if let Some(home) = epoch.decision_group {
+        write_replica_group_id(writer, home);
+    }
     writer.write_len_u32(
         epoch.agents.len(),
         MAX_CTRL_AGENTS_PER_FRAME,
@@ -228,6 +232,10 @@ pub(super) fn read_cluster_map_epoch(reader: &mut BinaryReader<'_>) -> Result<Cl
     let epoch = reader.read_u64(WIRE_ENDIAN)?;
     let revision = reader.read_u64(WIRE_ENDIAN)?;
     let min_term = reader.read_u64(WIRE_ENDIAN)?;
+    let decision_group = reader
+        .read_bool()?
+        .then(|| read_replica_group_id(reader))
+        .transpose()?;
     let agent_count = reader.read_len_u32(MAX_CTRL_AGENTS_PER_FRAME, "agents", WIRE_ENDIAN)?;
     let mut agents = Vec::with_capacity(agent_count.min(256));
     for _ in 0..agent_count {
@@ -252,6 +260,7 @@ pub(super) fn read_cluster_map_epoch(reader: &mut BinaryReader<'_>) -> Result<Cl
         epoch,
         revision,
         min_term,
+        decision_group,
         agents,
         replica_groups,
         unavailable_replicas,

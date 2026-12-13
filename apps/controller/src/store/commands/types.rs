@@ -262,6 +262,9 @@ pub struct RaftMeta {
     pub shield_policy_revision: u64,
     #[serde(default)]
     pub dedup_head_seq: u64,
+    /// First committed decision group and the revision that published it.
+    /// Removal or loss of quorum must never elect a replacement.
+    pub decision_home: Option<(ReplicaGroupId, u64)>,
 }
 
 impl Default for RaftMeta {
@@ -284,6 +287,7 @@ impl Default for RaftMeta {
             domain_revisions: ControlDomainRevisions::default(),
             shield_policy_revision: 0,
             dedup_head_seq: 0,
+            decision_home: None,
         }
     }
 }

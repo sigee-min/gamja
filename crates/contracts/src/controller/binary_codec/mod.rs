@@ -40,8 +40,11 @@ use model::{
 };
 use std::collections::BTreeMap;
 
-/// Current binary wire format version for all 6 control-plane frames.
+/// Binary wire format for control frames other than watch replies.
 pub const CTRL_WIRE_VERSION: u16 = 1;
+
+/// Watch replies require an explicit decision group field in every snapshot.
+const WATCH_REPLY_VERSION: u16 = 2;
 
 pub(super) const WIRE_ENDIAN: Endian = Endian::Little;
 

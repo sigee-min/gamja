@@ -33,10 +33,9 @@ impl DecisionPort for PooledTableClient {
         };
         match send() {
             Err(_)
-                if group.is_some()
-                    && self
-                        .refresh_topology()
-                        .map_err(crate::table_2pc::decision::unknown)? =>
+                if self
+                    .refresh_topology()
+                    .map_err(crate::table_2pc::decision::unknown)? =>
             {
                 send()
             }

@@ -542,6 +542,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
             epoch: 4,
             revision: 100,
             min_term: 4,
+            decision_group: Some(group_id(1)),
             agents: vec![sample_agent_record(1, false)],
             replica_groups: vec![sample_group_record(1, None)],
             unavailable_replicas: vec![replica_id(5)],
@@ -658,7 +659,7 @@ fn topology_delta_hash_determinism_and_tamper_rejection() {
     for forged_hash in [[0u8; 32], [0xAAu8; 32]] {
         let forged_frame = seal_versioned_frame(
             Magic::CtrlWatchDeltaRep.as_bytes(),
-            CTRL_WIRE_VERSION,
+            super::WATCH_REPLY_VERSION,
             WIRE_ENDIAN,
             128,
             |w: &mut BinaryWriter| {
@@ -850,6 +851,7 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
             epoch: 42,
             revision: 500_000,
             min_term: 42,
+            decision_group: None,
             agents,
             replica_groups,
             unavailable_replicas,
@@ -946,6 +948,7 @@ fn full_resync_assembler_leaves_state_unchanged_on_rejected_continuation() {
                 epoch,
                 revision,
                 min_term: epoch,
+                decision_group: None,
                 agents,
                 replica_groups,
                 unavailable_replicas,
@@ -959,6 +962,7 @@ fn full_resync_assembler_leaves_state_unchanged_on_rejected_continuation() {
         epoch: 7,
         revision: 120,
         min_term: 7,
+        decision_group: None,
         agents: vec![make_agent(1), make_agent(2), make_agent(3)],
         replica_groups: vec![make_group(10, replica_id(1)), make_group(11, replica_id(2))],
         unavailable_replicas: vec![replica_id(2), replica_id(3)],

@@ -150,6 +150,43 @@ fn catchup_log_persists_appends_truncates_compacts_and_reopens() {
 }
 
 #[test]
+fn decision_home_survives_lower_group_join_and_controller_reopen() {
+    let dir = tempdir().unwrap();
+    let open =
+        || ControllerStore::open(dir.path(), ReplicaGroupId([9; 16]), ReplicaId([1; 16])).unwrap();
+    let home = ReplicaGroupId([71; 16]);
+    {
+        let store = open();
+        for (id, group) in [
+            (1, None),
+            (2, Some(home)),
+            (3, Some(ReplicaGroupId([70; 16]))),
+        ] {
+            apply_j(
+                &store,
+                &format!(
+                    r#"{{"cmd":"upsert_agent","record":{}}}"#,
+                    agent_json(id, "primary", group)
+                ),
+            );
+        }
+        let (_, _, _, snapshot, _) = store.watch_topology_delta(1, None, |agents| agents.to_vec());
+        let snapshot = snapshot.unwrap();
+        assert_eq!(snapshot.replica_groups.len(), 2);
+        assert_eq!(snapshot.decision_group, Some(home));
+        let (_, _, delta, snapshot, _) =
+            store.watch_topology_delta(2, None, |agents| agents.to_vec());
+        assert!(snapshot.is_none());
+        assert_eq!(
+            delta.unwrap().upserted_groups[0].group_id,
+            ReplicaGroupId([70; 16])
+        );
+    }
+    let (_, _, _, snapshot, _) = open().watch_topology_delta(0, None, |agents| agents.to_vec());
+    assert_eq!(snapshot.unwrap().decision_group, Some(home));
+}
+
+#[test]
 fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
     let dir = tempdir().unwrap();
     let (gid, grp, pid) = (

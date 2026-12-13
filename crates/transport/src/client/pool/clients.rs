@@ -15,7 +15,35 @@ use contracts::replication::ReplicaGroupId;
 use model::{DatasetId, Result};
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
+impl super::PoolState {
+    fn ready_leader(&self, group: ReplicaGroupId) -> Option<&AgentEndpoint> {
+        let &leader = self.group_leaders.get(&group)?;
+        self.endpoints
+            .iter()
+            .find(|ep| ep.replica_id == Some(leader) && ep.ready)
+    }
+}
+
 impl AgentPool {
+    /// Resolve only an explicitly mapped, ready leader.
+    pub fn try_group_endpoint(&self, group_id: ReplicaGroupId) -> Option<AgentEndpoint> {
+        self.inner.state.load().ready_leader(group_id).cloned()
+    }
+
+    /// Use the primary only before group discovery. An unavailable mapped
+    /// group must never redirect traffic to an arbitrary primary.
+    pub fn group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
+        let state = self.inner.state.load();
+        if !state.group_topology_active && state.group_leaders.is_empty() {
+            return super::select_primary(&state.endpoints).cloned();
+        }
+        state.ready_leader(group_id).cloned().ok_or_else(|| {
+            model::Error::ResourceExhausted(
+                format!("replica group leader unavailable for group {group_id}").into(),
+            )
+        })
+    }
+
     /// Pin the pool to a single `GAMJA_AGENT` endpoint (no controller discovery required).
     pub fn direct(endpoint: AgentEndpoint, config: super::AgentPoolConfig) -> Result<Self> {
         Self::new(vec![endpoint], config)
@@ -31,7 +59,10 @@ impl AgentPool {
         let home = group
             .or(state.decision_group)
             .ok_or_else(|| model::Error::outcome_unknown("no decision group"))?;
-        self.require_group_endpoint(home)
+        state
+            .ready_leader(home)
+            .cloned()
+            .ok_or_else(|| model::Error::outcome_unknown("decision group unavailable"))
     }
 
     pub fn object_client(

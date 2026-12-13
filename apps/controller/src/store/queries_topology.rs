@@ -45,7 +45,10 @@ impl ControllerStore {
             .map(|(_, (d, _))| d.from_revision);
         let ring_covers = since_revision > 0 && oldest_from.is_some_and(|f| since_revision >= f);
 
-        if ring_covers {
+        // The immutable home travels in full snapshots. A watcher crossing
+        // its creation must see it even if several group updates coalesce.
+        let home = snap.topology.meta.decision_home;
+        if ring_covers && home.is_none_or(|(_, revision)| since_revision >= revision) {
             let cap = max_delta_entries.unwrap_or(usize::MAX).max(1);
             let mut upserted_agents: BTreeMap<ReplicaId, AgentRecord> = BTreeMap::new();
             let mut removed_agents: BTreeSet<ReplicaId> = BTreeSet::new();
@@ -176,6 +179,7 @@ impl ControllerStore {
             epoch,
             revision: current_rev,
             min_term: epoch,
+            decision_group: home.map(|(group, _)| group),
             agents: merged_agents.iter().map(|a| (**a).clone()).collect(),
             replica_groups: snap
                 .topology
