@@ -619,6 +619,77 @@ fn legacy_string(pk: &str) -> Item {
 }
 
 #[test]
+fn reads_require_committed_cutover_and_only_serve_the_published_root() {
+    let value = RespValue::bulk("legacy");
+    for (request, reply) in [
+        (vec!["GET", "key"], value.clone()),
+        (
+            vec!["MGET", "key", "missing", "key"],
+            RespValue::Array(vec![value.clone(), RespValue::Null, value.clone()]),
+        ),
+        (vec!["EXISTS", "key"], RespValue::integer(1)),
+    ] {
+        let (engine, table, _) = make_engine(1000);
+        let mut client = SessionState::new(1, "ns", "cl", false);
+        let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
+        let old = legacy_string(&pk);
+        put(&table, old.clone());
+        seed(&table, &pk, schema::list_sk(41, 0));
+
+        // A failed family probe must never leak the uncommitted M payload.
+        *table.query_page.lock() = Some(Box::new(|_, _| {
+            Err(model::Error::corruption("probe failed"))
+        }));
+        assert!(matches!(
+            exec(&engine, &mut client, &request),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(
+            table.get_raw_row(&pk, schema::WATERMARK_SK),
+            Some(old.clone())
+        );
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+        *table.query_page.lock() = None;
+        table.query_calls.store(0, Ordering::SeqCst);
+
+        assert_eq!(exec(&engine, &mut client, &request), reply);
+        assert_eq!(watermark(&table, &pk), 41);
+        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
+        assert_eq!(
+            schema::parse_meta(root).unwrap(),
+            schema::parse_meta(old).unwrap()
+        );
+        assert_eq!(exec(&engine, &mut client, &request), reply);
+        assert_eq!(exec(&engine, &mut client, &["GET", "key"]), value);
+        assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn cutover_retries_against_the_winning_old_writer() {
+    let (engine, table, _) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
+    let mut old = legacy_string(&pk);
+    put(&table, old.clone());
+    seed(&table, &pk, schema::list_sk(41, 0));
+    let rows = table.clone();
+    table.set_before_write_hook(Box::new(move || {
+        old.insert("r".into(), AttributeValue::N("2".into()));
+        old.insert("v".into(), AttributeValue::N("45".into()));
+        old.insert("val".into(), AttributeValue::B(b"winner".to_vec()));
+        put(&rows, old);
+    }));
+    assert_eq!(
+        exec(&engine, &mut client, &["MGET", "key"]),
+        RespValue::Array(vec![RespValue::bulk("winner")])
+    );
+    assert_eq!(watermark(&table, &pk), 45);
+    assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn dead_adopted_key_retires_through_the_highest_child() {
     for (adopt_first, expire) in [(false, false), (true, false), (true, true)] {
         let (engine, table, clock) = make_engine(1000);

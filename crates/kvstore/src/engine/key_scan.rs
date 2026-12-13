@@ -65,7 +65,7 @@ fn del_atomic(
             let slot = existing.remove(pk).unwrap_or_default();
             let observed = slot.root.as_ref();
             // Even skipped operands must still be absent or tombstoned at commit.
-            let Some(meta) = observed.filter(|m| m.adopting || m.kind != KeyType::Deleted) else {
+            let Some(meta) = observed.filter(|m| m.kind != KeyType::Deleted) else {
                 actions.push(TransactWriteAction::ConditionCheck {
                     table_id: engine.table_id(),
                     key: schema::table_key(pk.clone(), META_SK),

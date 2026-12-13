@@ -5,7 +5,7 @@
 use super::{
     KvEngine,
     schema::{self, ATTR_PK, ATTR_SK, KeyMeta, KeyType, META_SK, WATERMARK_SK},
-    storage::{RetiredBound, WriteErr},
+    storage::{MAX_TX_CONFLICT_RETRIES, RetiredBound, WriteErr, conflict_err},
 };
 use crate::resp::RespValue;
 use contracts::table::{
@@ -32,7 +32,6 @@ pub(super) struct Publication {
 impl Publication {
     pub fn fresh(&self, kind: KeyType, prev: Option<&KeyMeta>) -> KeyMeta {
         KeyMeta {
-            adopting: false,
             kind,
             version: self.version,
             rev: KeyMeta::next_rev(prev),
@@ -60,25 +59,16 @@ impl Publication {
         meta: &mut KeyMeta,
         actions: &mut Vec<TransactWriteAction>,
     ) {
-        // An in-place adoption keeps the existing child namespace. The
-        // permanent mark may already cover a higher retained generation.
-        debug_assert!(
-            meta.version == self.version || (self.mark.is_some() && meta.version < self.version)
-        );
+        debug_assert_eq!(meta.version, self.version);
         if let Some(mark) = self.mark {
             actions.push(mark);
         }
-        meta.adopting = false;
         actions.push(TransactWriteAction::Put {
             table_id: engine.table_id(),
             item: schema::meta_item(pk.to_owned(), meta),
             condition: Some(self.root),
         });
     }
-}
-
-fn adoption_columns(projection: Option<&str>) -> Option<String> {
-    projection.map(|cols| format!("{cols},{ATTR_SK},{HIGH}"))
 }
 
 #[derive(Default)]
@@ -88,6 +78,37 @@ pub(super) struct GenerationSlots {
 }
 
 impl KvEngine {
+    /// Only the cutover may interpret M as metadata. Read the whole item even
+    /// for projected commands, and never return its contents to the caller.
+    /// A concurrent adopter can publish R between the initial miss and M read.
+    /// Returns whether M was present and R must be read again.
+    fn cutover(&self, pk: &str) -> Result<bool, RespValue> {
+        for _ in 0..MAX_TX_CONFLICT_RETRIES {
+            let Some(item) = self.get_item(schema::table_key(pk, WATERMARK_SK))? else {
+                return Ok(false);
+            };
+            if is_generation_watermark(&item) {
+                return Ok(true);
+            }
+            let mut old = schema::parse_meta(item)?;
+            let high = self.highest_retained_version(pk)?.max(old.version);
+            let actions = vec![
+                self.watermark_put(pk, high, schema::meta_cas_condition(Some(&old))),
+                TransactWriteAction::Put {
+                    table_id: self.table_id(),
+                    item: schema::meta_item(pk.to_owned(), &mut old),
+                    condition: Some(schema::attr_not_exists_condition()),
+                },
+            ];
+            match self.transact_write_cond(actions) {
+                Ok(()) => return Ok(true),
+                Err(WriteErr::Conflict) => continue,
+                Err(WriteErr::Fatal(e)) => return Err(e),
+            }
+        }
+        Err(conflict_err())
+    }
+
     pub(super) fn root_item(
         &self,
         pk: &str,
@@ -97,15 +118,10 @@ impl KvEngine {
         if let Some(root) = self.read_item(key.clone(), projection.clone())? {
             return Ok(Some(root));
         }
-        let old = self.read_item(
-            schema::table_key(pk, WATERMARK_SK),
-            adoption_columns(projection.as_deref()),
-        )?;
-        if old.as_ref().is_some_and(|m| m.contains_key(HIGH)) {
-            // Adoption may have moved a live root between these two reads.
-            return self.read_item(key, projection);
+        if !self.cutover(pk)? {
+            return Ok(None);
         }
-        Ok(old)
+        self.read_item(key, projection)
     }
 
     pub(super) fn read_roots(
@@ -131,14 +147,17 @@ impl KvEngine {
             })
             .collect();
         let mut moved = Vec::new();
-        for row in self.read_batch(&missing, adoption_columns(projection).as_deref())? {
-            if row.contains_key(HIGH) {
-                if let Some(AttributeValue::S(pk)) = row.get(ATTR_PK) {
-                    moved.push(schema::table_key(pk, META_SK));
-                }
-            } else {
-                rows.push(row);
+        // Probe only the missing keys. Fetch full payloads one at a time
+        // during cutover, then load the published roots in a single batch.
+        let probe = format!("{ATTR_PK},{HIGH}");
+        for row in self.read_batch(&missing, Some(&probe))? {
+            let Some(AttributeValue::S(pk)) = row.get(ATTR_PK) else {
+                return Err(RespValue::error("ERR missing partition key"));
+            };
+            if !row.contains_key(HIGH) && !self.cutover(pk)? {
+                continue;
             }
+            moved.push(schema::table_key(pk, META_SK));
         }
         rows.extend(self.read_batch(&moved, projection)?);
         Ok(rows)
@@ -173,22 +192,19 @@ impl KvEngine {
         prev: Option<&KeyMeta>,
         allocate: bool,
     ) -> Result<Publication, RespValue> {
-        if let Some(m) = prev.filter(|m| !allocate && !m.adopting) {
+        if let Some(m) = prev.filter(|_| !allocate) {
             return Ok(Publication {
                 version: m.version,
                 mark: None,
                 root: schema::meta_cas_condition(prev),
             });
         }
-        self.plan_publication(pk, prev, allocate, self.read_mark(pk, prev)?)
-    }
-
-    fn read_mark(&self, pk: &str, prev: Option<&KeyMeta>) -> Result<Option<Item>, RespValue> {
-        if prev.is_some_and(|m| m.adopting) {
-            Ok(None)
-        } else {
-            self.get_item(schema::table_key(pk, WATERMARK_SK))
-        }
+        self.plan_publication(
+            pk,
+            prev,
+            allocate,
+            self.get_item(schema::table_key(pk, WATERMARK_SK))?,
+        )
     }
 
     /// DEL and MSET read both slots in one bounded batch. Retry split
@@ -205,6 +221,7 @@ impl KvEngine {
             super::storage::fence_columns()
         );
         let mut slots = BTreeMap::<String, GenerationSlots>::new();
+        let mut migrated = false;
         for mut item in self
             .read_batch(&keys, Some(&cols))
             .map_err(WriteErr::Fatal)?
@@ -214,26 +231,36 @@ impl KvEngine {
                     "ERR missing partition key",
                 )));
             };
-            let slot = slots.entry(pk).or_default();
-            if item.contains_key(HIGH) {
-                slot.mark = Some(item);
-            } else {
-                let meta = schema::parse_meta(item).map_err(WriteErr::Fatal)?;
-                if slot.root.replace(meta).is_some() {
-                    return Err(WriteErr::Conflict);
+            match item.get(ATTR_SK) {
+                Some(AttributeValue::S(sk)) if sk == WATERMARK_SK => {
+                    if item.contains_key(HIGH) {
+                        slots.entry(pk).or_default().mark = Some(item);
+                    } else {
+                        self.cutover(&pk).map_err(WriteErr::Fatal)?;
+                        migrated = true;
+                    }
+                }
+                Some(AttributeValue::S(sk)) if sk == META_SK => {
+                    slots.entry(pk).or_default().root =
+                        Some(schema::parse_meta(item).map_err(WriteErr::Fatal)?);
+                }
+                _ => {
+                    return Err(WriteErr::Fatal(RespValue::error(
+                        "ERR invalid generation slot",
+                    )));
                 }
             }
         }
+        // Replan the entire command against the newly published roots.
+        if migrated {
+            return Err(WriteErr::Conflict);
+        }
         for slot in slots.values() {
             if let Some(root) = &slot.root {
-                if root.adopting != slot.mark.is_none() {
+                let item = slot.mark.as_ref().ok_or(WriteErr::Conflict)?;
+                let high = schema::get_u64_attr(item, HIGH).map_err(WriteErr::Fatal)?;
+                if high.is_none_or(|n| n < root.version) {
                     return Err(WriteErr::Conflict);
-                }
-                if let Some(item) = &slot.mark {
-                    let high = schema::get_u64_attr(item, HIGH).map_err(WriteErr::Fatal)?;
-                    if high.is_some_and(|n| n < root.version) {
-                        return Err(WriteErr::Conflict);
-                    }
                 }
             }
         }
@@ -267,10 +294,9 @@ impl KvEngine {
         allocate: bool,
         observed: Option<Item>,
     ) -> Result<Publication, RespValue> {
-        let old = prev.filter(|m| m.adopting);
-        let root = schema::meta_cas_condition(prev.filter(|m| !m.adopting));
+        let root = schema::meta_cas_condition(prev);
         let (highest, condition) = match observed {
-            Some(item) if old.is_none() && item.contains_key(HIGH) => {
+            Some(item) => {
                 let high = schema::get_u64_attr(&item, HIGH)?
                     .ok_or_else(|| RespValue::error("ERR missing watermark"))?;
                 if prev.is_some_and(|m| m.version > high) {
@@ -295,19 +321,28 @@ impl KvEngine {
                     },
                 )
             }
-            _ => {
+            None => {
                 // If an old writer raced an absent observation, the M absence
                 // guard fails, forcing a fresh command plan.
                 let max = self
                     .highest_retained_version(pk)?
                     .max(prev.map_or(0, |m| m.version));
-                (max, schema::meta_cas_condition(old))
+                (max, schema::attr_not_exists_condition())
             }
         };
         let high = highest
             .checked_add(u64::from(allocate))
             .ok_or_else(|| RespValue::error("ERR generation overflow"))?;
-        let mark = TransactWriteAction::Put {
+        let mark = self.watermark_put(pk, high, condition);
+        Ok(Publication {
+            version: high,
+            mark: Some(mark),
+            root,
+        })
+    }
+
+    fn watermark_put(&self, pk: &str, high: u64, condition: ConditionExpr) -> TransactWriteAction {
+        TransactWriteAction::Put {
             table_id: self.table_id(),
             item: Item::from([
                 (ATTR_PK.into(), AttributeValue::S(pk.into())),
@@ -315,12 +350,7 @@ impl KvEngine {
                 (HIGH.into(), AttributeValue::N(high.to_string())),
             ]),
             condition: Some(condition),
-        };
-        Ok(Publication {
-            version: high,
-            mark: Some(mark),
-            root,
-        })
+        }
     }
 
     // Preserve the last evidence of a pre-cutover orphan before cleanup.
@@ -330,26 +360,26 @@ impl KvEngine {
         prev: Option<&KeyMeta>,
         live_version: Option<u64>,
     ) -> Result<Option<RetiredBound>, RespValue> {
-        if let Some(version) = live_version.filter(|_| prev.is_some_and(|m| !m.adopting)) {
+        if let Some(version) = live_version {
             return Ok(Some(RetiredBound::StrictlyBefore(version)));
         }
-        let plan = self.plan_publication(pk, prev, false, self.read_mark(pk, prev)?)?;
-        let bound =
-            live_version.map_or_else(|| plan.retirement_bound(), RetiredBound::StrictlyBefore);
+        let plan = self.plan_publication(
+            pk,
+            prev,
+            false,
+            self.get_item(schema::table_key(pk, WATERMARK_SK))?,
+        )?;
+        let bound = plan.retirement_bound();
         if plan.mark.is_none() || (prev.is_none() && plan.version == 0) {
             return Ok(Some(bound));
         }
         let mut actions = Vec::new();
-        if let Some(mut meta) = prev.cloned() {
-            plan.publish(self, pk, &mut meta, &mut actions);
-        } else {
-            actions.extend(plan.mark);
-            actions.push(TransactWriteAction::ConditionCheck {
-                table_id: self.table_id(),
-                key: schema::table_key(pk, META_SK),
-                condition: plan.root,
-            });
-        }
+        actions.extend(plan.mark);
+        actions.push(TransactWriteAction::ConditionCheck {
+            table_id: self.table_id(),
+            key: schema::table_key(pk, META_SK),
+            condition: plan.root,
+        });
         match self.transact_write_cond(actions) {
             Ok(()) => Ok(Some(bound)),
             Err(WriteErr::Conflict) => Ok(None),

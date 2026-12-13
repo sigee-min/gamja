@@ -150,7 +150,6 @@ impl KeyType {
 /// Decoded metadata root row (`sk = "R"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMeta {
-    pub(super) adopting: bool,
     pub kind: KeyType,
     pub version: u64,
     pub rev: u64,
@@ -179,7 +178,6 @@ impl KeyMeta {
     /// Build a durable tombstone preserving `version` and `incarnation`, and bumping `rev`.
     pub const fn tombstone(&self) -> Self {
         Self {
-            adopting: false,
             kind: KeyType::Deleted,
             version: self.version,
             rev: self.rev.saturating_add(1),
@@ -478,7 +476,6 @@ pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
     let tail = get_i64_attr(&item, ATTR_TAIL)?.unwrap_or(0);
     let len = get_u64_attr(&item, ATTR_LEN)?.unwrap_or(0);
     Ok(KeyMeta {
-        adopting: matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == WATERMARK_SK),
         kind,
         version,
         rev,
