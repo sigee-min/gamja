@@ -19,9 +19,11 @@ Identity policies apply live without gateway restarts, while write-path compress
 
 ## Setup & usage
 
+After [Compose setup](/docs/quickstart/), work in `tools/deploy/docker`. Trust `./local-control-ca.crt` for the Admin Console at `https://admin.localhost:8445/console/`. Resolve `admin.localhost` to loopback. The `gamja` operator commands below require an enrolled CLI with cluster mTLS and internal network access.
+
 ### 1. Connect live SSO and manage webhooks with DLQ replay
 
-1. **Configure SSO live:** Open the Admin Console (`:8080`, `/console/`) -> *Security -> External Auth* to register OIDC, SAML 2.0, or SCIM 2.0 sync and issue short-lived AWS-standard STS credentials (`ASIA...`) via `gamja-id` (`:8084 /sts`) without restarting gateways.
+1. **Configure SSO live:** Open the Admin Console -> *Security -> External Auth* to register OIDC, SAML 2.0, or SCIM 2.0 sync and issue short-lived AWS-standard STS credentials (`ASIA...`) via the data Edge at `https://localhost/sts` using `./local-data-ca.crt`. For STS, enroll `gamja-id` with `GAMJA_ID_VAULT_JOIN_TOKEN` and start `--profile id-vault`.
 2. **Route signed webhooks:** Register Slack, Discord, Teams, PagerDuty, Opsgenie, or HMAC-SHA256 (`X-Gamja-Signature-256`) webhook targets and watch or replay CloudEvents:
 
 ```sh
@@ -59,35 +61,44 @@ gamja shield unquarantine svc-compromised --json
 gamja shield worm-restore <lock_id> --scope bucket:finance --json
 ```
 
-Update the live shield policy via Console Admin API (`/console/api/admin/shield/policy`):
+To use Decision AI in step 3, set a fresh `GAMJA_AUTOPILOT_JOIN_TOKEN` for the `autopilot` role and configure `GAMJA_AI_API_KEY` for OpenRouter in `.env`. Start the overlay before logging in so the Admin Console has its proxy configured.
 
 ```sh
-curl -sS -X POST https://localhost/console/api/admin/shield/policy \
-  -H "Content-Type: application/json" \
-  -H "Origin: https://localhost" \
-  -d '{
-    "enabled": true,
-    "compression_ratio_floor": 0.96,
-    "min_burst_ops": 32,
-    "min_burst_bytes": 1048576,
-    "window_secs": 30,
-    "auto_worm_freeze": true,
-    "auto_quarantine_principal": true,
-    "worm_retain_secs": 86400
-  }'
+docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml up -d --wait
+```
+
+To enable Shield on the default Compose stack, use an admin session with `shield:Status` and `shield:PolicyPut`. Run this in a fresh Bash shell with `jq`. Keep the cookie jar separate from any User Portal login. The update preserves exemptions and other settings. If the revision conflicts, review the new status before retrying.
+
+```sh
+set -euo pipefail
+admin=https://admin.localhost:8445
+jar=$(mktemp)
+trap 'rm -f "$jar"' EXIT
+csrf=$(jq -Rs '{username:"admin", password:rtrimstr("\n")}' < secrets/admin-password |
+  curl -fsS --cacert ./local-control-ca.crt -c "$jar" "$admin/auth/local/login" \
+    -H "Origin: $admin" -H 'Content-Type: application/json' --data-binary @- |
+  jq -er '.csrf_token | select(length > 0)')
+
+curl -fsS --cacert ./local-control-ca.crt -b "$jar" "$admin/console/api/admin/shield/status" |
+  jq -e '{expected_policy_revision: .policy_revision, policy: (.policy + {enabled:true})}' |
+  curl -fsS --cacert ./local-control-ca.crt -b "$jar" "$admin/console/api/admin/shield/policy" \
+    -H "Origin: $admin" -H "X-CSRF-Token: $csrf" \
+    -H 'Content-Type: application/json' --data-binary @-
 ```
 
 ### 3. Configure Decision AI Tier-2 mode & Admin Pilot
 
-Switch `Tier2ApprovalMode` (`auto_approve`, `advisory`, or `manual_only`) or query prescriptions and the Admin-only Pilot (`0%` idle CPU, zero user data-body reads):
+Use the same admin shell and session with `autopilot:Configure` and `autopilot:Status`. The Admin Console forwards these requests to the internal service.
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8082/v1/autopilot/mode \
-  -H "Content-Type: application/json" \
-  -d '{"mode":"advisory"}'
+curl -fsS --cacert ./local-control-ca.crt -b "$jar" "$admin/console/api/autopilot/mode" \
+  -H "Origin: $admin" -H "X-CSRF-Token: $csrf" \
+  -H 'Content-Type: application/json' -d '{"mode":"advisory"}'
 
-gamja ask "Summarize active Decision AI prescriptions and pending approvals" \
-  --autopilot-url http://127.0.0.1:8082
+curl -fsS --cacert ./local-control-ca.crt -b "$jar" "$admin/console/api/autopilot/ask" \
+  -H "Origin: $admin" -H "X-CSRF-Token: $csrf" \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"Summarize active Decision AI prescriptions and pending approvals"}'
 ```
 
 ## Reference & guarantees

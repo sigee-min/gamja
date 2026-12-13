@@ -17,10 +17,20 @@ When Auto-RAG is attached to an S3 bucket, every `PutObject` and `DeleteObject` 
 
 ## Setup & usage
 
+After [Compose setup](/docs/quickstart/), run the HTTPS examples from `tools/deploy/docker`. For Table and Vector, issue a `gateway-table` join token for `gamja-gw-table-1`, save it as `GAMJA_GW_TABLE_JOIN_TOKEN` in `.env`, then start the gateway.
+
+```sh
+docker compose --env-file .env --profile table up -d --wait gamja-gw-table
+```
+
+Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from a User Portal static key with `dynamodb:CreateTable` and `gamjavector:HybridSearch`. The `gamja` CLI examples assume an enrolled operator with cluster mTLS and internal access.
+
 ### 1. Create a hybrid table via DynamoDB JSON or `gamja table vector`
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8000/ \
+curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
+  --aws-sigv4 aws:amz:us-east-1:dynamodb \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
   -H 'Content-Type: application/json' \
   -H 'X-Amz-Target: DynamoDB_20120810.CreateTable' \
   -d '{
@@ -86,7 +96,10 @@ gamja rag status docs-hybrid --json
 Upload a document to `docs` and wait for indexing. For Mode 2, substitute the four values from the same model for the sample query vector. For Mode 1, omit `DenseIndex` and `DenseVector` for a text-only search.
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8000/v1/vector/hybrid \
+curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
+  --aws-sigv4 aws:amz:us-east-1:gamjavector \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H 'X-Amz-Target: GamjaVector_20260101.HybridSearch' \
   -H 'Content-Type: application/json' \
   -d '{
     "TableName": "docs_index",

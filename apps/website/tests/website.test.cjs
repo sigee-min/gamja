@@ -295,3 +295,110 @@ test("both Auto-RAG policies address the published table and hybrid query", () =
   assert.equal(query.DenseVector.length, dense.Dimension);
   assert.equal(query.PayloadFilter.Eq.attribute, table.PayloadIndexes[0].Attribute);
 });
+
+test("Compose examples use published Edge listeners, profiles and separate sessions", () => {
+  const deploy = (file) => readFileSync(join(__dirname, "../../../tools/deploy/docker", file), "utf8");
+  const compose = deploy("compose.yaml");
+  const routing = deploy("README.md").split("\n");
+  const service = (name, yaml = compose) => {
+    const block = yaml.split("\n  " + name + ":\n")[1];
+    assert.ok(block, name);
+    return block.split(/\n  \S/)[0];
+  };
+  const portal = (role, hostKey, portKey, upstream) => {
+    const edge = service("gamja-edge-" + role);
+    const row = routing.find((line) => line.startsWith("| ") && line.includes(portKey));
+    assert.ok(row.includes("gamja-edge-" + role) && row.includes(upstream), row);
+    const url = new URL(row.match(/default `(https:\/\/[\w.]+:\d+)/)[1]);
+    assert.ok(edge.includes("--role, " + role));
+    assert.ok(edge.includes("${" + hostKey + ":-" + url.hostname + "}"));
+    assert.ok(edge.includes(":${" + portKey + ":-" + (url.port || 443) + "}:8443"));
+    const ca = "./local-" + role + "-ca.crt";
+    assert.ok(routing.some((line) => line.includes("--cacert " + ca + " " + url.origin + "/console/")));
+    return url.origin;
+  };
+  const data = portal("data", "GAMJA_PUBLIC_HOST", "GAMJA_HTTPS_PORT", "gamja-console-user");
+  const control = portal("control", "GAMJA_ADMIN_HOST", "GAMJA_EDGE_CONTROL_HTTPS_PORT", "gamja-console-admin");
+  for (const gateway of ["gamja-gw-table", "gamja-gw-s3", "gamja-gw-registry", "gamja-id"]) {
+    assert.ok(
+      routing.some((row) => row.startsWith("| Data port |") && row.includes("gamja-edge-data") && row.includes(gateway + ":")),
+      gateway,
+    );
+  }
+
+  const guide = (name) => {
+    const text = readFileSync("content/docs/" + name + ".mdx", "utf8").replace(/\\\n\s*/g, " ");
+    assert.doesNotMatch(text, /http:\/\/|:(?:8000|8080|8082|8084|9000|5000)\b|\.\/local-ca\.crt/);
+    return text;
+  };
+  const profile = (text, gateway) => {
+    const block = service(gateway);
+    const name = block.match(/profiles: \[([\w-]+)\]/)[1];
+    assert.ok(text.includes("--profile " + name), name);
+    assert.ok(text.includes(block.match(/GAMJA_JOIN_TOKEN: .*?\{(\w+)/)[1]), gateway);
+  };
+
+  const tables = guide("tables-vector-rag");
+  const branches = guide("branching-time-travel");
+  for (const [text, services] of [
+    [tables, ["dynamodb", "gamjavector"]],
+    [branches, ["s3", "s3", "gamjavector"]],
+  ]) {
+    profile(text, "gamja-gw-table");
+    const requests = text.match(/^curl .+$/gm);
+    assert.equal(requests.length, services.length);
+    requests.forEach((request, i) => {
+      const scope = services[i];
+      const path = scope === "s3" ? "/docs/dr-runbook.pdf" : "/";
+      assert.equal(request.match(/https?:\/\/\S+/)[0], data + path);
+      assert.ok(request.includes("--cacert ./local-data-ca.crt"));
+      assert.ok(request.includes('--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"'));
+      assert.ok(request.includes("--aws-sigv4 aws:amz:us-east-1:" + scope));
+      if (scope === "dynamodb") assert.ok(request.includes("X-Amz-Target: DynamoDB_20120810.CreateTable"));
+      if (scope === "gamjavector") assert.ok(request.includes("X-Amz-Target: GamjaVector_20260101.HybridSearch"));
+    });
+  }
+
+  const mount = guide("s3-gpu-mount");
+  profile(mount, "gamja-gw-nfs");
+  profile(mount, "gamja-gw-registry");
+  assert.ok(mount.includes("User Portal at `" + data + "/console/`"));
+  assert.ok(mount.includes("/console/api/user/projections/create"));
+  const uploads = mount.match(/^aws .+$/gm);
+  assert.equal(uploads.length, 2);
+  for (const upload of uploads) assert.ok(upload.includes("--endpoint-url " + data + " --ca-bundle ./local-data-ca.crt"));
+  assert.ok(mount.includes("repo=" + data + "/v2/models/llama"));
+  assert.equal(mount.match(/--netrc --cacert \.\/local-data-ca\.crt/g).length, 2);
+  assert.ok(service("gamja-gw-nfs").includes("GAMJA_NFS_PORT:-2049}:2049"));
+  assert.ok(mount.includes("port=2049 127.0.0.1:/proj/train-s3"));
+
+  const security = guide("security-ransomware");
+  profile(security, "gamja-id");
+  assert.ok(security.includes("`" + data + "/sts` using `./local-data-ca.crt`"));
+  assert.ok(security.includes("Admin Console at `" + control + "/console/`"));
+  assert.equal(security.match(/^admin=(\S+)$/m)[1], control);
+  const overlay = deploy("compose.autopilot.yaml");
+  assert.ok(service("gamja-console-admin", overlay).includes("GAMJA_AUTOPILOT_URL: https://gamja-autopilot:"));
+  assert.ok(security.includes("-f compose.yaml -f compose.autopilot.yaml"));
+  assert.ok(security.includes("GAMJA_AUTOPILOT_JOIN_TOKEN"));
+  assert.match(security, /csrf=\$\(jq .*?\.csrf_token/s);
+  assert.ok(security.includes("expected_policy_revision: .policy_revision"));
+  const calls = security.match(/curl .+$/gm);
+  const paths = calls.map((call) => call.match(/"\$admin([^"]+)"/)[1]);
+  assert.deepEqual(paths, [
+    "/auth/local/login",
+    "/console/api/admin/shield/status",
+    "/console/api/admin/shield/policy",
+    "/console/api/autopilot/mode",
+    "/console/api/autopilot/ask",
+  ]);
+  calls.forEach((call, i) => {
+    const login = paths[i] === "/auth/local/login";
+    assert.ok(call.includes("--cacert ./local-control-ca.crt"));
+    assert.ok(call.includes(login ? '-c "$jar"' : '-b "$jar"'));
+    if (paths[i] === "/console/api/admin/shield/status") return;
+    assert.ok(call.includes('-H "Origin: $admin"'));
+    assert.match(call, / (--data-binary|-d) /);
+    if (!login) assert.ok(call.includes('-H "X-CSRF-Token: $csrf"'));
+  });
+});
