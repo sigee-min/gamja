@@ -483,7 +483,7 @@ impl ScopedSlabPin {
 pub(super) fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) -> Result<bool> {
     if !matches!(
         raw.first().copied(),
-        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
+        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | contracts::slab::acquisition::row::TAG)
     ) {
         return Ok(false);
     }

@@ -116,7 +116,9 @@ fn project_transition(
     let r_key = keys::row_key(table_id, key)?;
     let retirement = super::kv_retirement::owns(schema);
     if retirement {
-        super::kv_retirement::release_preimage(tx, &transition, &r_key)?;
+        if !transition.old.acquired {
+            super::kv_retirement::release_preimage(tx, &transition, &r_key)?;
+        }
         if matches!(kind, TransitionKind::Logical) {
             super::kv_retirement::project(tx, &transition)?;
         }
@@ -135,7 +137,7 @@ fn project_transition(
             None => encode_row_for_write_tx_with_limit(tx, item, None, max_item_bytes)?,
         };
         let logical = stored_row_logical_bytes(&encoded)?;
-        if retirement {
+        if retirement && !contracts::slab::acquisition::row::owned(&encoded) {
             super::kv_retirement::record_pin(tx, &transition, &encoded)?;
         }
         tx.put_owned(r_key, encoded)?;
@@ -147,7 +149,7 @@ fn project_transition(
         0
     };
 
-    if !retirement {
+    if !retirement && !transition.old.acquired {
         transition.old.schedule_releases(tx);
     }
 

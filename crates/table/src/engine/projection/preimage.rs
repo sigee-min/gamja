@@ -18,6 +18,7 @@ pub(crate) struct RowPreimage {
     pub(crate) item: Option<Item>,
     pub(crate) logical_bytes: usize,
     expired: bool,
+    pub(super) acquired: bool,
     pub(in crate::engine) releases: Vec<ExtentPtr>,
 }
 
@@ -65,6 +66,7 @@ pub(crate) fn load_row_preimage_tx(
                 logical_bytes,
                 releases,
                 expired: row_is_expired(raw),
+                acquired: contracts::slab::acquisition::row::owned(raw),
             })
         })?
         .unwrap_or_default())

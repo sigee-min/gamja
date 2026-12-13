@@ -4,6 +4,7 @@ mod child;
 mod codec;
 pub(crate) mod combiner;
 mod exec;
+mod rows;
 mod staging;
 pub(crate) use exec::PendingSlabRelease;
 pub(super) use staging::Staging;
@@ -89,6 +90,7 @@ pub struct TableWriteTx {
     multivec_deltas: Vec<MultiVecDelta>,
     pub(super) staged_extents: Staging,
     pending_slab_releases: Vec<ExtentPtr>,
+    row_releases: Vec<rows::Release>,
     pub(super) migration: Option<super::platform_migration::MigrationPermit>,
     savepoints: Vec<child::SavepointUndo>,
 }
@@ -141,6 +143,7 @@ impl TableWriteTx {
                 groups: Vec::new(),
             },
             pending_slab_releases: Vec::new(),
+            row_releases: Vec::new(),
             migration: None,
             savepoints: Vec::new(),
         }
@@ -222,6 +225,7 @@ impl TableWriteTx {
         let mut probe = Self::new(snapshot, Arc::clone(&self.slab_port));
         probe.table_op_limit = self.table_op_limit;
         probe.sizing_only = true;
+        probe.staged_extents.bridge = self.staged_extents.bridge.clone();
         let result = f(&mut probe);
         self.snapshot = probe.snapshot.take();
         result
@@ -467,6 +471,7 @@ impl TableWriteTx {
 
     fn stage_entry(&mut self, key: &[u8], next: StagedValue) -> Result<()> {
         self.check_table_op_limit(key)?;
+        self.track_row(key, &next)?;
         let next_cost = entry_wire_len(key, &next);
         let next_ops = next.tx_ops();
         if let Some(old) = self.staged.get_mut(key) {
@@ -491,6 +496,7 @@ impl TableWriteTx {
 
     fn stage_entry_owned(&mut self, key: Vec<u8>, next: StagedValue) -> Result<()> {
         self.check_table_op_limit(&key)?;
+        self.track_row(&key, &next)?;
         let key_len = key.len();
         let next_cost = entry_wire_len_parts(key_len, &next);
         let next_ops = next.tx_ops();

@@ -7,7 +7,8 @@ use super::{
 use contracts::table::{KeyScalar, TableId, TableKey, item::ValidatedKeyScalar};
 use model::{Error, Result, binary::read_u64_be};
 
-const ROW_TAG: &[u8] = b"/row/";
+pub(crate) use contracts::table::is_stored_row;
+use contracts::table::{MIG_TAG, ROW_TAG};
 pub(crate) fn is_row_key(key: &[u8]) -> bool {
     key.starts_with(contracts::table::TABLE_KEY_PREFIX)
         && key
@@ -24,7 +25,7 @@ const LSI_TAG: &[u8] = b"/lsi/";
 const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";
 const CDC_TAG: &[u8] = b"/cdc/";
-const MIG_TAG: &[u8] = b"/mig/";
+
 const MIG_REL_TAG: &[u8] = b"/mig_rel/";
 
 /// Returns `\x82tbl/<table_id_be>/row/`.

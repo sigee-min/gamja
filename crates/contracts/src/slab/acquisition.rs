@@ -10,7 +10,22 @@ pub struct Acquisition {
     pub content: ContentId,
 }
 
+pub mod row;
+
 impl Acquisition {
+    pub fn table(operation: [u8; 32], ordinal: u32, ptr: ExtentPtr) -> Self {
+        Self {
+            operation,
+            ordinal,
+            content: ptr.content_id,
+            owner: Self::table_owner(&operation),
+        }
+    }
+
+    pub fn table_owner(operation: &[u8; 32]) -> ChunkId {
+        ChunkId::from_bytes(&[b"table/write/v1/".as_slice(), operation].concat())
+    }
+
     /// Form the stable operation id once, using the lane that owns the KV
     /// mutation. Persist all 32 bytes for retries and every ordinal.
     pub fn operation_id(owner_shard: u32, nonce: [u8; 28]) -> [u8; 32] {

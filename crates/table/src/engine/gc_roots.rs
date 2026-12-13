@@ -136,7 +136,9 @@ fn emit_table_value_extents(
     slab: &dyn SlabPort,
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
-    if row_is_expired(raw) && is_row_key(user_key) {
+    if contracts::slab::acquisition::row::owned(raw) && crate::keys::is_stored_row(user_key)
+        || row_is_expired(raw) && is_row_key(user_key)
+    {
         for ptr in decode_slab_row_ptrs(raw)? {
             emit_table_ptr(sink, ptr)?;
         }
