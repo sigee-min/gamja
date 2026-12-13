@@ -37,16 +37,26 @@ test("landing and docs components", async (t) => {
   await t.test("retrieval table, chart, diagrams and landing previews agree", async () => {
     const go = (path) => page.goto("http://website.test" + path);
     await go("/docs/benchmarks/");
-    for (const [label, value] of [
-      ["Selective Payload Pre-Filter", "25.0 µs p99"],
-      ["Hybrid Dense + BM25", "242.9 µs p99"],
-      ["Multi-Partition Pushdown", "330.8 µs p99"],
+    for (const [label, value, speedup] of [
+      ["Selective Payload Pre-Filter", "25.0 µs p99", "4.59x QPS"],
+      ["Hybrid Dense + BM25", "242.9 µs p99", "4.68x QPS"],
+      ["Multi-Partition Pushdown", "330.8 µs p99", "2.05x QPS"],
     ]) {
       const row = page.locator("tr").filter({ hasText: label });
       assert.ok((await row.locator("td").nth(2).textContent()).includes(value));
-      assert.ok(
-        (await page.locator("svg g").filter({ hasText: label }).first().textContent()).includes(value),
-      );
+      assert.ok((await row.locator("td").nth(3).textContent()).includes(speedup));
+      const chart = page.locator("svg g").filter({ hasText: label }).first();
+      assert.ok((await chart.textContent()).includes(speedup + " · " + value));
+    }
+    for (const [rowLabel, chartLabel, speedup] of [
+      ["Dense Cascade", "Cascade Early-Stop ANN", "2.89x QPS"],
+      ["Dense SPFresh", "Dense RaBitQ4 + FastScan32", "2.18x QPS"],
+      ["MaxSim (RaBitQ4)", "Multi-Vector MaxSim (RaBitQ4)", "1.31x QPS"],
+    ]) {
+      const row = page.locator("tr").filter({ hasText: rowLabel });
+      assert.ok((await row.locator("td").nth(3).textContent()).includes(speedup));
+      const chart = page.locator("svg g").filter({ hasText: chartLabel });
+      assert.ok((await chart.textContent()).includes(speedup));
     }
     await go("/docs/tables-vector-rag/");
     await page.locator("svg").getByText("Hybrid · 242.9 µs p99").waitFor();
@@ -63,6 +73,8 @@ test("landing and docs components", async (t) => {
       resolveDir: process.cwd(),
       loader: "jsx",
       contents: `
+        import { BenchmarkCompareChart, RetrievalMetric } from "./app/components/docs/DocDiagrams";
+        import { retrieval } from "./lib/retrieval";
         import { createRoot } from "react-dom/client";
         import { InstallTabs, INSTALL_TARGETS } from "./app/components/docs/InstallTabs";
         import { LandingNav } from "./app/components/landing/LandingNav";
@@ -70,6 +82,8 @@ test("landing and docs components", async (t) => {
         import { BranchStage, BRANCH_STATES } from "./app/components/landing/BranchStage";
         import { CycleFrame, WriteReplicationCycle } from "./app/components/docs/cycles";
 
+        // Only this isolated browser bundle sees the changed measurement.
+        retrieval.pushdown.after = 4226;
         const root = createRoot(document.body);
         const [prod, exp, past] = BRANCH_STATES;
         const extra = { ...prod, id: "extra", label: "new", stat: "inserted" };
@@ -88,6 +102,10 @@ test("landing and docs components", async (t) => {
                 renderDiagram={step => <text>{step.id}</text>} />
             </section>
             <section id="write"><WriteReplicationCycle /></section>
+            <section id="retrieval-fixture">
+              <RetrievalMetric workload="pushdown" field="speedup" />
+              <BenchmarkCompareChart />
+            </section>
           </div>
         );
         window.render(["a", "b"], false);
@@ -100,6 +118,13 @@ test("landing and docs components", async (t) => {
   });
   await page.evaluate(() => document.body.replaceChildren());
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
+
+  await t.test("changed pushdown QPS updates both the MDX metric and chart", async () => {
+    const fixture = page.locator("#retrieval-fixture");
+    assert.equal(await fixture.locator("code").textContent(), "2.00x");
+    const chart = fixture.locator("svg g").filter({ hasText: "Multi-Partition Pushdown" });
+    assert.ok((await chart.textContent()).includes("2.00x QPS"));
+  });
 
   await t.test("open mobile, widen to desktop, return to mobile", async () => {
     const toggle = page.locator(".g-nav-toggle");

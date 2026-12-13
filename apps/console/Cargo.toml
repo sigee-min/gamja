@@ -59,6 +59,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+allocation-counter.workspace = true
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }

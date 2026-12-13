@@ -7,6 +7,38 @@ use super::requirements::{
 };
 use contracts::iam_actions::{lambda as lambda_actions, s3 as s3_actions, sts as sts_actions};
 
+use super::user::UserRouteMethod;
+use contracts::iam_actions::branch;
+
+// Generate both the exhaustive dispatch key and the handler-scoped IAM rules.
+// UserRouteMethod keeps HEAD distinct from GET, just as the handler does.
+macro_rules! stack_routes {
+    ($($op:ident: $method:ident $path:literal => $action:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum StackOperation { $($op),+ }
+
+        impl StackOperation {
+            pub(super) fn resolve(method: UserRouteMethod, path: &str) -> Option<Self> {
+                match (method, path) {
+                    $((UserRouteMethod::$method, $path) => Some(Self::$op),)+
+                    _ => None,
+                }
+            }
+        }
+
+        pub(super) const STACK_ROUTES: &[RouteRule] = &[
+            $(exact_r(M::User(UserRouteMethod::$method), $path, branch::$action, B::BodyScoped)),+
+        ];
+    };
+}
+
+stack_routes! {
+    Create: Post "/console/api/user/stack-branches" => CREATE_BRANCH,
+    List: Get "/console/api/user/stack-branches" => LIST_BRANCHES,
+    Get: Get "/console/api/user/stack-branches/get" => GET_BRANCH,
+    Delete: Post "/console/api/user/stack-branches/delete" => DELETE_BRANCH,
+}
+
 /// User Portal routes, compiled only into `gamja-console-user`.
 pub(super) const USER_ROUTES: &[RouteRule] = &[
     // The signed gateway request binds the resource and evaluates the role/session intersection.
@@ -250,30 +282,6 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
         M::GetOrPost,
         "/console/api/user/branches/resolve-as-of",
         contracts::iam_actions::branch::GET_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Post,
-        "/console/api/user/stack-branches",
-        contracts::iam_actions::branch::CREATE_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Get,
-        "/console/api/user/stack-branches",
-        contracts::iam_actions::branch::LIST_BRANCHES,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Get,
-        "/console/api/user/stack-branches/get",
-        contracts::iam_actions::branch::GET_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Post,
-        "/console/api/user/stack-branches/delete",
-        contracts::iam_actions::branch::DELETE_BRANCH,
         B::BodyScoped,
     ),
     exact_r(

@@ -226,24 +226,22 @@ export function SecurityShieldDiagram() {
   );
 }
 
-function retrievalRow(workload: keyof typeof retrieval) {
-  const result = retrieval[workload];
-  return {
-    ...result,
-    max: 45000,
-    speedup: (result.after / result.before).toFixed(2) + "x QPS · " + result.latency,
-  };
+export function RetrievalMetric({ workload, field }: {
+  workload: keyof typeof retrieval;
+  field: keyof (typeof retrieval)[keyof typeof retrieval];
+}) {
+  const value = retrieval[workload][field];
+  if (field === "label") return value;
+  if (value === undefined) throw new Error(`Missing ${field} for ${workload}`);
+  const digits = field === "before" || field === "after" ? 0 : 1;
+  return <code>{typeof value === "number"
+    ? value.toLocaleString("en-US", { minimumFractionDigits: digits })
+    : value}</code>;
 }
 
 export function BenchmarkCompareChart() {
-  const rows = [
-    retrievalRow("prefilter"),
-    { label: "Cascade Early-Stop ANN", before: 7890, after: 22830, max: 45000, speedup: "2.89x QPS · 49.8 us p99" },
-    { label: "Dense RaBitQ4 + FastScan32", before: 7890, after: 17195, max: 45000, speedup: "2.18x QPS · 46.0 us p50" },
-    { label: "Multi-Vector MaxSim (RaBitQ4)", before: 7513, after: 9861, max: 45000, speedup: "1.31x QPS · 1.78x p99" },
-    retrievalRow("hybrid"),
-    retrievalRow("pushdown"),
-  ];
+  const rows = Object.values(retrieval);
+  const maxQps = 45000;
 
   return (
     <DiagramFrame
@@ -253,8 +251,8 @@ export function BenchmarkCompareChart() {
       <svg viewBox="0 0 700 252" className="block w-full h-auto" role="img" aria-label="Before vs After QPS chart at Recall@10 = 1.0">
         {rows.map((row, idx) => {
           const y = 16 + idx * 38;
-          const bw = Math.max(4, Math.round((row.before / row.max) * 290));
-          const aw = Math.max(8, Math.round((row.after / row.max) * 290));
+          const bw = Math.max(4, Math.round((row.before / maxQps) * 290));
+          const aw = Math.max(8, Math.round((row.after / maxQps) * 290));
           return (
             <g key={row.label}>
               <text x="8" y={y + 16} fill="#1d1d1f" fontFamily="system-ui, sans-serif" fontSize="11.5" fontWeight="600">
@@ -263,7 +261,7 @@ export function BenchmarkCompareChart() {
               <rect x="210" y={y + 2} width={bw} height="8" rx="4" fill="#c7c7cc" />
               <rect x="210" y={y + 13} width={aw} height="10" rx="5" fill="#0071e3" />
               <text x="514" y={y + 16} fill="#0066cc" fontFamily="ui-monospace, monospace" fontSize="10.5" fontWeight="600">
-                {row.speedup}
+                {row.speedup} QPS · {row.latency}
               </text>
             </g>
           );
