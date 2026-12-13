@@ -1,8 +1,11 @@
 //! A real controller and two enrolled agent nodes in the cross-service test harness.
 use contracts::{
-    agent::{PromoteTermRequest, StepDownRequest},
+    agent::{PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
     branch::{BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
-    controller::{CTRL_BINARY_CONTENT_TYPE, JoinTokenSpec, PeerRole, binary_codec},
+    controller::{
+        AdminOpKind, AdminOpRequest, CTRL_BINARY_CONTENT_TYPE, JoinTokenSpec, PeerRole,
+        binary_codec,
+    },
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use gamja_agent::{AgentConfig, AgentNode};
@@ -118,6 +121,21 @@ fn assert_stored(agent: &AgentNode, expected: &BranchRef) -> Result<()> {
     Ok(())
 }
 
+fn handoff_op<T: serde::de::DeserializeOwned>(
+    admin: &ControllerClient,
+    op: AdminOpKind,
+) -> Result<T> {
+    let canonical = serde_json::to_vec(&op).map_err(Error::backend)?;
+    let reply = admin.admin_execute(&AdminOpRequest {
+        on_behalf_of: "feature-watch".into(),
+        confirmation_digest: model::hex::encode(&model::ChunkId::from_bytes(&canonical).0),
+        op,
+    })?;
+    assert!(reply.ok, "{}", reply.detail);
+    serde_json::from_str(reply.payload_json.as_deref().expect("handoff reply"))
+        .map_err(Error::backend)
+}
+
 #[test]
 fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -204,11 +222,17 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
     // Both replicas must acknowledge the committed order in this two-member group.
     let leader = first.replication_cluster().unwrap();
     leader.runtime().read_fence()?;
-    let drained = leader.planned_step_down(StepDownRequest {
-        group: GROUP,
-        expected_term: AuthorityTerm(1),
-        drain_timeout_ms: 5000,
-    })?;
+    let drained: StepDownReply = handoff_op(
+        &admin,
+        AdminOpKind::PlannedStepDown {
+            target_node_id: first.node_id().into(),
+            request: StepDownRequest {
+                group: GROUP,
+                expected_term: AuthorityTerm(1),
+                drain_timeout_ms: 5000,
+            },
+        },
+    )?;
     assert!(drained.final_order > 0);
     assert!(
         second
@@ -243,13 +267,29 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
         response.body
     );
     let successor = second.replication_cluster().unwrap();
-    let promoted = successor.promote_term(PromoteTermRequest {
-        group: GROUP,
-        new_term: AuthorityTerm(2),
-        min_required_order: drained.final_order,
-        peers: vec![],
-        force_subquorum: false,
-    })?;
+    // The controller must commit the successor's term before restart admission.
+    let promoted: PromoteTermReply = handoff_op(
+        &admin,
+        AdminOpKind::PromoteTerm {
+            target_node_id: second.node_id().into(),
+            request: PromoteTermRequest {
+                group: GROUP,
+                new_term: AuthorityTerm(2),
+                min_required_order: drained.final_order,
+                peers: vec![],
+                force_subquorum: false,
+            },
+        },
+    )?;
+    assert_eq!(promoted.term, AuthorityTerm(2));
+    let group = admin
+        .cluster_snapshot()?
+        .replica_groups
+        .into_iter()
+        .find(|group| group.group_id == GROUP)
+        .expect("committed group");
+    assert_eq!(group.term, promoted.term);
+    assert_eq!(group.leader_replica, promoted.leader);
     assert_eq!(promoted.leader, second.replica_id());
     assert!(promoted.durable_order >= drained.final_order);
     let store = second.branch_store()?;
