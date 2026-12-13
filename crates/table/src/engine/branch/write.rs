@@ -223,7 +223,11 @@ impl TableEngine {
     }
 
     /// Timestamp and MAIN_LAST_GEN are shared by all keys in a history commit.
-    pub(in crate::engine) const HISTORY_OPS_PER_COMMIT: usize = 2;
+    pub(in crate::engine) const fn history_key_limit(raw_limit: usize, stamp_ready: bool) -> usize {
+        const HISTORY_OPS_PER_COMMIT: usize = 2;
+        let overhead = HISTORY_OPS_PER_COMMIT + stamp_ready as usize;
+        raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
+    }
 
     /// Reserve history operations before admitting table mutations into the write overlay.
     pub(crate) fn limit_table_write_ops(&self, tx: &mut TableWriteTx) -> Result<()> {
@@ -232,9 +236,7 @@ impl TableEngine {
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let raw_limit = self.store.limits().write_limit().operations;
         let table_limit = if main_history_active(snap)? {
-            let overhead = Self::HISTORY_OPS_PER_COMMIT
-                + usize::from(branch::should_stamp_ready_marker(snap)?);
-            raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
+            Self::history_key_limit(raw_limit, branch::should_stamp_ready_marker(snap)?)
         } else {
             raw_limit
         };

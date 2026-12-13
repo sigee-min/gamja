@@ -20,7 +20,7 @@ const TID: TableId = TableId(1);
 const RAW_OP_LIMIT: usize = 52;
 // The pin already stamped the ready marker. Each key costs a mutation, preimage
 // and change entry. Reserve one counter key, then a row and LSI key per item.
-const HISTORY_CHUNK: usize = ((RAW_OP_LIMIT - TableEngine::HISTORY_OPS_PER_COMMIT) / 3 - 1) / 2;
+const HISTORY_CHUNK: usize = (TableEngine::history_key_limit(RAW_OP_LIMIT, false) - 1) / 2;
 
 #[derive(Default)]
 struct ChunkBridge {
@@ -229,7 +229,10 @@ fn branch_history_batch_commits_whole_items_one_generation_per_chunk() -> Result
     let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, true, 0)?;
     let base = engine.store.generation()?;
     assert!(engine.batch_write(&req)?.unprocessed.is_empty());
-    assert_eq!(bridge.attempts.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        bridge.attempts.load(Ordering::Relaxed),
+        req.tables[0].ops.len().div_ceil(HISTORY_CHUNK)
+    );
     assert_committed_items(&engine, base, 25)?;
     Ok(())
 }
@@ -351,7 +354,10 @@ fn branch_history_batch_returns_only_untouched_items_after_post_commit_failure()
 
 #[test]
 fn transact_write_reports_validation_for_raw_op_overflow() -> Result<()> {
-    for (pinned, count) in [(false, 26), (true, 9)] {
+    for (pinned, count) in [
+        (false, (RAW_OP_LIMIT - 1) / 2 + 1),
+        (true, HISTORY_CHUNK + 1),
+    ] {
         let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, pinned, 0)?;
         let base = engine.store.generation()?;
         let result = engine.transact_write(&transact(put_ops(count)));
