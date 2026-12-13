@@ -11,7 +11,7 @@ impl MicroStoreRouter {
     /// project deterministically onto `shard_by_id(shard_id)`.
     pub fn install_shard_replication_router(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        let hook: crate::approval::ShardProjectHook = Arc::new(move |shard_id, entry| {
+        let hook: crate::approval::ShardProjectHook = Arc::new(move |shard_id| {
             let router = weak.upgrade().ok_or_else(|| {
                 Error::OutcomeUnknown("MicroStoreRouter closed during shard projection".into())
             })?;
@@ -21,7 +21,7 @@ impl MicroStoreRouter {
                         .into(),
                 )
             })?;
-            shard.owner.runtime().apply_routed_entry(entry)
+            Ok(Arc::clone(shard.owner.runtime()))
         });
         self.primary_shard()
             .owner

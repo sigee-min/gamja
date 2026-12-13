@@ -39,7 +39,8 @@ use types::{Control, QuorumMode, Reply, SLOTS};
 use volume::{
     Limits,
     journal::approval::{
-        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, PendingStatus, ReplicatedRecord,
+        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, PendingStatus, ProjectionOrigin,
+        ReplicatedRecord,
     },
 };
 
@@ -54,7 +55,7 @@ pub struct RoutedShardEntry<'a> {
 }
 
 /// Callback installed on Shard 0's [`Runtime`] to project committed `GJS1` entries onto secondary shards.
-pub type ShardProjectHook = Arc<dyn Fn(u32, RoutedShardEntry<'_>) -> Result<()> + Send + Sync>;
+pub type ShardProjectHook = Arc<dyn Fn(u32) -> Result<Arc<Runtime>> + Send + Sync>;
 
 /// Observes the committed KV operations of a replicated table mutation after they become visible.
 pub type TableKvProjectObserver = Arc<dyn Fn(&[volume::KvOp<'_>]) + Send + Sync>;
@@ -122,12 +123,28 @@ impl Runtime {
     /// secondary shard's own embedded `BlockContainer` approval journal and `Store`.
     pub fn apply_routed_entry(&self, entry: RoutedShardEntry<'_>) -> Result<()> {
         let _guard = self.routed_apply_lock.lock();
-        let next_order = self.last_order().saturating_add(1);
-        let term = entry.term.max(self.last_term()).max(1);
+        let origin =
+            ProjectionOrigin::new(entry.origin_incarnation, entry.origin_sequence, entry.term)?;
+        let executor = &self.bound.shared.executor;
+        if executor.has_origin(origin)? {
+            return Ok(());
+        }
+        // A secondary proof is written only after quorum. Finish a crash
+        // between append and projection before allocating another order.
+        let last = self.last_order();
+        if self.projected_order() < last {
+            self.project_through(last)?;
+            if executor.has_origin(origin)? {
+                return Ok(());
+            }
+        }
+        let next_order = last
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
         let record = ReplicatedRecord {
             order: next_order,
             epoch: entry.epoch,
-            term,
+            term: entry.term,
             origin_incarnation: entry.origin_incarnation,
             origin_sequence: entry.origin_sequence,
             mutation: entry.mutation,
@@ -199,16 +216,6 @@ impl Runtime {
     /// Project every committed replicated entry through `order` into Block, Files, S3, and
     /// table KV views, returning the new projected order.
     pub fn project_through(&self, order: u64) -> Result<u64> {
-        self.project_through_skipping_routed(order, u64::MAX)
-    }
-
-    /// Project every committed replicated entry through `order`, skipping `GJS1` secondary-shard
-    /// fan-out for entries with `decision.order >= skip_routed_from`.
-    pub fn project_through_skipping_routed(
-        &self,
-        order: u64,
-        skip_routed_from: u64,
-    ) -> Result<u64> {
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let projected = shared
@@ -220,7 +227,6 @@ impl Runtime {
                     record,
                     decision,
                     router.as_ref(),
-                    skip_routed_from,
                 )
             })?;
         self.notify_checkpoint_progress();

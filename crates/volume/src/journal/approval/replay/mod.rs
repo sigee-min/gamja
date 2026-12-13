@@ -4,6 +4,8 @@ mod journal;
 mod lane;
 mod log;
 mod merge;
+mod origin;
+pub use origin::ProjectionOrigin;
 
 pub use log::{LogEntry, LogRead, LogReadCursor};
 
@@ -56,6 +58,7 @@ pub struct BatchRecord<'a> {
 /// local proof streams and have no relationship to the distributed owner map.
 pub struct ApprovalJournal {
     pub(in crate::journal::approval) lanes: [Shard; 2],
+    origins: parking_lot::Mutex<origin::ProofIndex>,
     active: AtomicU8,
     order: AtomicU64,
     term: AtomicU64,
