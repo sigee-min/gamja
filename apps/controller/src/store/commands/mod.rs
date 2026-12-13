@@ -140,7 +140,7 @@ mod tests {
             ),
             format!(r#"{{"cmd":"renew_cert","cert_record":{cert},"audit":{audit}}}"#),
             r#"{"cmd":"gc_expired_state","now_ms":1000}"#.into(),
-            // Topology (9)
+            // Topology (10)
             format!(
                 r#"{{"cmd":"upsert_agent","record":{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}}}"#
             ),
@@ -158,6 +158,9 @@ mod tests {
             ),
             format!(
                 r#"{{"cmd":"upsert_placement_policy","policy":{{"policy_id":"default","erasure_policy":"auto","tier1_replicas":null,"failure_domain":null,"required_zone":null,"preferred_media_class":null,"single_node_disk_ec":false,"updated_at_ms":0}},"audit":{audit}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"update_erasure_policy","update":{{"policy_id":"default","erasure_policy":"auto"}},"audit":{audit}}}"#
             ),
             r#"{"cmd":"set_agents_state","updates":[]}"#.into(),
             // Tables (12)
@@ -231,7 +234,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 50);
+        assert_eq!(ControllerCommand::METADATA.len(), 51);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

@@ -15,7 +15,7 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
-    controller::{PlacementPolicyRecord, ReplicaGroupRecord},
+    controller::{ErasurePolicyUpdate, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
@@ -312,6 +312,11 @@ pub enum ControllerCommand {
     /// Persist or update a cluster placement and erasure policy record.
     UpsertPlacementPolicy {
         policy: Box<PlacementPolicyRecord>,
+        audit: Box<AuditInput>,
+    },
+    /// Merge an erasure change into the latest placement record.
+    UpdateErasurePolicy {
+        update: Box<ErasurePolicyUpdate>,
         audit: Box<AuditInput>,
     },
     /// Atomically transition one or more agents' durable `NodeState` (e.g. Active <-> Degraded/Maintenance).

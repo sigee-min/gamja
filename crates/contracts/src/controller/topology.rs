@@ -483,14 +483,33 @@ pub struct PlacementPolicyRecord {
     pub updated_at_ms: u64,
 }
 
+/// Change only the erasure setting, preserving placement constraints at Raft apply time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErasurePolicyUpdate {
+    pub policy_id: String,
+    pub erasure_policy: ErasurePolicy,
+}
+
+impl ErasurePolicyUpdate {
+    pub fn validate(&self) -> Result<()> {
+        validate_policy(&self.policy_id, self.erasure_policy)
+    }
+}
+
+fn validate_policy(policy_id: &str, erasure_policy: ErasurePolicy) -> Result<()> {
+    if policy_id.is_empty() || policy_id.len() > 128 {
+        return Err(Error::InvalidArgument("invalid placement policy_id".into()));
+    }
+    if let ErasurePolicy::Manual(scheme) = erasure_policy {
+        scheme.validate()?;
+    }
+    Ok(())
+}
+
 impl PlacementPolicyRecord {
     pub fn validate(&self) -> Result<()> {
-        if self.policy_id.is_empty() || self.policy_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid placement policy_id".into()));
-        }
-        if let ErasurePolicy::Manual(scheme) = self.erasure_policy {
-            scheme.validate()?;
-        }
+        validate_policy(&self.policy_id, self.erasure_policy)?;
         if let Some(replicas) = self.tier1_replicas
             && (replicas == 0 || replicas > MAX_REPLICAS_PER_GROUP)
         {

@@ -127,6 +127,7 @@ async fn handle_request(
         | "/v1/ctrl/promotion-audit"
         | "/v1/ctrl/drain"
         | "/v1/ctrl/placement-policy"
+        | "/v1/ctrl/placement-policy/erasure"
         | "/v1/ctrl/placement-policy/get"
         | "/v1/ctrl/erasure-status"
         | "/v1/ctrl/events"
@@ -393,6 +394,17 @@ async fn handle_topology_and_autopilot_route(
                 "placement-policy worker failed",
                 move |peer, body: PlacementPolicyRecord| {
                     autopilot::handle_upsert_placement_policy(&state.consensus, &peer, body)
+                },
+            )
+            .await
+        }
+        "/v1/ctrl/placement-policy/erasure" => {
+            dispatch_with_roles(
+                req,
+                ADMIN_ROLES,
+                "erasure policy worker failed",
+                move |peer, body| {
+                    autopilot::handle_update_erasure_policy(&state.consensus, &peer, body)
                 },
             )
             .await

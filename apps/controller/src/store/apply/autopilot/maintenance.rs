@@ -11,7 +11,7 @@ use crate::store::{
 };
 use contracts::{
     agent::NodeState,
-    controller::{PlacementPolicyRecord, ReplicaGroupRecord},
+    controller::{ErasurePolicyUpdate, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{CloudEvent, EventSeverity},
     replication::ReplicaId,
 };
@@ -32,6 +32,26 @@ fn node_state_event_meta(state: NodeState) -> (EventSeverity, &'static str) {
         "io.gamja.node.state_changed"
     };
     (sev, evt_type)
+}
+
+pub(in crate::store::apply) fn apply_update_erasure_policy(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    update: ErasurePolicyUpdate,
+    audit: AuditInput,
+) -> ApplyResult {
+    // The published snapshot can lag earlier commands in this same Raft batch.
+    let existing = PLACEMENT_POLICIES_TABLE.get_from(
+        &tx.open_table(PLACEMENT_POLICIES_TABLE.def())?,
+        update.policy_id.as_bytes(),
+    )?;
+    let mut policy = existing.unwrap_or_else(|| PlacementPolicyRecord {
+        policy_id: update.policy_id,
+        ..Default::default()
+    });
+    policy.erasure_policy = update.erasure_policy;
+    policy.updated_at_ms = policy.updated_at_ms.max(audit.timestamp_ms);
+    apply_upsert_placement_policy(tx, meta, policy, audit)
 }
 
 pub(in crate::store::apply) fn apply_upsert_placement_policy(

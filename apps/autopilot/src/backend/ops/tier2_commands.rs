@@ -4,10 +4,10 @@ use super::{
     ActionCommand, CommandContext, dispatch_command, promote::resolve_promote_term_request,
     tier2_executed_response,
 };
-use autopilot::{ActionDescriptor, ActionId, Tier2Action, descriptor, now_ms};
+use autopilot::{ActionDescriptor, ActionId, Tier2Action, descriptor};
 use contracts::{
     agent::{NodeState, NodeStateRequest},
-    controller::{AdminOpKind, PlacementPolicyRecord},
+    controller::{AdminOpKind, ErasurePolicyUpdate},
     replication::ErasurePolicy,
 };
 
@@ -176,17 +176,10 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
             return Err("ChangeErasurePolicy requires non-empty audited actor".to_owned());
         }
         let ctrl = ctx.controller();
-        let record = PlacementPolicyRecord {
+        let saved = ctrl.update_erasure_policy(&ErasurePolicyUpdate {
             policy_id: self.target.to_owned(),
             erasure_policy: self.policy,
-            tier1_replicas: None,
-            failure_domain: None,
-            required_zone: None,
-            preferred_media_class: None,
-            single_node_disk_ec: false,
-            updated_at_ms: now_ms(),
-        };
-        let saved = ctrl.upsert_placement_policy(&record)?;
+        })?;
         Ok(serde_json::json!({
             "executed": true,
             "action": self.action_name(),

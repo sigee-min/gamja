@@ -4,9 +4,14 @@
 //! - `/v1/ctrl/erasure-status` (Zero-Knob `ErasurePolicy::Auto` resolution + `next_upgrade_hint`)
 //! - Gray-Failure Detector (`Degraded`) with Hard Cascading Isolation Brake + `CloudEvent` emission.
 
+mod placement;
+pub(crate) use placement::{
+    handle_get_placement_policy, handle_update_erasure_policy, handle_upsert_placement_policy,
+};
+
 use crate::{
     admin_proxy::{build_agent_client_with_timeout, parse_agent_addr},
-    api::{GuardedMutation, error_response, ok_json, propose_error_response, run_guarded_op},
+    api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::ConsensusEngine,
     planes::GrayFailureBrakeNotice,
@@ -24,9 +29,7 @@ use contracts::{
 use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use transport::{
-    ControllerHttpResponse, control::ErasureStatusReply, control::PlacementPolicyGetRequest,
-};
+use transport::{ControllerHttpResponse, control::ErasureStatusReply};
 
 /// Canonical placement policy alias matching Day-2 Auto-Pilot control-plane schema.
 pub type ClusterPlacementPolicyRecord = PlacementPolicyRecord;
@@ -461,59 +464,6 @@ fn plan_drain_evacuations(
         }
     }
     Ok((cmds, evacuated))
-}
-
-/// Serve `POST /v1/ctrl/placement-policy` persisting a `PlacementPolicyRecord`.
-pub(crate) fn handle_upsert_placement_policy(
-    consensus: &ConsensusEngine,
-    peer: &PeerPrincipal,
-    policy: PlacementPolicyRecord,
-) -> ControllerHttpResponse {
-    run_guarded_op(
-        consensus,
-        peer,
-        policy,
-        |p| p.validate(),
-        |ctx, mut p| {
-            if p.updated_at_ms == 0 {
-                p.updated_at_ms = ctx.now_ms;
-            }
-            let audit = ctx.audit(
-                "placement_policy_upsert",
-                p.policy_id.clone(),
-                format!("erasure_policy={:?}", p.erasure_policy),
-            );
-            Ok(GuardedMutation::new(
-                ControllerCommand::UpsertPlacementPolicy {
-                    policy: Box::new(p.clone()),
-                    audit: Box::new(audit),
-                },
-                p,
-            ))
-        },
-        |_, _| {},
-    )
-}
-
-/// Serve `POST /v1/ctrl/placement-policy/get` from wait-free snapshot (Leader & healthy Followers).
-pub(crate) fn handle_get_placement_policy(
-    consensus: &ConsensusEngine,
-    req: PlacementPolicyGetRequest,
-) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
-        return propose_error_response(err);
-    }
-    let id = req.policy_id.as_deref().unwrap_or("default");
-    match consensus.store().get_placement_policy(id) {
-        Ok(Some(policy)) => ok_json(&*policy),
-        Ok(None) if id == "default" => ok_json(&PlacementPolicyRecord {
-            policy_id: "default".into(),
-            erasure_policy: ErasurePolicy::Auto,
-            ..PlacementPolicyRecord::default()
-        }),
-        Ok(None) => error_response(Error::NotFound),
-        Err(err) => error_response(err),
-    }
 }
 
 /// Serve `POST /v1/ctrl/erasure-status` from wait-free snapshot (Leader & healthy Followers).

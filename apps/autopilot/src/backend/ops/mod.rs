@@ -14,7 +14,8 @@ use autopilot::{
     check_maintenance_gate,
 };
 use contracts::controller::{
-    AdminOpKind, AdminOpReply, AdminOpRequest, ClusterSnapshot, PlacementPolicyRecord,
+    AdminOpKind, AdminOpReply, AdminOpRequest, ClusterSnapshot, ErasurePolicyUpdate,
+    PlacementPolicyRecord,
 };
 use transport::ControllerClient;
 
@@ -44,9 +45,9 @@ pub(crate) fn execute_tier2_blocking(
 pub(super) trait ControllerOpsPort: Sync {
     fn cluster_snapshot(&self) -> Result<ClusterSnapshot, String>;
     fn admin_execute(&self, req: &AdminOpRequest) -> Result<AdminOpReply, String>;
-    fn upsert_placement_policy(
+    fn update_erasure_policy(
         &self,
-        record: &PlacementPolicyRecord,
+        record: &ErasurePolicyUpdate,
     ) -> Result<PlacementPolicyRecord, String>;
     fn seal_worm_snapshot(
         &self,
@@ -74,11 +75,11 @@ impl ControllerOpsPort for ControllerClient {
         ControllerClient::admin_execute(self, req).map_err(|e| e.to_string())
     }
 
-    fn upsert_placement_policy(
+    fn update_erasure_policy(
         &self,
-        record: &PlacementPolicyRecord,
+        record: &ErasurePolicyUpdate,
     ) -> Result<PlacementPolicyRecord, String> {
-        ControllerClient::upsert_placement_policy(self, record).map_err(|e| e.to_string())
+        ControllerClient::update_erasure_policy(self, record).map_err(|e| e.to_string())
     }
 
     fn seal_worm_snapshot(

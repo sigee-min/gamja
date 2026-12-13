@@ -776,6 +776,63 @@ fn shield_policy_revision_survives_reopen_and_delayed_reply() {
 }
 
 #[test]
+fn erasure_update_preserves_interleaved_placement_constraints_across_reopen() {
+    use contracts::{
+        controller::{ErasurePolicyUpdate, PlacementPolicyRecord},
+        replication::{ErasurePolicy, ErasureScheme},
+    };
+    let dir = tempdir().unwrap();
+    let open =
+        || ControllerStore::open(dir.path(), ReplicaGroupId([21; 16]), ReplicaId([1; 16])).unwrap();
+    let store = open();
+    let mut policy = PlacementPolicyRecord {
+        policy_id: "archive".into(),
+        erasure_policy: ErasurePolicy::Auto,
+        tier1_replicas: Some(3),
+        failure_domain: Some("rack".into()),
+        required_zone: Some("zone-a".into()),
+        preferred_media_class: Some("nvme".into()),
+        single_node_disk_ec: true,
+        updated_at_ms: 10,
+    };
+    let upsert = |record| Cmd::UpsertPlacementPolicy {
+        policy: Box::new(record),
+        audit: Box::new(de(AUD)),
+    };
+    apply(&store, &upsert(policy.clone()));
+    let erasure_policy = ErasurePolicy::Manual(ErasureScheme::RS_4_2);
+    let change = Cmd::UpdateErasurePolicy {
+        update: Box::new(ErasurePolicyUpdate {
+            policy_id: policy.policy_id.clone(),
+            erasure_policy,
+        }),
+        audit: Box::new(de(AUD)),
+    };
+    // A placement edit lands after the change was prepared, before it is applied.
+    policy.required_zone = Some("zone-b".into());
+    policy.updated_at_ms = 20;
+    apply(
+        &store,
+        &Cmd::Batch {
+            commands: vec![upsert(policy.clone()), change],
+        },
+    );
+    policy.erasure_policy = erasure_policy;
+    policy.updated_at_ms = 100;
+    let verify = |store: &ControllerStore| {
+        assert_eq!(
+            store.get_placement_policy("archive").unwrap().as_deref(),
+            Some(&policy)
+        );
+        assert_eq!(store.raft_meta().domain_revisions.policy, 3);
+        assert_eq!(store.raft_meta().audit_head_seq, 3);
+    };
+    verify(&store);
+    drop(store);
+    verify(&open());
+}
+
+#[test]
 fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
     use contracts::{
         controller::{ControlDomainRevisions, PlacementPolicyRecord},
