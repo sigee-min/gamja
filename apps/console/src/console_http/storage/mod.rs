@@ -2,7 +2,7 @@
 mod access;
 mod command;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 pub(super) mod transfer;
 mod uploads;
 use super::*;

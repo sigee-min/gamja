@@ -246,17 +246,14 @@ impl UserOpsService {
                             &Arn::s3_object(bucket, "*").to_gamja_arn(),
                         )
                         .await?;
-                    let create_ok = self
-                        .authorize_authz(
+                    if !put_ok {
+                        self.require_authz(
                             auth,
                             s3::CREATE_BUCKET,
                             &Arn::s3_bucket(bucket).to_gamja_arn(),
+                            "bucket branch mutation denied by IAM policy",
                         )
                         .await?;
-                    if !put_ok && !create_ok {
-                        return Err(UserApiError::Forbidden(
-                            "bucket branch mutation denied by IAM policy",
-                        ));
                     }
                 }
                 Ok(())
@@ -270,10 +267,8 @@ impl UserOpsService {
                 let Some(rec) = self.resolve_real_volume(vol_id)? else {
                     return Err(UserApiError::Forbidden("volume branch access denied"));
                 };
-                if self.authorize_volume(auth, &rec, action).await? {
-                    return Ok(());
-                }
-                Err(UserApiError::Forbidden("volume branch access denied"))
+                self.require_volume(auth, &rec, action, "volume branch access denied")
+                    .await
             }
             BranchScope::Namespace(ns) => {
                 let (region, _) = self.resolve_branch_auth_scope(auth).await?;
@@ -338,9 +333,10 @@ impl UserOpsService {
                 use_legacy,
                 legacy_map: legacy_map.as_ref(),
             };
-            match self
-                .authorize_persisted_branch(auth, &branch, &check, false)
-                .await
+            match crate::user_ops::list_filter(
+                self.authorize_persisted_branch(auth, &branch, &check, false),
+            )
+            .await
             {
                 Ok(()) => out.push(branch),
                 Err(UserApiError::Forbidden(_)) => {}

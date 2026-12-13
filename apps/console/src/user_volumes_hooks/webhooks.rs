@@ -463,11 +463,13 @@ impl UserOpsService {
                         "cross-tenant volume webhook subject denied",
                     ));
                 };
-                if !self.authorize_volume(auth, &vol, "get").await? {
-                    return Err(UserApiError::Forbidden(
-                        "cross-tenant volume webhook subject denied",
-                    ));
-                }
+                self.require_volume(
+                    auth,
+                    &vol,
+                    "get",
+                    "cross-tenant volume webhook subject denied",
+                )
+                .await?;
                 Ok(())
             }
         }

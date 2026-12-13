@@ -22,6 +22,43 @@ const DENIAL_CURSOR_PAYLOAD: usize = 2 + MAX_REQUEST_ID_LEN;
 const DENIAL_CURSOR_DOMAIN: &str = "denial-cursor-v1";
 
 impl Authority {
+    /// Re-evaluate only an owned denial, using the live cookie identity. Read permissions
+    /// on another principal's record never confer simulation privileges.
+    pub async fn replay_access_denial(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        request_id: &str,
+    ) -> Result<serde_json::Value> {
+        let _permit = self.enter()?;
+        validate_request_id(request_id)?;
+        let principal = self
+            .authorize_authz_route_authenticated(cookie, Some(csrf))
+            .await?
+            .principal
+            .ok_or(Error::NotFound)?;
+        let owner = denial_owner_id(&principal).ok_or(Error::NotFound)?;
+        let store = self.denial_store().clone();
+        let authorizer = self.authorizer().clone();
+        let id = request_id.to_owned();
+        self.run_authz_blocking(move || {
+            if authorizer.security_is_stale() {
+                return Err(Error::Unauthorized);
+            }
+            let record = store
+                .get_denial(principal.namespace(), &id, |stored| {
+                    if stored == Some(owner.as_str()) {
+                        Ok(())
+                    } else {
+                        Err(Error::NotFound)
+                    }
+                })?
+                .ok_or(Error::NotFound)?;
+            replay_record(&authorizer, &principal, &record)
+        })
+        .await
+    }
+
     /// Handle `GET /auth/v1/denials` (`ListAccessDenials`).
     pub(crate) async fn handle_list_denials(
         &self,
@@ -241,4 +278,52 @@ fn parse_list_denials_query(raw: &str) -> Result<ParsedListDenialsQuery> {
         }
     }
     Ok(ParsedListDenialsQuery { account, query })
+}
+
+fn replay_record(
+    authorizer: &crate::Authorizer,
+    principal: &Principal,
+    record: &AccessDenialRecord,
+) -> Result<serde_json::Value> {
+    let mut req = AuthzRequest::new(&record.action, &record.resource);
+    req.source_ip = record.source_ip.as_deref().and_then(|ip| ip.parse().ok());
+    let mut missing = Vec::new();
+    let mut tags = false;
+    let mut incomplete = true;
+    if let Some(context) = &record.context {
+        req.secure_transport = context.secure_transport;
+        req.s3_prefix = context.s3_prefix.as_deref();
+        req.s3_delimiter = context.s3_delimiter.as_deref();
+        if context.session_policy {
+            missing.push("session_policy");
+        }
+        if context.resource_policy {
+            missing.push("resource_policy");
+        }
+        tags = context.resource_tags;
+        incomplete = context.incomplete;
+    }
+    // Ask the evaluator which lazy inputs the current policies actually use.
+    let needs = std::sync::OnceLock::new();
+    let loader = |n: &contracts::authz::ContextNeeds| {
+        needs.get_or_init(|| {
+            (
+                n.needs_resource_tags || n.needs_existing_object_tags,
+                n.needs_leading_keys,
+            )
+        });
+        Ok(Default::default())
+    };
+    req.tag_loader = Some(&loader);
+    let trace = authorizer.explain(principal, &req)?;
+    let (lazy_tags, keys) = needs.get().copied().unwrap_or_default();
+    if tags || lazy_tags {
+        missing.push("resource_tags");
+    }
+    if incomplete || keys {
+        missing.push("request_context");
+    }
+    let trace =
+        authorizer.filter_trace_for_viewer(Some(principal), principal.namespace(), trace)?;
+    Ok(serde_json::json!({"decision": trace.decision, "trace": trace, "unreproduced": missing}))
 }
