@@ -61,13 +61,17 @@ pub(super) fn apply_upsert_agent(
         reconcile_agent_replica_group(tx, &gate, &mut record, &mut delta)?;
     }
 
-    // Keep the operator restriction in the durable record. The status carries
-    // any stricter fence so reload and live routing project the same state.
+    // A fence masks an operator restriction until the fence clears. Outside
+    // that transition the upsert already carries the resolved state.
+    let was_fenced = previous
+        .as_ref()
+        .is_some_and(|prev| feature_gate::requires_fence(&gate, prev));
     let fenced = record.node_state == NodeState::Fenced;
     if fenced {
         feature_gate::fence(&mut record);
     }
-    if let Some(prev) = &previous
+    if (fenced || was_fenced)
+        && let Some(prev) = &previous
         && feature_gate::operator_restricted(prev.node_state)
     {
         record.node_state = prev.node_state;
@@ -78,7 +82,7 @@ pub(super) fn apply_upsert_agent(
     drop(tbl);
 
     if let Some(prev) = previous {
-        let prev_state = if feature_gate::requires_fence(&gate, &prev) {
+        let prev_state = if was_fenced {
             NodeState::Fenced
         } else {
             prev.node_state
