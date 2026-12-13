@@ -20,10 +20,12 @@ impl BranchStore {
     ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
         let before = self.store.logical_key_reads();
-        let page = diff_merge::diff_branches(&self.store, &self.registry, req)?;
+        let (page, history_index_visits) =
+            diff_merge::diff_branches(&self.store, &self.registry, req)?;
         Ok((
             page,
             DiffReadStats {
+                history_index_visits,
                 logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
             },
         ))
@@ -67,6 +69,7 @@ impl BranchStore {
         Ok((
             report,
             DiffReadStats {
+                history_index_visits: 0,
                 logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
             },
         ))

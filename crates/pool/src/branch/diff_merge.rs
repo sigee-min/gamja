@@ -27,6 +27,7 @@ use volume::Store;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiffReadStats {
     pub logical_key_reads: u64,
+    pub history_index_visits: u64,
 }
 
 impl DiffReadStats {
@@ -40,11 +41,11 @@ pub(super) fn diff_branches(
     store: &Arc<Store>,
     registry: &MergeApplierRegistry,
     req: &DiffBranchReq,
-) -> Result<DiffPage> {
+) -> Result<(DiffPage, u64)> {
     let snap = store.snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
     if req.source_branch == req.target_branch {
-        return Ok(DiffPage::default());
+        return Ok((DiffPage::default(), 0));
     }
     let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
     let limit = req
@@ -52,6 +53,8 @@ pub(super) fn diff_branches(
         .unwrap_or(MAX_BRANCH_DIFF_LIMIT)
         .min(MAX_BRANCH_DIFF_LIMIT);
     let mut scan_ctx = ScanCtx {
+        history_index_visits: 0,
+        store,
         snap: &snap,
         registry,
         source_ref: &source_ref,
@@ -65,10 +68,21 @@ pub(super) fn diff_branches(
         None
     };
     let entries = page.changes.into_iter().map(|c| c.typed.entry).collect();
-    Ok(DiffPage {
-        entries,
-        next_cursor,
-    })
+    if next_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > contracts::branch::MAX_DIFF_CURSOR_BYTES)
+    {
+        return Err(Error::InvalidArgument(
+            "diff key exceeds cursor capacity".into(),
+        ));
+    }
+    Ok((
+        DiffPage {
+            entries,
+            next_cursor,
+        },
+        scan_ctx.history_index_visits,
+    ))
 }
 
 /// Resumable, three-way, per-service write-path branch merge.
@@ -168,6 +182,8 @@ pub(super) fn merge_branch_with_page_size(
             let mut cursor = progress.next_cursor.clone();
             loop {
                 let mut scan_ctx = ScanCtx {
+                    history_index_visits: 0,
+                    store,
                     snap: &snap,
                     registry,
                     source_ref: &source,
@@ -266,6 +282,8 @@ pub(super) fn merge_branch_with_page_size(
     loop {
         let snap = store.snapshot()?;
         let mut scan_ctx = ScanCtx {
+            history_index_visits: 0,
+            store,
             snap: &snap,
             registry,
             source_ref: &source_ref,

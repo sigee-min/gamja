@@ -396,6 +396,55 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     Ok(())
 }
 
+// The preflight and apply scans each issue one HEAD for this single-key branch.
+struct PutOnApplyHead {
+    objects: Arc<dyn ObjectService>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl ObjectService for PutOnApplyHead {
+    fn head_object(&self, ds: DatasetId, key: &str) -> Result<model::ObjectInfo> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.objects
+                .put_object_bytes(ds, key, b"B", ObjectCondition::Any, b"")?;
+        }
+        self.objects.head_object(ds, key)
+    }
+    fn put_object(
+        &self,
+        _: DatasetId,
+        _: &str,
+        _: &mut dyn std::io::Read,
+        _: ObjectCondition,
+        _: &[u8],
+    ) -> Result<model::PutOutcome> {
+        unreachable!()
+    }
+    fn get_range(
+        &self,
+        _: &model::ObjectInfo,
+        _: u64,
+        _: u64,
+        _: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        unreachable!()
+    }
+    fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+        unreachable!()
+    }
+    fn list_objects(
+        &self,
+        _: DatasetId,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<model::ObjectPage> {
+        unreachable!()
+    }
+    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+        unreachable!()
+    }
+}
+
 #[test]
 fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -599,6 +648,61 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     assert_eq!(page.entries[0].main_etag, hash(&edited));
     for branch_id in [before, after] {
         store.delete_branch(&DeleteBranchReq { branch_id })?;
+    }
+
+    for (key, strategy) in [
+        ("apply-fail", MergeStrategy::FailOnConflict),
+        ("apply-skip", MergeStrategy::PreferMain),
+    ] {
+        let base = objs
+            .put_object_bytes(ds, key, b"A", ObjectCondition::Any, b"")?
+            .into_info();
+        let source = pin(key)?;
+        let selector = BranchSelector {
+            branch_name: Some(source.to_string()),
+            as_of_ms: None,
+        };
+        objs.put_object_bytes(
+            ds,
+            &selector.encode_envelope(key)?,
+            b"branch",
+            ObjectCondition::Any,
+            b"",
+        )?;
+        let injected = Arc::new(PutOnApplyHead {
+            objects: objs.clone(),
+            calls: 0.into(),
+        });
+        let registry = store
+            .merge_registry()
+            .as_ref()
+            .clone()
+            .with_s3_objects(injected.clone());
+        let result = shard
+            .branch_store()
+            .with_merge_registry(Arc::new(registry))
+            .merge_branch(&MergeBranchReq {
+                strategy,
+                ..test_merge_req(&source, key)
+            })?;
+        assert_eq!(injected.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(result.applied, 0);
+        let current = objs.head_object(ds, key)?;
+        let mut bytes = Vec::new();
+        objs.get_range(&current, 0, current.size, &mut bytes)?;
+        assert_eq!(bytes, b"B");
+        if strategy == MergeStrategy::FailOnConflict {
+            assert_eq!(result.conflicts.len(), 1);
+            let conflict = &result.conflicts[0];
+            assert!(matches!(&conflict.key,DiffKey::S3{key:k,..} if k==key));
+            assert_eq!(conflict.base_etag, hash(&base));
+            assert_eq!(conflict.main_etag, hash(&current));
+            assert_eq!(store.get_branch(&source)?.status, BranchStatus::Active);
+        } else {
+            assert_eq!(result.skipped, 1);
+            assert!(result.conflicts.is_empty());
+        }
+        store.delete_branch(&DeleteBranchReq { branch_id: source })?;
     }
 
     let prefix = pin("late-prefix")?;
@@ -1288,38 +1392,46 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         Ok(())
     }
 
-    fn measure_for_pre_base_history(pre_base_rows: i64, delta_rows: i64) -> Result<(u64, u64)> {
+    fn measure_for_pre_base_history(
+        pre_base_rows: i64,
+        delta_rows: i64,
+    ) -> Result<(u64, u64, u64, u64)> {
         let dir = tempfile::tempdir()?;
-        let stores = pool::MicroStoreRouter::open_with_image_capacity(
-            pool::MicroStoreConfig {
-                nvme_shards_per_disk: 4,
-                ..Default::default()
-            },
-            vec![pool::DiskSpec {
-                disk_id: "hist-scale".into(),
-                control_path: dir.path().join("hist-scale"),
-                devices: vec![],
-                media_class: placement::MediaClass::Nvme,
-                shards_override: Some(4),
-            }],
-            4 << 30,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?;
-        assert_eq!(stores.shards().len(), 4);
         let tid = TableId(507);
-        let shard = stores.shard_for_key_healthy(&tid.0.to_be_bytes())?;
-        let store = shard.raw_store();
-        let rt = TableRuntime::open(
-            Arc::clone(&store),
-            shard.runtime().clone(),
-            TableRuntimeConfig {
-                partition_id: PartitionId(1),
-                group_id: ReplicaGroupId([8; 16]),
-                auto_rag_poll_interval: Duration::ZERO,
-                ..Default::default()
-            },
-            stores.branch_frame_format().clone(),
-        )?;
+        let open = || -> Result<_> {
+            let stores = pool::MicroStoreRouter::open_with_image_capacity(
+                pool::MicroStoreConfig {
+                    nvme_shards_per_disk: 4,
+                    ..Default::default()
+                },
+                vec![pool::DiskSpec {
+                    disk_id: "hist-scale".into(),
+                    control_path: dir.path().join("hist-scale"),
+                    devices: vec![],
+                    media_class: placement::MediaClass::Nvme,
+                    shards_override: Some(4),
+                }],
+                4 << 30,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )?;
+            assert_eq!(stores.shards().len(), 4);
+
+            let shard = stores.shard_for_key_healthy(&tid.0.to_be_bytes())?;
+            let store = shard.raw_store();
+            let rt = TableRuntime::open(
+                Arc::clone(&store),
+                shard.runtime().clone(),
+                TableRuntimeConfig {
+                    partition_id: PartitionId(1),
+                    group_id: ReplicaGroupId([8; 16]),
+                    auto_rag_poll_interval: Duration::ZERO,
+                    ..Default::default()
+                },
+                stores.branch_frame_format().clone(),
+            )?;
+            Ok((stores, shard, store, rt))
+        };
+        let (stores, shard, store, rt) = open()?;
         let schema: TableSchema = j(&format!(
             r#"{{
                 "id": {},
@@ -1365,10 +1477,18 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
 
         // Apply a small real production delta between `older` and `newer` (updates + delete + add).
         assert!(delta_rows >= 3);
-        for i in 0..(delta_rows - 2) {
+        // Deliberately invert generation and key order and change one key twice.
+        for (sequence, i) in (0..(delta_rows - 2))
+            .rev()
+            .chain(std::iter::once(0))
+            .enumerate()
+        {
             let item = BTreeMap::from([
                 ("pk".into(), AttributeValue::S(format!("row-{i:06}"))),
-                ("v".into(), AttributeValue::S("post-older".into())),
+                (
+                    "v".into(),
+                    AttributeValue::S(format!("post-older-{sequence}")),
+                ),
             ]);
             rt.put_item(&PutItemReq {
                 table_id: tid,
@@ -1417,23 +1537,65 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         assert_eq!(page.entries.len(), delta_rows as usize);
         assert!(page.next_cursor.is_none());
 
-        // Verify pagination yields the exact same ordered entries.
+        let expected: Vec<_> = (0..delta_rows - 1)
+            .map(|i| format!("row-{i:06}"))
+            .chain(std::iter::once("row-added-delta".to_owned()))
+            .collect();
         let mut paged = Vec::new();
         let mut cursor = None;
-        loop {
-            let p = bs.diff_branches(&DiffBranchReq {
+        let mut visits = 0;
+        let mut reads = 0;
+        let mut resume = None;
+        for key in expected {
+            let (p, stats) = bs.diff_branches_with_stats(&DiffBranchReq {
                 source_branch: older.clone(),
                 target_branch: newer.clone(),
-                cursor: cursor.clone(),
-                limit: Some(2),
+                cursor: cursor.take(),
+                limit: Some(1),
             })?;
+            visits += stats.history_index_visits;
+            reads += stats.total_data_reads();
+            assert_eq!(p.entries.len(), 1);
+            assert!(
+                matches!(&p.entries[0].key, DiffKey::Table {pk,..} if pk.get("pk")==Some(&AttributeValue::S(key)))
+            );
             paged.extend(p.entries);
             cursor = p.next_cursor;
-            if cursor.is_none() {
-                break;
+            if paged.len() == 1 {
+                resume = cursor.clone();
+                assert!(resume.is_some());
             }
         }
+        assert!(cursor.is_none());
         assert_eq!(paged, page.entries);
+        assert_eq!(visits, diff_stats.history_index_visits);
+        assert!(visits >= delta_rows as u64);
+        assert!(matches!(
+            bs.diff_branches(&DiffBranchReq {
+                source_branch: newer.clone(),
+                target_branch: older.clone(),
+                cursor: resume.clone(),
+                limit: Some(1)
+            }),
+            Err(model::Error::InvalidArgument(_))
+        ));
+
+        // Reopen all four shards with a fresh registry and resume a cold cursor.
+        drop((bs, rt, store, shard, stores));
+        let (_stores, _shard, store, rt) = open()?;
+        let bs = rt.branch_store();
+        let mut remaining = Vec::new();
+        while resume.is_some() {
+            let next = bs.diff_branches(&DiffBranchReq {
+                source_branch: older.clone(),
+                target_branch: newer.clone(),
+                cursor: resume.take(),
+                limit: Some(1),
+            })?;
+            remaining.extend(next.entries);
+            resume = next.next_cursor;
+        }
+        assert_eq!(remaining, page.entries[1..]);
 
         // Verify reverse direction finds the exact same delta cardinality.
         let rev = bs.diff_branches(&DiffBranchReq {
@@ -1462,12 +1624,24 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         let snap = bs.store().snapshot()?;
         assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
         assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
-        Ok((diff_stats.total_data_reads(), post_stats.total_data_reads()))
+        Ok((
+            diff_stats.total_data_reads(),
+            post_stats.total_data_reads(),
+            visits,
+            reads,
+        ))
     }
 
-    let (diff_small, _) = measure_for_pre_base_history(25, 5)?;
-    let (diff_large, diff_after_post) = measure_for_pre_base_history(2_000, 5)?;
+    let (diff_small, _, _, _) = measure_for_pre_base_history(25, 5)?;
+    let (diff_large, diff_after_post, _, _) = measure_for_pre_base_history(2_000, 5)?;
 
+    let (_, _, visits, reads) = measure_for_pre_base_history(64, 16)?;
+    let (_, _, twice_visits, twice_reads) = measure_for_pre_base_history(64, 32)?;
+    assert!(twice_visits <= 2 * visits);
+    assert!(
+        twice_reads <= 2 * reads + 8,
+        "limit-one reads {reads} -> {twice_reads}"
+    );
     // Exact invariance: 2,000 retained pre-base history rows must perform the same KV reads as 25.
     assert_eq!(diff_small, diff_large);
     assert!(

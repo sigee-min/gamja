@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Typed overlay scanning, key/value decoding, and 3-way base-etag resolution for branch diff/merge.
 
+use super::diff_history::{self, HistoryScan};
 use super::{
     appliers::{head_main_object, object_info_etag},
     registry::MergeApplierRegistry,
@@ -19,7 +20,6 @@ use contracts::{
 };
 use model::{Error, Result};
 use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
-use std::collections::{BTreeSet, VecDeque};
 use volume::Snapshot;
 
 pub(super) struct ScannedPage {
@@ -35,6 +35,8 @@ pub(super) struct ScannedChange {
 }
 
 pub(super) struct ScanCtx<'a> {
+    pub(super) history_index_visits: u64,
+    pub(super) store: &'a volume::Store,
     pub(super) snap: &'a Snapshot,
     pub(super) registry: &'a MergeApplierRegistry,
     pub(super) source_ref: &'a BranchRef,
@@ -101,6 +103,27 @@ pub(super) fn scan_typed_page(
         BranchScope::Table(name) => Some(table_decoder(ctx)?.row_prefix(ctx.snap, name)?),
         _ => None,
     };
+    let binding = diff_history::binding(
+        ctx.source_ref,
+        target_ref.as_ref(),
+        scope_prefix.as_deref().unwrap_or_default(),
+    );
+    let after_exclusive = if ctx.merge_candidates {
+        after_exclusive
+    } else {
+        after_exclusive
+            .map(|cursor| {
+                cursor
+                    .strip_prefix(binding.as_slice())
+                    .filter(|key| !key.is_empty())
+                    .ok_or_else(|| {
+                        Error::InvalidArgument(
+                            "diff cursor does not match branch scope or pins".into(),
+                        )
+                    })
+            })
+            .transpose()?
+    };
     let range_end = scope_prefix.as_deref().and_then(keys::prefix_end);
     let range = ScanRange {
         start_inclusive: scope_prefix.as_deref().unwrap_or_default(),
@@ -151,16 +174,14 @@ pub(super) fn scan_typed_page(
             let max_gen = (!ctx.source_ref.branch_id.is_main())
                 .then(|| source_view.as_of_gen.max(target_view.as_of_gen));
             let history_prefix = scope_prefix.as_deref().unwrap_or(TABLE_KEY_PREFIX);
-            let candidates = collect_changed_candidates(
-                ctx.snap,
+            extra.push(ExtraScanner::Changed(HistoryScan::open(
+                ctx,
+                binding,
                 history_prefix,
                 min_gen,
                 max_gen,
                 after_exclusive,
-            )?;
-            if !candidates.is_empty() {
-                extra.push(ExtraScanner::Changed(candidates));
-            }
+            )?));
         }
     }
     let mut inherited = source_view.clone();
@@ -196,7 +217,7 @@ pub(super) fn scan_typed_page(
                 iter.discard_head();
             }
         }
-        let Some(typed) = classify_typed_change(
+        let Some((typed, history_changed)) = classify_typed_change(
             ctx,
             &user_key,
             src_val.as_ref(),
@@ -213,16 +234,20 @@ pub(super) fn scan_typed_page(
             break;
         }
         last_raw_key = Some(user_key.clone());
-        let main_changed = typed.entry.main_etag != typed.entry.base_etag
-            || (ctx.merge_candidates
-                && typed.entry.service == MemberService::S3
-                && branch::view::read_base_at(ctx.snap, None, inherited.as_of_gen, &user_key)?
-                    .is_some());
+        let main_changed = typed.entry.main_etag != typed.entry.base_etag || history_changed;
         changes.push(ScannedChange {
             main_changed,
             raw_key: user_key,
             typed,
         });
+    }
+    for scanner in extra {
+        if let ExtraScanner::Changed(history) = scanner {
+            history.finish(&ctx.registry.history, has_more);
+        }
+    }
+    if !ctx.merge_candidates && has_more {
+        last_raw_key = last_raw_key.map(|key| [binding.as_slice(), key.as_slice()].concat());
     }
     Ok(ScannedPage {
         changes,
@@ -242,68 +267,22 @@ fn take_overlay(iter: &mut RangeScanner<'_>, key: &[u8]) -> Result<Option<Overla
     Ok(value)
 }
 
-// Enumerate main drift candidates via the generation-ordered change index (`\x82branch_hgen/`)
-// so scan cost scales with the compared generation window rather than retained pre-base history.
-fn collect_changed_candidates(
-    snap: &Snapshot,
-    key_prefix: &[u8],
-    min_gen: u64,
-    max_gen: Option<u64>,
-    after_exclusive: Option<&[u8]>,
-) -> Result<VecDeque<Vec<u8>>> {
-    let mut keys = BTreeSet::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut page_limit = 64usize.min(crate::SCAN_PAGE);
-    loop {
-        // When an upper generation bound exists, scan one bounded raw page at a time so we stop
-        // immediately once `entry.generation > max_gen` instead of scanning post-window entries.
-        let scan_prefix = if max_gen.is_some() {
-            None
-        } else {
-            Some(key_prefix)
-        };
-        let page =
-            branch::changed_since(snap, scan_prefix, min_gen, cursor.as_deref(), page_limit)?;
-        let mut past_max = false;
-        for entry in page.keys {
-            if max_gen.is_some_and(|max| entry.generation > max) {
-                past_max = true;
-                break;
-            }
-            if entry.key.starts_with(key_prefix)
-                && after_exclusive.is_none_or(|after| entry.key.as_slice() > after)
-            {
-                keys.insert(entry.key);
-            }
-        }
-        if past_max {
-            break;
-        }
-        let Some(next) = page.next_cursor else {
-            break;
-        };
-        cursor = Some(next);
-        page_limit = page_limit.saturating_mul(2).min(crate::SCAN_PAGE);
-    }
-    Ok(keys.into_iter().collect())
-}
-
 enum ExtraScanner<'a> {
     Overlay(Box<RangeScanner<'a>>),
-    Changed(VecDeque<Vec<u8>>),
+    Changed(HistoryScan),
 }
 impl ExtraScanner<'_> {
     fn head_key(&self) -> Option<&[u8]> {
         match self {
             Self::Overlay(i) => i.head_key(),
-            Self::Changed(keys) => keys.front().map(Vec::as_slice),
+            Self::Changed(keys) => keys.head(),
         }
     }
     fn discard_head(&mut self) {
         match self {
             Self::Overlay(i) => i.discard_head(),
             Self::Changed(keys) => {
-                keys.pop_front();
+                keys.advance();
             }
         }
     }
@@ -323,15 +302,29 @@ fn classify_typed_change(
     inherited: &View,
     target_view: &View,
     target_main: bool,
-) -> Result<Option<TypedChange>> {
+) -> Result<Option<(TypedChange, bool)>> {
     if let Some((dataset_id, obj_key)) = parse_dataset_obj_key(user_key) {
-        let base = inherited.get_key(ctx.snap, user_key)?.map(|v| v.to_vec());
+        let main = match ctx.registry.s3_objects() {
+            Some(objs) => head_main_object(objs.as_ref(), dataset_id, obj_key)?,
+            None => None,
+        };
+        // The overlay is fenced during apply. Revalidate history *after* HEAD so
+        // a PUT since the page snapshot cannot become its own inferred base.
+        // Later changes are guarded by this HEAD's version in merge_object.
+        let fresh = (ctx.merge_candidates && ctx.decode_payload)
+            .then(|| ctx.store.snapshot())
+            .transpose()?;
+        let snap = fresh.as_ref().unwrap_or(ctx.snap);
+        let base = inherited.get_key(snap, user_key)?.map(|v| v.to_vec());
+        let history_changed = ctx.merge_candidates
+            && branch::view::read_base_at(snap, None, inherited.as_of_gen, user_key)?.is_some();
         let target = if target_main {
             None
         } else {
             target_view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
         };
-        return classify_s3_change(ctx, dataset_id, obj_key, src_val, base, target);
+        return classify_s3_change(ctx, dataset_id, obj_key, src_val, base, target, main)
+            .map(|change| change.map(|typed| (typed, history_changed)));
     }
     if user_key.starts_with(TABLE_KEY_PREFIX) {
         return classify_table_change(
@@ -342,7 +335,8 @@ fn classify_typed_change(
             inherited,
             target_view,
             target_main,
-        );
+        )
+        .map(|change| change.map(|typed| (typed, false)));
     }
     Err(Error::InvalidArgument(
         "untyped raw branch key cannot be diffed or merged; only typed service keys are supported"
@@ -357,14 +351,11 @@ fn classify_s3_change(
     src_val: Option<&OverlayVal>,
     base: OverlayVal,
     target: OverlayVal,
+    main_info: Option<model::ObjectInfo>,
 ) -> Result<Option<TypedChange>> {
     let bucket = match &ctx.source_ref.scope {
         BranchScope::Bucket(b) => b.clone(),
         _ => dataset_id.0.to_string(),
-    };
-    let main_info = match ctx.registry.s3_objects() {
-        Some(objs) => head_main_object(objs.as_ref(), dataset_id, obj_key)?,
-        None => None,
     };
     let main_etag = main_info.as_ref().map(object_info_etag);
     let main_version = main_info.as_ref().map(|info| info.version);

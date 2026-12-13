@@ -5,6 +5,7 @@
 mod appliers;
 mod catalog;
 mod commit;
+mod diff_history;
 mod diff_merge;
 mod diff_scan;
 mod gc_roots;
