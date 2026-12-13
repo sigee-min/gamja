@@ -410,6 +410,15 @@ fn metadata_limits_stop_parsing_before_invalid_tail() {
     let tags = tagged_create(50, 4096)["Tags"].to_string();
     let prefix = tags.strip_suffix('}').unwrap();
     for (body, expected) in [
+        (r#"{"Tags":{"\u0061ws:key":!"#.to_owned(), "reserved"),
+        (
+            r#"{"Environment":{"Variables":{"\u0031A":!"#.to_owned(),
+            "regular expression",
+        ),
+        (
+            r#"{"Tags":{"a":"ok","\u0061":!"#.to_owned(),
+            "duplicate metadata key",
+        ),
         (format!(r#"{{"Tags":{prefix},"extra":!"#), "at most 50 tags"),
         (
             format!(
@@ -426,5 +435,25 @@ fn metadata_limits_stop_parsing_before_invalid_tail() {
         let req = raw_request(Method::POST, FUNCTIONS, body);
         let error = classify_request(&req, REGION, NS).err().unwrap();
         assert!(error.detail().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_escaped_fields_never_fetch_code() {
+    let h = Harness::new();
+    let s3 = Arc::new(MemS3Fetcher::default());
+    let base = tagged_create(1, 4096).to_string();
+    for size in [4097, 100_000] {
+        let excess = r"\u0061".repeat(size);
+        for token in [r#""tag0""#, r#""ok""#, r#""AA""#, r#""é""#] {
+            let body = base.replace(token, &format!(r#""{excess}""#));
+            assert_ne!(body, base);
+            let req = raw_request(Method::POST, FUNCTIONS, body);
+            assert!(classify_request(&req, REGION, NS).is_err());
+            let response =
+                dispatch(&h.service, &req, NS, Some(s3.clone()), |_| async { Ok(()) }).await;
+            assert_error(&response, 400, "InvalidParameterValueException", FUNCTIONS);
+            assert_eq!(s3.call_count(), 0);
+        }
     }
 }
