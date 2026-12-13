@@ -645,11 +645,12 @@ PY
 
 # Match only complete SSE records. A partial final line may still be in flight.
 function_trace() {
-  local kind="$1" name="$2" deadline=$((SECONDS + $3)) event
+  local kind="$1" name="$2" deadline=$((SECONDS + $3)) event invocation="${4:-}"
   while (( SECONDS < deadline )); do
-    event="$(jq -Rrc --arg kind "${kind}" --arg name "${name}" '
+    event="$(jq -Rrc --arg id "${invocation}" --arg kind "${kind}" --arg name "${name}" '
       select(startswith("data: ")) | .[6:] | fromjson? |
-      select(.type == $kind and .data.function_name == $name) | .data
+      select(.type == $kind and .data.function_name == $name) |
+      select($id == "" or .data.invocation_id == $id) | .data
     ' "${WORK}/functions.sse" | tail -1)"
     if [[ -n "${event}" ]]; then
       printf '%s\n' "${event}"
@@ -657,6 +658,20 @@ function_trace() {
     fi
     sleep 1
   done
+  if [[ -n "${invocation}" ]]; then
+    # Public traces intentionally omit launcher details. Match only this
+    # dispatch, and never dump the event payload or unrelated gateway logs.
+    local startup last
+    startup="$(compose logs --no-color --tail 200 gamja-gw-function |
+      grep -F 'sandbox worker startup failed' | grep -F -- "${invocation}" | tail -1 || true)"
+    [[ -z "${startup}" ]] || fail "${name} invocation ${invocation} failed to launch. ${startup}"
+    last="$(jq -Rrc --arg id "${invocation}" '
+      select(startswith("data: ")) | .[6:] | fromjson? |
+      select(.data.invocation_id == $id and (.type | startswith("gamja.function.invocation."))) |
+      {type, attempt:.data.attempt, error_type:.data.error_type}
+    ' "${WORK}/functions.sse" | tail -1)"
+    fail "no ${kind} trace for ${name} invocation ${invocation}. Last invocation trace ${last:-none}"
+  fi
   fail "no ${kind} trace for ${name}"
 }
 
@@ -712,10 +727,10 @@ assert_function_pipeline() (
     "${DATA_ORIGIN}/console/api/user/functions/triggers/create"
   route schedule 202 UUID "${signed[@]}" --data "${schedule}" "${mappings}"
   uuid="$(jq -er '.UUID' "${WORK}/schedule.body")"
-  function_trace gamja.schedule.fired console-scheduled 75 >/dev/null
-  event="$(function_trace gamja.function.invocation.succeeded console-scheduled 10)"
+  event="$(function_trace gamja.schedule.fired console-scheduled 75)"
+  request="$(jq -er '.invocation_id | strings | select(length > 0)' <<<"${event}")"
+  event="$(function_trace gamja.function.invocation.succeeded console-scheduled 10 "${request}")"
   route unschedule 202 UUID "${signed[@]}" -X DELETE "${mappings}/${uuid}"
-  request="$(jq -er '.invocation_id' <<<"${event}")"
   for _ in {1..10}; do
     function_target scheduled-history ListInvocations '{"function":"console-scheduled"}'
     if jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
