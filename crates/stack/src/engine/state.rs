@@ -7,50 +7,11 @@ use crate::engine::types::{
     ResourceAddr, ResourceNode,
 };
 use async_trait::async_trait;
+pub use contracts::stack_rpc::{Lease, StackTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::time::Duration;
-
-/// Deployment target coordinate `(account, stack, target)` identifying one state record & lease.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StackTarget {
-    pub account: String,
-    pub stack: String,
-    pub target: String,
-}
-
-impl StackTarget {
-    pub fn new(
-        account: impl Into<String>,
-        stack: impl Into<String>,
-        target: impl Into<String>,
-    ) -> Self {
-        Self {
-            account: account.into(),
-            stack: stack.into(),
-            target: target.into(),
-        }
-    }
-}
-
-impl fmt::Display for StackTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}/{}", self.account, self.stack, self.target)
-    }
-}
-
-/// Exclusive deployment lease token guarding journal, commit and driver mutations.
-/// Tokens must be unique across acquisitions of the same deployment, including after restart.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Lease {
-    pub token: String,
-    pub holder: String,
-    pub expires_at_ms: u64,
-}
 
 /// Kind of in-flight driver mutation recorded in the crash-resume journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +228,23 @@ impl TryFrom<RecordWire> for DeploymentRecord {
 }
 
 impl DeploymentRecord {
+    /// Rebuild the same checked identity index as a serialized record reload.
+    pub fn from_rows(
+        inventory: BTreeMap<ResourceAddr, InventoryItem>,
+        pending: Vec<Pending>,
+        retiring: Vec<Retirement>,
+    ) -> Result<Self, StateError> {
+        RecordWire {
+            generation: 0,
+            spec_digest: Digest::default(),
+            applied_digest: Digest::default(),
+            inventory,
+            pending,
+            retiring,
+        }
+        .try_into()
+    }
+
     pub fn inventory(&self) -> &BTreeMap<ResourceAddr, InventoryItem> {
         &self.inventory
     }

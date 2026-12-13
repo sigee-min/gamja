@@ -142,60 +142,8 @@ impl fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
-/// Errors returned by [`crate::engine::StackStatePort`] implementations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StateError {
-    StackBusy {
-        holder: String,
-        expires_at_ms: u64,
-    },
-    LeaseLost {
-        holder: String,
-    },
-    GenerationConflict {
-        expected: u64,
-        actual: u64,
-    },
-    PendingNotEmpty(usize),
-    PhysicalOwnershipConflict {
-        addr: ResourceAddr,
-        other: ResourceAddr,
-        id: PhysicalId,
-    },
-    Storage(String),
-}
-
-impl fmt::Display for StateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::StackBusy {
-                holder,
-                expires_at_ms,
-            } => write!(
-                f,
-                "stack deployment is busy (lease held by `{holder}` until {expires_at_ms}ms)"
-            ),
-            Self::LeaseLost { holder } => write!(f, "deployment lease lost for holder `{holder}`"),
-            Self::GenerationConflict { expected, actual } => write!(
-                f,
-                "deployment generation conflict: expected {expected}, actual {actual}"
-            ),
-            Self::PendingNotEmpty(n) => {
-                write!(
-                    f,
-                    "cannot commit deployment with {n} unresolved pending entries"
-                )
-            }
-            Self::PhysicalOwnershipConflict { addr, other, id } => write!(
-                f,
-                "cannot publish physical ID `{id}` for `{addr}`; it is already tracked by `{other}`"
-            ),
-            Self::Storage(msg) => write!(f, "state store error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for StateError {}
+/// The registry wire discriminant is the engine error code.
+pub type StateError = contracts::stack_rpc::StackError<ResourceAddr, PhysicalId>;
 
 /// Top-level reconcile engine errors.
 #[derive(Debug, Clone, PartialEq, Eq)]

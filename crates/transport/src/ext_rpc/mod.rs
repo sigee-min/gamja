@@ -6,6 +6,7 @@ mod clients;
 pub mod handlers;
 pub mod live_events;
 pub mod rdb;
+pub mod stack;
 
 pub use branch_client::BranchClient;
 pub use clients::{AutoRagClient, ProjectionClient};

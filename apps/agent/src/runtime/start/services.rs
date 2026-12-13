@@ -571,6 +571,9 @@ pub(super) fn init_replication_and_shield(
     services = services
         .with_objects(object_services)
         .with_extension(&BranchRpcExtension::new(branch_rpc))?
+        .with_extension(&transport::ext_rpc::stack::Extension(Arc::new(
+            crate::catalog::stack_deploy::Service::new(data.table_router.clone()),
+        )))?
         .with_extension(&AutoRagRpcExtension::new(auto_rag_rpc))?
         .with_extension(&ShieldRpcExtension::new(shield_rpc))?
         .with_agent_admin(admin.clone());

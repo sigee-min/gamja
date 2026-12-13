@@ -238,6 +238,15 @@ impl Arn {
         Self::gamja("kvstore", region, ns, format!("snapshot:{snapshot}"))
     }
 
+    pub fn stack(region: &str, account: &str, name: &str, branch: Option<&str>) -> Self {
+        let mut path = format!("stack/{name}");
+        if let Some(b) = branch {
+            path.push_str("/branch/");
+            path.push_str(b);
+        }
+        Self::gamja("stack", region, account, path)
+    }
+
     /// Construct a canonical Stack Branch ARN (`arn:gamja:branch:<region>:<ns>:stack/<name>`).
     ///
     /// Single Source of Truth for stack branch ARNs across control plane, gateways, and Console.

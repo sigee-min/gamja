@@ -6,7 +6,7 @@ mod cut;
 mod registry;
 mod saga;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::{Catalog, MicroStoreBranchRouter};
 use crate::runtime::microstore_routing::MicroStoreTableRouter;

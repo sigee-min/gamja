@@ -12,6 +12,7 @@ pub use codec::{MAX_SPEC_BYTES, SpecDigest, digest, json_schema, parse_toml, to_
 pub use resources::*;
 pub use secret::*;
 pub use table::*;
+pub(crate) use validate::validate_logical_name;
 pub use validate::{MAX_RESOURCES, SpecError, SpecErrorKind, ValidatedStack, validate};
 
 use schemars::JsonSchema;

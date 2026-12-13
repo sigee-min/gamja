@@ -8,7 +8,7 @@ mod defs;
 pub use catalog::ACTION_CATALOG;
 pub use defs::{
     branch, dynamodb, ecr, gamja, gamjavector, iam, kms, kvstore, lambda, peer, pki, rds_data,
-    rds_db, s3, secretsmanager, sqs, ssh, sts, vector,
+    rds_db, s3, secretsmanager, sqs, ssh, stack, sts, vector,
 };
 use std::borrow::Cow;
 
@@ -86,6 +86,7 @@ pub const KNOWN_SERVICES: &[&str] = &[
     "lambda",
     "kvstore",
     "branch",
+    "stack",
 ];
 
 /// Normalize an IAM action or action pattern by mapping aliased AWS service prefixes whose

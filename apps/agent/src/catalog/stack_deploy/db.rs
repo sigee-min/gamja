@@ -1,0 +1,161 @@
+use super::*;
+use contracts::table::{
+    AttributeValue as V, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar, QueryReq,
+    TableKey, TransactWriteAction as Action, TransactWriteReq,
+};
+
+pub(super) struct Db<'a> {
+    pub table: &'a dyn TablePort,
+    pub id: TableId,
+    pub t: &'a StackTarget,
+}
+
+pub(super) fn pack(v: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(storage)
+}
+pub(super) fn unpack<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T> {
+    serde_json::from_slice(v).map_err(storage)
+}
+pub(super) fn condition(name: &str, expected: Option<V>) -> ConditionExpr {
+    let (expression, expr_attr_values) = match expected {
+        None => ("attribute_not_exists(pk)".to_owned(), BTreeMap::new()),
+        Some(v) => (format!("{name} = :v"), BTreeMap::from([(":v".into(), v)])),
+    };
+    ConditionExpr {
+        expression,
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values,
+    }
+}
+pub(super) fn payload(item: &Item) -> Result<&[u8]> {
+    match item.get("payload") {
+        Some(V::B(b)) => Ok(b),
+        _ => Err(storage("missing registry payload")),
+    }
+}
+pub(super) fn sk(item: &Item) -> Result<&str> {
+    match item.get("sk") {
+        Some(V::S(s)) => Ok(s),
+        _ => Err(storage("invalid sort key")),
+    }
+}
+
+impl Db<'_> {
+    pub fn prefix(&self, kind: &str) -> String {
+        format!("{kind}/{}/{}/", self.t.stack, self.t.target)
+    }
+    pub fn dep(&self) -> String {
+        format!("dep/{}/{}", self.t.stack, self.t.target)
+    }
+    fn key(&self, key: &str) -> TableKey {
+        TableKey {
+            pk: KeyScalar::String(self.t.account.clone()),
+            sk: Some(KeyScalar::String(key.into())),
+        }
+    }
+    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.table
+            .get_item(&GetItemReq {
+                table_id: self.id,
+                key: self.key(key),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(storage)?
+            .item
+            .map(|item| payload(&item).map(Vec::from))
+            .transpose()
+    }
+    pub fn page(
+        &self,
+        prefix: &str,
+        start: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Item>, Option<String>)> {
+        if start.is_some_and(|s| !s.starts_with(prefix)) {
+            return Err(storage("invalid cursor"));
+        }
+        let r = self
+            .table
+            .query(&QueryReq {
+                table_id: self.id,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression: "pk = :p AND begins_with(sk, :s)".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (":p".into(), V::S(self.t.account.clone())),
+                        (":s".into(), V::S(prefix.into())),
+                    ]),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit,
+                exclusive_start_key: start.map(|s| self.key(s)),
+            })
+            .map_err(storage)?;
+        let next = match r.last_evaluated_key.map(|k| k.sk) {
+            Some(Some(KeyScalar::String(s)))
+                if start.is_none_or(|prev| s.as_str() > prev) && s.starts_with(prefix) =>
+            {
+                Some(s)
+            }
+            None => None,
+            _ => return Err(storage("invalid registry page progression")),
+        };
+        Ok((r.items, next))
+    }
+    pub fn write(
+        &self,
+        key: String,
+        value: Option<Vec<u8>>,
+        condition: Option<ConditionExpr>,
+    ) -> Action {
+        let table_id = self.id;
+        match value {
+            None => Action::Delete {
+                table_id,
+                key: self.key(&key),
+                condition,
+            },
+            Some(bytes) => Action::Put {
+                table_id,
+                item: Item::from([
+                    ("pk".into(), V::S(self.t.account.clone())),
+                    ("sk".into(), V::S(key)),
+                    ("payload".into(), V::B(bytes)),
+                ]),
+                condition,
+            },
+        }
+    }
+    pub fn header(&self) -> Result<Option<Header>> {
+        self.get(&self.dep())?.as_deref().map(unpack).transpose()
+    }
+    pub fn prepare(
+        &self,
+        previous: Option<String>,
+        header: Option<&Header>,
+        mut items: Vec<Action>,
+    ) -> Result<TransactWriteReq> {
+        let mut action = self.write(
+            self.dep(),
+            header.map(pack).transpose()?,
+            Some(condition("row_etag", previous.map(V::S))),
+        );
+        if let (Some(h), Action::Put { item, .. }) = (header, &mut action) {
+            item.insert("row_etag".into(), V::S(h.etag.clone()));
+        }
+        items.insert(0, action);
+        let req = TransactWriteReq {
+            client_request_token: None,
+            items,
+        };
+        req.validate().map_err(storage)?;
+        Ok(req)
+    }
+}

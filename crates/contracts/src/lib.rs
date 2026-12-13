@@ -88,6 +88,8 @@ pub mod slab;
 #[cfg(feature = "sqs")]
 pub mod sqs;
 pub mod ssrf;
+#[cfg(feature = "table")]
+pub mod stack_rpc;
 pub mod storage;
 #[cfg(feature = "table")]
 pub mod table;

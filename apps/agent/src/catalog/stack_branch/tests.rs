@@ -66,7 +66,7 @@ impl Clock for FakeClock {
     }
 }
 
-struct K4Parts {
+pub(in crate::catalog) struct K4Parts {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
     catalog: Arc<Catalog>,
@@ -77,7 +77,7 @@ struct K4Parts {
     stack: Arc<StackBranchService>,
 }
 
-struct K4Fixture {
+pub(in crate::catalog) struct K4Fixture {
     parts: Option<K4Parts>,
     root: std::path::PathBuf,
     clock: Arc<FakeClock>,
@@ -95,7 +95,11 @@ impl std::ops::Deref for K4Fixture {
 }
 
 impl K4Fixture {
-    fn open_new(start_ms: u64) -> Self {
+    pub(in crate::catalog) fn tables(&self) -> Arc<MicroStoreTableRouter> {
+        self.table_router.clone()
+    }
+
+    pub(in crate::catalog) fn open_new(start_ms: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let clock = FakeClock::new(start_ms);
@@ -202,7 +206,7 @@ impl K4Fixture {
         }
     }
 
-    fn reopen_clean(&mut self) {
+    pub(in crate::catalog) fn reopen_clean(&mut self) {
         let root = self.root.clone();
         let clock = Arc::clone(&self.clock);
         // Shut down approval workers & drop every pre-crash storage owner before reopening

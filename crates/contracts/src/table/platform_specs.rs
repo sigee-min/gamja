@@ -17,6 +17,8 @@ mod function;
 mod kvstore;
 mod rdb;
 mod sqs;
+mod stack;
+pub use stack::{STACK_REGISTRY_TABLE, stack_registry_spec};
 
 /// Canonical `_gamja.auth.*` / `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
 pub const AUTH_DENIALS_TABLE: &str = "_gamja.auth.denials";

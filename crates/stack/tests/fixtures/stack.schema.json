@@ -423,6 +423,7 @@
         "kvstore",
         "table",
         "branch",
+        "stack",
         "system"
       ],
       "type": "string"

@@ -304,6 +304,15 @@ pub(super) fn validate_resource_by_service(
                 ));
             }
         }
+        "stack" => {
+            let parts: Vec<_> = resource.split('/').collect();
+            if !matches!(parts.as_slice(), ["stack", _] | ["stack", _, "branch", _])
+                || parts.contains(&"")
+                || has_unsafe_path_segments(resource)
+            {
+                return Err(Error::InvalidArgument("invalid stack ARN".into()));
+            }
+        }
         "branch" => {
             let Some(name) = resource.strip_prefix("stack/") else {
                 return Err(Error::InvalidArgument(
