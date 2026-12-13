@@ -37,6 +37,7 @@ struct FaultingTablePort {
     mode: AtomicU8,
     fail_remaining: AtomicUsize,
     query_attempts: AtomicUsize,
+    query_gate: Option<tokio::sync::mpsc::Sender<oneshot::Sender<()>>>,
 }
 
 impl FaultingTablePort {
@@ -46,6 +47,7 @@ impl FaultingTablePort {
             mode: AtomicU8::new(mode),
             fail_remaining: AtomicUsize::new(fail_count),
             query_attempts: AtomicUsize::new(0),
+            query_gate: None,
         }
     }
 
@@ -77,7 +79,15 @@ impl TablePort for FaultingTablePort {
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.query_attempts.fetch_add(1, Ordering::SeqCst);
+        let previous = self.query_attempts.fetch_add(1, Ordering::SeqCst);
+        if previous > 0
+            && let Some(gate) = &self.query_gate
+        {
+            let (release, wait) = oneshot::channel();
+            if gate.blocking_send(release).is_ok() {
+                let _ = wait.blocking_recv();
+            }
+        }
         let mode = match self.mode.load(Ordering::SeqCst) {
             MODE_MIXED_STRIPES => {
                 let pk = req.key_condition.expr_attr_values.get(":pk");
@@ -492,5 +502,80 @@ async fn steady_state_backpressure_skips_tick_without_incrementing_activation_co
         "steady-state back-pressure must not increment activation_backpressure_retries"
     );
 
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn pattern_activation_and_steady_polls_share_a_bound_during_publish() {
+    use kvstore::pubsub::{DEFAULT_MAX_INFLIGHT_POLLS, PUBSUB_STRIPES};
+
+    async fn next_query(
+        rx: &mut tokio::sync::mpsc::Receiver<oneshot::Sender<()>>,
+    ) -> oneshot::Sender<()> {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    let (entered, mut queries) = tokio::sync::mpsc::channel(usize::from(PUBSUB_STRIPES));
+    let mut table = FaultingTablePort::new(MODE_OK, 0);
+    table.query_gate = Some(entered);
+    let table = Arc::new(table);
+    let broker = broker_with(&table, &Arc::new(MockClock::new(T0)), |_| {});
+    let scope = PubSubScope::new("tenant-a", "default");
+    let exact = broker.register_subscriber(scope.clone()).await.unwrap();
+    let pattern = broker
+        .register_subscriber(PubSubScope::new("tenant-b", "default"))
+        .await
+        .unwrap();
+
+    // The gate skips the exact baseline. Hold the next steady poll throughout activation.
+    let exact_id = exact.id();
+    broker
+        .subscribe(exact_id, &[Bytes::from_static(b"news")])
+        .await
+        .unwrap();
+    let steady = next_query(&mut queries).await;
+    let pattern_id = pattern.id();
+    let activating = tokio::spawn({
+        let broker = Arc::clone(&broker);
+        async move {
+            broker
+                .psubscribe(pattern_id, &[Bytes::from_static(b"*")])
+                .await
+        }
+    });
+    let mut held = vec![steady];
+    for _ in 1..DEFAULT_MAX_INFLIGHT_POLLS {
+        held.push(next_query(&mut queries).await);
+    }
+    assert_eq!(
+        broker.active_poller_count().await,
+        usize::from(PUBSUB_STRIPES) + 1
+    );
+    assert_eq!(
+        common::publish_on_test_worker(&broker, &scope, b"news", b"live")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(exact.queued_frames(), 1);
+    let peak = broker.inflight_poll_queries();
+    assert_eq!(peak, DEFAULT_MAX_INFLIGHT_POLLS);
+    const PODS: usize = 2;
+    const AGENT_WORKERS: usize = 8;
+    assert!(
+        PODS * peak < AGENT_WORKERS,
+        "two brokers must leave foreground capacity, peak per broker {peak}"
+    );
+
+    drop(queries);
+    drop(held);
+    assert_eq!(activating.await.unwrap().unwrap().len(), 1);
+    assert_eq!(broker.counters().activation_backpressure_retries, 0);
+    broker.disconnect(pattern_id).await;
+    broker.disconnect(exact_id).await;
+    assert_eq!(broker.active_poller_count().await, 0);
     broker.shutdown().await;
 }

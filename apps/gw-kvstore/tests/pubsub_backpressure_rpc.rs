@@ -25,7 +25,7 @@ use transport::{
 const TEST_TOKEN: &str = "pubsub-backpressure-test-token-0123456789";
 const TABLE_ID: TableId = TableId(9005);
 
-/// Minimal `TablePort` that sleeps briefly on `query` so 16 concurrent baseline queries
+/// Minimal `TablePort` that sleeps briefly on `query` so concurrent baseline queries
 /// genuinely contend on the RPC server's `max_workers = 2` semaphore.
 struct SlowQueryTablePort {
     query_delay: Duration,
@@ -119,7 +119,7 @@ async fn psubscribe_64_pattern_burst_activates_under_agent_max_workers_2() {
 
     let mut cfg = PubSubConfig::new("pod-burst".parse().expect("valid test origin"), TABLE_ID);
     assert_eq!(cfg.max_inflight_polls, DEFAULT_MAX_INFLIGHT_POLLS);
-    assert_eq!(cfg.max_inflight_polls, 16);
+    assert!(cfg.max_inflight_polls > 2);
     assert_eq!(cfg.activation_timeout, DEFAULT_ACTIVATION_TIMEOUT);
     cfg.poll_interval = Duration::from_millis(100);
 
@@ -139,7 +139,7 @@ async fn psubscribe_64_pattern_burst_activates_under_agent_max_workers_2() {
     assert_eq!(broker.subscription_count(sub.id()).await, Some(64));
     assert!(
         broker.counters().activation_backpressure_retries > 0,
-        "16 concurrent baseline queries against max_workers = 2 must exercise back-pressure retries"
+        "Concurrent baseline queries against max_workers = 2 must exercise back-pressure retries"
     );
     assert!(
         backend.completed_queries.load(Ordering::Relaxed) >= 16,
