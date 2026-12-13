@@ -33,11 +33,23 @@ pub struct RepoRecord {
     #[serde(default)]
     tag_index: TagIndex,
     #[serde(skip_serializing_if = "Option::is_none")]
-    delete_operation: Option<String>,
+    delete_operation: Option<DeleteOperation>,
     #[serde(default)]
     pub created_at_secs: u64,
     #[serde(default)]
     pub image_tag_mutability: ImageTagMutability,
+}
+
+// A bare operation ID has no proof of non-force intent. Keep it fenced.
+// Each if-empty attempt gets a fresh revision even if a client reuses its ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DeleteOperation {
+    Force(String),
+    IfEmpty {
+        if_empty: String,
+        client_operation: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +167,42 @@ pub(crate) fn list_repo_records(
     if limit == 0 {
         return Ok((Vec::new(), false));
     }
+    let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
+        return Ok((Vec::new(), false));
+    };
+    let mut req = catalog_query(
+        tid,
+        prefix,
+        after,
+        limit.saturating_add(1).min(MAX_QUERY_LIMIT),
+    );
+    let mut out = Vec::new();
+    loop {
+        let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
+            .map_err(map_table_err)?;
+        for item in resp.items {
+            let Some((record, _)) = resolve(state, item)? else {
+                continue;
+            };
+            if !record.name.starts_with(prefix) {
+                return Ok((out, false));
+            }
+            if record.delete_operation.is_some() {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, true));
+            }
+            out.push(record);
+        }
+        if resp.last_evaluated_key.is_none() || !out.is_empty() {
+            return Ok((out, resp.last_evaluated_key.is_some()));
+        }
+        req.exclusive_start_key = resp.last_evaluated_key;
+    }
+}
+
+fn catalog_query(tid: TableId, prefix: &str, after: Option<&str>, limit: usize) -> QueryReq {
     let (expr, vals) = match after {
         Some(a) => (
             "catalog = :c AND repo > :a".to_owned(),
@@ -184,11 +232,7 @@ pub(crate) fn list_repo_records(
             )]),
         ),
     };
-    let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
-        return Ok((Vec::new(), false));
-    };
-    let req_limit = limit.saturating_add(1).min(MAX_QUERY_LIMIT);
-    let mut req = QueryReq {
+    QueryReq {
         table_id: tid,
         index_name: None,
         key_condition: KeyCondition {
@@ -201,32 +245,8 @@ pub(crate) fn list_repo_records(
         expr_attr_names: BTreeMap::new(),
         consistent_read: true,
         scan_index_forward: true,
-        limit: req_limit,
+        limit,
         exclusive_start_key: None,
-    };
-    let mut out = Vec::new();
-    loop {
-        let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
-            .map_err(map_table_err)?;
-        for item in resp.items {
-            let Some((record, _)) = resolve(state, item)? else {
-                continue;
-            };
-            if !record.name.starts_with(prefix) {
-                return Ok((out, false));
-            }
-            if record.delete_operation.is_some() {
-                continue;
-            }
-            if out.len() == limit {
-                return Ok((out, true));
-            }
-            out.push(record);
-        }
-        if resp.last_evaluated_key.is_none() || !out.is_empty() {
-            return Ok((out, resp.last_evaluated_key.is_some()));
-        }
-        req.exclusive_start_key = resp.last_evaluated_key;
     }
 }
 
@@ -384,91 +404,8 @@ pub(super) fn marker_check(state: &State, repo: &str, rev: ChunkId) -> Result<Tr
     })
 }
 
-/// Keep private staging ownership intact until terminal settlement.
-pub(crate) fn delete_repo(
-    state: &State,
-    repo: &str,
-    force: bool,
-    expected: Option<&str>,
-    operation: Option<&str>,
-) -> std::result::Result<RepoRecord, RepoError> {
-    let _guard = state.lock_repository(repo);
-    let Some((mut record, mut rev)) = load_repo(state, repo)? else {
-        return Err(RepoError::NotFound);
-    };
-    if expected.is_some_and(|id| id != record.incarnation)
-        || operation.is_some_and(|id| expected.is_none() || !wire::valid_id(id))
-    {
-        return Err(Error::new(409, "NAME_INVALID", "repository delete identity mismatch").into());
-    }
-    let tid = state.tables.repos().map_err(map_table_err)?;
-    // Only the winner of the durable fence may start destructive work.
-    // An ambiguous result must never restart a sweep by repository name.
-    record.delete_operation = Some(match operation {
-        Some(id) => id.to_owned(),
-        None => wire::id().map_err(Error::from)?,
-    });
-    let item = repo_record_item(&record)?;
-    state
-        .tables
-        .client
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item,
-            condition: Some(rev_cond(rev)),
-            return_values: ReturnValues::None,
-        })
-        .map_err(map_table_err)?;
-    rev = ChunkId::from_bytes(&encoded(&record)?);
-    if !force {
-        let empty = || -> Result<bool> {
-            let tags = state.tables.tags_opt().map_err(map_table_err)?;
-            let manifests = state.tables.manifests_opt().map_err(map_table_err)?;
-            Ok(!has_any_repo_rows(state, tags, repo)?
-                && !has_any_repo_rows(state, manifests, repo)?)
-        };
-        match empty() {
-            Ok(true) => (),
-            result => {
-                record.delete_operation = None;
-                state
-                    .tables
-                    .client
-                    .tables()
-                    .put_item(&PutItemReq {
-                        table_id: tid,
-                        item: repo_record_item(&record)?,
-                        condition: Some(rev_cond(rev)),
-                        return_values: ReturnValues::None,
-                    })
-                    .map_err(map_table_err)?;
-                result?;
-                return Err(RepoError::NotEmpty);
-            }
-        }
-        #[cfg(test)]
-        if let Some(hook) = state.tables.before_delete.lock().take() {
-            hook();
-        }
-    } else {
-        delete_all_repo_tags(state, repo)?;
-        delete_all_repo_manifests(state, &record, rev)?;
-        delete_repo_gc_markers(state, repo)?;
-    }
-    state
-        .tables
-        .client
-        .tables()
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: repo_key(repo),
-            condition: Some(rev_cond(rev)),
-            return_values: ReturnValues::None,
-        })
-        .map_err(map_table_err)?;
-    Ok(record)
-}
+mod deletion;
+pub(crate) use deletion::{delete_repo, recover_deletes};
 
 #[cfg(test)]
 mod tests;

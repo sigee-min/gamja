@@ -89,6 +89,14 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
                     .is_ok(),
                 i % 2 == 0
             );
+            // Stop immediately after the conditional put. No gateway or
+            // caller retains the generated operation ID across promotion.
+            let pending = ensure_repo(&state, "test/pending").unwrap();
+            if i % 2 == 0 {
+                push(&state, &pending.name, &payload(i + 4));
+            }
+            let rev = active_repo(&state, &pending.name, &pending.incarnation).unwrap();
+            deletion::fence(&state, pending, rev, false, None).unwrap();
             evidence.push(wire::sha(
                 &serde_json::to_vec(&(&repo, &rows[0].0, &rows[0].1, rows[0].2.0)).unwrap(),
             ));
@@ -191,6 +199,25 @@ fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<
             Err(model::Error::NotFound)
         ));
         delete_repo(&state, &repo.name, false, Some(&repo.incarnation), None).unwrap();
+        assert!(load_repo(&state, "test/pending").is_err());
+        recover_deletes(&state, 16).unwrap();
+        let recovered = load_repo(&state, "test/pending").unwrap();
+        if i % 2 == 0 {
+            let (pending, _) = recovered.unwrap();
+            let bytes = payload(i + 4);
+            let live = manifest::by_digest(&state, &pending.name, &wire::sha(&bytes)).unwrap();
+            assert_eq!(manifest::read_bytes(&state, &live).unwrap(), bytes);
+            delete_repo(
+                &state,
+                &pending.name,
+                true,
+                Some(&pending.incarnation),
+                None,
+            )
+            .unwrap();
+        } else {
+            assert!(recovered.is_none());
+        }
     }
     coord.planned_step_down(AuthorityTerm(2), Duration::from_secs(5))?;
     promoted.stop(workers)?;

@@ -73,6 +73,7 @@ impl Gateway {
                 let _permit = permit;
                 let _ = crate::manifest::cleanup(&state, 16);
                 let _ = crate::upload::cleanup(&state, 16);
+                let _ = crate::storage::recover_deletes(&state, 16);
             }));
         }
     }

@@ -16,12 +16,39 @@ pub(super) fn read_marker(state: &State, repo: &str) -> Result<Option<Item>> {
     Ok(resp.item)
 }
 
-fn invalid() -> Error {
+pub(super) fn invalid() -> Error {
     Error::new(
         409,
         "NAME_INVALID",
         "repository identity is missing, fenced or changed",
     )
+}
+
+pub(super) fn current(state: &State, item: &Item) -> Result<Option<(RepoRecord, ChunkId)>> {
+    let (Some(AttributeValue::S(name)), Some(AttributeValue::B(raw))) =
+        (item.get("repo"), item.get("val"))
+    else {
+        return Err(invalid());
+    };
+    if raw == name.as_bytes() {
+        return Ok(None);
+    }
+    let rev = rev_from_item(item, raw);
+    let json = decode::<serde_json::Value>(raw)?.0;
+    if json["name"].as_str() != Some(name) {
+        return Err(invalid());
+    }
+    if json.get("incarnation").is_some() {
+        let record = serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?;
+        if !wire::valid_id(&record.incarnation)
+            || record.dataset != state.config.dataset.0
+            || rev != ChunkId::from_bytes(raw)
+        {
+            return Err(invalid());
+        }
+        return Ok(Some((record, rev)));
+    }
+    Ok(None)
 }
 
 // Upgrade only the exact legacy payload we observed. A concurrent creator,
@@ -34,25 +61,14 @@ pub(super) fn resolve(state: &State, mut item: Item) -> Result<Option<(RepoRecor
         let Some(AttributeValue::B(raw)) = item.get("val") else {
             return Err(invalid());
         };
-        let rev = rev_from_item(&item, raw);
+        if let Some(record) = current(state, &item)? {
+            return Ok(Some(record));
+        }
         let mut json = if raw == name.as_bytes() {
             serde_json::json!({"name": name})
         } else {
             decode::<serde_json::Value>(raw)?.0
         };
-        if json["name"].as_str() != Some(name) {
-            return Err(invalid());
-        }
-        if json.get("incarnation").is_some() {
-            let record = serde_json::from_value::<RepoRecord>(json).map_err(|_| invalid())?;
-            if !wire::valid_id(&record.incarnation)
-                || record.dataset != state.config.dataset.0
-                || rev != ChunkId::from_bytes(raw)
-            {
-                return Err(invalid());
-            }
-            return Ok(Some((record, rev)));
-        }
         if json.get("dataset").is_some() || json.get("delete_operation").is_some() {
             return Err(invalid());
         }

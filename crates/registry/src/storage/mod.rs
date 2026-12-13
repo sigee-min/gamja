@@ -4,7 +4,7 @@ mod quota_stripes;
 mod repos;
 mod tag_index;
 mod uploads;
-pub(crate) use repos::indexed_repo;
+pub(crate) use repos::{indexed_repo, recover_deletes};
 pub(crate) use tag_index::digest_tags;
 
 use crate::{
@@ -48,6 +48,7 @@ pub(crate) struct RegistryTables {
     pub before_stage: Hook,
     pub client: PlatformTableClient,
     upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 3]>,
+    repo_after: std::sync::Arc<parking_lot::Mutex<Option<contracts::table::TableKey>>>,
     pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -67,6 +68,7 @@ impl RegistryTables {
         Self {
             client,
             upload_after: Default::default(),
+            repo_after: Default::default(),
             gc_after: Default::default(),
             #[cfg(test)]
             before_retire: Default::default(),

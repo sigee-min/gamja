@@ -112,7 +112,7 @@ fn fence_and_reuse_reject_old_admission_intent_and_registration() {
     };
     let marker = ensure_repo(&state, repo).unwrap();
     let mut fenced = marker.clone();
-    fenced.delete_operation = Some(wire::id().unwrap());
+    fenced.delete_operation = Some(DeleteOperation::Force(wire::id().unwrap()));
     put(&state, repo_record_item(&fenced).unwrap());
     assert!(storage::commit_append_part(&state, &commit).is_err());
     assert!(upload::create(&state, repo, "u").is_err());
@@ -515,6 +515,7 @@ impl Node {
     }
 }
 
+mod recovery;
 mod retirement;
 
 #[test]
@@ -523,7 +524,7 @@ fn listing_advances_over_consecutive_fenced_names() {
     for name in ["aaa", "bbb", "ccc", "ddd"] {
         let mut marker = ensure_repo(&state, name).unwrap();
         if name < "ccc" {
-            marker.delete_operation = Some(wire::id().unwrap());
+            marker.delete_operation = Some(DeleteOperation::Force(wire::id().unwrap()));
             put(&state, repo_record_item(&marker).unwrap());
         }
     }
