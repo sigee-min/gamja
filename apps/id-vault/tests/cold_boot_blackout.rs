@@ -6,7 +6,9 @@ use contracts::{
     controller::PeerRole,
     replication::{ReplicaGroupId, ReplicaId},
 };
-use gamja_agent::AgentNode;
+#[path = "common/enrolled.rs"]
+pub mod enrolled;
+use enrolled::enrolled_pair;
 use gamja_controller::{
     ControllerNode,
     config::{
@@ -255,9 +257,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         &root_key,
     )?;
 
-    let agent_pki = dir.path().join("agent-pki");
     let id_pki = dir.path().join("id-pki");
-    sign_and_write_leaf(&ca, &agent_pki, 100, PeerRole::Agent, "agent-1")?;
     sign_and_write_leaf(&ca, &id_pki, 101, PeerRole::IdVault, "id-vault-1")?;
 
     let client = edge_client(&ca, 102)?;
@@ -333,26 +333,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     // -----------------------------------------------------------------------
     // Step 3: Start `gamja-agent` THIRD (cluster converges -> id-vault Ready!)
     // -----------------------------------------------------------------------
-    let agent_img = dir.path().join("agent-1.img");
-    drop(pool::Pool::create_image(
-        &agent_img,
-        64 << 20,
-        volume::Limits::default(),
-    )?);
-    let agent_toml = format!(
-        "node_id=\"agent-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\n\
-         heartbeat_interval_ms=100\nmax_blocking_workers=2\n\
-         drain_timeout_seconds=5\nbuckets_enabled=true\nshares_enabled=false\n\
-         [cluster]\ncontroller_seeds=[{:?}]\npki_dir={:?}\n\
-         [gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
-        agent_img.to_str().expect("p"),
-        ctrl_seed,
-        agent_pki.to_str().expect("p"),
-    );
-    let mut agent_cfg: gamja_agent::config::AgentConfig =
-        toml::from_str(&agent_toml).expect("acfg");
-    agent_cfg.network.metrics_bind = None;
-    let agent_node = AgentNode::start(agent_cfg)?;
+    let agents = enrolled_pair(dir.path(), &ca, &ctrl_seed, &ctrl_node)?;
 
     // Wait for `gamja-id` to converge to Ready (/readyz == 200) via exponential backoff!
     let dl = Instant::now() + Duration::from_secs(20);
@@ -679,7 +660,9 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     .await?;
 
     id_node.shutdown().await?;
-    agent_node.shutdown()?;
+    for agent in agents {
+        agent.shutdown()?;
+    }
     ctrl_node.shutdown()?;
     Ok(())
 }
@@ -719,32 +702,11 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         root["root_cert_pem"].as_str().expect("cpem"),
         &root_key,
     )?;
-    let agent_pki = dir.path().join("agent-pki");
     let id_pki = dir.path().join("id-pki");
-    sign_and_write_leaf(&ca, &agent_pki, 200, PeerRole::Agent, "agent-shamir")?;
     sign_and_write_leaf(&ca, &id_pki, 201, PeerRole::IdVault, "id-vault-shamir")?;
 
     let ctrl_node = ControllerNode::start(ctrl_cfg)?;
-    let agent_img = dir.path().join("agent-shamir.img");
-    drop(pool::Pool::create_image(
-        &agent_img,
-        64 << 20,
-        volume::Limits::default(),
-    )?);
-    let agent_toml = format!(
-        "node_id=\"agent-shamir\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\n\
-         heartbeat_interval_ms=100\nmax_blocking_workers=2\n\
-         drain_timeout_seconds=5\nbuckets_enabled=true\nshares_enabled=false\n\
-         [cluster]\ncontroller_seeds=[{:?}]\npki_dir={:?}\n\
-         [gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
-        agent_img.to_str().expect("p"),
-        ctrl_seed,
-        agent_pki.to_str().expect("p"),
-    );
-    let mut agent_cfg: gamja_agent::config::AgentConfig =
-        toml::from_str(&agent_toml).expect("acfg");
-    agent_cfg.network.metrics_bind = None;
-    let agent_node = AgentNode::start(agent_cfg)?;
+    let agents = enrolled_pair(dir.path(), &ca, &ctrl_seed, &ctrl_node)?;
 
     let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
     let metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("mb");
@@ -861,7 +823,9 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     .await?;
     assert_eq!((rst2, mrst2), (200, 200));
     node.shutdown().await?;
-    agent_node.shutdown()?;
+    for agent in agents {
+        agent.shutdown()?;
+    }
     ctrl_node.shutdown()?;
     Ok(())
 }
