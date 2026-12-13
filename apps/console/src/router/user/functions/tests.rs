@@ -427,6 +427,20 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
                 };
                 assert_eq!(failed.status, 502, "{}", case.route);
             }
+            if case.action == lambda::CREATE_EVENT_SOURCE_MAPPING {
+                // A valid local admin session has no external role to narrow for Function STS.
+                let local = request
+                    .clone()
+                    .header("cookie", &format!("gamja_session={}", admin.cookie))
+                    .unwrap()
+                    .header("x-csrf-token", &admin.csrf_token)
+                    .unwrap();
+                let denied = gateway
+                    .exchange(&browser, local, &acceptor, &lambda, &s3)
+                    .await;
+                assert_eq!(denied.status, 401);
+                assert!(gateway.credentials.get().is_none());
+            }
             let mut missing_csrf = request.clone();
             missing_csrf.headers.remove("x-csrf-token");
             let rejected = gateway

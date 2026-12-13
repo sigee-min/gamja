@@ -626,12 +626,11 @@ guide_operator() {
     gamja-cli:local --output json "$@"
 }
 
-# Exercise the same cookie/CSRF routes and CloudEvents stream as the Functions page.
-# The signed Lambda API is used only to provision, break, invoke and repair the fixture.
-function_console_post() {
-  route "$1" 200 '' -b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" \
-    -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json' --data "$3" \
-    "${DATA_ORIGIN}/console/api/user/functions/$2"
+# Compose uses local login, which cannot lease role-scoped Function STS.
+# Use the fixture's signed Lambda key for gateway operations.
+function_target() {
+  route "$1" 200 '' "${signed[@]}" -H "X-Amz-Target: GamjaFunction_20260101.$2" \
+    --data "$3" "${DATA_ORIGIN}/"
 }
 
 function_zip() {
@@ -706,22 +705,26 @@ assert_function_pipeline() (
     -b "${user_jar}" "${DATA_ORIGIN}/console/api/user/events/stream" >"${WORK}/functions.sse" &
   local stream=$!
   trap "kill ${stream} 2>/dev/null || true; wait ${stream} 2>/dev/null || true" EXIT
-  function_console_post schedule triggers/create \
-    '{"FunctionName":"console-scheduled","EventSourceArn":"arn:gamja:scheduler:us-east-1:root:schedule/console","ScheduleExpression":"rate(1 minute)"}'
+  local mappings="${DATA_ORIGIN}/2015-03-31/event-source-mappings"
+  local schedule='{"FunctionName":"console-scheduled","EventSourceArn":"arn:gamja:scheduler:us-east-1:root:schedule/console","ScheduleExpression":"rate(1 minute)"}'
+  # Even with valid CSRF, local admin must not acquire a Function role via the proxy.
+  route schedule-local 401 'request denied' "${session[@]}" --data "${schedule}" \
+    "${DATA_ORIGIN}/console/api/user/functions/triggers/create"
+  route schedule 202 UUID "${signed[@]}" --data "${schedule}" "${mappings}"
   uuid="$(jq -er '.UUID' "${WORK}/schedule.body")"
   function_trace gamja.schedule.fired console-scheduled 75 >/dev/null
   event="$(function_trace gamja.function.invocation.succeeded console-scheduled 10)"
-  function_console_post unschedule triggers/delete "$(jq -cn --arg uuid "${uuid}" '{uuid:$uuid}')"
+  route unschedule 202 UUID "${signed[@]}" -X DELETE "${mappings}/${uuid}"
   request="$(jq -er '.invocation_id' <<<"${event}")"
   for _ in {1..10}; do
-    function_console_post scheduled-history invocations/list '{"function":"console-scheduled"}'
+    function_target scheduled-history ListInvocations '{"function":"console-scheduled"}'
     if jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
       "${WORK}/scheduled-history.body" >/dev/null; then break; fi
     sleep 1
   done
   jq -e --arg id "${request}" 'any(.invocations[]; .request_id == $id and .status == "Succeeded")' \
     "${WORK}/scheduled-history.body" >/dev/null
-  function_console_post scheduled-detail invocations/get \
+  function_target scheduled-detail GetInvocation \
     "$(jq -ce '{function:.function_name,request_id:.invocation_id,started_ms:.started_ms}' <<<"${event}")"
   jq -e --arg id "${request}" '.request_id == $id and .status == "Succeeded" and .function_name == "console-scheduled"' \
     "${WORK}/scheduled-detail.body" >/dev/null
@@ -731,7 +734,7 @@ assert_function_pipeline() (
   route throw 202 '' "${signed[@]}" -H 'X-Amz-Invocation-Type: Event' --data '{"job":42}' \
     "${base}/console-repair/invocations"
   for _ in {1..10}; do
-    function_console_post failed dead-letters/list '{"function":"console-repair"}'
+    function_target failed ListDeadLetters '{"function":"console-repair"}'
     if jq -e '.dead_letters | length > 0' "${WORK}/failed.body" >/dev/null; then break; fi
     sleep 1
   done
@@ -739,11 +742,12 @@ assert_function_pipeline() (
     "${WORK}/failed.body" >/dev/null
   route repair 200 '' "${signed[@]}" -X PUT --data "$(jq -cn --arg code "${fixed}" '{ZipFile:$code}')" \
     "${base}/console-repair/code"
-  function_console_post permission dead-letters/permission '{}'
+  route permission 200 '' "${session[@]}" --data '{}' \
+    "${DATA_ORIGIN}/console/api/user/functions/dead-letters/permission"
   jq -e '.allowed == true and .resource == "arn:gamja:function:us-east-1:root:function:*"' "${WORK}/permission.body" >/dev/null
-  function_console_post redrive dead-letters/redrive '{"max_messages":100}'
+  function_target redrive RedriveDeadLetters '{"max_messages":100}'
   jq -e '.redriven_count == 1' "${WORK}/redrive.body" >/dev/null
-  function_console_post drained dead-letters/list '{}'
+  function_target drained ListDeadLetters '{}'
   jq -e '.dead_letters == [] and .next_page == null' "${WORK}/drained.body" >/dev/null
   function_trace gamja.function.invocation.succeeded console-repair 10 >/dev/null
 )
