@@ -35,6 +35,16 @@ pub trait TableIdAuthorityPort: Send + Sync {
         local: &dyn LocalTableIds,
     ) -> Result<TableId>;
 
+    /// Provision a new table. Cluster authorities must commit its initial placement
+    /// atomically with allocation. The caller separately verifies serving authority.
+    fn provision_platform_table(
+        &self,
+        spec: &EnsurePlatformTableSpec,
+        local: &dyn LocalTableIds,
+    ) -> Result<TableId> {
+        self.platform_table_id(spec, local)
+    }
+
     /// Records platform tables already present on disk at their current ids. Fails closed with
     /// `TableIdConflict` when an id or name is owned by someone else; never renumbers.
     fn adopt_platform_tables(&self, tables: &[TableSchema]) -> Result<()>;

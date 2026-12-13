@@ -45,6 +45,38 @@ impl MicroStoreTableRouter {
         self.resolve_shard_engine(&shard)
     }
 
+    pub(super) fn require_platform_leader(
+        &self,
+        id: TableId,
+        group: &contracts::controller::ReplicaGroupRecord,
+        replica: contracts::replication::ReplicaId,
+    ) -> Result<()> {
+        let unavailable = || Error::resource_exhausted("platform quorum unavailable");
+        // The primary lane carries the logical group identity. Secondary lanes
+        // may have distinct log group IDs, but must share its replica and term.
+        let primary = self
+            .metadata_authority_engine()?
+            .pool_runtime()
+            .quorum()
+            .ok_or_else(unavailable)?;
+        let shard = self.shard_for_table(id)?;
+        let lane = shard.runtime().quorum().ok_or_else(unavailable)?;
+        if group.leader_replica != replica
+            || primary.group() != group.group_id
+            || [&primary, &lane].iter().any(|q| {
+                q.replica() != replica
+                    || q.term() != group.term
+                    || q.current_term() != group.term
+                    || q.is_stepped_down()
+            })
+        {
+            return Err(Error::resource_exhausted(
+                "platform leader unavailable: stale primary term",
+            ));
+        }
+        shard.runtime().require_writable()
+    }
+
     /// Return `TableRuntime` handles for every currently healthy [`pool::MicroStoreShard`].
     pub fn all_shard_engines(&self) -> Result<Vec<Arc<TableRuntime>>> {
         let shards = self.router.healthy_shards();

@@ -33,6 +33,7 @@ use transport::TableSplitPort;
 mod batch_candidates;
 mod decision;
 mod page_budget;
+mod platform_ownership;
 
 struct MultiDiskFixture {
     workers: crate::lifecycle::ApprovalWorkers,

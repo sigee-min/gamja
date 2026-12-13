@@ -431,7 +431,19 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
     let (_, _, console) = enroll_peer(&admin, &seeds, PeerRole::Console, "plat-ids-console")?;
     let (_, _, gw_table) = enroll_peer(&admin, &seeds, PeerRole::GatewayTable, "plat-ids-gw")?;
     let (_, _, id_vault) = enroll_peer(&admin, &seeds, PeerRole::IdVault, "plat-ids-vault")?;
+    assert!(matches!(
+        agent.platform_directory(leases.table_id),
+        Err(Error::ResourceExhausted(_))
+    ));
     for peer in [&admin, &console, &gw_table, &id_vault] {
+        assert!(matches!(
+            peer.platform_directory(leases.table_id),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            peer.table_directory(&transport::TableDirectoryRequest::by_id(leases.table_id)),
+            Err(Error::Unauthorized)
+        ));
         assert!(matches!(
             ensure(peer, "_gamja.sqs.denied", "pk"),
             Err(Error::Unauthorized)

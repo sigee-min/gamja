@@ -6,7 +6,7 @@
 //! silently booting with an empty Function service while old data remains orphaned on disk.
 #![forbid(unsafe_code)]
 
-use super::super::microstore_routing::MicroStoreObjectRouter;
+use super::super::microstore_routing::{MicroStoreObjectRouter, MicroStoreTableRouter};
 use contracts::{
     ObjectService,
     sqs::SYSTEM_QUEUE_NAMESPACE,
@@ -31,19 +31,17 @@ const LEGACY_LAMBDA_OBJECT_SCOPE: &str = "lambda";
 const UNSUPPORTED_UPGRADE_HINT: &str =
     "in-place upgrade from pre-#599 lambda naming is unsupported; fresh install required";
 
-/// Verify that no pre-#599 legacy `lambda` tables, async SQS queue, or code objects exist.
-pub(super) fn verify_no_legacy_lambda_state(
-    router: &Arc<MicroStoreRouter>,
-    directory: &Arc<dyn PartitionDirectoryPort>,
-    tables: &Arc<dyn TablePort>,
-) -> Result<()> {
-    verify_no_legacy_tables(directory)?;
-    verify_no_legacy_async_queue(directory, tables)?;
-    verify_no_legacy_code_objects(router)?;
-    Ok(())
+impl MicroStoreTableRouter {
+    pub(in crate::runtime) fn open_checked_tables(self) -> Result<Arc<Self>> {
+        self.open_after_startup_guards(|tables, router| {
+            verify_no_legacy_tables(tables)?;
+            verify_no_legacy_async_queue(tables)?;
+            verify_no_legacy_code_objects(router)
+        })
+    }
 }
 
-fn verify_no_legacy_tables(directory: &Arc<dyn PartitionDirectoryPort>) -> Result<()> {
+fn verify_no_legacy_tables(directory: &dyn PartitionDirectoryPort) -> Result<()> {
     for table_name in LEGACY_LAMBDA_TABLES {
         let parsed = TableName::parse(table_name)?;
         match directory.get_table_schema_by_name(&parsed) {
@@ -62,23 +60,22 @@ fn verify_no_legacy_tables(directory: &Arc<dyn PartitionDirectoryPort>) -> Resul
     Ok(())
 }
 
-fn verify_no_legacy_async_queue(
-    directory: &Arc<dyn PartitionDirectoryPort>,
-    tables: &Arc<dyn TablePort>,
-) -> Result<()> {
+fn verify_no_legacy_async_queue(tables: &MicroStoreTableRouter) -> Result<()> {
     let queues_table_name = TableName::parse(SQS_QUEUES_TABLE)?;
-    let schema = match directory.get_table_schema_by_name(&queues_table_name) {
+    let schema = match tables.get_table_schema_by_name(&queues_table_name) {
         Ok(schema) => schema,
         Err(Error::NotFound) => return Ok(()),
         Err(err) => return Err(err),
     };
-    let reply = tables.get_item(&GetItemReq {
+    // Replication has not opened yet. Inspect only this fixed key in the recovered
+    // local snapshot, without a quorum read barrier or a serving TablePort.
+    let reply = tables.engine_for_table(schema.id)?.get_item(&GetItemReq {
         table_id: schema.id,
         key: TableKey {
             pk: KeyScalar::String(SYSTEM_QUEUE_NAMESPACE.to_owned()),
             sk: Some(KeyScalar::String(LEGACY_LAMBDA_ASYNC_QUEUE.to_owned())),
         },
-        consistent_read: true,
+        consistent_read: false,
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
     })?;

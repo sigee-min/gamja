@@ -6,6 +6,7 @@ mod cache;
 mod fanout;
 #[cfg(test)]
 mod fanout_tests;
+mod platform;
 mod ports;
 #[cfg(test)]
 mod tests;
@@ -85,17 +86,6 @@ impl PooledTableClient {
         } else {
             MAX_ITEM_BYTES
         }
-    }
-
-    /// Idempotently provision platform-managed tables (`_gamja.<service>.<table>`) via
-    /// `gamja-controller` (`cluster` mode) or `gamja-agent` `/v1/platform-table/ensure` (`direct`).
-    pub fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        req.validate()?;
-        // The agent is the single `TableId` allocator for platform-managed tables.
-        self.primary_client()?.ensure_platform_tables(req)
     }
 
     pub fn with_cache_capacity(mut self, lru_capacity: usize) -> Self {
@@ -217,6 +207,13 @@ impl PooledTableClient {
     /// Resolve the leader endpoint for `group_id`, refreshing `AgentPool` topology from the
     /// controller on demand when `group_id` is missing or its leader is not yet ready.
     pub fn resolve_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
+        if self.is_platform {
+            if self.controller.is_some() {
+                self.refresh_topology()?;
+                return self.pool.require_group_endpoint(group_id);
+            }
+            return self.pool.platform_endpoint(group_id);
+        }
         if let Some(ep) = self.pool.try_group_endpoint(group_id) {
             return Ok(ep);
         }
@@ -235,15 +232,25 @@ impl PooledTableClient {
     /// Resolve a [`TableClient`] for `group_id`, refreshing cluster topology on demand if needed.
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
         let ep = self.resolve_group_endpoint(group_id)?;
-        self.pool.table_client_at(ep.address)
+        if self.is_platform {
+            self.pool.platform_table_client_at(ep.address)
+        } else {
+            self.pool.table_client_at(ep.address)
+        }
     }
 
     /// Refresh ONLY `table_id`'s cached [`PartitionDirectorySnapshot`] on demand from the
     /// fetcher, controller, or peer, replacing its LRU entry in O(1).
     pub fn refresh_directory(&self, table_id: TableId) -> Result<Arc<PartitionDirectorySnapshot>> {
         table_id.validate()?;
+        let preferred = self
+            .cached_directory(table_id)
+            .and_then(|dir| dir.partitions.first().map(|p| p.group_id));
         self.invalidate_directory(table_id);
-        let fresh = if let Some(fetcher) = &self.directory_fetcher {
+        let fresh = if self.is_platform {
+            // The agent authorizes the service before resolving the internal controller view.
+            self.platform_lookup(preferred, |client| client.get_directory(table_id))?
+        } else if let Some(fetcher) = &self.directory_fetcher {
             fetcher(table_id)?
         } else if let Some(ctrl) = &self.controller {
             let _ = self.refresh_topology();
@@ -252,13 +259,18 @@ impl PooledTableClient {
             self.primary_client()?.get_directory(table_id)?
         };
         fresh.validate()?;
+        if fresh.table_id != table_id {
+            return Err(Error::corruption("directory table mismatch"));
+        }
         let arc = Arc::new(fresh);
         self.cache.put_directory((*arc).clone());
         Ok(arc)
     }
 
     pub fn directory_for(&self, table_id: TableId) -> Result<Arc<PartitionDirectorySnapshot>> {
-        if let Some(cached) = self.cached_directory(table_id) {
+        if !self.is_platform
+            && let Some(cached) = self.cached_directory(table_id)
+        {
             return Ok(cached);
         }
         self.refresh_directory(table_id)
@@ -266,10 +278,13 @@ impl PooledTableClient {
 
     fn fetch_and_cache_schema(
         &self,
+        id: Option<TableId>,
         via_ctrl: impl FnOnce(&ControllerClient) -> Result<DescribeTableReply>,
-        via_primary: impl FnOnce(&TableClient) -> Result<TableSchema>,
+        via_primary: impl Fn(&TableClient) -> Result<TableSchema>,
     ) -> Result<Arc<TableSchema>> {
-        let fetched = if let Some(ctrl) = &self.controller {
+        let fetched = if self.is_platform {
+            self.platform_schema(id, via_primary)?
+        } else if let Some(ctrl) = &self.controller {
             let desc = via_ctrl(ctrl)?;
             let _ = self.ensure_directory_topology(&desc.directory);
             let _ = self.put_cached_directory(desc.directory);
@@ -287,6 +302,7 @@ impl PooledTableClient {
             return Ok(cached);
         }
         self.fetch_and_cache_schema(
+            Some(table_id),
             |ctrl| ctrl.describe_table(&DescribeTableRequest::by_id(table_id)),
             |primary| primary.get_table_schema(table_id),
         )
@@ -297,6 +313,7 @@ impl PooledTableClient {
             return Ok(cached);
         }
         self.fetch_and_cache_schema(
+            None,
             |ctrl| ctrl.describe_table(&DescribeTableRequest::by_name(name.as_str())),
             |primary| primary.get_table_schema_by_name(name),
         )
@@ -316,7 +333,19 @@ impl PooledTableClient {
     }
 
     fn primary_client_with_addr(&self) -> Result<(SocketAddr, Arc<TableClient>)> {
-        let ep = self.pool.primary_endpoint()?;
+        let ep = if self.is_platform {
+            self.refresh_topology()?;
+            // An untargeted operation has no proof of which group to use.
+            let candidates = self.pool.platform_metadata_candidates()?;
+            let [only] = candidates.as_slice() else {
+                return Err(Error::resource_exhausted(
+                    "platform operation requires a target group",
+                ));
+            };
+            only.clone()
+        } else {
+            self.pool.primary_endpoint()?
+        };
         Ok((ep.address, self.client_at(ep.address)?))
     }
 
@@ -364,7 +393,13 @@ impl PooledTableClient {
             .partitions
             .iter()
             .find(|p| p.id == partition_id)
-            .ok_or(Error::NotFound)?;
+            .ok_or_else(|| {
+                if self.is_platform {
+                    Error::resource_exhausted("platform partition unavailable")
+                } else {
+                    Error::NotFound
+                }
+            })?;
         self.client_for_range_with_addr(range)
     }
 
@@ -373,6 +408,12 @@ impl PooledTableClient {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> Result<(SocketAddr, Arc<TableClient>)> {
+        if self.is_platform {
+            return self.resolve_partition_client_in_dir(
+                self.directory_for(table_id)?.as_ref(),
+                partition_id,
+            );
+        }
         let (dir, was_cached) = match self.cached_directory(table_id) {
             Some(cached) => (cached, true),
             None => (self.refresh_directory(table_id)?, false),

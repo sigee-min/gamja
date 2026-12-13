@@ -59,18 +59,32 @@ pub(crate) fn assign_initial_partition_group(
     store: &ControllerStore,
     now_ms: u64,
 ) -> Result<(ReplicaGroupRecord, bool)> {
-    for group in store.list_replica_groups_arc()? {
+    let groups = store.list_replica_groups_arc()?;
+    if let Some(group) = initial_committed_group(groups.iter().map(Arc::as_ref), |id| {
+        store.find_agent_by_replica_id(id)
+    })? {
+        return Ok((group.clone(), false));
+    }
+    Ok((allocate_replica_group(store, now_ms, &[])?, true))
+}
+
+/// Reuse the controller's existing initial placement policy without provisioning voters.
+pub(crate) fn initial_committed_group<'a>(
+    groups: impl Iterator<Item = &'a ReplicaGroupRecord>,
+    mut agent: impl FnMut(ReplicaId) -> Result<Option<Arc<AgentRecord>>>,
+) -> Result<Option<&'a ReplicaGroupRecord>> {
+    for group in groups {
         if group.erasure.is_some() || group.members.len() < 2 || group.sub_quorum_fail_closed {
             continue;
         }
-        if let Some(leader) = store.find_agent_by_replica_id(group.leader_replica)?
+        if let Some(leader) = agent(group.leader_replica)?
             && leader.node_state == NodeState::Active
             && leader.role == ReplicaRole::Primary
         {
-            return Ok(((*group).clone(), false));
+            return Ok(Some(group));
         }
     }
-    Ok((allocate_replica_group(store, now_ms, &[])?, true))
+    Ok(None)
 }
 
 /// Allocate a deterministic Tier 1 quorum `ReplicaGroupRecord` using `crates/placement`.

@@ -78,7 +78,14 @@ pub(super) fn init_data_services(
 ) -> Result<(DataServices, MultiplexServices)> {
     let owner = storage.primary_owner();
     let router = &storage.microstore_router;
-    let opened_tables = open_table_services(config, storage)?;
+    let replica_id = config
+        .replication
+        .as_ref()
+        .map(|r| r.replica_id)
+        .or(config.identity.replica_id)
+        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
+
+    let opened_tables = open_table_services(config, storage, replica_id)?;
     let table_router = opened_tables.table_router;
     let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(
         Arc::clone(&opened_tables.table_port),
@@ -133,13 +140,6 @@ pub(super) fn init_data_services(
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
         CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
-
-    let replica_id = config
-        .replication
-        .as_ref()
-        .map(|r| r.replica_id)
-        .or(config.identity.replica_id)
-        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
 
     let housekeeping = open_housekeeping_engines(config, storage)?;
 
@@ -291,8 +291,14 @@ fn load_auto_rag_providers()
 fn open_table_services(
     config: &AgentConfig,
     storage: &StoragePlane,
+    replica_id: ReplicaId,
 ) -> Result<OpenedTableServices> {
     let table_cfg = TableRuntimeConfig {
+        platform_authority: storage
+            .bootstrap_handle
+            .as_ref()
+            .and_then(|handle| handle.controller().cloned())
+            .map(|client| (client, replica_id)),
         cdc_retention_ms: config.cdc_retention_ms,
         group_id: config
             .replication
@@ -335,15 +341,7 @@ fn open_table_services(
     )
     .with_table_id_authority(table_ids)
     .with_schema_authority(schema_authority)
-    .open_after_startup_guards(|preflight| {
-        let directory: Arc<dyn contracts::table::PartitionDirectoryPort> = preflight.clone();
-        let tables: Arc<dyn TablePort> = preflight;
-        super::legacy_guard::verify_no_legacy_lambda_state(
-            &storage.microstore_router,
-            &directory,
-            &tables,
-        )
-    })?;
+    .open_checked_tables()?;
     let table_port: Arc<dyn TablePort> = routed.clone();
     let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
     let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();

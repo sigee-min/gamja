@@ -4,6 +4,7 @@
 mod block;
 mod object;
 mod platform_ids;
+mod platform_ownership;
 mod table;
 mod table_batch;
 mod table_data_ports;

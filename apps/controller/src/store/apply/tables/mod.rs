@@ -1,3 +1,4 @@
+mod platform;
 mod schema_pub;
 mod split;
 
@@ -257,6 +258,11 @@ pub(super) fn apply_tables_command(
         ControllerCommand::DeleteTable { table_name, audit } => {
             apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
         }
+        ControllerCommand::CreatePlatformTable {
+            record,
+            expected_revision,
+            audit,
+        } => platform::create(tx, meta, *record, expected_revision, audit.map(|a| *a)),
         ControllerCommand::ReservePlatformTableIds { records, audit } => {
             apply_reserve_platform_table_ids(tx, meta, records, audit.map(|a| *a))
         }

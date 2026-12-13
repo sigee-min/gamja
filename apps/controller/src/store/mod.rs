@@ -9,6 +9,7 @@ mod commands;
 pub(crate) mod feature_gate;
 mod hook_progress;
 pub use hook_progress::{HookRegistration, HookTarget};
+mod platform_ownership;
 mod queries;
 mod queries_ops;
 mod queries_topology;

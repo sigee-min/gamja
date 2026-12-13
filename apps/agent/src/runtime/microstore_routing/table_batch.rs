@@ -8,11 +8,11 @@
 use super::table::MicroStoreTableRouter;
 use crate::lifecycle::ReplicationCluster;
 use crate::table_runtime::TableRuntime;
-use contracts::replication::ReplicaGroupId;
+use contracts::replication::{AuthorityTerm, ReplicaGroupId};
 use contracts::table::decision::*;
 use contracts::table::*;
 use model::{Error, Result};
-use std::sync::{OnceLock, Weak};
+use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -51,6 +51,50 @@ type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
 pub(crate) struct MicroStoreTx2pcResolver<'a>(pub(crate) &'a MicroStoreTableRouter);
 impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
+        if !request.is_valid() {
+            return Ok(DecisionReply::Rejected);
+        }
+        // After a restart a bound ID can address the original primary
+        // without provisioning on Lookup. The receiving store still checks
+        // term, identity and committed placement on each row operation.
+        if let Some(bound) = request.id().and_then(|id| id.authority)
+            && bound.group != self.0.config.group_id
+            && (!self.0.config.enrolled || !matches!(request, DecisionRequest::Reserve(_)))
+            && self.0.decision_routes.decision_table.get().is_none()
+            && self.0.decision_authority()?.is_some()
+        {
+            return self
+                .0
+                .decision_routes
+                .remote(bound.group)?
+                .decision(request);
+        }
+        if self.0.config.enrolled {
+            let owner = self
+                .0
+                .decision_owner(request)
+                .map_err(|_| Error::outcome_unknown("decision placement unavailable"))?;
+            if owner.group != self.0.config.group_id {
+                let reply = self
+                    .0
+                    .decision_routes
+                    .remote(owner.group)?
+                    .decision(request)?;
+                if let DecisionReply::Record(record) | DecisionReply::Expired(record) = &reply
+                    && !record
+                        .reservation
+                        .id
+                        .authority
+                        .is_some_and(|bound| bound.group == owner.group && bound.term <= owner.term)
+                {
+                    return Err(Error::outcome_unknown("unexpected decision authority"));
+                }
+                return Ok(reply);
+            }
+            if self.0.decision_authority()? != Some(owner) {
+                return Err(Error::outcome_unknown("stale decision primary"));
+            }
+        }
         transport::table_2pc::decision::DecisionStore {
             clock: self.0.decision_clock.as_ref(),
             table: self.0,
@@ -67,6 +111,7 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
         req: &TransactWriteReq,
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
         let mut seen_keys: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
+        let mut checked = BTreeMap::new();
         let mut out = Vec::with_capacity(req.items.len());
 
         for (index, action) in req.items.iter().enumerate() {
@@ -92,12 +137,31 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
                     "Transaction request cannot include multiple operations on one item".into(),
                 ));
             }
+            // Preflight every key before the first prepare. Persist the same
+            // checked partition for redelivery from a remote decision primary.
+            let mut partition_id = self.0.config.partition_id;
+            if self.0.config.enrolled && schema.is_platform_managed() {
+                let part = match checked.entry(table_id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        self.0
+                            .confirm_owner(&schema, None, true)
+                            .map_err(Tx2pcError::Request)?,
+                    ),
+                };
+                if !part.contains(&key.encode_partition_key().map_err(Tx2pcError::Request)?) {
+                    return Err(Tx2pcError::Request(partition_out_of_split_range(
+                        table_id, part.epoch,
+                    )));
+                }
+                partition_id = part.id;
+            }
             let port: Arc<dyn TablePort> = self.0.table_port_for_runtime(eng);
             out.push(ResolvedTxAction {
-                group: None,
+                group: self.0.config.enrolled.then_some(self.0.config.group_id),
                 index,
                 table_id,
-                partition_id: self.0.config.partition_id,
+                partition_id,
                 participant_key: (shard.shard_id as u64, 0),
                 port,
             });
@@ -196,22 +260,20 @@ type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
 
 #[derive(Default)]
 pub(super) struct DecisionRoutes {
-    replication: OnceLock<Weak<ReplicationCluster>>,
+    leader_term: OnceLock<Box<dyn Fn() -> Result<AuthorityTerm> + Send + Sync>>,
+    decision_table: OnceLock<TableId>,
     peer: OnceLock<Box<DecisionPeer>>,
     standalone_owner: OnceLock<Box<dyn Fn(ReplicaGroupId) -> bool + Send + Sync>>,
 }
 
 impl DecisionRoutes {
     pub(super) fn local(&self, group: ReplicaGroupId) -> Result<Option<DecisionAuthority>> {
-        self.replication
+        self.leader_term
             .get()
-            .map(|weak| {
-                let cluster = weak
-                    .upgrade()
-                    .ok_or_else(|| Error::outcome_unknown("replication stopped"))?;
+            .map(|term| {
                 Ok(DecisionAuthority {
                     group,
-                    term: cluster.primary_term()?,
+                    term: term()?,
                 })
             })
             .transpose()
@@ -225,10 +287,66 @@ impl DecisionRoutes {
 }
 
 impl MicroStoreTableRouter {
+    // Only the immutable ID can be reused. Resolve the bucket against a
+    // fresh, validated cover for every phase, including unbound replay.
+    fn decision_owner(&self, request: &DecisionRequest) -> Result<DecisionAuthority> {
+        let spec = platform_specs::tx_decisions_spec();
+        let cache = &self.decision_routes.decision_table;
+        let table = if let Some(id) = cache.get() {
+            *id
+        } else {
+            let id = match self.get_table_schema_by_name(&TableName::parse(&spec.name)?) {
+                Ok(schema) => schema.id,
+                Err(Error::NotFound) if matches!(request, DecisionRequest::Reserve(_)) => {
+                    self.table_ids.provision_platform_table(&spec, self)?
+                }
+                Err(err) => return Err(err),
+            };
+            *cache.get_or_init(|| id)
+        };
+        let schema = spec.to_table_schema(table, 1)?;
+        let view = self.config.platform_directory(&schema)?;
+        let bucket = match request {
+            DecisionRequest::Unresolved { cursor, .. } => cursor.bucket,
+            _ => request.id().ok_or(Error::NotFound)?.bucket(),
+        };
+        let key = KeyScalar::Binary(vec![bucket]).encode_order_key()?;
+        let part = view.directory.locate(&key)?;
+        let group = view
+            .groups
+            .iter()
+            .find(|g| g.group_id == part.group_id)
+            .ok_or(Error::NotFound)?;
+        if request
+            .id()
+            .and_then(|id| id.authority)
+            .is_some_and(|bound| bound.group != group.group_id || bound.term > group.term)
+        {
+            return Err(Error::outcome_unknown("wrong decision group or stale term"));
+        }
+        Ok(DecisionAuthority {
+            group: group.group_id,
+            term: group.term,
+        })
+    }
+
     pub(crate) fn attach_decision_cluster(&self, cluster: &Arc<ReplicationCluster>) -> Result<()> {
+        let cluster = Arc::downgrade(cluster);
+        self.attach_leader_term(move || {
+            cluster
+                .upgrade()
+                .ok_or_else(|| Error::outcome_unknown("replication stopped"))?
+                .primary_term()
+        })
+    }
+
+    pub(super) fn attach_leader_term(
+        &self,
+        term: impl Fn() -> Result<AuthorityTerm> + Send + Sync + 'static,
+    ) -> Result<()> {
         self.decision_routes
-            .replication
-            .set(Arc::downgrade(cluster))
+            .leader_term
+            .set(Box::new(term))
             .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
     }
 
@@ -245,7 +363,7 @@ impl MicroStoreTableRouter {
     fn owns_participant_group(&self, group: ReplicaGroupId) -> bool {
         // An enrolled standalone agent has no configured replica group. Its
         // runtime default is not evidence of ownership of a controller route.
-        if self.config.enrolled && self.decision_routes.replication.get().is_none() {
+        if self.config.enrolled && self.decision_routes.leader_term.get().is_none() {
             return self
                 .decision_routes
                 .standalone_owner
@@ -281,20 +399,10 @@ impl DecisionPort for ParticipantAuthority {
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         let target = request.id().and_then(|id| id.authority);
         let local = self.template.decision_authority()?;
-        match (target, local) {
-            (Some(bound), Some(here)) if bound.group != here.group => {
-                return self
-                    .template
-                    .decision_routes
-                    .remote(bound.group)?
-                    .decision(request);
-            }
-            (Some(_), Some(_)) | (None, None) => (),
-            _ => {
-                return Err(Error::outcome_unknown(
-                    "missing or unexpected 2PC authority",
-                ));
-            }
+        if target.is_some() != local.is_some() {
+            return Err(Error::outcome_unknown(
+                "missing or unexpected 2PC authority",
+            ));
         }
         let mut router = self.template.clone();
         router.engines = self

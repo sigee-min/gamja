@@ -72,13 +72,13 @@ impl MicroStoreTableRouter {
     }
 
     /// Check startup guards through the same shard engines before owner activation.
-    pub(crate) fn open_after_startup_guards(
-        self,
-        check: impl FnOnce(Arc<Self>) -> Result<()>,
+    pub(in crate::runtime) fn open_after_startup_guards(
+        mut self,
+        check: impl FnOnce(&Self, &Arc<MicroStoreRouter>) -> Result<()>,
     ) -> Result<Arc<Self>> {
-        let mut preflight = self.clone();
-        preflight.checking_startup_guards = true;
-        check(Arc::new(preflight))?;
+        self.checking_startup_guards = true;
+        check(&self, &self.router)?;
+        self.checking_startup_guards = false;
         self.all_shard_engines()?;
         Ok(Arc::new(self))
     }
@@ -374,30 +374,54 @@ macro_rules! delegate_table_tid {
 
 impl TablePort for MicroStoreTableRouter {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.fence_table(req.table_id, None)?;
         self.table_port_for_table(req.table_id)?.put_item(req)
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.fence_table(req.table_id, None)?;
         self.table_port_for_table(req.table_id)?.get_item(req)
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.fence_table(req.table_id, None)?;
         self.table_port_for_table(req.table_id)?.update_item(req)
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.fence_table(req.table_id, None)?;
         self.table_port_for_table(req.table_id)?.delete_item(req)
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.fence_table(req.table_id, None)?;
         self.table_port_for_table(req.table_id)?.query(req)
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        for entry in &req.tables {
+            self.fence_table(entry.table_id, None)?;
+        }
         self.batch_get_sharded(req)
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        for entry in &req.tables {
+            if let Some(part) = self.platform_range(entry.table_id)? {
+                let schema = self.get_table_schema(entry.table_id)?;
+                for op in &entry.ops {
+                    let pk = match op {
+                        BatchWriteOp::Put(item) => {
+                            TableKey::from_item(item, &schema.key_schema)?.encode_partition_key()?
+                        }
+                        BatchWriteOp::Delete(key) => key.encode_partition_key()?,
+                    };
+                    if !part.contains(&pk) {
+                        return Err(partition_out_of_split_range(entry.table_id, part.epoch));
+                    }
+                }
+            }
+        }
         self.batch_write_sharded(req)
     }
 
@@ -419,19 +443,23 @@ impl TablePort for MicroStoreTableRouter {
         req: &PutItemReq,
         deadline: model::KvCommitDeadline,
     ) -> Result<()> {
+        self.fence_table(req.table_id, None)?;
         self.table_port_for_table(req.table_id)?
             .put_decision_before(req, deadline)
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.fence_table(req.action.table_id(), Some(req.partition_id))?;
         self.prepare_transact_sharded(req)
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.fence_table(req.table_id, Some(req.partition_id))?;
         self.commit_transact_sharded(req)
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.fence_table(req.table_id, Some(req.partition_id))?;
         self.abort_transact_sharded(req)
     }
 

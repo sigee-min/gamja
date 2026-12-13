@@ -89,30 +89,64 @@ fn ensured(record: &PlatformTableIdRecord, created: bool) -> EnsuredPlatformTabl
     }
 }
 
+/// Keep the identity catalog usable before replication starts. Only a fresh
+/// create can atomically place a table. Adoption never authorizes placement.
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum PlatformRequest {
+    Reserve(EnsurePlatformTableRequest),
+    Create { create: EnsurePlatformTableSpec },
+}
+
 fn ensure_one(
     consensus: &ConsensusEngine,
     peer: &PeerPrincipal,
-    spec: &EnsurePlatformTableSpec,
+    request: &PlatformRequest,
 ) -> HttpResult<EnsuredPlatformTable> {
+    let spec = match request {
+        PlatformRequest::Reserve(req) => &req.spec,
+        PlatformRequest::Create { create } => create,
+    };
+    spec.validate().map_err(error_response)?;
     let store = consensus.store();
     for _ in 0..MAX_ALLOCATION_ATTEMPTS {
         if let Some(existing) = store.get_platform_table_id(&spec.name) {
             let wanted = PlatformTableIdRecord::from_spec(spec, existing.table_id())
                 .map_err(error_response)?;
             TableIdCatalog::reserve(Some(&existing), None, &wanted).map_err(error_response)?;
+            if matches!(request, PlatformRequest::Create { .. }) {
+                store
+                    .platform_directory(existing.table_id())
+                    .map_err(error_response)?;
+            }
             return Ok(ensured(&existing, false));
         }
         let table_id = store.allocate_table_id().map_err(error_response)?;
         let record = PlatformTableIdRecord::from_spec(spec, table_id).map_err(error_response)?;
-        match propose_reservation(
-            consensus,
-            peer,
-            "platform_table_ensure",
-            vec![record.clone()],
-        )? {
+        let result = match request {
+            PlatformRequest::Reserve(_) => propose_reservation(
+                consensus,
+                peer,
+                "platform_table_ensure",
+                vec![record.clone()],
+            )?,
+            PlatformRequest::Create { .. } => {
+                let revision = store.raft_meta().revision;
+                let audit = audit(peer, "platform_table_ensure", std::slice::from_ref(&record));
+                let committed = consensus
+                    .propose(ControllerCommand::CreatePlatformTable {
+                        record: Box::new(record.clone()),
+                        expected_revision: revision,
+                        audit: Some(Box::new(audit)),
+                    })
+                    .map_err(propose_error_response)?;
+                committed.into_result().map(|_| ())
+            }
+        };
+        match result {
             Ok(()) => return Ok(ensured(&record, true)),
             // A concurrent commit took this id (or bound this name): re-read and retry.
-            Err(err) if is_table_id_conflict(&err) => {}
+            Err(err) if is_table_id_conflict(&err) || matches!(err, Error::Conflict(_)) => {}
             Err(err) => return Err(error_response(err)),
         }
     }
@@ -124,15 +158,12 @@ fn ensure_one(
 pub(super) fn handle_ensure_platform_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
-    req: EnsurePlatformTableRequest,
+    req: PlatformRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_leader() {
         return propose_error_response(err);
     }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    match ensure_one(consensus, &peer, &req.spec) {
+    match ensure_one(consensus, &peer, &req) {
         Ok(reply) => ok_json(&reply),
         Err(resp) => resp,
     }
