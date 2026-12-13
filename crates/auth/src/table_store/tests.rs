@@ -449,3 +449,176 @@ fn load_batch_retries_unprocessed_keys_and_fails_closed_when_exhausted() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn session_and_flow_sort_keys_are_injective_and_conditional() -> Result<()> {
+    let table = AuthTable::new(crate::test_support::mem_tables(), AuthTableKind::Sessions);
+    for partition in ["session", "flow"] {
+        let mut expected = BTreeMap::new();
+        for (id, physical) in [
+            ("normal", "normal"),
+            ("_A", "_A"),
+            ("__x", "_^_x"),
+            ("_^_x", "_^^_x"),
+            ("_^^_x", "_^^^_x"),
+        ] {
+            let key = format!("auth/v1/{partition}/{id}");
+            assert_eq!(
+                table.kind.split_key(&key),
+                (partition.into(), physical.into())
+            );
+            let missing =
+                AuthRecordMutation::put(&key, RecordCondition::Missing, id.as_bytes().to_vec());
+            assert_eq!(table.load(&key)?, None);
+            table.apply(std::slice::from_ref(&missing))?;
+            assert!(matches!(table.apply(&[missing]), Err(Error::Conflict(_))));
+            assert_eq!(table.load(&key)?.as_deref(), Some(id.as_bytes()));
+            let revision = RecordCondition::Revision(ChunkId::from_bytes(id.as_bytes()));
+            table.apply(&[AuthRecordMutation::put(
+                &key,
+                revision.clone(),
+                key.as_bytes().to_vec(),
+            )])?;
+            assert!(matches!(
+                table.apply(&[AuthRecordMutation::delete(&key, revision)]),
+                Err(Error::Conflict(_))
+            ));
+            expected.insert(key.clone(), key.into_bytes());
+        }
+        let keys: Vec<_> = expected.keys().cloned().collect();
+        assert_eq!(table.load_batch(&keys)?, expected);
+    }
+    for partition in ["credential", "static", "other"] {
+        assert_eq!(
+            table.kind.split_key(&format!("auth/v1/{partition}/__x")).1,
+            "__x"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_session_and_flow_pages_resume_from_logical_keys() -> Result<()> {
+    let table = AuthTable::new(crate::test_support::mem_tables(), AuthTableKind::Sessions);
+    let mut keys = Vec::new();
+    for partition in ["flow", "session"] {
+        for id in ["A", "_Z", "_^_a", "__a", "__b", "_a", "z"] {
+            let key = format!("auth/v1/{partition}/{id}");
+            table.save(&key, key.as_bytes())?;
+            keys.push(key);
+        }
+    }
+    for prefix in [
+        "auth/v1/",
+        "auth/v1/flow/",
+        "auth/v1/flow/_",
+        "auth/v1/flow/__",
+        "auth/v1/session/",
+        "auth/v1/session/__a",
+        "auth/v1/session/_^",
+    ] {
+        let mut cursor = None;
+        for expected in keys.iter().filter(|key| key.starts_with(prefix)) {
+            let page = table.list(prefix, cursor.as_deref(), 1)?;
+            assert_eq!(page.keys, std::slice::from_ref(expected));
+            if let Some(next) = &page.next_cursor {
+                assert_eq!(next, expected);
+            }
+            cursor = page.next_cursor;
+        }
+        if let Some(after) = cursor {
+            assert!(table.list(prefix, Some(&after), 1)?.keys.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn counted_sessions_and_flows_revoke_consume_and_expire() -> Result<()> {
+    use crate::{
+        Authority,
+        records::{COUNTER_STRIPES, Kind, stripe_pk},
+        session::{Flow, Principal, Session},
+        test_support::{loopback_cfg, mem_tables},
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let mut cfg = loopback_cfg();
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+    cfg.limits.max_sessions = 8;
+    cfg.limits.max_flows = 8;
+    let auth = Authority::new(mem_tables(), cfg).await?;
+    let browser = "B".repeat(43);
+    let now = crate::now()?;
+    for expires in [now + 3600, now - 1] {
+        for prefix in ["__", "_^", "AA"] {
+            let id = format!("{prefix}{}", "A".repeat(41));
+            let session = format!("auth/v1/session/{id}");
+            let flow = format!("auth/v1/flow/{id}");
+            auth.create_counted(
+                Kind::Session,
+                session.clone(),
+                &Session {
+                    principal: Principal::LocalAdmin,
+                    expires,
+                    csrf: "csrf".into(),
+                },
+                8,
+            )
+            .await?;
+            auth.create_counted(
+                Kind::Flow,
+                flow.clone(),
+                &Flow {
+                    binding: URL_SAFE_NO_PAD
+                        .encode(auth.signature("oidc-browser", browser.as_bytes())),
+                    verifier: "v".into(),
+                    nonce: "n".into(),
+                    expires,
+                },
+                8,
+            )
+            .await?;
+            if expires > now {
+                let payload = format!("v1.{id}.{expires}");
+                let tag =
+                    URL_SAFE_NO_PAD.encode(auth.signature("console-session", payload.as_bytes()));
+                let cookie = format!("{payload}.{tag}");
+                auth.logout(&cookie, "csrf").await?;
+                assert_eq!(auth.records.load(&session)?, None);
+                assert!(matches!(
+                    auth.session(&cookie).await,
+                    Err(Error::Unauthorized)
+                ));
+                assert!(auth.records.load(&flow)?.is_some());
+                // With no OIDC provider the callback stops just after one-time consumption.
+                assert!(matches!(
+                    auth.oidc_callback(&id, "code", &browser).await,
+                    Err(Error::Unauthorized)
+                ));
+                assert_eq!(auth.records.load(&flow)?, None);
+                assert!(matches!(
+                    auth.oidc_callback(&id, "code", &browser).await,
+                    Err(Error::Unauthorized)
+                ));
+            }
+        }
+        for kind in [Kind::Session, Kind::Flow] {
+            if expires < now {
+                assert_eq!(auth.prune_expired_for_kind(kind).await?, 3);
+            }
+            assert!(
+                auth.records
+                    .list(&format!("auth/v1/{}/", kind.stripe_tag()), None, 1)?
+                    .keys
+                    .is_empty()
+            );
+            let pks: Vec<_> = (0..COUNTER_STRIPES).map(|i| stripe_pk(kind, i)).collect();
+            let stripes = auth.records.load_counter_stripes(&pks)?;
+            assert_eq!(stripes.len(), COUNTER_STRIPES);
+            assert!(stripes.values().all(|s| s.count == 0));
+        }
+    }
+    Ok(())
+}

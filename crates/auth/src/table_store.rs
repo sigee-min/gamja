@@ -85,6 +85,19 @@ pub(crate) enum AuthTableKind {
     Sessions,
 }
 
+/// Keep the first underscore so a single-underscore prefix still matches both
+/// ordinary and escaped IDs. Insert '^' (outside base64url, immediately before
+/// '_' in ASCII) to preserve valid ID order. Escape the marker itself too, so
+/// even arbitrary caller input cannot name another ID's row. Reads recover the
+/// logical key directly from full_key, including for continuation cursors.
+fn session_sort_key(partition: &str, tail: &str) -> String {
+    if matches!(partition, "session" | "flow") && (tail.starts_with("__") || tail.starts_with("_^"))
+    {
+        return format!("_^{}", &tail[1..]);
+    }
+    tail.to_owned()
+}
+
 impl AuthTableKind {
     pub(crate) fn spec(self) -> EnsurePlatformTableSpec {
         match self {
@@ -123,7 +136,7 @@ impl AuthTableKind {
             Self::Sessions => {
                 if let Some(rest) = key.strip_prefix("auth/v1/") {
                     if let Some((seg, tail)) = rest.split_once('/') {
-                        return (seg.to_owned(), tail.to_owned());
+                        return (seg.to_owned(), session_sort_key(seg, tail));
                     }
                     return ("meta".to_owned(), format!("v1/{rest}"));
                 }
@@ -163,7 +176,7 @@ impl AuthTableKind {
                 if let Some(rest) = prefix.strip_prefix("auth/v1/")
                     && let Some((seg, tail_prefix)) = rest.split_once('/')
                 {
-                    return (Some(seg.to_owned()), tail_prefix.to_owned());
+                    return (Some(seg.to_owned()), session_sort_key(seg, tail_prefix));
                 }
                 (None, prefix.to_owned())
             }
