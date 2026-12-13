@@ -10,72 +10,65 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, ReplicaGroupRecord},
-    ops::{UpgradePlanReport, UpgradeVerifyReport},
-    replication::{ReplicaRole, quorum_size},
+    controller::BRANCH_FRAME_V2,
+    ops::{ClusterFeatureGate, UpgradePlanReport, UpgradeVerifyReport},
+    replication::ReplicaRole,
 };
-use model::Result;
+use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
-use std::{collections::BTreeSet, sync::Arc};
+use semver::Version;
+use std::collections::HashSet;
+
+fn parse_target(target: &str) -> Result<Version> {
+    feature_gate::parse_version(target)
+        .ok_or_else(|| Error::InvalidArgument("target_version must be valid SemVer".into()))
+}
+
+fn parse_floor(raw: &str) -> Result<Version> {
+    feature_gate::parse_version(raw)
+        .ok_or_else(|| Error::Conflict("invalid persisted feature gate floor".into()))
+}
 
 pub(crate) fn build_upgrade_plan(
     consensus: &ConsensusEngine,
     target_version: &str,
 ) -> Result<UpgradePlanReport> {
+    let target = parse_target(target_version)?;
     let store = consensus.store();
     let (durable, gate) = store.upgrade_snapshot();
-    let agents = consensus.ephemeral().merge_agents(&durable);
     let groups = store.list_replica_groups_arc()?;
 
-    let mut versions: Vec<&str> = durable
-        .iter()
-        .filter_map(|a| a.last_status.as_ref().map(|s| s.version.as_str()))
-        .filter(|v| !v.is_empty())
-        .collect();
-    versions.sort_by(|a, b| compare_semver(a, b));
-    let current_min_version = versions
-        .first()
-        .copied()
-        .unwrap_or(&gate.min_node_version)
-        .to_owned();
-
-    let mut followers: Vec<&AgentRecord> = agents
-        .iter()
-        .map(Arc::as_ref)
-        .filter(|a| a.role != ReplicaRole::Primary)
-        .collect();
-    followers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-    let mut primaries: Vec<&AgentRecord> = agents
-        .iter()
-        .map(Arc::as_ref)
-        .filter(|a| a.role == ReplicaRole::Primary)
-        .collect();
-    primaries.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-    let node_order: Vec<String> = followers
-        .into_iter()
-        .chain(primaries)
-        .map(|a| a.node_id.clone())
-        .collect();
-
+    // The durable index is ordered by (node_id, replica_id). Leases do not
+    // override role or node state and may still report an older version.
+    let mut minimum: Option<(&str, Version)> = None;
+    let mut node_order = Vec::with_capacity(durable.len());
+    let mut primaries = Vec::new();
+    let mut healthy = HashSet::with_capacity(durable.len());
     let mut warnings = Vec::new();
     let mut blockers = Vec::new();
-    if !consensus.has_active_quorum() {
-        blockers.push("controller quorum is not healthy".into());
-    }
-    if compare_semver(target_version, &current_min_version).is_lt() {
-        blockers.push(format!(
-            "target_version {target_version} is older than current_min_version {current_min_version}"
-        ));
-    }
-    for grp in &groups {
-        if grp.sub_quorum_fail_closed {
+    for agent in durable.iter() {
+        let raw = feature_gate::agent_version(agent);
+        if let Some(version) = feature_gate::parse_version(raw) {
+            if minimum
+                .as_ref()
+                .is_none_or(|(_, min)| version.cmp_precedence(min).is_lt())
+            {
+                minimum = Some((raw, version));
+            }
+        } else if !raw.is_empty() {
             blockers.push(format!(
-                "replica group {} is sub-quorum fail-closed",
-                grp.group_id
+                "agent {} reported invalid version {raw:?}",
+                agent.node_id
             ));
         }
-    }
-    for agent in &agents {
+        if agent.role == ReplicaRole::Primary {
+            primaries.push(agent.node_id.clone());
+        } else {
+            node_order.push(agent.node_id.clone());
+        }
+        if feature_gate::healthy(agent) {
+            healthy.insert(agent.replica_id);
+        }
         if matches!(agent.node_state, NodeState::Fenced | NodeState::Degraded) {
             warnings.push(format!(
                 "agent {} is currently {}",
@@ -84,7 +77,36 @@ pub(crate) fn build_upgrade_plan(
             ));
         }
     }
-    if has_group_without_spare_quorum(&agents, &groups) {
+    node_order.append(&mut primaries);
+    let (current_min_version, min) = match minimum {
+        Some(pair) => pair,
+        None => (
+            gate.min_node_version.as_str(),
+            parse_floor(&gate.min_node_version)?,
+        ),
+    };
+    if !consensus.has_active_quorum() {
+        blockers.push("controller quorum is not healthy".into());
+    }
+    if target.cmp_precedence(&min).is_lt() {
+        blockers.push(format!(
+            "target_version {target_version} is older than current_min_version {current_min_version}"
+        ));
+    }
+    let mut no_spare = false;
+    for grp in &groups {
+        if grp.sub_quorum_fail_closed {
+            blockers.push(format!(
+                "replica group {} is sub-quorum fail-closed",
+                grp.group_id
+            ));
+        }
+        if !no_spare && grp.members.len() > 1 {
+            let (count, quorum) = feature_gate::group_health(grp, &healthy);
+            no_spare = count <= quorum;
+        }
+    }
+    if no_spare {
         warnings.push(
             "one or more groups have no spare replica above quorum during rolling drain".into(),
         );
@@ -93,7 +115,7 @@ pub(crate) fn build_upgrade_plan(
     Ok(UpgradePlanReport {
         target_version: target_version.to_owned(),
         can_proceed: blockers.is_empty(),
-        current_min_version,
+        current_min_version: current_min_version.to_owned(),
         feature_gate: (*gate).clone(),
         node_order,
         warnings,
@@ -107,61 +129,65 @@ pub(crate) fn verify_and_activate_upgrade(
     target_version: &str,
 ) -> std::result::Result<UpgradeVerifyReport, ProposeError> {
     let _ = consensus.require_leader()?;
+    let target = parse_target(target_version)?;
     let store = consensus.store();
     let (durable, gate) = store.upgrade_snapshot();
-    let agents = consensus.ephemeral().merge_agents(&durable);
     let groups = store.list_replica_groups_arc()?;
 
     let mut gate = (*gate).clone();
+    let floor = parse_floor(&gate.min_node_version)?;
     let mut issues = Vec::new();
-    if let Some(issue) = feature_gate::branch_frame_blocker(&durable) {
-        issues.push(issue);
-    }
+    let mut version_issues = Vec::new();
+    let mut blocker = durable
+        .is_empty()
+        .then(|| format!("{BRANCH_FRAME_V2} requires agent version evidence"));
     if !consensus.has_active_quorum() {
         issues.push("controller quorum is not healthy".into());
     }
 
-    let mut nodes_at_target = 0usize;
-    let mut nodes_remaining = 0usize;
-    for agent in &agents {
-        if !matches!(agent.node_state, NodeState::Active | NodeState::Cordoned) {
+    let mut nodes_at_target = 0;
+    let mut healthy = HashSet::with_capacity(durable.len());
+    for agent in durable.iter() {
+        if feature_gate::healthy(agent) {
+            healthy.insert(agent.replica_id);
+        } else {
             issues.push(format!(
                 "agent {} is in state {} (expected active)",
                 agent.node_id,
                 agent.node_state.as_str()
             ));
         }
-    }
-    // A lease can still report the previous version after the durable heartbeat commits.
-    for agent in durable.iter() {
-        let ver = agent
-            .last_status
-            .as_ref()
-            .map(|s| s.version.as_str())
-            .unwrap_or("");
-        if ver.is_empty() || compare_semver(ver, target_version).is_lt() {
-            nodes_remaining += 1;
-            issues.push(format!(
-                "agent {} version {:?} < target_version {}",
-                agent.node_id, ver, target_version
+        let raw = feature_gate::agent_version(agent);
+        let parsed = feature_gate::parse_version(raw);
+        let version = parsed.as_ref();
+        if blocker.is_none() && !feature_gate::meets(version, &MIN_BRANCH_READER) {
+            blocker = Some(format!(
+                "{BRANCH_FRAME_V2} requires agent {} to report version {MIN_BRANCH_READER} or later",
+                agent.node_id
             ));
-        } else {
+        }
+        if feature_gate::meets(version, &target) {
             nodes_at_target += 1;
+            if !feature_gate::meets(version, &floor) {
+                version_issues.push(format!(
+                    "agent {} version {raw:?} below gate floor {floor}",
+                    agent.node_id
+                ));
+            }
+        } else {
+            version_issues.push(format!(
+                "agent {} version {raw:?} does not meet target_version {target_version}",
+                agent.node_id
+            ));
         }
     }
-
-    let healthy_ids: BTreeSet<_> = agents
-        .iter()
-        .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
-        .map(|a| a.replica_id)
-        .collect();
+    let nodes_remaining = durable.len() - nodes_at_target;
+    if let Some(issue) = blocker {
+        issues.insert(0, issue);
+    }
+    issues.append(&mut version_issues);
     for grp in &groups {
-        let quorum = quorum_size(grp.members.len());
-        let healthy = grp
-            .members
-            .iter()
-            .filter(|id| healthy_ids.contains(id))
-            .count();
+        let (healthy, quorum) = feature_gate::group_health(grp, &healthy);
         if grp.sub_quorum_fail_closed || healthy < quorum {
             issues.push(format!(
                 "replica group {} violates quorum ({healthy}/{quorum})",
@@ -172,43 +198,14 @@ pub(crate) fn verify_and_activate_upgrade(
 
     let verified = issues.is_empty();
     if verified {
-        let reader_floor = MIN_BRANCH_READER.to_string();
-        if compare_semver(&gate.min_node_version, &reader_floor).is_lt() {
-            gate.min_node_version = reader_floor;
-        }
-        if compare_semver(&gate.min_node_version, target_version).is_lt() {
-            gate.min_node_version = target_version.to_owned();
-        }
-        // Persisted gates can predate controller support for new formats.
-        let branch_frame = contracts::controller::BRANCH_FRAME_V2;
-        if !gate
-            .supported_features
-            .iter()
-            .any(|name| name == branch_frame)
+        if target.cmp_precedence(&floor).is_gt()
+            && feature_gate::meets(Some(&target), &MIN_BRANCH_READER)
         {
-            gate.supported_features.push(branch_frame.into());
+            gate.min_node_version = target_version.to_owned();
+        } else if floor.cmp_precedence(&MIN_BRANCH_READER).is_lt() {
+            gate.min_node_version = MIN_BRANCH_READER.to_string();
         }
-        gate.active_features = gate.supported_features.clone();
-        let now_ms = now_ms();
-        let audit = AuditInput {
-            timestamp_ms: now_ms,
-            actor: peer.node_id.clone(),
-            actor_role: peer.role,
-            action: "upgrade_feature_gate_activate".into(),
-            target: target_version.to_owned(),
-            confirmation_digest: None,
-            outcome: "ok".into(),
-            detail: format!(
-                "min_node_version={} active_features={}",
-                gate.min_node_version,
-                gate.active_features.join(",")
-            ),
-        };
-        let committed = consensus.propose(ControllerCommand::UpdateFeatureGate {
-            gate: Box::new(gate.clone()),
-            audit: Box::new(audit),
-        })?;
-        let _ = committed.into_result()?;
+        activate_gate(consensus, peer, target_version, &mut gate)?;
     }
 
     Ok(UpgradeVerifyReport {
@@ -221,37 +218,40 @@ pub(crate) fn verify_and_activate_upgrade(
     })
 }
 
-fn has_group_without_spare_quorum(
-    agents: &[Arc<AgentRecord>],
-    groups: &[Arc<ReplicaGroupRecord>],
-) -> bool {
-    let healthy: BTreeSet<_> = agents
+fn activate_gate(
+    consensus: &ConsensusEngine,
+    peer: &PeerPrincipal,
+    target_version: &str,
+    gate: &mut ClusterFeatureGate,
+) -> std::result::Result<(), ProposeError> {
+    // Persisted gates can predate controller support for new formats.
+    if !gate
+        .supported_features
         .iter()
-        .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
-        .map(|a| a.replica_id)
-        .collect();
-    groups.iter().any(|g| {
-        if g.members.len() <= 1 {
-            return false;
-        }
-        let count = g.members.iter().filter(|id| healthy.contains(id)).count();
-        count <= quorum_size(g.members.len())
-    })
-}
-
-fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-    match (parse_semver(a), parse_semver(b)) {
-        (Some(pa), Some(pb)) => pa.cmp(&pb),
-        _ => a.cmp(b),
+        .any(|name| name == BRANCH_FRAME_V2)
+    {
+        gate.supported_features.push(BRANCH_FRAME_V2.into());
     }
-}
-
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    gate.active_features = gate.supported_features.clone();
+    let now_ms = now_ms();
+    let audit = AuditInput {
+        timestamp_ms: now_ms,
+        actor: peer.node_id.clone(),
+        actor_role: peer.role,
+        action: "upgrade_feature_gate_activate".into(),
+        target: target_version.to_owned(),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: format!(
+            "min_node_version={} active_features={}",
+            gate.min_node_version,
+            gate.active_features.join(",")
+        ),
+    };
+    let committed = consensus.propose(ControllerCommand::UpdateFeatureGate {
+        gate: Box::new(gate.clone()),
+        audit: Box::new(audit),
+    })?;
+    let _ = committed.into_result()?;
+    Ok(())
 }
