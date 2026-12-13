@@ -42,9 +42,10 @@ pub struct Executor<F, D, const SLOTS: usize> {
 impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn new(journal: ApprovalJournal) -> Result<Self> {
         let schedule = Schedule::new(0)?;
+        let slots = std::mem::size_of_val(&*schedule.entries);
         let memory = journal
             .store()
-            .reserve_memory(std::mem::size_of::<Self>())?;
+            .reserve_memory(std::mem::size_of::<Self>() + slots)?;
         Ok(Self {
             journal,
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
