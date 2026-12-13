@@ -199,8 +199,11 @@ impl HistogramFamily<'_> {
                 cumulative = cumulative.saturating_add(buckets[idx]);
                 idx += 1;
             }
-            let bound_secs = (1u64 << shift) as f64 / 1_000_000_000.0;
-            self.bucket(format_args!("{bound_secs:.6}"), cumulative);
+            let bound = std::time::Duration::from_nanos(1u64 << shift);
+            self.bucket(
+                format_args!("{}.{:09}", bound.as_secs(), bound.subsec_nanos()),
+                cumulative,
+            );
         }
         while idx < buckets.len() {
             cumulative = cumulative.saturating_add(buckets[idx]);
@@ -242,7 +245,7 @@ mod tests {
             .finish(3);
 
         let mut buckets = [0u64; 36];
-        buckets[10] = 2; // <= 1024ns (0.000001s)
+        buckets[10] = 2; // <= 1024ns (0.000001024s)
         buckets[35] = 1; // > 2^34ns (+Inf only)
         enc.histogram("demo_lat_seconds", "Latency.")
             .pow2_nanos(&buckets, &[10, 20]);
@@ -260,8 +263,8 @@ mod tests {
                 "demo_ops_total{op=\"a\\\"b\\\\c\\nd\",code=\"200\"} 3\n",
                 "# HELP demo_lat_seconds Latency.\n",
                 "# TYPE demo_lat_seconds histogram\n",
-                "demo_lat_seconds_bucket{le=\"0.000001\"} 2\n",
-                "demo_lat_seconds_bucket{le=\"0.001049\"} 2\n",
+                "demo_lat_seconds_bucket{le=\"0.000001024\"} 2\n",
+                "demo_lat_seconds_bucket{le=\"0.001048576\"} 2\n",
                 "demo_lat_seconds_bucket{le=\"+Inf\"} 3\n",
                 "demo_lat_seconds_count 3\n",
             )
