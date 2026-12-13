@@ -73,6 +73,13 @@ impl DatasetId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId(pub u128);
 
+/// Stable retry identity and exclusive wall-clock bound for a conditional KV write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvCommitDeadline {
+    pub operation: OperationId,
+    pub before_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChunkId(pub [u8; 32]);
 

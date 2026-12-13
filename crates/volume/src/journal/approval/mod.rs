@@ -166,7 +166,7 @@ struct Entry<F, D> {
 /// The caller supplies footprint storage charged to the existing request budget.
 struct Schedule<F, D, const SLOTS: usize> {
     identity: u64,
-    entries: [Option<Entry<F, D>>; SLOTS],
+    entries: Box<[Option<Entry<F, D>>]>,
     active: u64,
     closed: bool,
     ready: u64,
@@ -184,7 +184,9 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         }
         Ok(Self {
             identity: super::next_owner()?,
-            entries: std::array::from_fn(|_| None),
+            // Build directly on the heap so opening a shard never moves a full
+            // slot array through each recovery frame on the caller’s stack.
+            entries: std::iter::repeat_with(|| None).take(SLOTS).collect(),
             active: 0,
             closed: false,
             ready: 0,

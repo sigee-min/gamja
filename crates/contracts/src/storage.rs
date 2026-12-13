@@ -2,6 +2,7 @@
 //! shared across all 7 pure-KV engines (`Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, `Catalog`).
 #![forbid(unsafe_code)]
 
+pub use model::KvCommitDeadline;
 use model::{
     Error, Result,
     binary::{BinaryReader, Magic, checked_u32_len},
@@ -149,6 +150,19 @@ pub trait KvDurabilityPort: Send + Sync {
         Ok(KvCommitStatus::Unbridged)
     }
 
+    /// A guarded request must never fall through an adapter that cannot enforce its bound.
+    /// Only the explicit no-op port may delegate to the local serialized writer.
+    fn commit_conditional_before(
+        &self,
+        _scope_id: u64,
+        _encoded_ops: &[u8],
+        _deadline: KvCommitDeadline,
+    ) -> Result<KvCommitStatus> {
+        Err(Error::Conflict(
+            "KV bridge cannot enforce commit deadlines".into(),
+        ))
+    }
+
     /// Invoked after a KV batch commits at storage `generation`.
     fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
         let _ = (scope_id, generation);
@@ -178,7 +192,16 @@ pub trait KvDurabilityPort: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopKvDurabilityPort;
 
-impl KvDurabilityPort for NoopKvDurabilityPort {}
+impl KvDurabilityPort for NoopKvDurabilityPort {
+    fn commit_conditional_before(
+        &self,
+        _scope_id: u64,
+        _encoded_ops: &[u8],
+        _deadline: KvCommitDeadline,
+    ) -> Result<KvCommitStatus> {
+        Ok(KvCommitStatus::Unbridged)
+    }
+}
 
 /// Borrowed `TKV1` mutation or precondition operation decoded from or encoded into a `TKV1` frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

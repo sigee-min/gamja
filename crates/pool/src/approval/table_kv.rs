@@ -1,11 +1,13 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
+mod deadline;
 use super::TableKvProjectObserver;
 use bytes::Bytes;
 use contracts::{
     storage::{Tkv1Decoder, is_authoritative_kv_key},
     table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits},
 };
+pub(super) use deadline::{commit_before, decide_batch, has_deadline};
 use model::{Error, Result};
 use std::{
     sync::{
@@ -14,6 +16,7 @@ use std::{
     },
     time::Duration,
 };
+use volume::transaction::DeadlineReceipt;
 use volume::{
     AppendedPageBudgetExceeded, KvGuard, KvOp, PAGE_BYTES, Store, Transaction,
     budget::{MAX_WRITE_BYTES, MemoryLease, WriteCost},
@@ -103,6 +106,7 @@ pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
 }
 
 pub(crate) struct ValidatedTableKvBatch {
+    deadline: Option<deadline::DeadlinePhase>,
     payload: Bytes,
     op_count: usize,
     max_pages: usize,
@@ -129,6 +133,7 @@ impl ValidatedTableKvBatch {
             max_pages = max_pages.saturating_add(max_appended_pages([(key, value)]));
         })?;
         Ok(Self {
+            deadline: None,
             payload,
             op_count,
             max_pages,
@@ -246,6 +251,53 @@ impl ApplyReservation {
     }
 }
 
+fn project_ops(
+    store: &Store,
+    decoder: Tkv1Decoder<'_>,
+    reservation: &ApplyReservation,
+    observer: Option<&TableKvProjectObserver>,
+    origin: Option<ProjectionOrigin>,
+    mutation: &[u8],
+) -> Result<Option<u64>> {
+    if mutation.len() == deadline::GUARDED_BYTES {
+        return deadline::project(
+            store,
+            decoder,
+            observer,
+            origin.ok_or_else(|| Error::corruption("guarded record without quorum origin"))?,
+            mutation,
+        );
+    }
+    apply_ops_to_store(
+        store,
+        decoder,
+        reservation,
+        observer,
+        ApplyMode::Approved(origin),
+    )
+}
+
+type Edits<'a> = (Vec<KvGuard<'a>>, Vec<KvOp<'a>>, bool);
+fn decode_edits(decoder: Tkv1Decoder<'_>, extra: usize) -> Result<Edits<'_>> {
+    let count = decoder.operation_count();
+    let mut needs_cow = false;
+    let mut guards = Vec::with_capacity(count);
+    let mut kv_ops = Vec::with_capacity(count + extra);
+    decoder.visit(is_allowed_tkv1_kv_key, |op| match op {
+        TableKvOp::Put(k, v) => {
+            needs_cow |= is_cow_gen_key(k);
+            kv_ops.push(KvOp::Put(k, v));
+        }
+        TableKvOp::Delete(k) => {
+            needs_cow |= is_cow_gen_key(k);
+            kv_ops.push(KvOp::Delete(k));
+        }
+        TableKvOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
+        TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
+    })?;
+    Ok((guards, kv_ops, needs_cow))
+}
+
 fn apply_ops_to_store(
     store: &Store,
     decoder: Tkv1Decoder<'_>,
@@ -259,26 +311,12 @@ fn apply_ops_to_store(
             "TKV1 apply reservation disagrees with payload operation count".into(),
         ));
     }
-    let mut needs_cow = false;
-    let mut guards = Vec::with_capacity(count);
     let origin = match &mode {
         ApplyMode::Approved(origin) => origin.as_ref(),
         ApplyMode::Local => None,
     };
+    let (guards, mut kv_ops, needs_cow) = decode_edits(decoder, usize::from(origin.is_some()))?;
     let key = origin.map(ProjectionOrigin::key);
-    let mut kv_ops = Vec::with_capacity(count + usize::from(origin.is_some()));
-    decoder.visit(is_allowed_tkv1_kv_key, |op| match op {
-        TableKvOp::Put(k, v) => {
-            needs_cow |= is_cow_gen_key(k);
-            kv_ops.push(KvOp::Put(k, v));
-        }
-        TableKvOp::Delete(k) => {
-            needs_cow |= is_cow_gen_key(k);
-            kv_ops.push(KvOp::Delete(k));
-        }
-        TableKvOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
-        TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
-    })?;
     let user_edits = kv_ops.len();
     if let Some((mark, key)) = origin.zip(key.as_ref()) {
         kv_ops.push(KvOp::Put(key, mark.value()));
@@ -323,13 +361,18 @@ fn apply_ops_to_store(
 
 pub(crate) struct TableKvPreparedStage {
     payload: Bytes,
-    encoded: [u8; Decision::HEADER_BYTES + TABLE_KV_MUTATION_BYTES],
+    encoded: [u8; Decision::HEADER_BYTES + deadline::GUARDED_BYTES],
+    encoded_len: usize,
     _memory: MemoryLease,
 }
 
 impl TableKvPreparedStage {
     pub(crate) fn batch_parts(&mut self) -> (u64, &mut [u8], &[u8]) {
-        (1, &mut self.encoded, self.payload.as_ref())
+        (
+            1,
+            &mut self.encoded[..self.encoded_len],
+            self.payload.as_ref(),
+        )
     }
 
     pub(crate) fn clone_payload(&self) -> Bytes {
@@ -377,12 +420,13 @@ impl TableKvPreparedContext {
         }
         let decoder = project_tkv1_decoder(store, &self.payload, op_count)
             .map_err(approved_projection_error)?;
-        let applied = apply_ops_to_store(
+        let applied = project_ops(
             store,
             decoder,
             &self.reservation,
             None,
-            ApplyMode::Approved(origin),
+            origin,
+            decision.mutation,
         )
         .map_err(approved_projection_error)?;
         self.applied
@@ -399,16 +443,22 @@ pub(crate) fn prepare_batch(
     applied: Arc<OnceLock<Option<u64>>>,
 ) -> Result<(TableKvPreparedStage, TableKvPreparedContext)> {
     let ValidatedTableKvBatch {
+        deadline,
         payload: encoded_ops,
         op_count,
         max_pages,
         transaction_bytes,
     } = batch;
     // Preparation runs before assigning a journal position to this survivor.
-    let cost = WriteCost {
+    let mut cost = WriteCost {
         operations: op_count,
         bytes: transaction_bytes,
     } + ProjectionOrigin::WRITE_COST;
+    let mut max_pages = max_pages;
+    if deadline.is_some() {
+        cost = cost + DeadlineReceipt::WRITE_COST;
+        max_pages = max_pages.saturating_add(DeadlineReceipt::max_pages());
+    }
     if !cost.fits(store.limits().write_limit()) {
         return Err(Error::ResourceExhausted(
             "TKV1 batch and projection cursor exceed Store write limits".into(),
@@ -428,7 +478,12 @@ pub(crate) fn prepare_batch(
         .map_err(|_| Error::InvalidArgument("TKV1 payload length exceeds u32".into()))?;
 
     let memory = store.reserve_memory(encoded_ops.len() + 256)?;
-    let mut encoded = [0u8; Decision::HEADER_BYTES + TABLE_KV_MUTATION_BYTES];
+    let mut encoded = [0u8; Decision::HEADER_BYTES + deadline::GUARDED_BYTES];
+    let mut encoded_len = Decision::HEADER_BYTES + TABLE_KV_MUTATION_BYTES;
+    if let Some(phase) = deadline {
+        phase.encode(&mut encoded[encoded_len..]);
+        encoded_len = encoded.len();
+    }
     let dst = &mut encoded[Decision::HEADER_BYTES..];
     dst[..4].copy_from_slice(TKV1_MAGIC);
     dst[4..12].copy_from_slice(&table_id.to_be_bytes());
@@ -440,6 +495,7 @@ pub(crate) fn prepare_batch(
         TableKvPreparedStage {
             payload: encoded_ops,
             encoded,
+            encoded_len,
             _memory: memory,
         },
         TableKvPreparedContext {
@@ -451,7 +507,11 @@ pub(crate) fn prepare_batch(
 }
 
 fn decode_mutation_header(mutation: &[u8]) -> Result<(u64, usize, usize)> {
-    if mutation.len() != TABLE_KV_MUTATION_BYTES || !mutation.starts_with(TKV1_MAGIC) {
+    if !matches!(
+        mutation.len(),
+        TABLE_KV_MUTATION_BYTES | deadline::GUARDED_BYTES
+    ) || !mutation.starts_with(TKV1_MAGIC)
+    {
         return Err(Error::Corruption(
             "invalid TKV1 approval mutation header".into(),
         ));
@@ -500,12 +560,13 @@ pub(crate) fn project(
     let reservation = ApplyReservation::new(store, decoder.operation_count())
         .map_err(approved_projection_error)?;
     let observer = observer.map(ProjectObserverSlot::read);
-    apply_ops_to_store(
+    project_ops(
         store,
         decoder,
         &reservation,
         observer.as_deref().and_then(Option::as_ref),
-        ApplyMode::Approved(origin),
+        origin,
+        decision.mutation,
     )
     .map_err(approved_projection_error)
     .map(drop)

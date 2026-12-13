@@ -3,6 +3,8 @@
 
 mod bg_flush;
 mod commit;
+mod deadline;
+pub use deadline::DeadlineReceipt;
 mod flush;
 #[cfg(test)]
 pub(in crate::transaction) use flush::inject;

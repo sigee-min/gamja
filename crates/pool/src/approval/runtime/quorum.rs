@@ -176,6 +176,14 @@ impl Runtime {
         if batch.is_empty() {
             return store.generation().map(Some);
         }
+        self.submit_table_batch(table_id, batch)
+    }
+
+    pub(in crate::approval) fn submit_table_batch(
+        &self,
+        table_id: u64,
+        batch: table_kv::ValidatedTableKvBatch,
+    ) -> Result<Option<u64>> {
         let applied = Arc::new(std::sync::OnceLock::new());
         let footprint = Footprint::Single([volume::journal::approval::Access {
             resource: Resource::TableKv(table_id),
@@ -232,6 +240,28 @@ impl contracts::storage::KvDurabilityPort for Runtime {
             .project_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?
             .ok_or_else(|| Error::Conflict("KV projection precondition failed".into()))?;
         Ok(Some(generation))
+    }
+
+    fn commit_conditional_before(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+        deadline: model::KvCommitDeadline,
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        self.require_writable()?;
+        let standalone = matches!(self.quorum_mode()?, QuorumMode::Standalone);
+        let applied = table_kv::commit_before(
+            self,
+            scope_id,
+            Bytes::copy_from_slice(encoded_ops),
+            deadline,
+            standalone,
+        )?;
+        Ok(if applied {
+            contracts::storage::KvCommitStatus::Committed
+        } else {
+            contracts::storage::KvCommitStatus::ConditionFailed
+        })
     }
 
     fn commit_conditional_kv_ops(
