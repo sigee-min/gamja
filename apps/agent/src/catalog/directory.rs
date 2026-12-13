@@ -13,14 +13,103 @@ use contracts::{
 use model::{DatasetId, Error, Result};
 
 impl Catalog {
-    fn ensure_active_capacity_and_unique(&self, r: &Create) -> Result<()> {
+    pub(super) fn check_empty(&self, c: &Container) -> Result<()> {
+        let kind = c.kind;
+        if self.uploads.has_pending(DatasetId(c.dataset))? {
+            return Err(Error::Conflict("container has unfinished uploads".into()));
+        }
+        if kind == Kind::Share {
+            if self
+                .active
+                .load()
+                .datasets
+                .get(&c.dataset)
+                .is_some_and(|d| d.buckets > 0)
+            {
+                return Err(Error::Conflict(
+                    "filesystem is also bound to a bucket".into(),
+                ));
+            }
+            let f = self.filesystem(c)?;
+            if f.has_active_references()? || !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
+                return Err(Error::Conflict(
+                    "share is not empty or has open files".into(),
+                ));
+            }
+        } else {
+            let dataset = DatasetId(c.dataset);
+            if !self
+                .objects
+                .list_objects(dataset, "", None, 1)?
+                .objects
+                .is_empty()
+            {
+                return Err(Error::Conflict("bucket is not empty".into()));
+            }
+            if self.root_nfs_dataset == Some(c.dataset) {
+                let f = self.cached_files(c.dataset).ok_or(Error::NotFound)?;
+                if !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
+                    return Err(Error::Conflict("bucket is not empty".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn retirement_changes(&self, c: &Container) -> Result<Vec<KvMutation>> {
+        let kind = c.kind;
+        let k = container_key(kind, &c.name);
+        let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
+        let mut r: ContainerRecord = decode(&bytes)?;
+        if r.container.dataset != c.dataset || r.container.revision != c.revision {
+            return Err(Error::Conflict("retirement incarnation changed".into()));
+        }
+        r.phase = "deleting".into();
+        let retire_kind = match kind {
+            Kind::Bucket => RetireKind::Bucket,
+            Kind::Share => RetireKind::Share,
+        };
+        let mut changes = vec![
+            put_kv(k.clone(), encode(&r)?),
+            KvMutation {
+                key: format!("active/{k}"),
+                condition: KvCondition::Any,
+                value: None,
+            },
+        ];
+        if kind != Kind::Share || c.slot != 0 {
+            changes.push(put_kv(
+                retire_kind.record_key(c.dataset),
+                encode(&RetiredRecord {
+                    kind: retire_kind,
+                    dataset: c.dataset,
+                    container_key: Some(k.clone()),
+                    phase: RetirePhase::FenceHistory,
+                    history_fenced: false,
+                    owner_shard: None,
+                    history_shard: None,
+                })?,
+            ));
+        }
+        if kind == Kind::Bucket {
+            changes.push(super::bucket::remove_binding(&c.name));
+        }
+        Ok(changes)
+    }
+
+    pub(super) fn ensure_active_capacity_and_unique(&self, r: &Create) -> Result<()> {
         let cap = if r.kind == Kind::Share {
             MAX_ACTIVE - 2
         } else {
             MAX_ACTIVE
         };
         let active = self.active.load();
-        if active.count(r.kind) >= cap {
+        let reserved = if r.kind == Kind::Bucket {
+            self.pending_bucket_count()?
+        } else {
+            0
+        };
+        if active.count(r.kind) + reserved >= cap {
             return Err(Error::ResourceExhausted(
                 "active container limit reached".into(),
             ));
@@ -99,7 +188,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn allocate_dataset_id(&self, control: &mut ControlRecord) -> Result<u64> {
+    pub(super) fn allocate_dataset_id(&self, control: &mut ControlRecord) -> Result<u64> {
         loop {
             let d = control.next;
             control.next = d
@@ -150,6 +239,7 @@ impl Directory for Catalog {
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
+        self.refresh_replica()?;
         if let Some(c) = self.active.load().get(Kind::Bucket, name) {
             return Ok(DatasetId(c.dataset));
         }
@@ -162,6 +252,7 @@ impl Directory for Catalog {
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        self.refresh_replica()?;
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
         if !self.active.load().datasets.contains_key(&dataset.0)
             && self.root_nfs_dataset != Some(dataset.0)
@@ -193,11 +284,12 @@ impl Directory for Catalog {
             if pending.phase == "creating" {
                 return self.resume_pending_create(&k, &r, pending);
             }
-            if pending.phase == "deleting" {
-                return Err(Error::Conflict(
-                    "container is currently retiring; retry after cleanup completes".into(),
-                ));
+            if pending.phase != "deleting" {
+                return Err(Error::Conflict("container name is reserved".into()));
             }
+            return Err(Error::Conflict(
+                "container is currently retiring; retry after cleanup completes".into(),
+            ));
         }
 
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
@@ -258,7 +350,6 @@ impl Directory for Catalog {
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
         let _mutation = self.mutation.lock();
         self.refresh_from_store_locked()?;
-        let k = container_key(kind, name);
         let c = self
             .active
             .load()
@@ -269,73 +360,8 @@ impl Directory for Catalog {
             return Err(Error::Conflict("container changed before deletion".into()));
         }
         let _closed = self.gates[c.dataset as usize % 64].close()?;
-        if self.uploads.has_pending(DatasetId(c.dataset))? {
-            return Err(Error::Conflict("container has unfinished uploads".into()));
-        }
-        if kind == Kind::Share {
-            if self
-                .active
-                .load()
-                .datasets
-                .get(&c.dataset)
-                .is_some_and(|d| d.buckets > 0)
-            {
-                return Err(Error::Conflict(
-                    "filesystem is also bound to a bucket".into(),
-                ));
-            }
-            let f = self.filesystem(&c)?;
-            if f.has_active_references()? || !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
-                return Err(Error::Conflict(
-                    "share is not empty or has open files".into(),
-                ));
-            }
-        } else {
-            let dataset = DatasetId(c.dataset);
-            if !self
-                .objects
-                .list_objects(dataset, "", None, 1)?
-                .objects
-                .is_empty()
-            {
-                return Err(Error::Conflict("bucket is not empty".into()));
-            }
-            if self.root_nfs_dataset == Some(c.dataset) {
-                let f = self.cached_files(c.dataset).ok_or(Error::NotFound)?;
-                if !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
-                    return Err(Error::Conflict("bucket is not empty".into()));
-                }
-            }
-        }
-        let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
-        let mut r: ContainerRecord = decode(&bytes)?;
-        r.phase = "deleting".into();
-        let retire_kind = match kind {
-            Kind::Bucket => RetireKind::Bucket,
-            Kind::Share => RetireKind::Share,
-        };
-        let mut changes = vec![
-            put_kv(k.clone(), encode(&r)?),
-            KvMutation {
-                key: format!("active/{k}"),
-                condition: KvCondition::Any,
-                value: None,
-            },
-        ];
-        if kind != Kind::Share || c.slot != 0 {
-            changes.push(put_kv(
-                retire_kind.record_key(c.dataset),
-                encode(&RetiredRecord {
-                    kind: retire_kind,
-                    dataset: c.dataset,
-                    container_key: Some(k.clone()),
-                    phase: RetirePhase::FenceHistory,
-                    history_fenced: false,
-                    owner_shard: None,
-                    history_shard: None,
-                })?,
-            ));
-        }
+        self.check_empty(&c)?;
+        let changes = self.retirement_changes(&c)?;
         let committed = self.records.commit(|_| Ok(changes))?;
         let share_still_bound = self.update_active(|active| {
             active.remove(kind, name);

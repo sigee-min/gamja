@@ -1,0 +1,442 @@
+//! Stack bucket participant. A reserved primary key is deliberately absent
+//! from active/ (including the ordinary creating-record repair pass).
+use super::{
+    Catalog, ContainerRecord, ControlRecord,
+    active::{MAX_ACTIVE, validate_create},
+    container_key, decode, encode,
+    kv_store::{CONTROL_KEY, KvCondition, KvMutation, put_kv},
+    stack_deploy::Publications,
+};
+use crate::runtime::microstore_routing::MicroStoreTableRouter;
+use contracts::{
+    containers::{
+        Container, Create, Kind,
+        ownership::{BucketOwnership, OwnerSource},
+    },
+    table::{
+        TransactWriteAction as Action,
+        decision::{DecisionId, Outcome},
+        platform_specs::auth_resource_policies_spec,
+    },
+};
+use model::{ChunkId, DatasetId, Error, Result};
+use stack::{
+    engine::{Lease, PhysicalId, ResourceKind, StateError},
+    publication::{
+        Descriptor, Intent, Mutation, PendingPage, Preparation, PublicationParticipant, Scope,
+    },
+};
+use std::sync::Arc;
+
+const PENDING: &str = "bucket-publication/";
+const STAGED: &str = "reserved";
+
+fn pending_key(name: &str) -> String {
+    format!("{PENDING}{name}")
+}
+fn binding_key(name: &str) -> String {
+    format!("bucket-binding/{name}")
+}
+fn remove(key: String) -> KvMutation {
+    KvMutation {
+        key,
+        condition: KvCondition::Any,
+        value: None,
+    }
+}
+pub(super) fn remove_binding(name: &str) -> KvMutation {
+    remove(binding_key(name))
+}
+
+fn binding(d: &Descriptor) -> Result<Vec<u8>> {
+    encode(&(&d.intent.target.account, &d.region, &d.incarnation))
+}
+
+fn changed() -> Error {
+    Error::Conflict("bucket publication preimage changed".into())
+}
+
+fn request(name: &str) -> Create {
+    Create {
+        kind: Kind::Bucket,
+        name: name.into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    }
+}
+
+struct Plan {
+    descriptor: Descriptor,
+    record: ContainerRecord,
+    epoch: u64,
+    action: Action,
+}
+
+pub(crate) struct Buckets<'a> {
+    catalog: &'a Catalog,
+    plan: Option<Plan>,
+}
+
+impl Catalog {
+    pub(crate) fn is_follower(&self) -> bool {
+        self.pool.runtime().is_follower()
+    }
+    pub(super) fn pending_bucket_count(&self) -> Result<usize> {
+        Ok(self.records.list(PENDING, None, MAX_ACTIVE)?.0.len())
+    }
+
+    // Optimistic planning only. The prepare batch compares the epoch and
+    // advances the allocator together with the name and work index.
+    fn candidate(&self, intent: &Intent) -> Result<(u64, Container)> {
+        let _guard = self.mutation.lock();
+        self.refresh_from_store_locked()?;
+        let mut control: ControlRecord =
+            decode(&self.records.load(CONTROL_KEY)?.ok_or(Error::NotFound)?)?;
+        let name = intent.name.as_str();
+        let r = request(name);
+        validate_create(&r)?;
+        if !self.buckets_enabled || intent.address.kind != ResourceKind::Bucket {
+            return Err(Error::InvalidArgument("invalid bucket publication".into()));
+        }
+        let c = match &intent.mutation {
+            Mutation::Create => {
+                self.ensure_active_capacity_and_unique(&r)?;
+                if self
+                    .records
+                    .load(&container_key(Kind::Bucket, name))?
+                    .is_some()
+                {
+                    return Err(changed());
+                }
+                Container {
+                    kind: Kind::Bucket,
+                    name: name.into(),
+                    id: name.into(),
+                    dataset: self.allocate_dataset_id(&mut control)?,
+                    revision: control.epoch.checked_add(2).ok_or_else(changed)?,
+                    slot: 0,
+                    read_only: false,
+                    creation_token: None,
+                }
+            }
+            Mutation::Delete(id) => {
+                let active = self.active.load();
+                let c = active.get(Kind::Bucket, name).ok_or(Error::NotFound)?;
+                if id.as_str() != c.bucket_instance_id() {
+                    return Err(changed());
+                }
+                self.check_empty(c)?;
+                c.as_ref().clone()
+            }
+            Mutation::Update(_) => return Err(Error::FeatureNotActive),
+        };
+        Ok((control.epoch, c))
+    }
+
+    pub(crate) fn publish_bucket(
+        &self,
+        tables: Arc<MicroStoreTableRouter>,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        ownership: &dyn BucketOwnership,
+    ) -> std::result::Result<PhysicalId, StateError> {
+        let svc = Publications::new(tables.clone());
+        if intent.address.kind != ResourceKind::Bucket
+            || matches!(intent.mutation, Mutation::Update(_))
+        {
+            return Err(StateError::Storage("invalid bucket operation".into()));
+        }
+        if let Some(id) = svc.replay(scope, lease, intent)? {
+            let owner = Buckets::recovery(self);
+            if let Some(p) = owner
+                .load(intent.name.as_str())
+                .map_err(super::stack_deploy::storage)?
+                && p.descriptor.intent == *intent
+                && p.descriptor.region == scope.region
+            {
+                let outcome = svc.projection(&p)?;
+                owner
+                    .finalize(&p, outcome)
+                    .map_err(super::stack_deploy::storage)?;
+            }
+            return Ok(id);
+        }
+        let owner = Buckets::plan(self, tables, scope, intent, ownership)
+            .map_err(super::stack_deploy::storage)?;
+        let d = owner.descriptor().map_err(super::stack_deploy::storage)?;
+        svc.publish(scope, lease, d, &owner)
+    }
+}
+
+impl<'a> Buckets<'a> {
+    pub(crate) fn recovery(catalog: &'a Catalog) -> Self {
+        Self {
+            catalog,
+            plan: None,
+        }
+    }
+
+    pub(crate) fn plan(
+        catalog: &'a Catalog,
+        tables: Arc<MicroStoreTableRouter>,
+        scope: &Scope<'_>,
+        intent: &Intent,
+        ownership: &dyn BucketOwnership,
+    ) -> Result<Self> {
+        intent.validate(scope)?;
+        let (epoch, mut c) = catalog.candidate(intent)?;
+        let router = tables.clone();
+        let source = OwnerSource {
+            schema: tables.clone(),
+            read: Arc::new(move |req| {
+                router
+                    .engine_for_table(req.table_id)?
+                    .engine()
+                    .get_settled_item(req)
+            }),
+        };
+        let account = &intent.target.account;
+        let action = match intent.mutation {
+            Mutation::Create => {
+                let (token, action) = ownership.activate(source, &c, account)?;
+                let mut r = request(&c.name);
+                r.creation_token = Some(token);
+                validate_create(&r)?;
+                c.creation_token = r.creation_token;
+                action
+            }
+            Mutation::Delete(_) => ownership.remove(source, &c, account)?,
+            Mutation::Update(_) => return Err(Error::FeatureNotActive),
+        };
+        let schema = tables.get_table_schema(action.table_id())?;
+        if !auth_resource_policies_spec().matches_existing(&schema)
+            || !matches!(
+                (&intent.mutation, &action),
+                (
+                    Mutation::Create,
+                    Action::Put {
+                        condition: Some(_),
+                        ..
+                    }
+                ) | (
+                    Mutation::Delete(_),
+                    Action::Delete {
+                        condition: Some(_),
+                        ..
+                    }
+                )
+            )
+        {
+            return Err(Error::Unauthorized);
+        }
+        let descriptor = Descriptor {
+            intent: intent.clone(),
+            region: scope.region.into(),
+            incarnation: PhysicalId(c.bucket_instance_id()),
+            owner_digest: ChunkId::from_bytes(&encode(&(epoch, &c, &action))?).0,
+        };
+        if matches!(intent.mutation, Mutation::Delete(_))
+            && catalog.records.load(&binding_key(&c.name))? != Some(binding(&descriptor)?)
+        {
+            return Err(Error::Unauthorized);
+        }
+        let record = ContainerRecord {
+            container: c,
+            phase: STAGED.into(),
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        Ok(Self {
+            catalog,
+            plan: Some(Plan {
+                descriptor,
+                record,
+                epoch,
+                action,
+            }),
+        })
+    }
+
+    pub(crate) fn descriptor(&self) -> Result<&Descriptor> {
+        self.plan
+            .as_ref()
+            .map(|p| &p.descriptor)
+            .ok_or_else(changed)
+    }
+
+    fn load(&self, name: &str) -> Result<Option<Preparation>> {
+        self.catalog
+            .records
+            .load(&pending_key(name))?
+            .as_deref()
+            .map(decode)
+            .transpose()
+    }
+}
+
+impl PublicationParticipant for Buckets<'_> {
+    fn actions(&self, d: &Descriptor) -> Result<Vec<Action>> {
+        let plan = self
+            .plan
+            .as_ref()
+            .filter(|p| p.descriptor == *d)
+            .ok_or_else(changed)?;
+        Ok(vec![plan.action.clone()])
+    }
+
+    fn prepare(&self, p: &Preparation) -> Result<()> {
+        let plan = self
+            .plan
+            .as_ref()
+            .filter(|v| v.descriptor == p.descriptor)
+            .ok_or_else(changed)?;
+        let cat = self.catalog;
+        let _guard = cat.mutation.lock();
+        cat.refresh_from_store_locked()?;
+        let c = &plan.record.container;
+        let key = container_key(Kind::Bucket, &c.name);
+        let ds = DatasetId(c.dataset);
+        let creating = matches!(p.descriptor.intent.mutation, Mutation::Create);
+        let mut changes = vec![
+            KvMutation {
+                key: pending_key(&c.name),
+                condition: KvCondition::Missing,
+                value: Some(encode(p)?),
+            },
+            put_kv(key.clone(), encode(&plan.record)?),
+        ];
+        let _closed = if creating {
+            cat.ensure_active_capacity_and_unique(&request(&c.name))?;
+            cat.active.load().validate_insert(c)?;
+            if cat.records.load(&key)?.is_some() {
+                return Err(changed());
+            }
+            None
+        } else {
+            let closed = cat.gates[c.dataset as usize % 64].close()?;
+            let current: ContainerRecord = decode(&cat.records.load(&key)?.ok_or_else(changed)?)?;
+            if current.phase != "active" || encode(&current.container)? != encode(c)? {
+                return Err(changed());
+            }
+            cat.check_empty(c)?;
+            changes.push(remove(format!("active/{key}")));
+            Some(closed)
+        };
+        let result = cat.records.commit(|control| {
+            if control.epoch != plan.epoch
+                || (creating && cat.allocate_dataset_id(control)? != c.dataset)
+            {
+                return Err(changed());
+            }
+            Ok(changes)
+        });
+        if !creating {
+            // Even an ambiguous commit must not reopen admission from a
+            // cached positive hit. A failed rebuild keeps the name fenced.
+            cat.update_active(|a| {
+                a.remove(Kind::Bucket, &c.name);
+                Ok(())
+            })?;
+            if result.is_err() {
+                cat.reload_active_containers(cat.pool.runtime().is_follower())?;
+            }
+        }
+        cat.observe_commit(&result?);
+        if creating {
+            // Bucket initialization has no writes. Validate placement here,
+            // and install its node-local pin only for a committed image.
+            cat.microstore_router.shard_for_dataset_healthy(ds)?;
+            cat.initialize(&plan.record)?;
+        }
+        Ok(())
+    }
+
+    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
+        let cat = self.catalog;
+        let _guard = cat.mutation.lock();
+        cat.refresh_from_store_locked()?;
+        let d = &p.descriptor;
+        let name = d.intent.name.as_str();
+        if self.load(name)?.as_ref() != Some(p) {
+            return Ok(());
+        }
+        let key = container_key(Kind::Bucket, name);
+        let mut record: ContainerRecord = decode(&cat.records.load(&key)?.ok_or_else(changed)?)?;
+        let c = &record.container;
+        if record.phase != STAGED
+            || c.kind != Kind::Bucket
+            || c.name != name
+            || c.bucket_instance_id() != d.incarnation.as_str()
+        {
+            return Err(changed());
+        }
+        let ds = DatasetId(c.dataset);
+        let mut changes = vec![remove(pending_key(name))];
+        let activate = match (&d.intent.mutation, outcome) {
+            (Mutation::Create, Outcome::Abort) => {
+                changes.push(remove(key.clone()));
+                false
+            }
+            (Mutation::Delete(_), Outcome::Commit) => {
+                changes.extend(cat.retirement_changes(c)?);
+                false
+            }
+            (Mutation::Create, Outcome::Commit) => {
+                cat.microstore_router.pin_dataset_healthy(ds)?;
+                changes.push(put_kv(binding_key(name), binding(d)?));
+                true
+            }
+            (Mutation::Delete(_), Outcome::Abort) => true,
+            _ => return Err(changed()),
+        };
+        if activate {
+            cat.active.load().validate_insert(c)?;
+            record.phase = "active".into();
+            changes.extend([
+                put_kv(key.clone(), encode(&record)?),
+                put_kv(format!("active/{key}"), key.into_bytes()),
+            ]);
+        }
+        let committed = cat.records.commit(|_| Ok(changes))?;
+        if activate {
+            cat.update_active(|a| a.insert(record.container, None))?;
+        } else if let Ok(owner) = cat.owning_owner(ds) {
+            owner.pool().evict_dataset_caches(ds);
+        }
+        cat.observe_commit(&committed);
+        Ok(())
+    }
+
+    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
+        let after = after
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|_| changed())?;
+        let (keys, next) = self.catalog.records.list(PENDING, after, limit)?;
+        let mut entries = Vec::new();
+        for key in keys {
+            if let Some(raw) = self.catalog.records.load(&key)? {
+                let p: Preparation = decode(&raw)?;
+                if key != pending_key(p.descriptor.intent.name.as_str()) {
+                    return Err(changed());
+                }
+                entries.push(p);
+            }
+        }
+        Ok(PendingPage {
+            entries,
+            next: next.map(String::into_bytes),
+        })
+    }
+
+    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
+        Ok(!self
+            .load(d.intent.name.as_str())?
+            .is_some_and(|p| p.decision == id))
+    }
+}

@@ -7,6 +7,7 @@ mod live_events;
 mod maintenance;
 pub mod microstore_routing;
 mod node;
+mod node_bucket;
 mod projection_rpc;
 pub mod quota;
 pub mod rdb;

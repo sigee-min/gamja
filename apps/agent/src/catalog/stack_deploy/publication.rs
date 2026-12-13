@@ -125,6 +125,26 @@ impl Publications {
         Ok(receipt.map(|r| r.incarnation))
     }
 
+    /// A creating owner cannot reconstruct the allocated dataset from
+    /// the current name after retirement. Replay the bound intent directly.
+    pub(in crate::catalog) fn replay(
+        &self,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+    ) -> Result<Option<PhysicalId>> {
+        let db = self.db(scope, intent)?;
+        let h = self.header(&db)?;
+        h.check(lease, SystemClock.now_ms())?;
+        let receipt = self.receipt(&db, &h, scope.region, intent)?;
+        let current = self.header(&db)?;
+        current.check(lease, SystemClock.now_ms())?;
+        if current.etag != h.etag {
+            return Err(storage("deployment changed during replay"));
+        }
+        Ok(receipt.map(|r| r.incarnation))
+    }
+
     /// Replay checks current authorization and the complete immutable plan.
     /// No participant is invoked on a successful replay.
     pub fn publish(
@@ -225,7 +245,7 @@ impl Publications {
             },
         );
         if let Some(p) = voted {
-            let outcome = self.resolve(&p)?;
+            let outcome = self.projection(&p)?;
             owner.finalize(&p, outcome).map_err(storage)?;
             if outcome != Outcome::Commit {
                 return Err(storage("publication aborted"));
@@ -238,6 +258,20 @@ impl Publications {
     /// Missing, unavailable, unmatched and undecided evidence all keep the
     /// reservation fenced. Projection receives only an authoritative outcome.
     pub fn resolve(&self, p: &Preparation) -> Result<Outcome> {
+        self.decision(p).map(|(outcome, _)| outcome)
+    }
+
+    // The decision can be durable before the ownership and receipt rows
+    // are visible. Never expose an active directory entry in this window.
+    pub(in crate::catalog) fn projection(&self, p: &Preparation) -> Result<Outcome> {
+        let (outcome, settled) = self.decision(p)?;
+        if outcome == Outcome::Commit && !settled {
+            return Err(storage("publication delivery incomplete"));
+        }
+        Ok(outcome)
+    }
+
+    fn decision(&self, p: &Preparation) -> Result<(Outcome, bool)> {
         let authority = MicroStoreTx2pcResolver(&self.0.router);
         let attempt = digest(&(&p.revision_digest, digest(&p.descriptor)?))?;
         let expected = DecisionId::publication(guarded_transaction(attempt.as_str()));
@@ -250,7 +284,7 @@ impl Publications {
             && r.reservation.commit_before_ms.is_some()
             && let Some(outcome) = r.decision
         {
-            return Ok(outcome);
+            return Ok((outcome, r.settled()));
         }
         Err(storage("publication decision unknown"))
     }
@@ -270,7 +304,7 @@ impl Publications {
         }
         let mut count = 0;
         for p in page.entries {
-            if let Ok(outcome) = self.resolve(&p) {
+            if let Ok(outcome) = self.projection(&p) {
                 owner.finalize(&p, outcome).map_err(storage)?;
                 count += 1;
             }

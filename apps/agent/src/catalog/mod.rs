@@ -4,6 +4,7 @@ mod active;
 mod branch;
 mod branch_router;
 mod branch_rpc;
+pub(crate) mod bucket;
 mod directory;
 mod epoch;
 #[cfg(test)]
@@ -470,6 +471,7 @@ impl Catalog {
         &self,
         dataset: DatasetId,
     ) -> Result<(AdmissionLease, Option<Arc<dyn ObjectService>>)> {
+        self.refresh_replica()?;
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
         if let Some(entry) = self.active.load().datasets.get(&dataset.0) {
             return Ok((lease, entry.route.clone()));

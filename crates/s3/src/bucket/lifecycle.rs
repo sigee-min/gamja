@@ -21,10 +21,12 @@ pub(crate) async fn create(
         None
     };
     let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
+    let tables = g.state.s3_tables.client.clone();
     let name = r.input.bucket;
     g.blocking(move || {
         let store = authorizer.as_deref().map(auth::authz::Authorizer::store);
         create_with_ownership(
+            &tables,
             dir.as_ref(),
             store.map(std::sync::Arc::as_ref),
             &name,
@@ -50,10 +52,6 @@ pub(crate) async fn delete(
     Ok(S3Response::new(DeleteBucketOutput::default()))
 }
 
-fn bucket_instance_id(c: &Container) -> String {
-    format!("{}:{}", c.dataset, c.revision)
-}
-
 /// Two-phase bucket creation bound by a shared `creation_token`:
 /// - If a live bucket already exists in the catalog, reconcile `Creating` -> `Active` ONLY if the
 ///   live bucket's `creation_token` matches the `Creating` ownership reservation.
@@ -61,6 +59,7 @@ fn bucket_instance_id(c: &Container) -> String {
 ///   calling `dir.create` with that exact `creation_token`, then activate with the catalog
 ///   instance ID `(dataset:revision)` and `creation_token`, rolling back on failure.
 fn create_with_ownership(
+    tables: &contracts::table::PlatformTableClient,
     dir: &dyn Directory,
     store: Option<&AuthzStore>,
     name: &str,
@@ -80,7 +79,7 @@ fn create_with_ownership(
         return Ok(());
     };
     if let Some(live) = find_live_bucket(dir, name)? {
-        let instance_id = bucket_instance_id(&live);
+        let instance_id = live.bucket_instance_id();
         if let Some(healed) = store
             .reconcile_published_bucket_owner(name, &instance_id, live.creation_token.as_deref())
             .map_err(crate::object::storage_error)?
@@ -92,8 +91,7 @@ fn create_with_ownership(
             "bucket already exists".into(),
         )));
     }
-    let reserved = store
-        .reserve_bucket_owner(name, owner_namespace, None)
+    let reserved = super::ownership::reserve(tables, name, owner_namespace)
         .map_err(crate::object::storage_error)?;
     let token = reserved.creation_token.as_deref().ok_or_else(|| {
         crate::object::storage_error(model::Error::Corruption("missing creation token".into()))
@@ -129,7 +127,7 @@ fn create_with_ownership(
             return Err(crate::object::storage_error(err));
         }
     };
-    let instance_id = bucket_instance_id(&created);
+    let instance_id = created.bucket_instance_id();
     if let Err(err) = store.activate_bucket_owner(name, reserved.generation, &instance_id, token) {
         if created.creation_token.as_deref() == Some(token) {
             let _ = dir.delete(Kind::Bucket, name, created.revision);
@@ -155,7 +153,7 @@ fn delete_with_ownership(
     name: &str,
 ) -> S3Result<()> {
     let c = find_live_bucket(dir, name)?.ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
-    let instance_id = bucket_instance_id(&c);
+    let instance_id = c.bucket_instance_id();
     let deleting_token = match store {
         Some(store) => store
             .mark_bucket_owner_deleting(name, &instance_id, c.creation_token.as_deref())
@@ -165,7 +163,7 @@ fn delete_with_ownership(
     if let Err(err) = dir.delete(Kind::Bucket, name, c.revision) {
         if let (Some(store), Some((generation, attempt_id))) = (store, deleting_token) {
             match find_live_bucket(dir, name) {
-                Ok(Some(live)) if bucket_instance_id(&live) == instance_id => {
+                Ok(Some(live)) if live.bucket_instance_id() == instance_id => {
                     let _ = store.restore_bucket_owner_active(
                         name,
                         &instance_id,
@@ -319,15 +317,18 @@ mod tests {
         }
     }
 
-    fn authz_store() -> AuthzStore {
+    fn authz_store() -> (PlatformTableClient, AuthzStore) {
         let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        AuthzStore::new(tables, Default::default()).unwrap()
+        (
+            tables.clone(),
+            AuthzStore::new(tables, Default::default()).unwrap(),
+        )
     }
 
     #[test]
     fn interrupted_create_after_catalog_publish_recovers_only_for_matching_token() {
         let dir = TestDirectory::default();
-        let store = authz_store();
+        let (tables, store) = authz_store();
 
         // 1. Create 1 reserves (gen=1, token=t1), publishes bucket with token=t1, then crashes
         //    before activation.
@@ -347,18 +348,18 @@ mod tests {
         assert!(store.get_bucket_owner("alpha").unwrap().is_none());
 
         // Retry by team-a matches creation_token=t1 and heals to Active under team-a.
-        create_with_ownership(&dir, Some(&store), "alpha", Some("team-a")).unwrap();
+        create_with_ownership(&tables, &dir, Some(&store), "alpha", Some("team-a")).unwrap();
         let active = store.get_bucket_owner("alpha").unwrap().unwrap();
         assert_eq!(active.owner_namespace, "team-a");
         assert_eq!(
             active.bucket_id.as_deref(),
-            Some(bucket_instance_id(&published).as_str())
+            Some(published.bucket_instance_id().as_str())
         );
         assert_eq!(active.creation_token.as_deref(), Some(t1.as_str()));
 
         // Original slow creator activating with matching (gen, instance_id, token) is idempotent.
         let idempotent = store
-            .activate_bucket_owner("alpha", r1.generation, &bucket_instance_id(&published), &t1)
+            .activate_bucket_owner("alpha", r1.generation, &published.bucket_instance_id(), &t1)
             .unwrap();
         assert_eq!(idempotent, active);
     }
@@ -366,7 +367,7 @@ mod tests {
     #[test]
     fn expired_lease_superseded_while_catalog_create_in_flight_cannot_bind_wrong_owner() {
         let dir = TestDirectory::default();
-        let store = authz_store();
+        let (tables, store) = authz_store();
 
         // 1. Create 1 (team-a) reserves gen=1, token=t1 at t=1_000, then stalls before dir.create.
         let r1 = store
@@ -397,7 +398,9 @@ mod tests {
         // 4. Create 2 (team-b) retries and sees the live bucket (token=t1), while AuthzStore
         //    holds team-b's Creating reservation (token=t2). Reconciliation MUST reject the token
         //    mismatch and MUST NOT bind team-b's reservation to team-a's published bucket!
-        assert!(create_with_ownership(&dir, Some(&store), "race", Some("team-b")).is_err());
+        assert!(
+            create_with_ownership(&tables, &dir, Some(&store), "race", Some("team-b")).is_err()
+        );
         assert!(
             store.get_bucket_owner("race").unwrap().is_none(),
             "mismatched creation_token must never activate under wrong reservation"
@@ -409,7 +412,7 @@ mod tests {
                 .activate_bucket_owner(
                     "race",
                     r1.generation,
-                    &bucket_instance_id(&published1),
+                    &published1.bucket_instance_id(),
                     &t1,
                 )
                 .is_err()
@@ -428,11 +431,11 @@ mod tests {
     #[test]
     fn delete_failure_with_followup_catalog_lookup_failure_preserves_recoverable_ownership() {
         let dir = TestDirectory::default();
-        let store = authz_store();
+        let (tables, store) = authz_store();
 
-        create_with_ownership(&dir, Some(&store), "zeta", Some("team-a")).unwrap();
+        create_with_ownership(&tables, &dir, Some(&store), "zeta", Some("team-a")).unwrap();
         let live = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
-        let instance_id = bucket_instance_id(&live);
+        let instance_id = live.bucket_instance_id();
 
         // First `containers()` succeeds (initial lookup in delete_with_ownership), then `dir.delete`
         // fails with I/O error AND the follow-up recovery `containers()` lookup ALSO fails!
@@ -477,11 +480,11 @@ mod tests {
     #[test]
     fn concurrent_deletes_and_recreation_race_preserve_exact_instance_ownership() {
         let dir = TestDirectory::default();
-        let store = authz_store();
+        let (tables, store) = authz_store();
 
-        create_with_ownership(&dir, Some(&store), "delta", Some("team-a")).unwrap();
+        create_with_ownership(&tables, &dir, Some(&store), "delta", Some("team-a")).unwrap();
         let c1 = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
-        let id1 = bucket_instance_id(&c1);
+        let id1 = c1.bucket_instance_id();
 
         // Concurrent Delete B is rejected while Delete A holds an unexpired lease.
         let (gen_a, attempt_a) = store
@@ -524,7 +527,7 @@ mod tests {
         assert!(store.get_bucket_owner("delta").unwrap().is_none());
 
         // Same-name recreation by team-b creates c2 (new dataset:revision + generation).
-        create_with_ownership(&dir, Some(&store), "delta", Some("team-b")).unwrap();
+        create_with_ownership(&tables, &dir, Some(&store), "delta", Some("team-b")).unwrap();
         let owner2 = store.get_bucket_owner("delta").unwrap().unwrap();
         assert_eq!(owner2.owner_namespace, "team-b");
         assert_eq!(owner2.generation, gen_b + 1);
@@ -539,12 +542,14 @@ mod tests {
     #[test]
     fn interrupted_catalog_init_preserves_original_token_for_immediate_and_post_lease_retry() {
         let dir = TestDirectory::default();
-        let store = authz_store();
+        let (tables, store) = authz_store();
 
         // 1. Catalog writes pending `creating` record with token t1, then fails `initialize()`.
         dir.fail_create_after_pending_write
             .store(true, Ordering::SeqCst);
-        assert!(create_with_ownership(&dir, Some(&store), "initfail", Some("team-a")).is_err());
+        assert!(
+            create_with_ownership(&tables, &dir, Some(&store), "initfail", Some("team-a")).is_err()
+        );
 
         // Owner reservation MUST retain the original token with its lease released (not deleted).
         let preserved = store
@@ -558,7 +563,7 @@ mod tests {
         // record, and activates ownership cleanly.
         dir.fail_create_after_pending_write
             .store(false, Ordering::SeqCst);
-        create_with_ownership(&dir, Some(&store), "initfail", Some("team-a")).unwrap();
+        create_with_ownership(&tables, &dir, Some(&store), "initfail", Some("team-a")).unwrap();
         let active = store.get_bucket_owner("initfail").unwrap().unwrap();
         assert_eq!(active.owner_namespace, "team-a");
         assert_eq!(
@@ -595,7 +600,7 @@ mod tests {
             .activate_bucket_owner(
                 "initcrash",
                 r2.generation,
-                &bucket_instance_id(&created),
+                &created.bucket_instance_id(),
                 &t1,
             )
             .unwrap();
@@ -611,7 +616,7 @@ mod tests {
 
     #[test]
     fn stale_create_attempt_release_and_abort_leave_replacement_lease_intact() {
-        let store = authz_store();
+        let (_, store) = authz_store();
 
         // Attempt 1 (team-a) reserves (gen=1, attempt=1, token=t1) at t=1_000.
         let r1 = store

@@ -1,0 +1,343 @@
+//! Four-store catalog and real decision delivery. The protocol adapter
+//! supplies one conditional action through the ownership port.
+use super::*;
+use crate::catalog::{Catalog, bucket::Buckets};
+use contracts::containers::{
+    Container, Create, Directory, Kind, UploadActivity,
+    ownership::{BucketOwnership, OwnerSource},
+};
+
+struct Fixture;
+impl UploadActivity for Fixture {
+    fn has_pending(&self, _: DatasetId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+fn catalog(t: &MicroStoreTableRouter) -> Result<Arc<Catalog>> {
+    Catalog::open(
+        t.router.primary_owner(),
+        t.router.clone(),
+        &toml::from_str("devices = []").unwrap(),
+        None,
+        Arc::new(Fixture),
+    )
+}
+
+fn intent() -> Intent {
+    Intent {
+        address: ResourceAddr::new(ResourceKind::Bucket, "orders"),
+        ..descriptor().intent
+    }
+}
+
+fn ordinary() -> Create {
+    Create {
+        kind: Kind::Bucket,
+        name: "orders".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    }
+}
+
+fn owner_key() -> TableKey {
+    TableKey {
+        pk: KeyScalar::String("test".into()),
+        sk: Some(KeyScalar::String("orders".into())),
+    }
+}
+
+fn owner_table(source: OwnerSource) -> Result<TableId> {
+    Ok(source
+        .schema
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![platform_specs::auth_resource_policies_spec()],
+        })?
+        .tables[0]
+        .table_id)
+}
+
+impl BucketOwnership for Fixture {
+    fn activate(
+        &self,
+        source: OwnerSource,
+        c: &Container,
+        account: &str,
+    ) -> Result<(String, TransactWriteAction)> {
+        assert_eq!(account, "acme");
+        let mut row = item("test", &c.bucket_instance_id());
+        row.insert("sk".into(), AttributeValue::S("orders".into()));
+        Ok((
+            "test-token".into(),
+            TransactWriteAction::Put {
+                table_id: owner_table(source)?,
+                item: row,
+                condition: Some(condition(None)),
+            },
+        ))
+    }
+    fn remove(&self, source: OwnerSource, c: &Container, _: &str) -> Result<TransactWriteAction> {
+        Ok(TransactWriteAction::Delete {
+            table_id: owner_table(source)?,
+            key: owner_key(),
+            condition: Some(ConditionExpr {
+                expression: "val = :old".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":old".into(),
+                    AttributeValue::S(c.bucket_instance_id()),
+                )]),
+            }),
+        })
+    }
+}
+
+fn visible_owner(t: &MicroStoreTableRouter) -> Result<Option<Item>> {
+    let table_id = t
+        .get_table_schema_by_name(&TableName::parse(
+            &platform_specs::auth_resource_policies_spec().name,
+        )?)?
+        .id;
+    Ok(t.engine_for_table(table_id)?
+        .engine()
+        .get_settled_item(&GetItemReq {
+            table_id,
+            key: owner_key(),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item)
+}
+
+fn no_catalog_residue(t: &MicroStoreTableRouter) -> Result<()> {
+    let snap = t.router.primary_shard().read_snapshot().snapshot()?;
+    for key in [
+        "bucket/orders",
+        "active/bucket/orders",
+        "bucket-publication/orders",
+        "bucket-binding/orders",
+    ] {
+        let full = [
+            contracts::storage::CATALOG_PROTOCOL_KV_PREFIX,
+            key.as_bytes(),
+        ]
+        .concat();
+        assert!(snap.get_with(&full, |_| Ok(()))?.is_none(), "{key}");
+    }
+    Ok(())
+}
+
+fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
+    let ds = DatasetId(
+        p.descriptor
+            .incarnation
+            .as_str()
+            .split_once(':')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap(),
+    );
+    assert!(matches!(cat.bucket("orders"), Err(Error::NotFound)));
+    assert!(cat.containers(Kind::Bucket)?.is_empty());
+    assert!(cat.enter(ds).is_err());
+    assert!(cat.create(ordinary()).is_err());
+    Ok(())
+}
+
+struct Pause<'a> {
+    owner: Buckets<'a>,
+    catalog: &'a Catalog,
+    tables: &'a MicroStoreTableRouter,
+    fault: Fault,
+}
+
+impl PublicationParticipant for Pause<'_> {
+    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
+        self.owner.actions(d)
+    }
+    fn prepare(&self, p: &Preparation) -> Result<()> {
+        let pins = self.tables.router.pinned_route_count();
+        self.owner.prepare(p)?;
+        hidden(self.catalog, p)?;
+        assert_eq!(pins, self.tables.router.pinned_route_count());
+        assert!(visible_owner(self.tables).is_err());
+        match &self.fault {
+            Fault::Crash(commit) => {
+                if *commit {
+                    let resolver = MicroStoreTx2pcResolver(self.tables);
+                    let r = record(resolver.decision(&DecisionRequest::Lookup(p.decision))?);
+                    let decision =
+                        record(resolver.decision(&decide(&r.reservation, Outcome::Commit))?);
+                    assert_eq!(decision.decision, Some(Outcome::Commit));
+                    assert!(decision.acknowledged.is_empty());
+                }
+                std::panic::panic_any(Crash)
+            }
+            Fault::Equality(l) => volume::transaction::DeadlineReceipt::set_test_clock(Arc::new(
+                Fixed(l.expires_at_ms),
+            )),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    fn finalize(&self, p: &Preparation, o: Outcome) -> Result<()> {
+        self.owner.finalize(p, o)
+    }
+    fn pending(&self, a: Option<&[u8]>, l: usize) -> Result<PendingPage> {
+        self.owner.pending(a, l)
+    }
+    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
+        self.owner.released(d, id)
+    }
+}
+
+fn stop(t: &MicroStoreTableRouter, commit: bool) -> Result<(Preparation, Lease)> {
+    let lease = acquire(t, "first");
+    let cat = catalog(t)?;
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let principal = principal();
+    let scope = scope(&principal);
+    let pause = Pause {
+        owner: Buckets::plan(&cat, Arc::new(t.clone()), &scope, &intent(), &Fixture)?,
+        catalog: &cat,
+        tables: t,
+        fault: Fault::Crash(commit),
+    };
+    let d = pause.owner.descriptor()?;
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        svc.publish(&scope, &lease, d, &pause)
+    }));
+    assert!(crash.unwrap_err().is::<Crash>());
+    Ok((pause.pending(None, 1)?.entries.remove(0), lease))
+}
+
+fn resume(t: &MicroStoreTableRouter, (p, lease): (Preparation, Lease), commit: bool) -> Result<()> {
+    let cat = catalog(t)?;
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let owner = Buckets::recovery(&cat);
+    hidden(&cat, &p)?;
+    // No publication before delivery, even if the decision is known.
+    assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+    hidden(&cat, &p)?;
+    t.recover_decisions(&mut DecisionCursor {
+        bucket: p.decision.bucket(),
+        after: None,
+    })?;
+    assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
+    assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+    assert!(owner.pending(None, 1)?.entries.is_empty());
+    let principal = principal();
+    let scope = scope(&principal);
+    let d = &p.descriptor;
+    if !commit {
+        assert!(visible_owner(t)?.is_none());
+        assert_eq!(svc.lookup(&scope, &intent()).unwrap(), None);
+        no_catalog_residue(t)?;
+        let replacement = cat.create(ordinary())?;
+        assert_ne!(replacement.bucket_instance_id(), d.incarnation.as_str());
+        return Ok(());
+    }
+    let ds = cat.bucket("orders")?;
+    assert_eq!(cat.containers(Kind::Bucket)?.len(), 1);
+    assert_eq!(
+        visible_owner(t)?.unwrap()["val"],
+        AttributeValue::S(d.incarnation.0.clone())
+    );
+    assert!(release(t, &lease));
+    let next = acquire(t, "next");
+    let publish = |i: &Intent| cat.publish_bucket(Arc::new(t.clone()), &scope, &next, i, &Fixture);
+    assert_eq!(publish(&intent()).unwrap(), d.incarnation);
+    let mut wrong = intent();
+    wrong.digest = canonical_json_digest(&"replacement").unwrap();
+    assert!(publish(&wrong).is_err());
+    let delete = Intent {
+        mutation: Mutation::Delete(d.incarnation.clone()),
+        operation_id: canonical_json_digest(&"remove").unwrap(),
+        ..intent()
+    };
+    let objects = MicroStoreObjectRouter::new(t.router.clone());
+    let planned = Buckets::plan(&cat, Arc::new(t.clone()), &scope, &delete, &Fixture)?;
+    objects.put_object_bytes(ds, "file", b"nonempty", ObjectCondition::Missing, b"")?;
+    assert!(
+        svc.publish(&scope, &next, planned.descriptor()?, &planned)
+            .is_err()
+    );
+    assert_eq!(cat.bucket("orders")?, ds);
+    assert!(visible_owner(t)?.is_some());
+    objects.delete_object(ds, "file", ObjectCondition::Any)?;
+    assert_eq!(publish(&delete).unwrap(), d.incarnation);
+    assert!(visible_owner(t)?.is_none());
+    assert!(cat.bucket("orders").is_err());
+    assert!(cat.enter(ds).is_err());
+    cat.retire_all_until_done(64)?;
+    no_catalog_residue(t)?;
+    let replacement = cat.create(ordinary())?;
+    assert_ne!(replacement.dataset, ds.0);
+    assert_eq!(publish(&intent()).unwrap(), d.incarnation);
+    assert_eq!(publish(&delete).unwrap(), d.incarnation);
+    let stale = Intent {
+        operation_id: canonical_json_digest(&"stale").unwrap(),
+        ..delete
+    };
+    assert!(publish(&stale).is_err());
+    owner.finalize(&p, Outcome::Commit)?;
+    assert_eq!(cat.bucket("orders")?, DatasetId(replacement.dataset));
+    Ok(())
+}
+
+#[test]
+fn bucket_promote_before_ack() -> Result<()> {
+    with_promotion(|t| stop(t, true), |_, s| Ok(s), |t, s| resume(t, s, true))
+}
+
+#[test]
+fn bucket_restart_before_or_after_decision() -> Result<()> {
+    for commit in [false, true] {
+        let dir = TempDir::new()?;
+        let state = {
+            let node = Node::open(dir.path())?;
+            stop(&node.tables(Arc::new(EmbeddedTableIdCatalog)), commit)?
+        };
+        let node = Node::open(dir.path())?;
+        let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        if !commit {
+            t.decision_clock = Arc::new(Fixed(u64::MAX));
+        }
+        resume(&t, state, commit)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bucket_expiry_aborts_without_receipt() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let lease = acquire(&t, "first");
+    let cat = catalog(&t)?;
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let principal = principal();
+    let scope = scope(&principal);
+    let pause = Pause {
+        owner: Buckets::plan(&cat, Arc::new(t.clone()), &scope, &intent(), &Fixture)?,
+        catalog: &cat,
+        tables: &t,
+        fault: Fault::Equality(lease.clone()),
+    };
+    assert!(
+        svc.publish(&scope, &lease, pause.owner.descriptor()?, &pause)
+            .is_err()
+    );
+    assert!(cat.containers(Kind::Bucket)?.is_empty());
+    assert!(visible_owner(&t)?.is_none());
+    assert!(pause.pending(None, 1)?.entries.is_empty());
+    assert!(svc.lookup(&scope, &intent()).unwrap().is_none());
+    no_catalog_residue(&t)?;
+    cat.create(ordinary())?;
+    Ok(())
+}
