@@ -16,8 +16,8 @@ pub use table::*;
 pub use vector::*;
 
 use contracts::table::{
-    KeyScalar, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, TABLE_KEY_PREFIX, TableId, TableKey,
-    encode_canonical_number, item::ValidatedKeyScalar,
+    KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey,
+    item::{CanonicalNumber, ValidatedKeyScalar},
 };
 use model::{Error, Result};
 
@@ -208,7 +208,7 @@ pub fn decode_order_key(input: &[u8]) -> Result<(KeyScalar, &[u8])> {
             Ok((KeyScalar::String(s), rem))
         }
         0x20 => {
-            let (num, rem) = decode_order_number(rest)?;
+            let (num, rem) = CanonicalNumber::decode_order_bytes(rest)?;
             Ok((KeyScalar::Number(num), rem))
         }
         0x30 => {
@@ -263,89 +263,4 @@ fn decode_escaped_bytes(input: &[u8]) -> Result<(Vec<u8>, &[u8])> {
         }
     }
     Err(Error::Corruption("unterminated escaped scalar".into()))
-}
-
-fn decode_order_number(input: &[u8]) -> Result<(String, &[u8])> {
-    let (&sign_tag, rest) = input
-        .split_first()
-        .ok_or_else(|| Error::Corruption("truncated encoded number".into()))?;
-    if sign_tag == 0x02 {
-        return Ok(("0".to_owned(), rest));
-    }
-    let (negative, term, xor_mask) = match sign_tag {
-        0x01 => (true, 0xFFu8, 0xFFu8),
-        0x03 => (false, 0x00u8, 0x00u8),
-        _ => return Err(Error::Corruption("invalid encoded number sign tag".into())),
-    };
-    if rest.len() < 6 {
-        return Err(Error::Corruption("truncated encoded number payload".into()));
-    }
-    let exp_bytes = [
-        rest[0] ^ xor_mask,
-        rest[1] ^ xor_mask,
-        rest[2] ^ xor_mask,
-        rest[3] ^ xor_mask,
-    ];
-    let exp = (u32::from_be_bytes(exp_bytes) ^ 0x8000_0000) as i32;
-    if !(-MAX_NUMBER_EXPONENT..=MAX_NUMBER_EXPONENT).contains(&exp) {
-        return Err(Error::Corruption(
-            "decoded number exponent out of bounds".into(),
-        ));
-    }
-    let mut idx = 4usize;
-    let mut digits = Vec::new();
-    while idx < rest.len() {
-        let b = rest[idx];
-        if b == term {
-            if digits.is_empty() {
-                return Err(Error::Corruption("empty encoded number digits".into()));
-            }
-            let rendered = format_canonical_number(negative, exp, &digits)?;
-            return Ok((rendered, &rest[idx + 1..]));
-        }
-        let d = b ^ xor_mask;
-        if !d.is_ascii_digit() {
-            return Err(Error::Corruption("invalid encoded number digit".into()));
-        }
-        digits.push(d);
-        idx += 1;
-    }
-    Err(Error::Corruption("unterminated encoded number".into()))
-}
-
-fn format_canonical_number(negative: bool, exp: i32, digits: &[u8]) -> Result<String> {
-    if digits.len() > MAX_NUMBER_STR_BYTES {
-        return Err(Error::Corruption(
-            "decoded number exceeds max length".into(),
-        ));
-    }
-    let sign = if negative { "-" } else { "" };
-    let digits_str = std::str::from_utf8(digits)
-        .map_err(|_| Error::Corruption("non-UTF8 digits in number".into()))?;
-    let mut out = if exp > 0 && (exp as usize) == digits.len() {
-        format!("{sign}{digits_str}")
-    } else if exp > 0 && (exp as usize) < digits.len() {
-        let split = exp as usize;
-        format!("{sign}{}.{}", &digits_str[..split], &digits_str[split..])
-    } else if exp <= 0 && ((-exp) as usize) + digits.len() + 2 + sign.len() <= MAX_NUMBER_STR_BYTES
-    {
-        let zeros = "0".repeat((-exp) as usize);
-        format!("{sign}0.{zeros}{digits_str}")
-    } else if digits.len() == 1 {
-        format!("{sign}{digits_str}e{}", exp - 1)
-    } else {
-        format!(
-            "{sign}{}.{}e{}",
-            &digits_str[..1],
-            &digits_str[1..],
-            exp - 1
-        )
-    };
-    if out.len() > MAX_NUMBER_STR_BYTES {
-        out = format!("{sign}0.{digits_str}e{exp}");
-    }
-    // Verify canonical roundtrip via contracts::table::encode_canonical_number.
-    let mut check = Vec::new();
-    encode_canonical_number(&out, &mut check)?;
-    Ok(out)
 }

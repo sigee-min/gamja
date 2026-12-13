@@ -2,6 +2,9 @@
 //! deterministically via `PartitionDirectorySnapshot::locate_gsi` (`gsi_partition_index`),
 //! delivering locally when co-located and via pooled keep-alive peer RPC when remote.
 
+mod read;
+pub use read::GsiPeer;
+
 use super::workers::GsiRecordSink;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -35,16 +38,20 @@ const REMOTE_GSI_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum GsiPartitionTarget {
     /// Target partition is co-located on this local [`TableEngine`].
     Local(PartitionId),
-    /// Target partition is hosted on a remote peer reached via [`StreamConsumerPort`].
+    /// A remote peer supports both CDC delivery and fenced owner reads.
     Remote {
         partition_id: PartitionId,
-        client: Arc<dyn StreamConsumerPort>,
+        client: Arc<dyn GsiPeer>,
     },
 }
 
 /// Resolves a table's [`PartitionDirectorySnapshot`] and partition delivery targets for GSI writes.
 pub trait GsiPartitionRouter: Send + Sync {
     fn directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot>;
+    /// Bypass any write-routing cache when validating a query page.
+    fn current_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.directory(table_id)
+    }
     fn target_for_range(&self, range: &PartitionRange) -> Result<GsiPartitionTarget>;
 }
 
@@ -106,6 +113,13 @@ impl DynamicGsiPartitionRouter {
 }
 
 impl GsiPartitionRouter for DynamicGsiPartitionRouter {
+    fn current_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        if let Some(router) = self.slot.load_full() {
+            return router.current_directory(table_id);
+        }
+        self.fallback.current_directory(table_id)
+    }
+
     fn directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         if let Some(router) = self.slot.load_full() {
             return router.directory(table_id);
@@ -187,24 +201,25 @@ impl ClusterGsiPartitionRouter {
 }
 
 impl GsiPartitionRouter for ClusterGsiPartitionRouter {
+    fn current_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        let dir = self
+            .controller
+            .table_directory(&TableDirectoryRequest::by_id(table_id))?;
+        dir.validate()?;
+        self.dir_cache.insert(table_id, Arc::new(dir.clone()));
+        Ok(dir)
+    }
+
     fn directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         if let Some(cached) = self.dir_cache.get(&table_id) {
             return Ok((*cached).clone());
         }
-        match self
-            .controller
-            .table_directory(&TableDirectoryRequest::by_id(table_id))
-        {
-            Ok(dir) => {
-                dir.validate()?;
-                self.dir_cache.insert(table_id, Arc::new(dir.clone()));
-                Ok(dir)
-            }
+        match self.current_directory(table_id) {
             Err(Error::NotFound) => {
                 LocalPartitionRouter::new(self.local_partition_id, self.local_group_id)
                     .directory(table_id)
             }
-            Err(err) => Err(err),
+            result => result,
         }
     }
 
@@ -252,6 +267,10 @@ impl RoutedGsiRecordSink {
 }
 
 impl GsiRecordSink for RoutedGsiRecordSink {
+    fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver> {
+        Arc::new(read::RoutedResolver(self.router.clone()))
+    }
+
     fn apply_batch(&self, schema: &TableSchema, records: &[TableStreamRecord]) -> Result<()> {
         if schema.gsis.is_empty() || records.is_empty() {
             return Ok(());

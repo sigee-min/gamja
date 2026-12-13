@@ -171,20 +171,78 @@ impl CanonicalNumber {
             let (whole, fraction) = digits.split_at(self.exponent as usize);
             return Ok(format!("{sign}{whole}.{fraction}"));
         }
-        let suffix = scale.to_string();
+        // Outside the digits, moving the point toward the exponent minimizes
+        // the suffix. An interior point costs a dot and cannot beat the nearer
+        // endpoint. Extra padding costs at least as much as it saves in exponent
+        // digits unless it removes the suffix entirely (plain notation).
+        let suffix_len = |power: i32| {
+            2 + usize::from(power < 0) + power.unsigned_abs().checked_ilog10().unwrap_or(0) as usize
+        };
+        let integer_cost = suffix_len(scale);
         if self.exponent <= 0 {
             let padding = (-self.exponent) as usize;
             if scale >= -32 && padding + 2 <= room {
                 return Ok(format!("{sign}0.{}{digits}", "0".repeat(padding)));
             }
-            if padding < room && suffix.len() >= room {
+            if padding < room && integer_cost > room {
                 return Ok(format!("{sign}.{}{digits}", "0".repeat(padding)));
             }
+            if self.exponent < 0 && integer_cost > room {
+                let shifted_cost = 1 + suffix_len(self.exponent);
+                if shifted_cost <= room {
+                    return Ok(format!("{sign}.{digits}e{}", self.exponent));
+                }
+            }
         }
-        if suffix.len() >= room {
+        if integer_cost > room {
             return Err(Self::too_long());
         }
-        Ok(format!("{sign}{digits}e{suffix}"))
+        Ok(format!("{sign}{digits}e{scale}"))
+    }
+
+    /// Decode one prefix-free number, preserving the remainder of a composite key.
+    pub fn decode_order_bytes(input: &[u8]) -> Result<(String, &[u8])> {
+        let (&tag, payload) = input
+            .split_first()
+            .ok_or_else(|| Error::corruption("missing encoded number sign"))?;
+        let mask = match tag {
+            0x01 => 0xff,
+            0x02 => return Ok(("0".into(), payload)),
+            0x03 => 0,
+            _ => return Err(Error::corruption("invalid encoded number sign")),
+        };
+        let negative = mask != 0;
+        let (bits, rest) = payload
+            .split_first_chunk::<4>()
+            .ok_or_else(|| Error::corruption("truncated encoded number exponent"))?;
+        let exponent = (u32::from_be_bytes(bits.map(|b| b ^ mask)) ^ 0x8000_0000) as i32;
+        if !(-MAX_NUMBER_EXPONENT..=MAX_NUMBER_EXPONENT).contains(&exponent) {
+            return Err(Error::corruption("encoded number exponent out of bounds"));
+        }
+
+        let limit = MAX_NUMBER_STR_BYTES - usize::from(negative);
+        let len = rest
+            .iter()
+            .take(limit + 1)
+            .position(|&b| b == mask)
+            .ok_or_else(|| Error::corruption("missing or out-of-bounds number terminator"))?;
+        let digits: Vec<_> = rest[..len].iter().map(|b| b ^ mask).collect();
+        if digits.is_empty()
+            || digits.first() == Some(&b'0')
+            || digits.last() == Some(&b'0')
+            || !digits.iter().all(u8::is_ascii_digit)
+        {
+            return Err(Error::corruption("noncanonical encoded number digits"));
+        }
+        let number = Self {
+            negative,
+            exponent,
+            digits,
+        };
+        let literal = number
+            .render()
+            .map_err(|_| Error::corruption("encoded number exceeds literal budget"))?;
+        Ok((literal, &rest[len + 1..]))
     }
 
     fn is_zero(&self) -> bool {

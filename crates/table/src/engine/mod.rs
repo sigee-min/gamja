@@ -94,6 +94,7 @@ pub struct TableEngine {
     /// `engine/` (`workers::spfresh_maintainer` and crate-level tests).
     pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
+    gsi_resolver: Arc<dyn projection::GsiResolver>,
     pub(crate) schema_fences: Arc<[(TableId, u64)]>,
     pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
     #[cfg(test)]
@@ -101,6 +102,11 @@ pub struct TableEngine {
 }
 
 impl TableEngine {
+    pub fn with_gsi_resolver(mut self, resolver: Arc<dyn projection::GsiResolver>) -> Self {
+        self.gsi_resolver = resolver;
+        self
+    }
+
     /// Opens a standalone local `TableEngine` atop `store` without a [`KvDurabilityPort`].
     pub fn new(
         store: Arc<Store>,
@@ -180,6 +186,7 @@ impl TableEngine {
             cold_runtime,
             vector_maint_lock,
             vector_perf,
+            gsi_resolver: Arc::new(projection::LocalGsiResolver),
             schema_fences: Arc::from([]),
             branch_frame_format,
             #[cfg(test)]

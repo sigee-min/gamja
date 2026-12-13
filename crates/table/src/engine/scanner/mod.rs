@@ -154,6 +154,7 @@ impl TableEngine {
         let prepared = self.prepare_query(req)?;
         self.with_table_io_class(&prepared.schema, || {
             let snap = self.store.snapshot()?;
+            self.validate_plan(&snap, &prepared.schema)?;
             let slab = self.slab_port().as_ref();
             let resp = match prepared.index() {
                 ResolvedIndex::Primary => {
@@ -164,7 +165,7 @@ impl TableEngine {
                     enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
                     execute_lsi_query(&snap, slab, req, &prepared, lsi)?
                 }
-                ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, slab, req, &prepared, gsi)?,
+                ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, self, req, &prepared, gsi)?,
             };
             self.record_read(req.table_id);
             Ok(resp)
@@ -175,6 +176,7 @@ impl TableEngine {
         let prepared = self.prepare_scan(req)?;
         self.with_table_io_class(&prepared.schema, || {
             let snap = self.store.snapshot()?;
+            self.validate_plan(&snap, &prepared.schema)?;
             let resp = execute_base_scan(&snap, self.slab_port().as_ref(), req, &prepared)?;
             self.record_read(req.table_id);
             Ok(resp)

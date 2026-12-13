@@ -343,3 +343,129 @@ fn function_aliases_migration_fails_closed_on_invalid_target() {
     let schema = engine.get_table_schema(ALIASES_ID).unwrap();
     assert!(schema.lsis.is_empty());
 }
+
+#[test]
+fn migration_fences_staged_writes_and_prepared_pages_across_takeover() -> Result<()> {
+    use crate::{
+        engine::{WriteContext, WriteOpKind},
+        test_support::{K4TableCluster, assert_zero_residual_storage},
+    };
+    use contracts::table::ScanReq;
+    let mut cluster = K4TableCluster::new("migration-admission")?;
+    let scan = ScanReq {
+        table_id: ALIASES_ID,
+        index_name: None,
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: true,
+        segment: 0,
+        total_segments: 1,
+        limit: 1,
+        exclusive_start_key: None,
+    };
+    let mut query = index_query(FUNCTION_KEYS[0], "3", "", 1);
+    query.index_name = None;
+    query.key_condition = KeyCondition {
+        expression: "function_key = :pk".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(
+            ":pk".into(),
+            AttributeValue::S(FUNCTION_KEYS[0].into()),
+        )]),
+    };
+    let probe = keys::meta_key(ALIASES_ID, b"migration_test_probe")?;
+    let ctx = WriteContext {
+        table_id: ALIASES_ID,
+        kind: WriteOpKind::PutItem,
+    };
+    for (i, driver) in cluster.primary_engines.iter().enumerate() {
+        seed_legacy_aliases(driver);
+        let peer = TableEngine::new(driver.store.clone(), driver.slab_port().clone());
+        let plan = peer.prepare_query(&query)?;
+        let scan_plan = peer.prepare_scan(&scan)?;
+        let stage = || -> Result<_> {
+            let mut tx =
+                write_tx::TableWriteTx::new(peer.store.snapshot()?, peer.slab_port().clone());
+            peer.get_table_schema_for_write(&tx, ALIASES_ID)?;
+            tx.put(&probe, b"stale")?;
+            Ok(tx)
+        };
+        let delayed = stage()?;
+        let after = stage()?;
+        driver.ensure_platform_table_migrated_with_control(
+            &plan.schema,
+            &function_aliases_spec(),
+            MigrationControl {
+                stop_after_phase: Some(if i % 2 == 0 {
+                    MigrationPhase::Staging
+                } else {
+                    MigrationPhase::Switching
+                }),
+                ..MigrationControl::default()
+            },
+        )?;
+        for schema in [&plan.schema, &scan_plan.schema] {
+            assert!(matches!(
+                peer.validate_plan(&peer.store.snapshot()?, schema),
+                Err(Error::Conflict(_))
+            ));
+        }
+        assert!(matches!(peer.query(&query), Err(Error::Conflict(_))));
+        assert!(matches!(peer.scan_impl(&scan), Err(Error::Conflict(_))));
+        assert!(matches!(stage(), Err(Error::Conflict(_))));
+        assert!(matches!(
+            peer.commit_write_tx_locked_deferred(ALIASES_ID, &ctx, delayed),
+            Err(Error::Conflict(_))
+        ));
+        if i < 2 {
+            driver.ensure_platform_tables(&aliases_request())?;
+            let snap = peer.store.snapshot()?;
+            assert!(matches!(
+                peer.validate_plan(&snap, &plan.schema),
+                Err(Error::Conflict(_))
+            ));
+            let queued = stage()?;
+            assert!(matches!(
+                peer.prepared_write_schema(&queued, &plan.schema),
+                Err(Error::Conflict(_))
+            ));
+            assert!(matches!(
+                peer.commit_write_tx_locked_deferred(ALIASES_ID, &ctx, after),
+                Err(Error::Conflict(_))
+            ));
+            assert_index_agrees_with_scan(&peer);
+        }
+    }
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    for (i, driver) in cluster.primary_engines.iter().enumerate() {
+        if i >= 2 {
+            assert!(matches!(driver.scan_impl(&scan), Err(Error::Conflict(_))));
+        }
+        let reply = driver.ensure_platform_tables(&aliases_request())?;
+        assert_eq!(reply.tables[0].table_id, ALIASES_ID);
+        for replica in [driver, &cluster.follower_engines[i]] {
+            assert_index_agrees_with_scan(replica);
+            let snap = replica.store.snapshot()?;
+            assert!(snap.get(&probe)?.is_none());
+            assert!(
+                snap.get(&keys::meta_key(ALIASES_ID, MIGRATION_META_SUFFIX)?)?
+                    .is_none()
+            );
+            assert_eq!(count_prefix(&snap, &keys::mig_prefix(ALIASES_ID)?), 0);
+            assert_eq!(
+                count_prefix(&snap, &keys::mig_release_prefix(ALIASES_ID)?),
+                0
+            );
+        }
+        driver.delete_table(ALIASES_ID)?;
+    }
+    cluster.restart();
+    cluster.slab.seal_active_slab()?;
+    cluster.slab.compact()?;
+    for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+        assert_zero_residual_storage(stores, &[ALIASES_ID], &cluster.slab)?;
+    }
+    Ok(())
+}

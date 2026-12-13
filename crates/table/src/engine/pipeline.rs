@@ -65,7 +65,7 @@ pub(super) fn decode_and_project_row(
     }
     let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
     match proj {
-        Some(p) => p.apply(&doc).map(Some),
+        Some(p) => Ok(Some(p.apply_owned(doc))),
         None => Ok(Some(doc)),
     }
 }
@@ -169,9 +169,10 @@ impl TableEngine {
             let returned = self.execute_write_tx_combinable(
                 req.table_id,
                 &ctx,
-                |tx| self.apply_put_item_tx(tx, req, &key, cond.as_ref()),
+                |tx| self.apply_put_item_tx(tx, &schema, req, &key, cond.as_ref()),
                 || {
                     let owned_req = req.clone();
+                    let prepared_schema = schema.clone();
                     let owned_key = key.clone();
                     Box::new(move |eng, tx| {
                         let owned_cond = owned_req
@@ -179,8 +180,14 @@ impl TableEngine {
                             .as_ref()
                             .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
                             .transpose()?;
-                        eng.apply_put_item_tx(tx, &owned_req, &owned_key, owned_cond.as_ref())
-                            .map(CombinableOpResult::Attributes)
+                        eng.apply_put_item_tx(
+                            tx,
+                            &prepared_schema,
+                            &owned_req,
+                            &owned_key,
+                            owned_cond.as_ref(),
+                        )
+                        .map(CombinableOpResult::Attributes)
                     })
                 },
                 CombinableOpResult::into_attributes,
@@ -196,12 +203,13 @@ impl TableEngine {
     fn apply_put_item_tx(
         &self,
         tx: &mut TableWriteTx,
+        prepared: &TableSchema,
         req: &PutItemReq,
         key: &TableKey,
         cond: Option<&CompiledCondition<'_>>,
     ) -> Result<Option<Item>> {
         let now_ms = (self.now_ms)();
-        let schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        let schema = self.prepared_write_schema(tx, prepared)?;
         enforce_split_range_tx(tx, req.table_id, &key.pk)?;
         let r_key = keys::row_key(req.table_id, key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
@@ -257,9 +265,10 @@ impl TableEngine {
             let returned = self.execute_write_tx_combinable(
                 req.table_id,
                 &ctx,
-                |tx| self.apply_update_item_tx(tx, req, &compiled_update, cond.as_ref()),
+                |tx| self.apply_update_item_tx(tx, &schema, req, &compiled_update, cond.as_ref()),
                 || {
                     let owned_req = req.clone();
+                    let prepared_schema = schema.clone();
                     Box::new(move |eng, tx| {
                         let owned_update =
                             CompiledUpdate::compile_with_limit(&owned_req.update, max_item_bytes)?;
@@ -268,8 +277,14 @@ impl TableEngine {
                             .as_ref()
                             .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
                             .transpose()?;
-                        eng.apply_update_item_tx(tx, &owned_req, &owned_update, owned_cond.as_ref())
-                            .map(CombinableOpResult::Attributes)
+                        eng.apply_update_item_tx(
+                            tx,
+                            &prepared_schema,
+                            &owned_req,
+                            &owned_update,
+                            owned_cond.as_ref(),
+                        )
+                        .map(CombinableOpResult::Attributes)
                     })
                 },
                 CombinableOpResult::into_attributes,
@@ -285,12 +300,13 @@ impl TableEngine {
     fn apply_update_item_tx(
         &self,
         tx: &mut TableWriteTx,
+        prepared: &TableSchema,
         req: &UpdateItemReq,
         compiled_update: &CompiledUpdate<'_>,
         cond: Option<&CompiledCondition<'_>>,
     ) -> Result<Option<Item>> {
         let now_ms = (self.now_ms)();
-        let schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        let schema = self.prepared_write_schema(tx, prepared)?;
         let max_item_bytes = schema.max_item_bytes();
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
@@ -333,17 +349,23 @@ impl TableEngine {
             let returned = self.execute_write_tx_combinable(
                 req.table_id,
                 &ctx,
-                |tx| self.apply_delete_item_tx(tx, req, cond.as_ref()),
+                |tx| self.apply_delete_item_tx(tx, &schema, req, cond.as_ref()),
                 || {
                     let owned_req = req.clone();
+                    let prepared_schema = schema.clone();
                     Box::new(move |eng, tx| {
                         let owned_cond = owned_req
                             .condition
                             .as_ref()
                             .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
                             .transpose()?;
-                        eng.apply_delete_item_tx(tx, &owned_req, owned_cond.as_ref())
-                            .map(CombinableOpResult::Attributes)
+                        eng.apply_delete_item_tx(
+                            tx,
+                            &prepared_schema,
+                            &owned_req,
+                            owned_cond.as_ref(),
+                        )
+                        .map(CombinableOpResult::Attributes)
                     })
                 },
                 CombinableOpResult::into_attributes,
@@ -359,11 +381,12 @@ impl TableEngine {
     fn apply_delete_item_tx(
         &self,
         tx: &mut TableWriteTx,
+        prepared: &TableSchema,
         req: &DeleteItemReq,
         cond: Option<&CompiledCondition<'_>>,
     ) -> Result<Option<Item>> {
         let now_ms = (self.now_ms)();
-        let schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        let schema = self.prepared_write_schema(tx, prepared)?;
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
