@@ -2,21 +2,26 @@
 use super::*;
 
 impl PlatformTableAutopilotStore {
-    pub(super) fn read_policy(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
-        let item = self.read_state(MODE_STATE_KEY)?;
+    pub(super) fn read_policy(&self) -> Result<Option<Tier2ApprovalMode>> {
+        let item = self
+            .read_state(MODE_STATE_KEY)
+            .map_err(Error::backend_message)?;
+        let Some(item) = item else {
+            if self.held_epoch().is_none()
+                && self.read_lease().map_err(Error::backend_message)?.is_none()
+            {
+                return Ok(None);
+            }
+            return Err(Error::corruption("missing autopilot policy"));
+        };
         if let Some(epoch) = self.held_epoch()
-            && item
-                .as_ref()
-                .map(|i| parse_u64_attr(i, "fence_epoch"))
-                .transpose()?
-                != Some(epoch)
+            && parse_u64_attr(&item, "fence_epoch").map_err(Error::corruption)? != epoch
         {
-            return Err("autopilot policy epoch does not match lease".into());
+            return Err(Error::corruption(
+                "autopilot policy epoch does not match lease",
+            ));
         }
-        item.as_ref()
-            .map(decode_mode)
-            .transpose()
-            .map(Option::flatten)
+        decode_mode(&item).map(Some)
     }
 
     pub(super) fn save_policy(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
@@ -35,12 +40,19 @@ impl PlatformTableAutopilotStore {
         )
     }
 
-    // Preserve the exact selection observed, including an explicit unselected row.
+    // Preserve the exact selection observed, even during interrupted bootstrap.
     // If the old writer wins first, fail acquisition and retry from a fresh read.
-    pub(super) fn advance_policy_epoch(&self, epoch: u64) -> std::result::Result<(), String> {
-        let (value, condition) = match self.read_state(MODE_STATE_KEY)? {
+    pub(super) fn advance_policy_epoch(&self, lease: &ReplicaLeaseRecord) -> Result<()> {
+        let epoch = lease.fence_epoch;
+        let (value, condition) = match self
+            .read_state(MODE_STATE_KEY)
+            .map_err(Error::backend_message)?
+        {
+            None if lease.policy_init_epoch != 0 => {
+                return Err(Error::corruption("missing initialized autopilot policy"));
+            }
             None => (
-                AttributeValue::Null,
+                AttributeValue::S(self.bootstrap_mode.to_string()),
                 ConditionExpr {
                     expression: format!("attribute_not_exists({STATE_PK_ATTR})"),
                     expr_attr_names: BTreeMap::new(),
@@ -48,9 +60,9 @@ impl PlatformTableAutopilotStore {
                 },
             ),
             Some(item) => {
-                let previous = parse_u64_attr(&item, "fence_epoch")?;
-                if previous >= epoch {
-                    return Err("autopilot policy fence did not advance".into());
+                let previous = parse_u64_attr(&item, "fence_epoch").map_err(Error::corruption)?;
+                if previous < lease.policy_init_epoch || previous >= epoch {
+                    return Err(Error::corruption("invalid autopilot policy fence"));
                 }
                 decode_mode(&item)?;
                 let value = item["mode"].clone();
@@ -66,6 +78,7 @@ impl PlatformTableAutopilotStore {
             }
         };
         self.put_policy(epoch, value, condition)
+            .map_err(Error::backend_message)
     }
 
     fn put_policy(
@@ -85,11 +98,6 @@ impl PlatformTableAutopilotStore {
                 AttributeValue::N(now_ms().to_string()),
             ),
         ]);
-        // A null alone could be a damaged operator selection. Only a deliberately
-        // initialized, unselected row may defer to the configured startup mode.
-        if value == AttributeValue::Null {
-            item.insert("use_config".into(), AttributeValue::Bool(true));
-        }
         item.insert("mode".into(), value);
         self.client
             .tables()
@@ -104,12 +112,10 @@ impl PlatformTableAutopilotStore {
     }
 }
 
-fn decode_mode(item: &Item) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
+fn decode_mode(item: &Item) -> Result<Tier2ApprovalMode> {
     match (item.get("mode"), item.get("use_config")) {
-        (Some(AttributeValue::Null), Some(AttributeValue::Bool(true))) => return Ok(None),
         (Some(AttributeValue::S(value)), None) => Tier2ApprovalMode::parse(value),
         _ => None,
     }
-    .map(Some)
-    .ok_or_else(|| "corrupt autopilot Tier-2 approval mode".to_owned())
+    .ok_or_else(|| Error::corruption("corrupt autopilot Tier-2 approval mode"))
 }

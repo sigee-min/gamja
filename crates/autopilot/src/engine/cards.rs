@@ -23,8 +23,8 @@ struct CardDecisionParams<'a> {
 }
 
 impl AutopilotEngine {
-    /// Restore policy, cards, prescriptions and audit together. Installations without
-    /// an operator selection use the configured mode until the first successful save.
+    /// Restore policy, cards, prescriptions and audit together. The platform store
+    /// persists the configured mode during first lease acquisition.
     pub fn reload_from_durability(&mut self) -> Result<(), AutopilotError> {
         let Some(store) = &self.durability else {
             return Ok(());

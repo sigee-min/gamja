@@ -128,15 +128,13 @@ impl AutopilotNode {
         );
         let ttl_ms = config.replica_lease_ttl_ms;
 
+        let bootstrap_mode = config.ai.tier2_approval_mode;
         let state_store = tokio::task::spawn_blocking(move || -> Result<_> {
-            let store = Arc::new(PlatformTableAutopilotStore::open(
-                platform_tables,
-                holder_id,
-                ttl_ms,
-            )?);
-            store
-                .try_become_leader(autopilot::now_ms())
-                .map_err(Error::backend_message)?;
+            let store = Arc::new(
+                PlatformTableAutopilotStore::open(platform_tables, holder_id, ttl_ms)?
+                    .with_bootstrap_mode(bootstrap_mode),
+            );
+            store.try_become_leader(autopilot::now_ms())?;
             Ok(store)
         })
         .await
