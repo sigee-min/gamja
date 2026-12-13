@@ -238,7 +238,9 @@ fn promotion(case: CrashCase) -> model::Result<()> {
             let mut state = registry(shard)?;
             state.config.upload_ttl = Duration::ZERO;
             if settlement {
-                let (object, id) = settlement::interrupt(Arc::new(state), i);
+                let state = Arc::new(state);
+                let (object, id) = settlement::interrupt(state.clone(), i);
+                settlement::interrupt_force_delete(&state, &id);
                 evidence.push((object, Vec::new(), id));
                 continue;
             }
@@ -823,12 +825,7 @@ fn verify_layers(state: &Arc<State>, proof: &[(String, String, String)]) {
         for (_, id, _) in group {
             let (result, _) = upload::get(state, repo, id, "writer").unwrap();
             assert!(upload::finish(state, repo, id, "writer", &digest).is_err());
-            storage::remove_upload_expired(
-                state,
-                &upload::key(id),
-                &format!("expiry/{:020}/{id}", result.expires),
-            )
-            .unwrap();
+            storage::remove_settled_upload(state, &result).unwrap();
         }
         delete_repo(state, repo, true, None, None).unwrap();
     }
@@ -873,10 +870,13 @@ fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Resu
             }));
             assert!(upload::finish(&state, &repo, &id, "writer", &wire::sha(b"")).is_err());
             assert!(state.tables.before_blob_commit.lock().is_none());
-            let (value, _) = storage::load_upload_kv::<Upload>(&state, &upload::key(&id))
-                .unwrap()
-                .unwrap();
-            assert_eq!(value.phase, if cancel { "canceled" } else { "finalizing" });
+            let stored = storage::load_upload_kv::<Upload>(&state, &upload::key(&id)).unwrap();
+            if cancel {
+                assert_eq!(stored.unwrap().0.phase, "canceled");
+            } else {
+                assert!(stored.is_none());
+            }
+            assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
             assert!(blobs::resolve(&state, &repo, &wire::sha(b"")).is_err());
             assert!(
                 !storage::cleanup_page(&state, storage::CleanupQueue::Blob, 8)

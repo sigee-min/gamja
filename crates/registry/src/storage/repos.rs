@@ -52,6 +52,8 @@ enum DeleteOperation {
     Legacy(String),
     Force {
         force: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        upload_after: Option<String>,
         client_operation: Option<String>,
     },
     IfEmpty {

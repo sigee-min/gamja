@@ -35,6 +35,12 @@ pub(super) fn interrupt(state: Arc<State>, i: usize) -> (String, String) {
         return (intent.key, id);
     }
     upload::append_inline(&state, &id, value, rev, BODY, false).unwrap();
+    if i == 1 {
+        let (value, rev) = storage::load_upload_kv::<Upload>(&state, &k)
+            .unwrap()
+            .unwrap();
+        upload::append_inline(&state, &id, value, rev, BODY, false).unwrap();
+    }
     let pk = upload::part_key(&id, 0);
     let (part, part_rev) = storage::load_upload_kv::<upload::Part>(&state, &pk)
         .unwrap()
@@ -77,18 +83,37 @@ pub(super) fn interrupt(state: Arc<State>, i: usize) -> (String, String) {
     (part.key, id)
 }
 
+// Simulate a foreground producer holding the upload lock. The repository
+// must stay fenced without waiting for the producer or dropping its evidence.
+pub(super) fn interrupt_force_delete(state: &State, id: &str) {
+    let _guard = state.lock_upload(id);
+    assert!(matches!(
+        delete_repo(state, REPO, true, None, None),
+        Err(RepoError::Storage(_))
+    ));
+    assert!(load_repo(state, REPO).is_err());
+    assert!(upload::create(state, REPO, "writer").is_err());
+}
+
 pub(super) fn resume(state: &Arc<State>, i: usize, object: &str, id: &str) {
     assert_eq!(
         state.durable_spool_counters().unwrap(),
-        (u64::from(i < 2), BODY.len() as u64)
+        (
+            u64::from(i < 2),
+            (1 + u64::from(i == 1)) * BODY.len() as u64
+        )
     );
     assert!(quota_stripes::tracked(state, id, object).unwrap());
-    if i == 0 {
-        check_delayed_put(state);
-    }
     if i == 3 {
         // The part credit itself commits but the worker loses its reply.
         *state.tables.after_credit.lock() = Some(Box::new(|| {}));
+    }
+    recover_deletes(state, 16).unwrap();
+    assert!(load_repo(state, REPO).unwrap().is_none());
+    assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
+    assert!(!quota_stripes::tracked(state, id, object).unwrap());
+    if i == 0 {
+        check_delayed_put(state);
     }
     for _ in 0..3 {
         upload::cleanup(state, 16).unwrap();
@@ -117,7 +142,6 @@ pub(super) fn resume(state: &Arc<State>, i: usize, object: &str, id: &str) {
             .objects
             .is_empty()
     );
-    delete_repo(state, REPO, false, None, None).unwrap();
 }
 
 pub(super) fn verify_restart(state: &State, shard: &pool::MicroStoreShard) -> model::Result<()> {

@@ -1,4 +1,6 @@
-use crate::support::{IMAGE, Running, load_upload_val, path, pool};
+use crate::support::{
+    DATASET, IMAGE, Running, list_upload_keys, load_upload_val, path, pool, save_upload_val,
+};
 use contracts::table::{
     AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, KeyCondition,
     KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
@@ -308,7 +310,7 @@ async fn ecr_standalone_get_authorization_token_fails_closed() {
 }
 
 #[tokio::test]
-async fn ecr_delete_repository_removes_catalog_but_retains_staging_ownership() {
+async fn ecr_delete_repository_reclaims_catalog_and_staging() {
     let dir = tempdir().unwrap();
     let p = pool(&dir.path().join("ecr-delete.img"));
     let srv = Running::start(&p).await;
@@ -367,7 +369,8 @@ async fn ecr_delete_repository_removes_catalog_but_retains_staging_ownership() {
     // Also stage an upload session and a manifest-gc marker to distinguish private ownership from catalog cleanup.
     let upload_loc = srv.begin("cleanup/app").await;
     let key = format!("upload/{}", path(&upload_loc).rsplit('/').next().unwrap());
-    let staged = load_upload_val(&srv.tables, &key).unwrap();
+    assert_eq!(srv.patch(&upload_loc, b"pending", None).await.status, 202);
+    assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (1, 7));
     let gc_tid = srv
         .tables
         .ensure_table(&contracts::table::platform_specs::registry_gc_spec())
@@ -466,8 +469,11 @@ async fn ecr_delete_repository_removes_catalog_but_retains_staging_ownership() {
         ),
         0
     );
-    // Completed blob uploads can also have retained rows. Check the active session itself.
-    assert_eq!(load_upload_val(&srv.tables, &key).unwrap(), staged);
+    assert!(load_upload_val(&srv.tables, &key).is_none());
+    assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (0, 0));
+    for prefix in ["upload/", "part/", "gc/", "expiry/", "intent/"] {
+        assert!(list_upload_keys(&srv.tables, prefix).is_empty(), "{prefix}");
+    }
 
     // Deleting again returns RepositoryNotFoundException.
     let (status, _, body) = ecr_call(
@@ -480,6 +486,86 @@ async fn ecr_delete_repository_removes_catalog_but_retains_staging_ownership() {
     assert_eq!(status, 400);
     assert_eq!(body["__type"], "RepositoryNotFoundException");
 
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ecr_force_delete_resumes_partial_cleanup_without_double_credit() {
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("force-retry.img");
+    let p = pool(&image);
+    let srv = Running::start(&p).await;
+    let sibling = srv.begin("sibling/app").await;
+    assert_eq!(srv.patch(&sibling, b"live", None).await.status, 202);
+    let (status, _, created) = ecr_call(
+        &srv,
+        "CreateRepository",
+        json!({"repositoryName": "retry/app"}),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let request = json!({
+        "repositoryName": "retry/app",
+        "force": true,
+        "expectedIncarnation": created["repository"]["incarnation"].as_str().unwrap(),
+    });
+    let loc = srv.begin("retry/app").await;
+    for bytes in [b"one", b"two"] {
+        assert_eq!(srv.patch(&loc, bytes, None).await.status, 202);
+    }
+    let id = path(&loc).rsplit('/').next().unwrap().to_owned();
+    let part = format!("part/{id}/00000001");
+    let saved = load_upload_val(&srv.tables, &part).unwrap();
+    let mut invalid: Value = serde_json::from_slice(&saved).unwrap();
+    invalid["object_version"] = json!("wrong-version");
+    save_upload_val(&srv.tables, &part, &serde_json::to_vec(&invalid).unwrap());
+    for _ in 0..2 {
+        let (status, _, _) =
+            ecr_call(&srv, "DeleteRepository", request.clone(), Some("writer")).await;
+        assert_eq!(status, 400);
+        let upload = load_upload_val(&srv.tables, &format!("upload/{id}")).unwrap();
+        let upload: Value = serde_json::from_slice(&upload).unwrap();
+        assert_eq!(upload["phase"], "canceled");
+        assert_eq!(upload["cleanup"], 1);
+        assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (1, 7));
+        assert!(load_upload_val(&srv.tables, &format!("part/{id}/00000000")).is_none());
+        assert!(load_upload_val(&srv.tables, &part).is_some());
+        assert!(load_upload_val(&srv.tables, &format!("gc/{id}")).is_some());
+    }
+    save_upload_val(&srv.tables, &part, &saved);
+    assert_eq!(
+        ecr_call(&srv, "DeleteRepository", request.clone(), Some("writer"))
+            .await
+            .0,
+        200
+    );
+    srv.stop().await;
+    drop(p);
+
+    let p = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
+    let srv = Running::start(&p).await;
+    assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (1, 4));
+    let objects = p.tenant_protocol_objects("registry-blobs").unwrap();
+    assert!(
+        objects
+            .list_objects(DATASET, &format!("upload-data/{id}/"), None, 1)
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    assert!(load_upload_val(&srv.tables, &format!("upload/{id}")).is_none());
+    assert!(load_upload_val(&srv.tables, &part).is_none());
+    assert_eq!(srv.patch(&sibling, b"!", None).await.status, 202);
+    let replacement = srv.begin("retry/app").await;
+    assert_ne!(
+        ecr_call(&srv, "DeleteRepository", request, Some("writer"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(srv.patch(&replacement, b"new", None).await.status, 202);
+    assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (2, 8));
     srv.stop().await;
 }
 
@@ -964,6 +1050,8 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
         assert_eq!(status, 200);
     }
 
+    let live = srv.begin("target/app").await;
+    let live_id = path(&live).rsplit('/').next().unwrap().to_owned();
     let uploads_tid = srv
         .tables
         .ensure_table(&contracts::table::platform_specs::registry_uploads_spec())
@@ -987,7 +1075,7 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
     let other_count = MAX_QUERY_LIMIT + 5;
     let mut ops = Vec::with_capacity(other_count + 4);
     for i in 0..other_count {
-        let id = format!("0000-{i:04}");
+        let id = format!("!legacy-{i:04}");
         let val = serde_json::to_vec(&json!({
             "id": id,
             "repo": "other/app",
@@ -1076,6 +1164,9 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
             .is_some()
     };
 
+    assert!(!has_row("upload", &live_id));
+    assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (0, 0));
+
     // Name-only legacy metadata cannot prove ownership. Keep all evidence.
     assert!(has_row("upload", target_id));
     assert!(has_row("part", &target_part_sk));
@@ -1083,8 +1174,11 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
     assert!(has_row("expiry", &target_expiry_sk));
 
     // Unrelated repository uploads remain intact.
-    assert!(has_row("upload", "0000-0000"));
-    assert!(has_row("upload", &format!("0000-{:04}", other_count - 1)));
+    assert!(has_row("upload", "!legacy-0000"));
+    assert!(has_row(
+        "upload",
+        &format!("!legacy-{:04}", other_count - 1)
+    ));
 
     srv.stop().await;
 }

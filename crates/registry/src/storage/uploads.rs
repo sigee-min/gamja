@@ -1,3 +1,6 @@
+mod pages;
+pub(crate) use pages::{CleanupQueue, cleanup_page, pending_intents, repo_uploads};
+
 use super::{
     encoded, extract_val, map_table_err,
     quota_stripes::{self, transact_with_upload_slot_dec, transact_with_upload_slot_inc},
@@ -10,8 +13,8 @@ use crate::{
     wire::{Error, Result},
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
-    MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey, TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyScalar, ReturnValues,
+    TableKey, TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
 use serde::{Serialize, de::DeserializeOwned};
@@ -438,6 +441,9 @@ pub(crate) fn settle_intent(state: &State, key: &str, intent: &Intent, rev: Chun
 }
 
 pub(crate) fn clear_gc_marker(state: &State, key: &str) -> Result<()> {
+    if !matches!(split_kind_key(key).0, "gc" | "expiry") {
+        return Err(Error::unknown());
+    }
     let tid = state.tables.uploads().map_err(map_table_err)?;
     state
         .tables
@@ -453,13 +459,14 @@ pub(crate) fn clear_gc_marker(state: &State, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &str) -> Result<()> {
+pub(crate) fn remove_settled_upload(state: &State, expected: &Upload) -> Result<()> {
+    let upload_k = &upload::key(&expected.binding.id);
     let Some((value, rev)) = load_upload_kv::<Upload>(state, upload_k)? else {
         return Ok(());
     };
-    if upload_k != upload::key(&value.binding.id)
+    if value.binding != expected.binding
         || !matches!(value.phase.as_str(), "complete" | "canceled")
-        || expiry_k != quota_stripes::expiry(&value)
+        || value.expires != expected.expires
         || value.cleanup != value.parts
     {
         return Err(Error::unknown());
@@ -469,84 +476,11 @@ pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &st
         remove(state, upload_k, rev)?,
         TransactWriteAction::Delete {
             table_id: state.tables.uploads()?,
-            key: upload_key(expiry_k),
+            key: upload_key(&quota_stripes::expiry(&value)),
             condition: None,
         },
     ])?;
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CleanupQueue {
-    Intent,
-    Gc,
-    Expiry,
-    Blob,
-    Credit,
-}
-
-/// A deleted boundary is still a valid lower bound. Advance before processing
-/// so quarantined rows and transient failures cannot monopolize the worker.
-pub(crate) fn cleanup_page(
-    state: &State,
-    queue: CleanupQueue,
-    limit: usize,
-) -> Result<Vec<String>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let kind = match queue {
-        CleanupQueue::Intent => "intent",
-        CleanupQueue::Gc => "gc",
-        CleanupQueue::Expiry => "expiry",
-        CleanupQueue::Blob => "blob-gc",
-        CleanupQueue::Credit => "credit",
-    };
-    let cursor = &state.tables.upload_after[queue as usize];
-    let after = cursor.lock().clone();
-    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
-    let expression = if let Some(sk) = after {
-        vals.insert(":a".into(), AttributeValue::S(sk));
-        "record_kind = :k AND item_key > :a"
-    } else {
-        "record_kind = :k"
-    };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: state.tables.uploads().map_err(map_table_err)?,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expression.into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: limit.min(MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
-    *cursor.lock() = match resp.last_evaluated_key {
-        Some(TableKey {
-            sk: Some(KeyScalar::String(sk)),
-            ..
-        }) => Some(sk),
-        Some(_) => return Err(Error::unknown()),
-        None => None,
-    };
-    resp.items
-        .into_iter()
-        .map(|item| match item.get("item_key") {
-            Some(AttributeValue::S(sk)) => Ok(format!("{kind}/{sk}")),
-            _ => Err(Error::unknown()),
-        })
-        .collect()
 }
 
 #[cfg(test)]
