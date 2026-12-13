@@ -49,6 +49,22 @@ impl Default for CandidateCache {
     }
 }
 
+impl CandidateCache {
+    fn get_or_collect(
+        &self,
+        window: Window,
+        collect: impl FnOnce() -> Result<Candidates>,
+    ) -> Result<Arc<Candidates>> {
+        if let Some(keys) = self.0.get(&window) {
+            return Ok(keys);
+        }
+        // A different window can hold the entire budget. Drop expired cache
+        // references before even fetching the first page. Readers retain theirs.
+        self.0.purge_expired();
+        collect().map(Arc::new)
+    }
+}
+
 pub(super) struct HistoryScan {
     window: Window,
     sorted: Arc<Candidates>,
@@ -73,10 +89,8 @@ impl HistoryScan {
                 None => branch::view::effective_latest_gen(ctx.snap)?,
             },
         };
-        let sorted = match after.and_then(|_| ctx.registry.history.0.get(&window)) {
-            Some(keys) => keys,
-            None => Arc::new(collect(ctx, prefix, lower, upper)?),
-        };
+        let cache = &ctx.registry.history;
+        let sorted = cache.get_or_collect(window, || collect(ctx, prefix, lower, upper))?;
         let position = after.map_or(0, |key| {
             sorted.keys.partition_point(|k| k.as_slice() <= key)
         });
@@ -125,9 +139,16 @@ fn collect(
             if entry.key.starts_with(prefix) && !keys.contains(&entry.key) {
                 // Charge the key and scratch for both the tree and packed vector.
                 let bytes = entry.key.capacity() + 3 * size_of::<Vec<u8>>();
-                memory.resize(memory.bytes().checked_add(bytes).ok_or_else(|| {
+                let next = memory.bytes().checked_add(bytes).ok_or_else(|| {
                     Error::ResourceExhausted("diff candidate size overflow".into())
-                })?)?;
+                })?;
+                // A window may have expired during a long scan.
+                if let Err(err) = memory.resize(next) {
+                    if ctx.registry.history.0.purge_expired() == 0 {
+                        return Err(err);
+                    }
+                    memory.resize(next)?;
+                }
                 keys.insert(entry.key);
             }
         }
@@ -145,3 +166,6 @@ fn collect(
         _memory: memory,
     })
 }
+
+#[cfg(test)]
+mod tests;
