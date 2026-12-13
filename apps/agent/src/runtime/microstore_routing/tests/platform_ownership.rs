@@ -327,7 +327,7 @@ fn exercise_groups(only_b: bool) -> Result<()> {
         b.attach_decision_peers(move |group| agents.table_client_for_group(group))?;
         for (router, pair) in [(&a, &left), (&b, &right)] {
             let quorum = pair.quorum.clone();
-            router.attach_primary_term(move || Ok(quorum.term()))?;
+            router.attach_leader_term(move || Ok(quorum.term()))?;
         }
         let tx = TransactWriteReq {
             client_request_token: Some("platform-owner-retry".into()),

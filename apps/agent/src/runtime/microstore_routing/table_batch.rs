@@ -260,7 +260,7 @@ type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
 
 #[derive(Default)]
 pub(super) struct DecisionRoutes {
-    primary_term: OnceLock<Box<dyn Fn() -> Result<AuthorityTerm> + Send + Sync>>,
+    leader_term: OnceLock<Box<dyn Fn() -> Result<AuthorityTerm> + Send + Sync>>,
     decision_table: OnceLock<TableId>,
     peer: OnceLock<Box<DecisionPeer>>,
     standalone_owner: OnceLock<Box<dyn Fn(ReplicaGroupId) -> bool + Send + Sync>>,
@@ -268,7 +268,7 @@ pub(super) struct DecisionRoutes {
 
 impl DecisionRoutes {
     pub(super) fn local(&self, group: ReplicaGroupId) -> Result<Option<DecisionAuthority>> {
-        self.primary_term
+        self.leader_term
             .get()
             .map(|term| {
                 Ok(DecisionAuthority {
@@ -332,7 +332,7 @@ impl MicroStoreTableRouter {
 
     pub(crate) fn attach_decision_cluster(&self, cluster: &Arc<ReplicationCluster>) -> Result<()> {
         let cluster = Arc::downgrade(cluster);
-        self.attach_primary_term(move || {
+        self.attach_leader_term(move || {
             cluster
                 .upgrade()
                 .ok_or_else(|| Error::outcome_unknown("replication stopped"))?
@@ -340,12 +340,12 @@ impl MicroStoreTableRouter {
         })
     }
 
-    pub(super) fn attach_primary_term(
+    pub(super) fn attach_leader_term(
         &self,
         term: impl Fn() -> Result<AuthorityTerm> + Send + Sync + 'static,
     ) -> Result<()> {
         self.decision_routes
-            .primary_term
+            .leader_term
             .set(Box::new(term))
             .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
     }
@@ -363,7 +363,7 @@ impl MicroStoreTableRouter {
     fn owns_participant_group(&self, group: ReplicaGroupId) -> bool {
         // An enrolled standalone agent has no configured replica group. Its
         // runtime default is not evidence of ownership of a controller route.
-        if self.config.enrolled && self.decision_routes.primary_term.get().is_none() {
+        if self.config.enrolled && self.decision_routes.leader_term.get().is_none() {
             return self
                 .decision_routes
                 .standalone_owner
