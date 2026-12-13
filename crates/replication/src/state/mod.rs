@@ -11,7 +11,6 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use pending_delete::PendingShardDeleteKey;
 pub use store::ReplState;
 
 use contracts::{
@@ -20,6 +19,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 
 pub const META_KEY: &[u8] = b"\x80repl/meta/v1";
 pub const PENDING_SHARD_DELETE_PREFIX: &[u8] = contracts::storage::PENDING_SHARD_DELETE_KEY_PREFIX;
@@ -98,6 +98,42 @@ impl PendingShardDelete {
             ));
         }
         Ok(())
+    }
+}
+
+/// Canonical lexicographic key for `\x80repl/pending-shard-delete/v1/` entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingShardDeleteKey {
+    pub(crate) slab_id: SlabId,
+    pub(crate) shard_index: u8,
+    pub(crate) target_replica: ReplicaId,
+}
+
+impl PendingShardDeleteKey {
+    fn sort_tuple(self) -> (u64, u8, [u8; 16]) {
+        (self.slab_id.0, self.shard_index, self.target_replica.0)
+    }
+}
+
+impl Ord for PendingShardDeleteKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_tuple().cmp(&other.sort_tuple())
+    }
+}
+
+impl PartialOrd for PendingShardDeleteKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl From<PendingShardDelete> for PendingShardDeleteKey {
+    fn from(entry: PendingShardDelete) -> Self {
+        Self {
+            slab_id: entry.slab_id,
+            shard_index: entry.shard_index,
+            target_replica: entry.target_replica,
+        }
     }
 }
 
