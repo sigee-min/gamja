@@ -167,7 +167,6 @@ impl contracts::storage::KvDurabilityPort for ReplicatedTableKvBridge {
 /// Reusable `K = DEFAULT_TEST_SHARD_COUNT` (`4`) multi-shard `TableEngine` cluster fixture
 /// with Primary/Follower replication, process restart, and real `SlabFabric` / `CasIndex`.
 pub struct K4TableCluster {
-    pub dir: Option<tempfile::TempDir>,
     pub primary_paths: Vec<std::path::PathBuf>,
     pub follower_paths: Vec<std::path::PathBuf>,
     pub primary_stores: Vec<Arc<Store>>,
@@ -175,6 +174,8 @@ pub struct K4TableCluster {
     pub primary_engines: Vec<TableEngine>,
     pub follower_engines: Vec<TableEngine>,
     pub slab: Arc<replication::slab::SlabFabric>,
+    // Drop last so fixture-owned images survive restarts and all cluster handles close first.
+    pub _owned_dir: Option<tempfile::TempDir>,
 }
 
 impl K4TableCluster {
@@ -206,7 +207,6 @@ impl K4TableCluster {
             }
         }
         let mut cluster = Self {
-            dir,
             primary_paths,
             follower_paths,
             primary_stores: Vec::new(),
@@ -214,6 +214,7 @@ impl K4TableCluster {
             primary_engines: Vec::new(),
             follower_engines: Vec::new(),
             slab,
+            _owned_dir: dir,
         };
         cluster.restart();
         Ok(cluster)

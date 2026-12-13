@@ -191,7 +191,7 @@ async fn publication_survives_abort_restart_and_follower_promotion() -> Result<(
     let (primaries, followers) = committed.split_at(cluster.shard_count());
     assert!(primaries == followers, "replicas diverged");
     // Drop every engine, store and slab before handing the images to a new process.
-    let dir = Arc::into_inner(cluster).unwrap().dir.unwrap();
+    let dir = Arc::into_inner(cluster).unwrap()._owned_dir.unwrap();
     save_expected(dir.path(), committed, winner)?;
     let module = module_path!().split_once("::").unwrap().1;
     for phase in ["recover", "promote", "verify"] {
