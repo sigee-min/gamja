@@ -7,6 +7,7 @@ mod owner;
 mod runtime;
 pub(crate) mod slot_window;
 pub(crate) mod table_kv;
+mod table_kv_cow;
 pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{

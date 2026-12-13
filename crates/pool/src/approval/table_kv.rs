@@ -2,11 +2,14 @@
 
 mod deadline;
 mod retirement;
-use super::{TableKvProjectObserver, acquisition};
+use super::{
+    TableKvProjectObserver, acquisition,
+    table_kv_cow::{apply_cow_kv_ops_to_store, is_cow_gen_key},
+};
 use bytes::Bytes;
 use contracts::{
     storage::{Tkv1Decoder, is_authoritative_kv_key},
-    table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits},
+    table::{TKV1_MAGIC, TableKvOp, Tkv1Limits},
 };
 pub(super) use deadline::{commit_before, decide_batch, has_deadline};
 use model::{Error, Result};
@@ -49,7 +52,7 @@ impl super::Runtime {
 }
 
 #[derive(Clone, Copy)]
-enum ApplyMode {
+pub(super) enum ApplyMode {
     Local,
     Approved(Option<ProjectionOrigin>),
 }
@@ -69,26 +72,8 @@ fn approved_projection_error(error: Error) -> Error {
     }
 }
 
-const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
-const LOCAL_SCHEMA_KEY_LEN: usize = TABLE_KEY_PREFIX.len() + 8 + b"/meta/schema".len();
-
-fn is_ddl_schema_key(key: &[u8]) -> bool {
-    key.starts_with(GLOBAL_SCHEMA_TABLES_PREFIX)
-        || (key.starts_with(TABLE_KEY_PREFIX)
-            && key.len() == LOCAL_SCHEMA_KEY_LEN
-            && key.ends_with(b"/meta/schema"))
-}
-
 pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
     is_authoritative_kv_key(key) || branch::keys::is_internal_branch_key(key)
-}
-
-fn is_cow_gen_key(key: &[u8]) -> bool {
-    is_ddl_schema_key(key)
-        || key.starts_with(branch::keys::HIST)
-        || key.starts_with(branch::keys::HIST_GEN)
-        || key.starts_with(branch::keys::PIN)
-        || key == branch::keys::MAIN_LAST_GEN
 }
 
 pub(crate) fn matches(decision: &Decision<'_>) -> bool {
@@ -183,7 +168,14 @@ pub(super) fn apply_tkv1_with_generation(store: &Store, bytes: &[u8]) -> Result<
         return store.generation().map(Some);
     }
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation, None, ApplyMode::Local, ProjectionSlabs::default())
+    apply_ops_to_store(
+        store,
+        decoder,
+        &reservation,
+        None,
+        ApplyMode::Local,
+        ProjectionSlabs::default(),
+    )
 }
 
 fn project_tkv1_decoder<'a>(
@@ -198,57 +190,6 @@ fn project_tkv1_decoder<'a>(
         ));
     }
     Ok(decoder)
-}
-
-fn apply_cow_kv_ops_to_store(
-    store: &Store,
-    guards: &[KvGuard<'_>],
-    ops: &[KvOp<'_>],
-    mode: ApplyMode,
-) -> Result<Option<u64>> {
-    let puts_pin = ops
-        .iter()
-        .any(|op| matches!(op, KvOp::Put(k, _) if k.starts_with(branch::keys::PIN)));
-    let deletes_pin = ops
-        .iter()
-        .any(|op| matches!(op, KvOp::Delete(k) if k.starts_with(branch::keys::PIN)));
-    if puts_pin {
-        crate::branch::pin_cache_for_store(store.id()).note_pin_created();
-    }
-    let operation = |tx: &mut Transaction<'_>| {
-        for &guard in guards {
-            let ok = match guard {
-                KvGuard::Absent(key) => tx.get(key)?.is_none(),
-                KvGuard::Equal(key, expected) => tx.get(key)?.as_deref() == Some(expected),
-            };
-            if !ok {
-                if let ApplyMode::Approved(Some(origin)) = mode {
-                    tx.put(&origin.key(), origin.value())?;
-                }
-                return Ok(false);
-            }
-        }
-        for op in ops {
-            match op {
-                KvOp::Put(k, v) => tx.put(k, v)?,
-                KvOp::Delete(k) => tx.delete(k)?,
-            }
-        }
-        Ok(true)
-    };
-    let timeout = Duration::from_secs(10);
-    let res = match mode {
-        ApplyMode::Local => store.transaction_wait_with_generation(timeout, operation),
-        ApplyMode::Approved(_) => {
-            store.approved_cow_transaction_wait_with_generation(timeout, operation)
-        }
-    };
-    if ((res.is_err() || matches!(res, Ok((false, _)))) && puts_pin)
-        || (matches!(res, Ok((true, _))) && deletes_pin)
-    {
-        crate::branch::pin_cache_for_store(store.id()).note_pin_deleted();
-    }
-    res.map(|(applied, generation)| applied.then_some(generation))
 }
 
 struct ApplyReservation {
@@ -491,7 +432,10 @@ impl TableKvPreparedContext {
             None,
             origin,
             decision.mutation,
-            ProjectionSlabs { replay: None, fabric },
+            ProjectionSlabs {
+                replay: None,
+                fabric,
+            },
         )
         .map_err(approved_projection_error)?;
         self.applied
@@ -636,7 +580,10 @@ pub(crate) fn project(
         observer.as_deref().and_then(Option::as_ref),
         origin,
         decision.mutation,
-        ProjectionSlabs { replay: slab, fabric },
+        ProjectionSlabs {
+            replay: slab,
+            fabric,
+        },
     )
     .map_err(approved_projection_error)
     .map(drop)
