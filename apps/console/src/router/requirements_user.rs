@@ -98,6 +98,12 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
     ),
     exact_r(
         M::Post,
+        "/console/api/user/functions/dead-letters/permission",
+        lambda_actions::REDRIVE_DEAD_LETTERS,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Post,
         "/console/api/user/functions/dead-letters/redrive",
         lambda_actions::REDRIVE_DEAD_LETTERS,
         B::BodyScoped,
