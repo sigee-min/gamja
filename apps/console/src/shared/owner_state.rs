@@ -19,7 +19,10 @@ use model::Result;
 #[cfg(any(test, feature = "user"))]
 use std::collections::BTreeMap;
 #[cfg(any(test, feature = "user"))]
-use std::mem;
+pub(crate) struct OwnerPage {
+    pub rows: Vec<Result<(String, Vec<u8>)>>,
+    pub next: Option<TableKey>,
+}
 
 #[cfg(feature = "user")]
 const KIND_TABLE_OWNER: &str = "table";
@@ -62,6 +65,8 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     /// non-UTF-8 or non-canonical values fail closed in `BranchOwner::parse`).
     #[cfg(feature = "user")]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>>;
+    #[cfg(feature = "user")]
+    fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage>;
     /// Migration-only point lookup of a single legacy `"branch"` row for pre-activation GJBR01
     /// read-only authorization.
     #[cfg(feature = "user")]
@@ -142,41 +147,74 @@ impl TableOwnerStateBackend {
     }
 
     #[cfg(any(test, feature = "user"))]
-    fn list_records(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    fn record_value(mut item: Item) -> Result<Vec<u8>> {
+        match item.remove("val") {
+            Some(AttributeValue::B(raw)) => Ok(raw),
+            _ => Err(Error::corruption("missing or invalid owner value")),
+        }
+    }
+
+    #[cfg(any(test, feature = "user"))]
+    fn record_page(&self, kind: &str, cursor: Option<TableKey>) -> Result<OwnerPage> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
+        let request = QueryReq {
+            table_id,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "resource_kind = :k".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":k".to_owned(),
+                    AttributeValue::S(kind.to_owned()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            scan_index_forward: true,
+            consistent_read: true,
+            limit: MAX_QUERY_LIMIT,
+            exclusive_start_key: cursor,
+        };
+        let resp = self.tables.tables().query(&request)?;
+        if let Some(next) = &resp.last_evaluated_key {
+            let Some(KeyScalar::String(id)) = &next.sk else {
+                return Err(Error::corruption("missing owner continuation sort key"));
+            };
+            if !matches!(&next.pk, KeyScalar::String(pk) if pk == kind)
+                || matches!(request.exclusive_start_key, Some(TableKey { sk: Some(KeyScalar::String(ref previous)), .. }) if previous >= id)
+            {
+                return Err(Error::corruption("invalid or stalled owner continuation"));
+            }
+        }
+
+        let rows = resp
+            .items
+            .into_iter()
+            .map(|mut item| {
+                let Some(AttributeValue::S(id)) = item.remove("resource_id") else {
+                    return Err(Error::corruption("missing or invalid owner resource_id"));
+                };
+                Ok((id, Self::record_value(item)?))
+            })
+            .collect();
+        Ok(OwnerPage {
+            rows,
+            next: resp.last_evaluated_key,
+        })
+    }
+
+    #[cfg(any(test, feature = "user"))]
+    fn list_records(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_OWNER_SCAN_PAGES {
-            let mut resp = self.tables.tables().query(&QueryReq {
-                table_id,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "resource_kind = :k".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":k".to_owned(),
-                        AttributeValue::S(kind.to_owned()),
-                    )]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                scan_index_forward: true,
-                consistent_read: true,
-                limit: MAX_QUERY_LIMIT,
-                exclusive_start_key: mem::take(&mut cursor),
-            })?;
-            for item in resp.items.drain(..) {
-                if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-                    (item.get("resource_id"), item.get("val"))
-                {
-                    out.push((sk.clone(), val.clone()));
-                }
-            }
-            if resp.last_evaluated_key.is_none() {
+            let page = self.record_page(kind, cursor)?;
+            out.extend(page.rows.into_iter().flatten());
+            cursor = page.next;
+            if cursor.is_none() {
                 return Ok(out);
             }
-            cursor = resp.last_evaluated_key;
         }
         Err(Error::ResourceExhausted(
             format!(
@@ -278,14 +316,15 @@ impl OwnerStateBackend for TableOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
+    fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage> {
+        self.record_page(KIND_LEGACY_BRANCH_OWNER, cursor)
+    }
+
+    #[cfg(feature = "user")]
     fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
-        let Some(mut item) = self.get_record(KIND_LEGACY_BRANCH_OWNER, branch_id)? else {
-            return Ok(None);
-        };
-        let Some(AttributeValue::B(raw)) = item.remove("val") else {
-            return Err(Error::corruption("missing legacy branch owner value"));
-        };
-        Ok(Some(raw))
+        self.get_record(KIND_LEGACY_BRANCH_OWNER, branch_id)?
+            .map(Self::record_value)
+            .transpose()
     }
 
     #[cfg(feature = "user")]
@@ -375,6 +414,11 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
 
     #[cfg(feature = "user")]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(feature = "user")]
+    fn legacy_branch_page(&self, _cursor: Option<TableKey>) -> Result<OwnerPage> {
         Err(controller_unavailable())
     }
 
@@ -504,6 +548,19 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
+    fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage> {
+        assert!(cursor.is_none());
+        Ok(OwnerPage {
+            rows: self
+                .load_legacy_branch_owners()?
+                .into_iter()
+                .map(Ok)
+                .collect(),
+            next: None,
+        })
+    }
+
+    #[cfg(feature = "user")]
     fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .state
@@ -599,6 +656,29 @@ pub(crate) mod tests {
                 Some(AttributeValue::S(k)) => k.as_str(),
                 _ => "unknown",
             };
+            #[cfg(feature = "user")]
+            if kind == KIND_LEGACY_BRANCH_OWNER {
+                // Exercise the real in-memory table's exclusive cursor with a small
+                // byte budget, independent of the requested row count.
+                use contracts::table::{MAX_ITEM_BYTES, validated_item_bytes};
+                let mut page = self.inner.query(req)?;
+                let mut remaining = 80usize;
+                for (index, item) in page.items.iter().enumerate() {
+                    let bytes = validated_item_bytes(item, MAX_ITEM_BYTES)?;
+                    if bytes > remaining && index > 0 {
+                        let Some(AttributeValue::S(id)) = page.items[index - 1].get("resource_id")
+                        else {
+                            panic!("expected owner sort key");
+                        };
+                        page.last_evaluated_key = Some(TableOwnerStateBackend::key(kind, id));
+                        page.items.truncate(index);
+                        page.scanned_count = index;
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(bytes);
+                }
+                return Ok(page);
+            }
             let resource_id = format!("res-{page_idx:03}");
             let mut item = Item::new();
             item.insert("resource_kind".into(), AttributeValue::S(kind.into()));

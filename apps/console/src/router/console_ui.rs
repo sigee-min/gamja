@@ -139,7 +139,7 @@ fn console_session_id(session: &ConsoleHttpAuth) -> String {
 }
 
 fn parse_audit_query(query: &str) -> Result<(u64, usize)> {
-    let params = parse_query(query);
+    let params = parse_query(query)?;
     let after_seq = params
         .get("after_seq")
         .map(|v| v.parse::<u64>())

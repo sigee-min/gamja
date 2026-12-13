@@ -26,14 +26,14 @@ impl AdminRouterState {
         let autorag = &self.catalogs.autorag;
         match (is_get, is_post, path) {
             (true, false, "/console/api/admin/autorag") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let bucket = query_param(&params, "bucket");
                 let policy_id = query_param(&params, "policy_id");
                 let policies = autorag.list_statuses(bucket, policy_id)?;
                 Ok(serde_json::json!({ "policies": policies }))
             }
             (true, false, "/console/api/admin/autorag/dlq") => {
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let policy_id = query_param(&params, "policy_id");
                 let limit = parse_dlq_limit(&params)?;
                 let after = query_param(&params, "after");
@@ -43,7 +43,7 @@ impl AdminRouterState {
                 if p.starts_with("/console/api/admin/autorag/") && p.ends_with("/dlq") =>
             {
                 let policy_id = parse_dlq_get_policy_id(p, "/console/api/admin/autorag/")?;
-                let params = parse_query(query);
+                let params = parse_query(query)?;
                 let limit = parse_dlq_limit(&params)?;
                 let after = query_param(&params, "after");
                 let page = autorag.list_dlq(Some(&policy_id), limit, after)?;

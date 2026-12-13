@@ -25,8 +25,8 @@ pub(crate) fn to_val<T: Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(Error::backend)
 }
 
-pub(crate) fn parse_query(query: &str) -> BTreeMap<String, String> {
-    model::encoding::parse_urlencoded_map(query.as_bytes(), 16)
+pub(crate) fn parse_query(query: &str) -> Result<BTreeMap<String, String>> {
+    model::encoding::parse_urlencoded_map_strict(query.as_bytes(), 16, None)
 }
 
 pub(crate) fn query_param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
