@@ -125,6 +125,9 @@ impl Pool {
                 "dataset is reserved for protocol state".into(),
             ));
         }
+        if create && self.metadata.is_retired(dataset)? {
+            return Err(Error::DatasetRetiring);
+        }
         self.check_files_move(dataset)?;
         let shard = dataset_shard(dataset);
         if let Some(existing) = self.files.get_cached(shard, &dataset) {

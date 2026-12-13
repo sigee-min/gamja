@@ -12,6 +12,7 @@ impl MetadataPort for MetadataStore {
         request.validate()?;
         let key = operation_key(request.dataset_id, request.operation_id);
         let transaction = self.database.begin_write()?;
+        Self::check_active(&transaction, request.dataset_id)?;
         {
             let mut table = transaction.open_table(OPERATIONS)?;
             let existing = table

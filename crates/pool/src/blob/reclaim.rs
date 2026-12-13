@@ -114,7 +114,17 @@ impl NativeBlob {
 
     /// Drain up to `limit` remaining native manifest/stage/shared-manifest/retired rows for
     /// `dataset` during dataset retirement, releasing all referenced slab `ExtentPtr`s.
-    pub fn purge_dataset_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+    #[cfg(test)]
+    pub(crate) fn purge_dataset_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+        self.apply_dataset_purge(dataset, limit, |_, _| Ok(()))
+    }
+
+    pub(crate) fn apply_dataset_purge(
+        &self,
+        dataset: DatasetId,
+        limit: usize,
+        acknowledge: impl FnOnce(&mut dyn kv::RawKv, usize) -> Result<()>,
+    ) -> Result<usize> {
         let limit = limit.clamp(1, 64);
         let _active = self.enter()?;
         let pending = pending_release_key(dataset);
@@ -168,27 +178,24 @@ impl NativeBlob {
             tx.delete(k)?;
             deleted += 1;
         }
-        if deleted > 0 {
-            let intent = if released_ptrs.is_empty() {
-                None
-            } else {
-                build_release_intent_entry_with_op_id(
-                    b"pool-dataset-retire",
-                    &del_keys[0],
-                    new_release_intent_op_id()?,
-                    &released_ptrs,
-                )?
-            };
-            if let Some((key, value)) = &intent {
-                tx.put(key, value)?;
-                tx.put(&pending, key)?;
-            }
-            tx.commit()?;
-            if intent.is_some() {
-                self.finish_dataset_release(&pending)?;
-            }
+        acknowledge(&mut tx, deleted)?;
+        let intent = if released_ptrs.is_empty() {
+            None
         } else {
-            tx.abort()?;
+            build_release_intent_entry_with_op_id(
+                b"pool-dataset-retire",
+                &del_keys[0],
+                new_release_intent_op_id()?,
+                &released_ptrs,
+            )?
+        };
+        if let Some((key, value)) = &intent {
+            tx.put(key, value)?;
+            tx.put(&pending, key)?;
+        }
+        tx.commit()?;
+        if intent.is_some() {
+            self.finish_dataset_release(&pending)?;
         }
         Ok(deleted)
     }

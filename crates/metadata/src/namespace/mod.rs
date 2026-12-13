@@ -137,6 +137,9 @@ impl NamespacePort for MetadataStore {
 
     fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId> {
         const OP_BATCH_SIZE: u128 = 64;
+        if self.is_retired(dataset)? {
+            return Err(Error::DatasetRetiring);
+        }
         if let Some(allocator) = &self.allocator {
             return allocator.allocate_operation(dataset);
         }

@@ -1,8 +1,11 @@
 //! Bounded dataset retirement storage reclamation primitives for `Bucket`, `Registry`, and `Share`.
 
 use super::{Pool, dataset_shard};
+#[cfg(test)]
 use contracts::{BlobPort, NamespacePort};
-use model::{DatasetId, ObjectCondition, Result};
+#[cfg(test)]
+use model::ObjectCondition;
+use model::{DatasetId, Result};
 use std::time::Duration;
 
 const RETIRE_COMMIT_WAIT: Duration = Duration::from_secs(5);
@@ -15,7 +18,7 @@ pub enum RetireDeferred {
     ProjectionHold,
 }
 
-/// Outcome of one bounded [`Pool::purge_dataset_blobs_batch`] step.
+/// Outcome of one bounded blob purge step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobPurgeBatch {
     /// Reclaimed `usize` blob manifest/stage/retired entries (`0` means no blobs remain).
@@ -69,13 +72,16 @@ impl Pool {
 
     /// Purge up to `limit` deferred decision notifications in `OUTBOX` for `dataset` before
     /// discarding any objects, blobs, or operation history.
-    pub fn purge_dataset_outbox_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
-        self.metadata.purge_dataset_outbox_batch(dataset, limit)
+    #[cfg(test)]
+    fn purge_dataset_outbox_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+        self.metadata
+            .purge_dataset_outbox_batch(dataset, limit, |_, _| Ok(()))
     }
 
     /// Drain up to `limit` live objects from `dataset` and synchronously reclaim their blob
     /// manifests and slab `ExtentPtr`s.
-    pub fn drain_dataset_objects_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
+    #[cfg(test)]
+    fn drain_dataset_objects_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
         self.ensure_outbox_drained(dataset)?;
         let limit = limit.clamp(1, 64);
         let page = self.metadata.list_objects(dataset, "", None, limit)?;
@@ -101,18 +107,23 @@ impl Pool {
         Ok(drained)
     }
 
-    /// Purge up to `limit` remaining `NativeBlob` manifest/stage/retired entries for `dataset`,
-    /// releasing any referenced slab `ExtentPtr`s.
-    ///
-    /// Returns [`BlobPurgeBatch::Deferred`] without mutating state when a WORM lock or mounted
-    /// projection still holds a live receipt belonging to `dataset`.
-    pub fn purge_dataset_blobs_batch(
+    #[cfg(test)]
+    fn purge_dataset_blobs_batch(
         &self,
         dataset: DatasetId,
         limit: usize,
     ) -> Result<BlobPurgeBatch> {
-        self.ensure_outbox_drained(dataset)?;
         let _retention = crate::backup::WormRetentionFence::enter();
+        if let Some(reason) = self.dataset_payload_hold(dataset)? {
+            return Ok(BlobPurgeBatch::Deferred(reason));
+        }
+        self.blob
+            .purge_dataset_batch(dataset, limit)
+            .map(BlobPurgeBatch::Purged)
+    }
+
+    pub fn dataset_payload_hold(&self, dataset: DatasetId) -> Result<Option<RetireDeferred>> {
+        self.ensure_outbox_drained(dataset)?;
         let snap = self.store.snapshot()?;
         let mut worm_held = false;
         crate::backup::visit_worm_live_receipts(&snap, &mut |root| {
@@ -122,7 +133,7 @@ impl Pool {
             Ok(())
         })?;
         if worm_held {
-            return Ok(BlobPurgeBatch::Deferred(RetireDeferred::WormHold));
+            return Ok(Some(RetireDeferred::WormHold));
         }
         let mut projection_held = false;
         crate::roots::visit_projection_live_receipts(&snap, &mut |root| {
@@ -132,49 +143,45 @@ impl Pool {
             Ok(())
         })?;
         if projection_held {
-            return Ok(BlobPurgeBatch::Deferred(RetireDeferred::ProjectionHold));
+            return Ok(Some(RetireDeferred::ProjectionHold));
         }
-        drop(snap);
-        self.blob
-            .purge_dataset_batch(dataset, limit)
-            .map(BlobPurgeBatch::Purged)
+        Ok(None)
     }
 
-    /// Purge up to `limit` remaining `MetadataStore` entries (including `OBJECTS`, `OPERATIONS`,
-    /// `PUBLICATIONS`, `OUTBOX`, and `OP_COUNTERS`) for `dataset`.
-    pub fn purge_dataset_metadata_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
-        self.metadata.purge_dataset_batch(dataset, limit)
-    }
-
-    /// Evict `Pool::files` cache and purge up to `limit` raw KV keys under `filesystem/<dataset>`
-    /// plus `catalogue_key(dataset)` once all filesystem namespace keys reach `0`.
     pub fn purge_filesystem_dataset_batch(
         &self,
         dataset: DatasetId,
         limit: usize,
     ) -> Result<usize> {
-        let limit = limit.clamp(1, 128);
+        self.apply_filesystem_purge(dataset, limit, |_| Vec::new())
+    }
+
+    pub(crate) fn apply_filesystem_purge(
+        &self,
+        dataset: DatasetId,
+        limit: usize,
+        acknowledgement: impl FnOnce(usize) -> Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<usize> {
         self.files.remove(dataset_shard(dataset), &dataset);
-        let ns = crate::filesystem::namespace(dataset);
-        let prefix = kv::Database::native_namespace_prefix(&ns)?;
+        let prefix = kv::Database::native_namespace_prefix(&crate::filesystem::namespace(dataset))?;
         let snap = self.store.snapshot()?;
-        let page = snap.scan_prefix(&prefix, None, limit)?;
-        if !page.entries.is_empty() {
-            let ops: Vec<volume::KvOp<'_>> = page
-                .entries
-                .iter()
-                .map(|(k, _)| volume::KvOp::Delete(k.as_slice()))
-                .collect();
-            self.store.commit_kv_ops(&ops, RETIRE_COMMIT_WAIT)?;
-            return Ok(ops.len());
-        }
+        let page = snap.scan_prefix(&prefix, None, limit.clamp(1, 128))?;
+        let mut ops: Vec<_> = page
+            .entries
+            .iter()
+            .map(|(k, _)| volume::KvOp::Delete(k.as_slice()))
+            .collect();
         let cat_key = crate::filesystem::catalogue_key(dataset);
-        if snap.get(&cat_key)?.is_some() {
-            self.store
-                .commit_kv_ops(&[volume::KvOp::Delete(&cat_key)], RETIRE_COMMIT_WAIT)?;
-            return Ok(1);
+        if ops.is_empty() && snap.get(&cat_key)?.is_some() {
+            ops.push(volume::KvOp::Delete(&cat_key));
         }
-        Ok(0)
+        let deleted = ops.len();
+        let ack = acknowledgement(deleted);
+        ops.extend(ack.iter().map(|(k, v)| volume::KvOp::Put(k, v)));
+        if !ops.is_empty() {
+            self.store.commit_kv_ops(&ops, RETIRE_COMMIT_WAIT)?;
+        }
+        Ok(deleted)
     }
 
     /// Count all remaining KV keys for `dataset` across metadata, blob, filesystem, and catalogue.

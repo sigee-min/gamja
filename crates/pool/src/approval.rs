@@ -1,5 +1,6 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
 mod acquisition;
+pub(crate) mod dataset;
 mod files;
 pub(crate) mod object_merge;
 mod objects;
@@ -126,9 +127,8 @@ pub struct Shared<D, const SLOTS: usize> {
     pub objects: object_approval::View,
     merges: object_merge::View,
     pub executor: Executor<Footprint, D, SLOTS>,
-    fabric: Option<Arc<replication::slab::SlabFabric>>,
+
     table_kv_observer: table_kv::ProjectObserverSlot,
-    slab: Arc<dyn contracts::slab::SlabPort>,
 }
 
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
@@ -140,14 +140,13 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
                 (&block, &files, &objects, &merges),
-                &pool.store,
+                pool,
                 payload,
                 record,
                 decision,
                 ProjectionOptions {
-                    slab: pool.blob.slab().as_ref(),
                     router: None,
-                    fabric: pool.blob.fabric().map(Arc::as_ref),
+
                     table_kv_observer: None,
                 },
             )
@@ -163,8 +162,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             objects,
             merges,
             executor: Executor::new(journal)?,
-            slab: Arc::clone(pool.blob.slab()),
-            fabric: pool.blob.fabric().cloned(),
+
             table_kv_observer: parking_lot::RwLock::new(None),
         })
     }
@@ -172,7 +170,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     /// Project one committed decision, routing `GJS1` secondary-shard entries through `router`.
     pub(crate) fn project_with_router(
         &self,
-        store: &Store,
+        pool: &Pool,
         payload: Payload<'_>,
         record: &Record,
         decision: Decision<'_>,
@@ -180,14 +178,13 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     ) -> Result<()> {
         project_decision(
             (&self.block, &self.files, &self.objects, &self.merges),
-            store,
+            pool,
             payload,
             record,
             decision,
             ProjectionOptions {
                 router,
-                slab: self.slab.as_ref(),
-                fabric: self.fabric.as_deref(),
+
                 table_kv_observer: Some(&self.table_kv_observer),
             },
         )
@@ -211,13 +208,15 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     )
                 })?;
                 for dataset in datasets.into_iter().flatten() {
-                    if files.last().is_none_or(|(prior, _)| *prior != dataset) {
+                    if files.last().is_none_or(|(prior, _)| *prior != dataset)
+                        && !pool.metadata.is_retired(dataset)?
+                    {
                         files.push((dataset, pool.filesystem_for_checkpoint(dataset)?));
                     }
                 }
                 Ok((files, memory))
             },
-            |(files, _memory), tx, payload, record, decision| {
+            |(files, _memory), mut tx, payload, record, decision| {
                 if !payload.belongs_to(&pool.store) {
                     return Err(Error::Conflict(
                         "approval checkpoint belongs to another Pool".into(),
@@ -227,6 +226,9 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     block::approval::checkpoint(tx, payload, record, decision)
                 } else if files_approval::matches(&decision) {
                     let dataset = files_approval::dataset(&decision)?;
+                    if dataset::drop_retired(&mut tx, dataset)? {
+                        return Ok((tx, true));
+                    }
                     let index = files
                         .binary_search_by_key(&dataset.0, |(dataset, _)| dataset.0)
                         .map_err(|_| {
@@ -260,8 +262,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
 }
 
 struct ProjectionOptions<'a> {
-    slab: &'a dyn contracts::slab::SlabPort,
-    fabric: Option<&'a replication::slab::SlabFabric>,
     router: Option<&'a ShardProjectHook>,
     table_kv_observer: Option<&'a table_kv::ProjectObserverSlot>,
 }
@@ -274,12 +274,13 @@ fn project_decision(
         &object_approval::View,
         &object_merge::View,
     ),
-    store: &Store,
+    pool: &Pool,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
     options: ProjectionOptions<'_>,
 ) -> Result<()> {
+    let store = &pool.store;
     if let Some((shard_id, inner_mutation)) =
         contracts::replication::decode_shard_route(decision.mutation)
     {
@@ -329,6 +330,12 @@ fn project_decision(
     if block::approval::matches(&decision) {
         block.project(payload, record, decision)
     } else if files_approval::matches(&decision) {
+        if pool
+            .metadata
+            .is_retired(files_approval::dataset(&decision)?)?
+        {
+            return Ok(());
+        }
         files.project(payload, record, decision)
     } else if object_approval::matches(&decision) {
         objects.project(payload, record, decision)
@@ -341,8 +348,7 @@ fn project_decision(
             record,
             decision,
             options.table_kv_observer,
-            Some(options.slab),
-            options.fabric,
+            Some(pool),
         )
     } else {
         Err(unknown_decision())

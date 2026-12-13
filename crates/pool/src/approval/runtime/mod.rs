@@ -223,7 +223,7 @@ impl Runtime {
             .executor
             .project_through(order, |payload, record, decision| {
                 shared.project_with_router(
-                    &self.bound.pool.store,
+                    &self.bound.pool,
                     payload,
                     record,
                     decision,

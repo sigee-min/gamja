@@ -46,6 +46,14 @@ struct MultiShardEnv {
 
 impl MultiShardEnv {
     fn open_in(dir: &Path, shard_count: usize, create: bool) -> Result<Self> {
+        Self::open_with_workers(dir, shard_count, create, true)
+    }
+    fn open_with_workers(
+        dir: &Path,
+        shard_count: usize,
+        create: bool,
+        workers_enabled: bool,
+    ) -> Result<Self> {
         let limits = volume::Limits::default();
         let primary_img = dir.join("primary.img");
         if create {
@@ -92,7 +100,7 @@ impl MultiShardEnv {
         let shards_guard = router.shards();
         let specs: Vec<(&pool::approval::Owner, usize)> =
             shards_guard.iter().map(|s| (s.owner.as_ref(), 2)).collect();
-        let workers = ApprovalWorkers::start(&specs)?;
+        let workers = ApprovalWorkers::start(if workers_enabled { &specs } else { &[] })?;
         drop(shards_guard);
 
         let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
@@ -1557,10 +1565,88 @@ fn legacy_baseline_migration_resumes_fenced_share_after_namespace_purge() -> Res
 
 #[test]
 fn promoted_follower_discovers_counter_only_retirement_on_old_owner() -> Result<()> {
+    retirement_promotion(
+        false,
+        |primary, follower| {
+            let mut retired = None;
+            for n in 0..32 {
+                let name = format!("promo-retired-{n}");
+                let (ds, rev) = primary.create_bucket_with_rev(&name)?;
+                if follower.router.shard_for_dataset_healthy(ds)?.shard_id != 0 {
+                    primary.catalog.delete(ContainerKind::Bucket, &name, rev)?;
+                    retired = Some(ds);
+                    break;
+                }
+            }
+            let retired =
+                retired.expect("dataset whose current placement differs from old shard 0");
+            for _ in 0..64 {
+                if primary.catalog.next_retire_step_is_finalize()? {
+                    break;
+                }
+                assert!(primary.catalog.retire_step_once()?);
+            }
+            assert!(primary.catalog.next_retire_step_is_finalize()?);
+            // Counter-only residual left on its former owner after all storage keys were purged.
+            // This is the durable state that a follower sees when placement changed since creation.
+            let key = quota_dataset_bytes_key(retired);
+            contracts::storage::KvDurabilityPort::commit_replicated_batch(
+                primary.owner.runtime().as_ref(),
+                retired.0,
+                &[contracts::storage::KvBatchOp::Put(
+                    &key,
+                    &0u64.to_be_bytes(),
+                )],
+                64,
+            )?;
+            for shard in primary.router.shards().iter() {
+                shard.runtime().read_fence()?;
+            }
+            let residual = follower
+                .router
+                .primary_shard()
+                .pool()
+                .dataset_residual_counts(retired)?;
+            assert!(
+                residual.storage_is_zero() && residual.quota_counter_present,
+                "{residual:?}"
+            );
+            assert_ne!(
+                follower.router.shard_for_dataset_healthy(retired)?.shard_id,
+                0
+            );
+
+            Ok(retired)
+        },
+        |follower, retired| {
+            assert_eq!(
+                follower.router.shard_for_dataset_healthy(retired)?.shard_id,
+                0
+            );
+            assert_eq!(
+                follower.catalog.retire_all_with_finalized(128)?.1,
+                vec![retired]
+            );
+            for shard in follower.router.healthy_shards() {
+                assert!(shard.pool().dataset_residual_counts(retired)?.is_zero());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn retirement_promotion(
+    pause_checkpoint: bool,
+    before: impl FnOnce(&MultiShardEnv, &MultiShardEnv) -> Result<DatasetId>,
+    after: impl FnOnce(&MultiShardEnv, DatasetId) -> Result<()>,
+) -> Result<()> {
+    let primary = MultiShardEnv::create_owned(4)?;
+    let follower_dir = TempDir::new()?;
+    let follower =
+        MultiShardEnv::open_with_workers(follower_dir.path(), 4, true, !pause_checkpoint)?;
     use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
     use std::time::Duration;
-    let primary = MultiShardEnv::create_owned(4)?;
-    let follower = MultiShardEnv::create_owned(4)?;
+
     let dir = TempDir::new()?;
     let group = ReplicaGroupId([91; 16]);
     let primary_id = ReplicaId([1; 16]);
@@ -1598,53 +1684,7 @@ fn promoted_follower_discovers_counter_only_retirement_on_old_owner() -> Result<
     primary.router.attach_quorum_all(&coord)?;
     follower.router.set_all_follower_mode();
 
-    let mut retired = None;
-    for n in 0..32 {
-        let name = format!("promo-retired-{n}");
-        let (ds, rev) = primary.create_bucket_with_rev(&name)?;
-        if follower.router.shard_for_dataset_healthy(ds)?.shard_id != 0 {
-            primary.catalog.delete(ContainerKind::Bucket, &name, rev)?;
-            retired = Some(ds);
-            break;
-        }
-    }
-    let retired = retired.expect("dataset whose current placement differs from old shard 0");
-    for _ in 0..64 {
-        if primary.catalog.next_retire_step_is_finalize()? {
-            break;
-        }
-        assert!(primary.catalog.retire_step_once()?);
-    }
-    assert!(primary.catalog.next_retire_step_is_finalize()?);
-    // Counter-only residual left on its former owner after all storage keys were purged.
-    // This is the durable state that a follower sees when placement changed since creation.
-    let key = quota_dataset_bytes_key(retired);
-    contracts::storage::KvDurabilityPort::commit_replicated_batch(
-        primary.owner.runtime().as_ref(),
-        retired.0,
-        &[contracts::storage::KvBatchOp::Put(
-            &key,
-            &0u64.to_be_bytes(),
-        )],
-        64,
-    )?;
-    for shard in primary.router.shards().iter() {
-        shard.runtime().read_fence()?;
-    }
-    let residual = follower
-        .router
-        .primary_shard()
-        .pool()
-        .dataset_residual_counts(retired)?;
-    assert!(
-        residual.storage_is_zero() && residual.quota_counter_present,
-        "{residual:?}"
-    );
-    assert_ne!(
-        follower.router.shard_for_dataset_healthy(retired)?.shard_id,
-        0
-    );
-
+    let retired = before(&primary, &follower)?;
     let (_, final_order) = coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
     primary.router.demote_all_shards_to_follower();
     coord.shutdown();
@@ -1660,17 +1700,14 @@ fn promoted_follower_discovers_counter_only_retirement_on_old_owner() -> Result<
     f_applier.attach_coordinator(&next);
     follower.router.replace_quorum_all(&next);
     follower.router.reconcile_routes()?;
-    assert_eq!(
-        follower.router.shard_for_dataset_healthy(retired)?.shard_id,
-        0
+    assert!(
+        primary
+            .owner
+            .runtime()
+            .purge_dataset_metadata_batch(retired)
+            .is_err()
     );
-    assert_eq!(
-        follower.catalog.retire_all_with_finalized(128)?.1,
-        vec![retired]
-    );
-    for shard in follower.router.healthy_shards() {
-        assert!(shard.pool().dataset_residual_counts(retired)?.is_zero());
-    }
+    after(&follower, retired)?;
     next.shutdown();
     drop((next, coord, p_applier, f_applier));
     primary.shutdown()?;
@@ -1917,5 +1954,193 @@ fn visibility_changing_link_enforces_hard_limit_and_precondition_while_ordinary_
     fs.resume_reclamation();
     drop((fs, shard));
     env.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn retirement_promotes_during_drain_metadata_and_blob_batches() -> Result<()> {
+    for cut in 0..3 {
+        retirement_promotion(
+            true,
+            |primary, follower| {
+                let ds = (1000..1100)
+                    .map(DatasetId)
+                    .find(|ds| {
+                        primary.router.shard_for_dataset(*ds).shard_id == 1
+                            && follower.router.shard_for_dataset(*ds).shard_id == 1
+                    })
+                    .unwrap();
+                // Both stores start with independent physical manifests for the same logical keys.
+                for node in [primary, follower] {
+                    let objects = node
+                        .router
+                        .shard_by_id(1)
+                        .unwrap()
+                        .pool()
+                        .offline_user_objects();
+                    for i in 0..36 {
+                        objects.put_object_bytes(
+                            ds,
+                            &format!("row-{i}"),
+                            &[i + 1; 4096],
+                            ObjectCondition::Missing,
+                            b"",
+                        )?;
+                    }
+                    assert!(
+                        node.router
+                            .shard_by_id(1)
+                            .unwrap()
+                            .pool()
+                            .blob()
+                            .dataset_key_count(ds)?
+                            > 64
+                    );
+                }
+                let shard = primary.router.shard_by_id(1).unwrap();
+                let rt = shard.runtime();
+                for i in 0..=rt.checkpoint_batch_limit() {
+                    primary
+                        .router
+                        .shard_by_id(1)
+                        .unwrap()
+                        .user_objects()
+                        .put_object_bytes(
+                            ds,
+                            &format!("journal-{i}"),
+                            b"",
+                            ObjectCondition::Missing,
+                            b"",
+                        )?;
+                }
+                rt.read_fence()?;
+                assert!(
+                    follower
+                        .router
+                        .shard_by_id(1)
+                        .unwrap()
+                        .runtime()
+                        .head_object(ds, "journal-0")
+                        .is_ok()
+                );
+                primary.catalog.retire_registry_dataset(ds)?;
+                for _ in 0..2 {
+                    assert!(primary.catalog.retire_step_once()?);
+                }
+                assert!(primary.catalog.retirement_draining(ds)?);
+                let initial = primary
+                    .router
+                    .shard_by_id(1)
+                    .unwrap()
+                    .pool()
+                    .dataset_residual_counts(ds)?;
+                if cut > 0 {
+                    let mut interrupted = false;
+                    for _ in 0..32 {
+                        assert!(primary.catalog.retire_step_once()?);
+                        let counts = primary
+                            .router
+                            .shard_by_id(1)
+                            .unwrap()
+                            .pool()
+                            .dataset_residual_counts(ds)?;
+                        if (cut == 1
+                            && counts.metadata_keys > 0
+                            && counts.metadata_keys < initial.metadata_keys)
+                            || (cut == 2
+                                && counts.blob_keys > 0
+                                && counts.blob_keys < initial.blob_keys)
+                        {
+                            interrupted = true;
+                            break;
+                        }
+                    }
+                    assert!(interrupted, "missed cut {cut}");
+                    rt.read_fence()?;
+                    assert!(
+                        follower
+                            .router
+                            .shard_by_id(1)
+                            .unwrap()
+                            .pool()
+                            .metadata()
+                            .is_retired(ds)?
+                    );
+                    assert!(matches!(
+                        follower
+                            .router
+                            .shard_by_id(1)
+                            .unwrap()
+                            .runtime()
+                            .head_object(ds, "journal-0"),
+                        Err(Error::NotFound)
+                    ));
+                }
+                Ok(ds)
+            },
+            |node, ds| {
+                let shard = node.router.shard_by_id(1).unwrap();
+                let rt = shard.runtime();
+                assert!(!rt.pending_status()?.is_empty(), "cut {cut}");
+                if cut == 0 {
+                    assert!(node.catalog.retire_step_once()?);
+                    assert!(node.catalog.retirement_draining(ds)?);
+                    assert!(
+                        !node
+                            .router
+                            .shard_by_id(1)
+                            .unwrap()
+                            .pool()
+                            .metadata()
+                            .is_retired(ds)?
+                    );
+                }
+                for _ in 0..16 {
+                    if rt.checkpoint_for_retirement(ds)? {
+                        break;
+                    }
+                }
+                assert!(rt.checkpoint_for_retirement(ds)?);
+                for shard in &*node.router.shards() {
+                    node.workers.attach_owner(&shard.owner, 1)?;
+                }
+                assert_eq!(node.catalog.retire_all_with_finalized(128)?.1, vec![ds]);
+                node.checkpoint_all()?;
+                for shard in &*node.router.shards() {
+                    assert!(shard.pool().metadata().is_retired(ds)?);
+                    assert!(shard.pool().dataset_residual_counts(ds)?.is_zero());
+                    assert_eq!(
+                        shard
+                            .pool()
+                            .blob()
+                            .fabric()
+                            .unwrap()
+                            .cas_index()
+                            .live_bytes(),
+                        0
+                    );
+                    assert!(matches!(
+                        shard.runtime().head_object(ds, "journal-0"),
+                        Err(Error::NotFound)
+                    ));
+                    assert!(matches!(
+                        shard.user_objects().put_object_bytes(
+                            ds,
+                            "reuse",
+                            b"x",
+                            ObjectCondition::Any,
+                            b""
+                        ),
+                        Err(Error::DatasetRetiring)
+                    ));
+                }
+                assert!(matches!(
+                    node.catalog.retire_registry_dataset(ds),
+                    Err(Error::DatasetRetiring)
+                ));
+                Ok(())
+            },
+        )?;
+    }
     Ok(())
 }

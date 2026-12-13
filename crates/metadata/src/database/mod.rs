@@ -77,6 +77,28 @@ fn count_prefix_keys(table: &kv::ReadOnlyTable<&[u8], &[u8]>, prefix: &[u8; 8]) 
 }
 
 impl MetadataStore {
+    /// Dataset identifiers are single-use. This tombstone outlives every replica's journal.
+    pub fn retired_key(dataset: DatasetId) -> Vec<u8> {
+        [b"\x80pool/retired/v1/".as_slice(), &dataset.0.to_be_bytes()].concat()
+    }
+
+    pub fn is_retired(&self, dataset: DatasetId) -> Result<bool> {
+        Ok(self
+            .database
+            .raw_store()
+            .get(&Self::retired_key(dataset))?
+            .is_some())
+    }
+
+    pub(crate) fn check_active(tx: &kv::WriteTransaction<'_>, dataset: DatasetId) -> Result<()> {
+        tx.with_raw_kv(|raw| {
+            if raw.get(&Self::retired_key(dataset))?.is_some() {
+                return Err(Error::DatasetRetiring);
+            }
+            Ok(())
+        })
+    }
+
     pub fn initialize(database: Database) -> Result<Self> {
         let transaction = database.begin_write()?;
         {
@@ -199,6 +221,7 @@ impl MetadataStore {
         &self,
         dataset: DatasetId,
         batch_limit: usize,
+        acknowledge: impl FnOnce(&mut dyn kv::RawKv, usize) -> Result<()>,
     ) -> Result<usize> {
         if batch_limit == 0 {
             return Err(Error::InvalidArgument(
@@ -211,8 +234,9 @@ impl MetadataStore {
             let mut outbox = tx.open_table(crate::outbox::OUTBOX)?;
             remove_prefix_keys(&mut outbox, &prefix, batch_limit)?
         };
+        tx.with_raw_kv(|raw| acknowledge(raw, deleted))?;
+        tx.commit()?;
         if deleted > 0 {
-            tx.commit()?;
             let _ = self
                 .outbox_len
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
@@ -226,7 +250,12 @@ impl MetadataStore {
     /// `PUBLICATIONS`, `OPERATIONS`, `OBJECTS`, and `OP_COUNTERS`.
     ///
     /// Returns the number of keys deleted in this step (`0` proves complete reclamation).
-    pub fn purge_dataset_batch(&self, dataset: DatasetId, batch_limit: usize) -> Result<usize> {
+    pub fn purge_dataset_batch(
+        &self,
+        dataset: DatasetId,
+        batch_limit: usize,
+        acknowledge: impl FnOnce(&mut dyn kv::RawKv, usize) -> Result<()>,
+    ) -> Result<usize> {
         if batch_limit == 0 {
             return Err(Error::InvalidArgument(
                 "purge batch limit must be >= 1".into(),
@@ -269,6 +298,7 @@ impl MetadataStore {
                 deleted += 1;
             }
         }
+        tx.with_raw_kv(|raw| acknowledge(raw, deleted))?;
         tx.commit()?;
         if outbox_deleted > 0 {
             let _ = self
@@ -334,7 +364,11 @@ mod tests {
 
         // Purge dataset 1 completely and verify 0 remaining keys while dataset 2 is untouched.
         assert!(meta.dataset_key_count(DatasetId(1)).unwrap() >= 1);
-        while meta.purge_dataset_batch(DatasetId(1), 8).unwrap() > 0 {}
+        while meta
+            .purge_dataset_batch(DatasetId(1), 8, |_, _| Ok(()))
+            .unwrap()
+            > 0
+        {}
         assert_eq!(meta.dataset_key_count(DatasetId(1)).unwrap(), 0);
         assert!(meta.dataset_key_count(DatasetId(2)).unwrap() >= 1);
     }

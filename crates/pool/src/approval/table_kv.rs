@@ -2,6 +2,7 @@
 
 mod deadline;
 mod retirement;
+use super::dataset;
 use super::{
     TableKvProjectObserver, acquisition,
     table_kv_cow::{apply_cow_kv_ops_to_store, is_cow_gen_key},
@@ -13,7 +14,6 @@ use contracts::{
 };
 pub(super) use deadline::{commit_before, decide_batch, has_deadline};
 use model::{Error, Result};
-use replication::slab::SlabFabric;
 use std::{
     sync::{
         Arc, OnceLock,
@@ -42,11 +42,12 @@ impl super::Runtime {
     /// OpenMetrics sample for appended-page budget violations in approved TKV1 projection.
     pub fn table_kv_projection_openmetrics() -> String {
         const METRIC: &str = "gamja_table_kv_projection_page_budget_trips_total";
+        let retired = dataset::retired_dropped();
         let trips = PROJECTION_PAGE_BUDGET_TRIPS.load(Ordering::Relaxed);
         format!(
             "# HELP {METRIC} Total appended-page budget violations during approved table KV projection.\n\
              # TYPE {METRIC} counter\n\
-             {METRIC} {trips}\n"
+             {METRIC} {trips}\n# TYPE gamja_approval_retired_dropped_total counter\ngamja_approval_retired_dropped_total {retired}\n"
         )
     }
 }
@@ -112,6 +113,16 @@ impl ValidatedTableKvBatch {
         term: contracts::replication::AuthorityTerm,
     ) -> Result<Self> {
         let mut batch = Self::validate(store, payload, acquisition::projection_key)?;
+        batch.term = Some(term);
+        Ok(batch)
+    }
+
+    pub(super) fn purge(
+        store: &Store,
+        payload: Bytes,
+        term: contracts::replication::AuthorityTerm,
+    ) -> Result<Self> {
+        let mut batch = Self::validate(store, payload, dataset::is_command)?;
         batch.term = Some(term);
         Ok(batch)
     }
@@ -213,7 +224,7 @@ impl ApplyReservation {
 #[derive(Default)]
 struct ProjectionSlabs<'a> {
     replay: Option<&'a dyn contracts::slab::SlabPort>,
-    fabric: Option<&'a SlabFabric>,
+    pool: Option<&'a crate::Pool>,
 }
 
 fn project_ops(
@@ -244,44 +255,8 @@ fn project_ops(
     )
 }
 
-struct Edits<'a> {
-    guards: Vec<KvGuard<'a>>,
-    ops: Vec<KvOp<'a>>,
-    needs_cow: bool,
-    receipt: Option<&'a [u8]>,
-}
-fn decode_edits(
-    decoder: Tkv1Decoder<'_>,
-    extra: usize,
-    allowed: fn(&[u8]) -> bool,
-) -> Result<Edits<'_>> {
-    let mut receipt = None;
-    let count = decoder.operation_count();
-    let mut needs_cow = false;
-    let mut guards = Vec::with_capacity(count);
-    let mut kv_ops = Vec::with_capacity(count + extra);
-    decoder.visit(allowed, |op| match op {
-        TableKvOp::Put(k, v) => {
-            if acquisition::ledger_key(k) {
-                receipt = Some(k);
-            }
-            needs_cow |= is_cow_gen_key(k);
-            kv_ops.push(KvOp::Put(k, v));
-        }
-        TableKvOp::Delete(k) => {
-            needs_cow |= is_cow_gen_key(k);
-            kv_ops.push(KvOp::Delete(k));
-        }
-        TableKvOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
-        TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
-    })?;
-    Ok(Edits {
-        guards,
-        ops: kv_ops,
-        needs_cow,
-        receipt,
-    })
-}
+mod edits;
+use edits::{Edits, approved_key, decode_edits};
 
 fn apply_ops_to_store(
     store: &Store,
@@ -303,7 +278,7 @@ fn apply_ops_to_store(
     };
     let allowed = match mode {
         ApplyMode::Local => is_allowed_tkv1_kv_key,
-        ApplyMode::Approved(_) => acquisition::projection_key,
+        ApplyMode::Approved(_) => approved_key,
     };
     let Edits {
         guards,
@@ -311,6 +286,16 @@ fn apply_ops_to_store(
         needs_cow,
         receipt,
     } = decode_edits(decoder, usize::from(origin.is_some()), allowed)?;
+    if let [KvOp::Put(k, v)] = kv_ops.as_slice()
+        && guards.is_empty()
+        && dataset::is_command(k)
+    {
+        let pool = slabs
+            .pool
+            .ok_or_else(|| Error::corruption("dataset purge lacks pool"))?;
+        dataset::project(pool, k, v, origin.copied())?;
+        return store.generation().map(Some);
+    }
     let key = origin.map(ProjectionOrigin::key);
     if let Some(slab) = slabs.replay {
         retirement::release_replayed_intents(store, slab, &kv_ops, &guards)?;
@@ -352,7 +337,11 @@ fn apply_ops_to_store(
     // A crash may have persisted the KV guard transition but not its
     // MetaWal side effect. Replay the winning row even on a CAS miss.
     if let Some(key) = receipt {
-        acquisition::project(store, slabs.fabric, key)?;
+        acquisition::project(
+            store,
+            slabs.pool.and_then(|p| p.blob.fabric().map(Arc::as_ref)),
+            key,
+        )?;
     }
     if applied.is_some()
         && let Some(observer) = observer
@@ -396,7 +385,7 @@ impl TableKvPreparedContext {
         store: &Arc<Store>,
         payload: Payload<'_>,
         record: &Record,
-        fabric: Option<&SlabFabric>,
+        pool: Option<&crate::Pool>,
     ) -> Result<()> {
         if !payload.belongs_to(store) {
             return Err(Error::Corruption(
@@ -432,10 +421,7 @@ impl TableKvPreparedContext {
             None,
             origin,
             decision.mutation,
-            ProjectionSlabs {
-                replay: None,
-                fabric,
-            },
+            ProjectionSlabs { replay: None, pool },
         )
         .map_err(approved_projection_error)?;
         self.applied
@@ -539,8 +525,7 @@ pub(crate) fn project(
     record: &Record,
     decision: Decision<'_>,
     observer: Option<&ProjectObserverSlot>,
-    slab: Option<&dyn contracts::slab::SlabPort>,
-    fabric: Option<&SlabFabric>,
+    pool: Option<&crate::Pool>,
 ) -> Result<()> {
     if !payload.belongs_to(store) {
         return Err(Error::Corruption(
@@ -581,8 +566,8 @@ pub(crate) fn project(
         origin,
         decision.mutation,
         ProjectionSlabs {
-            replay: slab,
-            fabric,
+            replay: pool.map(|p| p.blob.slab().as_ref()),
+            pool,
         },
     )
     .map_err(approved_projection_error)
@@ -838,7 +823,7 @@ mod tests {
                         Shard::open_embedded(container, Arc::clone(&store), 1, true)?,
                     ],
                     |payload, record, decision| {
-                        project(&store, payload, record, decision, None, None, None)
+                        project(&store, payload, record, decision, None, None)
                     },
                 )
                 .map(drop),
