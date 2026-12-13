@@ -272,7 +272,9 @@ impl TopologySnapshot {
             }
         }
         for mut agent in agents {
-            feature_gate::fence_incompatible(&self.feature_gate, &mut agent);
+            if feature_gate::requires_fence(&self.feature_gate, &agent) {
+                feature_gate::fence(&mut agent);
+            }
             self.incompatible_readers += usize::from(!supports_branch_frame(&agent));
             let arc_agent = Arc::new(agent);
             if record_ring {
@@ -324,12 +326,9 @@ impl TopologySnapshot {
         for stored in self.agents_by_replica.clone().values() {
             let mut agent = Arc::clone(stored);
             if agent.node_state != contracts::agent::NodeState::Fenced
-                && feature_gate::excludes_reader(
-                    &self.feature_gate,
-                    feature_gate::agent_version(&agent),
-                )
+                && feature_gate::requires_fence(&self.feature_gate, &agent)
             {
-                feature_gate::fence_incompatible(&self.feature_gate, Arc::make_mut(&mut agent));
+                feature_gate::fence(Arc::make_mut(&mut agent));
                 self.agents_by_replica
                     .insert(agent.replica_id, Arc::clone(&agent));
             }

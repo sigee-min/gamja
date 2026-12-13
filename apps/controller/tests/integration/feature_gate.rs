@@ -180,6 +180,99 @@ fn mixed_fleet_blocks_branch_frames_even_when_every_agent_meets_target() -> Resu
 }
 
 #[test]
+fn bootstrap_skips_legacy_followers_and_upgrades_preserve_operator_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "reader-admission")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let mut node = ControllerNode::start(cfg.clone())?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let enroll = |id, name: &str, role, version: &str| {
+        let (_, _, client) = enroll_peer(&admin, &seeds, PeerRole::Agent, name)?;
+        let mut status = sample_agent_status(
+            replica_id(id),
+            name,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, free_port())),
+            role,
+            NodeState::Active,
+        );
+        status.group_id = (role != ReplicaRole::Standalone).then_some(group_id(9));
+        status.version = version.into();
+        let reply = client.heartbeat(&sample_heartbeat(status.clone()))?;
+        Ok::<_, model::Error>((client, status, reply.desired_state))
+    };
+    let _seed = enroll(2, "seed", ReplicaRole::Standalone, "0.1.2")?;
+    assert!(admin.upgrade_verify("0.1.2")?.verified);
+    // This follower supports the frame format but falls below the raised floor.
+    let (client, mut follower, desired) = enroll(3, "early", ReplicaRole::Follower, "0.1.1")?;
+    assert_eq!(desired, Some(NodeState::Fenced));
+    assert!(node.store().find_replica_group(group_id(9))?.is_none());
+    let _primary = enroll(4, "primary", ReplicaRole::Primary, "0.1.2")?;
+    let group = || {
+        node.store()
+            .find_replica_group(group_id(9))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(group().members, vec![replica_id(4)]);
+    follower.version = "0.1.2".into();
+    assert_eq!(
+        client
+            .heartbeat(&sample_heartbeat(follower.clone()))?
+            .desired_state,
+        Some(NodeState::Active)
+    );
+    assert_eq!(group().members, vec![replica_id(3), replica_id(4)]);
+
+    for restriction in [NodeState::Maintenance, NodeState::Cordoned] {
+        node.consensus()
+            .propose(ControllerCommand::SetAgentsState {
+                updates: vec![(follower.replica_id, restriction)],
+                audit: None,
+            })
+            .unwrap()
+            .into_result()?;
+        follower.version = "0.1.1".into();
+        assert_eq!(
+            client
+                .heartbeat(&sample_heartbeat(follower.clone()))?
+                .desired_state,
+            Some(NodeState::Fenced)
+        );
+        assert_eq!(
+            node.store()
+                .find_agent_by_replica_id(follower.replica_id)?
+                .unwrap()
+                .node_state,
+            NodeState::Fenced
+        );
+        node.shutdown()?;
+        node = ControllerNode::start(cfg.clone())?;
+        assert_eq!(
+            node.store()
+                .find_agent_by_replica_id(follower.replica_id)?
+                .unwrap()
+                .node_state,
+            NodeState::Fenced
+        );
+        follower.version = "0.1.2".into();
+        assert_eq!(
+            client
+                .heartbeat(&sample_heartbeat(follower.clone()))?
+                .desired_state,
+            Some(restriction)
+        );
+        assert_eq!(
+            node.store()
+                .find_agent_by_replica_id(follower.replica_id)?
+                .unwrap()
+                .node_state,
+            restriction
+        );
+    }
+    node.shutdown()
+}
+
+#[test]
 fn placement_receipts_survive_a_later_same_id_commit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let open = || ControllerStore::open(dir.path(), group_id(7), replica_id(1));

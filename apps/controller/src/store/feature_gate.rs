@@ -47,20 +47,35 @@ pub(crate) fn excludes_reader(gate: &ClusterFeatureGate, raw: &str) -> bool {
             .is_some_and(|floor| meets(version.as_ref(), &floor))
 }
 
-/// Project the same fence for Raft admission, administrative state changes and reload.
-pub(super) fn fence_incompatible(gate: &ClusterFeatureGate, agent: &mut AgentRecord) -> bool {
-    if !excludes_reader(gate, agent_version(agent)) {
-        return false;
-    }
+pub(super) fn operator_restricted(state: NodeState) -> bool {
+    matches!(
+        state,
+        NodeState::Maintenance | NodeState::Cordoned | NodeState::Draining
+    )
+}
+
+/// An upgraded reader can still report a fence or fail the term check.
+fn pending_fence(agent: &AgentRecord) -> bool {
+    operator_restricted(agent.node_state)
+        && agent
+            .last_status
+            .as_ref()
+            .is_some_and(|status| status.node_state == NodeState::Fenced)
+}
+
+pub(super) fn requires_fence(gate: &ClusterFeatureGate, agent: &AgentRecord) -> bool {
+    pending_fence(agent) || excludes_reader(gate, agent_version(agent))
+}
+
+pub(super) fn fence(agent: &mut AgentRecord) {
     agent.node_state = NodeState::Fenced;
     if let Some(status) = agent.last_status.as_mut() {
         status.node_state = NodeState::Fenced;
     }
-    true
 }
 
 pub(crate) fn healthy(agent: &AgentRecord) -> bool {
-    matches!(agent.node_state, NodeState::Active | NodeState::Cordoned)
+    matches!(agent.node_state, NodeState::Active | NodeState::Cordoned) && !pending_fence(agent)
 }
 
 pub(crate) fn group_health(

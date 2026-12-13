@@ -378,6 +378,13 @@ pub(super) fn handle_agent_heartbeat_batch(
                 replica_id: entry.replica_id,
                 desired_state: if incompatible {
                     NodeState::Fenced
+                } else if entry.cmd_idx.is_some() && entry.effective_state != NodeState::Fenced {
+                    // Apply may restore an operator restriction hidden by the reader fence.
+                    store
+                        .find_agent_by_replica_id(entry.replica_id)
+                        .ok()
+                        .flatten()
+                        .map_or(NodeState::Fenced, |agent| agent.node_state)
                 } else {
                     entry.effective_state
                 },
