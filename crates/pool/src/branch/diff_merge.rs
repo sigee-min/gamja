@@ -421,7 +421,7 @@ pub(super) fn merge_branch_with_page_size(
                 "source lifecycle or merge checkpoint changed during merge".into(),
             ));
         }
-        let committed_gen = snap.generation();
+        let committed_gen = branch::view::effective_latest_gen(&snap)?;
         drop(snap);
         progress.next_cursor = None;
         progress.completed = true;

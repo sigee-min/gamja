@@ -11,8 +11,8 @@ mod pin_cache;
 mod query;
 
 pub use anchor::{AnchorPhase, ShardSnapshotAnchor, StackCutSample};
-pub(crate) use mutate::record_main_preimage;
 pub(crate) use mutate::record_main_preimage_ops;
+pub(crate) use mutate::{allocate_main_generation, record_main_preimage};
 pub(crate) use pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,

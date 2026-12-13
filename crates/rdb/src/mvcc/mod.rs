@@ -139,6 +139,29 @@ impl TxManager {
         self.commit_seq.load(Ordering::Acquire)
     }
 
+    // The shard can acquire a stack frontier after MVCC recovery. Re-read it
+    // under the store commit lock before reserving a sequence for a writer.
+    fn history_floor(store: &Store) -> RdbResult<u64> {
+        store
+            .snapshot()
+            .and_then(|snap| crate::storage::branch_io::read_main_last_gen_snap(&snap))
+            .map_err(RdbError::from_model_error)
+    }
+
+    fn allocate_commit_seq(&self, floor: u64) -> RdbResult<u64> {
+        let previous = self
+            .commit_seq
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.max(floor).checked_add(1)
+            })
+            .map_err(|_| {
+                RdbError::from_model_error(model::Error::ResourceExhausted(
+                    "RDB commit sequence exhausted".into(),
+                ))
+            })?;
+        Ok(previous.max(floor) + 1)
+    }
+
     pub fn active_tx_count(&self) -> usize {
         self.inner.lock().active.len()
     }
@@ -432,6 +455,7 @@ impl TxManager {
             let store_lock = store_commit_lock(&store);
             let store_guard = store_lock.lock();
 
+            let floor = Self::history_floor(&store)?;
             let (tx, new_seq, reservation_guard) = {
                 let mut guard = self.inner.lock();
                 let tx = guard.active.remove(&tx_id).ok_or_else(|| {
@@ -469,7 +493,20 @@ impl TxManager {
                 {
                     self.commit_seq.load(Ordering::Acquire)
                 } else {
-                    self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1
+                    match self.allocate_commit_seq(floor) {
+                        Ok(seq) => seq,
+                        Err(err) => {
+                            release_unique_reservations_keys(
+                                &mut guard.unique_reservations,
+                                tx_id,
+                                tx.unique_reservations.keys(),
+                            );
+                            drop(guard);
+                            drop(store_guard);
+                            drop(tx);
+                            return Err(err);
+                        }
+                    }
                 };
 
                 if !tx.writes.is_empty() || tx.isolation == RdbIsolationLevel::Serializable {

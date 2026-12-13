@@ -154,7 +154,9 @@ impl StackRegistry {
     }
 
     pub(super) fn cas_update(&self, row: &StackRow, expected_etag: u64) -> StackBranchResult<u64> {
-        let next_etag = expected_etag.saturating_add(1);
+        let next_etag = expected_etag
+            .checked_add(1)
+            .ok_or_else(|| StackBranchError::Internal("stack row etag exhausted".into()))?;
         let req = PutItemReq {
             table_id: self.table_id()?,
             item: encode_row(row, next_etag)?,

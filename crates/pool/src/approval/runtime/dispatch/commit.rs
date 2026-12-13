@@ -180,9 +180,6 @@ impl Runtime {
         fast_wire: &[Option<Bytes>],
         contexts: &mut [Option<PreparedContext>; MAX_BATCH],
     ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let project_fn = |s_idx: usize, payload: Payload<'_>, record: &Record| {
-            self.project_survivor(contexts, s_idx, payload, record)
-        };
         match active_quorum {
             BatchQuorum::Primary {
                 coord,
@@ -194,12 +191,19 @@ impl Runtime {
                 term,
                 records,
                 fast_wire,
-                project_fn,
+                contexts,
             ),
             BatchQuorum::Standalone if records.iter().any(table_kv::has_deadline) => {
                 Err(Error::Conflict("guarded quorum authority detached".into()))
             }
-            BatchQuorum::Standalone => publication.commit_batch(records, project_fn),
+            BatchQuorum::Standalone => {
+                if cut_guard(contexts).is_some() {
+                    return Err(Error::Conflict("stack cut lost quorum authority".into()));
+                }
+                publication.commit_batch(records, |idx, payload, record| {
+                    self.project_survivor(contexts, idx, payload, record)
+                })
+            }
         }
     }
 
@@ -235,7 +239,7 @@ impl Runtime {
         term: AuthorityTerm,
         records: &mut [BatchRecord<'_>],
         fast_wire: &[Option<Bytes>],
-        project_fn: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+        contexts: &mut [Option<PreparedContext>; MAX_BATCH],
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         // Snapshot contiguous payloads for quorum wire fan-out ONLY
         // when Tier 1 replication is active (zero overhead when None).
@@ -245,7 +249,25 @@ impl Runtime {
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
         let _order_guard = coord.lock_batch_order();
+        // Check the primary-only snapshot under the same order lock as the append.
+        // Followers replay the resulting TKV1 decision with their own physical clocks.
+        if let Some(guard) = cut_guard(contexts)
+            && (guard.leadership_term != term.get()
+                || self.last_order() != guard.approval_order
+                || self.visible_sequences() != guard.approval_sequences
+                || self.bound.pool.store.generation()? != guard.store_generation
+                || !self
+                    .quorum()
+                    .is_some_and(|current| std::ptr::eq(current.as_ref(), coord)))
+        {
+            return Err(Error::Conflict(
+                "stack cut approval or snapshot changed".into(),
+            ));
+        }
         table_kv::decide_batch(&self.bound.pool.store, coord, records)?;
+        let project_fn = |s_idx: usize, payload: Payload<'_>, record: &Record| {
+            self.project_survivor(contexts, s_idx, payload, record)
+        };
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {
@@ -300,6 +322,16 @@ impl Runtime {
             replay,
             project_fn,
         )
+    }
+}
+
+// Guarded cuts are admitted as singletons during preparation.
+fn cut_guard(
+    contexts: &[Option<PreparedContext>; MAX_BATCH],
+) -> Option<contracts::branch_stack::StackCutProof> {
+    match &contexts[0] {
+        Some(PreparedContext::TableKv(ctx)) => ctx.cut_guard,
+        _ => None,
     }
 }
 

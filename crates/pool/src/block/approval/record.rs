@@ -118,7 +118,11 @@ impl Entry {
 
     pub fn checkpoint(&self, tx: &mut volume::Transaction<'_>, pinned: bool) -> Result<()> {
         let scope = Scope::new(self.span.shard, self.span.volume)?;
-        let write_gen = tx.generation().saturating_add(1);
+        let write_gen = if pinned {
+            crate::branch::allocate_main_generation(tx)?
+        } else {
+            0
+        };
         for index in self.span.first..self.span.end() {
             let key = scope.sector(index);
             let sector = self.sector(index);

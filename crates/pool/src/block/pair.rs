@@ -232,7 +232,7 @@ fn commit_pinned_pair(
     peer: Option<&BufferedSectorWrite>,
     mut tx: Transaction<'_>,
 ) -> Result<(Result<()>, Option<Result<()>>)> {
-    let preimage_gen = tx.generation().saturating_add(1);
+    let preimage_gen = crate::branch::allocate_main_generation(&mut tx)?;
     let validated = validate_pair(owner, scope, first, peer, |s, access| {
         let state = owner.load_state(tx.get(s.key())?)?;
         state.check_access(access)?;

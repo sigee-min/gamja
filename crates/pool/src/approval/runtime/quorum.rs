@@ -167,12 +167,25 @@ impl Runtime {
     }
 
     fn project_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<Option<u64>> {
+        self.project_guarded_batch(table_id, encoded_ops, None)
+    }
+
+    pub(crate) fn project_guarded_batch(
+        &self,
+        table_id: u64,
+        encoded_ops: Bytes,
+        cut_guard: Option<contracts::branch_stack::StackCutProof>,
+    ) -> Result<Option<u64>> {
         self.require_writable()?;
         let store = &self.bound.pool.store;
         if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
+            if cut_guard.is_some() {
+                return Err(Error::Conflict("stack cut lost quorum authority".into()));
+            }
             return table_kv::apply_tkv1_with_generation(store, &encoded_ops);
         }
-        let batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
+        let mut batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
+        batch.cut_guard = cut_guard;
         self.submit_kv_batch(table_id, batch)
     }
 

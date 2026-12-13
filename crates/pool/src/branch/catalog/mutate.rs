@@ -75,7 +75,10 @@ impl BranchStore {
         let now_ms = self.now_ms();
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
-        let write_gen = snap.generation().saturating_add(1);
+        let write_gen = contracts::branch_cow::next_history_generation(
+            snap.generation(),
+            read_main_last_write_gen_snap(&snap)?,
+        )?;
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         let change = if value.is_some() {
             HistoryChangeKind::Put
@@ -464,6 +467,17 @@ impl BranchStore {
         }
         Ok(())
     }
+}
+
+pub(crate) fn allocate_main_generation(tx: &mut Transaction<'_>) -> Result<u64> {
+    let frontier = tx
+        .get(keys::MAIN_LAST_GEN)?
+        .map(|bytes| model::binary::read_u64_be(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    let generation = contracts::branch_cow::next_history_generation(tx.generation(), frontier)?;
+    tx.put(keys::MAIN_LAST_GEN, &generation.to_be_bytes())?;
+    Ok(generation)
 }
 
 pub(crate) fn record_main_preimage(

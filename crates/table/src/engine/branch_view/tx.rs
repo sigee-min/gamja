@@ -69,10 +69,10 @@ pub(crate) fn apply_branch_transition(
     new_item: Option<&Item>,
     frame_format: BranchFrameFormat,
 ) -> Result<()> {
-    let snap_gen = tx
-        .snapshot_ref()
-        .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
-        .generation();
+    let snap_gen = branch::view::effective_latest_gen(
+        tx.snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
+    )?;
     let meta_key = branch_meta_key(branch_id);
     let meta_raw = tx.get(&meta_key)?.ok_or(Error::NotFound)?;
     let (mut meta, stored) = decode_ref_with_format(&meta_raw)?;
@@ -84,10 +84,8 @@ pub(crate) fn apply_branch_transition(
         Some(existing) if existing.len() == State::ENCODED_BYTES => State::decode(&existing)?,
         _ => State::default(),
     };
-    let write_gen = state
-        .last_overlay_gen
-        .saturating_add(1)
-        .max(snap_gen.saturating_add(1));
+    let write_gen =
+        contracts::branch_cow::next_history_generation(snap_gen, state.last_overlay_gen)?;
     let history_gen = branch::view::has_live_child(
         tx.snapshot_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,

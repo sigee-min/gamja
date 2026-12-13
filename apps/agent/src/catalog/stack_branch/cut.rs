@@ -47,6 +47,8 @@ impl StackBranchService {
                         .map_err(cut_error)?
                 };
                 Ok(StackShardCut {
+                    latest: point == AsOfPoint::Latest,
+                    proof: None,
                     shard_id,
                     anchored: false,
                     base_generation,
@@ -83,10 +85,15 @@ impl StackBranchService {
         }
 
         for _ in 0..3 {
+            // An interrupted attempt and routed secondary reservations can leave
+            // pending approvals, including on the shared journal on shard zero.
+            for store in stores.iter().rev() {
+                store.settle_stack_cut().map_err(cut_error)?;
+            }
             let sample = || {
                 stores
                     .iter()
-                    .map(|store| store.sample_stack_cut())
+                    .map(|store| store.sample_stack_cut(&row.stack.stack_id, row.lease_epoch))
                     .collect::<model::Result<Option<Vec<_>>>>()
                     .map_err(cut_error)
             };
@@ -96,10 +103,27 @@ impl StackBranchService {
             // Each stable generation and approval watermark brackets this instant.
             let timestamp_ms = self.now_ms();
             if sample()?.as_ref() == Some(&before) {
-                for (cut, sample) in row.shard_cuts.iter_mut().zip(before) {
-                    cut.base_generation = sample.generation;
-                    cut.base_timestamp_ms = timestamp_ms;
+                // Keep an interrupted attempt out of the registry, including compensation.
+                // Shard zero goes first because it also orders routed secondary commits.
+                let committed = stores
+                    .iter()
+                    .zip(&before)
+                    .map(|(store, sample)| store.commit_stack_cut(sample, timestamp_ms))
+                    .collect::<model::Result<Vec<_>>>();
+                let cuts = match committed {
+                    Ok(cuts) => cuts,
+                    Err(Error::Conflict(_)) => continue,
+                    Err(err) => return Err(cut_error(err)),
+                };
+                for ((store, cut), expected) in stores.iter().zip(&cuts).zip(&row.shard_cuts) {
+                    if cut.shard_id != expected.shard_id {
+                        return Err(cut_error(Error::Conflict("stack cut shard changed".into())));
+                    }
+                    store
+                        .verify_stack_cut_publication(&row.stack.stack_id, cut, row.lease_epoch)
+                        .map_err(cut_error)?;
                 }
+                row.shard_cuts = cuts;
                 for member in &mut row.stack.members {
                     member.base_timestamp_ms = timestamp_ms;
                 }
@@ -110,6 +134,30 @@ impl StackBranchService {
         Err(StackBranchError::Internal(
             "shards changed during stack cut capture".into(),
         ))
+    }
+
+    pub(super) fn validate_cut_vector(row: &StackRow) -> StackBranchResult<()> {
+        let shards: BTreeSet<_> = row.stack.members.iter().map(|m| m.shard_id).collect();
+        let epoch = row
+            .shard_cuts
+            .first()
+            .and_then(|cut| cut.proof)
+            .map(|p| p.sampling_epoch);
+        if !shards
+            .into_iter()
+            .eq(row.shard_cuts.iter().map(|cut| cut.shard_id))
+            || row.shard_cuts.iter().any(|cut| {
+                cut.latest != epoch.is_some()
+                    || cut.proof.map(|p| p.sampling_epoch) != epoch
+                    || cut.base_generation == 0
+                    || cut.base_timestamp_ms != row.stack.as_of_ms
+            })
+        {
+            return Err(StackBranchError::Internal(
+                "incomplete or inconsistent stack cut vector".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn resolve_existing_member(

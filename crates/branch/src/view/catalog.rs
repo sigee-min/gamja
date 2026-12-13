@@ -33,7 +33,7 @@ pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result
             branch_id: BranchId::main(),
             parent_branch: None,
             scope: BranchScope::Namespace("main".into()),
-            base_generation: snap.generation(),
+            base_generation: super::effective_latest_gen(snap)?,
             base_timestamp_ms: 0,
             created_at_ms: 0,
             overlay_key_count: 0,

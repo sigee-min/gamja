@@ -107,7 +107,10 @@ impl StackBranchService {
 
     /// Only the winner of the incarnation and revision CAS can enter a saga phase.
     fn claim_lease(&self, mut row: StackRow, now: u64) -> StackBranchResult<StackRow> {
-        row.lease_epoch = row.lease_epoch.saturating_add(1);
+        row.lease_epoch = row
+            .lease_epoch
+            .checked_add(1)
+            .ok_or_else(|| StackBranchError::Internal("stack lease epoch exhausted".into()))?;
         row.stack.updated_at_ms = now;
         row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
         Ok(row)
@@ -138,8 +141,12 @@ impl StackBranchService {
             if let Err(err) = self.capture_latest_cut(&mut row) {
                 return self.enter_compensation(row, "cut", err.to_string());
             }
+            Self::validate_cut_vector(&row)?;
+            self.ensure_lease_active(&row)?;
             row.stack.updated_at_ms = self.now_ms();
             row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        } else {
+            Self::validate_cut_vector(&row)?;
         }
         let owner = BranchOwner::parse(&row.stack.owner_principal)
             .map_err(|err| StackBranchError::InvalidArgument(err.to_string()))?;
@@ -173,18 +180,6 @@ impl StackBranchService {
                     Err(msg) => return self.enter_compensation(row, "anchor", msg),
                 };
                 let cut = &row.shard_cuts[cut_idx];
-                let as_of = if cut.base_generation != 0 {
-                    AsOfPoint::Generation(cut.base_generation)
-                } else if cut.base_timestamp_ms != 0 {
-                    AsOfPoint::TimestampMs(cut.base_timestamp_ms)
-                } else {
-                    return self.enter_compensation(
-                        row,
-                        "anchor",
-                        "creating stack has no recoverable shard cut".into(),
-                    );
-                };
-
                 let (datasets, pin_non_dataset_members) = shard_pin_targets(&row, shard_id)?;
                 let _admissions = match datasets
                     .iter()
@@ -194,10 +189,9 @@ impl StackBranchService {
                     Ok(admissions) => admissions,
                     Err(err) => return self.enter_compensation(row, "anchor", err.to_string()),
                 };
-                match shard.branch_store().anchor_snapshot_cut_for_datasets(
+                match shard.branch_store().activate_stack_cut(
                     &row.stack.stack_id,
-                    as_of,
-                    Some(row.stack.as_of_ms),
+                    cut,
                     row.lease_epoch,
                     &datasets,
                     pin_non_dataset_members,

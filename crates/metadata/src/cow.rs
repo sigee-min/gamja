@@ -159,7 +159,10 @@ impl MetadataStore {
                 }
                 None => 0,
             };
-            let write_gen = raw.store_generation().max(last_main_gen).saturating_add(1);
+            let write_gen = contracts::branch_cow::next_history_generation(
+                raw.store_generation(),
+                last_main_gen,
+            )?;
 
             for preimage in preimages {
                 let obj_key = branch_obj_key(preimage.dataset, &preimage.key)?;

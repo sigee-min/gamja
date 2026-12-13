@@ -289,3 +289,278 @@ fn fenced_retirement_resumes_after_promotion_without_revisiting_leading_rows() -
     }
     pair.shutdown()
 }
+
+#[test]
+fn promote_after_initial_publication() -> Result<()> {
+    use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+    use contracts::{
+        branch::AsOfPoint,
+        branch_cow::{BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX},
+        storage::TABLE_KEY_PREFIX,
+    };
+
+    let mut pair = K4ReplicatedAgentPair::start("stack-frontier", 93)?;
+    let id = "published-cut";
+    let key = [TABLE_KEY_PREFIX, b"cut-test"].concat();
+    let cuts = {
+        let primary = pair.primary().microstore_router();
+        let follower = pair.follower().microstore_router();
+        let stores: Vec<_> = primary
+            .shards()
+            .iter()
+            .map(|shard| shard.branch_store())
+            .collect();
+        assert_eq!(stores.len(), 4);
+        for (i, store) in stores.iter().enumerate() {
+            store.put_main(&key, b"before")?;
+            // Non-routed scratch writes deliberately advance only this local volume.
+            for _ in 0..(8 + i) {
+                store.put_main(b"scratch", b"local")?;
+            }
+            store.reserve_stack_cut(id, 1, &[], true)?;
+            assert!(
+                store
+                    .anchor_snapshot_cut(id, AsOfPoint::Generation(100), Some(42), 1)
+                    .is_err()
+            );
+            assert!(matches!(
+                store.resolve_as_of(AsOfPoint::Generation(u64::MAX)),
+                Err(Error::NotFound)
+            ));
+        }
+        let first = stores[1].sample_stack_cut(id, 1)?.unwrap();
+        let other = primary.shard_by_id(2).unwrap();
+        let before = other
+            .snapshot()?
+            .get(BRANCH_MAIN_LAST_GEN)?
+            .unwrap()
+            .to_vec();
+        assert!(stores[2].commit_stack_cut(&first, 41).is_err());
+        assert_eq!(
+            other
+                .snapshot()?
+                .get(BRANCH_MAIN_LAST_GEN)?
+                .unwrap()
+                .as_ref(),
+            before.as_slice()
+        );
+        let abandoned = stores[1].commit_stack_cut(&first, 41)?;
+        let mut absent = abandoned.clone();
+        absent.shard_id = 2;
+        absent.base_generation = stores[2].resolve_as_of(AsOfPoint::Latest)?;
+        assert!(
+            stores[2]
+                .activate_stack_cut(id, &absent, 2, &[], true)
+                .is_err()
+        );
+        assert!(
+            stores[2]
+                .activate_stack_cut(id, &abandoned, 2, &[], true)
+                .is_err()
+        );
+        // A takeover before publication must resample all shards under its own epoch.
+        for store in &stores {
+            store.reserve_stack_cut(id, 2, &[], true)?;
+        }
+        assert!(stores[1].commit_stack_cut(&first, 42).is_err());
+        assert!(
+            stores[1]
+                .activate_stack_cut(id, &abandoned, 2, &[], true)
+                .is_err()
+        );
+        let stale = stores[3].sample_stack_cut(id, 2)?.unwrap();
+        stores[3].record_timestamp(40)?;
+        assert!(stores[3].commit_stack_cut(&stale, 42).is_err());
+        // Routed secondary approvals can leave pending records on shard zero.
+        for store in stores.iter().rev() {
+            store.reserve_stack_cut(id, 2, &[], true)?;
+        }
+        let sample = || {
+            stores
+                .iter()
+                .map(|store| store.sample_stack_cut(id, 2)?.ok_or(Error::NotFound))
+                .collect::<Result<Vec<_>>>()
+        };
+        let stable = sample()?;
+        assert_eq!(stable, sample()?);
+        let mut cuts = Vec::new();
+        for (store, observation) in stores.iter().zip(&stable) {
+            let cut = store.commit_stack_cut(observation, 42)?;
+            let peer = follower.shard_by_id(cut.shard_id).unwrap();
+            assert!(
+                peer.branch_store()
+                    .commit_stack_cut(observation, 42)
+                    .is_err()
+            );
+            assert!(peer.snapshot()?.generation() < cut.base_generation);
+            cuts.push(cut);
+        }
+        for (store, cut) in stores.iter().zip(&cuts) {
+            store.verify_stack_cut_publication(id, cut, 2)?;
+        }
+        cuts
+    };
+    // Crash immediately after publishing the vector, before any anchor activation.
+    pair.restart(true)?;
+    for cut in &cuts {
+        let shard = pair
+            .primary()
+            .microstore_router()
+            .shard_by_id(cut.shard_id)
+            .unwrap();
+        let store = shard.branch_store();
+        assert!(store.verify_stack_cut_publication(id, cut, 2).is_err());
+        let mut forged = cut.clone();
+        forged.proof = None;
+        assert!(store.activate_stack_cut(id, &forged, 3, &[], true).is_err());
+        forged = cut.clone();
+        forged.proof.as_mut().unwrap().approval_order += 1;
+        assert!(store.activate_stack_cut(id, &forged, 3, &[], true).is_err());
+        forged = cut.clone();
+        forged.base_generation = 100;
+        assert!(store.activate_stack_cut(id, &forged, 3, &[], true).is_err());
+        let anchor = store.activate_stack_cut(id, cut, 3, &[], true)?;
+        assert_eq!(anchor.base_generation, cut.base_generation);
+        assert_eq!(anchor, store.activate_stack_cut(id, cut, 3, &[], true)?);
+        assert!(store.activate_stack_cut(id, cut, 2, &[], true).is_err());
+        let first = store.put_main(&key, b"after")?;
+        assert!(first > cut.base_generation);
+        assert!(store.put_main(&key, b"later")? > first);
+    }
+    pair.restart(false)?;
+    for cut in &cuts {
+        let store = pair
+            .primary()
+            .microstore_router()
+            .shard_by_id(cut.shard_id)
+            .unwrap()
+            .branch_store();
+        store.activate_stack_cut(id, cut, 4, &[], true)?;
+        let point = AsOfPoint::Generation(cut.base_generation);
+        assert_eq!(store.resolve_as_of(point)?, cut.base_generation);
+        assert_eq!(
+            store
+                .open_view(&BranchId::main(), Some(point))?
+                .get(&key)?
+                .unwrap(),
+            b"before"
+        );
+        assert_eq!(
+            store
+                .open_view(&BranchId::main(), None)?
+                .get(&key)?
+                .unwrap(),
+            b"later"
+        );
+        store.release_snapshot_anchor(id, 4)?;
+        pair.primary()
+            .microstore_router()
+            .shard_by_id(cut.shard_id)
+            .unwrap()
+            .runtime()
+            .read_fence()?;
+    }
+    for node in [pair.primary(), pair.follower()] {
+        assert_zero_residual_storage(node, &[BRANCH_PIN_PREFIX])?;
+        for shard in node.microstore_router().shards().iter() {
+            assert_eq!(
+                shard
+                    .snapshot()?
+                    .scan_prefix(contracts::branch_cow::BRANCH_ANCHOR_PREFIX, None, 2)?
+                    .entries
+                    .len(),
+                1
+            );
+        }
+    }
+    assert!(contracts::branch_cow::next_history_generation(1, u64::MAX).is_err());
+    pair.shutdown()
+}
+
+#[test]
+fn promoted_cut_survives_typed_bucket_diff_and_merge() -> Result<()> {
+    use super::replicated_pair::K4ReplicatedAgentPair;
+    use contracts::branch::{MergeBranchReq, MergeStrategy};
+    let mut pair = K4ReplicatedAgentPair::start("cut-merge", 94)?;
+    let pki = test_pki();
+    let name = "cut-merge-bucket";
+    let dataset = DatasetId(
+        pki.catalog(pair.primary().rpc_addr())?
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: name.into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: None,
+            })?
+            .dataset,
+    );
+    let id = "merge-cut";
+    let cut = {
+        let shard = pair
+            .primary()
+            .microstore_router()
+            .pin_dataset_healthy(dataset)?;
+        let store = shard.branch_store();
+        for _ in 0..24 {
+            store.put_main(b"scratch", b"local")?;
+        }
+        store.reserve_stack_cut(id, 1, &[dataset], false)?;
+        let sample = store.sample_stack_cut(id, 1)?.unwrap();
+        store.commit_stack_cut(&sample, 42)?
+    };
+    pair.restart(true)?;
+    {
+        let addr = pair.primary().rpc_addr();
+        let shard = pair
+            .primary()
+            .microstore_router()
+            .shard_by_id(cut.shard_id)
+            .unwrap();
+        let store = shard.branch_store();
+        store.activate_stack_cut(id, &cut, 2, &[dataset], false)?;
+        let client = pki
+            .console_peer_pool()
+            .branch_client(addr, Duration::from_secs(5))?;
+        let source = branch_id(cut.shard_id)?;
+        client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: source.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket(name.into()),
+            as_of: None,
+            owner: None,
+        }))?;
+        let key = BranchSelector {
+            branch_name: Some(source.to_string()),
+            as_of_ms: None,
+        }
+        .encode_envelope("delta.txt")?;
+        let objects = pki.objects(addr, 1, "user")?;
+        objects.put_object_bytes(dataset, &key, b"merged", ObjectCondition::Missing, b"")?;
+        assert_branched_overlay(&pair.primary().microstore_router(), cut.shard_id)?;
+        let BranchRpcResp::Merge(report) =
+            client.call(&BranchRpcReq::MergeBranch(MergeBranchReq {
+                source_branch: source,
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::FailOnConflict,
+                merge_id: Some("cut-merge".into()),
+            }))?
+        else {
+            panic!("missing merge report")
+        };
+        assert_eq!(report.applied, 1);
+        assert!(report.committed_generation.unwrap() > cut.base_generation);
+        let raw = contracts::branch_cow::branch_obj_key(dataset, "delta.txt")?;
+        assert_eq!(
+            store
+                .changed_since(Some(&raw), cut.base_generation, None, 4)?
+                .keys
+                .len(),
+            1
+        );
+        store.release_snapshot_anchor(id, 2)?;
+    }
+    pair.shutdown()
+}

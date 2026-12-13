@@ -68,7 +68,10 @@ impl HistoryScan {
             store: ctx.snap.id(),
             binding,
             lower,
-            upper: upper.unwrap_or_else(|| ctx.snap.generation()),
+            upper: match upper {
+                Some(generation) => generation,
+                None => branch::view::effective_latest_gen(ctx.snap)?,
+            },
         };
         let sorted = match after.and_then(|_| ctx.registry.history.0.get(&window)) {
             Some(keys) => keys,

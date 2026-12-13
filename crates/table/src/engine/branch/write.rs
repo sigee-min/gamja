@@ -72,7 +72,7 @@ impl TableEngine {
             let snap = tx
                 .snapshot_ref()
                 .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-            let gen_num = snap.generation();
+            let gen_num = branch::view::effective_latest_gen(snap)?;
             let stamp_marker = branch::should_stamp_ready_marker(snap)?;
             tx.put_branch_kv(
                 &branch_ts_key(timestamp_ms, gen_num),
@@ -229,7 +229,7 @@ impl TableEngine {
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let raw_limit = self.store.limits().write_limit().operations;
         let table_limit = if main_history_active(snap)? {
-            let overhead = 1 + usize::from(branch::should_stamp_ready_marker(snap)?);
+            let overhead = 2 + usize::from(branch::should_stamp_ready_marker(snap)?);
             raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
         } else {
             raw_limit
@@ -279,6 +279,7 @@ impl TableEngine {
         }
         if capture_history {
             // Both the timestamp and generation have fixed-width encodings.
+            charge(branch::keys::MAIN_LAST_GEN.len(), size_of::<u64>())?;
             charge(branch_ts_key(0, 0).len(), size_of::<u64>())?;
             if branch::should_stamp_ready_marker(snap)? {
                 charge(HIST_GEN_MARKER.len(), HIST_GEN_MARKER_VALUE.len())?;
@@ -327,7 +328,6 @@ impl TableEngine {
         if !main_history_active(snap)? {
             return Ok(());
         }
-        let snap_gen = snap.generation();
         let stamp_marker = branch::should_stamp_ready_marker(snap)?;
         let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>, HistoryChangeKind)> = Vec::new();
         for (key, is_put) in wtx.staged_table_ops() {
@@ -346,8 +346,13 @@ impl TableEngine {
             return Ok(());
         }
         let now_ms = (self.now_ms)();
-        let cur_gen = self.store.generation().unwrap_or(snap_gen).max(snap_gen);
-        let write_gen = cur_gen.saturating_add(1);
+        let current = self.store.snapshot()?;
+        let write_gen = contracts::branch_cow::next_history_generation(
+            branch::view::effective_latest_gen(&current)?,
+            branch::view::effective_latest_gen(snap)?,
+        )?;
+        drop(current);
+        wtx.put_branch_kv(branch::keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
         for (k, encoded_opt, change) in &keys_to_capture {
             let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;
             let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);

@@ -19,9 +19,9 @@ mod tests;
 pub use appliers::{S3MergeApplier, TableMergeApplier};
 pub use catalog::{AnchorPhase, BranchStore, ShardSnapshotAnchor, StackCutSample};
 pub(crate) use catalog::{
-    BranchPinPresenceCache, has_any_branch_pins_cached_tx, has_scoped_branch_snap,
-    pin_cache_for_store, read_main_last_write_gen_snap, record_main_preimage,
-    record_main_preimage_ops,
+    BranchPinPresenceCache, allocate_main_generation, has_any_branch_pins_cached_tx,
+    has_scoped_branch_snap, pin_cache_for_store, read_main_last_write_gen_snap,
+    record_main_preimage, record_main_preimage_ops,
 };
 #[cfg(test)]
 pub(crate) use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};

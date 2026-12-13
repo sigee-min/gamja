@@ -54,6 +54,19 @@ pub(super) fn apply_cow_kv_ops_to_store(
         }
         for op in ops {
             match op {
+                // An already projected local history entry can be ahead of a
+                // replayed watermark. Never move the shard clock backwards.
+                KvOp::Put(k, v) if *k == branch::keys::MAIN_LAST_GEN => {
+                    let next = model::binary::read_u64_be(v)?;
+                    if tx
+                        .get(k)?
+                        .map(|raw| model::binary::read_u64_be(&raw))
+                        .transpose()?
+                        .is_none_or(|current| current < next)
+                    {
+                        tx.put(k, v)?;
+                    }
+                }
                 KvOp::Put(k, v) => tx.put(k, v)?,
                 KvOp::Delete(k) => tx.delete(k)?,
             }

@@ -79,7 +79,10 @@ pub(crate) fn scan_merged_layers(
         }
     }
 
-    let pinned_base = base_snapshot.filter(|b| b.generation() == as_of_gen);
+    let pinned_base = match base_snapshot {
+        Some(base) if crate::view::effective_latest_gen(base)? == as_of_gen => Some(base),
+        _ => None,
+    };
     if pinned_base.is_none() && snap.may_contain_prefix(HIST) {
         let history = HistoryIter::new(snap, as_of_gen, range)?;
         if !history.is_exhausted() {

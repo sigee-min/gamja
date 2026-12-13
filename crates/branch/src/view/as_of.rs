@@ -6,7 +6,7 @@ use contracts::branch::AsOfPoint;
 use model::{Error, Result};
 use volume::Snapshot;
 
-fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
+pub fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
     let mut latest = snap.generation();
     if let Some(main_last) = snap.get_with(keys::MAIN_LAST_GEN, |raw| {
         if raw.len() == 8 {

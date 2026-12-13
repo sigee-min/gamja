@@ -170,7 +170,8 @@ pub fn restore_volume_cow_branch(
         let pinned = branch_store.pin_cache().has_any_pins_snap(&snap)?;
         let stamp_marker = pinned && branch::should_stamp_ready_marker(&snap)?;
         let main_last_gen = crate::branch::read_main_last_write_gen_snap(&snap)?;
-        let write_gen = snap.generation().max(main_last_gen).saturating_add(1);
+        let write_gen =
+            contracts::branch_cow::next_history_generation(snap.generation(), main_last_gen)?;
         let write_gen_bytes = write_gen.to_be_bytes();
         let ts_key = keys::branch_ts_key(now_ms, write_gen);
 

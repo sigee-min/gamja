@@ -34,7 +34,7 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
 }
 
 mod as_of;
-pub use as_of::resolve_as_of_snapshot;
+pub use as_of::{effective_latest_gen, resolve_as_of_snapshot};
 
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
 pub fn read_base_at(
@@ -44,7 +44,7 @@ pub fn read_base_at(
     key: &[u8],
 ) -> Result<Option<Bytes>> {
     if let Some(base) = base_snapshot
-        && base.generation() == as_of_gen
+        && effective_latest_gen(base)? == as_of_gen
     {
         return Ok(base.get(key)?.map(Bytes::from_owner));
     }
@@ -161,7 +161,7 @@ impl View {
         if branch_id.is_main() {
             let as_of_gen = match as_of {
                 Some(point) => resolve_as_of_snapshot(snap, point)?,
-                None => snap.generation(),
+                None => effective_latest_gen(snap)?,
             };
             return Ok(Self {
                 chain: Vec::new(),
@@ -385,7 +385,7 @@ impl OverlayView {
 
     /// Attach an exact pinned base `Snapshot` matching `as_of_generation` for direct base reads.
     pub fn with_base_snapshot(mut self, base: Arc<Snapshot>) -> Result<Self> {
-        if base.generation() != self.resolved.as_of_gen {
+        if effective_latest_gen(&base)? != self.resolved.as_of_gen {
             return Err(Error::InvalidArgument(
                 "base snapshot generation does not match branch as_of_generation".into(),
             ));
