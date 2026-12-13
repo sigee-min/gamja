@@ -2,7 +2,7 @@
 
 use super::{
     ExtentPtr, SlabId,
-    acquisition::{AcquisitionRelease, PinSettlement},
+    acquisition::{Acquisition, AcquisitionRelease, PinSettlement},
 };
 use bytes::Bytes;
 use model::{Error, Result, cdc::Sketch};
@@ -44,6 +44,45 @@ pub struct CompactReport {
 /// Implemented by `replication::SlabFabric` and consumed by `table`, `filesystem`,
 /// and `pool` with zero upward or sibling DAG dependencies.
 pub trait SlabPort: Send + Sync {
+    /// Return only after the journal callback has decided the staged pointer.
+    /// The callback must approve the pin before the data can be reclaimed.
+    fn stage_reference(
+        &self,
+        _raw: &[u8],
+        _approve: &mut dyn FnMut(ExtentPtr) -> Result<ExtentPtr>,
+    ) -> Result<ExtentPtr> {
+        Err(Error::FeatureNotActive)
+    }
+
+    /// Project the approved receipt into the local MetaWal exactly once.
+    fn apply_acquisition(&self, _token: [u8; 32], _ptr: ExtentPtr) -> Result<()> {
+        Err(Error::FeatureNotActive)
+    }
+
+    fn lookup_acquisition(&self, _token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+        Err(Error::FeatureNotActive)
+    }
+
+    /// Stage a prepared logical reference, reusing a pin after a lost reply.
+    /// Only the owning journal may authorize the transition to Acquired.
+    fn put_idempotent(
+        &self,
+        id: Acquisition,
+        raw: &[u8],
+        approve: &mut dyn FnMut(ExtentPtr) -> Result<ExtentPtr>,
+    ) -> Result<ExtentPtr> {
+        if super::ContentId::from_bytes(raw) != id.content {
+            return Err(Error::Conflict("acquisition content changed".into()));
+        }
+        if let Some(ptr) = self.lookup_acquisition(&id.token())? {
+            if ptr.content_id != id.content {
+                return Err(Error::Conflict("conflicting acquisition marker".into()));
+            }
+            return approve(ptr);
+        }
+        self.stage_reference(raw, approve)
+    }
+
     /// Store one raw chunk through `CAS -> Entropy/Delta/Zstd -> StripePacker -> EC`.
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr>;
 
@@ -132,6 +171,18 @@ macro_rules! delegate_slab_port {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl<T: SlabPort + ?Sized> SlabPort for $ty {
+                fn stage_reference(&self, raw:&[u8], approve:&mut dyn FnMut(ExtentPtr)->Result<ExtentPtr>)->Result<ExtentPtr>{
+                    (**self).stage_reference(raw,approve)
+                }
+                fn apply_acquisition(&self, token:[u8;32], ptr:ExtentPtr)->Result<()> {
+                    (**self).apply_acquisition(token,ptr)
+                }
+                fn lookup_acquisition(&self, token:&[u8;32])->Result<Option<ExtentPtr>> {
+                    (**self).lookup_acquisition(token)
+                }
+                fn put_idempotent(&self,id:Acquisition,raw:&[u8],approve:&mut dyn FnMut(ExtentPtr)->Result<ExtentPtr>)->Result<ExtentPtr>{
+                    (**self).put_idempotent(id,raw,approve)
+                }
                 fn put(&self, raw: &[u8]) -> Result<ExtentPtr> { (**self).put(raw) }
                 fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
                     (**self).put_batch(chunks)

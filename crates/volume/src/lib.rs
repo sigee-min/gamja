@@ -61,3 +61,5 @@ impl RawStoreTestCapability {
         Self(())
     }
 }
+
+mod acquisition;

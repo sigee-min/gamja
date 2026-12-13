@@ -32,6 +32,13 @@ impl TableEngine {
     pub fn activate_vector_directory_format(&self) -> Result<()> {
         // A hidden generation can become visible without another owner term.
         self.visit_tables_including_hidden(|schema| {
+            if !schema.vector_indexes.is_empty() || !schema.sparse_indexes.is_empty() {
+                let _guard = self.lock_write_shard(schema.id);
+                self.drain_manifest_releases(&WriteContext {
+                    table_id: schema.id,
+                    kind: WriteOpKind::VectorDirectoryMigration,
+                })?;
+            }
             if !schema.vector_indexes.is_empty() {
                 self.recover_lire_owner(schema.id)?;
             }
@@ -112,6 +119,7 @@ impl TableEngine {
                 let old_bytes = stored_raw_or_slab_bytes(&raw)? as u64;
                 let new_bytes = converted.len() as u64;
                 // Stage the replacement without the normal deferred slab release.
+                tx.manifest = Some(self.manifest_write(table_id, key)?);
                 let stored = encode_raw_or_slab_owned_tx(tx, converted, None)?;
                 tx.put_value_owned(key, stored)?;
                 stage_retirement(tx, &release_prefix, key, &decode_slab_row_ptrs(&raw)?)?;
@@ -178,6 +186,7 @@ impl TableEngine {
                         let old = tx.get(&cold_key)?.ok_or(Error::NotFound)?;
                         let mut retired = decode_slab_row_ptrs(&old)?;
                         retired.push(extent.posting_ptr);
+                        tx.manifest = Some(self.manifest_write(table_id, &cold_key)?);
                         extent.posting_ptr = tx.slab_put_chunk(&frame)?;
                         manifest.manifest_epoch = manifest
                             .manifest_epoch
@@ -212,6 +221,7 @@ impl TableEngine {
                             bytes.len() as u64,
                             frame.len() as u64,
                         )?;
+                        tx.manifest = Some(self.manifest_write(table_id, &list_key)?);
                         let stored = encode_raw_or_slab_owned_tx(tx, frame, None)?;
                         tx.put_value_owned(&list_key, stored)?;
                         stage_retirement(tx, prefix, &list_key, &decode_slab_row_ptrs(&old)?)?;

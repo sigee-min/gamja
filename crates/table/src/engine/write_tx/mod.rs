@@ -4,6 +4,7 @@ mod child;
 mod codec;
 pub(crate) mod combiner;
 mod exec;
+mod manifest;
 mod rows;
 mod staging;
 pub(crate) use exec::PendingSlabRelease;
@@ -73,6 +74,7 @@ impl StagedValue {
 /// `\x82tbl/` puts and deletes for atomic commit via `DurabilityBridge::commit_kv_ops`
 /// or `Store::commit_kv_ops`.
 pub struct TableWriteTx {
+    pub(in crate::engine) manifest: Option<Box<manifest::ManifestWrite>>,
     snapshot: Option<Snapshot>,
     guarded: Option<codec::GuardedCommit>,
     // One immutable row shared by the merge conflict check, projection and COW history.
@@ -123,6 +125,7 @@ impl TableWriteTx {
     pub fn new(snapshot: Snapshot, slab_port: Arc<dyn SlabPort>) -> Self {
         let staged_extents = StagedExtents::new(Arc::clone(&slab_port));
         Self {
+            manifest: None,
             snapshot: Some(snapshot),
             guarded: None,
             merge_preimage: None,
@@ -172,6 +175,9 @@ impl TableWriteTx {
         }
         if self.sizing_only {
             return slices.iter().map(|raw| sizing_extent(raw.len())).collect();
+        }
+        if let Some(write) = self.manifest.as_mut() {
+            return slices.iter().map(|raw| write.put(raw)).collect();
         }
         let batch: Vec<(&[u8], model::cdc::Sketch)> = slices
             .iter()
@@ -407,13 +413,16 @@ impl TableWriteTx {
 
     pub(crate) fn put_cold_manifest(
         &mut self,
+        table: TableId,
         key: Vec<u8>,
         encoded: Vec<u8>,
         logical_bytes: u64,
     ) -> Result<()> {
         let old_raw = self.get(&key)?;
-        let stored =
-            crate::engine::codec::encode_raw_or_slab_owned_tx(self, encoded, old_raw.as_deref())?;
+        if let Some(raw) = old_raw {
+            self.retire_blob(table, &key, &raw)?;
+        }
+        let stored = crate::engine::codec::encode_raw_or_slab_owned_tx(self, encoded, None)?;
         self.stage_owned_put(key, stored, Some(logical_bytes), None)
     }
 

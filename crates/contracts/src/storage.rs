@@ -113,6 +113,19 @@ pub trait KvDurabilityPort: Send + Sync {
         None
     }
 
+    /// Capture the writer epoch once, before any staged data. Bridges without
+    /// acquisition support must never fall back to a local pin.
+    fn acquisition_epoch(&self) -> Result<crate::slab::publication::Epoch> {
+        Err(Error::FeatureNotActive)
+    }
+
+    fn approve_acquisition(
+        &self,
+        _decision: &crate::slab::publication::Decision<'_>,
+    ) -> Result<u64> {
+        Err(Error::FeatureNotActive)
+    }
+
     /// Maximum encoded batch size when the port enforces a TKV1 transfer cap.
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         None
@@ -207,6 +220,16 @@ pub trait KvDurabilityPort: Send + Sync {
 pub struct NoopKvDurabilityPort;
 
 impl KvDurabilityPort for NoopKvDurabilityPort {
+    fn acquisition_epoch(&self) -> Result<crate::slab::publication::Epoch> {
+        Ok(crate::slab::publication::Epoch::default())
+    }
+    fn approve_acquisition(
+        &self,
+        decision: &crate::slab::publication::Decision<'_>,
+    ) -> Result<u64> {
+        decision.apply_local()
+    }
+
     fn commit_conditional_before(
         &self,
         _scope_id: u64,

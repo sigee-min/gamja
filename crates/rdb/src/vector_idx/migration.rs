@@ -10,13 +10,11 @@ use super::{
 use contracts::{
     rdb::{RdbError, RdbResult},
     slab::{
-        ScopedSlabWrite, SlabPort,
-        release_intent::{
-            build_release_intent_entry_with_op_id, decode_release_intent_items,
-            new_release_intent_op_id,
-        },
+        ExtentPtr, SlabPort,
+        publication::Journal,
+        release_intent::{build_release_intent_entry, directory_release_items},
     },
-    storage::KvDurabilityPort,
+    storage::{KvBatchOp as Op, KvDurabilityPort},
 };
 use model::Error;
 use vector::spfresh::{
@@ -44,7 +42,7 @@ pub(super) fn activate_directory(
             return Err(Error::corruption("unsupported RDB vector directory format stamp").into());
         }
     }
-    let Some(mut manifest) = read_manifest_at(&snap, key)? else {
+    let Some(manifest) = read_manifest_at(&snap, key)? else {
         return Ok(());
     };
     drop(snap);
@@ -59,33 +57,15 @@ pub(super) fn activate_directory(
     let converted = upgrade_directory(&bytes, NlistTarget::Unconfigured)?;
     let directory = CentroidDirectory::decode(converted.as_deref().unwrap_or(&bytes))?;
     if let Some(converted) = converted {
-        let (ptr, staged) =
-            ScopedSlabWrite::put_staged(slab, &converted).map_err(RdbError::from_model_error)?;
-        manifest.dir_extent_ptr = Some(ptr);
-        let source_key = manifest_key(key);
-        let manifest_bytes = encode_manifest(&manifest)?;
-        let intent = build_release_intent_entry_with_op_id(
-            b"rdb-vector-directory",
-            &source_key,
-            new_release_intent_op_id()?,
-            &[old_ptr],
-        )?
-        .map(|(intent_key, value)| {
-            let mut scoped_key = directory_release_prefix(key);
-            scoped_key.extend_from_slice(&intent_key);
-            (scoped_key, value)
-        });
-        let mut ops = vec![KvOp::Put(&source_key, &manifest_bytes)];
-        if let Some((intent_key, value)) = &intent {
-            ops.push(KvOp::Put(intent_key, value));
-        }
-        let result = crate::storage::commit_rdb_kv_ops_durable(store, durability.as_ref(), 0, &ops);
-        if result.is_ok() || matches!(result, Err(Error::OutcomeUnknown(_))) {
-            // Replay can publish this pointer. If the commit never applies, the acquired
-            // reference survives a retry until https://github.com/sigee-hub/gamja/issues/1612.
-            let _ = staged.disarm_after_kv_commit();
-        }
-        result?;
+        publish_directory(
+            store,
+            durability.as_ref(),
+            slab,
+            key,
+            manifest,
+            &converted,
+            Vec::new(),
+        )?;
     }
     drain_directory_release(key, store, durability.as_ref(), slab)?;
     // Publish each pair atomically. Until all pairs validate, the old stamp
@@ -135,7 +115,7 @@ pub(super) fn drain_directory_release(
     }
     if let Some((intent_key, value)) = page.entries.first() {
         durability.before_write(0)?;
-        let items = decode_release_intent_items(&intent_key[prefix.len()..], value)?;
+        let items = directory_release_items(slab, &intent_key[prefix.len()..], value)?;
         slab.release_idempotent_batch(&items)?;
         crate::storage::commit_rdb_kv_ops_durable(
             store,
@@ -143,6 +123,72 @@ pub(super) fn drain_directory_release(
             0,
             &[KvOp::Delete(intent_key)],
         )?;
+    }
+    Ok(())
+}
+
+/// Migration, rebuild and incremental changes all transfer exactly one
+/// logical directory reference, even on a content-addressed dedup hit.
+pub(super) fn publish_directory(
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    slab: &dyn SlabPort,
+    key: VectorIndexKey,
+    mut manifest: super::persist::VectorIndexManifest,
+    bytes: &[u8],
+    mut edits: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> RdbResult<ExtentPtr> {
+    durability.before_write(0)?;
+    drain_directory_release(key, store, durability, slab)?;
+    let owner = manifest_key(key);
+    let journal = Journal {
+        store,
+        durability,
+        slab,
+        scope: 0,
+    };
+    let mut write = journal.begin(&owner)?;
+    let previous = store.get(&owner)?;
+    let old = previous
+        .as_deref()
+        .map(super::persist::decode_manifest)
+        .transpose()?;
+    let ptr = write.put_for_owner(&journal, bytes)?;
+    manifest.dir_extent_ptr = Some(ptr);
+    manifest.acquisition = Some(write.first_token()?);
+    edits.retain(|(k, _)| k != &owner);
+    edits.push((owner.clone(), Some(encode_manifest(&manifest)?)));
+    stage_directory_release(key, old, &mut edits)?;
+    let mut ops = vec![match &previous {
+        Some(v) => Op::AssertEq(&owner, v),
+        None => Op::AssertAbsent(&owner),
+    }];
+    ops.extend(edits.iter().map(|(k, v)| match v {
+        Some(v) => Op::Put(k, v),
+        None => Op::Delete(k),
+    }));
+    let generation = write.publish(&journal, &ops)?;
+    durability.after_commit(0, generation)?;
+    drain_directory_release(key, store, durability, slab)?;
+    Ok(ptr)
+}
+
+pub(super) fn stage_directory_release(
+    key: VectorIndexKey,
+    old: Option<super::persist::VectorIndexManifest>,
+    edits: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> RdbResult<()> {
+    if let Some(manifest) = old
+        && let Some(ptr) = manifest.dir_extent_ptr
+        && let Some((suffix, value)) =
+            build_release_intent_entry(b"rdb-vector-directory", &manifest_key(key), &[ptr])?
+    {
+        let mut scoped = directory_release_prefix(key);
+        scoped.extend_from_slice(&suffix);
+        if let Some(token) = manifest.acquisition {
+            scoped.extend_from_slice(&token);
+        }
+        edits.push((scoped, Some(value)));
     }
     Ok(())
 }

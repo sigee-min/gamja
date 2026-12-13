@@ -693,7 +693,10 @@ fn acquisition_follows_relocated_cas_after_checkpoint() -> Result<()> {
 }
 
 use contracts::{
-    slab::{ExtentPtr, acquisition::TableAcquisitions},
+    slab::{
+        ExtentPtr,
+        acquisition::{TableAcquisitions, TableBatch},
+    },
     storage::KvDurabilityPort,
     table::{
         AttributeValue, GetItemReq, Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort,
@@ -749,7 +752,7 @@ impl TableAcquisitions for LostPublication {
     fn publish(
         &mut self,
         scope: u64,
-        encoded: &[u8],
+        encoded: TableBatch<'_>,
         deadline: Option<model::KvCommitDeadline>,
         releases: &[ExtentPtr],
         imports: &mut [Box<dyn TableAcquisitions>],
@@ -933,7 +936,7 @@ fn imported_and_new_duplicate_pins_survive_lost_replies() -> Result<()> {
             256,
         )?;
         assert!(matches!(
-            tx.publish(1, &batch, None, &[], &mut []),
+            tx.publish(1, TableBatch::Owner(&batch), None, &[], &mut []),
             Err(model::Error::OutcomeUnknown(_))
         ));
         lane.read_fence()?;
@@ -986,7 +989,13 @@ fn imported_and_new_duplicate_pins_survive_lost_replies() -> Result<()> {
         let mut cleanup = lane.clone().table_acquisitions()?.unwrap();
         assert_eq!(
             cleanup
-                .publish(1, &batch, None, &[source, source], &mut [])?
+                .publish(
+                    1,
+                    TableBatch::Owner(&batch),
+                    None,
+                    &[source, source],
+                    &mut []
+                )?
                 .is_some(),
             route.owner_shard() % 2 == 0
         );
@@ -1085,3 +1094,318 @@ fn full_drop_intent_resumes_after_promotion_at_store_limit() -> Result<()> {
 
 #[path = "row_retirement.rs"]
 mod row_retirement;
+
+mod vector_takeover {
+    use super::*;
+    use contracts::{
+        slab::{
+            ExtentPtr,
+            acquisition::{Receipt, ledger_key},
+            publication::{Decision, Epoch},
+            release_intent::RDB_VECTOR_PREFIX,
+        },
+        storage::{KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
+    };
+    use rdb::{
+        RdbStoreRouter,
+        catalog::{IndexMeta, IndexMethod, VectorOpClass},
+        vector_idx::VectorIndexRegistry,
+    };
+    use std::sync::{Arc, OnceLock};
+
+    struct Router {
+        store: Arc<volume::Store>,
+        lane: Arc<dyn KvDurabilityPort>,
+        lose_reply: Option<bool>,
+        acquired: OnceLock<ExtentPtr>,
+    }
+
+    impl KvDurabilityPort for Router {
+        fn acquisition_epoch(&self) -> Result<Epoch> {
+            self.lane.acquisition_epoch()
+        }
+        fn approve_acquisition(&self, d: &Decision<'_>) -> Result<u64> {
+            if d.publishing() && self.lose_reply == Some(false) {
+                return Err(model::Error::outcome_unknown("before publication"));
+            }
+            let generation = self.lane.approve_acquisition(d)?;
+            if d.publishing() && self.lose_reply == Some(true) {
+                return Err(model::Error::outcome_unknown("after publication"));
+            }
+            for op in decode_tkv1_ops(&d.encoded()?, &Tkv1Limits::default(), |_| true)? {
+                if let Op::Put(k, v) = op
+                    && ledger_key(k)
+                    && let Receipt(_, State::Acquired(ptr)) = Receipt::decode(k, v)?
+                {
+                    let _ = self.acquired.set(ptr);
+                }
+            }
+            Ok(generation)
+        }
+        fn before_write(&self, scope: u64) -> Result<()> {
+            self.lane.before_write(scope)
+        }
+        fn commit_kv_ops(&self, scope: u64, bytes: &[u8]) -> Result<bool> {
+            self.lane.commit_kv_ops(scope, bytes)
+        }
+    }
+
+    struct Route(Arc<Router>);
+    impl RdbStoreRouter for Route {
+        fn store_for_shard(&self, _: &[u8]) -> Result<Arc<volume::Store>> {
+            Ok(self.0.store.clone())
+        }
+        fn durability_for_store(&self, _: &volume::Store) -> Result<Arc<dyn KvDurabilityPort>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn registry(
+        pair: &K4ReplicatedAgentPair,
+        fault: Option<bool>,
+    ) -> (VectorIndexRegistry, Arc<Router>) {
+        let shard = pair.primary().microstore_router().shard_by_id(2).unwrap();
+        let (store, lane) = shard.engine_composition_store();
+        let router = Arc::new(Router {
+            store,
+            lane,
+            lose_reply: fault,
+            acquired: OnceLock::new(),
+        });
+        (
+            VectorIndexRegistry::with_router(Arc::new(Route(router.clone()))),
+            router,
+        )
+    }
+
+    fn fence(pair: &K4ReplicatedAgentPair) -> Result<()> {
+        pair.primary()
+            .microstore_router()
+            .shard_by_id(2)
+            .unwrap()
+            .runtime()
+            .read_fence()
+    }
+
+    #[test]
+    fn changed_and_shorter_retries_fence_the_entire_pending_publication() -> Result<()> {
+        use contracts::slab::publication::Journal;
+        let mut pair = K4ReplicatedAgentPair::start("vector-supersede", 87)?;
+        let key = b"\x83rdb/vector-test";
+        let raw = b"duplicate";
+        let id = ContentId::from_bytes(raw);
+        {
+            let (_, router) = registry(&pair, None);
+            let journal = Journal {
+                store: router.store.as_ref(),
+                durability: router.as_ref(),
+                slab: pair.primary().slab_fabric(),
+                scope: 0,
+            };
+            let mut first = journal.begin(key)?;
+            first.put_for_owner(&journal, raw)?;
+            first.put_for_owner(&journal, raw)?;
+            fence(&pair)?;
+            counts(&pair, id, 2, 2);
+            let mut shorter = journal.begin(key)?;
+            let ptr = shorter.put_for_owner(&journal, raw)?;
+            let encoded = ptr.encode()?;
+            let ops = [Op::Put(key, &encoded)];
+            assert!(shorter.publish(&journal, &ops).is_err());
+            assert!(first.publish(&journal, &ops).is_err());
+            fence(&pair)?;
+            counts(&pair, id, 0, 0);
+            let mut stale = journal.begin(key)?;
+            stale.put_for_owner(&journal, raw)?;
+            let mut next = journal.begin(key)?;
+            next.put_for_owner(&journal, b"replacement")?;
+            fence(&pair)?;
+            counts(&pair, id, 0, 0);
+            assert!(stale.publish(&journal, &ops).is_err());
+        }
+        pair.restart(true)?;
+        {
+            let (_, router) = registry(&pair, None);
+            let journal = Journal {
+                store: router.store.as_ref(),
+                durability: router.as_ref(),
+                slab: pair.primary().slab_fabric(),
+                scope: 0,
+            };
+            fence(&pair)?;
+            counts(&pair, ContentId::from_bytes(b"replacement"), 1, 1);
+            journal.begin(key)?.abandon(&journal)?;
+        }
+        fence(&pair)?;
+        for node in [pair.primary(), pair.follower()] {
+            super::super::replicated_pair::assert_zero_residual_storage(
+                node,
+                &[key, b"\x80repl/slab/owner/"],
+            )?;
+        }
+        pair.shutdown()
+    }
+
+    #[test]
+    fn unknown_vector_publication_preserves_multiplicity_on_takeover() -> Result<()> {
+        let mut pair = K4ReplicatedAgentPair::start("vector-receipts", 86)?;
+        let meta = |index_oid| IndexMeta {
+            index_oid,
+            db_id: 1,
+            schema_name: "public".into(),
+            table_oid: 10,
+            table_name: "docs".into(),
+            name: format!("emb_{index_oid}"),
+            unique: false,
+            method: IndexMethod::Spfresh,
+            columns: vec!["emb".into()],
+            vector_op_class: Some(VectorOpClass::L2),
+            created_at_ms: 0,
+        };
+        let rows = vec![(vec![1], vec![1., 2., 3., 4.])];
+        for applied in [false, true] {
+            let ptr = {
+                let (reg, router) = registry(&pair, None);
+                reg.build_index(
+                    &meta(1),
+                    4,
+                    &rows,
+                    None,
+                    &router.store,
+                    pair.primary().slab_fabric(),
+                )
+                .unwrap();
+                let ptr = *router.acquired.get().unwrap();
+                let (fault, router) = registry(&pair, Some(applied));
+                let err = fault
+                    .build_index(
+                        &meta(2),
+                        4,
+                        &rows,
+                        None,
+                        &router.store,
+                        pair.primary().slab_fabric(),
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.message.contains(if applied {
+                        "after publication"
+                    } else {
+                        "before publication"
+                    }),
+                    "{err:?}"
+                );
+                assert_eq!(router.acquired.get(), Some(&ptr));
+                ptr
+            };
+            fence(&pair)?;
+            counts(&pair, ptr.content_id, 2, 2);
+            fence(&pair)?;
+            pair.restart(true)?;
+            {
+                let (reg, router) = registry(&pair, None);
+                let slab = pair.primary().slab_fabric();
+                assert_eq!(
+                    reg.hydrate_index((1, 2), &router.store, slab).unwrap(),
+                    applied
+                );
+                reg.build_index(&meta(2), 4, &rows, None, &router.store, slab)
+                    .unwrap();
+                fence(&pair)?;
+                counts(&pair, ptr.content_id, 2, 2);
+                reg.drop_index((1, 2), &router.store, slab).unwrap();
+                fence(&pair)?;
+                counts(&pair, ptr.content_id, 1, 1);
+                assert!(reg.hydrate_index((1, 1), &router.store, slab).unwrap());
+                reg.drop_index((1, 1), &router.store, slab).unwrap();
+            }
+            fence(&pair)?;
+            pair.restart(true)?;
+            fence(&pair)?;
+            counts(&pair, ptr.content_id, 0, 0);
+            fence(&pair)?;
+            for node in [pair.primary(), pair.follower()] {
+                super::super::replicated_pair::assert_zero_residual_storage(
+                    node,
+                    &[RDB_VECTOR_PREFIX, b"\x80repl/slab/owner/"],
+                )?;
+            }
+        }
+        pair.shutdown()
+    }
+}
+
+#[test]
+fn cold_manifest_replacement_and_drop_retire_every_replica() -> Result<()> {
+    use contracts::table::{
+        AttributeValue as Value, PutItemReq, ReturnValues, SparseIndexSpec, SparseMetric,
+        SparseTokenizerMode, TablePort,
+    };
+    use table::engine::{codec::decode_raw_or_slab, hybrid::codec::ColdSparseManifest};
+    let mut pair = K4ReplicatedAgentPair::start("cold-retire", 88)?;
+    let mut spec = super::replicated_pair::k4_table_spec("cold-retire".into());
+    spec.lsis.clear();
+    spec.sparse_indexes.push(SparseIndexSpec {
+        name: "terms".into(),
+        attribute: "sv".into(),
+        metric: SparseMetric::DotProduct,
+        tokenizer: SparseTokenizerMode::PreTokenizedSparse,
+    });
+    let tid = pair
+        .primary()
+        .table_router()
+        .unwrap()
+        .create_table(&spec)?
+        .id;
+    let key = ColdSparseManifest::meta_key(tid, table::keys::deterministic_index_id("terms"))?;
+    let seal = |pair: &K4ReplicatedAgentPair, weight: f32| -> Result<_> {
+        let node = pair.primary();
+        let rt = node.table_router().unwrap().engine_for_table(tid)?;
+        let engine = rt.engine();
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: [
+                ("pk".into(), Value::S("doc".into())),
+                ("sk".into(), Value::N("1".into())),
+                ("sv".into(), Value::SparseVector(vec![(1, weight)])),
+            ]
+            .into(),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        assert_eq!(
+            engine
+                .seal_cold_sparse_lists(tid, "terms", None)?
+                .sealed_lists,
+            1
+        );
+        let shard = node.microstore_shard_for_key(&tid.0.to_be_bytes());
+        shard.runtime().read_fence()?;
+        let raw = shard.snapshot()?.get(&key)?.unwrap();
+        let manifest =
+            ColdSparseManifest::decode(&decode_raw_or_slab(node.slab_fabric().as_ref(), &raw)?)?;
+        let ptr = *manifest.buckets.values().flatten().next().unwrap();
+        counts(pair, ptr.content_id, 1, 1);
+        Ok(ptr)
+    };
+    let first = seal(&pair, 1.)?;
+    pair.restart(true)?;
+    let second = seal(&pair, 2.)?;
+    assert_ne!(first.content_id, second.content_id);
+    counts(&pair, first.content_id, 0, 0);
+    pair.restart(true)?;
+    pair.primary().table_router().unwrap().delete_table(tid)?;
+    pair.primary()
+        .microstore_shard_for_key(&tid.0.to_be_bytes())
+        .runtime()
+        .read_fence()?;
+    pair.restart(true)?;
+    counts(&pair, second.content_id, 0, 0);
+    for node in [pair.primary(), pair.follower()] {
+        super::replicated_pair::assert_zero_residual_storage(
+            node,
+            &[&table::keys::table_prefix(tid)?, b"\x80repl/slab/owner/"],
+        )?;
+    }
+    pair.shutdown()
+}

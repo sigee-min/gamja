@@ -515,7 +515,7 @@ fn mixed_publications_and_unproven_legacy_row() -> Result<()> {
     let mut group = lane.clone().table_acquisitions()?.unwrap();
     assert!(
         group
-            .publish(id.get(), &batch, None, &[], &mut [])?
+            .publish(id.get(), TableBatch::Owner(&batch), None, &[], &mut [])?
             .is_none()
     );
     drop(group);

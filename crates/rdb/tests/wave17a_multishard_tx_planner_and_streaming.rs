@@ -85,6 +85,7 @@ impl PlatformTableEnsurePort for LocalEnsure {
 /// and early termination on streaming `OFFSET`/`LIMIT` & `OutOfMemory`.
 #[derive(Default)]
 struct ReadCountingSlab {
+    pins: contracts::test_support::TestPins,
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     next_off: Mutex<u32>,
     extent_reads: AtomicUsize,
@@ -105,6 +106,7 @@ impl ReadCountingSlab {
 }
 
 impl SlabPort for ReadCountingSlab {
+    contracts::test_slab_acquisitions!(release);
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
         let mut off_guard = self.next_off.lock();
         let off = *off_guard;

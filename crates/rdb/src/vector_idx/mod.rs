@@ -15,6 +15,7 @@ use contracts::{
     slab::{ExtentPtr, SlabPort},
 };
 use parking_lot::RwLock;
+pub(crate) use persist::directory_pointer;
 use persist::{
     DurableBuildBatch, DurableDeltaBatch, RecordMapping, VectorIndexManifest,
     hydrate_persisted_index, persist_delta, persist_full_index, purge_persisted_index,
@@ -97,6 +98,7 @@ impl LiveVectorIndex {
             dim: self.dim,
             next_id: self.next_id,
             generation: self.generation,
+            acquisition: None,
             dir_extent_ptr: self.dir_extent_ptr,
         }
     }
@@ -310,17 +312,13 @@ impl VectorIndexRegistry {
             store,
             durability.as_ref(),
             slab,
-        )?;
+        )
+        .inspect_err(|_| {
+            indexes.remove(&key);
+        })?;
         live.dir_extent_ptr = new_ptr;
 
-        let prev = indexes.insert(key, live);
-        if let Some(old) = prev
-            && let Some(ptr) = old.dir_extent_ptr
-            && Some(ptr) != new_ptr
-        {
-            // Already released by `persist_full_index` when matching on-disk manifest; ignore error.
-            let _ = slab.release(&ptr);
-        }
+        indexes.insert(key, live);
         Ok(())
     }
 
@@ -407,15 +405,13 @@ impl VectorIndexRegistry {
         };
         let next_gen = live.generation.saturating_add(1);
         let manifest = VectorIndexManifest {
-            method: live.method,
-            metric: live.metric,
             dim: next_dim,
             next_id,
             generation: next_gen,
-            dir_extent_ptr: live.dir_extent_ptr,
+            ..live.manifest()
         };
         let durability = self.durability_for(store)?;
-        let new_ptr = persist_delta(
+        let result = persist_delta(
             &DurableDeltaBatch {
                 key,
                 manifest: &manifest,
@@ -425,11 +421,17 @@ impl VectorIndexRegistry {
                 put_records: &put_records,
                 delete_record_ids: &[],
             },
-            live.dir_extent_ptr.as_ref(),
             store,
             durability.as_ref(),
             slab,
-        )?;
+        );
+        let new_ptr = match result {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                guard.remove(&key);
+                return Err(e);
+            }
+        };
 
         live.dim = next_dim;
         live.next_id = next_id;
@@ -491,15 +493,11 @@ impl VectorIndexRegistry {
             .as_ref()
             .map_or(&live.directory, |out| &out.directory);
         let manifest = VectorIndexManifest {
-            method: live.method,
-            metric: live.metric,
-            dim: live.dim,
-            next_id: live.next_id,
             generation: next_gen,
-            dir_extent_ptr: live.dir_extent_ptr,
+            ..live.manifest()
         };
         let durability = self.durability_for(store)?;
-        let new_ptr = persist_delta(
+        let result = persist_delta(
             &DurableDeltaBatch {
                 key,
                 manifest: &manifest,
@@ -513,11 +511,17 @@ impl VectorIndexRegistry {
                 put_records: &[],
                 delete_record_ids: &[rec_id],
             },
-            live.dir_extent_ptr.as_ref(),
             store,
             durability.as_ref(),
             slab,
-        )?;
+        );
+        let new_ptr = match result {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                guard.remove(&key);
+                return Err(e);
+            }
+        };
 
         live.pk_to_meta.remove(pk);
         live.id_to_pk.remove(&rec_id);
@@ -539,9 +543,8 @@ impl VectorIndexRegistry {
     ) -> RdbResult<()> {
         let durability = self.durability_for(store)?;
         let mut indexes = self.indexes.write();
-        let in_mem_ptr = indexes.get(&key).and_then(|old| old.dir_extent_ptr);
-        purge_persisted_index(key, in_mem_ptr, store, durability.as_ref(), slab)?;
         indexes.remove(&key);
+        purge_persisted_index(key, store, durability.as_ref(), slab)?;
         Ok(())
     }
 
@@ -626,6 +629,7 @@ mod tests {
 
     #[derive(Default)]
     struct CountingSlab {
+        pins: contracts::test_support::TestPins,
         live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
         next_off: Mutex<u32>,
         released_tokens: Mutex<std::collections::BTreeSet<[u8; 32]>>,
@@ -642,6 +646,7 @@ mod tests {
     }
 
     impl SlabPort for CountingSlab {
+        contracts::test_slab_acquisitions!();
         fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
             let mut off_guard = self.next_off.lock();
             let off = *off_guard;

@@ -83,6 +83,7 @@ impl PlatformTableEnsurePort for LocalEnsure {
 /// so any Use-After-Free or leaked TOAST extent fails deterministically.
 #[derive(Default)]
 pub struct RefCountTrackingSlab {
+    pins: contracts::test_support::TestPins,
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     dead: Mutex<BTreeMap<u32, Bytes>>,
     next_off: Mutex<u32>,
@@ -101,6 +102,7 @@ impl RefCountTrackingSlab {
 }
 
 impl SlabPort for RefCountTrackingSlab {
+    contracts::test_slab_acquisitions!(release);
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
         let mut off_guard = self.next_off.lock();
         let off = *off_guard;

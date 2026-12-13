@@ -15,6 +15,7 @@ test-fast-sync = ["test-diagnostics"]
 test-diagnostics = []
 
 [dependencies]
+contracts = { path = "../contracts" }
 arc-swap.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true

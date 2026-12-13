@@ -3,7 +3,10 @@
 //! ordinal, even across savepoint rollback. Only the final guarded batch
 //! can transfer its pins to the descriptors.
 use super::*;
-use contracts::{slab::acquisition::TableAcquisitions, storage::decode_tkv1_ops};
+use contracts::{
+    slab::acquisition::{TableAcquisitions, TableBatch},
+    storage::decode_tkv1_ops,
+};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -128,16 +131,34 @@ impl Group {
     fn submit(
         &mut self,
         scope: u64,
-        encoded: &[u8],
+        batch: TableBatch<'_>,
         deadline: Option<model::KvCommitDeadline>,
         releases: &[ExtentPtr],
         imports: &[Box<dyn TableAcquisitions>],
     ) -> Result<Option<u64>> {
         let runtime = &self.runtime;
         let store = &runtime.pool().store;
-        let mut ops = decode_tkv1_ops(encoded, &table_kv::tkv1_limits_for_store(store), |k| {
-            table_kv::is_allowed_tkv1_kv_key(k) || retirement::row_key(k)
-        })?;
+        let sealed;
+        let (encoded, allowed) = match batch {
+            TableBatch::Owner(encoded) => (
+                encoded,
+                (|k| table_kv::is_allowed_tkv1_kv_key(k) || retirement::row_key(k))
+                    as fn(&[u8]) -> bool,
+            ),
+            TableBatch::Manifest(decision) => {
+                if !decision.publishing()
+                    || decision.scope() != scope
+                    || deadline.is_some()
+                    || decision.epoch().term != Some(self.term.0)
+                    || decision.epoch().shard != runtime.shard_id()
+                {
+                    return Err(conflict());
+                }
+                sealed = decision.encoded()?;
+                (sealed.as_slice(), projection_key as fn(&[u8]) -> bool)
+            }
+        };
+        let mut ops = decode_tkv1_ops(encoded, &table_kv::tkv1_limits_for_store(store), allowed)?;
         if ((!self.refs.is_empty() || imports.iter().any(|g| !g.references().is_empty()))
             && !ops.iter().any(|op| matches!(op, Op::Put(..))))
             || imports.iter().any(|g| g.term() != self.term)
@@ -260,7 +281,7 @@ impl TableAcquisitions for Group {
     fn publish(
         &mut self,
         scope: u64,
-        encoded: &[u8],
+        batch: TableBatch<'_>,
         deadline: Option<model::KvCommitDeadline>,
         releases: &[ExtentPtr],
         imports: &mut [Box<dyn TableAcquisitions>],
@@ -269,7 +290,7 @@ impl TableAcquisitions for Group {
             return Err(conflict());
         }
         let generation = self
-            .submit(scope, encoded, deadline, releases, imports)
+            .submit(scope, batch, deadline, releases, imports)
             .inspect_err(|_| self.unresolved = true)?;
         // A retained deadline may describe an earlier winning group.
         // Its retry pins must still be settled by guarded cancellation.

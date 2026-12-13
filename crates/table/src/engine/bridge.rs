@@ -53,6 +53,11 @@ impl BridgeSlot {
         }
     }
 
+    pub(super) fn durability(&self) -> Arc<dyn KvDurabilityPort> {
+        self.0
+            .clone()
+            .unwrap_or_else(|| Arc::new(contracts::storage::NoopKvDurabilityPort))
+    }
     pub(crate) const fn none() -> Self {
         Self(None)
     }
