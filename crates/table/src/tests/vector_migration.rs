@@ -15,7 +15,7 @@ use crate::{
 };
 use contracts::{
     slab::{ContentId, SlabPort},
-    table::{QuantizationKind, TableId, VectorSearchPort},
+    table::{QuantizationKind, TableGeneration, TableId, TableName, VectorSearchPort},
 };
 use model::{
     Error, Result,
@@ -158,7 +158,21 @@ fn legacy_directory(dir: &CentroidDirectory) -> Result<Vec<u8>> {
 
 #[test]
 fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()> {
-    let mut cluster = K4TableCluster::new("vector-migration")?;
+    exercise_directory_upgrade(false)
+}
+
+#[test]
+fn hidden_directory_is_ready_before_same_term_binding() -> Result<()> {
+    exercise_directory_upgrade(true)
+}
+
+fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
+    let mut cluster = K4TableCluster::new(if hidden {
+        "hidden-vector-migration"
+    } else {
+        "vector-migration"
+    })?;
+    let name = TableName::parse("legacy-vectors")?;
     assert_eq!(cluster.shard_count(), DEFAULT_TEST_SHARD_COUNT);
     let tid = TableId(396);
     let index_id = keys::deterministic_index_id("vec-idx");
@@ -170,19 +184,30 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
     let mut expected = Vec::new();
     let faults = [
         Fault::AppliedUnknown,
-        Fault::UnappliedUnknown,
+        // Keep the hidden case free of the unrelated staged reference in #1612.
+        if hidden {
+            Fault::Rejected
+        } else {
+            Fault::UnappliedUnknown
+        },
         Fault::Rejected,
         Fault::BeforeIntentDelete,
     ];
     for (shard, fault) in faults.into_iter().enumerate() {
         let engine = &cluster.primary_engines[shard];
-        engine.create_table(&full_schema(
-            tid,
-            "legacy-vectors",
-            QuantizationKind::Float32,
-            dim as u16,
-            7,
-        ))?;
+        let schema = full_schema(tid, name.as_str(), QuantizationKind::Float32, dim as u16, 7);
+        if hidden {
+            engine.create_hidden_generation_table(
+                &schema,
+                &TableGeneration {
+                    n: 1,
+                    provider_fingerprint: "legacy-vectors-v1".into(),
+                    activated_at_ms: None,
+                },
+            )?;
+        } else {
+            engine.create_table(&schema)?;
+        }
         put_v(engine, tid, "pk", 1, vec![1.0 + shard as f32; dim])?;
         SpfreshMaintainer::new(engine).maintain_once(tid, "vec-idx")?;
         let directory = load_centroid_directory(
@@ -351,6 +376,11 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             cluster.slab.clone(),
             engine.branch_frame_format.clone(),
         );
+        if hidden {
+            assert!(engine.list_tables()?.is_empty());
+            engine.bind_table_name_for_generation(&name, tid, &|| 1_000)?;
+        }
+        assert_eq!(engine.get_table_schema_by_name(&name)?.id, tid);
         let cas = cluster.slab.cas_index();
         let hit = engine.vector_query(&query)?.hits.remove(0);
         assert_eq!((hit.key, hit.score.to_bits()), (key, distance));
@@ -369,10 +399,11 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
     }
     // Drop all directories and test pins before inspecting the known residual, since
     // delta-compressed extents can pin other extents as bases.
-    let cas = cluster.slab.cas_index();
-    let staged = cas.lookup_live_ptr(unapplied_content.unwrap()).unwrap();
-    // Remove the single test-observed staged reference tracked by #1612.
-    cluster.slab.release(&staged)?;
+    if let Some(content) = unapplied_content {
+        // Remove the single test-observed staged reference tracked by #1612.
+        let staged = cluster.slab.cas_index().lookup_live_ptr(content).unwrap();
+        cluster.slab.release(&staged)?;
+    }
     assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
     assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
     Ok(())

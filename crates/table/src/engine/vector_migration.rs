@@ -25,15 +25,16 @@ impl TableEngine {
     /// Rewrite legacy directories before this shard owner serves its table indexes.
     /// Each directory and its byte accounting commit before the format stamp.
     pub fn activate_vector_directory_format(&self) -> Result<()> {
-        for schema in self.list_tables()? {
+        // A hidden generation can become visible without another owner term.
+        self.visit_tables_including_hidden(|schema| {
             for spec in &schema.vector_indexes {
                 self.activate_vector_directory(
                     schema.id,
                     keys::deterministic_index_id(&spec.name),
                 )?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn activate_vector_directory(&self, table_id: TableId, index_id: u32) -> Result<()> {

@@ -516,14 +516,25 @@ impl TableEngine {
     ///
     /// Intended strictly for internal `TableId` floor calculations and maintenance.
     pub fn list_all_tables_including_hidden(&self) -> Result<Vec<TableSchema>> {
-        let snap = self.store.snapshot()?;
-        let prefix = table_directory_prefix()?;
         let mut out = Vec::new();
-        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            out.push(decode_table_schema(v)?);
-            Ok(true)
+        self.visit_tables_including_hidden(|schema| {
+            out.push(schema);
+            Ok(())
         })?;
         Ok(out)
+    }
+
+    /// Stream the physical catalog in TableId order, independently of name bindings.
+    pub(super) fn visit_tables_including_hidden(
+        &self,
+        mut visit: impl FnMut(TableSchema) -> Result<()>,
+    ) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        let prefix = table_directory_prefix()?;
+        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
+            visit(decode_table_schema(v)?)?;
+            Ok(true)
+        })
     }
 }
 
