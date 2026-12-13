@@ -31,6 +31,7 @@ pub(super) const OP_CHECKPOINT_STRIPE: u8 = 2;
 const OP_COMMIT_LIVE: u8 = 3;
 const OP_COMMIT_LIVE_REFS: u8 = 4;
 const OP_ACQUISITION: u8 = 19;
+const OP_SETTLEMENT: u8 = 20;
 const OP_PIN: u8 = 5;
 const OP_PIN_N: u8 = 6;
 pub(super) const OP_RELEASE: u8 = 7;
@@ -58,6 +59,7 @@ pub(super) enum WalOp {
     RestoreLive(ExtentPtr, u64),
     RegisterSlabTotal(SlabId, u64),
     ReleaseIdempotent([u8; 32], ExtentPtr),
+    Settlement([u8; 32], [u8; 32]),
     ReleaseToken([u8; 32]),
     Acquisition([u8; 32], ExtentPtr),
     PendingDeleteSlab(SlabLoc),
@@ -174,6 +176,10 @@ fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -
             encode_len_ptr(w, ptr)
         }
         WalOp::Acquisition(token, ptr) => encode_acquisition(w, token, ptr),
+        WalOp::Settlement(token, item) => {
+            encode_settlement(w, token, item);
+            Ok(())
+        }
         WalOp::ReleaseToken(token) => {
             w.write_u8(OP_RELEASE_TOKEN);
             w.write_bytes(token);
@@ -285,6 +291,12 @@ pub(super) fn encode_ptr_op(w: &mut BinaryWriter, tag: u8, ptr: &ExtentPtr) -> R
     encode_len_ptr(w, ptr)
 }
 
+pub(super) fn encode_settlement(w: &mut BinaryWriter, token: &[u8; 32], item: &[u8; 32]) {
+    w.write_u8(OP_SETTLEMENT);
+    w.write_bytes(token);
+    w.write_bytes(item);
+}
+
 pub(super) fn encode_idempotent_releases_frame(
     items: &[([u8; 32], ExtentPtr)],
     item: Option<[u8; 32]>,
@@ -294,8 +306,10 @@ pub(super) fn encode_idempotent_releases_frame(
     encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
         w.write_u32_be(checked_op_count(items.len() + usize::from(item.is_some()))?);
         if let Some(item) = item {
-            w.write_u8(OP_RELEASE_TOKEN);
-            w.write_bytes(&item);
+            let [(token, _)] = items else {
+                return Err(Error::conflict("one release item requires one acquisition"));
+            };
+            encode_settlement(w, token, &item);
         }
         for (token, ptr) in items {
             w.write_u8(OP_RELEASE_IDEMPOTENT);
@@ -546,6 +560,7 @@ pub(super) fn decode_wal_ops(
             OP_ACQUISITION => {
                 WalOp::Acquisition(r.read_bytes::<32>()?, read_ptr(&mut r, "acquisition")?)
             }
+            OP_SETTLEMENT => WalOp::Settlement(r.read_bytes()?, r.read_bytes()?),
             OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
             OP_PENDING_DELETE_SLAB => WalOp::PendingDeleteSlab(decode_slab_loc(&mut r)?),
             OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),

@@ -71,7 +71,9 @@ impl RdbEngine {
                         ));
                     }
                 }
-                self.reclaim_database_storage(cluster, &db)?;
+                let store = self.store_for_database(db.db_id)?;
+                let lock = crate::storage::branch_io::store_commit_lock(&store);
+                self.reclaim_database_storage(&lock.lock(), cluster, &db)?;
                 self.catalog.delete_database(cluster, &name)?;
                 Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id))
             }
@@ -114,9 +116,15 @@ impl RdbEngine {
                     ));
                 }
                 if cascade {
-                    for t in self.catalog.list_tables(db.db_id)? {
-                        if t.schema_name.eq_ignore_ascii_case(&name) {
-                            self.reclaim_table_storage(&db, &t, true, false)?;
+                    let tables: Vec<_> = self
+                        .catalog
+                        .list_tables(db.db_id)?
+                        .into_iter()
+                        .filter(|t| t.schema_name.eq_ignore_ascii_case(&name))
+                        .collect();
+                    if !tables.is_empty() {
+                        self.reclaim_table_storage(&db, &tables, true, false)?;
+                        for t in tables {
                             for ix in self.catalog.list_indexes_for_table(db.db_id, t.table_oid)? {
                                 self.catalog.delete_index(
                                     cluster,
@@ -164,7 +172,7 @@ impl RdbEngine {
                         "table \"{s}.{name}\" does not exist"
                     )));
                 };
-                self.reclaim_table_storage(&db, &tbl, true, false)?;
+                self.reclaim_table_storage(&db, std::slice::from_ref(&tbl), true, false)?;
                 for ix in self
                     .catalog
                     .list_indexes_for_table(db.db_id, tbl.table_oid)?
@@ -188,7 +196,12 @@ impl RdbEngine {
                     .ok_or_else(|| {
                         RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
                     })?;
-                self.reclaim_table_storage(&db, &tbl, restart_identity, true)?;
+                self.reclaim_table_storage(
+                    &db,
+                    std::slice::from_ref(&tbl),
+                    restart_identity,
+                    true,
+                )?;
                 Ok(empty_result(RdbCommandTag::TruncateTable, session.tx_id))
             }
             Statement::CreateIndex {

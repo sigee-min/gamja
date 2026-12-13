@@ -17,8 +17,8 @@ An independent copy prepares new pins and publishes a new incarnation.
 
 Each replica that applies an acquisition writes the original pointer and
 token with the local increment. A checkpoint retains these local markers
-and settlement tokens. Relocation can change the current CAS location
-without changing the marker. Never copy another replica's counts to rebuild
+and each settled acquisition paired with its release item. Relocation can
+change the current CAS location without changing the marker. Never copy another replica's counts to rebuild
 a missing marker.
 
 ## Recovery decisions
@@ -35,9 +35,11 @@ a missing marker.
    shard and local WAL from a consistent recovery point before retrying.
 3. Retry an interrupted retirement with the same release item and original
    acquisition. Approval records the retirement with the guarded KV edits.
-   Local settlement records the item and the one allowed decrement in a
-   single WAL frame. Replay checks every receipt even if the volume already
-   contains the approval origin. An unresolved item must remain pending.
+   Local settlement records the acquisition and release item together
+   with the one allowed decrement in a single WAL frame. Independent
+   tokens alone cannot establish a match. A swapped item or missing
+   binding stops replay of that release. Replay checks every receipt even
+   if the volume already contains the approval origin. An unresolved item must remain pending.
    Keep terminal receipts and markers to fence late replay.
 
 ## Legacy rows and DDL
@@ -55,5 +57,8 @@ pointer or guessing an owner can destroy unrelated data.
 Version 3 identifies rows created by single-owner embedded adapters without
 a replica namespace. Pointer-only reclaim is limited to those adapters.
 Existing DDL paths that cannot transfer a bound reference to a durable
-intent stop before deleting the affected page. Acquisition-aware DDL drain
-and release-intent admission are tracked separately in #1598.
+intent check all affected pages before changing rows or indexes. Branch
+deletion checks both overlay spaces and the history that would become
+eligible after unpinning. Explicit unpin checks every mounted shard before
+removing any pin. These checks hold the store commit locks through cleanup.
+Acquisition-aware DDL drain and release-intent admission remain in #1598.

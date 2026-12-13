@@ -52,7 +52,14 @@ impl RdbEngine {
         pk_bytes: &[u8],
         values: &[RdbValue],
     ) -> RdbResult<()> {
-        self.tx_manager.stage_row(dctx.tx_id,row_key.to_vec(),None,dctx.tbl.schema_version,dctx.col_types,values)?;
+        self.tx_manager.stage_row(
+            dctx.tx_id,
+            row_key.to_vec(),
+            None,
+            dctx.tbl.schema_version,
+            dctx.col_types,
+            values,
+        )?;
         self.write_index_entries_in_tx(dctx, pk_bytes, values)?;
         Ok(())
     }

@@ -529,7 +529,7 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     commit(id);
     lane.read_fence()?;
     counts(&pair, cid, 2, 2);
-    branch_io::pin_time_travel_point(&store, "keep", seq)?;
+    branch_io::pin_time_travel_point(&store, lane.as_ref(), "keep", seq)?;
     let id = begin();
     tx.with_tx_mut(id, |tx| {
         tx.stage_delete(key.clone());
@@ -603,6 +603,10 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     counts(&pair, cid, 2, 2);
     lane.commit_references(term, &[], &releases, &ops)?;
     lane.read_fence()?;
+    // Exercise both checkpoint restoration and incremental WAL replay.
+    pair.primary()
+        .slab_fabric()
+        .checkpoint_acquisitions_for_test()?;
     drop(store);
     drop(lane);
     pair.restart(true)?;
@@ -610,6 +614,20 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     lane.commit_references(lane.authority()?.1, &[], &releases, &ops)?;
     counts(&pair, cid, 0, 0);
     for node in [pair.primary(), pair.follower()] {
+        for (original, other) in [(releases[0], releases[1]), (releases[1], releases[0])] {
+            assert!(matches!(
+                node.slab_fabric().release_acquisition(AcquisitionRelease {
+                    item: other.item,
+                    ..original
+                }),
+                Err(model::Error::Conflict(_))
+            ));
+            assert_eq!(
+                node.slab_fabric().release_acquisition(original)?,
+                PinSettlement::AlreadyReleased
+            );
+            counts(&pair, cid, 0, 0);
+        }
         let lane = node.slab_acquisition_runtime(route)?;
         let snap = lane.pool().raw_store().snapshot()?;
         for k in [&key, &copy_key, &hk, &gk] {

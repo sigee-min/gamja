@@ -1261,3 +1261,226 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
         .unwrap();
     assert_eq!(got.rows[0].values[0], RdbValue::Text(v3));
 }
+
+// Include persisted vector records, secondary indexes, branch state, pins and
+// both history keys. Compare values as well as key counts on every shard.
+fn shard_images(f: &MultiShardFixture) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
+    f.stores
+        .iter()
+        .map(|store| {
+            let snap = store.snapshot().unwrap();
+            let mut image = BTreeMap::new();
+            snap.scan_prefix_iter(b"", volume::tree::MAX_SCAN)
+                .visit(|key, value| {
+                    image.insert(key.to_vec(), value.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            image
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn truncate_rejects_legacy_second_page_before_any_index_or_row_edit() {
+    use contracts::rdb::RdbColumnType as Ty;
+    let f = MultiShardFixture::new();
+    let session = MultiShardFixture::session("postgres");
+    let n = volume::tree::MAX_SCAN + 1;
+    let rows = (1..=n)
+        .map(|i| format!("({i}, 'inline', '[{i}.0,1.0,0.0]')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for sql in [
+        "CREATE EXTENSION vector",
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, emb VECTOR(3))",
+        &format!("INSERT INTO docs VALUES {rows}"),
+        "CREATE INDEX docs_id_idx ON docs (id)",
+        "CREATE INDEX docs_vec ON docs USING hnsw (emb vector_l2_ops)",
+    ] {
+        f.engine
+            .execute_statement(&session, sql, &[])
+            .await
+            .unwrap();
+    }
+    let before = shard_images(&f);
+    let (shard, rows) = before
+        .iter()
+        .enumerate()
+        .find(|(_, image)| image.keys().any(|k| k.starts_with(b"\x83rdb/r")))
+        .unwrap();
+    let keys = rows
+        .keys()
+        .filter(|k| k.starts_with(b"\x83rdb/r"))
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), n);
+    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), n);
+    let last = keys[n - 1];
+    let legacy = rdb::storage::tuple::encode_tuple(
+        1,
+        &[Ty::Int4, Ty::Text, Ty::Vector(Some(3))],
+        &[
+            RdbValue::Int4(n as i32),
+            RdbValue::Text(toast_payload("legacy", 8192)),
+            RdbValue::Vector(vec![n as f32, 1., 0.]),
+        ],
+        f.slab.as_ref(),
+    )
+    .unwrap();
+    let replace = |bytes: &[u8]| {
+        f.stores[shard]
+            .commit_kv_ops(
+                &[volume::KvOp::Put(last, bytes)],
+                volume::DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap()
+    };
+    replace(&legacy.bytes);
+    let image = shard_images(&f);
+    let refs = f.slab.live_refs();
+    let offsets = f.slab.live_offsets();
+    let err = f
+        .engine
+        .execute_statement(&session, "TRUNCATE TABLE docs", &[])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("legacy TOAST"));
+    assert_eq!(shard_images(&f), image);
+    assert_eq!(f.slab.live_refs(), refs);
+    assert_eq!(f.slab.live_offsets(), offsets);
+    replace(&rows[last]);
+    f.slab.release_batch(&legacy.allocated_toast_ptrs).unwrap();
+    f.engine
+        .execute_statement(&session, "DROP TABLE docs", &[])
+        .await
+        .unwrap();
+    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
+    assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
+}
+
+#[tokio::test]
+async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
+    let f = MultiShardFixture::new();
+    let session = MultiShardFixture::session("postgres");
+    for sql in [
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT)",
+        "INSERT INTO docs VALUES (1,'old')",
+        "CREATE INDEX docs_id_idx ON docs (id)",
+    ] {
+        f.engine
+            .execute_statement(&session, sql, &[])
+            .await
+            .unwrap();
+    }
+    let seq = f.engine.pin_time_travel("first").unwrap();
+    f.engine
+        .execute_statement(&session, "CREATE DATABASE dev TEMPLATE postgres", &[])
+        .await
+        .unwrap();
+    f.engine
+        .execute_statement(&session, "UPDATE docs SET body='new' WHERE id=1", &[])
+        .await
+        .unwrap();
+    let store = find_store_with_rdb_history(&f);
+    let history = || {
+        store
+            .snapshot()
+            .unwrap()
+            .scan_prefix(bkeys::HIST, None, volume::tree::MAX_SCAN)
+            .unwrap()
+            .entries
+            .iter()
+            .find(|(k, _)| {
+                rdb::storage::keys::is_rdb_row_key(bkeys::decode_branch_hist_key(k).unwrap().0)
+            })
+            .cloned()
+            .unwrap()
+    };
+    let (key, original) = history();
+    let legacy = rdb::storage::tuple::encode_tuple(
+        1,
+        &[
+            contracts::rdb::RdbColumnType::Int4,
+            contracts::rdb::RdbColumnType::Text,
+        ],
+        &[
+            RdbValue::Int4(1),
+            RdbValue::Text(toast_payload("legacy", 8192)),
+        ],
+        f.slab.as_ref(),
+    )
+    .unwrap();
+    let replace = |key: &[u8], value: &[u8]| {
+        store
+            .commit_kv_ops(
+                &[volume::KvOp::Put(key, value)],
+                volume::DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap()
+    };
+    // A branch purge checks both overlay spaces before marking the
+    // branch deleted, even when the main history is still protected.
+    let branch = contracts::branch::BranchId::parse("rdb/dev").unwrap();
+    let row_key = bkeys::decode_branch_hist_key(&key).unwrap().0;
+    for overlay in [
+        bkeys::branch_overlay_key(&branch, row_key).unwrap(),
+        bkeys::branch_ohist_key(&branch, row_key, 1).unwrap(),
+    ] {
+        assert!(store.snapshot().unwrap().get(&overlay).unwrap().is_none());
+        replace(&overlay, &bkeys::encode_live_value(&legacy.bytes).unwrap());
+        let image = shard_images(&f);
+        let err = f
+            .engine
+            .execute_statement(&session, "DROP DATABASE dev", &[])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("legacy TOAST"));
+        assert_eq!(shard_images(&f), image);
+        assert_eq!(f.slab.live_refs(), 1);
+        store
+            .commit_kv_ops(
+                &[volume::KvOp::Delete(&overlay)],
+                volume::DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap();
+    }
+    replace(&key, &bkeys::encode_live_value(&legacy.bytes).unwrap());
+    // A second pin at the same generation still protects this row.
+    f.engine.unpin_time_travel("first", seq).unwrap();
+    let image = shard_images(&f);
+    let err = f
+        .engine
+        .execute_statement(&session, "DROP DATABASE dev", &[])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("legacy TOAST"));
+    assert_eq!(shard_images(&f), image);
+    assert_eq!(f.slab.live_refs(), 1);
+    // Restore the fixture's original frame, then test an explicit last pin.
+    replace(&key, &original);
+    let seq = f.engine.pin_time_travel("last").unwrap();
+    f.engine
+        .execute_statement(&session, "DROP DATABASE dev", &[])
+        .await
+        .unwrap();
+    f.engine
+        .execute_statement(&session, "UPDATE docs SET body='newer' WHERE id=1", &[])
+        .await
+        .unwrap();
+    let (key, original) = history();
+    replace(&key, &bkeys::encode_live_value(&legacy.bytes).unwrap());
+    let image = shard_images(&f);
+    assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 4);
+    let err = f.engine.unpin_time_travel("last", seq).unwrap_err();
+    assert!(format!("{err:?}").contains("legacy TOAST"));
+    assert_eq!(shard_images(&f), image);
+    assert_eq!(f.slab.live_refs(), 1);
+    replace(&key, &original);
+    f.slab.release_batch(&legacy.allocated_toast_ptrs).unwrap();
+    f.engine.unpin_time_travel("last", seq).unwrap();
+    for prefix in [bkeys::PIN, bkeys::HIST, bkeys::HIST_GEN] {
+        assert_eq!(f.count_keys_with_prefix(prefix), 0);
+    }
+    assert_eq!(f.slab.live_refs(), 0);
+}

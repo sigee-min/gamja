@@ -24,7 +24,7 @@ use volume::Store;
 /// Only delivery remains asynchronous once store and reservation guards are released.
 /// Delivery failures leave the durable entries for the periodic drain.
 pub(crate) struct Committed {
-    pub(super) seq: u64,
+    pub(crate) seq: u64,
     pub(super) store: std::sync::Arc<Store>,
     pub(super) durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort>,
     pub(super) keys: Vec<Vec<u8>>,

@@ -232,6 +232,11 @@ fn apply_checkpoint_ops(
     let mut restore_entries: Vec<(ExtentPtr, u64)> = Vec::new();
     for op in ops {
         match op {
+            WalOp::Settlement(token, item) => {
+                restore_settlement(cas, token, item)?;
+                // A checkpoint already includes the decrement in its absolute counts.
+                cas.release_tokens.lock().insert(token);
+            }
             WalOp::Acquisition(token, ptr) => restore_marker(cas, token, ptr)?,
             WalOp::CheckpointBegin => {}
             WalOp::AllocationFence(id) => acc.observe(id),
@@ -269,6 +274,17 @@ fn apply_checkpoint_ops(
     cas.restore_checkpoint_entries(&restore_entries)
 }
 
+fn restore_settlement(cas: &CasIndex, token: [u8; 32], item: [u8; 32]) -> Result<()> {
+    if token == item
+        || !cas.acquisitions.lock().contains_key(&token)
+        || !cas.release_tokens.lock().insert(item)
+        || cas.settlements.lock().insert(token, item).is_some()
+    {
+        return Err(Error::corruption("invalid MetaWal settlement"));
+    }
+    Ok(())
+}
+
 fn restore_marker(cas: &CasIndex, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
     if cas.acquisitions.lock().insert(token, ptr).is_some() {
         return Err(Error::corruption("duplicate MetaWal acquisition"));
@@ -284,6 +300,7 @@ fn apply_incremental_wal_op(
     acc: &mut ReplayAcc,
 ) -> Result<()> {
     match op {
+        WalOp::Settlement(token, item) => restore_settlement(cas, token, item)?,
         WalOp::Acquisition(token, ptr) => restore_marker(cas, token, ptr)?,
         WalOp::Stripe(record) => {
             let slab_id = record.header.slab_id;
@@ -436,9 +453,18 @@ pub(super) fn build_ring_snapshot(
     let stripes = directory.snapshot_all_stripes();
     let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
     let acquisitions = cas.acquisitions.lock();
-    let release_tokens: Vec<[u8; 32]> = cas.release_tokens.lock().iter().copied().collect();
+    let mut release_tokens = cas.release_tokens.lock().clone();
+    let settlements = cas.settlements.lock();
+    // Encode a settled pair exactly once. Only independent releases and
+    // absence fences use standalone tokens in the checkpoint.
+    for (token, item) in settlements.iter() {
+        if !release_tokens.remove(token) || !release_tokens.remove(item) {
+            return Err(Error::corruption("incomplete MetaWal settlement"));
+        }
+    }
     let pending: Vec<Arc<SlabLoc>> = pending_deletes.lock().values().cloned().collect();
     let content_ops = stripes.len()
+        + settlements.len()
         + slab_totals.len()
         + live_entries.len()
         + acquisitions.len()
@@ -454,6 +480,7 @@ pub(super) fn build_ring_snapshot(
     let mut w = BinaryWriter::with_capacity(
         256 + stripes.len() * 320
             + live_entries.len() * 88
+            + settlements.len() * 65
             + release_tokens.len() * 33
             + (pending.len() + reserved.len()) * 128
             + allocation_fence.0.len() * 9,
@@ -479,6 +506,9 @@ pub(super) fn build_ring_snapshot(
     }
     for (token, ptr) in acquisitions.iter() {
         encode_acquisition(&mut w, token, ptr)?;
+    }
+    for (token, item) in settlements.iter() {
+        super::wal_codec::encode_settlement(&mut w, token, item);
     }
     for tok in &release_tokens {
         w.write_u8(OP_RELEASE_TOKEN);

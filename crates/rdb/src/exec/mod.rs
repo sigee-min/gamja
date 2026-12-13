@@ -180,18 +180,13 @@ impl RdbEngine {
     /// Release an explicit time-travel pin created by [`Self::pin_time_travel`] and prune any
     /// unreferenced RDB history entries and their retained TOAST extents.
     pub fn unpin_time_travel(&self, pin_name: &str, commit_seq: u64) -> RdbResult<usize> {
-        let mut pruned = 0usize;
-        for store in self.store_router.all_stores() {
-            pruned += crate::storage::branch_io::unpin_time_travel_point(
-                self.store_router.durability_for_store(&store)?.as_ref(),
-                &store,
-                pin_name,
-                commit_seq,
-                self.slab.as_ref(),
-            )
-            .map_err(RdbError::from_model_error)?;
-        }
-        Ok(pruned)
+        crate::storage::branch_io::unpin_time_travel_point(
+            self.store_router.as_ref(),
+            pin_name,
+            commit_seq,
+            self.slab.as_ref(),
+        )
+        .map_err(RdbError::from_model_error)
     }
 
     /// Re-claim and deliver pending or lease-expired SQS outbox entries across all mounted shard

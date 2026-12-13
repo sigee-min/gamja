@@ -67,7 +67,10 @@ impl MetaWal {
                     }
                 }
                 if let Some(item) = item
-                    && (item == token || applied.contains(&token) != applied.contains(&item))
+                    && (item == token
+                        || applied.contains(&token) != applied.contains(&item)
+                        || (applied.contains(&token)
+                            && cas.settlements.lock().get(&token) != Some(&item)))
                 {
                     return Err(Error::conflict("release item and acquisition disagree"));
                 }
@@ -94,8 +97,11 @@ impl MetaWal {
         cas.release_batch(&ptrs)?;
         for (token, _) in to_apply {
             applied.insert(token);
+            if let Some(item) = item {
+                cas.settlements.lock().insert(token, item);
+                applied.insert(item);
+            }
         }
-        applied.extend(item);
         Ok(PinSettlement::Released)
     }
 }

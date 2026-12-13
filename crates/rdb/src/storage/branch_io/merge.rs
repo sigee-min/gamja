@@ -248,15 +248,15 @@ impl RdbBranchAdapter<'_> {
             let _ = manager.rollback(tx_id);
             return Err(err);
         }
-        let (seq, _, _) = manager
-            .commit_local(
+        let commit = manager
+            .commit_durable(
                 tx_id,
                 self.engine.slab.as_ref(),
                 None,
                 &self.engine.vector_indexes,
             )
             .map_err(Error::backend)?;
-        progress.committed_generation = Some(seq);
+        progress.committed_generation = Some(commit.seq);
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ mod upgrade;
 pub use adapter::RdbBranchAdapter;
 mod commit_lock;
 mod ops;
+pub(crate) mod preflight;
 mod toast;
 
 pub use commit_lock::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
@@ -93,7 +94,7 @@ pub(super) fn read_branch_state_snap(snap: &Snapshot, branch_id: &BranchId) -> R
 
 /// Pin an explicit `AS OF SYSTEM TIME` generation in `store` via canonical `\x82branch_pin/`
 /// so subsequent mutations on `main` retain pre-images until unpinned.
-pub(crate) fn pin_time_travel_point(
+pub fn pin_time_travel_point(
     store: &Arc<Store>,
     durability: &dyn KvDurabilityPort,
     pin_name: &str,
@@ -143,19 +144,36 @@ pub(crate) fn pin_time_travel_point(
 /// Release an explicit time-travel pin created by [`pin_time_travel_point`] and prune any
 /// unreferenced RDB history entries + their pinned TOAST extents.
 pub(crate) fn unpin_time_travel_point(
-    durability: &dyn KvDurabilityPort,
-    store: &Arc<Store>,
+    router: &dyn super::RdbStoreRouter,
     pin_name: &str,
     commit_seq: u64,
     slab: &dyn SlabPort,
 ) -> Result<usize> {
-    let bid = BranchId::parse(pin_name)?;
-    let pin_key = bkeys::branch_pin_key(commit_seq, &bid);
-    let lock = store_commit_lock(store);
-    let _guard = lock.lock();
-    commit_rdb_kv_ops_durable(store, durability, 0, &[KvOp::Delete(&pin_key)])?;
-    pin_cache_for_store(store.id()).note_pin_deleted();
-    prune_unpinned_rdb_history_durable(store, slab, durability)
+    let pin_key = bkeys::branch_pin_key(commit_seq, &BranchId::parse(pin_name)?);
+    // One time-travel pin spans all mounted stores. Lock in stable order and
+    // check every shard before removing the first copy.
+    let mut stores = router.all_stores();
+    stores.sort_by_key(|store| store.id());
+    stores.dedup_by_key(|store| store.id());
+    let locks: Vec<_> = stores
+        .iter()
+        .map(|store| store_commit_lock(store))
+        .collect();
+    let guards: Vec<_> = locks.iter().map(StoreCommitLock::lock).collect();
+    let mut plans = Vec::new();
+    for store in &stores {
+        plans.push((
+            router.durability_for_store(store)?,
+            preflight::after_unpin(&store.snapshot()?, &pin_key)?,
+        ));
+    }
+    let mut total = 0;
+    for ((store, guard), (port, floor)) in stores.iter().zip(&guards).zip(plans) {
+        commit_rdb_kv_ops_durable(store, port.as_ref(), 0, &[KvOp::Delete(&pin_key)])?;
+        pin_cache_for_store(store.id()).note_pin_deleted();
+        total += prune_unpinned_rdb_history_durable(guard, store, slab, port.as_ref(), floor)?;
+    }
+    Ok(total)
 }
 
 fn delete_overlay_prefix_with_toast(
@@ -182,17 +200,7 @@ fn delete_overlay_prefix_with_toast(
         let mut keys_to_del: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len());
         let mut toast_ptrs: Vec<ExtentPtr> = Vec::new();
         for (k, v) in &page.entries {
-            let user_key = if is_ohist {
-                bkeys::decode_branch_ohist_key(k)?.1
-            } else {
-                bkeys::decode_branch_overlay_key(k)?.1
-            };
-            if is_rdb_row_key(user_key)
-                && let bkeys::OverlayHistoryEntry::Live(raw) =
-                    bkeys::decode_overlay_history_value(v)?
-            {
-                toast_ptrs.extend(embedded_ptrs(raw)?);
-            }
+            toast_ptrs.extend(preflight::overlay_ptrs(k, v, is_ohist)?);
             keys_to_del.push(k.clone());
         }
         drop(page);
@@ -283,14 +291,25 @@ pub(crate) fn drain_rdb_release_intents_durable(
 /// Serialized per-store with `branch::history_maintenance_lock` so concurrent history-index
 /// backfill cannot re-index a pre-image deleted by RDB GC.
 pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
-    prune_unpinned_rdb_history_durable(store, slab, &NoopKvDurabilityPort)
+    let lock = store_commit_lock(store);
+    let guard = lock.lock();
+    let snap = store.snapshot()?;
+    let floor = min_active_pin_generation(&snap)?;
+    preflight::history(&snap, floor)?;
+    drop(snap);
+    prune_unpinned_rdb_history_durable(&guard, store, slab, &NoopKvDurabilityPort, floor)
 }
 
 pub(crate) fn prune_unpinned_rdb_history_durable(
+    guard: &StoreCommitGuard<'_>,
     store: &Store,
     slab: &dyn SlabPort,
     durability: &dyn KvDurabilityPort,
+    floor: Option<u64>,
 ) -> Result<usize> {
+    if guard.store_id() != store.id() {
+        return Err(Error::conflict("wrong history store guard"));
+    }
     let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
     let mut rdb_hist_prefix = Vec::with_capacity(bkeys::HIST.len() + RDB_NS_PREFIX.len());
     rdb_hist_prefix.extend_from_slice(bkeys::HIST);
@@ -304,7 +323,11 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
     loop {
         let hist_guard = hist_lock.lock();
         let snap = store.snapshot()?;
-        let min_pin = min_active_pin_generation(&snap)?;
+        // Never expand eligibility beyond the preflight cut if a lease expires.
+        let min_pin = floor
+            .into_iter()
+            .chain(min_active_pin_generation(&snap)?)
+            .min();
         if !snap.may_contain_prefix(&rdb_hist_prefix) {
             drop(snap);
             drop(hist_guard);

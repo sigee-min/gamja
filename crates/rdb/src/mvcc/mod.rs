@@ -5,6 +5,7 @@
 //! `commit_seq`, and atomic KV-persisted `aws_sqs` outbox delivery.
 
 mod conflicts;
+mod ddl;
 pub mod outbox;
 mod tx_state;
 
@@ -25,16 +26,12 @@ pub use tx_state::{
 };
 
 use crate::{
-    storage::branch_io::{
-        BranchCommitRequest, CommitOutcome, LogicalMutation, commit_branch_mutations_locked,
-        read_persisted_commit_seq, store_commit_lock, superseded_intra_tx_toast,
-    },
+    storage::branch_io::{read_persisted_commit_seq, store_commit_lock, superseded_intra_tx_toast},
     vector_idx::VectorIndexRegistry,
 };
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId},
     slab::SlabPort,
-    storage::KvDurabilityPort,
 };
 use model::{
     cache::ShardedCache,
@@ -140,38 +137,6 @@ impl TxManager {
 
     pub fn current_commit_seq(&self) -> u64 {
         self.commit_seq.load(Ordering::Acquire)
-    }
-
-    /// Atomically allocate the next monotonic DDL `commit_seq` and publish `mutations` to `store`
-    /// under the authoritative per-store commit serialization boundary.
-    pub fn commit_ddl_mutations(
-        &self,
-        store: &Arc<Store>,
-        durability: &dyn KvDurabilityPort,
-        scope_id: Option<u64>,
-        branch_name: Option<&str>,
-        mutations: &[LogicalMutation],
-    ) -> RdbResult<CommitOutcome> {
-        if mutations.is_empty() {
-            return Ok(CommitOutcome::default());
-        }
-        let store_lock = store_commit_lock(store);
-        let store_guard = store_lock.lock();
-        self.ensure_store_seq_recovered(store)?;
-        let seq = self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        commit_branch_mutations_locked(
-            &store_guard,
-            BranchCommitRequest {
-                store,
-                durability,
-                scope_id: scope_id.unwrap_or(seq),
-                branch_name,
-                commit_seq: seq,
-                mutations,
-                outbox_records: &[],
-            },
-        )
-        .map_err(RdbError::from_model_error)
     }
 
     pub fn active_tx_count(&self) -> usize {
