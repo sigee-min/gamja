@@ -1,13 +1,14 @@
 use super::{append_outbox_event_in_tx, finish_audited_op};
 use crate::audit::AuditInput;
 use crate::store::{
-    EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY,
-    OPS_STATE,
+    AGENTS_TABLE, EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC, OPS_EXTERNAL_AUTH_KEY,
+    OPS_FEATURE_GATE_KEY, OPS_STATE, REPLICA_GROUPS_TABLE,
     apply::{
-        ApplyResult,
+        ApplyRejection, ApplyResult,
         events::{FeatureGateActivatedPayload, encode_event_data},
     },
     commands::{ApplyOutcome, RaftMeta, RejectedKind, RotateScimTokenCmd},
+    feature_gate,
     snapshot::{SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -15,12 +16,68 @@ use contracts::{
     ops::ClusterFeatureGate,
 };
 
+// Read through the write transaction so earlier commands in the same Raft
+// batch are visible. A published snapshot can still predate those commands.
+fn validate_activation(
+    tx: &kv::WriteTransaction<'_>,
+    gate: &ClusterFeatureGate,
+) -> ApplyResult<()> {
+    let floor = feature_gate::parse_version(&gate.min_node_version)
+        .ok_or_else(|| ApplyRejection::invalid_arg("invalid feature gate version"))?;
+    if floor
+        .cmp_precedence(&feature_gate::MIN_BRANCH_READER)
+        .is_lt()
+    {
+        return Err(ApplyRejection::invalid_arg("feature gate below branch reader minimum").into());
+    }
+    if let Some(current) =
+        FEATURE_GATE_CODEC.get_from(&tx.open_table(OPS_STATE)?, OPS_FEATURE_GATE_KEY)?
+    {
+        let previous = feature_gate::parse_version(&current.min_node_version)
+            .ok_or_else(|| ApplyRejection::conflict("invalid persisted feature gate floor"))?;
+        if floor.cmp_precedence(&previous).is_lt() {
+            return Err(
+                ApplyRejection::conflict("feature gate advanced, retry verification").into(),
+            );
+        }
+    }
+    let mut healthy = std::collections::HashSet::new();
+    let agents = tx.open_table(AGENTS_TABLE.def())?;
+    for row in agents.iter()? {
+        let (_, value) = row?;
+        let agent = AGENTS_TABLE.codec().decode(value.value())?;
+        let version = feature_gate::parse_version(feature_gate::agent_version(&agent));
+        if !feature_gate::healthy(&agent) || !feature_gate::meets(version.as_ref(), &floor) {
+            return Err(ApplyRejection::conflict(format!(
+                "agent {} no longer eligible, retry verification",
+                agent.node_id
+            ))
+            .into());
+        }
+        healthy.insert(agent.replica_id);
+    }
+    if healthy.is_empty() {
+        return Err(ApplyRejection::conflict("missing upgrade evidence").into());
+    }
+    let groups = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+    for row in groups.iter()? {
+        let (_, value) = row?;
+        let group = REPLICA_GROUPS_TABLE.codec().decode(value.value())?;
+        let (count, quorum) = feature_gate::group_health(&group, &healthy);
+        if group.sub_quorum_fail_closed || count < quorum {
+            return Err(ApplyRejection::conflict("group lost quorum, retry verification").into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_update_feature_gate(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     gate: ClusterFeatureGate,
     audit: AuditInput,
 ) -> ApplyResult {
+    validate_activation(tx, &gate)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     FEATURE_GATE_CODEC.put_into(&mut tbl, OPS_FEATURE_GATE_KEY, &gate)?;
     drop(tbl);

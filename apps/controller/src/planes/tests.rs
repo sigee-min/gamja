@@ -607,18 +607,10 @@ fn status_for(rep: ReplicaId, node: &str, order: u64, maint: Vec<MaintenanceKind
 #[test]
 fn stale_compatible_lease_cannot_authorize_branch_frames() -> Result<()> {
     use crate::svc::ops::{build_upgrade_plan, verify_and_activate_upgrade};
-    use contracts::controller::{BRANCH_FRAME_V2, PeerRole};
+    use contracts::controller::BRANCH_FRAME_V2;
 
-    let dir = tempdir()?;
-    let (gid, rid) = (ReplicaGroupId([13; 16]), mk_rep(1));
-    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
-    let cfg = mk_config(dir.path(), gid, rid, vec![]);
-    let engine = ConsensusEngine::new(cfg, store.clone(), vec![], vec![], Zeroizing::new(vec![]))?;
-    let peer = pki::PeerPrincipal {
-        role: PeerRole::CliAdmin,
-        node_id: "admin".into(),
-        fingerprint: [1; 16],
-    };
+    let (_dir, engine, peer) = upgrade_fixture()?;
+    let store = engine.store();
     let mut agent = mk_agent(mk_rep(10), "agent-10");
     let mut status = status_for(agent.replica_id, &agent.node_id, 1, vec![]);
     status.version = "0.1.1".into();
@@ -674,5 +666,173 @@ fn stale_compatible_lease_cannot_authorize_branch_frames() -> Result<()> {
     assert_eq!(rev, activation);
     assert!(full.is_none());
     inactive(&gate.unwrap());
+    Ok(())
+}
+
+fn upgrade_fixture() -> Result<(tempfile::TempDir, Arc<ConsensusEngine>, pki::PeerPrincipal)> {
+    let dir = tempdir()?;
+    let (gid, rid) = (ReplicaGroupId([14; 16]), mk_rep(1));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+    let cfg = mk_config(dir.path(), gid, rid, vec![]);
+    let engine = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![]))?;
+    let peer = pki::PeerPrincipal {
+        role: contracts::controller::PeerRole::CliAdmin,
+        node_id: "admin".into(),
+        fingerprint: [1; 16],
+    };
+    Ok((dir, engine, peer))
+}
+
+fn upgrade_agent(id: u8, node: &str, role: ReplicaRole, version: &str) -> ControllerCommand {
+    let mut agent = mk_agent(mk_rep(id), node);
+    let mut status = status_for(agent.replica_id, node, 1, vec![]);
+    agent.role = role;
+    status.role = role;
+    status.version = version.into();
+    agent.last_status = Some(status);
+    ControllerCommand::UpsertAgent {
+        record: Box::new(agent),
+    }
+}
+
+#[test]
+fn upgrade_summary_preserves_order_minimum_and_first_blocker() -> Result<()> {
+    use crate::svc::ops::{build_upgrade_plan, verify_and_activate_upgrade};
+    use ReplicaRole::{Follower, Primary};
+    let (_dir, engine, peer) = upgrade_fixture()?;
+    let empty = build_upgrade_plan(&engine, "0.4.0")?;
+    assert!(empty.node_order.is_empty());
+    assert_eq!(
+        empty.current_min_version,
+        empty.feature_gate.min_node_version
+    );
+    assert!(
+        !verify_and_activate_upgrade(&engine, &peer, "0.4.0")
+            .unwrap()
+            .verified
+    );
+    let commands = vec![
+        upgrade_agent(5, "z", Follower, "0.1.0+second"),
+        upgrade_agent(2, "a", Primary, "0.4.0"),
+        upgrade_agent(4, "b", Primary, "0.1.0+first"),
+        upgrade_agent(3, "b", Follower, "0.4.1"),
+        upgrade_agent(6, "c", Follower, "0.3.0"),
+    ];
+    engine
+        .propose(ControllerCommand::Batch { commands })
+        .unwrap()
+        .into_result()?;
+    let plan = build_upgrade_plan(&engine, "0.4.0")?;
+    assert_eq!(plan.node_order, ["b", "c", "z", "a", "b"]);
+    assert_eq!(plan.current_min_version, "0.1.0+first");
+    let report = verify_and_activate_upgrade(&engine, &peer, "0.4.0").unwrap();
+    assert_eq!((report.nodes_at_target, report.nodes_remaining), (2, 3));
+    assert!(report.issues[0].contains("agent b "));
+    Ok(())
+}
+
+#[test]
+fn upgrade_semver_rejects_invalid_evidence_and_ignores_build_metadata() -> Result<()> {
+    use crate::svc::ops::{build_upgrade_plan, verify_and_activate_upgrade};
+    let (_dir, engine, peer) = upgrade_fixture()?;
+    let verify = |target| verify_and_activate_upgrade(&engine, &peer, target);
+    for version in ["0.2.0-rc.1", "0.2.0.1", "unknown", "0.2.0+aaa"] {
+        engine
+            .propose(upgrade_agent(2, "a", ReplicaRole::Standalone, version))
+            .unwrap()
+            .into_result()?;
+        if version != "0.2.0+aaa" {
+            let report = verify("0.2.0").unwrap();
+            assert!(!report.verified);
+            assert_eq!(report.nodes_remaining, 1);
+        }
+    }
+    for invalid in ["0.2", "v0.2.0", "0.2.0.1", "0.2.0-"] {
+        assert!(verify(invalid).is_err());
+        assert!(build_upgrade_plan(&engine, invalid).is_err());
+    }
+    assert_eq!(engine.store().raft_meta().outbox_head_seq, 0);
+    assert!(!build_upgrade_plan(&engine, "0.2.0-rc.1")?.can_proceed);
+    assert!(verify("0.2.0+zzz").unwrap().verified);
+    Ok(())
+}
+
+#[test]
+fn upgrade_apply_rechecks_staged_heartbeat_before_audit_and_event() -> Result<()> {
+    use crate::{audit::AuditInput, svc::ops::verify_and_activate_upgrade};
+    let (_dir, engine, peer) = upgrade_fixture()?;
+    let store = engine.store();
+    let heartbeat = |version: &str| upgrade_agent(2, "a", ReplicaRole::Standalone, version);
+    engine.propose(heartbeat("0.2.0")).unwrap().into_result()?;
+    let original = store.feature_gate();
+    let mut gate = (*original).clone();
+    gate.min_node_version = "0.2.0".into();
+    gate.active_features = gate.supported_features.clone();
+    let proposal = ControllerCommand::UpdateFeatureGate {
+        gate: Box::new(gate),
+        audit: Box::new(AuditInput {
+            timestamp_ms: 1000,
+            actor: peer.node_id.clone(),
+            actor_role: peer.role,
+            action: "upgrade_feature_gate_activate".into(),
+            target: "0.2.0".into(),
+            confirmation_digest: None,
+            outcome: "ok".into(),
+            detail: "test activation".into(),
+        }),
+    };
+    let before = store.raft_meta();
+    let outcome = engine
+        .propose(ControllerCommand::Batch {
+            commands: vec![heartbeat("0.2.0-rc.1"), proposal.clone()],
+        })
+        .unwrap();
+    assert!(matches!(
+        outcome.into_result(),
+        Err(model::Error::Conflict(_))
+    ));
+    assert_eq!(store.feature_gate(), original);
+    assert_eq!(store.raft_meta().audit_head_seq, before.audit_head_seq);
+    assert_eq!(store.raft_meta().outbox_head_seq, before.outbox_head_seq);
+    assert!(
+        !verify_and_activate_upgrade(&engine, &peer, "0.2.0")
+            .unwrap()
+            .verified
+    );
+
+    engine.propose(heartbeat("0.2.0")).unwrap().into_result()?;
+    assert!(
+        verify_and_activate_upgrade(&engine, &peer, "0.2.0")
+            .unwrap()
+            .verified
+    );
+    assert_eq!(
+        store.raft_meta().outbox_head_seq,
+        before.outbox_head_seq + 1
+    );
+    // An unrelated eligible enrollment does not invalidate the proposal.
+    engine
+        .propose(ControllerCommand::Batch {
+            commands: vec![
+                upgrade_agent(3, "b", ReplicaRole::Standalone, "0.3.0"),
+                proposal,
+                heartbeat("0.1.0"),
+            ],
+        })
+        .unwrap()
+        .into_result()?;
+    assert_eq!(
+        store.raft_meta().outbox_head_seq,
+        before.outbox_head_seq + 2
+    );
+    assert_eq!(store.feature_gate().min_node_version, "0.2.0");
+    assert!(
+        !store
+            .upgrade_snapshot()
+            .1
+            .active_features
+            .iter()
+            .any(|f| f == contracts::controller::BRANCH_FRAME_V2)
+    );
     Ok(())
 }
