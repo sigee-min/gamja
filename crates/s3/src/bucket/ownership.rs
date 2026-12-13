@@ -1,6 +1,6 @@
 //! Ask AuthzStore for its conditional writes without exposing the private
 //! ownership key/codec or publishing an intermediate Creating/Deleting row.
-use auth::authz::{AuthzStore, BucketOwnerRecord};
+use auth::authz::{AuthzStore, BucketOwnerRecord, BucketOwnerState};
 use contracts::{
     containers::{
         Container,
@@ -70,7 +70,13 @@ impl BucketOwnership for Ownership {
         account: &str,
     ) -> Result<(String, TransactWriteAction)> {
         let (plan, store) = Plan::open(source)?;
-        if store.get_bucket_owner_record(&bucket.name)?.is_some() {
+        // The catalog verifies absence at planning and again under its prepare
+        // lock. AuthzStore checks the lease on this same cached CAS preimage.
+        if let Some(row) = store.get_bucket_owner_record(&bucket.name)?
+            && (row.state != BucketOwnerState::Creating
+                || row.bucket_id.is_some()
+                || row.lease_expires_at_ms.is_none())
+        {
             return Err(Error::Conflict("bucket ownership reserved".into()));
         }
         let owner =

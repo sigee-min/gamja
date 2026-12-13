@@ -69,7 +69,7 @@ impl BucketOwnership for Fixture {
     ) -> Result<(String, TransactWriteAction)> {
         assert_eq!(account, "acme");
         let mut row = item("test", &c.bucket_instance_id());
-        row.insert("sk".into(), AttributeValue::S("orders".into()));
+        row.insert("sk".into(), AttributeValue::S(c.name.clone()));
         Ok((
             "test-token".into(),
             TransactWriteAction::Put {
@@ -339,5 +339,77 @@ fn bucket_expiry_aborts_without_receipt() -> Result<()> {
     assert!(svc.lookup(&scope, &intent()).unwrap().is_none());
     no_catalog_residue(&t)?;
     cat.create(ordinary())?;
+    Ok(())
+}
+
+/// Defer delivery at publication, then fail only the first projection in
+/// recovery. Use the real catalog index with a small page for wraparound.
+struct Deferred<'a> {
+    owner: Buckets<'a>,
+    recovering: bool,
+}
+impl PublicationParticipant for Deferred<'_> {
+    fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
+        self.owner.actions(d)
+    }
+    fn prepare(&self, p: &Preparation) -> Result<()> {
+        self.owner.prepare(p)
+    }
+    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
+        assert_eq!(outcome, Outcome::Commit);
+        if !self.recovering || p.descriptor.intent.name.as_str() == "alpha" {
+            return Err(Error::backend_message("dataset cannot be pinned"));
+        }
+        self.owner.finalize(p, outcome)
+    }
+    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
+        self.owner.pending(after, limit.min(2))
+    }
+    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
+        self.owner.released(d, id)
+    }
+}
+
+#[test]
+fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let lease = acquire(&t, "first");
+    let cat = catalog(&t)?;
+    let svc = StackPublicationService::new(t.clone());
+    let principal = principal();
+    let scope = scope(&principal);
+    for name in ["alpha", "beta", "gamma"] {
+        let i = Intent {
+            name: name.into(),
+            address: ResourceAddr::new(ResourceKind::Bucket, name),
+            operation_id: canonical_json_digest(&name).unwrap(),
+            ..intent()
+        };
+        let deferred = Deferred {
+            owner: Buckets::plan(&cat, t.clone(), &scope, &i, &Fixture)?,
+            recovering: false,
+        };
+        let d = deferred.owner.descriptor()?;
+        assert!(svc.publish(&scope, &lease, d, &deferred).is_err());
+        assert_eq!(svc.lookup(&scope, &i).unwrap(), Some(d.incarnation.clone()));
+    }
+    let recovery = Deferred {
+        owner: Buckets::recovery(&cat),
+        recovering: true,
+    };
+    let mut cursor = None;
+    assert!(svc.reconcile(&recovery, &mut cursor).is_err());
+    assert!(cursor.is_some());
+    assert!(matches!(cat.bucket("alpha"), Err(Error::NotFound)));
+    cat.bucket("beta")?;
+    assert!(matches!(cat.bucket("gamma"), Err(Error::NotFound)));
+    assert_eq!(svc.reconcile(&recovery, &mut cursor).unwrap(), 1);
+    assert!(cursor.is_none());
+    cat.bucket("gamma")?;
+    assert_eq!(svc.reconcile(&recovery.owner, &mut cursor).unwrap(), 1);
+    cat.bucket("alpha")?;
+    assert!(recovery.pending(None, 2)?.entries.is_empty());
     Ok(())
 }

@@ -1338,8 +1338,9 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
 async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
+    let authz_tables = mem_tables();
     let authz_store =
-        Arc::new(auth::authz::AuthzStore::new(mem_tables(), Default::default()).unwrap());
+        Arc::new(auth::authz::AuthzStore::new(authz_tables.clone(), Default::default()).unwrap());
     let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]},{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
     authz_store
         .put_resource_policy(
@@ -1428,7 +1429,10 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
         principal,
     });
     let srv = Running::start_cfg(store, dir.path(), |c| {
-        c.security.authorizer = Some(authorizer);
+        c.security.authorizer = Some(gateway_kit::security::GatewayAuthorizer::for_test(
+            authorizer,
+            authz_tables,
+        ));
         c.security.credential_provider = Some(provider);
     })
     .await;

@@ -604,7 +604,9 @@ async fn unverified_bucket_ownership_rejects_validation_and_skips_write_notifica
     let client = contracts::table::PlatformTableClient::from_unified(table);
     let mut auth_cfg = auth::Config::new("http://127.0.0.1:8087").unwrap();
     auth_cfg.network.allow_insecure_loopback = true;
-    let authority = auth::Authority::new(client, auth_cfg).await.unwrap();
+    let authority = auth::Authority::new(client.clone(), auth_cfg)
+        .await
+        .unwrap();
     let authorizer = Arc::clone(authority.authorizer());
 
     let fn_arn = "arn:aws:lambda:us-east-1:team-a:function:thumb";
@@ -618,7 +620,10 @@ async fn unverified_bucket_ownership_rejects_validation_and_skips_write_notifica
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.bucket_directory =
             Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
-        cfg.security.authorizer = Some(Arc::clone(&authorizer));
+        cfg.security.authorizer = Some(gateway_kit::security::GatewayAuthorizer::for_test(
+            authorizer.clone(),
+            client,
+        ));
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
         cfg.security.function_dispatcher =
             Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
@@ -800,7 +805,9 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     let client = contracts::table::PlatformTableClient::from_unified(table);
     let mut auth_cfg = auth::Config::new("http://127.0.0.1:8087").unwrap();
     auth_cfg.network.allow_insecure_loopback = true;
-    let authority = auth::Authority::new(client, auth_cfg).await.unwrap();
+    let authority = auth::Authority::new(client.clone(), auth_cfg)
+        .await
+        .unwrap();
     let authorizer = Arc::clone(authority.authorizer());
 
     let fn_arn = "arn:aws:lambda:us-east-1:team-a:function:thumb";
@@ -882,7 +889,10 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.bucket_directory =
             Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
-        cfg.security.authorizer = Some(Arc::clone(&authorizer));
+        cfg.security.authorizer = Some(gateway_kit::security::GatewayAuthorizer::for_test(
+            authorizer.clone(),
+            client,
+        ));
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
         cfg.security.function_dispatcher =
             Some(Arc::clone(&dispatcher) as Arc<dyn FunctionEventDispatcher>);

@@ -5,7 +5,6 @@ use crate::{
 use auth::authz::UpsertResourcePolicyInput;
 use model::Error;
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, dto::*};
-use std::sync::Arc;
 
 pub(crate) async fn get(
     gateway: &Gateway,
@@ -73,7 +72,9 @@ pub(crate) async fn delete(
     Ok(S3Response::new(DeleteBucketPolicyOutput::default()))
 }
 
-fn require_authorizer(state: &crate::server::State) -> S3Result<Arc<auth::authz::Authorizer>> {
+fn require_authorizer(
+    state: &crate::server::State,
+) -> S3Result<gateway_kit::security::GatewayAuthorizer> {
     state
         .config
         .security

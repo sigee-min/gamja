@@ -303,14 +303,21 @@ impl Publications {
             return Err(storage("invalid publication page"));
         }
         let mut count = 0;
+        let mut failure = None;
         for p in page.entries {
             if let Ok(outcome) = self.projection(&p) {
-                owner.finalize(&p, outcome).map_err(storage)?;
-                count += 1;
+                match owner.finalize(&p, outcome) {
+                    Ok(()) => count += 1,
+                    Err(err) => {
+                        failure.get_or_insert_with(|| storage(err));
+                    }
+                }
             }
         }
+        // Failed projections retain their durable references. Revisit them
+        // after wraparound without starving this page or subsequent pages.
         *cursor = page.next;
-        Ok(count)
+        failure.map_or(Ok(count), Err)
     }
 
     /// One conditional compaction, scheduled by the owner after release.
