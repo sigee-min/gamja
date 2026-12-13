@@ -2,9 +2,11 @@
 """Unit tests for tools/ci/pipeline.py."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from functools import lru_cache
 import importlib.util
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -586,6 +588,102 @@ def _successful_jobs(plan):
             evidence["smoke"] = next(str(i) for i, a in enumerate(plan["assignments"], 1) if "deploy" in a)
         jobs["test"]["outputs"] = evidence
     return jobs
+
+
+class EventCommitTests(unittest.TestCase):
+    def git(self, *args, checkout=False):
+        return subprocess.check_output(
+            ["git", *args], cwd=self.checkout if checkout else self.source, text=True,
+        ).strip()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = pathlib.Path(tmp.name) / "source"
+        self.checkout = self.source.parent / "checkout"
+        self.source.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "sigee-min")
+        self.git("config", "user.email", "MinShiGee@gmail.com")
+        self.git("config", "commit.gpgsign", "false")
+
+        def commit(name):
+            (self.source / name).write_text(name)
+            self.git("add", name)
+            self.git("commit", "-qm", f"docs: add {name}")
+            return self.git("rev-parse", "HEAD")
+
+        (self.source / "docs").mkdir()
+        self.base = commit("docs/base.md")
+        self.git("checkout", "-qb", "feature")
+        self.head = commit("docs/feature.md")
+        self.git("checkout", "-q", "main")
+        self.parent = commit("docs/newer.md")
+        self.git("merge", "-q", "-m", "chore: merge feature", "feature")
+        self.merge = self.git("rev-parse", "HEAD")
+        self.git("clone", "-q", "--depth=2", self.source.as_uri(), str(self.checkout))
+        self.git("checkout", "-q", "--detach", checkout=True)
+
+    def emit(self, base, head, *, invalid=False):
+        meta = _metadata()
+        with mock.patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_SHA=self.merge,
+                             CI_BASE_SHA=base, CI_HEAD_SHA=head), \
+                mock.patch.object(affected, "ROOT", self.checkout), \
+                mock.patch.object(affected, "load_workspace_metadata", return_value=meta), \
+                mock.patch.object(affected, "revision_metadata", return_value=meta), \
+                mock.patch.object(affected, "run_capture", wraps=affected.run_capture) as capture, \
+                redirect_stdout(io.StringIO()) as output:
+            if invalid:
+                with self.assertRaises(SystemExit):
+                    planning.emit(None)
+            else:
+                self.assertEqual(planning.emit(None), 0)
+        fetches = [call.args[0] for call in capture.call_args_list if call.args[0][:2] == ["git", "fetch"]]
+        plans = [line for line in output.getvalue().splitlines() if line.startswith("plan=")]
+        if invalid:
+            self.assertEqual(plans, [])
+            return fetches
+        self.assertEqual(len(plans), 1)
+        return fetches, json.loads(plans[0].removeprefix("plan="))["scope"]
+
+    def test_shallow_merge_preserves_event_diff_and_checkout(self):
+        self.assertEqual(self.git("rev-parse", "HEAD^1", checkout=True), self.parent)
+        self.assertEqual(self.git("rev-parse", "HEAD^2", checkout=True), self.head)
+        self.assertNotIn(self.base, self.git("rev-list", "--all", checkout=True))
+        refs = self.git("show-ref", checkout=True)
+        expected = self.git("diff", "--name-only", self.base, self.head).splitlines()
+        wrong = self.git("diff", "--name-only", self.parent, self.head).splitlines()
+        self.assertIn("docs/newer.md", wrong)
+        self.assertNotIn("docs/newer.md", expected)
+
+        fetches, scope = self.emit(self.base, self.head)
+        self.assertEqual(fetches, [[
+            "git", "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--no-prune", "--refmap=", "origin", self.base,
+        ]])
+        self.assertEqual(scope["changed_paths"], expected)
+        self.assertEqual((scope["base_sha"], scope["head_sha"], scope["revision"]),
+                         (self.base, self.head, self.merge))
+        self.assertEqual(self.emit(self.base, self.head), ([], scope))
+        self.assertEqual(self.git("rev-parse", "HEAD", checkout=True), self.merge)
+        self.assertEqual(self.git("status", "--porcelain", checkout=True), "")
+        self.assertEqual(self.git("show-ref", checkout=True), refs)
+
+    def test_fetched_tag_pointing_to_commit_is_not_an_event_commit(self):
+        self.git("tag", "-a", "-m", "event", "event", self.parent)
+        tag = self.git("rev-parse", "refs/tags/event")
+        self.assertEqual(len(self.emit(tag, self.head, invalid=True)), 1)
+        self.assertEqual(self.git("cat-file", "-t", tag, checkout=True), "tag")
+
+    def test_invalid_endpoints_never_publish(self):
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        for base, head in [("", self.head), (self.base[:9], self.head), (self.base, "g" * 40),
+                           (self.base, "f" * 40), (tree, self.head), (self.base, tree)]:
+            with self.subTest(base=base, head=head):
+                self.assertEqual(self.emit(base, head, invalid=True), [])
+        self.assertEqual(len(self.emit("e" * 40, self.head, invalid=True)), 1)
+        self.git("remote", "set-url", "origin", str(self.source.parent / "missing"), checkout=True)
+        self.assertEqual(len(self.emit(self.base, self.head, invalid=True)), 1)
 
 
 class WorkflowTests(unittest.TestCase):
