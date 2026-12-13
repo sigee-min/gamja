@@ -194,7 +194,10 @@ def job_outputs(plan):
 def emit(_args):
     layout.check()
     pr = os.getenv("GITHUB_EVENT_NAME") == "pull_request"
-    scope = affected.committed_scope(os.getenv("CI_BASE_SHA"), os.getenv("CI_HEAD_SHA"), full=not pr)
+    base, head = os.getenv("CI_BASE_SHA", ""), os.getenv("CI_HEAD_SHA", "")
+    if pr:
+        affected.require_event_commits(base, head)
+    scope = affected.committed_scope(base, head, full=not pr)
     plan = create_plan(scope)
     verify_publication(plan)
     for line in job_outputs(plan):
@@ -204,7 +207,7 @@ def emit(_args):
 
 def verify_revision(scope: dict[str, Any], *, required=False) -> None:
     for key, env in (("base_sha", "CI_BASE_SHA"), ("head_sha", "CI_HEAD_SHA"), ("revision", "GITHUB_SHA")):
-        if scope[key] != os.environ.get(env, "") or (required and not re.fullmatch("[0-9a-f]{40}", scope[key])):
+        if scope[key] != os.environ.get(env, "") or (required and not affected.COMMIT_ID.fullmatch(scope[key])):
             raise SystemExit(f"Stale scope for {key}")
 
 

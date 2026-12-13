@@ -22,6 +22,7 @@ from targets import CONSOLE_PACKAGE, SANDBOX, UI_PACKAGES, fast_targets, invento
 from components import MANIFEST, REQUIRED_BINARIES
 
 ROOT = Path(__file__).resolve().parents[2]
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 # Feature-unification build-only crate (`tools/ci/workspace_hack.py`): included in every
 # non-empty CI compile/clippy scope so narrowed `-p` builds resolve identical third-party
 # features to full `main` `--workspace` builds; never scheduled as a test package.
@@ -167,8 +168,8 @@ def spawn_test_packages(packages: set[str]) -> set[str]:
     }
 
 
-def run_capture(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, check=False)
+def run_capture(args: list[str], *, check: bool = True, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(args, cwd=ROOT, input=stdin, text=True, capture_output=True, check=False)
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"command failed: {args}"
         raise SystemExit(detail)
@@ -425,6 +426,32 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     }
 
 
+def require_event_commits(base: str, head: str) -> None:
+    """The depth-two merge parents can differ from the PR event endpoints."""
+    if not all(COMMIT_ID.fullmatch(sha) for sha in (base, head)):
+        raise SystemExit("Invalid PR event commit ID")
+
+    def inspect(sha):
+        # Batch mode distinguishes a missing object from a failed lookup.
+        return run_capture(
+            ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"], stdin=sha + "\n",
+        ).stdout.strip()
+
+    if inspect(head) != f"{head} commit":
+        raise SystemExit(f"Missing or invalid PR head commit {head}")
+    result = inspect(base)
+    if result == f"{base} missing":
+        fetch = run_capture([
+            "git", "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--no-prune", "--refmap=", "origin", base,
+        ], check=False)
+        if fetch.returncode:
+            raise SystemExit(f"Cannot fetch PR base commit {base}")
+        result = inspect(base)
+    if result != f"{base} commit":
+        raise SystemExit(f"Missing or invalid PR base commit {base}")
+
+
 def committed_scope(base, head, *, full=False):
     scope = plan_diff(base, head, full=full)
     scope["base_sha"] = base or os.getenv("CI_BASE_SHA", "")
@@ -437,7 +464,7 @@ def plan_diff(base, head, *, full):
     paths = []
     try:
         if not full:
-            if not all(re.fullmatch(r"[0-9a-f]{40}", ref or "") for ref in (base, head)):
+            if not all(COMMIT_ID.fullmatch(ref or "") for ref in (base, head)):
                 raise ValueError("missing revision")
             raw = subprocess.check_output(
                 ["git", "diff", "--no-renames", "--name-only", "-z", base, head, "--"], cwd=ROOT,
