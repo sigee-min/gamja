@@ -19,13 +19,11 @@ use crate::{
     circuit::{CircuitBreaker, CircuitState},
     error::{HookError, Result},
 };
-use contracts::{
-    REDACTED, SecretString,
-    events::{CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest},
-};
+use contracts::events::{CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest};
 use model::time::now_ms;
 use parking_lot::Mutex;
 use state::{EngineState, RegisteredHook};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -102,46 +100,47 @@ impl HookEngine {
         self.state.lock()
     }
 
-    /// Register or replace a hook target configuration (preserving circuit breaker and existing HMAC secret when omitted/redacted/empty).
-    pub fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
-        self.upsert_registration(req, 0)
+    fn registration(&self, req: &HookUpsertRequest, incarnation: u64) -> Result<RegisteredHook> {
+        req.validate_with_loopback(self.config.allow_loopback)
+            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        Ok(RegisteredHook {
+            incarnation,
+            config: req.to_masked_config(),
+            secret: req.secret.clone(),
+            circuit: CircuitBreaker::new(self.config.circuit_breaker),
+        })
     }
 
-    /// Bind delivery state to the durable registration rather than its reusable name.
-    pub fn upsert_registration(
-        &self,
-        req: &HookUpsertRequest,
-        incarnation: u64,
-    ) -> Result<HookConfig> {
+    /// Install one complete standalone configuration. Only Raft apply resolves patches.
+    pub fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
+        let mut hook = self.registration(req, 0)?;
         let mut state = self.lock_state();
-        let existing = state
-            .hooks
-            .get(&req.id)
-            .filter(|h| h.incarnation == incarnation);
-        let mut normalized = req.clone();
-        if let Some(prev) = existing
-            && is_preserved_secret_input(req.secret.as_ref(), prev.config.secret_masked.as_deref())
-        {
-            normalized.secret = prev.secret.clone();
+        if let Some(existing) = state.hooks.get(&req.id) {
+            if existing.incarnation == hook.incarnation {
+                hook.circuit = existing.circuit.clone();
+            } else {
+                state.forget_hook(&req.id);
+            }
         }
-        normalized
-            .validate_with_loopback(self.config.allow_loopback)
-            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        let masked = normalized.to_masked_config();
-        let secret = normalized.secret;
-        let circuit = existing
-            .map(|h| h.circuit.clone())
-            .unwrap_or_else(|| CircuitBreaker::new(self.config.circuit_breaker));
-        state.hooks.insert(
-            normalized.id.clone(),
-            RegisteredHook {
-                incarnation,
-                config: masked.clone(),
-                secret,
-                circuit,
-            },
-        );
-        Ok(masked)
+        let config = hook.config.clone();
+        state.hooks.insert(req.id.clone(), hook);
+        Ok(config)
+    }
+
+    /// Publish a complete catalog in one swap. Validation never touches live state.
+    pub fn install_snapshot<'a>(
+        &self,
+        registrations: impl IntoIterator<Item = (&'a HookUpsertRequest, u64)>,
+    ) -> Result<()> {
+        let mut next = BTreeMap::new();
+        for (req, incarnation) in registrations {
+            let hook = self.registration(req, incarnation)?;
+            if next.insert(req.id.clone(), hook).is_some() {
+                return Err(HookError::InvalidArgument("duplicate hook id".into()));
+            }
+        }
+        self.lock_state().replace_hooks(next);
+        Ok(())
     }
 
     pub fn remove_hook(&self, hook_id: &str) -> Result<bool> {
@@ -309,15 +308,4 @@ impl HookEngine {
         }
         Ok(report)
     }
-}
-
-fn is_preserved_secret_input(
-    incoming: Option<&SecretString>,
-    existing_masked: Option<&str>,
-) -> bool {
-    let Some(secret) = incoming else {
-        return true;
-    };
-    let raw = secret.expose_secret();
-    raw.is_empty() || raw == REDACTED || existing_masked.is_some_and(|masked| masked == raw)
 }

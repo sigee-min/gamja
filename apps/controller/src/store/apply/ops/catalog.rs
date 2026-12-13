@@ -17,8 +17,11 @@ use contracts::{
 
 /// Preserve an existing hook's HMAC secret when an upsert request leaves `secret`
 /// omitted, empty, `[REDACTED]`, or equal to the current masked preview.
-pub(crate) fn preserve_hook_secret(incoming: &mut HookUpsertRequest, existing: &HookUpsertRequest) {
-    let masked = existing.to_masked_config().secret_masked;
+fn preserve_hook_secret(incoming: &mut HookUpsertRequest, existing: &HookUpsertRequest) {
+    let masked = existing
+        .secret
+        .as_ref()
+        .map(|s| contracts::events::mask_secret(s.expose_secret()));
     let keep = match incoming.secret.as_ref() {
         None => true,
         Some(secret) => {
@@ -62,6 +65,7 @@ pub(super) fn apply_upsert_hook(
         };
     hook.validate_with_loopback(ctx.allow_loopback_hooks)
         .map_err(ApplyRejection::invalid)?;
+    let config = Box::new(hook.to_masked_config());
     let id = hook.id.clone();
     let registration = HookRegistration { incarnation, hook };
     HOOK_CONFIGS_TABLE.put_into(&mut tbl, id.as_bytes(), &registration)?;
@@ -75,7 +79,15 @@ pub(super) fn apply_upsert_hook(
         ..SnapshotDelta::default()
     };
     meta.domain_revisions.hooks = revision;
-    finish_audited_op(tx, meta, audit, delta)
+    let audit = super::commit_audit(tx, meta, audit)?;
+    Ok((
+        ApplyOutcome::HookUpserted {
+            revision: meta.revision,
+            audit,
+            config,
+        },
+        delta,
+    ))
 }
 
 pub(super) fn apply_delete_hook(

@@ -221,7 +221,7 @@ fn apply_command_in_tx(
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     // Batch sub-commands carry independent outcomes, so validate only leaf commands upfront.
     if !matches!(cmd, ControllerCommand::Batch { .. })
-        && let Err((kind, message)) = cmd.validate_payload_with_loopback(ctx.allow_loopback_hooks)
+        && let Err((kind, message)) = cmd.validate_payload()
     {
         return Ok(ApplyOutcome::rejected(kind, message));
     }

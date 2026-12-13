@@ -887,7 +887,10 @@ fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
     let commit = |store: &ControllerStore, cmd: &Cmd| {
         let batch = store.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
         let outcomes = store.apply_committed_up_to(batch.last_order()).unwrap();
-        assert!(matches!(outcomes[0].1, super::ApplyOutcome::Ok { .. }));
+        assert!(matches!(
+            outcomes[0].1,
+            super::ApplyOutcome::Ok { .. } | super::ApplyOutcome::HookUpserted { .. }
+        ));
     };
 
     let mut expected = ControlDomainRevisions::default();

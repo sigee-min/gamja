@@ -155,40 +155,37 @@ pub(super) fn handle_ingest_outbox_event(
 pub(super) fn handle_upsert_hook(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
-    mut req: HookUpsertRequest,
+    req: HookUpsertRequest,
 ) -> ControllerHttpResponse {
-    let allow_loopback = consensus.config().allow_loopback_hooks;
-    if let Ok(Some(existing)) = consensus.store().get_hook_internal(&req.id) {
-        crate::store::preserve_hook_secret(&mut req, &existing);
+    use crate::{api::guarded_op::AdminOpContext, store::ApplyOutcome};
+
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
     }
-    run_guarded_op(
-        consensus,
-        &peer,
-        req,
-        |r| r.validate_with_loopback(allow_loopback),
-        |ctx, r| {
-            let masked = r.to_masked_config();
-            let audit = ctx.audit(
-                "hook_upsert",
-                r.id.clone(),
-                format!("preset={} enabled={}", r.preset, r.enabled),
-            );
-            Ok(GuardedMutation::new(
-                ControllerCommand::UpsertHook {
-                    hook: Box::new(r),
-                    audit: Box::new(audit),
-                },
-                masked,
-            ))
-        },
-        |ctx, _| {
-            let _ = ctx
-                .consensus
+    // Submit the original patch. Only the transaction knows which registration
+    // (if any) still exists when this command reaches the head of the log.
+    let audit = AdminOpContext::new(consensus, &peer).audit(
+        "hook_upsert",
+        req.id.clone(),
+        format!("preset={} enabled={}", req.preset, req.enabled),
+    );
+    match consensus.propose(ControllerCommand::UpsertHook {
+        hook: Box::new(req),
+        audit: Box::new(audit),
+    }) {
+        Ok(ApplyOutcome::HookUpserted { config, .. }) => {
+            let _ = consensus
                 .ephemeral()
                 .hooks()
-                .sync_from_store(ctx.consensus.store());
-        },
-    )
+                .sync_from_store(consensus.store());
+            ok_json(&config)
+        }
+        Ok(ApplyOutcome::Rejected { kind, message }) => error_response(kind.into_error(message)),
+        Ok(_) => error_response(model::Error::OutcomeUnknown(
+            "missing hook apply result".into(),
+        )),
+        Err(err) => propose_error_response(err),
+    }
 }
 
 pub(super) fn handle_delete_hook(

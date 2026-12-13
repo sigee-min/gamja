@@ -1,7 +1,7 @@
 //! Hook engine configuration, dispatch report types, and clock helpers.
 
 use crate::circuit::CircuitBreakerConfig;
-use contracts::events::{HookDeliveryRecord, HookDlqEntry};
+use contracts::events::{CloudEvent, HookDeliveryRecord, HookDlqEntry};
 use std::time::Duration;
 
 /// Default hard cap for the in-memory deduplication cache.
@@ -41,6 +41,8 @@ pub struct HookDispatchReport {
     pub hook_id: String,
     pub suppressed_dedup: bool,
     pub skipped_filter: bool,
+    /// Deferred without an HTTP attempt. The DLQ entry remains in this
+    /// report until the external progress authority confirms its commit.
     pub skipped_circuit_open: bool,
     pub record: Option<HookDeliveryRecord>,
     pub dlq_entry: Option<HookDlqEntry>,
@@ -69,14 +71,27 @@ impl HookDispatchReport {
         }
     }
 
-    pub(super) fn skipped_circuit_open(hook_id: &str) -> Self {
+    pub(super) fn deferred_circuit_open(
+        hook_id: &str,
+        event: &CloudEvent,
+        now_ms: u64,
+        id_suffix: String,
+    ) -> Self {
         Self {
             hook_id: hook_id.to_owned(),
             suppressed_dedup: false,
             skipped_filter: false,
             skipped_circuit_open: true,
             record: None,
-            dlq_entry: None,
+            dlq_entry: Some(HookDlqEntry {
+                entry_id: format!("dlq-{id_suffix}"),
+                hook_id: hook_id.into(),
+                event: event.clone(),
+                attempts: 0,
+                last_error: crate::HookError::CircuitOpen(format!("hook {hook_id}")).to_string(),
+                last_http_status: None,
+                failed_at_ms: now_ms,
+            }),
         }
     }
 }

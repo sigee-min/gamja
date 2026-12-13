@@ -84,6 +84,22 @@ impl EngineState {
         }
     }
 
+    pub(super) fn replace_hooks(&mut self, mut next: BTreeMap<String, RegisteredHook>) {
+        for (id, hook) in &mut next {
+            if let Some(old) = self.hooks.get(id)
+                && old.incarnation == hook.incarnation
+            {
+                hook.circuit = old.circuit.clone();
+            }
+        }
+        // Pending owners retain their incarnation-scoped reservation until completion.
+        // Late completions cannot update the new circuit or suppression window.
+        let current = |key: &DedupKey| next.get(&key.0).is_some_and(|h| h.incarnation == key.3);
+        self.dedup.retain(|key, _| current(key));
+        self.by_expiry.retain(|(_, key)| current(key));
+        self.hooks = next;
+    }
+
     pub(super) fn forget_hook(&mut self, id: &str) {
         self.dedup.retain(|key, _| key.0 != id);
         self.by_expiry.retain(|(_, key)| key.0 != id);

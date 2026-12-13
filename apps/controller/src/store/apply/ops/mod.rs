@@ -3,7 +3,6 @@ mod progress;
 mod runtime;
 mod topology;
 
-pub(crate) use catalog::preserve_hook_secret;
 pub(in crate::store) use runtime::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX};
 
 use super::{ApplyRejection, ApplyResult};
@@ -65,6 +64,21 @@ fn finish_audited_op(
     audit: AuditInput,
     delta: SnapshotDelta,
 ) -> ApplyResult {
+    let entry = commit_audit(tx, meta, audit)?;
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(entry),
+        },
+        delta,
+    ))
+}
+
+fn commit_audit(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    audit: AuditInput,
+) -> model::Result<Box<contracts::controller::AuditEntry>> {
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
         &mut audit_tbl,
@@ -73,13 +87,7 @@ fn finish_audited_op(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: Some(Box::new(entry)),
-        },
-        delta,
-    ))
+    Ok(Box::new(entry))
 }
 
 pub(super) fn apply_ops_command(

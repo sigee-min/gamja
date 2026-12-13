@@ -25,7 +25,6 @@ mod test_seed;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
