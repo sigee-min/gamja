@@ -2,16 +2,13 @@
 
 use crate::{
     api::{
-        GuardedMutation, error_response, guarded_op::AdminOpContext, ok_json,
-        propose_error_response, run_guarded_op,
+        GuardedMutation, error_response, guarded_op::GuardedReply, ok_json, propose_error_response,
+        run_guarded_op,
     },
     consensus::ConsensusEngine,
-    store::ControllerCommand,
+    store::{ApplyOutcome, ControllerCommand},
 };
-use contracts::{
-    controller::{ErasurePolicyUpdate, PlacementPolicyRecord},
-    replication::ErasurePolicy,
-};
+use contracts::controller::{ErasurePolicyUpdate, PlacementPolicyRecord};
 use model::Error;
 use pki::PeerPrincipal;
 use transport::{ControllerHttpResponse, control::PlacementPolicyGetRequest};
@@ -54,34 +51,37 @@ pub(crate) fn handle_update_erasure_policy(
     peer: &PeerPrincipal,
     update: ErasurePolicyUpdate,
 ) -> ControllerHttpResponse {
-    if let Err(err) = update.validate() {
-        return error_response(err);
-    }
-    if let Err(err) = consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    let ctx = AdminOpContext::new(consensus, peer);
-    let policy_id = update.policy_id.clone();
-    let audit = ctx.audit(
-        "update_erasure_policy",
-        policy_id.clone(),
-        format!("erasure_policy={:?}", update.erasure_policy),
-    );
-    let command = ControllerCommand::UpdateErasurePolicy {
-        update: Box::new(update),
-        audit: Box::new(audit),
-    };
-    let outcome = match consensus.propose(command) {
-        Ok(outcome) => outcome,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = outcome.into_result() {
-        return error_response(err);
-    }
-    match consensus.store().get_placement_policy(&policy_id) {
-        Ok(Some(policy)) => ok_json(&*policy),
-        Ok(None) => error_response(Error::NotFound),
-        Err(err) => error_response(err),
+    run_guarded_op(
+        consensus,
+        peer,
+        update,
+        |u| u.validate(),
+        |ctx, update| {
+            let audit = ctx.audit(
+                "update_erasure_policy",
+                update.policy_id.clone(),
+                format!("erasure_policy={:?}", update.erasure_policy),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::UpdateErasurePolicy {
+                    update: Box::new(update),
+                    audit: Box::new(audit),
+                },
+                CommittedPlacement,
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+struct CommittedPlacement;
+
+impl GuardedReply for CommittedPlacement {
+    fn respond(&self, committed: &ApplyOutcome) -> ControllerHttpResponse {
+        match committed {
+            ApplyOutcome::Placement { policy, .. } => ok_json(policy),
+            _ => error_response(Error::OutcomeUnknown("missing placement receipt".into())),
+        }
     }
 }
 
@@ -93,14 +93,15 @@ pub(crate) fn handle_get_placement_policy(
     if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
-    let id = req.policy_id.as_deref().unwrap_or("default");
+    let Some(id) = req
+        .policy_id
+        .as_deref()
+        .filter(|id| *id != PlacementPolicyRecord::DEFAULT_ID)
+    else {
+        return ok_json(&*consensus.store().default_placement_policy());
+    };
     match consensus.store().get_placement_policy(id) {
         Ok(Some(policy)) => ok_json(&*policy),
-        Ok(None) if id == "default" => ok_json(&PlacementPolicyRecord {
-            policy_id: "default".into(),
-            erasure_policy: ErasurePolicy::Auto,
-            ..PlacementPolicyRecord::default()
-        }),
         Ok(None) => error_response(Error::NotFound),
         Err(err) => error_response(err),
     }

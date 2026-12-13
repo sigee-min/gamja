@@ -176,7 +176,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
             return Err("ChangeErasurePolicy requires non-empty audited actor".to_owned());
         }
         let ctrl = ctx.controller();
-        let saved = ctrl.update_erasure_policy(&ErasurePolicyUpdate {
+        let committed_policy = ctrl.update_erasure_policy(&ErasurePolicyUpdate {
             policy_id: self.target.to_owned(),
             erasure_policy: self.policy,
         })?;
@@ -186,7 +186,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
             "actor": ctx.actor(),
             "on_behalf_of": ctx.on_behalf_of(),
             "reason": self.reason,
-            "policy": saved,
+            "policy": committed_policy,
         }))
     }
 }

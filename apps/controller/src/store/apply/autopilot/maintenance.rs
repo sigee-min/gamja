@@ -51,7 +51,16 @@ pub(in crate::store::apply) fn apply_update_erasure_policy(
     });
     policy.erasure_policy = update.erasure_policy;
     policy.updated_at_ms = policy.updated_at_ms.max(audit.timestamp_ms);
-    apply_upsert_placement_policy(tx, meta, policy, audit)
+    let committed = Box::new(policy.clone());
+    let (audit, delta) = persist_placement(tx, meta, policy, audit)?;
+    Ok((
+        ApplyOutcome::Placement {
+            revision: meta.revision,
+            audit,
+            policy: committed,
+        },
+        delta,
+    ))
 }
 
 pub(in crate::store::apply) fn apply_upsert_placement_policy(
@@ -60,6 +69,22 @@ pub(in crate::store::apply) fn apply_upsert_placement_policy(
     policy: PlacementPolicyRecord,
     audit: AuditInput,
 ) -> ApplyResult {
+    let (audit, delta) = persist_placement(tx, meta, policy, audit)?;
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(audit),
+        },
+        delta,
+    ))
+}
+
+fn persist_placement(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    policy: PlacementPolicyRecord,
+    audit: AuditInput,
+) -> ApplyResult<(Box<contracts::controller::AuditEntry>, SnapshotDelta)> {
     policy.validate().map_err(ApplyRejection::invalid)?;
     PLACEMENT_POLICIES_TABLE.put(tx, policy.policy_id.as_bytes(), &policy)?;
 
@@ -79,13 +104,7 @@ pub(in crate::store::apply) fn apply_upsert_placement_policy(
         },
         ..SnapshotDelta::default()
     };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: Some(Box::new(entry)),
-        },
-        delta,
-    ))
+    Ok((Box::new(entry), delta))
 }
 
 pub(in crate::store::apply) fn apply_set_agents_state(

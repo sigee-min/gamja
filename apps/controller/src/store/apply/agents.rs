@@ -1,17 +1,18 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PrimaryClaimOutcome, REPLICA_GROUPS_TABLE,
-    ReplicaTermPolicy,
+    AGENTS_TABLE, AUDIT_LOG, FEATURE_GATE_CODEC, MAX_RECORDS, OPS_FEATURE_GATE_KEY, OPS_STATE,
+    PrimaryClaimOutcome, REPLICA_GROUPS_TABLE, ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind, RestoreGroupQuorumCmd},
-    same_membership,
+    feature_gate, same_membership,
     snapshot::SnapshotDelta,
 };
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, AuditEntry, ReplicaGroupRecord},
     events::{CloudEvent, EventSeverity},
+    ops::ClusterFeatureGate,
     replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
 use std::collections::HashSet;
@@ -33,13 +34,12 @@ pub(super) fn apply_upsert_agent(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
+    clear_fence: bool,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
-    let prev_state = {
+    let previous = {
         let tbl = tx.open_table(AGENTS_TABLE.def())?;
-        let prev = AGENTS_TABLE
-            .get_from(&tbl, record.replica_id.as_bytes().as_slice())?
-            .map(|r| r.node_state);
+        let prev = AGENTS_TABLE.get_from(&tbl, record.replica_id.as_bytes().as_slice())?;
         if prev.is_none() && tbl.len()? >= agent_record_limit() {
             return Ok((
                 ApplyOutcome::Rejected {
@@ -51,14 +51,47 @@ pub(super) fn apply_upsert_agent(
         }
         prev
     };
-    reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
+    // Activation may have committed since heartbeat validation, including earlier in this batch.
+    let gate = FEATURE_GATE_CODEC
+        .get_from(&tx.open_table(OPS_STATE)?, OPS_FEATURE_GATE_KEY)?
+        .unwrap_or_default();
+    if feature_gate::excludes_reader(&gate, feature_gate::agent_version(&record)) {
+        record.node_state = NodeState::Fenced;
+        delta.topology.unavailable_replicas.push(record.replica_id);
+    } else {
+        reconcile_agent_replica_group(tx, &gate, &mut record, &mut delta)?;
+    }
+
+    // Another heartbeat may already have cleared the fence in this transaction
+    // or a prior commit. Each clear still respects the current operator state.
+    let was_fenced = previous
+        .as_ref()
+        .is_some_and(|prev| feature_gate::requires_fence(&gate, prev));
+    let fenced = record.node_state == NodeState::Fenced;
+    if fenced {
+        feature_gate::fence(&mut record);
+    }
+    if (fenced || was_fenced || clear_fence)
+        && let Some(prev) = &previous
+        && feature_gate::operator_restricted(prev.node_state)
+    {
+        record.node_state = prev.node_state;
+    }
 
     let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
     AGENTS_TABLE.put_into(&mut tbl, record.replica_id.as_bytes().as_slice(), &record)?;
     drop(tbl);
 
-    if let Some(prev) = prev_state {
-        emit_agent_state_change_event(tx, meta, &mut delta, prev, &record)?;
+    if let Some(prev) = previous {
+        let prev_state = if was_fenced {
+            NodeState::Fenced
+        } else {
+            prev.node_state
+        };
+        if fenced {
+            record.node_state = NodeState::Fenced;
+        }
+        emit_agent_state_change_event(tx, meta, &mut delta, prev_state, &record)?;
     }
 
     delta.topology.agents.push(*record);
@@ -164,6 +197,7 @@ pub(super) fn apply_restore_group_quorum(
 /// Reconcile Tier 1 replica group registration and prevent stale-term Primary hijack.
 fn reconcile_agent_replica_group(
     tx: &kv::WriteTransaction<'_>,
+    gate: &ClusterFeatureGate,
     record: &mut AgentRecord,
     delta: &mut SnapshotDelta,
 ) -> model::Result<()> {
@@ -183,7 +217,7 @@ fn reconcile_agent_replica_group(
     match load_replica_group(tx, gid)? {
         Some(grp) => reconcile_existing_replica_group(tx, grp, reported_term, record, delta),
         None if record.role == ReplicaRole::Primary => {
-            bootstrap_replica_group(tx, gid, reported_term, record, delta)
+            bootstrap_replica_group(tx, gate, gid, reported_term, record, delta)
         }
         None => {
             // A Follower heartbeated before its Primary established the group:
@@ -292,13 +326,14 @@ fn is_agent_follower(tx: &kv::WriteTransaction<'_>, replica_id: ReplicaId) -> mo
 
 fn bootstrap_replica_group(
     tx: &kv::WriteTransaction<'_>,
+    gate: &ClusterFeatureGate,
     gid: ReplicaGroupId,
     reported_term: AuthorityTerm,
     record: &AgentRecord,
     delta: &mut SnapshotDelta,
 ) -> model::Result<()> {
     let init_term = ReplicaTermPolicy::bootstrap_term(reported_term);
-    let members = collect_group_members(tx, gid, record.replica_id)?;
+    let members = collect_group_members(tx, gate, gid, record.replica_id)?;
     let new_grp = ReplicaGroupRecord {
         group_id: gid,
         leader_replica: record.replica_id,
@@ -314,6 +349,7 @@ fn bootstrap_replica_group(
 /// Gather any Followers for `gid` that already sent heartbeats before the Primary finished booting.
 fn collect_group_members(
     tx: &kv::WriteTransaction<'_>,
+    gate: &ClusterFeatureGate,
     gid: ReplicaGroupId,
     leader_id: ReplicaId,
 ) -> model::Result<Vec<ReplicaId>> {
@@ -327,6 +363,7 @@ fn collect_group_members(
         let (_, val) = row?;
         let existing = AGENTS_TABLE.codec().decode(val.value())?;
         if existing.last_status.as_ref().and_then(|s| s.group_id) == Some(gid)
+            && !feature_gate::excludes_reader(gate, feature_gate::agent_version(&existing))
             && seen.insert(existing.replica_id)
         {
             members.push(existing.replica_id);

@@ -514,6 +514,8 @@ fn validate_policy(policy_id: &str, erasure_policy: ErasurePolicy) -> Result<()>
 }
 
 impl PlacementPolicyRecord {
+    pub const DEFAULT_ID: &'static str = "default";
+
     pub fn validate(&self) -> Result<()> {
         self.validated_constraints().map(|_| ())
     }

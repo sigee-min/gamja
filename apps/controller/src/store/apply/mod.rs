@@ -277,7 +277,8 @@ fn apply_topology_command(
     cmd: ControllerCommand,
 ) -> ApplyResult {
     match cmd {
-        ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record),
+        ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record, false),
+        ControllerCommand::ClearAgentFence { record } => apply_upsert_agent(tx, meta, record, true),
         ControllerCommand::UpsertReplicaGroup { record } => {
             apply_upsert_replica_group(tx, meta, *record)
         }

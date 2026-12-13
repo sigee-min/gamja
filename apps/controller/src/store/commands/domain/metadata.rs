@@ -233,6 +233,7 @@ register_controller_commands! {
     },
     Topology => {
         UpsertAgent => ("upsert_agent", none),
+        ClearAgentFence => ("clear_agent_fence", none),
         UpsertReplicaGroup => ("upsert_replica_group", none),
         AdminAuditAndState => ("admin_audit_and_state", required),
         CommitFailoverUpdate => ("commit_failover_update", optional),

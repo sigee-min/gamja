@@ -214,6 +214,10 @@ pub enum ControllerCommand {
     UpsertAgent {
         record: Box<contracts::controller::AgentRecord>,
     },
+    /// A compatible heartbeat requests release of a fence, never an operator restriction.
+    ClearAgentFence {
+        record: Box<contracts::controller::AgentRecord>,
+    },
     /// Upsert a Tier 1 replica group record and bump discovery revision.
     UpsertReplicaGroup { record: Box<ReplicaGroupRecord> },
     /// Record an audited administrative action plus optional agent state / group updates.

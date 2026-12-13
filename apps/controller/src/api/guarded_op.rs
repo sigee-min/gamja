@@ -68,6 +68,17 @@ impl<'a> AdminOpContext<'a> {
     }
 }
 
+/// Most replies are prepared up front. Merged records must come from apply.
+pub(crate) trait GuardedReply {
+    fn respond(&self, committed: &ApplyOutcome) -> ControllerHttpResponse;
+}
+
+impl<T: Serialize> GuardedReply for T {
+    fn respond(&self, _: &ApplyOutcome) -> ControllerHttpResponse {
+        ok_json(self)
+    }
+}
+
 /// Prepared deterministic mutation produced by the Execute stage of [`run_guarded_op`].
 pub(crate) struct GuardedMutation<Resp> {
     pub(crate) command: ControllerCommand,
@@ -112,7 +123,7 @@ pub(crate) fn run_guarded_op<Req, Resp>(
     after_commit: impl FnOnce(&AdminOpContext<'_>, &ApplyOutcome),
 ) -> ControllerHttpResponse
 where
-    Resp: Serialize,
+    Resp: GuardedReply,
 {
     // 1. Validate
     if let Err(err) = validate(&mut req) {
@@ -212,16 +223,16 @@ pub(crate) fn lookup_dedup_http_response(
             "request_id already used for a different request".into(),
         )));
     }
-    Some(match cached.outcome {
-        ApplyOutcome::Rejected { kind, message } => error_response(kind.into_error(message)),
-        ApplyOutcome::Ok { .. } | ApplyOutcome::Batch(_) => match cached.reply_json {
-            Some(json) => ControllerHttpResponse::json(200, json.into_bytes()),
-            None => error_response(Error::Conflict("request_id already applied".into())),
-        },
+    if let Err(err) = cached.outcome.ensure_success() {
+        return Some(error_response(err));
+    }
+    Some(match cached.reply_json {
+        Some(json) => ControllerHttpResponse::json(200, json.into_bytes()),
+        None => error_response(Error::Conflict("request_id already applied".into())),
     })
 }
 
-fn commit_guarded_mutation<Resp: Serialize>(
+fn commit_guarded_mutation<Resp: GuardedReply>(
     ctx: &AdminOpContext<'_>,
     command: ControllerCommand,
     reply: &Resp,
@@ -232,15 +243,9 @@ fn commit_guarded_mutation<Resp: Serialize>(
         Ok(outcome) => outcome,
         Err(err) => return propose_error_response(err),
     };
-    if let Err(err) = committed.into_result() {
+    if let Err(err) = committed.ensure_success() {
         return error_response(err);
     }
-    after_commit(
-        ctx,
-        &ApplyOutcome::Ok {
-            revision: ctx.consensus.store().raft_meta().revision,
-            audit: None,
-        },
-    );
-    ok_json(reply)
+    after_commit(ctx, &committed);
+    reply.respond(&committed)
 }
