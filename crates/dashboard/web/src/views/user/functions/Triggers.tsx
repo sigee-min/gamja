@@ -8,7 +8,7 @@ import { useResource } from '@/hooks/useResource';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import type { UserInventoryState } from '@/hooks/useUserInventory';
 import { ApiError, toError } from '@/lib/api/client';
-import { targetArn, type FunctionClient, type FunctionRef } from '@/lib/api/functions';
+import type { FunctionClient, FunctionRef } from '@/lib/api/functions';
 import { Pager, rowStyle, FunctionSelect } from './Controls';
 
 type Props = { api: FunctionClient; fn: FunctionRef; buckets: UserInventoryState['buckets'] };
@@ -18,9 +18,8 @@ function Notifications({ api, fn, buckets }: Props) {
   const rules = useResource(
     async ({ signal }) => {
       if (!bucket) return [];
-      const arn = targetArn(fn);
       return (await api.notifications(bucket, signal)).filter(
-        (rule) => rule.function_arn === arn || rule.function_arn.startsWith(arn + ':'),
+        (rule) => rule.catalog_arn === fn.FunctionArn,
       );
     },
     [],
@@ -53,6 +52,7 @@ function Notifications({ api, fn, buckets }: Props) {
             rows.map((rule, i) => (
               <div key={i} className={rowStyle}>
                 <strong>{bucket}</strong>
+                <span className="break-all">{rule.function_arn}</span>
                 {rule.id} · {rule.events.join(', ')}
                 {rule.prefix && <span>{t('functions.prefix', { value: rule.prefix })}</span>}
                 {rule.suffix && <span>{t('functions.suffix', { value: rule.suffix })}</span>}
@@ -151,7 +151,7 @@ export function Triggers({ api, fn, buckets }: Props) {
         </Button>
       </form>
       <ResourceView resource={list} subject={t('functions.triggers')}>
-        {({ EventSourceMappings: rows, NextMarker }) => (
+        {({ EventSourceMappings: rows }) => (
           <>
             {!rows.length && <EmptyState title={t('functions.no_mappings')} />}
             {rows.map((row) => {
@@ -185,10 +185,10 @@ export function Triggers({ api, fn, buckets }: Props) {
                 </div>
               );
             })}
-            {!busy && <Pager page={page} next={NextMarker} go={go} />}
           </>
         )}
       </ResourceView>
+      {!busy && <Pager page={page} next={list.data?.NextMarker} go={go} />}
       <Notifications api={api} fn={fn} buckets={buckets} />
     </div>
   );

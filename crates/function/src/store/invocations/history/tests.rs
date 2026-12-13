@@ -151,7 +151,7 @@ async fn cursor_scope_expiry_and_detail_projection() -> FunctionResult<()> {
     };
     assert!(matches!(
         store.get_invocation("acme", get.clone()).await,
-        Err(FunctionError::ResourceNotFound(_))
+        Err(FunctionError::InvocationNotFound(_))
     ));
     get.started_ms = 0;
     get.request_id = "req-0002".into();

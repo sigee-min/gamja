@@ -43,6 +43,7 @@ type Mapping = {
 };
 type Notification = {
   id?: string;
+  catalog_arn: string;
   function_arn: string;
   events: string[];
   prefix?: string;
@@ -57,15 +58,6 @@ type DeadLetter = {
 };
 
 export const redriveAction = 'lambda:RedriveDeadLetters';
-
-// S3 stores canonical ARNs. ListFunctions uses the AWS root account alias.
-export function targetArn(fn: FunctionRef) {
-  return fn.FunctionArn.replace(
-    /^arn:aws:lambda:([^:]+):([^:]+):/,
-    (_, region, account) =>
-      `arn:gamja:function:${region}:${account === '000000000000' ? 'root' : account}:`,
-  );
-}
 
 export function traceStream(name: string) {
   const query = name ? '?' + new URLSearchParams({ function: name }) : '';
@@ -92,7 +84,13 @@ export function functionClient(csrf: string) {
         try {
           return await post<Invocation>('invocations/get', key, signal);
         } catch (error) {
-          if (!(error instanceof ApiError && error.status === 404)) throw error;
+          if (
+            !(error instanceof ApiError) ||
+            error.status !== 404 ||
+            error.code !== 'InvocationNotFoundException'
+          ) {
+            throw error;
+          }
         }
       }
       return null;
