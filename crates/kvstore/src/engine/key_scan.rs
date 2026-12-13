@@ -316,7 +316,6 @@ pub(super) fn cmd_scan(
     }
 
     let pattern = pattern.map(pattern::ScanPattern::compile);
-    let now = engine.now_ms();
     let mut results = Vec::new();
     // Reserve the outer array and shortest cursor. The nested array grows
     // through push(), and a continuation can require extra cursor digits.
@@ -334,17 +333,25 @@ pub(super) fn cmd_scan(
         let exclusive_start = start_sk.take().map(|sk| schema::table_key(pk.clone(), sk));
         let page_limit = budget.page_limit(count);
 
+        // The index snapshot falls between these samples. A rounded storage
+        // TTL can leave a logically expired row in the same page as a new key.
+        let before = engine.now_ms();
         let resp = match engine.query_pk(&pk, QuerySkFilter::All, page_limit, exclusive_start) {
             Ok(r) => r,
             Err(e) => return e,
         };
 
+        let after = engine.now_ms();
         for mut item in resp.items {
             let exp_ms = match schema::get_u64_attr(&item, ATTR_EXP_MS) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            if !schema::is_live(exp_ms, now) {
+            let live = schema::is_live(exp_ms, before);
+            if live != schema::is_live(exp_ms, after) {
+                return conflict_err();
+            }
+            if !live {
                 continue;
             }
             let raw_key = match item.remove(ATTR_RAW_KEY) {

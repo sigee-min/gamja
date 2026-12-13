@@ -695,3 +695,42 @@ fn set_preserves_legacy_value_and_rechecks_conditions_after_recreation() {
     let mark = table.get_raw_row(&pk, schema::WATERMARK_SK).unwrap();
     assert_eq!(schema::get_u64_attr(&mark, HIGH).unwrap(), Some(2));
 }
+
+#[test]
+fn scan_rejects_expiry_before_same_stripe_insert() {
+    use kvstore::engine::schema::key_stripe;
+
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(1000));
+    let engine = Arc::new(KvEngine::new(
+        TableId(99),
+        table.clone(),
+        clock.clone(),
+        None,
+    ));
+    let mut session = SessionState::new(1, "ns", "cl", false);
+    assert_eq!(key_stripe(b"E"), 0);
+    assert_eq!(key_stripe(b"e"), 0);
+    assert_eq!(
+        exec(&engine, &mut session, &["SET", "E", "old", "PX", "1"]),
+        RespValue::ok()
+    );
+
+    let writer = engine.clone();
+    let mut peer = session.clone();
+    table.set_before_query_hook(Box::new(move || {
+        // E expired at 1001 ms, but its index TTL rounds up to 2 seconds.
+        clock.advance_ms(2);
+        assert_eq!(
+            exec(&writer, &mut peer, &["SET", "e", "new"]),
+            RespValue::ok()
+        );
+    }));
+
+    let scan = ["SCAN", "0"];
+    assert_eq!(exec(&engine, &mut session, &scan), conflict());
+    let RespValue::Array(page) = exec(&engine, &mut session, &scan) else {
+        panic!("expected a stable retry")
+    };
+    assert_eq!(page[1], RespValue::Array(vec![RespValue::bulk("e")]));
+}
