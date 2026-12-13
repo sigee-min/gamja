@@ -21,6 +21,18 @@ use model::{Error, Result};
 const DENIAL_CURSOR_PAYLOAD: usize = 2 + MAX_REQUEST_ID_LEN;
 const DENIAL_CURSOR_DOMAIN: &str = "denial-cursor-v1";
 
+#[derive(serde::Serialize)]
+struct DenialDetail {
+    #[serde(flatten)]
+    record: AccessDenialRecord,
+    is_owner: bool,
+}
+
+// The caller's account is the store partition for both reads and replay.
+fn matches_owner(viewer: Option<&str>, stored: Option<&str>) -> bool {
+    viewer.is_some() && viewer == stored
+}
+
 impl Authority {
     /// Re-evaluate only an owned denial, using the live cookie identity. Read permissions
     /// on another principal's record never confer simulation privileges.
@@ -47,7 +59,7 @@ impl Authority {
             }
             let record = store
                 .get_denial(principal.namespace(), &id, |stored| {
-                    if stored == Some(owner.as_str()) {
+                    if matches_owner(Some(&owner), stored) {
                         Ok(())
                     } else {
                         Err(Error::NotFound)
@@ -98,7 +110,14 @@ impl Authority {
             .get_access_denial(caller.principal.as_ref(), request_id)
             .await?
             .ok_or(Error::NotFound)?;
-        wire::json(&record)
+        let is_owner = caller.principal.as_ref().is_some_and(|principal| {
+            principal.namespace() == record.account
+                && matches_owner(
+                    denial_owner_id(principal).as_deref(),
+                    record.owner_id.as_deref(),
+                )
+        });
+        wire::json(&DenialDetail { record, is_owner })
     }
 
     /// Retrieve a single access denial for `caller_principal` (or local root admin when `None`).
@@ -129,7 +148,7 @@ impl Authority {
                 let Some(principal) = &viewer else {
                     return Ok(());
                 };
-                if record_owner.is_some() && denial_owner_id(principal).as_deref() == record_owner {
+                if matches_owner(denial_owner_id(principal).as_deref(), record_owner) {
                     return Ok(());
                 }
                 let resource = Arn::iam_denial(&caller_account, &request_id_owned).to_gamja_arn();
@@ -178,6 +197,15 @@ impl Authority {
             .as_ref()
             .map(|principal| denial_owner_id(principal).ok_or(Error::Unauthorized))
             .transpose()?;
+        if query.own_only && owner.is_none() {
+            return Err(Error::Unauthorized);
+        }
+        // Keep the default signature unchanged and separate even ordinary self-read cursors.
+        let cursor_domain = if query.own_only {
+            "denial-owner-cursor-v1"
+        } else {
+            DENIAL_CURSOR_DOMAIN
+        };
         let cursor_subject = owner.clone().unwrap_or_else(|| "local-root".to_owned());
         let scope = serde_json::to_string(&(
             &caller_account,
@@ -191,7 +219,7 @@ impl Authority {
             .as_deref()
             .map(|token| {
                 self.open_position::<DENIAL_CURSOR_PAYLOAD>(
-                    DENIAL_CURSOR_DOMAIN,
+                    cursor_domain,
                     &cursor_subject,
                     &scope,
                     token,
@@ -209,7 +237,7 @@ impl Authority {
                         principal,
                         &[AuthzRequest::new(iam::LIST_ACCESS_DENIALS, &resource)],
                     )?;
-                    if caps.first().is_some_and(|cap| cap.decision.is_allow()) {
+                    if !query.own_only && caps.first().is_some_and(|cap| cap.decision.is_allow()) {
                         None
                     } else {
                         owner.as_deref()
@@ -232,7 +260,7 @@ impl Authority {
             .as_deref()
             .map(|position| {
                 self.seal_position::<DENIAL_CURSOR_PAYLOAD>(
-                    DENIAL_CURSOR_DOMAIN,
+                    cursor_domain,
                     &cursor_subject,
                     &scope,
                     position,
@@ -251,8 +279,13 @@ struct ParsedListDenialsQuery {
 fn parse_list_denials_query(raw: &str) -> Result<ParsedListDenialsQuery> {
     let mut account = None;
     let mut query = ListDenialsQuery::default();
-    for (k, v) in model::encoding::parse_urlencoded_map(raw.as_bytes(), 64) {
+    for (k, v) in model::encoding::parse_urlencoded_map_strict(raw.as_bytes(), 64, None)? {
         match k.as_str() {
+            "own_only" => {
+                query.own_only = v
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument("invalid own_only parameter".into()))?;
+            }
             "account" if !v.is_empty() => account = Some(v),
             "principal_arn" if !v.is_empty() => query.principal_arn = Some(v),
             "action" if !v.is_empty() => query.action = Some(v),
