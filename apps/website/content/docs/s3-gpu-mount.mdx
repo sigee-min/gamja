@@ -7,54 +7,45 @@ Unified Views expose existing S3 buckets and deduplicated OCI container images a
 
 ## How it works
 
-S3 objects, OCI image layers, and NFSv4 files resolve against identical content-addressed chunk manifests inside Gamja. Creating a Unified View with `gamja mount` builds a virtual POSIX inode catalog (`copied_bytes == 0`) with `O(log chunks)` seek over variable-size FastCDC/BLAKE3 spans, while optional `cow` mode isolates any POSIX writes onto a dedicated branch overlay.
+S3 objects, OCI image layers, and NFSv4 files resolve against identical content-addressed chunk manifests inside Gamja. Creating a Unified View in the User Portal builds a virtual POSIX inode catalog (`copied_bytes == 0`) with `O(log chunks)` seek over variable-size FastCDC/BLAKE3 spans, while optional `cow` mode isolates any POSIX writes onto a dedicated branch overlay.
 
 <S3GpuMountDiagram />
 
-- **OCI Registry `Range` lazy-pull:** `gamja-gw-registry` (`:5000` / `/v2/*`) deduplicates pushed layers with FastCDC and answers HTTP `GET` and `HEAD` `Range` requests (`206 Partial Content`) by streaming only the exact chunks covering the requested byte span.
+- **OCI Registry `Range` lazy-pull:** `gamja-gw-registry` (via `/v2/*` on the data Edge) deduplicates pushed layers with FastCDC and answers HTTP `GET` and `HEAD` `Range` requests (`206 Partial Content`) by streaming only the exact chunks covering the requested byte span.
 - **Shared S3 + NFS + WebDAV datasets:** Classic shared exports (`GAMJA_BUCKETS="shared=1,objects=2"`, `GAMJA_NFS_DATASET=1`, and WebDAV `/dav/*`) also share one inode namespace with synchronous `FILE_SYNC` durability.
 - **Kubernetes CSI Raw Block:** For single-writer raw block workloads (`volumeMode: Block`), `gamja-csi` attaches Linux `blk-mq` devices over kTLS directly to `gamja-agent:7000`, supporting online lane relocation (`gamja-csi relocate-lane`) and Redfish BMC power fencing.
 
 ## Setup & usage
 
+After [Compose setup](/docs/quickstart/), work in `tools/deploy/docker`. Use the default data Edge with path-style AWS CLI access and a User Portal key authorized to create the bucket and sync objects.
+
 ### 1. Upload training data via S3
 
 ```sh
-aws --endpoint-url https://localhost --ca-bundle ./local-ca.crt s3 mb s3://datasets
-aws --endpoint-url https://localhost --ca-bundle ./local-ca.crt s3 sync ./imagenet s3://datasets/train/
+aws --endpoint-url https://localhost --ca-bundle ./local-data-ca.crt s3 mb s3://datasets
+aws --endpoint-url https://localhost --ca-bundle ./local-data-ca.crt s3 sync ./imagenet s3://datasets/train/
 ```
 
 ### 2. Project an S3 bucket or OCI model tag onto NFSv4
 
-Use `gamja mount create` with `--console http://127.0.0.1:8080` (or `GAMJA_CONSOLE`) and mount the `/proj/<id>` path over NFSv4.0 (`--profile nfs` on TCP `:2049`):
+Set `GAMJA_NFS_ALLOWED_PEERS` to trusted client CIDRs and save a `gateway-nfs` join token as `GAMJA_GW_NFS_JOIN_TOKEN` in `.env`. For OCI, also enroll `gateway-registry` with `GAMJA_GW_REGISTRY_JOIN_TOKEN`.
 
 ```sh
-# Read-only zero-copy mount of an S3 prefix for deterministic training epochs
-gamja mount create \
-  --id train-s3 \
-  --source s3://datasets/train \
-  --export /proj/train-s3 \
-  --mode ro \
-  --json
-
-# Copy-on-write mount of an OCI model image into an isolated checkpoint branch
-gamja mount create \
-  --id llama-weights \
-  --source oci://models/llama:v1 \
-  --export /proj/llama \
-  --mode cow \
-  --branch exp-finetune \
-  --json
-
-# Mount directly on GPU workers
-mount -t nfs4 -o vers=4.0,ro,proto=tcp,port=2049 127.0.0.1:/proj/train-s3 /mnt/gpu/train
+docker compose --env-file .env --profile nfs up -d --wait gamja-gw-nfs
+# Only for OCI
+docker compose --env-file .env --profile registry up -d --wait gamja-gw-registry
 ```
 
-List or remove mounts at any time:
+Trust `./local-data-ca.crt` in your browser and sign in separately to the User Portal at `https://localhost/console/` with `storage:ProjectionManage` and source access. Choose **Mount as NFS / Unified View** on the bucket or repository. The portal submits `/console/api/user/projections/create` with your user session and CSRF token.
+
+- For training data, select bucket `datasets`, prefix `train/`, ID `train-s3`, export path `/proj/train-s3` and read-only mode.
+- For a pushed OCI image, select repository `models/llama`, tag `v1`, ID `llama-weights`, export path `/proj/llama` and read-only mode. Copy-on-write mode requires an existing writable branch.
+
+Choose **Mount**. On the Linux Compose host, mount the training export over the loopback NFS listener. NFS uses AUTH_SYS independently of the portal session.
 
 ```sh
-gamja mount list --source-kind oci_repository_tag --json
-gamja mount delete train-s3 --json
+sudo mkdir -p /mnt/gpu/train
+sudo mount -t nfs4 -o vers=4.0,ro,proto=tcp,port=2049 127.0.0.1:/proj/train-s3 /mnt/gpu/train
 ```
 
 ### 3. Lazy-pull a byte range from an OCI model layer
@@ -70,11 +61,11 @@ references the layer
 ```sh
 set -eu
 repo=https://localhost/v2/models/llama
-digest=$(curl -fsS --netrc --cacert ./local-ca.crt \
+digest=$(curl -fsS --netrc --cacert ./local-data-ca.crt \
   -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$repo/manifests/v1" |
   jq -er 'first(.layers[] | select(.size >= 65536) | .digest |
     select(test("^sha256:[0-9a-f]{64}$")))')
-result=$(curl -fsSL --netrc --cacert ./local-ca.crt \
+result=$(curl -fsSL --netrc --cacert ./local-data-ca.crt \
   -H 'Range: bytes=0-65535' -o layer-prefix.bin \
   -w '%{http_code} %{size_download}' "$repo/blobs/$digest")
 test "$result" = "206 65536"

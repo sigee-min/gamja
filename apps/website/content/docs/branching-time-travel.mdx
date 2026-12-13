@@ -17,7 +17,17 @@ Every bucket, table, and volume resolves through an atomic metadata root pointer
 
 ## Setup & usage
 
+After [Compose setup](/docs/quickstart/), run the HTTPS examples from `tools/deploy/docker`. For Table and Vector, issue a `gateway-table` join token for `gamja-gw-table-1`, save it as `GAMJA_GW_TABLE_JOIN_TOKEN` in `.env`, then start the gateway.
+
+```sh
+docker compose --env-file .env --profile table up -d --wait gamja-gw-table
+```
+
+Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from a User Portal static key with `s3:GetObject` and `gamjavector:HybridSearch`. The `gamja` CLI examples assume an enrolled operator with cluster mTLS and internal access.
+
 ### 1. Fork, diff, and merge via `gamja branch`
+
+Branch creation requires `BranchFrameV2`. On a fresh Compose cluster, have the operator complete the upgrade procedure before creating a fork. After checking fleet compatibility with `gamja upgrade plan --target-version <agent-version>`, use `gamja upgrade verify --target-version <agent-version>` to activate compatible features. Activation is irreversible. Confirm that `verified` is true and `feature_gate.active_features` includes `BranchFrameV2`.
 
 ```sh
 # 1. Fork a 10 TB production bucket in < 1 ms (0 bytes copied)
@@ -36,33 +46,43 @@ gamja branch delete exp-rag --json
 
 ### 2. Target branches and timestamps over S3 headers
 
-Pass `x-gamja-branch` and optional `x-gamja-as-of` (`<unix-ms>` or `latest`) on standard S3 HTTP requests (`gamja-gw-s3` on `:9000` or `:443`):
+Upload `dr-runbook.pdf` to the `docs` bucket first. The first GET reads the current object on `main`. For the historical GET, have the operator create a fork after the upload and share its `base_timestamp_ms`. This pins the bucket generation and records its timestamp on the server. A client clock reading alone cannot establish history on a fresh bucket. Keep the fork until the historical read completes.
 
 ```sh
-curl --cacert ./local-ca.crt \
-  -H "x-gamja-branch: exp-rag" \
+AS_OF_MS=$(gamja branch create runbook-snapshot --scope bucket:docs --parent main --json | jq -er '.base_timestamp_ms')
+curl -fsS --cacert ./local-data-ca.crt \
+  --aws-sigv4 aws:amz:us-east-1:s3 \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H "x-gamja-branch: main" \
   https://localhost/docs/dr-runbook.pdf
 
-curl --cacert ./local-ca.crt \
+curl -fsS --cacert ./local-data-ca.crt \
+  --aws-sigv4 aws:amz:us-east-1:s3 \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
   -H "x-gamja-branch: main" \
-  -H "x-gamja-as-of: 1764300000000" \
+  -H "x-gamja-as-of: $AS_OF_MS" \
   https://localhost/docs/dr-runbook.pdf
 ```
 
+When finished, the operator can release the pin with `gamja branch delete runbook-snapshot --json`.
+
 ### 3. Target branches and timestamps in Table & Vector APIs
 
-Include `"BranchName"` and optional `"AsOfMs"` in DynamoDB JSON (`PutItem`, `GetItem`, `Query`, `Scan`) or Hybrid Vector search requests (`gamja-gw-table` on `:8000`):
+Include `"BranchName"` and optional `"AsOfMs"` in DynamoDB JSON (`PutItem`, `GetItem`, `Query`, `Scan`) or Hybrid Vector search requests through the data Edge. Use the [hybrid table](/docs/tables-vector-rag/) from the Tables guide. To query a fork, substitute an existing table branch ID distinct from the bucket branch ID.
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8000/v1/vector/hybrid \
+curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
+  --aws-sigv4 aws:amz:us-east-1:gamjavector \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H 'X-Amz-Target: GamjaVector_20260101.HybridSearch' \
   -H 'Content-Type: application/json' \
   -d '{
-    "TableName": "rag_docs",
-    "BranchName": "exp-rag",
+    "TableName": "docs_index",
+    "BranchName": "main",
     "AsOfMs": "latest",
-    "DenseIndex": "dense_idx",
+    "DenseIndex": "rag_dense_idx",
     "DenseVector": [0.9, 0.1, 0.0, 0.0],
-    "SparseIndex": "bm25_idx",
+    "SparseIndex": "rag_bm25_idx",
     "TextQuery": "failover runbook",
     "TopK": 5
   }'
