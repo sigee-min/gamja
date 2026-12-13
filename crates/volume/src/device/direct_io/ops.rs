@@ -26,6 +26,13 @@ pub(crate) enum DirectOp<'a> {
         buf: &'a [u8],
         link: bool,
     },
+    /// Successful completion includes data durability for this exact range.
+    DurableWrite {
+        file: &'a IoFile,
+        offset: u64,
+        buf: &'a [u8],
+        link: bool,
+    },
     Fsync {
         file: &'a IoFile,
         datasync: bool,
@@ -90,7 +97,7 @@ pub(super) fn validate_batch_ops(ops: &[DirectOp<'_>]) -> io::Result<()> {
                     ));
                 }
             }
-            DirectOp::Write { offset, buf, .. } => {
+            DirectOp::Write { offset, buf, .. } | DirectOp::DurableWrite { offset, buf, .. } => {
                 if !is_aligned_range(*offset, buf.len())
                     || !is_aligned_ptr(buf.as_ptr())
                     || buf.len() > u32::MAX as usize

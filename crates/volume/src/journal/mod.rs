@@ -219,7 +219,10 @@ impl Shard {
     fn fence_io(&self, operation: &'static str, error: &std::io::Error) {
         self.sync.first_failure.get_or_init(|| JournalFailure {
             operation,
-            error: Error::Io(std::io::Error::new(error.kind(), error.to_string())),
+            error: Error::Io(error.raw_os_error().map_or_else(
+                || std::io::Error::new(error.kind(), error.to_string()),
+                std::io::Error::from_raw_os_error,
+            )),
         });
         self.fence();
     }

@@ -85,14 +85,14 @@ impl WorkerFailure {
         // Publish the failed state only after the first diagnostic. A peer
         // observing a generic fence can still recover its original cause.
         self.0.get_or_init(|| {
-            let (operation, error) = match runtime.journal_failure() {
-                Some(cause) => (cause.operation, cause.error.duplicate()),
-                None => (operation, error),
+            let (operation, cause) = match runtime.journal_failure() {
+                Some(cause) => (cause.operation, &cause.error),
+                None => (operation, &error),
             };
             let worker = thread::current();
-            let io_kind = match &error {
-                Error::Io(e) => Some(e.kind()),
-                _ => None,
+            let (io_kind, errno) = match cause {
+                Error::Io(e) => (Some(e.kind()), e.raw_os_error()),
+                _ => (None, None),
             };
             // Never format the error itself, even borrowed messages may contain private data.
             model::log::error(
@@ -102,11 +102,12 @@ impl WorkerFailure {
                     Field::u64("shard_id", runtime.shard_id().into()),
                     Field::str("worker", worker.name().unwrap_or("approval")),
                     Field::str("operation", operation),
-                    Field::str("kind", error.kind().code()),
+                    Field::str("kind", cause.kind().code()),
                     Field::debug("io_kind", &io_kind),
+                    Field::debug("errno", &errno),
                 ],
             );
-            error
+            cause.duplicate()
         });
     }
 }
@@ -228,17 +229,27 @@ impl ApprovalWorkers {
         self.failed.0.get().is_some()
     }
 
+    pub(crate) fn journal_fenced(&self) -> bool {
+        self.workers
+            .lock()
+            .iter()
+            .any(|worker| worker.runtime.require_healthy().is_err())
+    }
+
     pub fn shutdown(&mut self) -> Result<()> {
-        let workers = std::mem::take(&mut *self.workers.lock());
-        if workers.is_empty() {
-            return if self.has_failed() {
-                Err(Error::OutcomeUnknown(
-                    "shared approval worker stopped; reopen the Store".into(),
-                ))
-            } else {
-                Ok(())
-            };
+        self.stop_and_join()?;
+        if self.has_failed() {
+            return Err(Error::outcome_unknown(
+                "shared approval worker stopped; reopen the Store",
+            ));
         }
+        Ok(())
+    }
+
+    /// During recovery the supervisor already knows about the fence. Still
+    /// propagate failures closing admission or joining any worker.
+    pub(crate) fn stop_and_join(&mut self) -> Result<()> {
+        let workers = std::mem::take(&mut *self.workers.lock());
         let mut failure = None;
         for worker in &workers {
             capture(&mut failure, worker.runtime.close_admission());
@@ -276,14 +287,6 @@ impl ApprovalWorkers {
                     )),
                 );
             }
-        }
-        if self.has_failed() {
-            capture(
-                &mut failure,
-                Err(Error::OutcomeUnknown(
-                    "shared approval worker stopped; reopen the Store".into(),
-                )),
-            );
         }
         failure.map_or(Ok(()), Err)
     }

@@ -50,7 +50,26 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {
-    let node = AgentNode::start(config)?;
+    if let Stop::JournalFenced = serve_owner(AgentNode::start(config.clone())?)? {
+        // The old owner and all listeners have been dropped. Re-enter normal
+        // startup once, including durable replay and quorum role installation.
+        // Never retry the request whose outcome is unknown.
+        model::log::warn("gamja-agent", "reopening fenced approval journal", &[]);
+        if let Stop::JournalFenced = serve_owner(AgentNode::start(config)?)? {
+            return Err(model::Error::outcome_unknown(
+                "approval journal fenced after reopen",
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum Stop {
+    Shutdown,
+    JournalFenced,
+}
+
+fn serve_owner(node: AgentNode) -> Result<Stop> {
     let pool_id = node.pool_id_hex();
     let rpc_addr = node.rpc_addr();
     let metrics_addr = node.metrics_addr();
@@ -76,11 +95,16 @@ fn serve_blocking(config: AgentConfig) -> Result<()> {
     };
     let signal_result = runtime.block_on(wait_for_shutdown_signal(&node));
     runtime.shutdown_timeout(Duration::from_secs(5));
-    let shutdown_result = node.shutdown();
-    signal_result.and(shutdown_result)
+    match signal_result {
+        Ok(Stop::JournalFenced) => node.shutdown_for_reopen().map(|()| Stop::JournalFenced),
+        result => {
+            let shutdown = node.shutdown();
+            result.and(shutdown.map(|()| Stop::Shutdown))
+        }
+    }
 }
 
-async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
+async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<Stop> {
     let mut watch = tokio::time::interval(Duration::from_secs(1));
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let shutdown = gateway_kit::wait_shutdown_signal();
@@ -88,8 +112,11 @@ async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
     loop {
         tokio::select! {
             biased;
-            res = &mut shutdown => return res,
+            res = &mut shutdown => return res.map(|()| Stop::Shutdown),
             _ = watch.tick() => {
+                if node.journal_fenced() {
+                    return Ok(Stop::JournalFenced);
+                }
                 if let Some(reason) = node.fatal_error() {
                     return Err(reason);
                 }

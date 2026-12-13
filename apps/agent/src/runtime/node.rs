@@ -414,6 +414,13 @@ impl AgentNode {
             .scrub_once(Some(self.data.slab_plane.fabric.as_ref()))
     }
 
+    pub(crate) fn journal_fenced(&self) -> bool {
+        self.runtime
+            .approval_workers
+            .as_ref()
+            .is_some_and(ApprovalWorkers::journal_fenced)
+    }
+
     pub fn fatal_error(&self) -> Option<Error> {
         if self
             .runtime
@@ -448,10 +455,17 @@ impl AgentNode {
     /// 6. `Owner::drain_arc_for_maintenance`
     /// 7. Stop bootstrap workers and `:9090` metrics server
     pub fn shutdown(mut self) -> Result<()> {
-        self.shutdown_inner()
+        self.shutdown_inner(ApprovalWorkers::shutdown)
     }
 
-    fn shutdown_inner(&mut self) -> Result<()> {
+    pub(crate) fn shutdown_for_reopen(mut self) -> Result<()> {
+        self.shutdown_inner(ApprovalWorkers::stop_and_join)
+    }
+
+    fn shutdown_inner(
+        &mut self,
+        stop_approval: fn(&mut ApprovalWorkers) -> Result<()>,
+    ) -> Result<()> {
         let mut failure = None;
         let deadline = Instant::now() + self.runtime.drain_timeout;
 
@@ -495,7 +509,7 @@ impl AgentNode {
         drop(self.data.catalog.take());
 
         if let Some(mut workers) = self.runtime.approval_workers.take() {
-            capture(&mut failure, workers.shutdown());
+            capture(&mut failure, stop_approval(&mut workers));
         }
         if let Some(repl) = self.data.replication.take() {
             repl.shutdown_coordinator();
@@ -526,7 +540,7 @@ impl Drop for AgentNode {
             || self.runtime.bootstrap.is_some()
             || !self.runtime.workers.is_empty()
         {
-            let _ = self.shutdown_inner();
+            let _ = self.shutdown_inner(ApprovalWorkers::shutdown);
         }
     }
 }

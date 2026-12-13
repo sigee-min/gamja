@@ -166,6 +166,9 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
             ),
             DirectOp::Write {
                 file, offset, buf, ..
+            }
+            | DirectOp::DurableWrite {
+                file, offset, buf, ..
             } => (
                 file.translate_range(*offset, buf.len())?,
                 u32::try_from(buf.len()).map_err(|_| {
@@ -195,6 +198,8 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
             }
             for (idx, op) in ops.iter_mut().enumerate() {
                 let (phys, len) = prepared[idx];
+                let durable =
+                    matches!(op, DirectOp::DurableWrite { .. }) && !super::fast_sync_enabled();
                 let (mut sqe, link) = match op {
                     DirectOp::Read {
                         file, buf, link, ..
@@ -206,8 +211,16 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                     ),
                     DirectOp::Write {
                         file, buf, link, ..
+                    }
+                    | DirectOp::DurableWrite {
+                        file, buf, link, ..
                     } => (
                         opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), len)
+                            .rw_flags(if durable {
+                                rustix::io::ReadWriteFlags::DSYNC.bits() as i32
+                            } else {
+                                0
+                            })
                             .offset(phys)
                             .build(),
                         *link,
