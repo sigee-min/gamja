@@ -564,32 +564,82 @@ fn refresh_reconciles_delete_and_apply_resolves_only_the_live_secret() {
     let warm = ControllerHooks::new_with_loopback(true).unwrap();
     let id = "fig";
     let url = "https://example.org/events";
-    let mut signed = registration(id, url);
-    if let ControllerCommand::UpsertHook { hook, .. } = &mut signed {
-        hook.secret = Some(contracts::SecretString::new("synthetic-test-1234"));
-    }
+    let with_secret = |value: &str| {
+        let mut cmd = registration(id, url);
+        let ControllerCommand::UpsertHook { hook, .. } = &mut cmd else {
+            unreachable!()
+        };
+        hook.secret = Some(contracts::SecretString::new(value));
+        cmd
+    };
+    let apply_batch = |commands| {
+        let cmd = ControllerCommand::Batch { commands };
+        let batch = store.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
+        let results = store.apply_committed_up_to(batch.last_order()).unwrap();
+        let ApplyOutcome::Batch(items) = results.into_iter().next().unwrap().1 else {
+            panic!("expected batch")
+        };
+        items
+    };
+    let original = "synthetic-test-1234";
+    let signed = with_secret(original);
     commit_store_cmd(&store, &signed);
     warm.sync_from_store(&store).unwrap();
-    assert!(warm.engine.get_hook(id).unwrap().secret_masked.is_some());
-
-    // Prepare the patch while the signed registration still exists. The
-    // delete takes effect before the second copy of that patch is applied.
+    let preview = warm.engine.get_hook(id).unwrap().secret_masked.unwrap();
+    let masked = with_secret(&preview);
+    let redacted = with_secret(contracts::REDACTED);
+    // Even a persisted placeholder must fail before the engine can sign.
+    for cmd in [&masked, &redacted] {
+        let ControllerCommand::UpsertHook { hook, .. } = cmd else {
+            unreachable!()
+        };
+        assert!(warm.engine.install_snapshot([(hook.as_ref(), 1)]).is_err());
+    }
     let patch = registration(id, url);
+    let edits = apply_batch(vec![patch.clone(), redacted.clone(), masked.clone()]);
+    for edit in edits {
+        let ApplyOutcome::HookUpserted { config, .. } = edit else {
+            panic!("expected preserved signing key")
+        };
+        assert_eq!(config.secret_masked.as_deref(), Some(preview.as_str()));
+    }
+    // A literal preview would have the same masked response as the real key.
+    let assert_key = |value: &str| {
+        assert_eq!(
+            store.hook_registrations().1[0].hook.secret,
+            Some(contracts::SecretString::new(value))
+        );
+    };
+    assert_key(original);
+
+    let rotated = "rotated-test-5678";
+    let rotation = apply_batch(vec![with_secret(rotated), masked.clone(), redacted.clone()]);
+    assert!(matches!(
+        rotation.as_slice(),
+        [
+            ApplyOutcome::HookUpserted { .. },
+            ApplyOutcome::Rejected { .. },
+            ApplyOutcome::HookUpserted { .. },
+        ]
+    ));
+    assert_key(rotated);
+
     let delete = ControllerCommand::DeleteHook {
         hook_id: id.into(),
         audit: audit(id),
     };
-    let cmd = ControllerCommand::Batch {
-        commands: vec![patch.clone(), delete.clone(), patch],
-    };
-    let batch = store.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
-    let results = store.apply_committed_up_to(batch.last_order()).unwrap();
-    let ApplyOutcome::Batch(items) = &results[0].1 else {
-        panic!("expected batch")
-    };
+    let items = apply_batch(vec![
+        delete.clone(),
+        redacted,
+        with_secret("****5678"),
+        masked,
+        patch,
+    ]);
     let [
-        ApplyOutcome::HookUpserted { config: edit, .. },
         ApplyOutcome::Ok { .. },
+        ApplyOutcome::Rejected { .. },
+        ApplyOutcome::Rejected { .. },
+        ApplyOutcome::Rejected { .. },
         ApplyOutcome::HookUpserted {
             config: created, ..
         },
@@ -597,8 +647,8 @@ fn refresh_reconciles_delete_and_apply_resolves_only_the_live_secret() {
     else {
         panic!("unexpected hook outcomes")
     };
-    assert_eq!(edit.secret_masked.as_deref(), Some("****1234"));
     assert!(created.secret_masked.is_none());
+    assert!(store.hook_registrations().1[0].hook.secret.is_none());
     warm.sync_from_store(&store).unwrap();
     let cold = ControllerHooks::new_with_loopback(true).unwrap();
     cold.sync_from_store(&store).unwrap();

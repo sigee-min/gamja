@@ -51,6 +51,22 @@ pub struct HookEngine {
 /// Canonical alias for [`HookEngine`].
 pub type HookDispatcher = HookEngine;
 
+/// A resolved signing key must never be a redaction or a public preview.
+/// Every nonempty preview is unchanged by masking it again.
+pub fn validate_resolved_secret(req: &HookUpsertRequest) -> Result<()> {
+    if let Some(secret) = &req.secret {
+        let raw = secret.expose_secret();
+        if raw == contracts::REDACTED
+            || (!raw.is_empty() && contracts::events::mask_secret(raw) == raw)
+        {
+            return Err(HookError::InvalidArgument(
+                "unresolved hook secret placeholder".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl HookEngine {
     pub fn new(config: HookDispatcherConfig) -> Result<Self> {
         let resolver = Arc::new(SsrfSafeResolver::new(config.allow_loopback));
@@ -103,6 +119,7 @@ impl HookEngine {
     fn registration(&self, req: &HookUpsertRequest, incarnation: u64) -> Result<RegisteredHook> {
         req.validate_with_loopback(self.config.allow_loopback)
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        validate_resolved_secret(req)?;
         Ok(RegisteredHook {
             incarnation,
             config: req.to_masked_config(),
