@@ -83,7 +83,7 @@ pub(in crate::approval) fn decide_batch(
         let allowed = if mutation.len() == GUARDED_BYTES {
             is_allowed_tkv1_kv_key
         } else {
-            acquisition::projection_key
+            super::approved_key
         };
         let Edits { guards, ops, .. } = decode_edits(decoder, 0, allowed)?;
         let applied = if mutation.len() == GUARDED_BYTES {

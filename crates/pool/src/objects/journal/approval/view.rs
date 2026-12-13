@@ -73,6 +73,15 @@ impl View {
     ) -> Result<()> {
         self.slots.check_payload(&payload)?;
         let (_, description) = describe(&self.store, &payload, record, &decision)?;
+        if self
+            .store
+            .get(&metadata::MetadataStore::retired_key(
+                description.object.dataset_id,
+            ))?
+            .is_some()
+        {
+            return Ok(());
+        }
         let row = Arc::new(Installed {
             incarnation: payload.incarnation(),
             sequence: record.sequence(),
@@ -87,6 +96,10 @@ impl View {
 
     pub fn retire(&self, checkpoint: &Checkpoint) -> Result<()> {
         self.slots.retire(checkpoint)
+    }
+
+    pub(crate) fn has_pending_dataset(&self, dataset: DatasetId) -> Result<bool> {
+        self.slots.any(|row| row.object.dataset_id == dataset)
     }
 
     pub fn has_pending_key(&self, dataset: DatasetId, key: &str) -> Result<bool> {
@@ -158,6 +171,12 @@ impl View {
         let mut seen = BTreeSet::new();
         for (_, row) in candidates {
             let dataset = row.object.dataset_id;
+            if snapshot
+                .get(&metadata::MetadataStore::retired_key(dataset))?
+                .is_some()
+            {
+                continue;
+            }
             seen.insert(dataset);
             let base_size =
                 match pool
@@ -233,6 +252,12 @@ impl View {
                     .cloned())
             },
         )?;
+        if snapshot
+            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .is_some()
+        {
+            return Err(Error::NotFound);
+        }
         let selected = self.filter_pending(&snapshot, selected)?;
         Ok((snapshot, selected))
     }
@@ -325,6 +350,12 @@ impl View {
                     .cloned())
             },
         )?;
+        if snapshot
+            .get(&metadata::MetadataStore::retired_key(object.dataset_id))?
+            .is_some()
+        {
+            return Err(Error::NotFound);
+        }
         let selected = self.filter_pending(&snapshot, selected)?;
         if let Some(row) = selected {
             return read_installed(&pool.blob, &row, offset..end, output);
@@ -375,6 +406,15 @@ impl View {
                 Ok((candidates, Some(memory)))
             },
         )?;
+        if snapshot
+            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .is_some()
+        {
+            return Ok(ObjectPage {
+                objects: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let cow_page = pool
             .metadata
             .list_objects_at(&snapshot, dataset, prefix, after, limit)?;

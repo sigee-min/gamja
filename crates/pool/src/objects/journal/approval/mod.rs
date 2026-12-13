@@ -48,6 +48,9 @@ impl Request {
         metadata: Vec<u8>,
     ) -> Result<Self> {
         validate_key(&key)?;
+        if pool.metadata.is_retired(dataset)? {
+            return Err(Error::DatasetRetiring);
+        }
         validate_meta(&metadata)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
@@ -276,7 +279,7 @@ fn checkpoint_cost(
 }
 
 pub fn checkpoint<'store>(
-    tx: Transaction<'store>,
+    mut tx: Transaction<'store>,
     pool: &Pool,
     payload: Payload<'_>,
     record: &Record,
@@ -288,6 +291,9 @@ pub fn checkpoint<'store>(
         ));
     }
     let (_, description) = describe(&pool.store, &payload, record, &decision)?;
+    if crate::approval::dataset::drop_retired(&mut tx, description.object.dataset_id)? {
+        return Ok((tx, true));
+    }
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(Error::corruption("S3 approval has no Blob receipt"));
     };

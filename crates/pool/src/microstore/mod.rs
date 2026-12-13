@@ -11,6 +11,7 @@ mod health;
 mod provision;
 mod quorum_sync;
 mod routing;
+pub(crate) use routing::read_persisted_shard_id;
 #[cfg(test)]
 mod routing_tests;
 mod shard;

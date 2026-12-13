@@ -221,12 +221,7 @@ impl Runtime {
                     .merges
                     .project(payload, record, Decision::decode(record)?)
             }
-            PreparedContext::TableKv(ctx) => ctx.project(
-                &pool.store,
-                payload,
-                record,
-                pool.blob.fabric().map(std::sync::Arc::as_ref),
-            ),
+            PreparedContext::TableKv(ctx) => ctx.project(&pool.store, payload, record, Some(pool)),
         }
     }
 
@@ -251,13 +246,7 @@ impl Runtime {
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {
-            shared.project_with_router(
-                &self.bound.pool.store,
-                payload,
-                record,
-                decision,
-                router.as_ref(),
-            )
+            shared.project_with_router(&self.bound.pool, payload, record, decision, router.as_ref())
         };
         if shard_id > 0 && !dedicated_shard_quorum {
             let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;

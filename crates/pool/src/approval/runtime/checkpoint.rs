@@ -133,6 +133,31 @@ impl Runtime {
         std::mem::take(&mut *wake)
     }
 
+    /// Run after fencing dataset writers and again on promotion. Only the normal
+    /// checkpoint may retire approval slots. A false result keeps the catalog
+    /// phase unchanged until a later bounded step can prove the dataset idle.
+    pub fn checkpoint_for_retirement(&self, dataset: model::DatasetId) -> Result<bool> {
+        self.require_writable()?;
+        let shared = &self.bound.shared;
+        let pending = || -> Result<bool> {
+            Ok(shared.objects.has_pending_dataset(dataset)?
+                || shared.files.has_pending_dataset(dataset)?
+                || shared.merges.has_pending_dataset(dataset)?)
+        };
+        if pending()? {
+            match self.checkpoint(self.checkpoint_batch_limit()) {
+                Err(error) if ApprovalJournal::is_checkpoint_contention(&error) => {
+                    return Ok(false);
+                }
+                result => {
+                    result?;
+                }
+            }
+        }
+        self.require_writable()?;
+        Ok(!pending()?)
+    }
+
     /// Retry-safe checkpoint settle for COW barriers running under live traffic.
     pub fn settle_pending(&self, has_pending: impl FnMut() -> Result<bool>) -> Result<()> {
         self.settle_pending_inner(has_pending, None)

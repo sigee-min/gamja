@@ -122,15 +122,16 @@ impl MetadataStore {
         &self,
         dataset: DatasetId,
     ) -> Result<(kv::WriteTransaction<'_>, bool)> {
-        if has_branch_history_demand_snapshot(&self.database.raw_store().snapshot()?)? {
-            return Ok((self.database.begin_native_write()?, true));
+        if !has_branch_history_demand_snapshot(&self.database.raw_store().snapshot()?)? {
+            let tx = self.database.begin_write_for(dataset.0)?;
+            if !tx.with_raw_kv(has_branch_history_demand_raw)? {
+                Self::check_active(&tx, dataset)?;
+                return Ok((tx, false));
+            }
         }
-        let tx = self.database.begin_write_for(dataset.0)?;
-        if tx.with_raw_kv(has_branch_history_demand_raw)? {
-            drop(tx);
-            return Ok((self.database.begin_native_write()?, true));
-        }
-        Ok((tx, false))
+        let tx = self.database.begin_native_write()?;
+        Self::check_active(&tx, dataset)?;
+        Ok((tx, true))
     }
 
     /// Stage COW pre-images for one or more object mutations inside the active write transaction.

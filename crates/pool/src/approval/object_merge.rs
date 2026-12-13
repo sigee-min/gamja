@@ -223,6 +223,20 @@ impl View {
             slots: SlotWindow::new(pool.store.clone(), "object merge")?,
         })
     }
+    pub(super) fn has_pending_dataset(&self, dataset: model::DatasetId) -> Result<bool> {
+        self.slots.read_slots(
+            || false,
+            |slots| {
+                for row in slots.iter().flatten() {
+                    if target(&row.progress)?.0 == dataset {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+    }
+
     pub(super) fn retire(&self, cut: &Checkpoint) -> Result<()> {
         self.slots.retire(cut)
     }
@@ -258,34 +272,41 @@ impl View {
             .ok_or_else(|| Error::corruption("short merge entry"))?;
         let progress = decode_merge_progress(cursor)?;
         let (dataset, key) = target(&progress)?;
-        let put = match decode_branch_entry(entry)? {
-            BranchObjectEntry::Deleted if body.is_empty() => None,
-            BranchObjectEntry::LiveReceipt {
-                mut receipt,
-                application_metadata,
-                ..
-            } => {
-                let encoded = self.blob.encode_small(dataset, body)?;
-                if receipt.dataset_id != dataset
-                    || encoded.logical_bytes() != receipt.logical_bytes
-                    || encoded.content_hash() != receipt.content_hash
-                {
-                    return Err(Error::corruption("approved merge receipt mismatch"));
-                }
-                let operation = OperationId(payload.operation_id_for(&decision, 0));
-                receipt.operation_id = operation;
-                let object = ObjectInfo::from_blob(
-                    CommittedObject {
-                        dataset_id: dataset,
-                        key: key.to_owned(),
-                        generation,
-                        receipt,
-                    },
+        let put = if store
+            .get(&metadata::MetadataStore::retired_key(dataset))?
+            .is_some()
+        {
+            None
+        } else {
+            match decode_branch_entry(entry)? {
+                BranchObjectEntry::Deleted if body.is_empty() => None,
+                BranchObjectEntry::LiveReceipt {
+                    mut receipt,
                     application_metadata,
-                )?;
-                Some((object, encoded, operation))
+                    ..
+                } => {
+                    let encoded = self.blob.encode_small(dataset, body)?;
+                    if receipt.dataset_id != dataset
+                        || encoded.logical_bytes() != receipt.logical_bytes
+                        || encoded.content_hash() != receipt.content_hash
+                    {
+                        return Err(Error::corruption("approved merge receipt mismatch"));
+                    }
+                    let operation = OperationId(payload.operation_id_for(&decision, 0));
+                    receipt.operation_id = operation;
+                    let object = ObjectInfo::from_blob(
+                        CommittedObject {
+                            dataset_id: dataset,
+                            key: key.to_owned(),
+                            generation,
+                            receipt,
+                        },
+                        application_metadata,
+                    )?;
+                    Some((object, encoded, operation))
+                }
+                _ => return Err(Error::corruption("merge delete carried data")),
             }
-            _ => return Err(Error::corruption("merge delete carried data")),
         };
         drop(bytes);
         memory.resize(cursor_len * 2 + entry_len + 1024)?;
@@ -329,6 +350,9 @@ impl View {
             .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
         let progress = &row.progress;
         let (dataset, key) = target(progress)?;
+        if super::dataset::drop_retired(&mut tx, dataset)? {
+            return Ok((tx, true));
+        }
         let merge_key = keys::branch_merge_key(&progress.merge_id)?;
         let current = decode_merge_progress(
             &tx.get(&merge_key)?
