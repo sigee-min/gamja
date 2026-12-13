@@ -70,6 +70,8 @@ pub(crate) struct Upload {
     pub phase: String,
     pub expires: u64,
     pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     pub cleanup: u32,
     #[serde(default)]
     pub sha256_state: Option<Sha256Checkpoint>,
@@ -179,8 +181,10 @@ mod finish;
 mod preflight;
 mod start;
 pub(crate) use append::append;
+#[cfg(test)]
+pub(crate) use append::append_inline;
+use cleanup::cleanup_parts;
 pub(crate) use cleanup::{cancel, cleanup, cleanup_intent};
-use cleanup::{cleanup_parts, terminal};
 pub(crate) use finish::finish;
 pub(crate) use preflight::{validate_append, validate_start};
 pub(crate) use start::{create, get};

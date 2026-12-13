@@ -194,6 +194,11 @@ impl ObjectService for SharedObjects {
     }
 
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
+        // Native metadata clones bypass the approval journal. Never advertise
+        // a local-only reference as a durable copy on replicated owners.
+        if self.runtime.quorum().is_some() || self.runtime.is_follower() {
+            return None;
+        }
         Some(self)
     }
 

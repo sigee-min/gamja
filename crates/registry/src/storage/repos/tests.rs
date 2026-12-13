@@ -29,7 +29,7 @@ fn put(state: &State, item: Item) {
         .unwrap();
 }
 
-fn legacy(state: &State, name: &str) -> Item {
+pub(crate) fn legacy(state: &State, name: &str) -> Item {
     let raw = serde_json::to_vec(
         &serde_json::json!({"name":name,"created_at_secs":42,"image_tag_mutability":"IMMUTABLE"}),
     )

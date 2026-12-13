@@ -367,21 +367,20 @@ pub(crate) fn batch_check_layer_availability(
             });
             continue;
         }
-        let key = wire::blob_key(&req.repository_name, &digest);
-        match state.objects.head_object(state.config.dataset, &key) {
+        match storage::blobs::resolve(state, &req.repository_name, &digest) {
             Ok(object) => layers.push(Layer {
                 layer_digest: digest,
                 layer_availability: "AVAILABLE".to_owned(),
                 layer_size: Some(object.size),
                 media_type: None,
             }),
-            Err(model::Error::NotFound) => layers.push(Layer {
+            Err(e) if e.status == 404 => layers.push(Layer {
                 layer_digest: digest,
                 layer_availability: "UNAVAILABLE".to_owned(),
                 layer_size: None,
                 media_type: None,
             }),
-            Err(err) => return Err(wire::Error::from(err).into()),
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(BatchCheckLayerAvailabilityResp { layers, failures })

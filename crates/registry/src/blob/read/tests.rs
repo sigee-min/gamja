@@ -32,7 +32,7 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
     let objs = p.tenant_protocol_objects("owned-reads").unwrap();
     let ds = model::DatasetId(7);
     let body = vec![9u8; 8192];
-    let digest = format!("sha256:{}", "0".repeat(64));
+    let digest = wire::sha(&body);
     let key = wire::blob_key("repo", &digest);
     objs.put_object(
         ds,
@@ -79,6 +79,7 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
     drop(second);
     assert_eq!(store.activity().read_views, 0);
 
+    crate::storage::repos::tests::legacy(&gw.state, "repo");
     let mut hdrs = http::HeaderMap::new();
     hdrs.insert("range", http::HeaderValue::from_static("bytes=9000-"));
     assert!(
@@ -92,6 +93,10 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
         (0, 1)
     );
 
+    let key = crate::storage::blobs::resolve(&gw.state, "repo", &digest)
+        .unwrap()
+        .object
+        .key;
     let opened = gw
         .open_object(key)
         .await

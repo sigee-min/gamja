@@ -5,10 +5,27 @@ use hyper::body::Frame;
 use tokio::sync::OwnedSemaphorePermit;
 pub(crate) struct OpenedRead {
     pub(crate) read: ReadReply,
+    pub(super) total: u64,
     permit: OwnedSemaphorePermit,
 }
 impl Gateway {
     pub(crate) async fn open_object(&self, key: String) -> Result<OpenedRead> {
+        self.open_selected(move |state| {
+            Ok(contracts::shard::read(
+                &state.objects,
+                ReadRequest {
+                    dataset: state.config.dataset,
+                    key: &key,
+                    expected_version: None,
+                },
+            )?)
+        })
+        .await
+    }
+    pub(super) async fn open_selected(
+        &self,
+        open: impl FnOnce(&crate::server::State) -> Result<ReadReply> + Send + 'static,
+    ) -> Result<OpenedRead> {
         if self.state.is_closed() {
             return Err(Error::busy());
         }
@@ -24,15 +41,12 @@ impl Gateway {
         }
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            let read = contracts::shard::read(
-                &state.objects,
-                ReadRequest {
-                    dataset: state.config.dataset,
-                    key: &key,
-                    expected_version: None,
-                },
-            )?;
-            Ok(OpenedRead { read, permit })
+            let read = open(&state)?;
+            Ok(OpenedRead {
+                total: read.object.size,
+                read,
+                permit,
+            })
         })
         .await
         .map_err(|_| Error::new(500, "UNKNOWN", "registry read open failed"))?
@@ -44,8 +58,8 @@ impl Gateway {
         digest: String,
         range: Option<(u64, u64)>,
     ) -> Result<Reply> {
-        let (offset, length) = range.unwrap_or((0, opened.read.object.size));
-        let mut reply = response_headers(opened.read.object.size, &media, &digest, range);
+        let (offset, length) = range.unwrap_or((0, opened.total));
+        let mut reply = response_headers(opened.total, &media, &digest, range);
         if length == 0 {
             return Ok(reply);
         }
@@ -58,7 +72,7 @@ impl Gateway {
             length,
             self.state.config.memory_reserve.as_ref(),
         )?;
-        let OpenedRead { read, permit } = opened;
+        let OpenedRead { read, permit, .. } = opened;
         let producer = writer.hold_until_last_frame(Box::new(permit))?;
         tokio::task::spawn_blocking(move || {
             let _producer = producer;

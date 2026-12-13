@@ -66,6 +66,7 @@ pub(super) fn finish_delete(
     } else {
         restore_if_occupied(state, &mut record, rev)?;
     }
+    crate::storage::blobs::retire_repo(state, &record, rev)?;
     remove_marker(state, record, rev)
 }
 
@@ -174,10 +175,12 @@ pub(crate) fn recover_deletes(state: &State, limit: usize) -> Result<()> {
         let Ok(Some((record, rev))) = lifecycle::current(state, &item) else {
             continue;
         };
-        if matches!(
-            record.delete_operation,
-            Some(DeleteOperation::IfEmpty { .. } | DeleteOperation::Force { .. })
-        ) && let Some(_guard) = state.try_lock_repository(&record.name)
+        if !record.migrating_blobs
+            && matches!(
+                record.delete_operation,
+                Some(DeleteOperation::IfEmpty { .. } | DeleteOperation::Force { .. })
+            )
+            && let Some(_guard) = state.try_lock_repository(&record.name)
         {
             // Failed writes leave the exact fence for the next pass.
             let _ = finish_delete(state, record, rev);

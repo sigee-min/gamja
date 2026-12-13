@@ -48,7 +48,7 @@ pub(crate) fn append(
     }
 }
 
-fn append_inline(
+pub(crate) fn append_inline(
     state: &Arc<State>,
     id: &str,
     value: Upload,

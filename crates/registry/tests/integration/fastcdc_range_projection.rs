@@ -74,11 +74,15 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
 
     let chunk_handles = |repo: &str, d: &str| -> Vec<u64> {
         let key = format!(
-            "r/{}/blobs/{}",
+            "private/blobs/{}/{}/",
             model::hex::encode(repo.as_bytes()),
             d.strip_prefix("sha256:").unwrap()
         );
-        let obj = objs_for_inspect.head_object(DATASET, &key).unwrap();
+        let mut page = objs_for_inspect
+            .list_objects(DATASET, &key, None, 2)
+            .unwrap();
+        assert_eq!(page.objects.len(), 1);
+        let obj = page.objects.pop().unwrap();
         let model::ObjectReference::Blob(rcpt) = obj.reference else {
             panic!("expected blob-backed OCI object");
         };

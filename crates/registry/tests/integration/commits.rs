@@ -250,11 +250,13 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     assert_eq!(ctl(&fclient).1, 0);
     let fobj = p.tenant_protocol_objects("fault-blobs").unwrap();
     let fk = format!(
-        "r/{}/blobs/{}",
+        "private/blobs/{}/{}/",
         model::hex::encode(b"faults"),
         &digest(&fault_body)[7..]
     );
-    let obj = fobj.head_object(DATASET, &fk).unwrap();
+    let mut page = fobj.list_objects(DATASET, &fk, None, 2).unwrap();
+    assert_eq!(page.objects.len(), 1);
+    let obj = page.objects.pop().unwrap();
     let mut got = Vec::new();
     fobj.get_range(&obj, 0, obj.size, &mut got).unwrap();
     assert_eq!(got, fault_body);

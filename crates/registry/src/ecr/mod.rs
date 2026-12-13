@@ -1,6 +1,6 @@
 //! AWS ECR JSON 1.1 protocol adapter backed directly by `crates/registry` storage.
 pub mod errors;
-mod ops;
+pub(crate) mod ops;
 pub mod types;
 
 pub use crate::storage::{ImageTagMutability, RepoRecord};

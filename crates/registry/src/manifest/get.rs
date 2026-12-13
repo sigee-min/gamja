@@ -117,8 +117,9 @@ mod tests {
     async fn blob_head_reply_preserves_range_headers_without_streaming() {
         let (gateway, objects, allow_stream) = head_reply_fixture();
         let dataset = gateway.state.config.dataset;
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let empty_digest = format!("sha256:{}", "b".repeat(64));
+        crate::storage::repos::tests::legacy(&gateway.state, "repo");
+        let digest = wire::sha(b"abcdefg");
+        let empty_digest = wire::sha(b"");
         objects
             .put_bytes(dataset, &wire::blob_key("repo", &digest), b"abcdefg")
             .unwrap();

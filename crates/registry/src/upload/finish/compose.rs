@@ -26,19 +26,11 @@ impl Write for Verify {
 pub(super) fn try_compose(
     state: &State,
     value: &Upload,
-    repo: &str,
+    rev: model::ChunkId,
     digest: &str,
-) -> Result<Option<model::ObjectInfo>> {
-    let capability = state.objects.cloning().ok_or_else(Error::busy)?;
+) -> Result<Option<(storage::blobs::Stage, model::ObjectInfo)>> {
     if value.parts <= 1 {
         return Ok(None);
-    }
-    if value.bytes > capability.max_bytes() {
-        return Err(Error::new(
-            413,
-            "SIZE_INVALID",
-            "upload exceeds cloning limit",
-        ));
     }
 
     let mut sources = Vec::with_capacity(value.parts as usize);
@@ -100,12 +92,7 @@ pub(super) fn try_compose(
         }
     }
 
-    let object = capability.compose_objects(
-        capability.domain_id(),
-        &sources,
-        &wire::blob_key(repo, digest),
-        ObjectCondition::Any,
-        digest.as_bytes(),
-    )?;
-    Ok(Some(object))
+    let stage = storage::blobs::begin(state, value, rev, digest)?;
+    let object = stage.materialize(state, &sources)?;
+    Ok(Some((stage, object)))
 }

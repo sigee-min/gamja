@@ -34,7 +34,7 @@ fn split_kind_key(key: &str) -> (&str, &str) {
     key.split_once('/').unwrap_or((key, ""))
 }
 
-fn upload_key(key: &str) -> TableKey {
+pub(super) fn upload_key(key: &str) -> TableKey {
     let (kind, item) = split_kind_key(key);
     TableKey {
         pk: KeyScalar::String(kind.to_owned()),
@@ -45,7 +45,7 @@ fn upload_key(key: &str) -> TableKey {
 // Only the registry expiry queue can retire these records. Independent
 // table TTL eviction would lose the evidence needed to recover private
 // objects and release their reservations after an interrupted write.
-fn upload_item(key: &str, bytes: &[u8]) -> Result<Item> {
+pub(super) fn upload_item(key: &str, bytes: &[u8]) -> Result<Item> {
     if key.len() + bytes.len() > MAX_UPLOAD_ROW_BYTES {
         return Err(Error::new(
             413,
@@ -66,7 +66,7 @@ fn upload_item(key: &str, bytes: &[u8]) -> Result<Item> {
     ]))
 }
 
-fn absent_cond() -> ConditionExpr {
+pub(super) fn absent_cond() -> ConditionExpr {
     ConditionExpr {
         expression: "attribute_not_exists(record_kind)".to_owned(),
         expr_attr_names: BTreeMap::new(),
@@ -78,7 +78,14 @@ pub(crate) fn load_upload_kv<T: DeserializeOwned>(
     state: &State,
     key: &str,
 ) -> Result<Option<(T, ChunkId)>> {
-    let tid = state.tables.uploads().map_err(map_table_err)?;
+    load_row(&state.tables, key)
+}
+
+pub(super) fn load_row<T: DeserializeOwned>(
+    tables: &super::RegistryTables,
+    key: &str,
+) -> Result<Option<(T, ChunkId)>> {
+    let tid = tables.uploads().map_err(map_table_err)?;
     let req = GetItemReq {
         table_id: tid,
         key: upload_key(key),
@@ -86,7 +93,7 @@ pub(crate) fn load_upload_kv<T: DeserializeOwned>(
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
     };
-    let resp = super::retry_table_contention(|| state.tables.client.tables().get_item(&req))
+    let resp = super::retry_table_contention(|| tables.client.tables().get_item(&req))
         .map_err(map_table_err)?;
     resp.item.as_ref().map(extract_val::<T>).transpose()
 }
@@ -327,6 +334,16 @@ pub(crate) fn terminal_upload_tx(
     old_rev: ChunkId,
     value: &Upload,
 ) -> Result<()> {
+    decide_upload(state, upload_k, old_rev, value, Vec::new())
+}
+
+pub(super) fn decide_upload(
+    state: &State,
+    upload_k: &str,
+    old_rev: ChunkId,
+    value: &Upload,
+    mut extra: Vec<TransactWriteAction>,
+) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(value)?;
     let mut actions = vec![
@@ -351,6 +368,7 @@ pub(crate) fn terminal_upload_tx(
             condition: None,
         });
     }
+    actions.append(&mut extra);
     transact_with_upload_slot_dec(&state.tables, uploads_id, actions).map_err(map_table_err)
 }
 
@@ -441,6 +459,7 @@ pub(crate) enum CleanupQueue {
     Intent,
     Gc,
     Expiry,
+    Blob,
 }
 
 /// A deleted boundary is still a valid lower bound. Advance before processing
@@ -457,6 +476,7 @@ pub(crate) fn cleanup_page(
         CleanupQueue::Intent => "intent",
         CleanupQueue::Gc => "gc",
         CleanupQueue::Expiry => "expiry",
+        CleanupQueue::Blob => "blob-gc",
     };
     let cursor = &state.tables.upload_after[queue as usize];
     let after = cursor.lock().clone();
