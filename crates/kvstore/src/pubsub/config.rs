@@ -32,7 +32,10 @@ pub const MAX_SUBSCRIPTIONS_PER_CONN: usize = 1_024;
 pub const MAX_CHANNEL_BYTES: usize = 512;
 
 /// Default broker-wide cap on outstanding (queued or executing) blocking poll queries.
-pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 16;
+/// Baselines and steady polls share agent RPC workers with AUTH and PUBLISH.
+/// At three per broker, two busy pods leave two of eight workers for foreground
+/// requests. This is a per-pod bound, not a cluster-wide reservation.
+pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 3;
 
 /// Default bound on how long a `(P)SUBSCRIBE` waits for its stripes' baseline scans.
 pub const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
