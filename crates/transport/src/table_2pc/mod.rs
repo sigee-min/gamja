@@ -2,7 +2,7 @@
 //!
 //! Shared across `apps/gw-table`, `transport::PooledTableClient`, and `apps/agent`'s
 //! `MicroStoreTableRouter`. Uses:
-//! - Single-participant atomic fast path (`TablePort::transact_write` with durable `tx_token/`).
+//! - Atomic fast path for untokenized single-participant requests.
 //! - Durable reservation, terminal decision and per-action acknowledgments.
 //! - Bounded `model::exec::global_fanout_pool()` parallel Phase-1 prepare, parallel abort,
 //!   and bounded-retry parallel Phase-2 commit.
@@ -19,9 +19,9 @@ use contracts::table::{
     TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp, hash_transact_write_req,
     is_partition_moved_error,
 };
-use model::{Error, Result, time::now_ms};
+use model::{Error, Result};
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 /// Resolved participant routing metadata for one item in a `TransactWriteReq`.
 pub struct ResolvedTxAction {
@@ -30,7 +30,7 @@ pub struct ResolvedTxAction {
     pub table_id: TableId,
     pub partition_id: PartitionId,
     /// Logical atomic-participant group key (e.g. `(table_id, partition_id)` for remote
-    /// partitions or `(shard_id, 0)` for co-located `MicroStoreShard`s). When all actions
+    /// partitions or `(shard_id, 0)` for co-located `MicroStoreShard`s). When all untokenized actions
     /// share one `participant_key`, the coordinator executes one atomic `transact_write`.
     pub participant_key: (u64, u64),
     pub port: Arc<dyn TablePort>,
@@ -182,13 +182,15 @@ impl Table2pcCoordinator {
         let req_digest = hash_transact_write_req(req)
             .map_err(|e| Tx2pcError::Validation(format!("invalid transaction payload: {e}")))?;
 
-        match Self::execute_once(resolver, req, req_digest) {
+        // Even a request without a client token has one identity across refreshes.
+        let mut attempt = phases::Attempt::initial(base_tx_for_request(req)?);
+        match Self::execute_once(resolver, req, &mut attempt, req_digest) {
             Ok(resp) => Ok(resp),
             Err(Tx2pcError::PartitionMoved(tables)) => {
                 for tid in tables {
                     resolver.refresh_directory(tid);
                 }
-                Self::execute_once(resolver, req, req_digest)
+                Self::execute_once(resolver, req, &mut attempt, req_digest)
             }
             Err(err) => Err(err),
         }
@@ -197,6 +199,7 @@ impl Table2pcCoordinator {
     fn execute_once(
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
+        attempt: &mut phases::Attempt,
         req_digest: [u8; 32],
     ) -> std::result::Result<TransactWriteResp, Tx2pcError> {
         let resolved = resolver.resolve_actions(req)?;
@@ -206,10 +209,14 @@ impl Table2pcCoordinator {
             ));
         }
 
-        let unique_participants: BTreeSet<(u64, u64)> =
-            resolved.iter().map(|r| r.participant_key).collect();
-
-        if unique_participants.len() == 1 {
+        // A split can change a tokenized request from local to distributed or back.
+        // Both routes must reserve the same row before any participant can write.
+        if req.client_request_token.is_none()
+            && attempt.is_initial()
+            && resolved
+                .iter()
+                .all(|r| r.participant_key == resolved[0].participant_key)
+        {
             let first = &resolved[0];
             return match first.port.transact_write(req) {
                 Ok(resp) => Ok(resp),
@@ -220,21 +227,13 @@ impl Table2pcCoordinator {
             };
         }
 
-        let base_tx = base_tx_for_request(req, req_digest)?;
-        phases::coordinate(resolver, base_tx, req_digest, req, &resolved)?;
-
-        Ok(TransactWriteResp {
-            committed_at_ms: now_ms(),
-        })
+        phases::coordinate(resolver, attempt, req_digest, req, &resolved)
     }
 }
 
-pub fn base_tx_for_request(
-    req: &TransactWriteReq,
-    req_digest: [u8; 32],
-) -> std::result::Result<TransactId, Tx2pcError> {
+pub fn base_tx_for_request(req: &TransactWriteReq) -> std::result::Result<TransactId, Tx2pcError> {
     match req.client_request_token.as_deref() {
-        Some(token) => Ok(TransactId::from_token_and_digest(token, req_digest)),
+        Some(token) => Ok(TransactId::from_client_token(token)),
         None => TransactId::random().map_err(Tx2pcError::Request),
     }
 }

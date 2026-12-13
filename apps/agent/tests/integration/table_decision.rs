@@ -121,10 +121,7 @@ fn pooled_write(a: &AgentNode, b: &AgentNode, tables: [TableId; 2], term: u64) -
     let mut req = increments([tables[1], tables[0]], "pooled");
     req.client_request_token = Some("pooled-replay".into());
     client.transact_write(&req)?;
-    let id = DecisionId::table(TransactId::from_token_and_digest(
-        "pooled-replay",
-        hash_transact_write_req(&req)?,
-    ));
+    let id = DecisionId::table(TransactId::from_client_token("pooled-replay"));
     let saved = record(client.decision(&DecisionRequest::Lookup(id))?);
     assert!(saved.settled());
     assert_eq!(saved.reservation.groups, vec![gid(A), gid(B)]);
@@ -179,7 +176,7 @@ fn interrupt(
 ) -> Result<Reservation> {
     let req = increments(tables, label);
     let digest = hash_transact_write_req(&req)?;
-    let id = DecisionId::table(TransactId::from_token_and_digest(label, digest));
+    let id = DecisionId::table(TransactId::from_client_token(label));
     let participants = tables
         .into_iter()
         .enumerate()

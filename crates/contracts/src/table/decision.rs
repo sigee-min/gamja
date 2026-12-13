@@ -183,12 +183,13 @@ impl DecisionRecord {
         self.decision == Some(Outcome::Commit) && self.settled() && now_ms >= self.deadline_ms
     }
 
+    /// Only a settled commit past its replay deadline releases the digest binding.
     pub fn can_advance(&self, next: &Reservation, now_ms: u64) -> bool {
         self.reservation.id == next.id
-            && self.reservation.digest == next.digest
             && self.reservation.attempt.checked_add(1) == Some(next.attempt)
             && self.settled()
-            && (self.decision == Some(Outcome::Abort) || self.commit_expired(now_ms))
+            && ((self.decision == Some(Outcome::Abort) && self.reservation.digest == next.digest)
+                || self.commit_expired(now_ms))
             && next.participants.iter().all(|p| {
                 self.reservation
                     .participants

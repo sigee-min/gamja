@@ -68,10 +68,7 @@ fn replay_window_and_action_generations_survive_restart() -> Result<()> {
         tables.decision_clock = clock.clone();
         let req = counters(&tables, Some("daily"))?;
         tables.transact_write(&req)?;
-        let id = DecisionId::table(TransactId::from_token_and_digest(
-            "daily",
-            hash_transact_write_req(&req)?,
-        ));
+        let id = DecisionId::table(TransactId::from_client_token("daily"));
         let first =
             record(MicroStoreTx2pcResolver(&tables).decision(&DecisionRequest::Lookup(id))?);
         assert!(first.settled());
@@ -149,8 +146,7 @@ fn restart_before_first_prepare_expires_or_loses_to_live_commit() -> Result<()> 
             tables.decision_clock = Arc::new(Clock::default());
             let req = counters(&tables, None)?;
             let digest = hash_transact_write_req(&req)?;
-            let id =
-                DecisionId::table(transport::table_2pc::base_tx_for_request(&req, digest).unwrap());
+            let id = DecisionId::table(transport::table_2pc::base_tx_for_request(&req).unwrap());
             let mut participants: Vec<_> = req
                 .items
                 .iter()
