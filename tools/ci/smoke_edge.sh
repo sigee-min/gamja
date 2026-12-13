@@ -22,6 +22,8 @@
 #      and served by edge-control (its request counter rises, deny counter flat);
 #      the edge-data mTLS upstream metric is > 0; direct plaintext from inside the Compose network
 #      to every Edge-fronted listener is rejected.
+#   4. Exercise the website guides with real sessions, Shield readback, signed S3,
+#      DynamoDB and vector requests, User Portal projections and an OCI range read.
 #
 # Env: GAMJA_SMOKE_TARGET_DIR (cargo target dir for the containerized `ci-smoke` build),
 #      GAMJA_SMOKE_CARGO_HOME (isolated CARGO_HOME for the container; must not point inside
@@ -45,6 +47,7 @@ COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-co
   console-user:gamja-console:gamja-console-user:gamja-console-user:local
   console-admin:gamja-console:gamja-console-admin:gamja-console-admin:local
   gw-s3:gamja-gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:gamja-edge:local
+  gw-nfs:gamja-gw-nfs:gamja-gw-nfs:local
   gw-registry:gamja-gw-registry:gamja-gw-registry:gamja-gw-registry:local
   gw-webdav:gamja-gw-webdav:gamja-gw-webdav:gamja-gw-webdav:local
   gw-table:gamja-gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
@@ -59,7 +62,7 @@ fail() { log "FAIL: $*"; exit 1; }
 compose() {
   [[ -f "${WORK}/.env" ]] || fail "internal: ${WORK}/.env missing; write_env must run before compose"
   docker compose -p "${PROJECT}" --env-file "${WORK}/.env" -f "${DOCKER_DIR}/compose.yaml" \
-    --profile registry --profile webdav --profile table --profile sqs --profile function --profile rdb \
+    --profile nfs --profile registry --profile webdav --profile table --profile sqs --profile function --profile rdb \
     --profile kvstore --profile id-vault "$@"
 }
 
@@ -173,6 +176,7 @@ write_env() {
   set_env GAMJA_HTTPS_PORT "${HTTPS_PORT}"
   set_env GAMJA_EDGE_PGWIRE_PORT "${PGWIRE_PORT}"
   set_env GAMJA_EDGE_KVSTORE_TCP_PORT "${KVSTORE_PORT}"
+  set_env GAMJA_PUBLIC_ORIGIN "${DATA_ORIGIN}"
   set_env GAMJA_PUBLIC_HOST "${PUBLIC_HOST}"
   set_env GAMJA_EDGE_CONTROL_HTTPS_PORT "${ADMIN_HTTPS_PORT}"
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
@@ -233,6 +237,7 @@ start_stack() (
   done < <(grep '^enroll ' "${snippet}")
 
   # Extra profiles enabled only by this smoke suite use the same token extraction.
+  enroll GAMJA_GW_NFS_JOIN_TOKEN gateway-nfs gamja-gw-nfs-1
   enroll GAMJA_GW_REGISTRY_JOIN_TOKEN gateway-registry gamja-gw-registry-1
   enroll GAMJA_GW_WEBDAV_JOIN_TOKEN gateway-webdav gamja-gw-webdav-1
   enroll GAMJA_GW_TABLE_JOIN_TOKEN gateway-table gamja-gw-table-1
@@ -258,6 +263,7 @@ internal_http_get() {
 }
 
 PUBLIC_HOST="data.smoke.example.invalid"
+DATA_ORIGIN="https://localhost$([[ "${HTTPS_PORT}" == 443 ]] || echo ":${HTTPS_PORT}")"
 ADMIN_HOST="admin.localhost"
 ADMIN_ORIGIN="https://${ADMIN_HOST}$([[ "${ADMIN_HTTPS_PORT}" == 443 ]] || echo ":${ADMIN_HTTPS_PORT}")"
 RESOLVE=(--resolve "localhost:${HTTPS_PORT}:127.0.0.1"
@@ -332,7 +338,7 @@ PYTHON
 route() {
   local name="$1" code_re="$2" body_re="$3"; shift 3
   local code bundle="${WORK}/data-ca.crt"
-  if [[ "${!#}" == "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/"* ]]; then
+  if [[ "${!#}" == "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/"* || "${!#}" == "${ADMIN_ORIGIN}/"* ]]; then
     bundle="${WORK}/control-ca.crt"
   fi
   code="$(curl -sS --noproxy '*' --cacert "${bundle}" "${RESOLVE[@]}" -D "${WORK}/${name}.headers" -o "${WORK}/${name}.body" -w '%{http_code}' --max-time 20 "$@")" || code=000
@@ -464,6 +470,175 @@ assert_plaintext_rejected() {
   done
 }
 
+# Both clean fixtures have one local bootstrap account. Establish distinct cookie
+# sessions, then issue a scoped User Portal key for all signed traffic. Callers
+# scope the jars, CSRF tokens and signing credentials to their fixture.
+provision_portals() {
+  local admin_origin="$1" s3_endpoint="$2" pw="$3" actions="$4"
+  # Admin Console (edge-control) owns `/auth/v1/authz/*` (namespaces, policies, roles).
+  local login
+  login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
+  route up-admin-login 200 'csrf_token' -c "${admin_jar}" -H "Origin: ${admin_origin}" \
+    -H 'Content-Type: application/json' --data "${login}" "${admin_origin}/auth/local/login"
+  admin_csrf="$(jq -r '.csrf_token' "${WORK}/up-admin-login.body")"
+  [[ -n "${admin_csrf}" && "${admin_csrf}" != null ]] || fail "gamja up admin login returned no csrf_token"
+  route up-authz-namespace 200 '' -b "${admin_jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"display_name":"Up Smoke"}' "${admin_origin}/auth/v1/authz/namespaces/up-smoke"
+  route up-authz-policy 200 '' -b "${admin_jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data "$(jq -cn --argjson actions "${actions}" '{policy_json:{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:$actions,Resource:"*"}]}}')" \
+    "${admin_origin}/auth/v1/authz/policies/up-smoke/s3-rw"
+  route up-authz-role 200 '' -b "${admin_jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"*"},"Action":"sts:AssumeRoleWithWebIdentity"}]},"attached_policies":["s3-rw"],"max_session_secs":3600}' \
+    "${admin_origin}/auth/v1/authz/roles/up-smoke/s3-user"
+
+  # User Portal / data plane (edge-data) owns `/auth/v1/static-keys`; edge-control denies data
+  # paths with 404. Log in on the data origin and mint the static key there.
+  route up-user-login 200 'csrf_token' -c "${user_jar}" -H "Origin: ${s3_endpoint}" \
+    -H 'Content-Type: application/json' --data "${login}" "${s3_endpoint}/auth/local/login"
+  user_csrf="$(jq -r '.csrf_token' "${WORK}/up-user-login.body")"
+  [[ -n "${user_csrf}" && "${user_csrf}" != null ]] || fail "gamja up user login returned no csrf_token"
+  route up-create-static-key 201 'secret_access_key' -b "${user_jar}" -X POST \
+    -H "Origin: ${s3_endpoint}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json' \
+    --data '{"name":"up-smoke-key","namespace":"up-smoke","role_arn":"arn:gamja:iam::up-smoke:role/s3-user"}' \
+    "${s3_endpoint}/auth/v1/static-keys"
+  ak="$(jq -r '.access_key' "${WORK}/up-create-static-key.body")"
+  sk="$(jq -r '.secret_access_key' "${WORK}/up-create-static-key.body")"
+  [[ -n "${ak}" && "${ak}" != null && -n "${sk}" && "${sk}" != null ]] || fail "failed to create S3 static key"
+
+  [[ "${admin_csrf}" != "${user_csrf}" ]] || fail "portals shared a session"
+}
+
+# Wait for the new role and key to propagate using the first signed request.
+create_smoke_bucket() {
+  local s3_endpoint="$1" bucket="$2"
+  local attempt ok=0 last_code=000
+  for attempt in 1 2 3 4 5 6; do
+    last_code="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+      -o "${WORK}/up-s3-create-bucket.body" -w '%{http_code}' --max-time 20 \
+      --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+      -X PUT "${s3_endpoint}/${bucket}")" || last_code=000
+    if [[ "${last_code}" =~ ^20[04]$ ]]; then
+      log "up-s3-create-bucket: HTTP ${last_code} (attempt ${attempt})"
+      ok=1
+      break
+    fi
+    sleep 2
+  done
+  [[ ${ok} -eq 1 ]] || fail "up-s3-create-bucket returned ${last_code} against ${s3_endpoint}: $(head -c 300 "${WORK}/up-s3-create-bucket.body" 2>/dev/null)"
+}
+
+assert_guide_shield() {
+  local shield="${ADMIN_ORIGIN}/console/api/admin/shield" update
+  route shield-before 200 'policy_revision' -b "${admin_jar}" "${shield}/status"
+  update="$(jq -ce '{expected_policy_revision: .policy_revision, policy: (.policy + {enabled:true})}' \
+    "${WORK}/shield-before.body")"
+  route shield-update 200 '' -b "${admin_jar}" -H "Origin: ${ADMIN_ORIGIN}" \
+    -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' --data-binary "${update}" "${shield}/policy"
+  route shield-after 200 'policy_revision' -b "${admin_jar}" "${shield}/status"
+  jq -e --argjson update "${update}" \
+    '.policy == $update.policy and .policy_revision > $update.expected_policy_revision' \
+    "${WORK}/shield-after.body" >/dev/null || fail "Shield did not persist the guide policy"
+}
+
+# Extract only the JSON literals. Never evaluate shell commands from the MDX.
+guide_payloads() {
+  sed -n "/^  -d '{\$/,/^  }'\$/ { s/^  -d '//; s/'\$//; p; }" \
+    "${ROOT}/apps/website/content/docs/$1.mdx" | jq -ces .
+}
+
+assert_guide_tables() {
+  local tables branches body
+  tables="$(guide_payloads tables-vector-rag)"
+  branches="$(guide_payloads branching-time-travel)"
+  local ddb=(--user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:dynamodb -H 'Content-Type: application/json')
+  route guide-create-table 200 'TableDescription' "${ddb[@]}" -H 'X-Amz-Target: DynamoDB_20120810.CreateTable' \
+    -d "$(jq -ce '.[0]' <<<"${tables}")" "${DATA_ORIGIN}/"
+  jq -e '.TableDescription.TableName == "docs_index"' "${WORK}/guide-create-table.body" >/dev/null
+
+  # Seed the indexed record directly so the smoke needs no external embedding provider.
+  route guide-put-item 200 '' "${ddb[@]}" -H 'X-Amz-Target: DynamoDB_20120810.PutItem' \
+    -d '{"TableName":"docs_index","Item":{"pk":{"S":"runbook"},"sk":{"S":"1"},"bucket":{"S":"docs"},
+      "body":{"S":"disaster recovery failover runbook"},"emb":{"V":[0.9,0.1,0.0,0.0]}}}' "${DATA_ORIGIN}/"
+  local name
+  for name in tables branching; do
+    if [[ "${name}" == tables ]]; then
+      body="$(jq -ce '.[1]' <<<"${tables}")"
+    else
+      body="$(jq -ce '.[0]' <<<"${branches}")"
+    fi
+    route "${name}-hybrid" 200 'Items' --user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:gamjavector \
+      -H 'X-Amz-Target: GamjaVector_20260101.HybridSearch' -H 'Content-Type: application/json' \
+      -d "${body}" "${DATA_ORIGIN}/"
+    jq -e '.Items[0].Key.pk.S == "runbook"' "${WORK}/${name}-hybrid.body" >/dev/null \
+      || fail "${name} HybridSearch missed the indexed item"
+  done
+}
+
+assert_guide_projection() {
+  local name="$1" source="$2" export_path="$3" body
+  body="$(jq -cn --arg id "${name}" --arg path "${export_path}" --argjson source "${source}" \
+    '{projection_id:$id,export_path:$path,source:$source,mode:{kind:"read_only"}}')"
+  route "${name}" 200 'projection_id' -b "${user_jar}" -H "Origin: ${DATA_ORIGIN}" \
+    -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json' --data "${body}" \
+    "${DATA_ORIGIN}/console/api/user/projections/create"
+  jq -e --arg path "${export_path}" '.export_path == $path and .copied_bytes == 0' \
+    "${WORK}/${name}.body" >/dev/null || fail "unexpected projection for ${name}"
+}
+
+assert_guide_registry() {
+  local repo="${DATA_ORIGIN}/v2/models/llama" media=application/vnd.oci.image.manifest.v1+json
+  local token part digest manifest
+  route guide-ecr-token 200 'authorizationToken' --user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:ecr \
+    -H 'Content-Type: application/x-amz-json-1.1' -H 'X-Amz-Target: AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken' \
+    -d '{}' "${DATA_ORIGIN}/"
+  token="$(jq -er '.authorizationData[0].authorizationToken' "${WORK}/guide-ecr-token.body")"
+  local basic=(-H "Authorization: Basic ${token}")
+  printf '%s' '{"architecture":"amd64","os":"linux"}' >"${WORK}/config"
+  openssl rand 65536 >"${WORK}/prefix"
+  tar -cf "${WORK}/layer" -C "${WORK}" prefix
+  for part in config layer; do
+    digest="sha256:$(sha256sum "${WORK}/${part}" | cut -d' ' -f1)"
+    route "guide-${part}" 201 '' "${basic[@]}" -H 'Content-Type: application/octet-stream' \
+      --data-binary "@${WORK}/${part}" "${repo}/blobs/uploads/?digest=${digest}"
+    jq -cn --arg digest "${digest}" --argjson size "$(wc -c <"${WORK}/${part}")" \
+      '{digest:$digest,size:$size}' >"${WORK}/${part}.json"
+  done
+  manifest="$(jq -cn --arg media "${media}" --slurpfile config "${WORK}/config.json" --slurpfile layer "${WORK}/layer.json" \
+    '{schemaVersion:2,mediaType:$media,config:($config[0]+{mediaType:"application/vnd.oci.image.config.v1+json"}),
+      layers:[($layer[0]+{mediaType:"application/vnd.oci.image.layer.v1.tar"})]}')"
+  route guide-manifest-put 201 '' "${basic[@]}" -X PUT -H "Content-Type: ${media}" -d "${manifest}" "${repo}/manifests/v1"
+  route guide-manifest 200 'layers' "${basic[@]}" -H "Accept: ${media}" "${repo}/manifests/v1"
+  digest="$(jq -er 'first(.layers[] | select(.size >= 65536) | .digest)' "${WORK}/guide-manifest.body")"
+  route guide-range 206 '' "${basic[@]}" -H 'Range: bytes=0-65535' "${repo}/blobs/${digest}"
+  head -c 65536 "${WORK}/layer" | cmp - "${WORK}/guide-range.body" || fail "wrong layer prefix"
+  assert_guide_projection llama-weights '{"kind":"oci_repository_tag","repository":"models/llama","reference":"v1"}' /proj/llama
+}
+
+assert_website_guides() {
+  local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
+  local admin_csrf user_csrf ak sk as_of
+  provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
+    '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'
+  assert_guide_shield
+  create_smoke_bucket "${DATA_ORIGIN}" datasets
+  local s3=(--user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:s3)
+  route guide-upload 200 '' "${s3[@]}" -X PUT --data-binary training "${DATA_ORIGIN}/datasets/train/sample"
+  assert_guide_projection train-s3 '{"kind":"s3_bucket","bucket":"datasets","prefix":"train/"}' /proj/train-s3
+  assert_guide_registry
+  assert_guide_tables
+
+  route guide-docs '200|204' '' "${s3[@]}" -X PUT "${DATA_ORIGIN}/docs"
+  local object="${DATA_ORIGIN}/docs/dr-runbook.pdf"
+  route guide-runbook 200 '' "${s3[@]}" -X PUT --data-binary runbook "${object}"
+  as_of="$(python3 -c 'import time; print(time.time_ns() // 1000000)')"
+  route guide-main 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' "${object}"
+  route guide-history 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' -H "x-gamja-as-of: ${as_of}" "${object}"
+  grep -Eiq "^x-gamja-as-of: ${as_of}[[:space:]]*$" "${WORK}/guide-history.headers" || fail "missing as-of selector"
+}
+
 assert_gamja_up_lifecycle() {
   local gamja_bin="${GAMJA_UP_BIN:-}"
   if [[ -z "${gamja_bin}" && -x "${TARGET_DIR}/ci-smoke/gamja" && "$(uname -s)" == Linux ]]; then
@@ -521,54 +696,10 @@ assert_gamja_up_lifecycle() {
   route up-user-console-shell 200 '<html' "${s3_endpoint}/console/user/"
   route up-admin-console-shell 200 '<html' "${admin_console_url}"
 
-  # Admin Console (edge-control) owns `/auth/v1/authz/*` (namespaces, policies, roles).
-  local admin_jar="${WORK}/up-admin.cookies" user_jar="${WORK}/up-user.cookies" login admin_csrf user_csrf ak sk
-  login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
-  route up-admin-login 200 'csrf_token' -c "${admin_jar}" -H "Origin: ${admin_origin}" \
-    -H 'Content-Type: application/json' --data "${login}" "${admin_origin}/auth/local/login"
-  admin_csrf="$(jq -r '.csrf_token' "${WORK}/up-admin-login.body")"
-  [[ -n "${admin_csrf}" && "${admin_csrf}" != null ]] || fail "gamja up admin login returned no csrf_token"
-  route up-authz-namespace 200 '' -b "${admin_jar}" -X PUT \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
-    --data '{"display_name":"Up Smoke"}' "${admin_origin}/auth/v1/authz/namespaces/up-smoke"
-  route up-authz-policy 200 '' -b "${admin_jar}" -X PUT \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
-    --data '{"policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}}' \
-    "${admin_origin}/auth/v1/authz/policies/up-smoke/s3-rw"
-  route up-authz-role 200 '' -b "${admin_jar}" -X PUT \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
-    --data '{"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"*"},"Action":"sts:AssumeRoleWithWebIdentity"}]},"attached_policies":["s3-rw"],"max_session_secs":3600}' \
-    "${admin_origin}/auth/v1/authz/roles/up-smoke/s3-user"
-
-  # User Portal / data plane (edge-data) owns `/auth/v1/static-keys`; edge-control denies data
-  # paths with 404. Log in on the data origin and mint the static key there.
-  route up-user-login 200 'csrf_token' -c "${user_jar}" -H "Origin: ${s3_endpoint}" \
-    -H 'Content-Type: application/json' --data "${login}" "${s3_endpoint}/auth/local/login"
-  user_csrf="$(jq -r '.csrf_token' "${WORK}/up-user-login.body")"
-  [[ -n "${user_csrf}" && "${user_csrf}" != null ]] || fail "gamja up user login returned no csrf_token"
-  route up-create-static-key 201 'secret_access_key' -b "${user_jar}" -X POST \
-    -H "Origin: ${s3_endpoint}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json' \
-    --data '{"name":"up-smoke-key","namespace":"up-smoke","role_arn":"arn:gamja:iam::up-smoke:role/s3-user"}' \
-    "${s3_endpoint}/auth/v1/static-keys"
-  ak="$(jq -r '.access_key' "${WORK}/up-create-static-key.body")"
-  sk="$(jq -r '.secret_access_key' "${WORK}/up-create-static-key.body")"
-  [[ -n "${ak}" && "${ak}" != null && -n "${sk}" && "${sk}" != null ]] || fail "failed to create S3 static key"
-
-  # Authenticated S3 CreateBucket + PutObject + GetObject round trip via the printed endpoint.
-  local attempt ok=0 last_code=000
-  for attempt in 1 2 3 4 5 6; do
-    last_code="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
-      -o "${WORK}/up-s3-create-bucket.body" -w '%{http_code}' --max-time 20 \
-      --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
-      -X PUT "${s3_endpoint}/up-smoke-bkt")" || last_code=000
-    if [[ "${last_code}" =~ ^20[04]$ ]]; then
-      log "up-s3-create-bucket: HTTP ${last_code} (attempt ${attempt})"
-      ok=1
-      break
-    fi
-    sleep 2
-  done
-  [[ ${ok} -eq 1 ]] || fail "up-s3-create-bucket returned ${last_code} against ${s3_endpoint}: $(head -c 300 "${WORK}/up-s3-create-bucket.body" 2>/dev/null)"
+  local admin_jar="${WORK}/up-admin.cookies" user_jar="${WORK}/up-user.cookies"
+  local admin_csrf user_csrf ak sk
+  provision_portals "${admin_origin}" "${s3_endpoint}" "${pw}" '["s3:*"]'
+  create_smoke_bucket "${s3_endpoint}" up-smoke-bkt
   route up-s3-put-object 200 '' --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
     -X PUT --data-binary 'gamja-up-e2e-ok' "${s3_endpoint}/up-smoke-bkt/hello.txt"
   route up-s3-get-object 200 '' --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
@@ -644,6 +775,7 @@ main() {
   assert_kvstore_tls_route
   assert_routes
   assert_admin_login_and_mutation
+  assert_website_guides
   assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected

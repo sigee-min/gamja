@@ -39,7 +39,7 @@ docker compose --env-file .env --profile registry up -d --wait gamja-gw-registry
 Trust `./local-data-ca.crt` in your browser and sign in separately to the User Portal at `https://localhost/console/` with `storage:ProjectionManage` and source access. Choose **Mount as NFS / Unified View** on the bucket or repository. The portal submits `/console/api/user/projections/create` with your user session and CSRF token.
 
 - For training data, select bucket `datasets`, prefix `train/`, ID `train-s3`, export path `/proj/train-s3` and read-only mode.
-- For a pushed OCI image, select repository `models/llama`, tag `v1`, ID `llama-weights`, export path `/proj/llama` and copy-on-write mode with branch `exp-finetune`.
+- For a pushed OCI image, select repository `models/llama`, tag `v1`, ID `llama-weights`, export path `/proj/llama` and read-only mode. Copy-on-write mode requires an existing writable branch.
 
 Choose **Mount**. On the Linux Compose host, mount the training export over the loopback NFS listener. NFS uses AUTH_SYS independently of the portal session.
 

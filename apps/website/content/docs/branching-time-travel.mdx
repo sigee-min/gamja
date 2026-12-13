@@ -27,6 +27,8 @@ Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_K
 
 ### 1. Fork, diff, and merge via `gamja branch`
 
+These operator commands require a cluster with branch creation enabled. A fresh enrolled Compose agent starts with branch creation gated. The HTTPS examples below use the built-in `main` branch and work independently of these commands.
+
 ```sh
 # 1. Fork a 10 TB production bucket in < 1 ms (0 bytes copied)
 gamja branch create exp-rag --scope bucket:docs --parent main --json
@@ -44,26 +46,27 @@ gamja branch delete exp-rag --json
 
 ### 2. Target branches and timestamps over S3 headers
 
-Pass `x-gamja-branch` and optional `x-gamja-as-of` (`<unix-ms>` or `latest`) on standard S3 HTTP requests through the default data Edge before deleting the branch:
+Upload `dr-runbook.pdf` to the `docs` bucket first. Supply a Unix millisecond timestamp from after the upload for the second read. To read a fork instead, replace `main` with an existing bucket branch such as `exp-rag` before deleting it.
 
 ```sh
+AS_OF_MS=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
 curl -fsS --cacert ./local-data-ca.crt \
   --aws-sigv4 aws:amz:us-east-1:s3 \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
-  -H "x-gamja-branch: exp-rag" \
+  -H "x-gamja-branch: main" \
   https://localhost/docs/dr-runbook.pdf
 
 curl -fsS --cacert ./local-data-ca.crt \
   --aws-sigv4 aws:amz:us-east-1:s3 \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
   -H "x-gamja-branch: main" \
-  -H "x-gamja-as-of: 1764300000000" \
+  -H "x-gamja-as-of: $AS_OF_MS" \
   https://localhost/docs/dr-runbook.pdf
 ```
 
 ### 3. Target branches and timestamps in Table & Vector APIs
 
-Include `"BranchName"` and optional `"AsOfMs"` in DynamoDB JSON (`PutItem`, `GetItem`, `Query`, `Scan`) or Hybrid Vector search requests through the data Edge. This query assumes an existing `exp-rag` branch of `rag_docs` with both indexes:
+Include `"BranchName"` and optional `"AsOfMs"` in DynamoDB JSON (`PutItem`, `GetItem`, `Query`, `Scan`) or Hybrid Vector search requests through the data Edge. Use the [hybrid table](/docs/tables-vector-rag/) from the Tables guide. To query a fork, substitute an existing table branch ID distinct from the bucket branch ID.
 
 ```sh
 curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
@@ -72,12 +75,12 @@ curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
   -H 'X-Amz-Target: GamjaVector_20260101.HybridSearch' \
   -H 'Content-Type: application/json' \
   -d '{
-    "TableName": "rag_docs",
-    "BranchName": "exp-rag",
+    "TableName": "docs_index",
+    "BranchName": "main",
     "AsOfMs": "latest",
-    "DenseIndex": "dense_idx",
+    "DenseIndex": "rag_dense_idx",
     "DenseVector": [0.9, 0.1, 0.0, 0.0],
-    "SparseIndex": "bm25_idx",
+    "SparseIndex": "rag_bm25_idx",
     "TextQuery": "failover runbook",
     "TopK": 5
   }'
