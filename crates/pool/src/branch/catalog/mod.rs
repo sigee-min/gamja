@@ -5,14 +5,16 @@ mod anchor;
 mod history_index;
 mod history_pins;
 pub(super) use history_pins::matching_history_pin_keys;
+mod main_history;
 mod merge;
 mod mutate;
 mod pin_cache;
 mod query;
 
 pub use anchor::{AnchorPhase, ShardSnapshotAnchor, StackCutSample};
-pub(crate) use mutate::record_main_preimage_ops;
-pub(crate) use mutate::{allocate_main_generation, record_main_preimage};
+pub(crate) use main_history::{
+    allocate_main_generation, record_main_preimage, record_main_preimage_ops,
+};
 pub(crate) use pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
