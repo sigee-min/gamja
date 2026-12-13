@@ -127,6 +127,7 @@ fn sparse_seal_conflicts_preserve_postings_and_release_staging() -> Result<()> {
 fn chunk_boundaries_repeated_pins_and_partial_failure() -> Result<()> {
     use crate::engine::codec::read_slab_sequence;
     let cluster = K4TableCluster::new("chunk-edges")?;
+    let engine = &cluster.primary_engines[0];
     let slab = cluster.slab.as_ref();
     let cap = MAX_CHUNK_BYTES as usize;
     for len in [cap - 1, cap, cap + 1, cap * 2] {
@@ -135,7 +136,7 @@ fn chunk_boundaries_repeated_pins_and_partial_failure() -> Result<()> {
             bytes[cap] = 93;
         }
         {
-            let mut guard = ScopedSlabWrite::new(slab);
+            let mut guard = engine.slab_staging();
             let (chunks, _) = stage_bucket(slab, &bytes, |part| guard.put(part))?;
             assert_eq!(chunks.len(), len.div_ceil(cap));
             if len == cap * 2 {
@@ -152,15 +153,17 @@ fn chunk_boundaries_repeated_pins_and_partial_failure() -> Result<()> {
         assert_eq!(slab_live_extent_count(slab), 0);
     }
     {
-        let mut guard = ScopedSlabWrite::new(slab);
+        let mut guard = engine.slab_staging();
+        let mut first_chunk = true;
         let result = stage_bucket(slab, &vec![27; cap + 1], |part| {
-            if !guard.is_empty() {
+            if !first_chunk {
                 return Err(Error::Conflict("second put failed".into()));
             }
+            first_chunk = false;
             guard.put(part)
         });
         assert!(matches!(result, Err(Error::Conflict(_))));
-        assert_eq!(guard.len(), 1);
+        assert_eq!(slab_live_extent_count(slab), 1);
     }
     assert_eq!(slab_live_extent_count(slab), 0);
     assert_eq!(slab.cas_index().live_bytes(), 0);
