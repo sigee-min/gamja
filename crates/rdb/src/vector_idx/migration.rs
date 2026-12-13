@@ -4,7 +4,7 @@ use super::{
     VectorIndexKey, VectorIndexRegistry,
     persist::{
         commit_owned_ops, directory_format_key, encode_manifest, index_prefix, manifest_key,
-        read_manifest_at,
+        posting_key, raw_key, read_manifest_at,
     },
 };
 use contracts::{
@@ -20,8 +20,11 @@ use contracts::{
 };
 use model::Error;
 use vector::spfresh::{
-    NlistTarget,
-    codec::{DIRECTORY_FORMAT_STAMP, migration::upgrade_directory},
+    CentroidDirectory, NlistTarget,
+    codec::{
+        DIRECTORY_FORMAT_STAMP, DIRECTORY_ONLY_STAMP,
+        migration::{upgrade_contiguous_posting, upgrade_directory},
+    },
 };
 use volume::{KvOp, Store};
 
@@ -33,17 +36,13 @@ pub(super) fn activate_directory(
 ) -> RdbResult<()> {
     let stamp_key = directory_format_key(key);
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-    if let Some(valid) = snap
-        .get_with(&stamp_key, |raw| Ok(raw == DIRECTORY_FORMAT_STAMP))
-        .map_err(RdbError::from_model_error)?
-    {
-        return if valid {
-            Ok(())
-        } else {
-            Err(RdbError::from_model_error(Error::corruption(
-                "unsupported RDB vector directory format stamp",
-            )))
-        };
+    if let Some(stamp) = snap.get(&stamp_key)? {
+        if stamp.as_ref() == DIRECTORY_FORMAT_STAMP {
+            return Ok(());
+        }
+        if stamp.as_ref() != DIRECTORY_ONLY_STAMP {
+            return Err(Error::corruption("unsupported RDB vector directory format stamp").into());
+        }
     }
     let Some(mut manifest) = read_manifest_at(&snap, key)? else {
         return Ok(());
@@ -57,9 +56,9 @@ pub(super) fn activate_directory(
         RdbError::from_model_error(Error::corruption("missing RDB vector directory extent"))
     })?;
     let bytes = slab.get(&old_ptr).map_err(RdbError::from_model_error)?;
-    if let Some(converted) =
-        upgrade_directory(&bytes, NlistTarget::Unconfigured).map_err(RdbError::from_model_error)?
-    {
+    let converted = upgrade_directory(&bytes, NlistTarget::Unconfigured)?;
+    let directory = CentroidDirectory::decode(converted.as_deref().unwrap_or(&bytes))?;
+    if let Some(converted) = converted {
         let (ptr, staged) =
             ScopedSlabWrite::put_staged(slab, &converted).map_err(RdbError::from_model_error)?;
         manifest.dir_extent_ptr = Some(ptr);
@@ -89,6 +88,26 @@ pub(super) fn activate_directory(
         result?;
     }
     drain_directory_release(key, store, durability.as_ref(), slab)?;
+    // Publish each pair atomically. Until all pairs validate, the old stamp
+    // keeps readers fenced and a new owner can resume from any committed pair.
+    let snap = store.snapshot()?;
+    for entry in &directory.entries {
+        let posting = posting_key(key, entry.list_id);
+        let companion = raw_key(key, entry.list_id);
+        let bytes = snap
+            .get(&posting)?
+            .ok_or_else(|| Error::corruption("missing RDB posting"))?;
+        let raw = snap.get(&companion)?;
+        if let Some((codes, vectors)) =
+            upgrade_contiguous_posting(&bytes, entry, &directory.config, raw.as_deref())?
+        {
+            commit_owned_ops(
+                store,
+                durability.as_ref(),
+                &[(posting, Some(codes)), (companion, Some(vectors.to_vec()))],
+            )?;
+        }
+    }
     commit_owned_ops(
         store,
         durability.as_ref(),

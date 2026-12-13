@@ -87,3 +87,35 @@ pub fn upgrade_posting(
     }
     Ok(converted)
 }
+
+/// RDB v1 stored the only copy of the exact vectors at the end of the frame.
+/// A resumed conversion must validate the already published companion instead.
+pub fn upgrade_contiguous_posting<'a>(
+    bytes: &'a [u8],
+    entry: &crate::spfresh::DirEntry,
+    config: &crate::spfresh::SpfreshConfig,
+    companion: Option<&'a [u8]>,
+) -> Result<Option<(Vec<u8>, &'a [u8])>> {
+    let raw = if let Some(raw) = companion {
+        raw
+    } else {
+        let body = verify_blake3_frame(bytes, &crate::spfresh::POSTING_MAGIC, 4)?;
+        if read_u32_le(&body[..4])? != LEGACY_VERSION {
+            return Err(Error::corruption("missing posting companion"));
+        }
+        let offset = (entry.count as usize)
+            .checked_mul(config.raw_encoding.bytes_per_vec(config.dim))
+            .and_then(|len| body.len().checked_sub(len))
+            .ok_or_else(|| Error::corruption("truncated embedded posting"))?;
+        &body[offset..]
+    };
+    let chunks = [raw];
+    let codes = upgrade_posting(
+        bytes,
+        entry,
+        config,
+        entry.count.max(1),
+        &chunks[..usize::from(!raw.is_empty())],
+    )?;
+    Ok(codes.map(|codes| (codes, raw)))
+}
