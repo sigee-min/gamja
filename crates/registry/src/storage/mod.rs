@@ -52,6 +52,7 @@ pub(crate) struct RegistryTables {
     #[cfg(test)]
     pub before_blob_commit: Hook,
     pub client: PlatformTableClient,
+    blob_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     upload_after: std::sync::Arc<[parking_lot::Mutex<Option<String>>; 4]>,
     repo_after: std::sync::Arc<parking_lot::Mutex<Option<contracts::table::TableKey>>>,
     pub gc_after: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -72,6 +73,7 @@ impl RegistryTables {
     pub fn lazy(client: PlatformTableClient) -> Self {
         Self {
             client,
+            blob_after: Default::default(),
             upload_after: Default::default(),
             repo_after: Default::default(),
             gc_after: Default::default(),

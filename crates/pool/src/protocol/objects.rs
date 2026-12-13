@@ -64,6 +64,7 @@ pub struct ScopedObjects {
     inner: Arc<dyn ObjectService>,
     prefix: String,
     tenant: bool,
+    write_policy: fn(&str) -> Result<()>,
 }
 impl ScopedObjects {
     fn publication_request(&self, r: &PublicationRequest) -> Result<PublicationRequest> {
@@ -88,12 +89,21 @@ impl ScopedObjects {
             inner,
             prefix: format!("{scope}/"),
             tenant: false,
+            write_policy: |_| Ok(()),
         })
     }
     pub fn tenant(inner: Arc<dyn ObjectService>, scope: &str) -> Result<Self> {
         let mut value = Self::new(inner, scope)?;
         value.tenant = true;
         Ok(value)
+    }
+    pub(crate) fn with_write_policy(mut self, policy: fn(&str) -> Result<()>) -> Self {
+        self.write_policy = policy;
+        self
+    }
+    fn destination(&self, key: &str) -> Result<String> {
+        (self.write_policy)(key)?;
+        self.key(key)
     }
     fn key(&self, key: &str) -> Result<String> {
         if !is_valid_object_key_len(key.len())
@@ -197,7 +207,7 @@ impl ObjectService for ScopedObjects {
         m: &[u8],
     ) -> Result<model::PutOutcome> {
         self.dataset(d)?;
-        let key = self.key(k)?;
+        let key = self.destination(k)?;
         self.inner
             .put_object(d, &key, r, c, m)?
             .map_info(|info| self.published(d, &key, info))
@@ -209,7 +219,7 @@ impl ObjectService for ScopedObjects {
         bytes: usize,
     ) -> Result<Option<contracts::puts::PutPreparation>> {
         self.dataset(d)?;
-        let scoped_key = self.key(k)?;
+        let scoped_key = self.destination(k)?;
         match Arc::clone(&self.inner).prepare_put(d, &scoped_key, bytes)? {
             Some(contracts::puts::PutPreparation::Buffered(plan)) => {
                 Ok(Some(contracts::puts::PutPreparation::Buffered(
@@ -236,7 +246,7 @@ impl ObjectService for ScopedObjects {
         m: &[u8],
     ) -> Result<model::PutOutcome> {
         self.dataset(d)?;
-        let key = self.key(k)?;
+        let key = self.destination(k)?;
         self.inner
             .put_object_bytes(d, &key, input, c, m)?
             .map_info(|info| self.published(d, &key, info))
@@ -250,7 +260,7 @@ impl ObjectService for ScopedObjects {
         m: &[u8],
     ) -> Result<model::PutOutcome> {
         self.dataset(d)?;
-        let key = self.key(k)?;
+        let key = self.destination(k)?;
         self.inner
             .put_verified_buffered(d, &key, input, c, m)?
             .map_info(|info| self.published(d, &key, info))
@@ -296,7 +306,8 @@ impl ObjectService for ScopedObjects {
     }
     fn rename_object(&self, d: DatasetId, s: &str, t: &str) -> Result<()> {
         self.dataset(d)?;
-        self.inner.rename_object(d, &self.key(s)?, &self.key(t)?)
+        self.inner
+            .rename_object(d, &self.key(s)?, &self.destination(t)?)
     }
 }
 impl ObjectCloning for ScopedObjects {
@@ -316,7 +327,13 @@ impl ObjectCloning for ScopedObjects {
             .inner
             .cloning()
             .ok_or(Error::InvalidArgument("clone receiver unavailable".into()))?
-            .clone_object(domain, &source, &self.key(target)?, condition, metadata)?;
+            .clone_object(
+                domain,
+                &source,
+                &self.destination(target)?,
+                condition,
+                metadata,
+            )?;
         self.descriptor(object)
     }
 
@@ -346,7 +363,7 @@ impl ObjectCloning for ScopedObjects {
             .compose_objects(
                 domain,
                 &scoped_sources,
-                &self.key(target)?,
+                &self.destination(target)?,
                 condition,
                 metadata,
             )?;
@@ -370,6 +387,7 @@ impl ObjectPublication for ScopedObjects {
         r: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<model::PutOutcome> {
+        (self.write_policy)(&r.key)?;
         let request = self.publication_request(r)?;
         self.inner
             .publication()
@@ -385,6 +403,7 @@ impl ObjectPublication for ScopedObjects {
         domain: [u8; 16],
         sources: &[ObjectInfo],
     ) -> Result<ObjectInfo> {
+        (self.write_policy)(&r.key)?;
         let request = self.publication_request(r)?;
         for source in sources {
             if source.dataset_id != r.dataset_id {

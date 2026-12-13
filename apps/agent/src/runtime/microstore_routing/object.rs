@@ -74,7 +74,7 @@ impl MicroStoreObjectRouter {
     pub fn protocol(router: Arc<MicroStoreRouter>, scope: impl Into<String>) -> Result<Self> {
         let scope_name = scope.into();
         if let Some(first) = router.shards().first() {
-            let _ = first.protocol_objects(&scope_name)?;
+            let _ = Self::system_service(first, &scope_name)?;
         }
         let domain_id = router.shards().first().map_or([0; 16], |s| s.store_id());
         Ok(Self {
@@ -92,11 +92,20 @@ impl MicroStoreObjectRouter {
         self.router.pin_dataset_healthy(dataset)
     }
 
+    fn system_service(shard: &MicroStoreShard, scope: &str) -> Result<Arc<dyn ObjectService>> {
+        match scope {
+            "registry" => shard
+                .runtime()
+                .approved_protocol_objects(scope, contracts::registry::check_object_write),
+            _ => shard.protocol_objects(scope),
+        }
+    }
+
     fn resolve_service(&self, shard: &MicroStoreShard) -> Result<Arc<dyn ObjectService>> {
         match &self.scope {
             MicroStoreObjectScope::User => Ok(shard.user_objects()),
             MicroStoreObjectScope::TenantProtocol(scope) => shard.tenant_protocol_objects(scope),
-            MicroStoreObjectScope::Protocol(scope) => shard.protocol_objects(scope),
+            MicroStoreObjectScope::Protocol(scope) => Self::system_service(shard, scope),
         }
     }
 

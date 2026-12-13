@@ -10,6 +10,7 @@ use contracts::table::{KeyCondition, QueryReq, TransactWriteAction as Action};
 use model::{ObjectCondition, ObjectInfo, ObjectVersion};
 use serde::Deserialize;
 mod migration;
+mod producers;
 mod readers;
 mod segments;
 pub(super) use migration::migrate;
@@ -27,7 +28,7 @@ pub(crate) struct Stage {
     expires: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Binding {
     stage: Stage,
     version: [u8; 32],
@@ -187,6 +188,10 @@ pub(crate) struct Resolved {
 pub(crate) fn resolve(state: &State, name: &str, digest: &str) -> Result<Resolved> {
     let (repo, _) = load_repo(state, name)?.ok_or_else(Error::missing_blob)?;
     let (binding, rev) = lookup(state, &repo, digest)?.ok_or_else(Error::missing_blob)?;
+    resolved(state, binding, rev)
+}
+
+fn resolved(state: &State, binding: Binding, rev: ChunkId) -> Result<Resolved> {
     let stage = &binding.stage;
     let object = state
         .objects
@@ -219,17 +224,40 @@ fn publication(
     state: &State,
     binding: &Binding,
     old: Option<(Binding, ChunkId)>,
-) -> Result<Vec<Action>> {
+) -> Result<(String, Vec<Action>)> {
     let s = &binding.stage;
-    let pending = Obligation::Pending(s.clone());
-    let mut actions = vec![
-        remove(state, &s.entry(), ChunkId::from_bytes(&encoded(&pending)?))?,
-        put(state, &s.address(), binding, old.as_ref().map(|o| o.1))?,
-    ];
-    if let Some((previous, _)) = old {
-        actions.push(retirement(state, previous)?);
+    let pending = ChunkId::from_bytes(&encoded(&Obligation::Pending(s.clone()))?);
+    if let Some((previous, rev)) = old {
+        // A duplicate joins the live generation. Pin that decision by revision
+        // and transfer the unused stage directly to the retirement queue.
+        let live = resolved(state, previous, rev)?;
+        if live.size != s.size {
+            return Err(Error::unknown());
+        }
+        return Ok((
+            live.binding.stage.nonce,
+            vec![
+                Action::ConditionCheck {
+                    table_id: state.tables.uploads()?,
+                    key: upload_key(&s.address()),
+                    condition: rev_cond(rev),
+                },
+                put(
+                    state,
+                    &s.entry(),
+                    &Obligation::Retired(binding.clone()),
+                    Some(pending),
+                )?,
+            ],
+        ));
     }
-    Ok(actions)
+    Ok((
+        s.nonce.clone(),
+        vec![
+            remove(state, &s.entry(), pending)?,
+            put(state, &s.address(), binding, None)?,
+        ],
+    ))
 }
 
 pub(crate) fn decision(state: &State, value: Upload, digest: &str) -> Result<Upload> {
@@ -268,13 +296,13 @@ pub(crate) fn publish(
     }
     value.phase = "complete".into();
     value.digest = Some(s.digest.clone());
-    value.generation = Some(s.nonce.clone());
     for _ in 0..8 {
         let (repo, _) = load_repo(state, &s.repo)?.ok_or_else(Error::unknown)?;
         if repo.incarnation != s.incarnation {
             return Err(Error::unknown());
         }
-        let actions = publication(state, &binding, lookup(state, &repo, &s.digest)?)?;
+        let (winner, actions) = publication(state, &binding, lookup(state, &repo, &s.digest)?)?;
+        value.generation = Some(winner);
         #[cfg(test)]
         if let Some(hook) = state.tables.before_blob_commit.lock().take() {
             hook();
@@ -393,10 +421,12 @@ fn reclaim(state: &State, entry: &str) -> Result<()> {
             return reclaim(state, entry);
         }
         Obligation::Abandoned(stage) => {
-            // No object yet can mean a delayed producer. Keep its evidence.
             let object = match state.objects.head_object(state.config.dataset, &key) {
                 Ok(o) => o,
-                Err(model::Error::NotFound) => return segments::retire(state, stage),
+                Err(model::Error::NotFound) => {
+                    segments::retire(state, stage)?;
+                    return uploads::delete_intent(state, entry, rev);
+                }
                 Err(e) => return Err(e.into()),
             };
             let claimed = Obligation::Retired(Binding {
@@ -438,6 +468,10 @@ fn reclaim(state: &State, entry: &str) -> Result<()> {
 pub(crate) fn cleanup(state: &State, limit: usize) -> Result<()> {
     for entry in cleanup_page(state, CleanupQueue::Blob, limit)? {
         let _ = reclaim(state, &entry);
+    }
+    if limit > 0 {
+        // A failed object listing must not starve the other upload queues.
+        let _ = producers::sweep(state, limit);
     }
     Ok(())
 }

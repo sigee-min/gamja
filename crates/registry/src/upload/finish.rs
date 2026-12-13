@@ -45,16 +45,7 @@ pub(crate) fn finish(
             return Err(digest_failure(state, &mut value, rev)?);
         }
         let stage = storage::blobs::begin(state, &value, rev, digest)?;
-        let object = state
-            .objects
-            .put_object_bytes(
-                state.config.dataset,
-                &stage.key(),
-                &[],
-                ObjectCondition::Missing,
-                digest.as_bytes(),
-            )?
-            .into_info();
+        let object = stage.materialize(state, &[])?;
         (stage, object)
     } else if value.parts == 1 {
         let source = match clone::verified_source(state, &value, digest) {

@@ -20,6 +20,7 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
     }
     stage.reserve(state, vec![repos::guard(state, to, &repo.incarnation)?])?;
     let binding = if let Some(cap) = clone {
+        stage.require_pending(state)?;
         let object = cap.clone_object(
             cap.domain_id(),
             &source.object,
@@ -48,7 +49,7 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
         })?;
         stage.bind(&object)?
     };
-    let mut actions = publication(state, &binding, lookup(state, &repo, digest)?)?;
+    let (winner, mut actions) = publication(state, &binding, lookup(state, &repo, digest)?)?;
     let origin = &source.binding.stage;
     actions.extend([
         repos::guard(state, from, &origin.incarnation)?,
@@ -59,10 +60,20 @@ pub(crate) fn mount(state: &State, from: &str, to: &str, digest: &str) -> Result
             condition: rev_cond(source.rev),
         },
     ]);
-    if let Err(err) = state.tables.transact_upload(actions)
-        && resolve(state, to, digest)?.binding.stage.nonce != binding.stage.nonce
-    {
-        return Err(err.into());
+    if let Err(err) = state.tables.transact_upload(actions) {
+        // An existing destination alone cannot prove the source guards
+        // passed. A duplicate also needs proof of the reservation transfer.
+        if winner != binding.stage.nonce {
+            let expected = ChunkId::from_bytes(&encoded(&Obligation::Retired(binding.clone()))?);
+            if !matches!(load_upload_kv::<Obligation>(state, &binding.stage.entry())?,
+                Some((Obligation::Retired(_), rev)) if rev == expected)
+            {
+                return Err(err.into());
+            }
+        }
+        if resolve(state, to, digest)?.binding.stage.nonce != winner {
+            return Err(err.into());
+        }
     }
     Ok(())
 }
@@ -94,7 +105,7 @@ pub(in crate::storage) fn migrate(state: &State, repo: &RepoRecord, marker: Chun
                 stage.reserve(state, vec![repos::marker_check(state, &repo.name, marker)?])?;
                 let root = stage.copy_sources(state, std::slice::from_ref(&object))?;
                 let binding = stage.bind(&root)?;
-                let mut actions = publication(state, &binding, None)?;
+                let (_, mut actions) = publication(state, &binding, None)?;
                 actions.push(repos::marker_check(state, &repo.name, marker)?);
                 state.tables.transact_upload(actions)?;
             }

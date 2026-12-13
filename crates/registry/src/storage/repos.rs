@@ -125,8 +125,22 @@ fn repo_record_item(record: &RepoRecord) -> Result<Item> {
 
 mod lifecycle;
 pub(super) use lifecycle::guard;
+
 use lifecycle::resolve;
 pub(crate) use lifecycle::{active_repo, ensure_repo, indexed_repo, load_repo, repo_exists};
+
+/// Inspect ownership during cleanup without triggering migration or rejecting
+/// a fenced repository that may still have bindings.
+pub(super) fn binding_owner(state: &State, name: &str) -> Result<Option<RepoRecord>> {
+    let Some(item) = lifecycle::read_marker(state, name)? else {
+        return Ok(None);
+    };
+    let (record, _) = lifecycle::current(state, &item)?.ok_or_else(lifecycle::invalid)?;
+    if record.name != name {
+        return Err(lifecycle::invalid());
+    }
+    Ok(Some(record))
+}
 
 pub(crate) fn create_repo(
     state: &State,

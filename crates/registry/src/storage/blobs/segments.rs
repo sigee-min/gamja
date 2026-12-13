@@ -28,12 +28,14 @@ impl Stage {
     }
 
     pub(crate) fn materialize(&self, state: &State, sources: &[ObjectInfo]) -> Result<ObjectInfo> {
-        if !self.segmented()
+        if !sources.is_empty()
+            && !self.segmented()
             && let Some(cap) = state
                 .objects
                 .durable_cloning()
                 .filter(|c| c.max_bytes() >= self.size)
         {
+            self.require_pending(state)?;
             let target = self.key();
             let metadata = self.digest.as_bytes();
             return Ok(if let [one] = sources {
@@ -112,6 +114,7 @@ impl Stage {
                 "private copy size or digest mismatch",
             ));
         }
+        self.require_pending(state)?;
         Ok(state
             .objects
             .put_object_bytes(
@@ -135,6 +138,7 @@ struct Sink<'a> {
 impl Sink<'_> {
     fn segment(&mut self) -> Result<()> {
         let s = self.stage;
+        s.require_pending(self.state)?;
         let k = s.part(self.next);
         let info = self
             .state

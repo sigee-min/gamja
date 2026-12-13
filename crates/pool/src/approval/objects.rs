@@ -16,13 +16,22 @@ use std::{
 };
 
 impl Runtime {
-    pub(super) fn scoped_objects(self: &Arc<Self>, scope: &str) -> Result<Arc<dyn ObjectService>> {
-        Ok(Arc::new(crate::protocol::ScopedObjects::new(
-            Arc::new(SharedObjects {
-                runtime: self.clone(),
-            }),
-            scope,
-        )?))
+    /// System objects on the shared approval journal. The policy sees
+    /// scope-relative destinations before any write or preparation.
+    pub fn approved_protocol_objects(
+        self: &Arc<Self>,
+        scope: &str,
+        policy: fn(&str) -> Result<()>,
+    ) -> Result<Arc<dyn ObjectService>> {
+        Ok(Arc::new(
+            crate::protocol::ScopedObjects::new(
+                Arc::new(SharedObjects {
+                    runtime: self.clone(),
+                }),
+                scope,
+            )?
+            .with_write_policy(policy),
+        ))
     }
 
     /// Ordinary user PUTs up to 1 MiB route through the shared approval journal.
@@ -46,16 +55,6 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<()> {
-        // Old gateways can have passed their catalog check before cutover.
-        // Fence their raw layer PUT at the scoped owner as well.
-        if dataset == DatasetId::SYSTEM
-            && key
-                .strip_prefix("registry/r/")
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(_, suffix)| suffix.starts_with("blobs/"))
-        {
-            return Err(Error::conflict("public registry layer writes are fenced"));
-        }
         contracts::object_meta::validate_application_metadata(metadata)?;
         crate::objects::journal::validate_key(key)?;
         if condition == ObjectCondition::Any {
