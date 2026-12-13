@@ -2007,6 +2007,7 @@ dependencies = [
  "contracts",
  "dashboard",
  "ed25519-dalek",
+ "function",
  "futures-util",
  "gamja-edge",
  "gateway-kit",

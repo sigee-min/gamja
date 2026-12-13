@@ -99,6 +99,21 @@ fn wire_function_target(stored: &str) -> S3Result<String> {
         .map_err(|_| corrupt_stored_destination())
 }
 
+/// Decode a GetBucketNotificationConfiguration response using the same destination
+/// validation and ARN normalization as the S3 write path.
+pub fn decode_function_notifications(
+    xml: &[u8],
+) -> model::Result<Vec<super::FunctionNotificationRule>> {
+    use s3s::xml::{Deserialize, Deserializer};
+    let invalid = || model::Error::InvalidArgument("Invalid S3 notification response".into());
+    let mut reader = Deserializer::new(xml);
+    let cfg = NotificationConfiguration::deserialize(&mut reader).map_err(|_| invalid())?;
+    reader.expect_eof().map_err(|_| invalid())?;
+    Ok(from_s3s_input(&cfg)
+        .map_err(|_| invalid())?
+        .function_configurations)
+}
+
 /// Parse a notification configuration, canonicalizing every destination ARN to `arn:gamja:`.
 pub(super) fn from_s3s_input(
     cfg: &NotificationConfiguration,

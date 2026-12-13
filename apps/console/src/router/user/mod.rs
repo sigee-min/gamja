@@ -4,6 +4,7 @@
 mod catalogs;
 mod events_stream;
 mod exact;
+mod functions;
 mod rdb;
 mod routes;
 mod stack_branches;
@@ -240,6 +241,10 @@ impl UserRouterState {
                     ctx.body_bytes,
                 )
                 .await
+            }
+            UserDomain::Functions => {
+                ctx.reject_unsupported_branch()?;
+                self.dispatch_user_functions(ctx, sub_path).await
             }
             UserDomain::Rdb => {
                 ctx.reject_unsupported_branch()?;

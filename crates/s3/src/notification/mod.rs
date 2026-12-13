@@ -5,8 +5,8 @@ mod wire;
 
 pub(crate) use wire::extract_etag;
 pub use wire::{
-    build_function_s3_event_record_json, build_s3_event_record_json, function_rule_matches,
-    rule_matches,
+    build_function_s3_event_record_json, build_s3_event_record_json, decode_function_notifications,
+    function_rule_matches, rule_matches,
 };
 
 use crate::{Gateway, authentication::authorize};

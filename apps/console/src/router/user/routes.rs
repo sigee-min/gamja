@@ -73,6 +73,7 @@ pub(super) enum UserDomain {
     StackBranches,
     Projections,
     AutoRag,
+    Functions,
     Rdb,
 }
 
@@ -155,6 +156,10 @@ pub(super) fn match_exact_route(method: UserRouteMethod, path: &str) -> Option<U
 }
 
 pub(super) fn match_domain_route(path: &str) -> Option<(UserDomain, Option<&str>)> {
+    // Functions only accepts named operations, with no collection handler.
+    if let Some(operation) = path.strip_prefix("/console/api/user/functions/") {
+        return Some((UserDomain::Functions, Some(operation)));
+    }
     DOMAIN_ROUTES.iter().find_map(|spec| {
         if path == spec.base_path {
             Some((spec.domain, None))

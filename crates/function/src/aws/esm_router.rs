@@ -12,7 +12,7 @@ use super::{
 };
 use contracts::{authz::Arn, iam_actions::lambda as action};
 
-pub(super) const EVENT_SOURCE_MAPPINGS_PREFIX: &str = "/2015-03-31/event-source-mappings";
+pub const EVENT_SOURCE_MAPPINGS_PREFIX: &str = "/2015-03-31/event-source-mappings";
 
 /// Parsed Event Source Mapping route.
 pub enum EsmRoute {

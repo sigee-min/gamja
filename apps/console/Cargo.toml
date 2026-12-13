@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 test-support = ["user"]
 default = ["user", "admin"]
-user = ["dashboard/user-ui", "dep:s3"]
+user = ["dashboard/user-ui", "dep:s3", "dep:function"]
 admin = ["dashboard/admin-ui", "dep:placement", "auth/scim-admin"]
 
 [lib]
@@ -26,6 +26,7 @@ path = "src/bin/console_admin.rs"
 required-features = ["admin"]
 
 [dependencies]
+function = { path = "../../crates/function", optional = true }
 auth = { path = "../../crates/auth" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }

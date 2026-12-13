@@ -30,7 +30,7 @@ pub struct GetInvocationRequest {
     pub request_id: String,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InvocationSummary {
     pub request_id: String,
     pub function_name: String,
@@ -60,7 +60,7 @@ impl From<InvocationRecord> for InvocationSummary {
     }
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 pub struct ListInvocationsResponse {
     pub invocations: Vec<InvocationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]

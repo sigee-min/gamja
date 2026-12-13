@@ -50,7 +50,13 @@ pub(super) async fn correlate<B, F: Future<Output = HttpReply>>(
             .or_else(|| std::str::from_utf8(&bytes).ok().filter(|_| json.is_none()))
             .filter(|s| !s.is_empty())
             .unwrap_or("access denied");
-        let payload = serde_json::json!({"error": error, "code": "AccessDenied",
+        // Preserve Lambda's typed denial without forwarding arbitrary gateway fields.
+        let code = json
+            .as_ref()
+            .and_then(|v| v["code"].as_str())
+            .filter(|code| *code == "AccessDeniedException")
+            .unwrap_or("AccessDenied");
+        let payload = serde_json::json!({"error": error, "code": code,
             "request_id": gateway_id.unwrap_or(&local_id)})
         .to_string();
         parts.headers.remove(header::CONTENT_LENGTH);

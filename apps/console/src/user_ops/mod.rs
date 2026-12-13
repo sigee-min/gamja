@@ -42,6 +42,8 @@ pub struct UserEndpointsResponse {
     pub nfs: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rdb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
 }
 
 pub struct UserOpsService {
@@ -55,6 +57,7 @@ pub struct UserOpsService {
     pub(crate) catalogs: ResourceCatalogs,
     pub(crate) block_volumes: BlockVolumeCatalog,
     pub(crate) endpoints: UserEndpointsResponse,
+    pub(crate) function_http: transport::http_client::HttpClient,
     pub(crate) rdb_region: String,
     pub(crate) rdb_allow_insecure_http: bool,
     pub(crate) public_origin: String,
@@ -107,6 +110,13 @@ impl UserOpsService {
             user_registry: None,
             catalogs,
             block_volumes,
+            function_http: transport::http_client::HttpClient::new(
+                transport::http_client::HttpClientConfig {
+                    https_only: true,
+                    max_response_bytes: 8 * 1024 * 1024,
+                    ..Default::default()
+                },
+            )?,
             endpoints,
             rdb_region: "us-east-1".to_owned(),
             rdb_allow_insecure_http: false,
@@ -269,6 +279,7 @@ pub(crate) fn fixture_user_ops(
             webdav: None,
             nfs: None,
             rdb: None,
+            function: None,
         },
     })
 }

@@ -1058,8 +1058,8 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
 }
 
 struct ConcurrentWriteAfterUpsertBackend {
-    inner: InMemoryAuthConfigBackend,
-    inject_after_upsert: parking_lot::Mutex<Option<ExternalAuthRuntimeConfig>>,
+    inner: Arc<InMemoryAuthConfigBackend>,
+    inject_after_upsert: parking_lot::Mutex<Option<AuthConfigFuture<'static, ()>>>,
 }
 
 impl AuthConfigBackend for ConcurrentWriteAfterUpsertBackend {
@@ -1077,8 +1077,9 @@ impl AuthConfigBackend for ConcurrentWriteAfterUpsertBackend {
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         Box::pin(async move {
             let saved = self.inner.upsert_config(req).await?;
-            if let Some(concurrent_snapshot) = self.inject_after_upsert.lock().take() {
-                self.inner.set_runtime(concurrent_snapshot);
+            let write = self.inject_after_upsert.lock().take();
+            if let Some(write) = write {
+                write.await?;
             }
             Ok(saved)
         })
@@ -1126,16 +1127,21 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
         scim_static_bearer_token: Some(SecretString::new("concurrent-scim-token-9999")),
     };
 
-    let backend = Arc::new(ConcurrentWriteAfterUpsertBackend {
-        inner: InMemoryAuthConfigBackend::new(ExternalAuthConfig {
-            revision: 1,
-            scim: ScimExternalAuthConfig {
-                enabled: true,
-                ..Default::default()
-            },
+    let inner = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig {
+        revision: 1,
+        scim: ScimExternalAuthConfig {
+            enabled: true,
             ..Default::default()
-        }),
-        inject_after_upsert: parking_lot::Mutex::new(Some(concurrent_snapshot.clone())),
+        },
+        ..Default::default()
+    }));
+    let next = concurrent_snapshot.clone();
+    let backend = Arc::new(ConcurrentWriteAfterUpsertBackend {
+        inner: inner.clone(),
+        inject_after_upsert: parking_lot::Mutex::new(Some(Box::pin(async move {
+            inner.set_runtime(next);
+            Ok(())
+        }))),
     });
     let svc = test_service(auth.clone(), backend.clone(), origin, false);
 
@@ -1216,19 +1222,12 @@ async fn concurrent_consoles_preserve_issuer_and_reject_stale_settings() -> Resu
     let origin = "https://two.example.test";
     let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
     let tables = test_tables();
-    let a = test_service(
+    let b = Arc::new(test_service(
         Authority::new(tables.clone(), auth::Config::new(origin)?).await?,
         backend.clone(),
         origin.into(),
         false,
-    );
-    let b = test_service(
-        Authority::new(tables, auth::Config::new(origin)?).await?,
-        backend,
-        origin.into(),
-        false,
-    );
-    let initial = a.get_config().await?;
+    ));
     let replacement =
         ExternalAuthUpsertReq::ReplaceIssuers(vec![contracts::ops::WorkloadOidcIssuerConfig {
             name: "juniper-west".into(),
@@ -1238,12 +1237,26 @@ async fn concurrent_consoles_preserve_issuer_and_reject_stale_settings() -> Resu
             jwks_uri_override: None,
             enabled: true,
         }]);
-    let (issuer, edit) = tokio::join!(
-        b.upsert_config(replacement),
-        a.upsert_config(scim(initial.revision, true))
+    // Commit B's replacement after A's settings CAS but before A builds its response.
+    // A must never read a potentially pending registry revision after committing.
+    let writer = b.clone();
+    let a = test_service(
+        Authority::new(tables, auth::Config::new(origin)?).await?,
+        Arc::new(ConcurrentWriteAfterUpsertBackend {
+            inner: backend,
+            inject_after_upsert: parking_lot::Mutex::new(Some(Box::pin(async move {
+                let saved = writer.upsert_config(replacement).await?;
+                assert_eq!(saved.revision, 1);
+                Ok(())
+            }))),
+        }),
+        origin.into(),
+        false,
     );
-    issuer?;
-    assert_eq!(edit?.revision, 1);
+    let initial = a.get_config().await?;
+    let edit = a.upsert_config(scim(initial.revision, true)).await?;
+    assert_eq!(edit.revision, 1);
+    assert_eq!(edit.workload_oidc_issuers, initial.workload_oidc_issuers);
     let read_a = a.get_config().await?;
     let read_b = b.get_config().await?;
     assert!(read_a.scim.enabled);

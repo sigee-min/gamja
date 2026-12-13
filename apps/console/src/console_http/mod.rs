@@ -12,7 +12,7 @@ mod registry;
 #[cfg(feature = "user")]
 mod storage;
 #[cfg(all(test, feature = "user"))]
-pub(crate) use storage::tests::MockIdp;
+pub(crate) use storage::tests::{MockIdp, oidc_trust, upsert_role};
 #[cfg(feature = "user")]
 mod usage;
 

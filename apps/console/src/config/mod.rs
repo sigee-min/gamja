@@ -62,6 +62,8 @@ pub struct ConsoleConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdb_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdb_region: Option<String>,
     #[serde(default = "default_max_upload_bytes")]
     pub max_upload_bytes: u64,
@@ -110,6 +112,7 @@ impl Default for ConsoleConfig {
             nfs_public_port: endpoints.nfs_public_port,
             registry_endpoint: endpoints.registry_endpoint,
             rdb_endpoint: endpoints.rdb_endpoint,
+            function_endpoint: endpoints.function_endpoint,
             rdb_region: endpoints.rdb_region,
             max_upload_bytes: uploads.max_upload_bytes,
             max_pending_upload_bytes: uploads.max_pending_upload_bytes,
@@ -198,6 +201,7 @@ impl ConsoleConfig {
             nfs_public_port: self.nfs_public_port,
             registry_endpoint: self.registry_endpoint.clone(),
             rdb_endpoint: self.rdb_endpoint.clone(),
+            function_endpoint: self.function_endpoint.clone(),
             rdb_region: self.rdb_region.clone(),
             autopilot_url: self.autopilot_url.clone(),
         }
@@ -212,6 +216,7 @@ impl ConsoleConfig {
         self.nfs_public_port = endpoints.nfs_public_port;
         self.registry_endpoint = endpoints.registry_endpoint;
         self.rdb_endpoint = endpoints.rdb_endpoint;
+        self.function_endpoint = endpoints.function_endpoint;
         self.rdb_region = endpoints.rdb_region;
         self.autopilot_url = endpoints.autopilot_url;
         self
@@ -276,6 +281,18 @@ impl ConsoleConfig {
     pub fn validate(&self) -> Result<()> {
         if self.function_region.is_empty() || self.function_region.len() > 64 {
             return Err(Error::InvalidArgument("invalid Lambda region".into()));
+        }
+        if let Some(endpoint) = self
+            .function_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let invalid =
+                || Error::InvalidArgument("Function endpoint must be an HTTPS origin".into());
+            let parsed = transport::http_client::parse_http_url(endpoint).map_err(|_| invalid())?;
+            if !parsed.is_https || parsed.path_and_query != "/" {
+                return Err(invalid());
+            }
         }
         let _ = self.build_auth_config()?;
         self.origin_view().check_edge_origin(
