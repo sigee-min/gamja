@@ -61,6 +61,7 @@ impl<'a> SpfreshMaintainer<'a> {
             kind: WriteOpKind::VectorCompact,
         };
         self.engine.bridge.before_write(&ctx)?;
+        self.engine.recover_lire(&ctx)?;
 
         let delta_tracker = self.engine.vec_delta_tracker(table_id, target.vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();

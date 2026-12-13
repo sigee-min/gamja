@@ -262,6 +262,7 @@ impl TableEngine {
             kind: WriteOpKind::VectorCompact,
         };
         self.bridge.before_write(&ctx)?;
+        self.recover_lire(&ctx)?;
 
         let generation = self.posting_generation(table_id).upgradable_read();
         let snap = self.store.snapshot()?;

@@ -124,6 +124,7 @@ pub(super) struct PersistState {
     pub(super) del_list_idx: usize,
     kv_idx: usize,
     delta_idx: usize,
+    deferred: bool,
     pub(super) dir_written: bool,
     pub(super) inventory: RetainedLogicalInventory,
     pub(super) extent_bytes_added: u64,
@@ -144,6 +145,7 @@ impl PersistState {
             del_list_idx: 0,
             kv_idx: 0,
             delta_idx: 0,
+            deferred: false,
             dir_written: false,
             inventory: initial_inventory,
             extent_bytes_added: 0,
@@ -264,7 +266,11 @@ pub(super) fn persist_mutation_batches(
             stage_tx_batch(tx, target, plan, state)
         })?;
         if invalidated_now {
-            engine.invalidate_spfresh_index(target.table_id, target.vidx_id);
+            if state.deferred {
+                engine.drain_lire(ctx)?;
+            } else {
+                engine.invalidate_spfresh_index(target.table_id, target.vidx_id);
+            }
         }
         if state.is_complete(plan) {
             return Ok(());
@@ -324,15 +330,24 @@ pub(super) fn stage_tx_batch(
     plan: &PersistPlan<'_>,
     state: &mut PersistState,
 ) -> Result<bool> {
-    if stage_updated_lists(tx, target, plan, state)? {
+    // Only split publications need staging. A complete first transaction
+    // keeps the normal atomic pair + directory write and release path.
+    let (defer, invalidated_now) =
+        if stage_updated_lists(tx, target, plan, state)? || stage_kv_ops(tx, plan, state)? {
+            (true, false)
+        } else {
+            stage_directory(tx, target, plan, state)?
+        };
+    if defer {
+        tx.defer_lire_batch(&keys::LireKeys::new(target.table_id, target.vidx_id)?)?;
+        if !state.deferred {
+            tx.mark_lire(target.table_id, target.vidx_id, false)?;
+            state.deferred = true;
+        }
         return Ok(false);
     }
-    if stage_kv_ops(tx, plan, state)? {
-        return Ok(false);
-    }
-    let (dir_budget_hit, invalidated_now) = stage_directory(tx, target, plan, state)?;
-    if dir_budget_hit {
-        return Ok(false);
+    if invalidated_now && state.deferred {
+        tx.mark_lire(target.table_id, target.vidx_id, true)?;
     }
     let (del_budget_hit, removed_deleted_bytes) = stage_deleted_lists(tx, target, plan, state)?;
     if invalidated_now || removed_deleted_bytes > 0 {

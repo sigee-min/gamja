@@ -32,6 +32,9 @@ impl TableEngine {
     pub fn activate_vector_directory_format(&self) -> Result<()> {
         // A hidden generation can become visible without another owner term.
         self.visit_tables_including_hidden(|schema| {
+            if !schema.vector_indexes.is_empty() {
+                self.recover_lire_owner(schema.id)?;
+            }
             for spec in &schema.vector_indexes {
                 self.activate_vector_directory(
                     schema.id,
@@ -262,7 +265,7 @@ fn valid_stamp(bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
-fn stage_retirement(
+pub(super) fn stage_retirement(
     tx: &mut TableWriteTx,
     prefix: &[u8],
     key: &[u8],
