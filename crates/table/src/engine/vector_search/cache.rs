@@ -56,13 +56,34 @@ impl SpfreshIndexGeneration {
     }
 }
 
+// A replicated overlay commit can leave both the local maintenance epoch
+// and the tree generation unchanged. Hash the inline values or slab pointers
+// in the query snapshot without fetching slab data.
+// Tiering can move lists to cold storage without changing the directory.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct PostingRoots {
+    directory: Option<model::ChunkId>,
+    cold: Option<model::ChunkId>,
+}
+
+impl PostingRoots {
+    pub(super) fn read(snap: &Snapshot, table: TableId, index: u32) -> Result<Self> {
+        let digest = |bytes: &[u8]| Ok(model::ChunkId::from_bytes(bytes));
+        Ok(Self {
+            directory: snap.get_with(&keys::spfresh_dir_key(table, index)?, digest)?,
+            cold: snap.get_with(&ColdVectorManifest::meta_key(table, index)?, digest)?,
+        })
+    }
+}
+
 /// Cached SPFresh `CentroidDirectory`, lazy codes-only `PostingList` cache, optional
 /// `ColdVectorManifest`, `pk_ord -> (lists, vec_ids)` index, dense `record_id` maps,
 /// and per-index `MicroBatchFusion` GEMM coalescer.
 pub(crate) struct CachedSpfreshIndex {
     pub(super) gen_state: Arc<SpfreshIndexGeneration>,
     pub(super) cached_gen: u64,
-    pub(super) store_generation: u64,
+    store_generation: u64,
+    pub(super) roots: PostingRoots,
     pub(crate) directory: Arc<CentroidDirectory>,
     pub(super) cold_manifest: Option<Arc<ColdVectorManifest>>,
     lists: ShardedBoundedListMap,
@@ -102,6 +123,7 @@ impl CachedSpfreshIndex {
             gen_state,
             cached_gen,
             store_generation,
+            roots: PostingRoots::read(snap, table_id, vidx_id)?,
             directory: Arc::new(directory),
             cold_manifest,
             lists: ShardedBoundedListMap::with_capacity(MAX_CACHED_LISTS, initial_cap),
@@ -113,10 +135,10 @@ impl CachedSpfreshIndex {
         }))
     }
 
-    #[inline]
-    pub(super) fn is_valid_for(&self, snap_gen: u64) -> bool {
+    pub(super) fn is_valid_for(&self, snap_gen: u64, roots: &PostingRoots) -> bool {
         self.gen_state.epoch.load(Ordering::Acquire) == self.cached_gen
             && self.store_generation <= snap_gen
+            && self.roots == *roots
     }
 
     fn collect_missing_hot_lists(&self, list_ids: &[PostingListId]) -> Vec<PostingListId> {
@@ -320,6 +342,7 @@ mod tests {
             gen_state: Arc::default(),
             cached_gen: 1,
             store_generation: 0,
+            roots: PostingRoots::default(),
             directory: Arc::new(CentroidDirectory::new(test_cfg())?),
             cold_manifest,
             lists: ShardedBoundedListMap::with_capacity(max, 0),

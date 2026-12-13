@@ -73,7 +73,10 @@ impl TableEngine {
             .spfresh_indexes()
             .load()
             .get(&(table_id, vidx_id))
-            && cached.is_valid_for(snap_gen)
+            && cached.is_valid_for(
+                snap_gen,
+                &cache::PostingRoots::read(snap, table_id, vidx_id)?,
+            )
         {
             return Ok(Some(Arc::clone(cached)));
         }
@@ -98,8 +101,8 @@ impl TableEngine {
         {
             let chosen = self.vector_registry.spfresh_indexes().insert_unless(
                 (table_id, vidx_id),
-                opened,
-                |existing| existing.is_valid_for(snap_gen),
+                Arc::clone(&opened),
+                |existing| existing.is_valid_for(snap_gen, &opened.roots),
             );
             return Ok(Some(chosen));
         }

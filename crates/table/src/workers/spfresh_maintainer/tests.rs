@@ -1741,126 +1741,206 @@ fn lire_visits_each_slab_replacement_once_and_resumes_mid_page() -> Result<()> {
 }
 
 #[test]
-fn bounded_delta_windows_keep_overwrites_and_resume_after_reopen() -> Result<()> {
-    use crate::test_support::vec_req;
-    use contracts::table::VectorSearchPort;
-    const DIM: usize = 1024;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("windows.img");
-    let tid = TableId(723);
-    let limits = Limits {
-        max_transfer_bytes: 128 * 1024,
-        ..Limits::default()
+fn bounded_delta_windows_survive_restart_and_follower_promotion() -> Result<()> {
+    use crate::test_support::{
+        K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage, vec_req,
     };
-    let store = Arc::new(Store::new(
-        Group::create_image(&path, 32 << 20)?,
-        limits.clone(),
-    )?);
-    #[derive(Default)]
-    struct StopAfterWindow(std::sync::atomic::AtomicBool);
+    use contracts::table::VectorSearchPort;
+    const ROOT: &str = "SPFRESH_WINDOW_RECOVERY_ROOT";
+    const TAG: &str = "windows";
+    // Overflow the default K4 transaction budget with a small number of rows.
+    const DIM: usize = 3072;
+    const ROWS: i64 = 40;
+    let tid = TableId(723);
+    let index = keys::deterministic_index_id("vec-idx");
+    let prefix = keys::vec_delta_index_prefix(tid, index)?;
+
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            let maint = SpfreshMaintainer::new(engine);
+            let first = read_manifest(&engine.store().snapshot()?, tid, index)?.vector_count as i64;
+            assert!((1..ROWS).contains(&first));
+            let mut replacement_score = None;
+            for compacted in [first, ROWS] {
+                for replica in [engine, &cluster.follower_engines[shard]] {
+                    let snap = replica.store().snapshot()?;
+                    assert_eq!(
+                        read_manifest(&snap, tid, index)?.vector_count,
+                        compacted as u64
+                    );
+
+                    let pending = snap.scan_prefix(&prefix, None, ROWS as usize + 1)?;
+                    assert_eq!(pending.entries.len(), (ROWS - compacted) as usize);
+                    for (i, (key, value)) in (compacted..ROWS).zip(&pending.entries) {
+                        assert_eq!(
+                            *key,
+                            keys::vec_delta_key(tid, index, &tkey("row", Some(i)))?
+                        );
+                        assert_eq!(
+                            *value,
+                            crate::engine::codec::encode_vec_delta_live(&unit_vec(i as u64, DIM))?
+                        );
+                    }
+                    // Row zero was overwritten. The remaining rows must win
+                    // their own searches both as deltas and as postings.
+                    for i in std::iter::once(0).chain(first..ROWS) {
+                        let seed = if i == 0 { 777 } else { i as u64 };
+                        let query = vec_req(tid, "vec-idx", unit_vec(seed, DIM), 1);
+                        let hits = replica.vector_query(&query)?.hits;
+                        assert_eq!(hits.len(), 1);
+                        assert_eq!(hits[0].key, tkey("row", Some(i)));
+                        assert!(hits[0].score.abs() < 1e-5);
+                        if i == 0 {
+                            assert_eq!(
+                                hits[0].score,
+                                *replacement_score.get_or_insert(hits[0].score)
+                            );
+                        }
+                    }
+                }
+                if compacted == first {
+                    assert_eq!(
+                        maint.maintain_once(tid, "vec-idx")?.compacted_vectors,
+                        ROWS as u64
+                    );
+                }
+            }
+            super::persist::INVENTORY_VISITS.set(0);
+            put(
+                engine,
+                tid,
+                make_item("row", ROWS, ROWS, "c", "t", None, Some(unit_vec(42, DIM))),
+            )?;
+            assert_eq!(
+                maint.maintain_once(tid, "vec-idx")?.compacted_vectors,
+                ROWS as u64 + 1
+            );
+            assert_eq!(super::persist::INVENTORY_VISITS.get(), 0);
+            engine.delete_table(tid)?;
+        }
+        assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+        assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
+        return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
+    }
+
+    struct StopAfterWindow {
+        replica: Arc<ReplicatedTableKvBridge>,
+        armed: std::sync::atomic::AtomicBool,
+    }
     impl KvDurabilityPort for StopAfterWindow {
-        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
-            if self.0.swap(false, Ordering::Relaxed) {
+        fn before_write(&self, id: u64) -> Result<()> {
+            self.replica.before_write(id)
+        }
+        fn commit_kv_ops(&self, id: u64, ops: &[u8]) -> Result<bool> {
+            self.replica.commit_kv_ops(id, ops)
+        }
+        fn commit_kv_ops_with_generation(&self, id: u64, ops: &[u8]) -> Result<Option<u64>> {
+            self.replica.commit_kv_ops_with_generation(id, ops)
+        }
+        fn after_commit(&self, id: u64, generation: u64) -> Result<()> {
+            self.replica.after_commit(id, generation)?;
+            if self.armed.swap(false, Ordering::Relaxed) {
                 return Err(model::Error::backend_message("window interrupted"));
             }
             Ok(())
         }
     }
-    let stop = Arc::new(StopAfterWindow::default());
-    let engine = TableEngine::with_bridge_for_test(store.clone(), stop.clone());
-    engine.create_table(&full_schema(
-        tid,
-        "windows",
-        QuantizationKind::Float32,
-        DIM as u16,
-        1,
-    ))?;
-    let maint = SpfreshMaintainer::new(&engine);
-    let (target, _) = maint.resolve_index(tid, "vec-idx")?;
-    let (_, budget) = super::tx_batch_limits(&engine);
-    for i in 0..40 {
-        put(
-            &engine,
+    let mut cluster = K4TableCluster::new(TAG)?;
+    assert!(cluster.shard_count() >= 4);
+    for (store, follower) in cluster.primary_stores.iter().zip(&cluster.follower_stores) {
+        let stop = Arc::new(StopAfterWindow {
+            replica: ReplicatedTableKvBridge::primary(store.clone(), follower.clone()),
+            armed: Default::default(),
+        });
+        let engine = &TableEngine::with_bridge(
+            store.clone(),
+            stop.clone(),
+            cluster.slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
+        engine.create_table(&full_schema(
             tid,
-            make_item("row", i, i, "c", "t", None, Some(unit_vec(i as u64, DIM))),
+            TAG,
+            QuantizationKind::Float32,
+            DIM as u16,
+            1,
+        ))?;
+        let maint = SpfreshMaintainer::new(engine);
+        let (target, _) = maint.resolve_index(tid, "vec-idx")?;
+        let (_, budget) = super::tx_batch_limits(engine);
+        for i in 0..ROWS {
+            put(
+                engine,
+                tid,
+                make_item("row", i, i, "c", "t", None, Some(unit_vec(i as u64, DIM))),
+            )?;
+        }
+        let batch = super::collect_delta_batch(
+            &store.snapshot()?,
+            &target,
+            &VecIndexManifest::default(),
+            None,
+            budget,
         )?;
+        assert!(batch.resume.is_some());
+        let retained = batch
+            .delta_keys_to_clear
+            .iter()
+            .map(|d| d.key.capacity() + d.vector.as_ref().unwrap().capacity() * size_of::<f32>())
+            .sum::<usize>();
+        assert!(retained <= budget);
+        let replacement = unit_vec(777, DIM);
+        let first = &batch.delta_keys_to_clear[0];
+        assert_eq!(
+            first.key,
+            keys::vec_delta_key(tid, target.vidx_id, &tkey("row", Some(0)))?
+        );
+        put(
+            engine,
+            tid,
+            make_item("row", 0, 0, "c", "t", None, Some(replacement.clone())),
+        )?;
+        let ctx = WriteContext {
+            table_id: tid,
+            kind: WriteOpKind::VectorCompact,
+        };
+        super::clear_delta_keys(engine, tid, &ctx, std::slice::from_ref(first), None)?;
+        assert_eq!(
+            store.snapshot()?.get(&first.key)?.as_deref(),
+            Some(crate::engine::codec::encode_vec_delta_live(&replacement)?.as_slice())
+        );
+        let expected_first_window = batch.pending_upserts.len() as u64;
+
+        stop.armed.store(true, Ordering::Relaxed);
+        let err = maint.maintain_once(tid, "vec-idx").unwrap_err();
+        assert!(
+            matches!(err, model::Error::Backend(source) if source.to_string() == "window interrupted")
+        );
+        for replica in [store, follower] {
+            assert_eq!(
+                read_manifest(&replica.snapshot()?, tid, index)?.vector_count,
+                expected_first_window
+            );
+        }
+        assert!(
+            !engine
+                .vec_delta_tracker(tid, index)
+                .is_clean_empty_at(store.generation()?)
+        );
     }
-    let batch = super::collect_delta_batch(
-        &store.snapshot()?,
-        &target,
-        &VecIndexManifest::default(),
-        None,
-        budget,
-    )?;
-    assert!(batch.resume.is_some());
-    let retained = batch
-        .delta_keys_to_clear
-        .iter()
-        .map(|d| d.key.capacity() + d.vector.as_ref().unwrap().capacity() * size_of::<f32>())
-        .sum::<usize>();
-    assert!(retained <= budget);
-    let replacement = unit_vec(777, DIM);
-    let first = &batch.delta_keys_to_clear[0];
-    assert_eq!(
-        first.key,
-        keys::vec_delta_key(tid, target.vidx_id, &tkey("row", Some(0)))?
-    );
-    put(
-        &engine,
-        tid,
-        make_item("row", 0, 0, "c", "t", None, Some(replacement.clone())),
-    )?;
-    let ctx = WriteContext {
-        table_id: tid,
-        kind: WriteOpKind::VectorCompact,
-    };
-    super::clear_delta_keys(&engine, tid, &ctx, std::slice::from_ref(first), None)?;
-    assert_eq!(
-        store.snapshot()?.get(&first.key)?.as_deref(),
-        Some(crate::engine::codec::encode_vec_delta_live(&replacement)?.as_slice())
-    );
-    let expected_first_window = batch.pending_upserts.len() as u64;
-    stop.0.store(true, Ordering::Relaxed);
-    assert!(maint.maintain_once(tid, "vec-idx").is_err());
-    assert_eq!(
-        read_manifest(&store.snapshot()?, tid, target.vidx_id)?.vector_count,
-        expected_first_window
-    );
-    assert!(
-        !engine
-            .vec_delta_tracker(tid, target.vidx_id)
-            .is_clean_empty_at(store.generation()?)
-    );
-    drop(batch);
-    drop(engine);
-    drop(store);
-    let store = Arc::new(Store::new(Group::open(&[path])?, limits)?);
-    let engine = TableEngine::new_for_test(store.clone());
-    let maint = SpfreshMaintainer::new(&engine);
-    let query = vec_req(tid, "vec-idx", replacement, 1);
-    let before = engine.vector_query(&query)?.hits;
-    assert_eq!(before[0].key, tkey("row", Some(0)));
-    assert_eq!(maint.maintain_once(tid, "vec-idx")?.compacted_vectors, 40);
-    let after = engine.vector_query(&query)?.hits;
-    assert_eq!(
-        (&after[0].key, after[0].score),
-        (&before[0].key, before[0].score)
-    );
-    assert!(
-        store
-            .snapshot()?
-            .scan_prefix(&keys::vec_delta_index_prefix(tid, target.vidx_id)?, None, 1)?
-            .entries
-            .is_empty()
-    );
-    super::persist::INVENTORY_VISITS.set(0);
-    put(
-        &engine,
-        tid,
-        make_item("row", 40, 40, "c", "t", None, Some(unit_vec(42, DIM))),
-    )?;
-    assert_eq!(maint.maintain_once(tid, "vec-idx")?.compacted_vectors, 41);
-    assert_eq!(super::persist::INVENTORY_VISITS.get(), 0);
+    let dir = cluster._owned_dir.take().unwrap();
+    drop(cluster);
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!(
+            "{module}::bounded_delta_windows_survive_restart_and_follower_promotion"
+        ))
+        .env(ROOT, dir.path())
+        .status()?;
+    assert!(status.success() && dir.path().join("verified").is_file());
     Ok(())
 }
 
