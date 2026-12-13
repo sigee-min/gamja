@@ -2408,7 +2408,7 @@ impl TlsClusterHarness {
                     "/v1/ctrl/hooks/upsert" => { let up: HookUpsertRequest = js(&req.body); let cfg = HookConfig { id: up.id, name: up.name, preset: up.preset, url: up.url, secret_masked: up.secret.as_ref().map(|s| contracts::events::mask_secret(s.expose_secret())), enabled: up.enabled, dedup_window_secs: up.dedup_window_secs, filter: up.filter }; let mut g = hooks.lock().unwrap(); if let Some(i) = g.iter().position(|h| h.id == cfg.id) { g[i] = cfg.clone(); } else { g.push(cfg.clone()); } ok(&cfg) }
                     "/v1/ctrl/hooks/delete" => { let id = js::<Value>(&req.body)["hook_id"].as_str().unwrap_or("").to_owned(); hooks.lock().unwrap().retain(|h| h.id != id); Chr::json(200, br#"{"deleted":true}"#.to_vec()) }
                     "/v1/ctrl/hooks/test" => {
-                        let transport::control::HookIdRequest { hook_id } = js(&req.body);
+                        let transport::control::HookTestRequest { hook_id, .. } = js(&req.body);
                         if !hooks.lock().unwrap().iter().any(|hook| hook.id == hook_id) {
                             return nf();
                         }

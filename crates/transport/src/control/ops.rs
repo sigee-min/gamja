@@ -73,6 +73,14 @@ impl HookIdRequest {
     }
 }
 
+/// Saved registration and optional event for `POST /v1/ctrl/hooks/test`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HookTestRequest {
+    pub hook_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<CloudEvent>,
+}
+
 /// Selector for `POST /v1/ctrl/hooks/dlq/replay`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,10 +227,22 @@ impl ControllerClient {
     }
 
     pub fn test_hook(&self, hook_id: &str) -> Result<HookDeliveryRecord> {
-        let req = HookIdRequest {
+        self.test_hook_with_event(hook_id, None)
+    }
+
+    pub fn test_hook_with_event(
+        &self,
+        hook_id: &str,
+        event: Option<CloudEvent>,
+    ) -> Result<HookDeliveryRecord> {
+        let id = HookIdRequest {
             hook_id: hook_id.to_owned(),
         };
-        req.validate()?;
+        id.validate()?;
+        let req = HookTestRequest {
+            hook_id: id.hook_id,
+            event,
+        };
         self.post_json("/v1/ctrl/hooks/test", &req, None)
     }
 

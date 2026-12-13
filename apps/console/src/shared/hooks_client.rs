@@ -32,7 +32,11 @@ pub trait OpsHooksBackend: Send + Sync {
     fn list_hooks(&self) -> Result<Vec<HookConfig>>;
     fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig>;
     fn delete_hook(&self, hook_id: &str) -> Result<()>;
-    fn test_saved_hook<'a>(&'a self, hook_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord>;
+    fn test_saved_hook<'a>(
+        &'a self,
+        hook_id: &'a str,
+        event: CloudEvent,
+    ) -> HooksFuture<'a, HookDeliveryRecord>;
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>>;
     fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord>;
     fn record_synthetic_event(&self, event: CloudEvent);
@@ -58,12 +62,18 @@ impl OpsHooksBackend for ControllerHooksBackend {
         self.controller.delete_hook(hook_id)
     }
 
-    fn test_saved_hook<'a>(&'a self, hook_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+    fn test_saved_hook<'a>(
+        &'a self,
+        hook_id: &'a str,
+        event: CloudEvent,
+    ) -> HooksFuture<'a, HookDeliveryRecord> {
         let ctrl = self.controller.clone();
         let id = hook_id.to_owned();
         Box::pin(async move {
-            ProxyTransport::run_blocking("test hook worker failed", move || ctrl.test_hook(&id))
-                .await
+            ProxyTransport::run_blocking("test hook worker failed", move || {
+                ctrl.test_hook_with_event(&id, Some(event))
+            })
+            .await
         })
     }
 
@@ -101,7 +111,11 @@ impl OpsHooksBackend for UnavailableHooksBackend {
         Err(controller_unavailable())
     }
 
-    fn test_saved_hook<'a>(&'a self, _hook_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+    fn test_saved_hook<'a>(
+        &'a self,
+        _hook_id: &'a str,
+        _event: CloudEvent,
+    ) -> HooksFuture<'a, HookDeliveryRecord> {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
@@ -156,11 +170,27 @@ impl HooksClient {
     }
 
     pub async fn test_hook(&self, req: HookTestRequest) -> Result<serde_json::Value> {
+        let target_id = req
+            .hook
+            .as_ref()
+            .map(|hook| &hook.id)
+            .or(req.hook_id.as_ref())
+            .ok_or_else(|| Error::InvalidArgument("test_hook requires hook_id or hook".into()))?;
+        let now = now_ms();
+        let evt = CloudEvent::new(
+            format!("test-hook-{now}"),
+            "gamja-console",
+            "io.gamja.hook.test",
+            now,
+            target_id.clone(),
+            EventSeverity::Info,
+            serde_json::json!({
+                "summary": req.summary.unwrap_or_else(|| "Gamja Console synthetic webhook test".to_owned()),
+                "hook_id": target_id,
+            }),
+        );
         let Some(hook) = req.hook else {
-            let target_id = req.hook_id.ok_or_else(|| {
-                Error::InvalidArgument("test_hook requires hook_id or hook".into())
-            })?;
-            let record = self.backend.test_saved_hook(&target_id).await?;
+            let record = self.backend.test_saved_hook(target_id, evt).await?;
             return Ok(serde_json::json!({
                 "ok": record.status == HookDeliveryStatus::Delivered,
                 "hook_id": target_id,
@@ -178,22 +208,8 @@ impl HooksClient {
             ..Default::default()
         })?;
         engine.upsert_hook(&hook)?;
-        let target_id = hook.id;
-        let now = now_ms();
-        let evt = CloudEvent::new(
-            format!("test-hook-{now}"),
-            "gamja-console",
-            "io.gamja.hook.test",
-            now,
-            target_id.clone(),
-            EventSeverity::Info,
-            serde_json::json!({
-                "summary": req.summary.unwrap_or_else(|| "Gamja Console synthetic webhook test".to_owned()),
-                "hook_id": target_id,
-            }),
-        );
         self.backend.record_synthetic_event(evt.clone());
-        let report = engine.send_test_event(&target_id, &evt).await?;
+        let report = engine.send_test_event(&hook.id, &evt).await?;
         let ok = report
             .record
             .as_ref()
@@ -248,17 +264,12 @@ mod tests {
             Ok(self.0.upsert_hook(&resolved)?)
         }
 
-        fn test_saved_hook<'a>(&'a self, id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+        fn test_saved_hook<'a>(
+            &'a self,
+            id: &'a str,
+            event: CloudEvent,
+        ) -> HooksFuture<'a, HookDeliveryRecord> {
             Box::pin(async move {
-                let event = CloudEvent::new(
-                    "test",
-                    "controller",
-                    "io.gamja.hook.test",
-                    now_ms(),
-                    id,
-                    EventSeverity::Info,
-                    serde_json::json!({"hook_id": id}),
-                );
                 self.0
                     .send_test_event(id, &event)
                     .await?
@@ -334,6 +345,9 @@ mod tests {
                     &body,
                     header(GAMJA_SIGNATURE_HEADER)
                 ));
+                let event: CloudEvent = serde_json::from_slice(&body).unwrap();
+                assert_eq!(event.data["summary"], "rotation check");
+                assert_eq!(event.data["hook_id"], id);
                 reader
                     .get_mut()
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -342,6 +356,7 @@ mod tests {
             };
             let request = client.test_hook(HookTestRequest {
                 hook_id: Some(id.into()),
+                summary: Some("rotation check".into()),
                 ..Default::default()
             });
             let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {

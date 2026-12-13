@@ -15,19 +15,11 @@ use crate::{
     consensus::{ConsensusEngine, ReadConsistency},
 };
 use contracts::events::{CloudEvent, HookUpsertRequest, OutboxReplayRequest};
-use serde::Deserialize;
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse,
-    control::{HookDlqReplayRequest, HookIdRequest, OutboxListRequest},
+    control::{HookDlqReplayRequest, HookIdRequest, HookTestRequest, OutboxListRequest},
 };
-
-#[derive(Debug, Default, Deserialize)]
-struct HookTestRequest {
-    hook_id: String,
-    #[serde(default)]
-    event: Option<CloudEvent>,
-}
 
 pub(super) async fn handle_events_routes(
     consensus: &Arc<ConsensusEngine>,
