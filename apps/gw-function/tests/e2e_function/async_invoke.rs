@@ -1,3 +1,4 @@
+use super::schedule::{fire_slot, schedule_request};
 use crate::support::{
     ALLOWED_DEST_ARN, DELETED_DEST_ARN, DENIED_DEST_ARN, EVENT_INVOKE_FUNCTIONS, FUNCTIONS,
     Fixture, PassRole, ROLE, assert_status, json_body, zip,
@@ -1150,14 +1151,6 @@ async fn unknown_admission_and_lost_ack_exhaust_the_last_slot_without_another_ex
     }
 }
 
-pub(super) fn schedule_request() -> Value {
-    json!({
-        "FunctionName": "scheduled",
-        "EventSourceArn": "arn:gamja:scheduler:us-east-1:root:schedule/console",
-        "ScheduleExpression": "rate(1 minute)"
-    })
-}
-
 async fn fire_first_slot(fixture: &Fixture) -> (String, String) {
     let response = fixture
         .request(
@@ -1172,52 +1165,6 @@ async fn fire_first_slot(fixture: &Fixture) -> (String, String) {
     let uuid = created["UUID"].as_str().unwrap();
 
     (uuid.to_owned(), fire_slot(fixture, uuid).await)
-}
-
-pub(super) async fn fire_slot(fixture: &Fixture, uuid: &str) -> String {
-    use crate::support::FixedClock;
-    use function::{
-        esm::{EventSource, EventSourcePoller, PollOutcome, schedule::ScheduleEventSourcePoller},
-        ports::{EsmLeaseRequest, EventSourceMappingStore},
-    };
-    use std::sync::Arc;
-
-    // Advance only the schedule clock. The gateway's async pool runs the real worker.
-    let store = fixture.service.metadata();
-    let mapping = store
-        .get_event_source_mapping("root", uuid)
-        .await
-        .unwrap()
-        .unwrap();
-    let EventSource::Schedule(schedule) = mapping.source else {
-        panic!("expected schedule")
-    };
-    let slot = schedule.start_ms + 60_000;
-    let mapping = store
-        .acquire_or_renew_esm_lease(EsmLeaseRequest {
-            namespace: "root",
-            uuid,
-            owner: "gateway",
-            now_ms: slot,
-            ttl_ms: 15_000,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let poller = ScheduleEventSourcePoller::with_clock(
-        fixture.service.clone(),
-        "gateway".into(),
-        Arc::new(FixedClock(slot)),
-    );
-    let outcome = poller
-        .poll_once(&mapping, &tokio_util::sync::CancellationToken::new())
-        .await;
-    assert!(
-        matches!(outcome, PollOutcome::Processed { .. }),
-        "{outcome:?}"
-    );
-
-    format!("{uuid}-{slot}")
 }
 
 #[tokio::test]

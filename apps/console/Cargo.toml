@@ -59,6 +59,9 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gamja-gw-function = { path = "../gw-function" }
+rawzip.workspace = true
+tokio-util.workspace = true
 allocation-counter.workspace = true
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }

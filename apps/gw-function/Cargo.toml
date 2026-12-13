@@ -26,12 +26,6 @@ tokio-util.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-gamja-console = { path = "../console", default-features = false, features = ["test-support"] }
-ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
-jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-sha2.workspace = true
-url.workspace = true
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 base64.workspace = true
 parking_lot.workspace = true

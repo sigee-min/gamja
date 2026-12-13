@@ -1,21 +1,28 @@
 //! Role-backed browser requests through Console, the signed gateway and sandbox worker.
-use crate::{
-    async_invoke::{fire_slot, schedule_request},
-    oidc::{MockIdp, oidc_trust, upsert_role},
-    support::{
-        EVENT_INVOKE_FUNCTIONS, FUNCTIONS, Fixture, PUBLIC_ORIGIN, REGION, ROLE, assert_status, zip,
-    },
-};
+#![allow(clippy::unwrap_used)]
+
+#[path = "../../gw-function/tests/e2e_function/id_vault.rs"]
+mod id_vault;
+#[path = "../../gw-function/tests/e2e_function/schedule.rs"]
+mod schedule;
+#[path = "../../gw-function/tests/e2e_function/support.rs"]
+pub mod support;
+
+use crate::console_http::{MockIdp, oidc_trust, upsert_role};
 use contracts::events::{
     LiveEventRing, LiveEventsRpcReq, LiveEventsRpcResp, TraceCloudEvent, TraceEventType,
 };
 use gateway_kit::http::{PeerRole, test_support::cluster_peer_http_client};
 use http::{Method, StatusCode};
+use schedule::{fire_slot, schedule_request};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader},
     sync::Arc,
     time::Duration,
+};
+use support::{
+    EVENT_INVOKE_FUNCTIONS, FUNCTIONS, Fixture, PUBLIC_ORIGIN, REGION, ROLE, assert_status, zip,
 };
 use tokio::sync::{broadcast, mpsc};
 use transport::{
@@ -23,6 +30,35 @@ use transport::{
     MultiplexServices, ServerConfig, ServerHandle,
     http_client::{HttpClient, HttpRequest},
 };
+
+// Cargo only supplies CARGO_BIN_EXE for the package under test. Run the same
+// sandbox entry point in this test executable, as in function's runtime_v8 tests.
+const WORKER_ENV: &str = "GAMJA_SANDBOX_WORKER";
+
+fn sandbox_worker() -> function::runtime::SandboxWorkerSpec {
+    function::runtime::SandboxWorkerSpec {
+        program: std::env::current_exe().unwrap(),
+        args: [
+            "--exact",
+            "function_trace_tests::sandbox_worker_entry",
+            "--nocapture",
+        ]
+        .map(String::from)
+        .into(),
+        denied_read_paths: Vec::new(),
+        extra_env: vec![(WORKER_ENV.into(), "1".into())],
+    }
+}
+
+#[test]
+fn sandbox_worker_entry() {
+    if std::env::var_os(WORKER_ENV).is_some() {
+        assert_eq!(
+            function::runtime::run_sandbox_worker_stdio(),
+            std::process::ExitCode::SUCCESS
+        );
+    }
+}
 
 // Expose only the gateway fixture's published events through the agent poll RPC.
 struct Events {
@@ -162,7 +198,7 @@ async fn role_console_schedule_history_and_dead_letter_redrive() {
     auth.reload_external_auth(cfg.providers.to_external_auth_state())
         .await
         .unwrap();
-    let trust = oidc_trust(&idp.issuer, "operators");
+    let trust = oidc_trust(&cfg.providers.oidc.as_ref().unwrap().issuer, "operators");
     let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"lambda:*","Resource":"*"}]});
     upsert_role(auth, "operator", &trust, &policy.to_string());
     auth.sync_authz_epoch().unwrap();
@@ -172,7 +208,7 @@ async fn role_console_schedule_history_and_dead_letter_redrive() {
     let pki = fixture.cluster.as_ref().unwrap();
     let (cert, key) = pki.leaf(PeerRole::Edge, "edge-1");
     let client = cluster_peer_http_client(cert.as_bytes(), key.as_bytes(), pki.ca_pem().as_bytes());
-    let server = gamja_console::start_function_console(
+    let server = crate::function_fixture::start_function_console(
         auth.clone(),
         pool,
         PUBLIC_ORIGIN.into(),

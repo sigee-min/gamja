@@ -23,7 +23,6 @@ use contracts::{
 };
 use function::{
     ports::AsyncInvocationQueue,
-    runtime::SandboxWorkerSpec,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
 use gamja_gw_function::{
@@ -335,12 +334,7 @@ impl Fixture {
             metadata,
             objects.clone(),
             assumer,
-            SandboxWorkerSpec {
-                program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-function")),
-                args: vec!["_sandbox-worker".into()],
-                denied_read_paths: Vec::new(),
-                extra_env: Vec::new(),
-            },
+            super::sandbox_worker(),
             async_queue.clone(),
             GatewayServiceExtras {
                 cluster_tls: fn_slot.clone(),
