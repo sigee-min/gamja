@@ -5,6 +5,7 @@ use crate::{
     keys,
 };
 use contracts::branch::{BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus};
+pub use contracts::branch_cow::BRANCH_CHILD_READY as CHILD_READY;
 use model::{Error, Result};
 use volume::Snapshot;
 
@@ -73,9 +74,6 @@ pub fn child_edge(meta: &BranchRef) -> Option<Vec<u8>> {
         .concat(),
     )
 }
-
-/// Published only after all existing branch state has been indexed.
-pub const CHILD_READY: &[u8] = b"\x82branch_state/\0child-ready";
 
 /// Called under the catalog lock before publishing the first branch.
 pub fn initialize_child_index(snap: &Snapshot) -> Result<bool> {
