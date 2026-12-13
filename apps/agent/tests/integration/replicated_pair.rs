@@ -252,8 +252,12 @@ pub struct K4ReplicatedAgentPair {
 
 impl K4ReplicatedAgentPair {
     pub fn start(tag: &str, group_id: u8) -> Result<Self> {
+        Self::start_with_members(tag, group_id, [1, 2])
+    }
+
+    pub fn start_with_members(tag: &str, group_id: u8, members: [u8; 2]) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let mut pair = Self::start_in(dir.path(), tag, group_id, 1, false)?;
+        let mut pair = Self::start_in_with_members(dir.path(), tag, group_id, 1, false, members)?;
         pair._dir = Some(dir);
         Ok(pair)
     }
@@ -266,6 +270,17 @@ impl K4ReplicatedAgentPair {
         group_id: u8,
         term: u64,
         promote_follower: bool,
+    ) -> Result<Self> {
+        Self::start_in_with_members(root, tag, group_id, term, promote_follower, [1, 2])
+    }
+
+    fn start_in_with_members(
+        root: &Path,
+        tag: &str,
+        group_id: u8,
+        term: u64,
+        promote_follower: bool,
+        [first, second]: [u8; 2],
     ) -> Result<Self> {
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let p_listener = listeners.next().unwrap();
@@ -280,9 +295,9 @@ impl K4ReplicatedAgentPair {
             &mut p_cfg,
             ReplSpec {
                 role: "primary",
-                replica_id: 1,
+                replica_id: first,
                 group_id,
-                peer_id: 2,
+                peer_id: second,
                 peer_node: &f_name,
                 peer_rack: "rack-b",
                 peer_addr: f_addr,
@@ -296,9 +311,9 @@ impl K4ReplicatedAgentPair {
             &mut f_cfg,
             ReplSpec {
                 role: "follower",
-                replica_id: 2,
+                replica_id: second,
                 group_id,
-                peer_id: 1,
+                peer_id: first,
                 peer_node: &p_name,
                 peer_rack: "rack-a",
                 peer_addr: p_addr,

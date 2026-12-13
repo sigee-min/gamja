@@ -5,6 +5,7 @@ use crate::store::{
     ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind, RestoreGroupQuorumCmd},
+    same_membership,
     snapshot::SnapshotDelta,
 };
 use contracts::{
@@ -158,20 +159,6 @@ pub(super) fn apply_restore_group_quorum(
         },
         delta,
     ))
-}
-
-fn same_membership(lhs: &[ReplicaId], rhs: &[ReplicaId]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    if lhs == rhs {
-        return true;
-    }
-    let mut a = lhs.to_vec();
-    let mut b = rhs.to_vec();
-    a.sort_unstable();
-    b.sort_unstable();
-    a == b
 }
 
 /// Reconcile Tier 1 replica group registration and prevent stale-term Primary hijack.

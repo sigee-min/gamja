@@ -17,7 +17,15 @@ pub(crate) const PATH_PLATFORM_ENSURE: &str = "/v1/platform-table/ensure";
 pub(crate) const MAX_SPLIT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 const SPLIT_WIRE_MAGIC: &[u8; 6] = &model::binary::Magic::TransportTableSplitWire.as_6();
-const KIND_REQ: u8 = 1;
+// Requests include a mandatory binding tag. Older agents must reject them.
+const KIND_REQ: u8 = 3;
+
+#[derive(Clone, Copy)]
+pub(crate) struct SplitPrimary {
+    pub group: contracts::replication::ReplicaGroupId,
+    pub leader: contracts::replication::ReplicaId,
+    pub term: contracts::replication::AuthorityTerm,
+}
 const KIND_RESP: u8 = 2;
 
 const CMD_FIND_MEDIAN: u8 = 1;
@@ -77,10 +85,19 @@ pub(crate) enum TableSplitResponse {
     Ack,
 }
 
-pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
+pub(crate) fn encode_split_request(
+    req: &TableSplitRequest,
+    primary: Option<SplitPrimary>,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(SPLIT_WIRE_MAGIC);
     out.push(KIND_REQ);
+    out.push(u8::from(primary.is_some()));
+    if let Some(p) = primary {
+        out.extend_from_slice(p.group.as_bytes());
+        out.extend_from_slice(p.leader.as_bytes());
+        out.extend_from_slice(&p.term.get().to_be_bytes());
+    }
     match req {
         TableSplitRequest::FindMedianSplitKey {
             table_id,
@@ -168,11 +185,28 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
             out.extend_from_slice(&table_id.get().to_be_bytes());
         }
     }
+    if out.len() > MAX_SPLIT_FRAME_BYTES {
+        return Err(Error::InvalidArgument("oversized split request".into()));
+    }
     Ok(out)
 }
 
-pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
-    let mut cur = parse_header(bytes, KIND_REQ, MAX_SPLIT_FRAME_BYTES)?;
+pub(crate) fn decode_split_request(
+    bytes: &[u8],
+) -> Result<(Option<SplitPrimary>, TableSplitRequest)> {
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+    let mut reader =
+        model::binary::ByteCursor::new(parse_header(bytes, KIND_REQ, MAX_SPLIT_FRAME_BYTES)?);
+    let primary = match reader.read_u8()? {
+        0 => None,
+        1 => Some(SplitPrimary {
+            group: ReplicaGroupId(reader.read_bytes()?),
+            leader: ReplicaId(reader.read_bytes()?),
+            term: AuthorityTerm(reader.read_u64_be()?),
+        }),
+        _ => return Err(Error::corruption("invalid split binding tag")),
+    };
+    let mut cur = reader.remaining();
     let cmd = take_u8(&mut cur)?;
     let req = match cmd {
         CMD_FIND_MEDIAN => {
@@ -279,7 +313,7 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
             "trailing bytes in table split RPC request".into(),
         ));
     }
-    Ok(req)
+    Ok((primary, req))
 }
 
 pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>> {

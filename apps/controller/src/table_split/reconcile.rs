@@ -1,9 +1,8 @@
 //! Deterministic reconciliation, conditional unfencing, and paginated purge drain for
 //! durable [`TableSplitOp`] records (B5, B6, P2).
 
-use super::build_table_client;
+use super::binding;
 use crate::{
-    admin_proxy::parse_agent_addr,
     consensus::{ConsensusEngine, ProposeError},
     store::{ControllerCommand, ControllerStore, TableSplitOp, TableSplitPhase},
 };
@@ -15,7 +14,7 @@ use contracts::{
 use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{collections::BTreeSet, fmt, sync::LazyLock};
-use transport::{TableClient, TableSplitPort};
+use transport::{SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort};
 
 static IN_FLIGHT_SPLITS: LazyLock<Mutex<BTreeSet<TableId>>> =
     LazyLock::new(|| Mutex::new(BTreeSet::new()));
@@ -43,33 +42,27 @@ impl Drop for InFlightSplitGuard {
     }
 }
 
-/// Resolve all target replica clients for a split, failing closed if the target group is empty
+/// Resolve the current target primary for a split, failing closed if the target group is empty
 /// or overlaps `source_leader` (B6).
-pub(crate) fn resolve_independent_target_clients(
+pub(crate) fn resolve_target_primary(
     consensus: &ConsensusEngine,
     store: &ControllerStore,
     group: &ReplicaGroupRecord,
     source_leader: ReplicaId,
-) -> Result<Vec<TableClient>> {
+) -> Result<TableClient> {
     if group.members.is_empty() {
         return Err(Error::Conflict(
             "partition split target group has no replicas".into(),
         ));
     }
-    let mut clients = Vec::with_capacity(group.members.len());
-    for replica_id in &group.members {
-        if *replica_id == source_leader {
-            return Err(Error::Conflict(
-                "partition split target group must not include the source leader replica".into(),
-            ));
-        }
-        let agent = store
-            .find_agent_by_replica_id(*replica_id)?
-            .ok_or(Error::NotFound)?;
-        let addr = parse_agent_addr(&agent.rpc_addr)?;
-        clients.push(build_table_client(consensus, addr)?);
+    if group.members.contains(&source_leader) {
+        return Err(Error::conflict("source leader in target group"));
     }
-    Ok(clients)
+    // The primary replicates table writes through the shard durability port.
+    let agent = store
+        .find_agent_by_replica_id(group.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    binding::client(consensus, group, &agent)
 }
 
 /// Drain all out-of-range keys on `source_client` across bounded write-budget continuation pages
@@ -80,10 +73,12 @@ pub(crate) fn drain_split_purge(
     op_id: u64,
     keep_start_pk: &[u8],
     keep_end_pk: Option<&[u8]>,
-) -> Result<u64> {
+    check: impl Fn() -> std::result::Result<(), ProposeError>,
+) -> std::result::Result<u64, ProposeError> {
     let mut total = 0u64;
     let mut after_row_key: Option<Vec<u8>> = None;
     loop {
+        check()?;
         let page = source_client.purge_fenced_out_split_range(&SplitPurgeReq {
             table_id,
             keep_start_pk: keep_start_pk.to_vec(),
@@ -140,18 +135,18 @@ pub(crate) fn finalize_committed_split(
     consensus: &ConsensusEngine,
     op: &TableSplitOp,
     source_client: &TableClient,
-    target_clients: &[TableClient],
-    ensure_targets_sealed: bool,
+    target_client: Option<&TableClient>,
+    binding: Option<&binding::Binding<'_>>,
 ) -> std::result::Result<(), ProposeError> {
-    if ensure_targets_sealed {
-        for client in target_clients {
-            client.seal_split_range(&SplitSealReq::target_seal(
-                op.table_id,
-                op.split_key.clone(),
-                op.source_partition.end_key.clone(),
-                op.op_id,
-            ))?;
-        }
+    let check = || binding.map_or(Ok(()), |b| b.verify(op));
+    check()?;
+    if let Some(client) = target_client {
+        client.seal_split_range(&SplitSealReq::target_seal(
+            op.table_id,
+            op.split_key.clone(),
+            op.source_partition.end_key.clone(),
+            op.op_id,
+        ))?;
     }
 
     drain_split_purge(
@@ -160,7 +155,9 @@ pub(crate) fn finalize_committed_split(
         op.op_id,
         &op.source_partition.start_key,
         Some(&op.split_key),
+        check,
     )?;
+    check()?;
 
     // Clear owner_token to 0 and advance retired_op_watermark while keeping [start_key, split_key),
     // permanently blocking any stale delayed unfence or purge for `op.op_id`.
@@ -172,6 +169,7 @@ pub(crate) fn finalize_committed_split(
         op.op_id,
     ))?;
 
+    check()?;
     let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
         table_id: op.table_id,
         op_id: op.op_id,
@@ -188,28 +186,49 @@ pub fn reconcile_table_split(
     consensus: &ConsensusEngine,
     table_id: TableId,
 ) -> std::result::Result<bool, ProposeError> {
-    let _ = consensus.require_leader()?;
+    let term = consensus.require_leader()?;
     let store = consensus.store();
     let Some(op) = store.get_table_split_op(table_id) else {
         return Ok(false);
     };
 
-    let source_agent = store
-        .find_agent_by_replica_id(op.source_leader_replica)?
+    if op.target_group.members.len() > 1
+        && matches!(
+            op.phase,
+            TableSplitPhase::Preparing | TableSplitPhase::Sealing
+        )
+    {
+        super::drive_split(consensus, term, op, None)?;
+        return Ok(true);
+    }
+    let source = store
+        .find_replica_group(op.source_group.group_id)?
         .ok_or(Error::NotFound)?;
-    let source_addr = parse_agent_addr(&source_agent.rpc_addr)?;
-    let source_client = build_table_client(consensus, source_addr)?;
+    let binding = binding::resolve(consensus, term, &op, source.clone())?;
+    let source_agent = store
+        .find_agent_by_replica_id(source.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    let source_client = binding::client(consensus, &source, &source_agent)?;
 
     match op.phase {
         TableSplitPhase::Purging => {
-            let target_clients = resolve_independent_target_clients(
+            let target_client = resolve_target_primary(
                 consensus,
                 store,
-                &op.target_group,
-                op.source_leader_replica,
+                binding
+                    .as_ref()
+                    .map_or(&op.target_group, |b| b.target.as_ref()),
+                source.leader_replica,
             )?;
-            finalize_committed_split(consensus, &op, &source_client, &target_clients, true)?;
+            finalize_committed_split(
+                consensus,
+                &op,
+                &source_client,
+                Some(&target_client),
+                binding.as_ref(),
+            )?;
         }
+        TableSplitPhase::Sealing => return Err(Error::conflict("invalid standalone seal").into()),
         TableSplitPhase::Preparing | TableSplitPhase::Aborting => {
             // In Preparing/Aborting, FlipPartitionDirectory has NOT committed in Raft.
             // Commit AbortTableSplit (blocking any stale flip) and conditionally unfence source.
@@ -217,6 +236,46 @@ pub fn reconcile_table_split(
         }
     }
     Ok(true)
+}
+
+pub(super) fn recovered_reply(
+    store: &ControllerStore,
+    req: &SplitPartitionRequest,
+    previous: TableSplitOp,
+) -> Result<SplitPartitionReply> {
+    let directory = store
+        .get_partition_directory(req.table_id)?
+        .ok_or(Error::NotFound)?;
+    if req.partition_id != previous.source_partition.id
+        || req
+            .expected_epoch
+            .is_some_and(|epoch| epoch != previous.expected_epoch)
+        || req
+            .split_key
+            .as_ref()
+            .is_some_and(|key| key != &previous.split_key)
+        || directory.epoch != previous.expected_epoch + 1
+    {
+        return Err(Error::conflict(
+            "previous split reconciled, refresh the directory",
+        ));
+    }
+    let partition = |id| {
+        directory
+            .partitions
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or(Error::NotFound)
+    };
+    Ok(SplitPartitionReply {
+        table_id: req.table_id,
+        epoch: directory.epoch,
+        split_key: previous.split_key,
+        lower_partition: partition(previous.source_partition.id)?,
+        upper_partition: partition(previous.new_partition_id)?,
+        directory,
+    })
 }
 
 /// Aggregate failure returned by [`reconcile_all_table_splits`] when one or more

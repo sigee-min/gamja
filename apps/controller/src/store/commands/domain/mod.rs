@@ -32,6 +32,8 @@ use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 pub enum TableSplitPhase {
     /// Split allocated and persisted before source fencing / target cutover.
     Preparing,
+    /// Authoritative catch-up finished. Only idempotent target sealing remains before flip.
+    Sealing,
     /// `FlipPartitionDirectory` committed atomically in Raft; source range purge must drain.
     Purging,
     /// Split aborted in Raft (flip guaranteed not committed); conditional source unfence pending.
@@ -63,8 +65,7 @@ pub struct TableSplitOp {
     #[serde(default)]
     pub expected_schema_version: u64,
     pub source_partition: contracts::table::PartitionRange,
-    pub source_group_id: contracts::table::ReplicaGroupId,
-    pub source_leader_replica: contracts::replication::ReplicaId,
+    pub source_group: ReplicaGroupRecord,
     pub split_key: Vec<u8>,
     pub new_partition_id: contracts::table::PartitionId,
     pub target_group: ReplicaGroupRecord,
@@ -81,7 +82,7 @@ impl TableSplitOp {
         }
         self.table_id.validate()?;
         self.source_partition.validate()?;
-        self.source_group_id.validate()?;
+        self.source_group.validate()?;
         self.new_partition_id.validate()?;
         self.target_group.validate()?;
         if self.source_partition.table_id != self.table_id {
@@ -102,15 +103,19 @@ impl TableSplitOp {
                 "table split_key must lie strictly inside source partition".into(),
             ));
         }
-        if self.target_group.members.is_empty()
+        if self.source_partition.group_id != self.source_group.group_id
+            || self.source_group.group_id == self.target_group.group_id
             || self
-                .target_group
+                .source_group
                 .members
-                .contains(&self.source_leader_replica)
+                .iter()
+                .any(|m| self.target_group.members.contains(m))
+            || self.owner_token != self.op_id
+            || self.expected_epoch == u64::MAX
+            || self.source_partition.id == self.new_partition_id
         {
             return Err(model::Error::InvalidArgument(
-                "table split target group must have independent replicas distinct from source leader"
-                    .into(),
+                "invalid split ownership, epoch or group binding".into(),
             ));
         }
         Ok(())
@@ -286,6 +291,12 @@ pub enum ControllerCommand {
     },
     /// Persist a durable online partition split operation in Raft before issuing fencing RPCs.
     BeginTableSplit { op: Box<TableSplitOp> },
+    /// Persist catch-up completion before retiring the replicated target import.
+    SealTableSplit {
+        table_id: TableId,
+        op_id: u64,
+        groups: Box<[ReplicaGroupRecord; 2]>,
+    },
     /// Atomically abort a non-committed split operation in Raft before conditionally unfencing source.
     AbortTableSplit { table_id: TableId, op_id: u64 },
     /// Remove a completed or aborted split operation record after cleanup finishes.
