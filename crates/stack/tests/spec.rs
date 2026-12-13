@@ -754,3 +754,40 @@ fn equivalent_policy_errors_follow_the_input_representation() {
         );
     }
 }
+
+#[test]
+fn oversized_policy_strings_and_keys_are_rejected_before_copying() {
+    let payload = "x".repeat(8 * MAX_SPEC_BYTES);
+    for policy in [
+        PolicyDocument::JsonString(format!(r#"{{"data":"{payload}"}}"#)),
+        PolicyDocument::JsonString(format!(
+            r#"{{"data":"{}"}}"#,
+            r"\uAC00".repeat(MAX_SPEC_BYTES / 2)
+        )),
+        PolicyDocument::Object(json!({(payload): true})),
+    ] {
+        let mut spec = shop();
+        spec.buckets.get_mut("assets").unwrap().policy = Some(policy);
+        let stats = allocation_counter::measure(|| {
+            assert_error(
+                &validate(&spec).unwrap_err(),
+                SpecErrorKind::InputTooLarge,
+                "",
+            );
+        });
+        assert!(stats.bytes_total < MAX_SPEC_BYTES as u64 / 4, "{stats:?}");
+    }
+}
+
+#[test]
+fn policy_budget_counts_normalized_json_and_preserves_string_whitespace() {
+    let mut spec = shop();
+    let padding = " ".repeat(MAX_SPEC_BYTES);
+    spec.buckets.get_mut("assets").unwrap().policy = Some(PolicyDocument::JsonString(format!(
+        r#"{{{padding}"data":{padding}"a \" b\u0020c"}}"#
+    )));
+    let validated = validate(&spec).unwrap();
+    spec.buckets.get_mut("assets").unwrap().policy =
+        Some(PolicyDocument::Object(json!({"data": "a \" b c"})));
+    assert_eq!(digest(&validated), digest(&validate(&spec).unwrap()));
+}

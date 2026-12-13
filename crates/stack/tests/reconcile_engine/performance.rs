@@ -268,3 +268,28 @@ fn nested_field_allocation_counts() {
         );
     }
 }
+
+#[test]
+fn canonical_sinks_reject_changed_key_order_on_replay() {
+    #[derive(Default)]
+    struct Alternating(std::cell::Cell<bool>);
+
+    impl serde::Serialize for Alternating {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut entries = [("a", 1), ("b", 2)];
+            if self.0.replace(!self.0.get()) {
+                entries.reverse();
+            }
+            serializer.collect_map(entries)
+        }
+    }
+
+    assert!(matches!(
+        canonical_json_bytes(&Alternating::default()),
+        Err(EngineError::Serialization(_))
+    ));
+    assert!(matches!(
+        canonical_json_digest(&Alternating::default()),
+        Err(EngineError::Serialization(_))
+    ));
+}

@@ -41,6 +41,7 @@ impl Budget<'_> {
         let value = match policy {
             PolicyDocument::Object(value) => value,
             PolicyDocument::JsonString(raw) => {
+                check_json_budget(raw, self.remaining)?;
                 self.parsed.push(serde_json::from_str(raw).ok());
                 let Some(Some(value)) = self.parsed.last() else {
                     return self.string(raw);
@@ -54,7 +55,9 @@ impl Budget<'_> {
             bytes: Vec::new(),
             limit: self.remaining,
         };
-        crate::canonical::emit(&mut text, value)?;
+        // Key order cannot affect the quoted length: JSON punctuation separates
+        // members. Stream borrowed Value keys without constructing a sort index.
+        serde_json::to_writer(&mut text, value)?;
         self.string(std::str::from_utf8(&text.bytes).map_err(|_| oversized())?)
     }
 
@@ -64,6 +67,48 @@ impl Budget<'_> {
         }
         self.charge(quoted_len(text, false))
     }
+}
+
+// Bound the input to Value deserialization without copying or compacting it.
+// Count decoded string bytes, one byte per number (which can shrink),
+// and skip whitespace outside strings. Serde still owns syntax validation and
+// the writer below enforces the exact normalized length.
+fn check_json_budget(raw: &str, mut remaining: usize) -> Result<()> {
+    if raw.len() <= remaining {
+        return Ok(());
+    }
+    let mut bytes = raw.bytes().peekable();
+    let mut quoted = false;
+    while let Some(byte) = bytes.next() {
+        let mut cost = 1;
+        match byte {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => {
+                if bytes.next() == Some(b'u') {
+                    let mut unit = 0u32;
+                    for _ in 0..4 {
+                        let digit = bytes
+                            .next()
+                            .and_then(model::hex::nibble)
+                            .ok_or_else(oversized)?;
+                        unit = (unit << 4) | u32::from(digit);
+                    }
+                    // A surrogate pair needs four UTF-8 bytes, two per half.
+                    cost = char::from_u32(unit).map_or(2, char::len_utf8);
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' if !quoted => continue,
+            b'-' | b'0'..=b'9' if !quoted => {
+                while bytes
+                    .next_if(|b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+                    .is_some()
+                {}
+            }
+            _ => {}
+        }
+        remaining = remaining.checked_sub(cost).ok_or_else(oversized)?;
+    }
+    Ok(())
 }
 
 struct PolicyText {
