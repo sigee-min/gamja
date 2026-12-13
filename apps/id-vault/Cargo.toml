@@ -26,6 +26,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+branch = { path = "../../crates/branch" }
 pki = { path = "../../crates/pki" }
 base64.workspace = true
 gamja-agent = { path = "../agent" }

@@ -33,11 +33,23 @@ const WATCH_REPLY_FLAG_HAS_LEADER_ID: u8 = 1 << 2;
 const WATCH_REPLY_FLAG_HAS_LEADER_ADDR: u8 = 1 << 3;
 const WATCH_REPLY_FLAG_NOOP: u8 = 1 << 4;
 const WATCH_REPLY_FLAG_HAS_NEXT_CURSOR: u8 = 1 << 5;
+const WATCH_REPLY_FLAG_FEATURES: u8 = 1 << 6;
+const MAX_FEATURE_NAME_BYTES: usize = 128;
+
+pub(super) fn write_features(writer: &mut BinaryWriter, features: &[String]) -> Result<()> {
+    writer.write_len_u8(features.len(), u8::MAX as usize, "active_features")?;
+    for feature in features {
+        writer.write_str_u16(feature, MAX_FEATURE_NAME_BYTES, "feature", WIRE_ENDIAN)?;
+    }
+    Ok(())
+}
+
 const WATCH_REPLY_FLAGS_VALID: u8 = WATCH_REPLY_FLAG_HAS_DELTA
     | WATCH_REPLY_FLAG_HAS_SNAPSHOT
     | WATCH_REPLY_FLAG_HAS_LEADER_ID
     | WATCH_REPLY_FLAG_HAS_LEADER_ADDR
     | WATCH_REPLY_FLAG_NOOP
+    | WATCH_REPLY_FLAG_FEATURES
     | WATCH_REPLY_FLAG_HAS_NEXT_CURSOR;
 
 fn write_snapshot_cursor(writer: &mut BinaryWriter, cursor: SnapshotResyncCursor) {
@@ -346,6 +358,9 @@ pub fn encode_watch_topology_delta_reply(reply: &WatchTopologyDeltaReply) -> Res
     };
 
     let mut flags = 0u8;
+    if reply.active_features.is_some() {
+        flags |= WATCH_REPLY_FLAG_FEATURES;
+    }
     if reply.leader_id != ZERO_REPLICA_ID {
         flags |= WATCH_REPLY_FLAG_HAS_LEADER_ID;
     }
@@ -399,6 +414,9 @@ pub fn encode_watch_topology_delta_reply(reply: &WatchTopologyDeltaReply) -> Res
                 && flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0
             {
                 write_snapshot_cursor(writer, cursor);
+            }
+            if let Some(features) = &reply.active_features {
+                write_features(writer, features)?;
             }
             Ok(())
         },
@@ -491,8 +509,23 @@ pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDe
     } else {
         None
     };
+    let active_features = if flags & WATCH_REPLY_FLAG_FEATURES != 0 {
+        let count = reader.read_u8()?;
+        let mut features = Vec::with_capacity(count.into());
+        for _ in 0..count {
+            features.push(
+                reader
+                    .read_str_u16(MAX_FEATURE_NAME_BYTES, "feature", WIRE_ENDIAN)?
+                    .to_owned(),
+            );
+        }
+        Some(features)
+    } else {
+        None
+    };
     reader.finish()?;
     Ok(WatchTopologyDeltaReply {
+        active_features,
         revision,
         epoch,
         leader_id,

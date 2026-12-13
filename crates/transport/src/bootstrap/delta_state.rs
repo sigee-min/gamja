@@ -28,6 +28,7 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterMapState {
     loaded: bool,
+    active_features: Arc<[String]>,
     revision: u64,
     cluster_epoch: u64,
     agents: BTreeMap<ReplicaId, AgentRecord>,
@@ -85,24 +86,31 @@ impl ClusterMapState {
             ));
         }
         if let Some(full) = reply.full_snapshot {
-            return self.replace_from_snapshot(full).map(|()| true);
-        }
-        let outcome = match reply.delta {
-            Some(delta) => self.apply_delta(delta),
-            None if self.loaded
-                && reply.revision == self.revision
-                && reply.epoch == self.cluster_epoch =>
-            {
-                Ok(false)
+            self.replace_from_snapshot(full)?;
+        } else {
+            let outcome = match reply.delta {
+                Some(delta) => self.apply_delta(delta),
+                None if self.loaded
+                    && reply.revision == self.revision
+                    && reply.epoch == self.cluster_epoch =>
+                {
+                    Ok(false)
+                }
+                None => Err(Error::Conflict(
+                    "cluster map no-op reply does not match local revision/epoch".into(),
+                )),
+            };
+            if outcome.is_err() {
+                self.reset();
             }
-            None => Err(Error::Conflict(
-                "cluster map no-op reply does not match local revision/epoch".into(),
-            )),
-        };
-        if outcome.is_err() {
-            self.reset();
+            if !outcome? && reply.active_features.is_none() {
+                return Ok(false);
+            }
         }
-        outcome
+        if let Some(features) = reply.active_features {
+            self.active_features = features.into();
+        }
+        Ok(true)
     }
 
     fn replace_from_snapshot(&mut self, full: ClusterMapEpoch) -> Result<()> {
@@ -123,6 +131,7 @@ impl ClusterMapState {
             .collect();
         *self = Self {
             loaded: true,
+            active_features: std::mem::take(&mut self.active_features),
             revision: full.revision,
             cluster_epoch: full.epoch,
             agents,
@@ -266,6 +275,11 @@ impl SharedClusterMap {
     /// Run `f` against the current local state (no network I/O under the lock).
     pub fn read<R>(&self, f: impl FnOnce(&ClusterMapState) -> R) -> R {
         f(&self.inner.state.lock())
+    }
+
+    /// Last complete gate snapshot accepted with this map.
+    pub fn active_features(&self) -> Arc<[String]> {
+        self.read(|state| state.active_features.clone())
     }
 
     /// Materialized [`ClusterMapEpoch`] view, or `None` until a full snapshot is loaded.

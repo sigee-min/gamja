@@ -9,6 +9,7 @@ mod commands;
 mod queries;
 mod queries_ops;
 mod queries_topology;
+pub use queries_topology::TopologyWatch;
 mod replica_term_policy;
 mod replication;
 mod snapshot;

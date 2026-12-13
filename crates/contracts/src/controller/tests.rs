@@ -227,6 +227,7 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         leader_addr: "10.0.0.1:7443".into(),
         delta: Some(delta),
         full_snapshot: None,
+        active_features: None,
         next_snapshot_cursor: None,
     });
 
@@ -525,6 +526,7 @@ fn base_version_json_dto_compatibility() {
         leader_addr: "https://127.0.0.1:7443".into(),
         delta: Some(delta),
         full_snapshot: Some(snapshot.clone()),
+        active_features: None,
         next_snapshot_cursor: Some(SnapshotResyncCursor {
             snapshot_revision: 42,
             agent_offset: 1,

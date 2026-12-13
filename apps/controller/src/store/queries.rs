@@ -649,15 +649,18 @@ mod tests {
         snapshot.topology.meta.revision = 4;
         snapshot.topology.meta.cluster_epoch = 1;
         let ring = |from, to, upserted, removed, unavailable| {
-            Arc::new(TopologyDelta {
-                from_revision: from,
-                to_revision: to,
-                epoch: 1,
-                upserted_agents: upserted,
-                removed_agents: removed,
-                unavailable_replicas: unavailable,
-                ..TopologyDelta::default()
-            })
+            (
+                Arc::new(TopologyDelta {
+                    from_revision: from,
+                    to_revision: to,
+                    epoch: 1,
+                    upserted_agents: upserted,
+                    removed_agents: removed,
+                    unavailable_replicas: unavailable,
+                    ..TopologyDelta::default()
+                }),
+                None,
+            )
         };
         // rev 1->2: fence agents 2, 3 and 4; rev 2->3: agent 2 recovers; rev 3->4: agent 3 removed.
         let entries = &mut snapshot.topology.delta_ring.entries;
@@ -689,7 +692,7 @@ mod tests {
                 Arc::new(agent_rec(4, NodeState::Maintenance)),
             ]
         };
-        let (rev, _, delta, full) = store.watch_topology_delta(1, None, |_| merged());
+        let (rev, _, delta, full, _) = store.watch_topology_delta(1, None, |_| merged());
         assert_eq!(rev, 4);
         assert!(full.is_none());
         let delta = delta.unwrap();
@@ -697,7 +700,7 @@ mod tests {
         assert_eq!(delta.unavailable_replicas, vec![ReplicaId([4; 16])]);
         delta.validate().unwrap();
 
-        let (_, _, _, full) = store.watch_topology_delta(0, None, |_| merged());
+        let (_, _, _, full, _) = store.watch_topology_delta(0, None, |_| merged());
         assert_eq!(
             full.unwrap().unavailable_replicas,
             delta.unavailable_replicas

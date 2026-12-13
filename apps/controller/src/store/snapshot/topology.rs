@@ -26,7 +26,8 @@ use std::{collections::BTreeMap, sync::Arc};
 /// to KV storage and therefore starts empty when rebuilding a snapshot from disk.
 #[derive(Clone, Debug, Eq)]
 pub(in crate::store) struct EphemeralDeltaRing {
-    pub(in crate::store) entries: PersistentMap<u64, Arc<TopologyDelta>>,
+    pub(in crate::store) entries:
+        PersistentMap<u64, (Arc<TopologyDelta>, Option<Arc<ClusterFeatureGate>>)>,
     pub(in crate::store) max_entries: usize,
 }
 
@@ -154,8 +155,10 @@ impl TopologySnapshot {
             Vec::new(),
             |p| p.policy_id.as_str(),
         );
-        if let Some(gate) = delta.feature_gate {
-            self.feature_gate = Arc::new(gate);
+        // Keep the exact gate at its revision for bounded and coalesced watches.
+        let gate_update = delta.feature_gate.map(Arc::new);
+        if let Some(gate) = &gate_update {
+            self.feature_gate = gate.clone();
         }
 
         if record_ring {
@@ -177,7 +180,7 @@ impl TopologySnapshot {
             let max_ring = self.delta_ring.max_entries.max(1);
             self.delta_ring
                 .entries
-                .insert(topo_delta.to_revision, Arc::new(topo_delta));
+                .insert(topo_delta.to_revision, (Arc::new(topo_delta), gate_update));
             while self.delta_ring.entries.len() > max_ring {
                 self.delta_ring.entries.pop_first();
             }

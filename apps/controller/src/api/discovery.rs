@@ -82,6 +82,7 @@ async fn wait_for_revision(consensus: &ConsensusEngine, since_revision: u64, wai
 pub(super) async fn handle_watch_delta(
     state: Arc<ApiState>,
     req: WatchTopologyDeltaRequest,
+    include_features: bool,
 ) -> ControllerHttpResponse {
     if let Err(err) = req.validate() {
         return error_response(err);
@@ -112,7 +113,7 @@ pub(super) async fn handle_watch_delta(
         } else {
             req.since_revision
         };
-        let (revision, epoch, delta, full_snapshot) = match ephemeral.watch_topology_delta(
+        let (revision, epoch, delta, full_snapshot, gate) = match ephemeral.watch_topology_delta(
             consensus.as_ref(),
             query_since,
             req.max_delta_entries,
@@ -127,6 +128,9 @@ pub(super) async fn handle_watch_delta(
             leader_addr: leader_addr.to_string(),
             delta,
             full_snapshot,
+            active_features: gate
+                .filter(|_| include_features)
+                .map(|g| g.active_features.clone()),
             next_snapshot_cursor: None,
         };
         if reply.full_snapshot.is_some() {
@@ -145,7 +149,7 @@ pub(super) async fn handle_watch_delta(
             Err(_) if reply.delta.is_some() => {
                 // Covered incremental delta exceeded the binary frame budget; fall back cleanly
                 // to the bounded paged full-resync path instead of failing closed.
-                let (full_rev, full_epoch, full_delta, full_snap) =
+                let (full_rev, full_epoch, full_delta, full_snap, gate) =
                     match ephemeral.watch_topology_delta(consensus.as_ref(), 0, None) {
                         Ok(res) => res,
                         Err(err) => return error_response(err),
@@ -157,6 +161,9 @@ pub(super) async fn handle_watch_delta(
                     leader_addr: leader_addr.to_string(),
                     delta: full_delta,
                     full_snapshot: full_snap,
+                    active_features: gate
+                        .filter(|_| include_features)
+                        .map(|g| g.active_features.clone()),
                     next_snapshot_cursor: None,
                 };
                 match contracts::controller::binary_codec::encode_full_resync_page(

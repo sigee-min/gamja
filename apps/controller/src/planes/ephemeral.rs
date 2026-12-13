@@ -13,7 +13,7 @@ use crate::{
 };
 use contracts::{
     agent::{AgentStatus, MaintenanceKind},
-    controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus, TopologyDelta},
+    controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus},
     events::{CloudEvent, EventSeverity},
     ops::{ClusterTelemetrySummary, RollupWindow},
     replication::ReplicaId,
@@ -276,7 +276,7 @@ pub trait EphemeralControlPlane: Send + Sync {
         durable: &dyn DurableControlPlane,
         since_revision: u64,
         max_delta_entries: Option<usize>,
-    ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)>;
+    ) -> Result<crate::store::TopologyWatch>;
 
     /// Build an epoch-stamped `ClusterMapEpoch` combining durable topology with volatile liveness.
     fn cluster_map_epoch(&self, durable: &dyn DurableControlPlane) -> Result<ClusterMapEpoch>;
@@ -440,7 +440,7 @@ impl EphemeralControlPlane for EphemeralRuntime {
         durable: &dyn DurableControlPlane,
         since_revision: u64,
         max_delta_entries: Option<usize>,
-    ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
+    ) -> Result<crate::store::TopologyWatch> {
         let store = durable.store();
         Ok(
             store.watch_topology_delta(since_revision, max_delta_entries, |durable_agents| {

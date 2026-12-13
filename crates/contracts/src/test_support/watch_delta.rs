@@ -38,6 +38,7 @@ pub fn watch_delta_snapshot_body(
             replica_groups: replica_groups.to_vec(),
             unavailable_replicas,
         }),
+        active_features: None,
         next_snapshot_cursor: None,
     };
     let cursor = request

@@ -316,7 +316,15 @@ async fn handle_discovery_route(
                 return error_json(401, "mTLS SPIFFE peer certificate required");
             }
             match parse_binary_body(&req, binary_codec::decode_watch_topology_delta_request) {
-                Ok(body) => discovery::handle_watch_delta(state, body).await,
+                Ok(body) => {
+                    discovery::handle_watch_delta(
+                        state,
+                        body,
+                        req.content_type
+                            .eq_ignore_ascii_case(contracts::controller::WATCH_BINARY_CONTENT_TYPE),
+                    )
+                    .await
+                }
                 Err(resp) => resp,
             }
         }

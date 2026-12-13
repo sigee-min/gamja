@@ -74,6 +74,7 @@ fn reply(revision: u64, epoch: u64) -> WatchTopologyDeltaReply {
         leader_addr: "https://127.0.0.1:7443".into(),
         delta: None,
         full_snapshot: None,
+        active_features: None,
         next_snapshot_cursor: None,
     }
 }
@@ -219,6 +220,7 @@ fn gaps_resync_flags_and_partial_pages_fail_closed() {
     let mut paged = loaded(snap.clone());
     let before = paged.clone();
     let partial = WatchTopologyDeltaReply {
+        active_features: None,
         next_snapshot_cursor: Some(SnapshotResyncCursor {
             snapshot_revision: 12,
             agent_offset: 1,

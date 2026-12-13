@@ -165,6 +165,15 @@ pub(crate) fn verify_and_activate_upgrade(
         if compare_semver(&gate.min_node_version, target_version).is_lt() {
             gate.min_node_version = target_version.to_owned();
         }
+        // Persisted gates can predate controller support for new formats.
+        let branch_frame = contracts::controller::BRANCH_FRAME_V2;
+        if !gate
+            .supported_features
+            .iter()
+            .any(|name| name == branch_frame)
+        {
+            gate.supported_features.push(branch_frame.into());
+        }
         gate.active_features = gate.supported_features.clone();
         let now_ms = now_ms();
         let audit = AuditInput {

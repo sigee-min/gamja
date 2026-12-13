@@ -2406,6 +2406,7 @@ version = "0.1.0"
 dependencies = [
  "auth",
  "base64 0.22.1",
+ "branch",
  "bytes",
  "contracts",
  "gamja-agent",

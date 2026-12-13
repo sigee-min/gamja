@@ -16,7 +16,7 @@ use contracts::{
     agent::{
         AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
     },
-    controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus, TopologyDelta},
+    controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus},
     ops::{ClusterTelemetrySummary, RollupWindow},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
@@ -301,7 +301,7 @@ fn ephemeral_plane_absorbs_heartbeats_events_and_telemetry_with_zero_raft_wal_sy
     assert_eq!(telemetry.healthy_nodes, 1);
     assert_eq!(telemetry.total_capacity_bytes, 1024 * 1024);
 
-    let (rev, _epoch, delta, full) = runtime.watch_topology_delta(durable, 0, None)?;
+    let (rev, _epoch, delta, full, _) = runtime.watch_topology_delta(durable, 0, None)?;
     assert_eq!(rev, rev_before);
     assert!(delta.is_some() && full.is_some());
     assert_eq!(full.unwrap().agents[0].last_heartbeat_ms, 20_049);
@@ -423,7 +423,7 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         durable: &dyn DurableControlPlane,
         since_revision: u64,
         max_delta_entries: Option<usize>,
-    ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
+    ) -> Result<crate::store::TopologyWatch> {
         Ok(durable
             .store()
             .watch_topology_delta(since_revision, max_delta_entries, |agents| agents.to_vec()))
