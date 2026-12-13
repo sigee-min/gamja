@@ -110,12 +110,11 @@ NON_RUST_PACKAGE_INPUTS = {
     "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",)),
     **dict.fromkeys(("tools/ci/deploy_release.py", "tools/ci/release.py"),
                     InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",))),
-    **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py"),
-                    InputOwner(units=("pipeline_tests",))),
+    **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py",
+                     "tools/ci/test_metrics.py"), InputOwner(units=("metrics_tests",))),
     "tools/ci/evidence.py": InputOwner(units=("pipeline_tests",)),
-    "tools/ci/sticky_comment.cjs": InputOwner(units=("pipeline_tests",)),
-    "tools/ci/test_sticky_comment.mjs": InputOwner(units=("pipeline_tests",)),
-    "tools/ci/test_metrics.py": InputOwner(units=("pipeline_tests",)),
+    **dict.fromkeys(("tools/ci/sticky_comment.cjs", "tools/ci/test_sticky_comment.mjs"),
+                    InputOwner(units=("sticky_tests",))),
     "tools/ci/seccomp_profile.py": InputOwner(units=("deploy",)),
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests"), runtime_tests=("contracts",)),
@@ -381,6 +380,8 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     signals = {
         "lint": True, "web": web, "console": console, "smoke": full,
         "workflow": workflow, "pipeline_tests": workflow or "pipeline_tests" in units,
+        "sticky_tests": workflow or "sticky_tests" in units,
+        "metrics_tests": workflow or "metrics_tests" in units,
         "affected_tests": workflow or "affected_tests" in units or bool(tests.keys() & SPAWN_BINARIES.keys()),
     }
     selected = packages | fixed

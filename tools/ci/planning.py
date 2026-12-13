@@ -120,7 +120,7 @@ def _validate_scope(scope):
                 or len(set(values)) != len(values)):
             raise SystemExit(f"Invalid scope list: {key}")
     for key in ("lint", "lint_compile", "web", "full", "smoke", "lint_ui", "build_ui", "dag", "console",
-                "pipeline_tests", "affected_tests", "workflow", "metrics_hotpath"):
+                "pipeline_tests", "affected_tests", "sticky_tests", "metrics_tests", "workflow", "metrics_hotpath"):
         if type(scope[key]) is not bool:
             raise SystemExit(f"Invalid scope flag: {key}")
     if scope["lint_compile"] != bool(scope["clippy_packages"] or scope["console"] or scope["pipeline_tests"]):
@@ -312,6 +312,7 @@ def verify_publication(plan):
         raise SystemExit("Inconsistent build scope")
     if scope["full"] and not (build and scope["web"] and scope["lint"] and scope["smoke"]
                               and scope["dag"] and scope["console"] and scope["pipeline_tests"]
+                              and scope["sticky_tests"] and scope["metrics_tests"]
                               and scope["affected_tests"] and scope["workflow"] and scope["metrics_hotpath"]
                               and scope["deploy_checks"] == ["docker", "helm"]
                               and METRICS_UNIT in scope["fixed_units"] and not scope["excluded"]

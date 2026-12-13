@@ -861,7 +861,7 @@ class WorkflowTests(unittest.TestCase):
 
         scope = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], _metadata())
         plan = planning.create_plan(scope)
-        for unit in ["web-install", "web-build", "web-test", "web-audit", "web-types", "sticky", "dist"]:
+        for unit in ["web-install", "web-build", "web-test", "web-audit", "web-types", "dist"]:
             with mock.patch.object(runner.JobRunner, "phase", side_effect=lambda key, cmd: int(key == unit)):
                 self.assertEqual(web.execute(plan, "check"), 1, unit)
 
@@ -1061,7 +1061,7 @@ class WorkflowTests(unittest.TestCase):
         commands = lint.commands(scope)
         self.assertEqual(commands["workspace-hack"], ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"])
         self.assertEqual(set(commands), {"workspace-hack", "dag", "workflow", "pipeline-tests", "affected-tests",
-                                        "filters", "audit", "deny", "clippy", "console"})
+                                        "filters", "audit", "deny", "clippy", "console", "sticky", "metrics-tests"})
         self.assertIn("required plan fan-out", self._errors(CI_YML.replace("run: python3 tools/ci/lint.py", "run: true")))
 
     def test_setup_follows_selected_targets(self) -> None:
@@ -1329,7 +1329,28 @@ class CacheReplayTests(unittest.TestCase):
                 server.shutdown()
 
 
+TREE_CHECKS = {
+    "tree_faults::checksums_versions_lengths_and_large_counts_fail_with_bounded_reads",
+    "tree_faults::ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed",
+}
+
+
 class TierTests(unittest.TestCase):
+    def test_fast_discovery_requires_tree_checks_but_defers_injection_and_restart(self):
+        injection = "fault_matrix::injected_io_faults_during_object_publication_fence_and_recover_atomically"
+        restart = "branch_create_failure_publishes_nothing_and_same_id_retry_converges_after_restart"
+        case = {"ignored": False, "filter-match": {"status": "matches"}}
+        suites = {
+            "volume::integration": {"status": "listed", "testcases": dict.fromkeys(TREE_CHECKS, case)},
+            "pool::integration": {"status": "listed", "testcases": {injection: case, restart: case}},
+        }
+        data = {"rust-suites": suites}
+        required = {"volume::integration " + name for name in TREE_CHECKS}
+        tiers.validate_inventory(data, [required], fast_only=True)
+        for name in required | {"pool::integration " + n for n in (injection, restart)}:
+            with self.assertRaisesRegex(ValueError, "uncovered or extra"):
+                tiers.validate_inventory(data, [required ^ {name}], fast_only=True)
+
     def test_queue_free_critical_path_and_peak(self):
         import evidence
 
@@ -1657,6 +1678,7 @@ class ExecutionTests(unittest.TestCase):
         ):
             with self.subTest(dag=dag, pipeline_tests=pipeline_tests, exit_code=exit_code):
                 scope = dict(dag=dag, pipeline_tests=pipeline_tests, affected_tests=False,
+                             sticky_tests=False, metrics_tests=False,
                              workflow=False, full=False, fallback="", lint_compile=pipeline_tests, clippy_packages=[], console=False, smoke=False)
                 plan = {"scope": scope, "phase_seconds": ci_policy.PHASE_SECONDS}
 
@@ -2132,7 +2154,13 @@ class ExecutionTests(unittest.TestCase):
             self.assertTrue(pathlib.Path(cmd[cmd.index("--binaries-metadata") + 1]).is_file())
             expr = cmd[cmd.index("-E") + 1]
             self.assertIn("default()", expr)
-            self.assertIn("restart", expr)
+            if name.startswith("inventory"):
+                self.assertNotIn("test(/", expr)
+            elif "package(=volume)" in expr:
+                pattern = re.search(r"package\(=volume\) & test\(/(.+?)/\)", expr)[1]
+                self.assertRegex("transaction::drained_overlay_group_write_fault_fences_store_and_keeps_acknowledged_kv", pattern)
+                for case in TREE_CHECKS:
+                    self.assertNotRegex(case, pattern)
             pkgs = re.findall(r"package\(=([^)]+)\)", expr)
             ids = targets.binary_ids({pkg: scope["targets"][pkg] for pkg in pkgs})
             if stdout_path:

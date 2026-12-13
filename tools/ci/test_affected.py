@@ -124,6 +124,29 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(mixed["targets"]["mid"], ["lib", "test:only"])
         self.assertNotIn("leaf", mixed["targets"])
 
+    def test_direct_ci_unit_suites(self):
+        suites = {
+            "sticky": (["sticky_comment.cjs", "test_sticky_comment.mjs"],
+                       ["node", "--test", "tools/ci/test_sticky_comment.mjs"]),
+            "metrics-tests": (["metrics.py", "metrics_report.py", "measurements.py", "test_metrics.py"],
+                              ["python3", "-m", "unittest", "tools/ci/test_metrics.py"]),
+        }
+        for label, (files, command) in suites.items():
+            for file in files:
+                with self.subTest(file=file):
+                    scope = self.scope("tools/ci/" + file)
+                    plan = planning.create_plan(scope)
+                    commands = lint.commands(scope)
+                    self.assertEqual(commands.keys() & suites.keys(), {label})
+                    self.assertEqual(commands[label], command)
+                    self.assertIn(label, plan["phase_seconds"])
+                    self.assertFalse(plan["active_jobs"])
+                    self.assertFalse(any(scope[k] for k in ("web", "console", "build_ui", "lint_ui",
+                                                           "metrics_hotpath", "metrics_binaries")))
+        self.assertFalse(lint.commands(self.scope("README.md")).keys() & suites.keys())
+        for scope in (self.scope("tools/ci/lint.py"), affected.ci_scope([], _metadata(), full=True)):
+            self.assertTrue(suites.keys() <= lint.commands(scope).keys())
+
     def test_empty_and_uncertain(self):
         for path in ("README.md", "docs/guide.md", "apps/website/app/page.tsx"):
             scope = self.scope(path)
@@ -198,6 +221,14 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.metadata = affected.load_workspace_metadata()
+
+    def test_directory_entry_point_owns_its_sibling_modules(self):
+        scope = affected.ci_scope(["crates/sqs/tests/catalog_delete_race/support.rs"], self.metadata)
+        self.assertEqual(scope["targets"], {"sqs": ["test:catalog_delete_race"]})
+
+    def test_tree_faults_owns_fast_integration_target(self):
+        scope = affected.ci_scope(["crates/volume/tests/integration/tree_faults.rs"], self.metadata)
+        self.assertEqual(scope["targets"], {"volume": ["test:integration"]})
 
     def test_volume_replay(self):
         paths = [f"crates/volume/src/journal/approval/{name}.rs" for name in ("executor", "mod")]

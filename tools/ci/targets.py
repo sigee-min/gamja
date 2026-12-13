@@ -68,7 +68,9 @@ def fixture_targets(pkg, paths, available):
         exact = set()
         for key in tests:
             source = Path(available[key]["src_path"]).relative_to(Path(pkg["manifest_path"]).parent)
-            if path == str(source) or path.startswith(str(source.with_suffix("")) + "/"):
+            directory_entry = source.name == "main.rs" and source.parent != Path("tests")
+            modules = source.parent if directory_entry else source.with_suffix("")
+            if path == str(source) or modules in Path(path).parents:
                 exact.add(key)
         if not exact and len(tests) != 1 and path.split("/")[1] != "common":
             raise ValueError(f"unmapped test input {pkg['name']}/{path}")

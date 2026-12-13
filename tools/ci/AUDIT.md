@@ -55,9 +55,9 @@ Compared with fc8e15c94 on main, which has four workflows, 790 lines in CI and 2
 | sticky_comment.cjs | affected.py, ci.yml, github-script, test_pipeline.py, test_sticky_comment.mjs, workflow_checks.py | RUNNER_TEMP |
 | sync_nextest_filters.sh | ci_policy.py, dag.sh, lint.py | --check, --write, BASH_SOURCE, MODE, REPO_ROOT |
 | test_affected.py | affected.py, lint.py (computed), test_pipeline.py | Internal or positional |
-| test_metrics.py | affected.py, execution.py, test_affected.py | Internal or positional |
+| test_metrics.py | affected.py, lint.py, test_affected.py | Internal or positional |
 | test_pipeline.py | lint.py (computed) | CARGO_BUILD_RUSTC, COMPONENTS_JSON, RUSTC, SCCACHE_SERVER_UDS |
-| test_sticky_comment.mjs | affected.py, web.py | ACTIONS_RESULTS_URL, ACTIONS_RUNTIME_TOKEN, CI_CACHE_WRITE, CRLF, MARKER, READ_ONLY, READ_WRITE, RUNNER_TEMP, RUSTC_WRAPPER, SCCACHE_GHA_RW_MODE |
+| test_sticky_comment.mjs | affected.py, lint.py | ACTIONS_RESULTS_URL, ACTIONS_RUNTIME_TOKEN, CI_CACHE_WRITE, CRLF, MARKER, READ_ONLY, READ_WRITE, RUNNER_TEMP, RUSTC_WRAPPER, SCCACHE_GHA_RW_MODE |
 | test_workspace_hack.py | lint.py, test_pipeline.py, workflow_checks.py | Internal or positional |
 | targets.py | affected.py, planning.py, lint.py, archive_build.py, execution.py | Internal or positional |
 | tiers.py | affected.py, archive_build.py, build_checks.py, execution.py, nightly.py, planning.py, test_pipeline.py | Internal or positional |

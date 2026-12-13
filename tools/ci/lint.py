@@ -16,7 +16,9 @@ def commands(scope):
         selected["workspace-hack"] = ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"]
     if scope["workflow"]:
         selected["workflow"] = ["python3", "tools/ci/pipeline.py", "check-workflow"]
-    for name in ("pipeline", "affected"):
+    if scope["sticky_tests"]:
+        selected["sticky"] = ["node", "--test", "tools/ci/test_sticky_comment.mjs"]
+    for name in ("pipeline", "affected", "metrics"):
         if scope[name + "_tests"]:
             selected[name + "-tests"] = ["python3", "-m", "unittest", f"tools/ci/test_{name}.py"]
     if scope["full"] or scope["fallback"]:

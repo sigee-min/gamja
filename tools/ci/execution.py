@@ -181,10 +181,14 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     def expression(profile, pkgs):
         if scope["full"]:
             return profile_expr("fast" if profile == "default" else profile, pkgs)
-        # Mixed Rust harnesses also contain restart and fault scenarios
-        # outside the real-sync profile. Main discovers and runs both sets.
-        return (f"(default() & ({package_filter_expr(pkgs)})) - "
-                "test(/restart|failover|crash|(^|[_:])fault|inject|durability|chaos|kill_9|sigkill/)")
+        expr = f"(default() & ({package_filter_expr(pkgs)}))"
+        # Discover every fast case independently of the run exclusions.
+        if profile != "default":
+            for pkg in pkgs:
+                if names := tiers.PR_DEFERRED.get(pkg):
+                    cases = "|".join(sorted(names))
+                    expr += f" - (package(={pkg}) & test(/(^|::)({cases})$/))"
+        return expr
 
     def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
         extra = ["--run-ignored", "all"] if profile == "default" else []
@@ -313,16 +317,14 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
 
     # The metrics tail runs alone: ci_metrics asserts wall-clock bounds.
     if METRICS_UNIT in units and "archive extract" not in failed:
-        rc = runner.phase(
-            "metrics: ci unittests", ["python3", "-m", "unittest", "tools/ci/test_metrics.py"], env=base_env,
-        )
+        rc = 0
         collect_args = [
             "python3", "tools/ci/metrics.py", "collect", "--bin-dir", str(bin_dir),
             "--binaries", ",".join(scope["metrics_binaries"]),
             "--cargo-lock", "Cargo.lock", "--commit", os.environ.get("GITHUB_SHA", "local"),
             "--out", str(temp / "metrics-current.json"),
         ]
-        if rc == 0 and scope["metrics_hotpath"]:
+        if scope["metrics_hotpath"]:
             hotpath = temp / "hotpath-metrics.json"
             collect_args += ["--hotpath", str(hotpath)]
             rc = runner.phase("metrics: hotpath", [str(bin_dir / HOTPATH_BINARY), "--json-out", str(hotpath)], env=base_env)
