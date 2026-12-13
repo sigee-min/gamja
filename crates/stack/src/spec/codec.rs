@@ -30,7 +30,7 @@ pub fn parse_toml(input: &str) -> Result<StackSpec, SpecError> {
 /// the same policy object upon validation; no new policy grammar is introduced.
 pub fn to_toml(spec: &StackSpec) -> String {
     let mut wire = spec.clone();
-    canonicalize_policies(&mut wire);
+    canonicalize_policies(&mut wire, |raw| serde_json::from_str(raw).ok());
     for policy in wire.policies_mut() {
         if let PolicyDocument::Object(value) = policy {
             value.sort_all_objects();
@@ -43,10 +43,13 @@ pub fn to_toml(spec: &StackSpec) -> String {
     }
 }
 
-pub(super) fn canonicalize_policies(spec: &mut StackSpec) {
+pub(super) fn canonicalize_policies(
+    spec: &mut StackSpec,
+    mut parse: impl FnMut(&str) -> Option<Value>,
+) {
     for policy in spec.policies_mut() {
         if let PolicyDocument::JsonString(raw) = policy
-            && let Ok(value) = serde_json::from_str(raw)
+            && let Some(value) = parse(raw)
         {
             *policy = PolicyDocument::Object(value);
         }

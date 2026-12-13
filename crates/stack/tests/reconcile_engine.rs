@@ -3628,16 +3628,67 @@ async fn retained_removal_verifies_live_bindings_and_preserves_inventory_on_unsa
 }
 
 #[test]
+fn kind_wire_names_are_stable_in_serde_and_addresses() {
+    let names = [
+        "bucket",
+        "bucketPolicy",
+        "table",
+        "rdbDatabase",
+        "rdbRole",
+        "kvCluster",
+        "queue",
+        "function",
+        "iamPolicy",
+        "iamRole",
+        "trigger",
+        "autoIndex",
+    ];
+    assert_eq!(ResourceKind::ALL.map(ResourceKind::as_str), names);
+    for (kind, name) in ResourceKind::ALL.into_iter().zip(names) {
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<ResourceKind>(json!(name)).unwrap(),
+            kind
+        );
+        let addr = ResourceAddr::new(kind, "demo:local");
+        assert_eq!(addr.to_key(), format!("{name}:demo:local"));
+        assert_eq!(ResourceAddr::parse_key(&addr.to_key()), Some(addr));
+    }
+    for invalid in ["unknown", "Bucket", ""] {
+        assert_eq!(ResourceKind::parse(invalid), None);
+        assert_eq!(ResourceAddr::parse_key(&format!("{invalid}:demo")), None);
+        assert!(serde_json::from_value::<ResourceKind>(json!(invalid)).is_err());
+    }
+}
+
+#[test]
 fn canonical_digest_matches_sorted_wire_at_numeric_and_string_boundaries() {
     use stack::engine::{canonical_json_bytes, canonical_json_digest};
-    let value = json!({"z":[{"z":u64::MAX,"a":"a\nb"},true,null], "a":-7});
-    let bytes = br#"{"a":-7,"z":[{"a":"a\nb","z":18446744073709551615},true,null]}"#;
+    // Deliberately emit keys out of order even when serde_json maps are sorted.
+    #[derive(serde::Serialize)]
+    struct Reversed<T> {
+        z: T,
+        a: T,
+    }
+    let nested = Reversed {
+        z: Reversed { z: 4, a: 3 },
+        a: Reversed { z: 2, a: 1 },
+    };
+    let sorted = br#"{"a":{"a":1,"z":2},"z":{"a":3,"z":4}}"#;
+    assert_eq!(canonical_json_bytes(&nested).unwrap(), sorted);
+    assert_eq!(
+        canonical_json_digest(&nested).unwrap().0,
+        model::hex::encode(&model::crypto::sha256(sorted))
+    );
+    let repeated = "a\nb\"\\";
+    let value = json!({"z":[{"z":u64::MAX,"a":repeated},true,null,repeated], "a":i64::MIN});
+    let bytes = br#"{"a":-9223372036854775808,"z":[{"a":"a\nb\"\\","z":18446744073709551615},true,null,"a\nb\"\\"]}"#;
     assert_eq!(canonical_json_bytes(&value).expect("bytes"), bytes);
     assert_eq!(
         canonical_json_digest(&value).expect("digest").0,
         model::hex::encode(&model::crypto::sha256(bytes))
     );
-    let reordered = json!({"a":-7,"z":[{"a":"a\nb","z":u64::MAX},true,null]});
+    let reordered = json!({"a":i64::MIN,"z":[{"a":repeated,"z":u64::MAX},true,null,repeated]});
     assert_eq!(
         canonical_json_digest(&value).expect("digest"),
         canonical_json_digest(&reordered).expect("digest")
