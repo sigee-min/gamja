@@ -27,7 +27,7 @@ Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_K
 
 ### 1. Fork, diff, and merge via `gamja branch`
 
-These operator commands require a cluster with branch creation enabled. A fresh enrolled Compose agent starts with branch creation gated. The HTTPS examples below use the built-in `main` branch and work independently of these commands.
+Branch creation requires `BranchFrameV2`. On a fresh Compose cluster, have the operator complete the upgrade procedure before creating a fork. After checking fleet compatibility with `gamja upgrade plan --target-version <agent-version>`, use `gamja upgrade verify --target-version <agent-version>` to activate compatible features. Activation is irreversible. Confirm that `verified` is true and `feature_gate.active_features` includes `BranchFrameV2`.
 
 ```sh
 # 1. Fork a 10 TB production bucket in < 1 ms (0 bytes copied)
@@ -46,10 +46,10 @@ gamja branch delete exp-rag --json
 
 ### 2. Target branches and timestamps over S3 headers
 
-Upload `dr-runbook.pdf` to the `docs` bucket first. Supply a Unix millisecond timestamp from after the upload for the second read. To read a fork instead, replace `main` with an existing bucket branch such as `exp-rag` before deleting it.
+Upload `dr-runbook.pdf` to the `docs` bucket first. The first GET reads the current object on `main`. For the historical GET, have the operator create a fork after the upload and share its `base_timestamp_ms`. This pins the bucket generation and records its timestamp on the server. A client clock reading alone cannot establish history on a fresh bucket. Keep the fork until the historical read completes.
 
 ```sh
-AS_OF_MS=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
+AS_OF_MS=$(gamja branch create runbook-snapshot --scope bucket:docs --parent main --json | jq -er '.base_timestamp_ms')
 curl -fsS --cacert ./local-data-ca.crt \
   --aws-sigv4 aws:amz:us-east-1:s3 \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
@@ -63,6 +63,8 @@ curl -fsS --cacert ./local-data-ca.crt \
   -H "x-gamja-as-of: $AS_OF_MS" \
   https://localhost/docs/dr-runbook.pdf
 ```
+
+When finished, the operator can release the pin with `gamja branch delete runbook-snapshot --json`.
 
 ### 3. Target branches and timestamps in Table & Vector APIs
 

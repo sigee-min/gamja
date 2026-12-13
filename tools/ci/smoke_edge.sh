@@ -617,12 +617,26 @@ assert_guide_registry() {
   assert_guide_projection llama-weights '{"kind":"oci_repository_tag","repository":"models/llama","reference":"v1"}' /proj/llama
 }
 
+# Use the disposable stack's enrolled admin identity on the internal network.
+guide_operator() {
+  docker run --rm --network "${PROJECT}_gamja-internal" \
+    --mount "type=volume,source=${PROJECT}_console-admin-pki,target=/run/gamja/pki,readonly" \
+    -e GAMJA_CONTROLLER=https://gamja-controller:7443 -e GAMJA_PKI_DIR=/run/gamja/pki \
+    gamja-cli:local --output json "$@"
+}
+
 assert_website_guides() {
   # The all-profile route checks are complete. Release their persistent RPC
   # connections so signed writes can reach the single, connection-limited agent
   # with just the profiles used by the guides (NFS, Registry and Table).
   compose stop gamja-gw-webdav gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-id
   local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
+  # Activate the branch format before provisioning the guide data.
+  local agent_version
+  agent_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "${ROOT}/apps/agent/Cargo.toml")"
+  guide_operator upgrade verify --target-version "${agent_version}" >"${WORK}/guide-upgrade.json"
+  jq -e '.verified and (.feature_gate.active_features | index("BranchFrameV2") != null)' \
+    "${WORK}/guide-upgrade.json" >/dev/null || fail "branch activation failed: $(cat "${WORK}/guide-upgrade.json")"
   local admin_csrf user_csrf ak sk as_of
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
     '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'
@@ -633,10 +647,17 @@ assert_website_guides() {
   assert_guide_registry
   assert_guide_tables
 
-  route guide-docs '200|204' '' "${s3[@]}" -X PUT "${DATA_ORIGIN}/docs"
-  local object="${DATA_ORIGIN}/docs/dr-runbook.pdf"
+  local path bucket object
+  path="$(sed -n 's|^  https://localhost\(/[^/ ]*/[^/ ]*\)$|\1|p' \
+    "${ROOT}/apps/website/content/docs/branching-time-travel.mdx" | sort -u)"
+  [[ "${path}" =~ ^/([a-z0-9-]+)/[a-zA-Z0-9._-]+$ ]] || fail "expected one shared guide object path"
+  bucket="${BASH_REMATCH[1]}"
+  object="${DATA_ORIGIN}${path}"
+  route guide-docs '200|204' '' "${s3[@]}" -X PUT "${DATA_ORIGIN}/${bucket}"
   route guide-runbook 200 '' "${s3[@]}" -X PUT --data-binary runbook "${object}"
-  as_of="$(python3 -c 'import time; print(time.time_ns() // 1000000)')"
+  # Creating the fork indexes the uploaded generation for timestamp reads on main.
+  as_of="$(guide_operator branch create runbook-snapshot --scope "bucket:${bucket}" --parent main |
+    jq -er '.base_timestamp_ms | select(type == "number" and . > 0)')"
   route guide-main 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' "${object}"
   route guide-history 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' -H "x-gamja-as-of: ${as_of}" "${object}"
   grep -Eiq "^x-gamja-as-of: ${as_of}[[:space:]]*$" "${WORK}/guide-history.headers" || fail "missing as-of selector"

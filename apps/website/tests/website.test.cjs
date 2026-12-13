@@ -359,6 +359,16 @@ test("Compose examples use published Edge listeners, profiles and separate sessi
     });
   }
 
+  const [current, history] = branches.match(/^curl .+$/gm);
+  const bucket = new URL(current.match(/https?:\/\/\S+/)[0]).pathname.split("/")[1];
+  assert.ok(branches.includes(
+    "AS_OF_MS=$(gamja branch create runbook-snapshot --scope bucket:" + bucket +
+    " --parent main --json | jq -er '.base_timestamp_ms')",
+  ));
+  assert.ok(current.includes('x-gamja-branch: main'));
+  assert.ok(history.includes('x-gamja-branch: main'));
+  assert.ok(history.includes('x-gamja-as-of: $AS_OF_MS'));
+
   const mount = guide("s3-gpu-mount");
   profile(mount, "gamja-gw-nfs");
   profile(mount, "gamja-gw-registry");
