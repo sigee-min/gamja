@@ -89,6 +89,47 @@ pub(super) fn apply_split_seal_transition(
                 }
             }
         }
+        SplitSealRole::TargetAbort => {
+            if req.op_id == 0
+                || req.owner_token != 0
+                || req.expected_owner_token != Some(req.op_id)
+                || req.op_id < fence.retired_op_watermark
+            {
+                return Err(conflict());
+            }
+            // Import and seal both use TargetComplete. A sealed target has
+            // already retired its token, but is still unpublished in Raft.
+            if fence.owner_token == 0 && fence.role == SplitSealRole::Local {
+                // Abort beat the first page. Block delayed imports without
+                // deleting anything or changing an existing local range.
+                let changed = fence.retired_op_watermark != req.op_id;
+                fence.retired_op_watermark = req.op_id;
+                return Ok(changed);
+            }
+            if fence.owner_token == 0
+                && fence.role == SplitSealRole::TargetAbort
+                && req.op_id > fence.retired_op_watermark
+            {
+                // Previous abort was drained before a new operation could begin.
+                fence.start_pk.clone_from(&req.start_pk);
+                fence.end_pk.clone_from(&req.end_pk);
+                fence.retired_op_watermark = req.op_id;
+                return Ok(true);
+            }
+            if fence.owner_token == 0 && fence.retired_op_watermark != req.op_id {
+                return Err(conflict());
+            }
+            if !same_range || fence.owner_token != 0 && fence.owner_token != req.op_id {
+                return Err(conflict());
+            }
+            if fence.role == SplitSealRole::TargetAbort && fence.owner_token == 0 {
+                return Ok(false);
+            }
+            if fence.role != SplitSealRole::TargetComplete {
+                return Err(conflict());
+            }
+            fence.retired_op_watermark = req.op_id;
+        }
         SplitSealRole::SourceAcquire => {
             if req.op_id <= fence.retired_op_watermark
                 || req.owner_token != req.op_id
@@ -313,14 +354,65 @@ impl TableEngine {
         ctx: &WriteContext,
         window: &SplitReconcileWindow<'_>,
     ) -> Result<()> {
-        let table_id = window.table_id;
         let page_end_inclusive = if window.is_final_page {
             None
         } else {
             window.live_row_keys.last().map(Vec::as_slice)
         };
+        self.delete_window(
+            ctx,
+            (&window.range_start, window.range_end.as_deref()),
+            window.after_row_key,
+            |k| page_end_inclusive.is_none_or(|end| k <= end),
+            |k| {
+                window
+                    .live_row_keys
+                    .binary_search_by(|rk| rk.as_slice().cmp(k))
+                    .is_err()
+            },
+            |tx| window.check(tx).map(|_| ()),
+        )
+    }
+
+    pub(super) fn discard_split_target(
+        &self,
+        ctx: &WriteContext,
+        req: &SplitSealReq,
+    ) -> Result<()> {
+        let (start, end) = row_pk_bounds(ctx.table_id, &req.start_pk, req.end_pk.as_deref())?;
+        self.delete_window(
+            ctx,
+            (&start, end.as_deref()),
+            None,
+            |_| true,
+            |_| true,
+            |tx| {
+                let fence = load_split_state_tx(tx, ctx.table_id)?;
+                if fence.role != SplitSealRole::TargetAbort
+                    || fence.retired_op_watermark != req.op_id
+                    || fence.owner_token != 0
+                    || fence.start_pk != req.start_pk
+                    || fence.end_pk != req.end_pk
+                {
+                    return Err(Error::conflict("split target abort superseded"));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn delete_window(
+        &self,
+        ctx: &WriteContext,
+        bounds: (&[u8], Option<&[u8]>),
+        after: Option<&[u8]>,
+        in_window: impl Fn(&[u8]) -> bool,
+        remove: impl Fn(&[u8]) -> bool,
+        check: impl Fn(&crate::engine::write_tx::TableWriteTx) -> Result<()>,
+    ) -> Result<()> {
+        let table_id = ctx.table_id;
         let budget = SplitWriteBudget::new(self.store.limits());
-        let mut cursor: Option<Vec<u8>> = window.after_row_key.map(<[u8]>::to_vec);
+        let mut cursor = after.map(<[u8]>::to_vec);
 
         loop {
             let snap = self.store.snapshot()?;
@@ -330,21 +422,15 @@ impl TableEngine {
             };
             scan_snapshot_range(
                 &snap,
-                &window.range_start,
-                window.range_end.as_deref(),
+                bounds.0,
+                bounds.1,
                 cursor.as_deref(),
                 true,
                 |k, _v| {
-                    if let Some(end_inc) = page_end_inclusive
-                        && k > end_inc
-                    {
+                    if !in_window(k) {
                         return Ok(false);
                     }
-                    if window
-                        .live_row_keys
-                        .binary_search_by(|rk| rk.as_slice().cmp(k))
-                        .is_err()
-                    {
+                    if remove(k) {
                         batch
                             .keys
                             .push((k.to_vec(), keys::decode_row_key(table_id, k)?));
@@ -363,7 +449,7 @@ impl TableEngine {
             }
             let now_ms = (self.now_ms)();
             let (deleted, processed) = self.execute_write_tx(table_id, ctx, |tx| {
-                window.check(tx)?;
+                check(tx)?;
                 self.delete_split_rows_tx(tx, table_id, &batch, &budget, now_ms)
             })?;
             if deleted > 0 {

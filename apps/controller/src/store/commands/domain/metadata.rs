@@ -249,6 +249,7 @@ register_controller_commands! {
         CompleteTableSchemaPublication => ("complete_table_schema_publication", none),
         DeleteTable => ("delete_table", optional),
         BeginTableSplit => ("begin_table_split", none),
+        SealTableSplit => ("seal_table_split", none),
         AbortTableSplit => ("abort_table_split", none),
         CompleteTableSplit => ("complete_table_split", none),
         FlipPartitionDirectory => ("flip_partition_directory", optional),

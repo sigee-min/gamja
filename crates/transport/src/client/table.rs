@@ -29,6 +29,7 @@ use std::sync::Arc;
 pub struct TableClient {
     connection: Connection,
     is_platform: bool,
+    split_primary: Option<table_wire::SplitPrimary>,
     schema_fences: Arc<[(TableId, u64)]>,
 }
 
@@ -52,6 +53,7 @@ impl TableClient {
         Self {
             connection: connection.with_table_wire_version(TableWireVersion::V3),
             is_platform: false,
+            split_primary: None,
             schema_fences: Arc::from([]),
         }
     }
@@ -137,11 +139,26 @@ impl TableClient {
         decode_rpc_response(&raw)
     }
 
+    /// Pin split RPCs to the observed primary without modifying the pooled connection.
+    pub fn with_split_primary(
+        mut self,
+        group: contracts::replication::ReplicaGroupId,
+        leader: contracts::replication::ReplicaId,
+        term: contracts::replication::AuthorityTerm,
+    ) -> Self {
+        self.split_primary = Some(table_wire::SplitPrimary {
+            group,
+            leader,
+            term,
+        });
+        self
+    }
+
     fn call_split(
         &self,
         req: &table_wire::TableSplitRequest,
     ) -> Result<table_wire::TableSplitResponse> {
-        let payload = table_wire::encode_split_request(req)?;
+        let payload = table_wire::encode_split_request(req, self.split_primary)?;
         let limit = (self.connection.max_stream_bytes())
             .min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
         let raw = self

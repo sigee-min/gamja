@@ -422,3 +422,18 @@ pub(super) fn read_raft_meta_in_read(tx: &kv::ReadTransaction) -> Result<RaftMet
 pub(super) fn save_raft_meta(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta) -> Result<()> {
     RAFT_META_TABLE.put(tx, META_KEY, meta)
 }
+
+/// Compare registered voters independently of their reported order.
+pub(crate) fn same_membership(lhs: &[ReplicaId], rhs: &[ReplicaId]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    if lhs == rhs {
+        return true;
+    }
+    let mut a = lhs.to_vec();
+    let mut b = rhs.to_vec();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}

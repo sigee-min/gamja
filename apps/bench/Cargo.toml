@@ -40,5 +40,13 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
+[dev-dependencies]
+gamja-agent = { path = "../agent" }
+gamja-controller = { path = "../controller", features = ["test-support"] }
+pki = { path = "../../crates/pki" }
+transport = { path = "../../crates/transport" }
+toml.workspace = true
+zeroize.workspace = true
+
 [lints]
 workspace = true

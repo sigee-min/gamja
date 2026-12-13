@@ -223,7 +223,8 @@ mod tests {
             format!(
                 r#"{{"cmd":"unquarantine_principal","principal_id":"u1","now_ms":2,"audit":{audit}}}"#
             ),
-            r#"{"cmd":"begin_table_split","op":{"op_id":1,"owner_token":1,"table_id":1,"expected_epoch":1,"source_partition":{"id":1,"table_id":1,"start_key":[],"end_key":null,"group_id":"01010101010101010101010101010101","epoch":1},"source_group_id":"01010101010101010101010101010101","source_leader_replica":"01010101010101010101010101010101","split_key":[109],"new_partition_id":2,"target_group":{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"phase":"Preparing","started_at_ms":1}}"#.into(),
+            r#"{"cmd":"begin_table_split","op":{"op_id":1,"owner_token":1,"table_id":1,"expected_epoch":1,"source_partition":{"id":1,"table_id":1,"start_key":[],"end_key":null,"group_id":"01010101010101010101010101010101","epoch":1},"source_group":{"group_id":"01010101010101010101010101010101","leader_replica":"01010101010101010101010101010101","term":1,"members":["01010101010101010101010101010101"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"split_key":[109],"new_partition_id":2,"target_group":{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"phase":"Preparing","started_at_ms":1}}"#.into(),
+            r#"{"cmd":"seal_table_split","table_id":1,"op_id":1,"groups":[{"group_id":"01010101010101010101010101010101","leader_replica":"01010101010101010101010101010101","term":1,"members":["01010101010101010101010101010101"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false}]}"#.into(),
             r#"{"cmd":"abort_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"complete_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
@@ -234,7 +235,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 51);
+        assert_eq!(ControllerCommand::METADATA.len(), 52);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

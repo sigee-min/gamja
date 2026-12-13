@@ -11,7 +11,10 @@ pub(crate) use super::replicated_pair::{
     DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_kv,
     assert_zero_residual_storage,
 };
-use super::{replicated_pair::k4_agent_cfg, test_pki};
+use super::{
+    replicated_pair::{k4_agent_cfg, k4_table_spec},
+    test_pki,
+};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, OnlineGcRequest},
@@ -21,11 +24,7 @@ use contracts::{
     ops::{QuotaRule, TenantQuota},
     slab::SlabPort,
     storage::{KvBatchOp, encode_tkv1_ops},
-    table::{
-        AttributeType, AttributeValue, GetItemReq, KeyAttribute, KeyScalar, KeySchema,
-        LocalSecondaryIndex, Projection, ProvisionedThroughput, PutItemReq, ReturnValues, TableKey,
-        TableOwnership, TablePort, TableSpec, TtlSpec,
-    },
+    table::{AttributeValue, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort},
 };
 use gamja_agent::AgentNode;
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -474,41 +473,7 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
         for idx in 1..=64u64 {
             // The agent's table catalog assigns ids (#889): tables landing on an already covered
             // shard are kept as fillers (so the next id differs) and dropped after the loop.
-            let spec = TableSpec {
-                name: format!("w18c_tbl_{idx}"),
-                ownership: TableOwnership::User,
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "pk".into(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: Some(KeyAttribute {
-                        name: "sk".into(),
-                        kind: AttributeType::Number,
-                    }),
-                },
-                lsis: vec![LocalSecondaryIndex {
-                    name: "by_ts".into(),
-                    sort_key: KeyAttribute {
-                        name: "ts".into(),
-                        kind: AttributeType::Number,
-                    },
-                    projection: Projection::All,
-                }],
-                gsis: Vec::new(),
-                vector_indexes: Vec::new(),
-                sparse_indexes: Vec::new(),
-                payload_indexes: Vec::new(),
-                multi_vector_indexes: Vec::new(),
-                ttl: Some(TtlSpec {
-                    attr_name: "expires_at".into(),
-                    enabled: true,
-                }),
-                throughput: ProvisionedThroughput::default(),
-                created_at_ms: 1_700_000_000_000,
-                incarnation: 0,
-                stream_specification: None,
-            };
+            let spec = k4_table_spec(format!("w18c_tbl_{idx}"));
             let tid = tbl_router.create_table(&spec)?.id;
             let shard_id = ms_router
                 .shard_for_dataset_healthy(DatasetId(tid.get()))?

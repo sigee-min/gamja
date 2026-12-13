@@ -1,5 +1,9 @@
-//! Four-shard replicated agent fixture shared by agent and gateway integration tests.
+//! Four-shard replicated agent fixture shared by agent, bench and gateway integration tests.
 use contracts::replication::{ReplicaGroupId, ReplicaId};
+use contracts::table::{
+    AttributeType, KeyAttribute, KeySchema, LocalSecondaryIndex, Projection, ProvisionedThroughput,
+    TableOwnership, TableSpec, TtlSpec,
+};
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Result};
 use pki::{
@@ -262,8 +266,12 @@ pub struct K4ReplicatedAgentPair {
 
 impl K4ReplicatedAgentPair {
     pub fn start(tag: &str, group_id: u8) -> Result<Self> {
+        Self::start_with_members(tag, group_id, [1, 2])
+    }
+
+    pub fn start_with_members(tag: &str, group_id: u8, members: [u8; 2]) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let mut pair = Self::start_in(dir.path(), tag, group_id, 1, false)?;
+        let mut pair = Self::start_in_with_members(dir.path(), tag, group_id, 1, false, members)?;
         pair._dir = Some(dir);
         Ok(pair)
     }
@@ -276,6 +284,17 @@ impl K4ReplicatedAgentPair {
         group_id: u8,
         term: u64,
         promote_follower: bool,
+    ) -> Result<Self> {
+        Self::start_in_with_members(root, tag, group_id, term, promote_follower, [1, 2])
+    }
+
+    fn start_in_with_members(
+        root: &Path,
+        tag: &str,
+        group_id: u8,
+        term: u64,
+        promote_follower: bool,
+        [first, second]: [u8; 2],
     ) -> Result<Self> {
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let p_listener = listeners.next().unwrap();
@@ -290,9 +309,9 @@ impl K4ReplicatedAgentPair {
             &mut p_cfg,
             ReplSpec {
                 role: "primary",
-                replica_id: 1,
+                replica_id: first,
                 group_id,
-                peer_id: 2,
+                peer_id: second,
                 peer_node: &f_name,
                 peer_rack: "rack-b",
                 peer_addr: f_addr,
@@ -306,9 +325,9 @@ impl K4ReplicatedAgentPair {
             &mut f_cfg,
             ReplSpec {
                 role: "follower",
-                replica_id: 2,
+                replica_id: second,
                 group_id,
-                peer_id: 1,
+                peer_id: first,
                 peer_node: &p_name,
                 peer_rack: "rack-a",
                 peer_addr: p_addr,
@@ -332,6 +351,17 @@ impl K4ReplicatedAgentPair {
 
     pub fn follower(&self) -> &AgentNode {
         self.follower.as_ref().expect("follower node running")
+    }
+
+    /// Boot an empty replacement and let normal startup catch-up hydrate its lanes.
+    pub fn replace_follower(&mut self, id: u8, root: &Path) -> Result<()> {
+        self.follower_cfg.datasets.devices = vec![root.join("data")];
+        self.follower_cfg.identity.replica_id = Some(rid(id));
+        let follower = self.follower_cfg.replication.as_mut().unwrap();
+        follower.replica_id = rid(id);
+        follower.catchup_directory = root.join("clog");
+        self.primary_cfg.replication.as_mut().unwrap().peers[0].replica_id = rid(id);
+        self.restart(false)
     }
 
     /// Restart both nodes from their persisted data, optionally promoting the follower.
@@ -487,4 +517,42 @@ pub fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8]]) -> 
         "AgentNode SlabFabric CasIndex leaked {live_extents} live extents"
     );
     Ok(())
+}
+
+pub fn k4_table_spec(name: String) -> TableSpec {
+    TableSpec {
+        name,
+        ownership: TableOwnership::User,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "sk".into(),
+                kind: AttributeType::Number,
+            }),
+        },
+        lsis: vec![LocalSecondaryIndex {
+            name: "by_ts".into(),
+            sort_key: KeyAttribute {
+                name: "ts".into(),
+                kind: AttributeType::Number,
+            },
+            projection: Projection::All,
+        }],
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: Some(TtlSpec {
+            attr_name: "expires_at".into(),
+            enabled: true,
+        }),
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
+        stream_specification: None,
+    }
 }

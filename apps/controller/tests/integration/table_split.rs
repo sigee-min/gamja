@@ -696,8 +696,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part_a.clone(),
-        source_group_id: part_a.group_id,
-        source_leader_replica: src_grp_a.leader_replica,
+        source_group: (*node.store().find_replica_group(part_a.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp_a.clone(),
@@ -809,8 +808,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part_b.clone(),
-        source_group_id: part_b.group_id,
-        source_leader_replica: src_grp_b.leader_replica,
+        source_group: (*node.store().find_replica_group(part_b.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp_b,
@@ -895,8 +893,7 @@ fn delayed_first_source_seal_rejected_after_leader_abort_and_complete() -> Resul
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part.clone(),
-        source_group_id: part.group_id,
-        source_leader_replica: src_grp.leader_replica,
+        source_group: (*node.store().find_replica_group(part.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp,
@@ -985,8 +982,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part.clone(),
-        source_group_id: part.group_id,
-        source_leader_replica: src_grp.leader_replica,
+        source_group: (*node.store().find_replica_group(part.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp.clone(),
@@ -1089,6 +1085,27 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     node.shutdown()
 }
 
+// These sweep fixtures inject failures on specific nodes. Pin the standalone
+// source in the test topology instead of depending on randomized placement.
+fn set_sweep_source(
+    node: &ControllerNode,
+    part: &PartitionRange,
+    replica: ReplicaId,
+) -> Result<()> {
+    use gamja_controller::store::ControllerCommand;
+    let mut group = (*node.store().find_replica_group(part.group_id)?.unwrap()).clone();
+    assert_eq!(group.members.len(), 1);
+    group.members = vec![replica];
+    group.leader_replica = replica;
+    node.consensus()
+        .propose(ControllerCommand::UpsertReplicaGroup {
+            record: Box::new(group),
+        })
+        .unwrap()
+        .into_result()?;
+    Ok(())
+}
+
 #[test]
 fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Result<()> {
     use gamja_controller::{
@@ -1125,6 +1142,8 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
 
     let part_a = t_a.directory.partitions[0].clone();
     let part_b = t_b.directory.partitions[0].clone();
+    set_sweep_source(&node, &part_a, r1)?;
+    set_sweep_source(&node, &part_b, r2)?;
     let target_grp_a = contracts::controller::ReplicaGroupRecord {
         group_id: node.store().allocate_replica_group_id()?,
         leader_replica: r3,
@@ -1152,8 +1171,7 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part_a.clone(),
-        source_group_id: part_a.group_id,
-        source_leader_replica: r1,
+        source_group: (*node.store().find_replica_group(part_a.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp_a,
@@ -1178,8 +1196,7 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part_b.clone(),
-        source_group_id: part_b.group_id,
-        source_leader_replica: r2,
+        source_group: (*node.store().find_replica_group(part_b.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp_b.clone(),
@@ -1319,6 +1336,8 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
 
     let part_a = t_a.directory.partitions[0].clone();
     let part_b = t_b.directory.partitions[0].clone();
+    set_sweep_source(&node, &part_a, r1)?;
+    set_sweep_source(&node, &part_b, r1)?;
     let target_grp_a = contracts::controller::ReplicaGroupRecord {
         group_id: node.store().allocate_replica_group_id()?,
         leader_replica: r2,
@@ -1347,8 +1366,7 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part_b.clone(),
-        source_group_id: part_b.group_id,
-        source_leader_replica: r1,
+        source_group: (*node.store().find_replica_group(part_b.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp_b.clone(),
@@ -1409,8 +1427,7 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
         expected_epoch: 1,
         expected_schema_version: 0,
         source_partition: part_a.clone(),
-        source_group_id: part_a.group_id,
-        source_leader_replica: r1,
+        source_group: (*node.store().find_replica_group(part_a.group_id)?.unwrap()).clone(),
         split_key: b"m".to_vec(),
         new_partition_id: node.store().allocate_partition_id(),
         target_group: target_grp_a,

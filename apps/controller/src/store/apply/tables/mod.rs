@@ -3,8 +3,8 @@ mod split;
 
 use self::schema_pub::{apply_complete_table_schema_publication, apply_update_table_schema};
 use self::split::{
-    FlipDirectoryInput, apply_abort_table_split, apply_begin_table_split,
-    apply_complete_table_split, apply_flip_partition_directory,
+    FlipDirectoryInput, apply_begin_table_split, apply_complete_table_split,
+    apply_flip_partition_directory, apply_split_transition,
 };
 use super::{
     ApplyError, ApplyRejection, ApplyResult,
@@ -137,17 +137,20 @@ pub(super) fn apply_delete_table(
     let schema = TABLE_CATALOG_TABLE
         .get_from(&tbl, table_name.as_bytes())?
         .ok_or_else(|| ApplyRejection::not_found(format!("table '{table_name}' not found")))?;
+    let dir_key = schema.id.get().to_be_bytes();
+    if tx
+        .open_table(TABLE_SPLIT_OPS_TABLE.def())?
+        .get(dir_key.as_slice())?
+        .is_some()
+    {
+        return Err(ApplyRejection::conflict("table has an active split").into());
+    }
     tbl.remove(table_name.as_bytes())?;
     drop(tbl);
 
     let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
-    let dir_key = schema.id.get().to_be_bytes();
     dir_tbl.remove(dir_key.as_slice())?;
     drop(dir_tbl);
-
-    let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
-    split_tbl.remove(dir_key.as_slice())?;
-    drop(split_tbl);
 
     let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
     pub_tbl.remove(dir_key.as_slice())?;
@@ -171,7 +174,6 @@ pub(super) fn apply_delete_table(
         catalog: CatalogSnapshotDelta {
             delete_tables: vec![(schema.id, schema.name)],
             delete_directories: vec![schema.id],
-            delete_split_ops: vec![schema.id],
             schema_publications: [(schema.id, None)].into(),
             ..CatalogSnapshotDelta::default()
         },
@@ -259,8 +261,13 @@ pub(super) fn apply_tables_command(
             apply_reserve_platform_table_ids(tx, meta, records, audit.map(|a| *a))
         }
         ControllerCommand::BeginTableSplit { op } => apply_begin_table_split(tx, meta, *op),
+        ControllerCommand::SealTableSplit {
+            table_id,
+            op_id,
+            groups,
+        } => apply_split_transition(tx, meta, table_id, op_id, Some(*groups)),
         ControllerCommand::AbortTableSplit { table_id, op_id } => {
-            apply_abort_table_split(tx, meta, table_id, op_id)
+            apply_split_transition(tx, meta, table_id, op_id, None)
         }
         ControllerCommand::CompleteTableSplit { table_id, op_id } => {
             apply_complete_table_split(tx, meta, table_id, op_id)

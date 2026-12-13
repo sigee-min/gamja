@@ -15,7 +15,7 @@ mod device_evacuation;
 #[path = "integration/k4_harness.rs"]
 mod k4_harness;
 #[path = "integration/replicated_pair.rs"]
-mod replicated_pair;
+pub mod replicated_pair;
 use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
 #[path = "integration/legacy_lambda_guard.rs"]
 mod legacy_lambda_guard;

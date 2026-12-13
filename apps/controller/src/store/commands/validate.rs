@@ -136,7 +136,10 @@ impl ControllerCommand {
                 Ok(())
             }
             Self::BeginTableSplit { op } => op.validate().map_err(map_invalid_arg),
-            Self::AbortTableSplit { table_id, op_id }
+            Self::SealTableSplit {
+                table_id, op_id, ..
+            }
+            | Self::AbortTableSplit { table_id, op_id }
             | Self::CompleteTableSplit { table_id, op_id } => {
                 table_id.validate().map_err(map_invalid_arg)?;
                 if *op_id == 0 {

@@ -222,6 +222,7 @@ pub enum SplitSealRole {
     SourceAbort = 2,
     SourceRelease = 3,
     TargetComplete = 4,
+    TargetAbort = 5,
 }
 
 impl TryFrom<u8> for SplitSealRole {
@@ -234,6 +235,7 @@ impl TryFrom<u8> for SplitSealRole {
             2 => Ok(Self::SourceAbort),
             3 => Ok(Self::SourceRelease),
             4 => Ok(Self::TargetComplete),
+            5 => Ok(Self::TargetAbort),
             _ => Err(Error::corruption("invalid split seal role")),
         }
     }
@@ -299,6 +301,23 @@ impl SplitSealReq {
     ) -> Self {
         Self::retire(
             SplitSealRole::TargetComplete,
+            table_id,
+            start_pk,
+            end_pk,
+            op_id,
+            op_id,
+        )
+    }
+
+    /// Retire only the unpublished target range after a durable abort decision.
+    pub fn target_abort(
+        table_id: TableId,
+        start_pk: Vec<u8>,
+        end_pk: Option<Vec<u8>>,
+        op_id: u64,
+    ) -> Self {
+        Self::retire(
+            SplitSealRole::TargetAbort,
             table_id,
             start_pk,
             end_pk,

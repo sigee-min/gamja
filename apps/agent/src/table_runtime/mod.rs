@@ -7,6 +7,7 @@ mod bridge;
 mod embedder;
 mod gsi_router;
 mod metrics;
+mod partition_directory;
 mod platform;
 mod split_ops;
 mod workers;
@@ -40,8 +41,7 @@ use contracts::{
         AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
         BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
         DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
-        MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
+        MultiVectorQueryReq, MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
         ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort,
         TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
@@ -558,52 +558,5 @@ impl StreamConsumerPort for TableRuntime {
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
         self.timed_write(|| self.engine.apply_gsi_batch(req))
-    }
-}
-
-impl PartitionDirectoryPort for TableRuntime {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.timed_read(|| self.engine.get_table_schema(table_id).map(|s| (*s).clone()))
-    }
-
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.timed_read(|| {
-            self.engine
-                .get_table_schema_by_name(name)
-                .map(|s| (*s).clone())
-        })
-    }
-
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.timed_read(|| {
-            let _schema = self.engine.get_table_schema(table_id)?;
-            let fence = self.engine.split_state(table_id)?;
-            let snap = PartitionDirectorySnapshot {
-                table_id,
-                epoch: fence.epoch.max(1),
-                partitions: vec![PartitionRange {
-                    id: self.config.partition_id,
-                    table_id,
-                    start_key: fence.start_pk,
-                    end_key: fence.end_pk,
-                    group_id: self.config.group_id,
-                    epoch: fence.epoch.max(1),
-                }],
-            };
-            snap.validate()?;
-            Ok(snap)
-        })
-    }
-
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        let dir = self.get_directory(table_id)?;
-        dir.locate(pk_bytes).cloned()
-    }
-
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.engine
-            .get_table_schema(table_id)
-            .ok()
-            .map(|s| s.is_platform_managed())
     }
 }

@@ -240,7 +240,8 @@ impl Default for SplitFenceState {
 
 impl SplitFenceState {
     pub fn contains(&self, pk_ord: &[u8]) -> bool {
-        pk_ord >= self.start_pk.as_slice()
+        self.role != SplitSealRole::TargetAbort
+            && pk_ord >= self.start_pk.as_slice()
             && self
                 .end_pk
                 .as_ref()

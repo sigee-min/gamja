@@ -30,16 +30,51 @@ pub(in crate::server) async fn split(
         let Some(services) = &state_c.services.data.table else {
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
-        dispatch_split(services, &bytes, &state_c.rpc_metrics)
+        dispatch_split(
+            services,
+            &bytes,
+            &state_c.rpc_metrics,
+            state_c.services.control.agent_admin.as_deref(),
+        )
     })
     .await
 }
 
-fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) -> Result<Vec<u8>> {
+fn dispatch_split(
+    services: &TableServices,
+    bytes: &[u8],
+    metrics: &RpcMetrics,
+    admin: Option<&dyn contracts::agent::AgentAdmin>,
+) -> Result<Vec<u8>> {
     let split = services.split.as_ref().ok_or(Error::InvalidArgument(
         "table split service is not mounted".into(),
     ))?;
-    let req = table_wire::decode_split_request(bytes)?;
+    let (primary, req) = table_wire::decode_split_request(bytes)?;
+    // Schema maintenance is also used independently of splits. Every transfer
+    // checks the receiver before entering the table DDL or shard write locks.
+    if primary.is_some()
+        || !matches!(
+            req,
+            table_wire::TableSplitRequest::SyncTableSchema { .. }
+                | table_wire::TableSplitRequest::DropTableSchema { .. }
+        )
+    {
+        let status = admin.map(|a| a.replication_status()).transpose()?.flatten();
+        match (primary, status) {
+            (None, None) => {}
+            (Some(p), Some(s))
+                if !s.fenced
+                    && s.role == contracts::replication::ReplicaRole::Primary
+                    && s.group == p.group
+                    && s.replica == p.leader
+                    && s.term == p.term => {}
+            _ => {
+                return Err(Error::conflict(
+                    "split RPC requires the current group primary and term",
+                ));
+            }
+        }
+    }
     let start = Instant::now();
     let (is_seal, res) = match req {
         table_wire::TableSplitRequest::FindMedianSplitKey {
