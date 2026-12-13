@@ -12,7 +12,7 @@ use crate::{
         UserRouterState,
         codec::{RouterBoxBody as BoxBody, apply_security_headers, parse_query, query_param},
     },
-    shared::auth_gate::{authorize_action, ensure_security_fresh},
+    shared::auth_gate::{authorize_action, ensure_security_fresh, require_authorized},
     user_ops::{ApiResult, UserApiError},
 };
 use auth::Authority;
@@ -92,6 +92,7 @@ pub(crate) trait FunctionAuthzEvaluator: Send + Sync + 'static {
         &'a self,
         caller: &'a UserHttpAuth,
         function_arn: &'a str,
+        required: bool,
     ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>>;
 }
 
@@ -106,14 +107,17 @@ impl FunctionAuthzEvaluator for AuthorityFunctionAuthz {
         &'a self,
         caller: &'a UserHttpAuth,
         function_arn: &'a str,
+        required: bool,
     ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>> {
-        let authority = Arc::clone(&self.authority);
-        let security_sync = Arc::clone(&self.security_sync);
-        let caller = caller.clone();
-        let resource = function_arn.to_owned();
         Box::pin(async move {
-            ensure_security_fresh(&security_sync)?;
-            authorize_action(&authority, &caller, lambda_actions::GET_FUNCTION, &resource).await
+            ensure_security_fresh(&self.security_sync)?;
+            let action = lambda_actions::GET_FUNCTION;
+            if !required {
+                return authorize_action(&self.authority, caller, action, function_arn).await;
+            }
+            let reason = "missing lambda:GetFunction permission for requested function";
+            require_authorized(&self.authority, caller, action, function_arn, reason).await?;
+            Ok(true)
         })
     }
 }
@@ -327,7 +331,7 @@ pub(crate) async fn open_user_events_sse(
         Arn::function(&cfg.default_region, &scope.namespace, name, None).to_gamja_arn()
     });
     if let Some(arn) = &function_arn
-        && !authz.authorize_get_function(&caller, arn).await?
+        && !authz.authorize_get_function(&caller, arn, true).await?
     {
         return Err(UserApiError::Forbidden(
             "missing lambda:GetFunction permission for requested function",
@@ -544,7 +548,7 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
         }
         match fwd
             .authz
-            .authorize_get_function(&fwd.caller, &event_arn)
+            .authorize_get_function(&fwd.caller, &event_arn, false)
             .await
         {
             Ok(true) => {}

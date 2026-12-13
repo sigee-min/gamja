@@ -25,6 +25,7 @@ pub const ATTR_ACCOUNT: &str = "account";
 pub const ATTR_REQUEST_ID: &str = "request_id";
 pub const ATTR_AT_MS: &str = "at_ms";
 pub const ATTR_PRINCIPAL_ARN: &str = "principal_arn";
+const ATTR_CONTEXT: &str = "context";
 const ATTR_OWNER_ID: &str = "owner_id";
 pub const ATTR_ACTION: &str = "action";
 const ATTR_RESOURCE: &str = "resource";
@@ -34,6 +35,19 @@ const ATTR_TRACE: &str = "trace";
 const ATTR_TRUNCATED: &str = "truncated";
 const ATTR_SOURCE_IP: &str = "source_ip";
 pub const ATTR_TTL: &str = "ttl";
+
+/// Replayable condition inputs and presence flags. Never persist policy documents or tags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenialContext {
+    pub secure_transport: Option<bool>,
+    pub s3_prefix: Option<String>,
+    pub s3_delimiter: Option<String>,
+    pub session_policy: bool,
+    pub resource_policy: bool,
+    pub resource_tags: bool,
+    pub incomplete: bool,
+}
 
 /// Persistent access-denial record stored in `_gamja.auth.denials`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +66,8 @@ pub struct AccessDenialRecord {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<DenialContext>,
     pub ttl: u64,
 }
 
@@ -114,6 +130,15 @@ impl AccessDenialRecord {
                 AttributeValue::S(source_ip.clone()),
             );
         }
+        if let Some(context) = &self.context {
+            attrs.insert(
+                ATTR_CONTEXT.into(),
+                AttributeValue::S(
+                    serde_json::to_string(context)
+                        .map_err(|_| Error::InvalidArgument("invalid denial context".into()))?,
+                ),
+            );
+        }
         attrs.insert(ATTR_TTL.to_owned(), AttributeValue::N(self.ttl.to_string()));
         Ok(attrs)
     }
@@ -169,6 +194,7 @@ pub fn decode_item(item: &Item) -> Result<AccessDenialRecord> {
                 | ATTR_TRACE
                 | ATTR_TRUNCATED
                 | ATTR_SOURCE_IP
+                | ATTR_CONTEXT
                 | ATTR_TTL
         )
     }) {
@@ -248,6 +274,13 @@ pub fn decode_item(item: &Item) -> Result<AccessDenialRecord> {
         trace,
         truncated,
         source_ip,
+        context: item
+            .get(ATTR_CONTEXT)
+            .map(|_| {
+                serde_json::from_str(req_str(item, ATTR_CONTEXT)?)
+                    .map_err(|_| Error::Corruption("invalid denial context".into()))
+            })
+            .transpose()?,
         ttl,
     })
 }

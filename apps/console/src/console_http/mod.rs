@@ -11,6 +11,8 @@ mod containers;
 mod registry;
 #[cfg(feature = "user")]
 mod storage;
+#[cfg(all(test, feature = "user"))]
+pub(crate) use storage::tests::MockIdp;
 #[cfg(feature = "user")]
 mod usage;
 

@@ -167,6 +167,7 @@ fn sample_denial(account: &str, principal_arn: &str, at_ms: u64) -> AccessDenial
         },
         truncated: false,
         source_ip: Some("10.20.0.5".into()),
+        context: None,
         ttl: AccessDenialRecord::ttl_for_at_ms(at_ms),
     }
 }
@@ -1252,6 +1253,7 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
         .await?;
 
     assert_eq!(next.items[0].request_id, req_id.to_string());
+    check_owner_replay(&auth, &req_id.to_string()).await?;
     auth.last_security_sync_ms.store(0, Ordering::Release);
     assert!(matches!(
         auth.get_access_denial(Some(&console_alice), &req_id.to_string())
@@ -1260,6 +1262,101 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     ));
 
     auth.quiesce(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+async fn check_owner_replay(auth: &Authority, id: &str) -> Result<()> {
+    let login = |ns: &str, role: &str, subject: &str| {
+        auth.create_session(SessionPrincipal::External {
+            identity: Box::new(Identity {
+                provider: IdentityProvider::Oidc,
+                issuer: "https://idp.test".into(),
+                subject: subject.into(),
+                ..Identity::default()
+            }),
+            role_arn: Arn::iam_role(ns, role).to_gamja_arn(),
+        })
+    };
+    for (ns, role, sub) in [
+        ("acme", "bob", "bob-subj"),
+        ("acme", "auditor-full", "audit"),
+        ("beta", "beta-admin", "alice-subj"),
+    ] {
+        let viewer = login(ns, role, sub).await?;
+        for key in [id, "absent"] {
+            assert!(matches!(
+                auth.replay_access_denial(&viewer.cookie, &viewer.csrf_token, key)
+                    .await,
+                Err(Error::NotFound)
+            ));
+        }
+    }
+    let alice = login("acme", "alice", "alice-subj").await?;
+    let principal = auth
+        .console_action_principal(&alice.cookie, &alice.csrf_token, None)
+        .await?;
+    let resource = "arn:gamja:s3:::corp-bucket/restricted/report.pdf";
+    let cookie_id = RequestId::try_new().unwrap();
+    let mut request = AuthzRequest::new(s3::GET_OBJECT, resource).with_request_id(cookie_id);
+    request.secure_transport = Some(true);
+    assert!(
+        !auth
+            .authorizer()
+            .authorize(&principal, &request)?
+            .is_allow()
+    );
+    assert!(
+        auth.denial_writer()
+            .wait_drained(Duration::from_secs(5))
+            .await
+    );
+    let cookie_id = cookie_id.to_string();
+    let mut record = auth
+        .get_access_denial(Some(&principal), &cookie_id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        record.context.as_ref().unwrap().secure_transport,
+        Some(true)
+    );
+    let written = auth.denial_writer().metrics().written_total();
+    let denied = auth
+        .replay_access_denial(&alice.cookie, &alice.csrf_token, id)
+        .await?;
+    assert!(denied["decision"].get("deny").is_some());
+    assert!(
+        denied["trace"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["hidden"] == true && s.get("statements").is_none())
+    );
+    assert!(!denied.to_string().contains("SecretInternalRule"));
+    record.context = None;
+    record.request_id = "no-context".into();
+    auth.denial_store().put_denial(&record)?;
+    let legacy = auth
+        .replay_access_denial(&alice.cookie, &alice.csrf_token, "no-context")
+        .await?;
+    assert_eq!(legacy["unreproduced"], json!(["request_context"]));
+    auth.authz_store().upsert_policy(&ActorAuthority::root(), UpsertPolicyInput {
+        namespace: "acme".into(), name: "alice-s3-policy".into(), description: None,
+        policy_json: json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action": s3::GET_OBJECT, "Resource":resource}]}).to_string()
+    })?;
+    auth.sync_authz_epoch()?;
+    for key in [id, cookie_id.as_str()] {
+        let allowed = auth
+            .replay_access_denial(&alice.cookie, &alice.csrf_token, key)
+            .await?;
+        assert_eq!(allowed["decision"], "allow");
+        assert_eq!(allowed["unreproduced"], json!([]));
+    }
+    assert!(
+        auth.denial_writer()
+            .wait_drained(Duration::from_secs(5))
+            .await
+    );
+    assert_eq!(auth.denial_writer().metrics().written_total(), written);
     Ok(())
 }
 

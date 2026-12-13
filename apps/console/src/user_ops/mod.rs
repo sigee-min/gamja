@@ -73,6 +73,16 @@ pub struct UserOpsParams {
     pub endpoints: UserEndpointsResponse,
 }
 
+tokio::task_local! {
+    static LIST_FILTER: ();
+}
+
+/// Nested resource checks used only to filter a list must not record a denial
+/// against the successful list request. Scope this to the individual check future.
+pub(crate) async fn list_filter(check: impl Future<Output = ApiResult<()>>) -> ApiResult<()> {
+    LIST_FILTER.scope((), check).await
+}
+
 impl UserOpsService {
     pub fn new(params: UserOpsParams) -> Result<Self> {
         let UserOpsParams {
@@ -202,6 +212,13 @@ impl UserOpsService {
         resource: &str,
         denied_msg: &'static str,
     ) -> ApiResult<()> {
+        if LIST_FILTER.try_with(|()| ()).is_ok() {
+            return self
+                .authorize_authz(auth, action, resource)
+                .await?
+                .then_some(())
+                .ok_or(UserApiError::Forbidden(denied_msg));
+        }
         crate::shared::auth_gate::require_authorized(
             &self.authority,
             auth,

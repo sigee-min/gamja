@@ -158,7 +158,7 @@ impl Storage for MemFileStorage {
     }
 }
 
-struct MockIdp {
+pub(crate) struct MockIdp {
     issuer: String,
     flow: Arc<Mutex<Option<(String, String)>>>,
     task: tokio::task::JoinHandle<()>,
@@ -172,7 +172,7 @@ impl Drop for MockIdp {
 
 impl MockIdp {
     #[allow(clippy::disallowed_methods)]
-    async fn start(sub: &str, groups: &[&str], aud: &str) -> Self {
+    pub(crate) async fn start(sub: &str, groups: &[&str], aud: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
         let key = SigningKey::from_bytes(&[29u8; 32]);
@@ -268,7 +268,7 @@ impl MockIdp {
         Self { issuer, flow, task }
     }
 
-    fn config(&self, aud: &str) -> Config {
+    pub(crate) fn config(&self, aud: &str) -> Config {
         let mut cfg = Config::new(ORIGIN).unwrap();
         cfg.network.allow_insecure_loopback = true;
         let mut oidc = OidcConfig::new(&self.issuer, aud);
@@ -277,7 +277,7 @@ impl MockIdp {
         cfg
     }
 
-    async fn login(&self, auth: &Authority) -> auth::ConsoleSession {
+    pub(crate) async fn login(&self, auth: &Authority) -> auth::ConsoleSession {
         let l = auth.oidc_start().await.unwrap();
         let f: BTreeMap<String, String> = url::Url::parse(&l.authorization_url)
             .unwrap()
