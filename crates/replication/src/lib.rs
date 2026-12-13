@@ -23,6 +23,7 @@ mod catchup;
 mod election;
 #[cfg(feature = "tier2-slab")]
 mod healer;
+mod leader_match;
 mod log;
 mod multi_shard;
 #[cfg(feature = "tier2-slab")]

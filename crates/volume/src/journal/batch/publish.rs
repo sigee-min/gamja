@@ -129,6 +129,7 @@ impl Shard {
         let at0 = offsets(records[0].sequence())[0];
 
         let mut operation = "fused_submit";
+        let mut wait_failure = None;
         let mut payload_durable = false;
         let submit_result = self.io.log.observe_journal_phase(JournalPhase::Proof, || {
             self.io.log.queued(IoOp::DurableWrite, total_bytes, || {
@@ -153,6 +154,7 @@ impl Shard {
                     },
                 ];
                 let res = direct_io::submit_batch(&mut ops[..2 + usize::from(second_run != 0)])?;
+                wait_failure = res.wait_failure();
                 operation = "fused_payload_dsync";
                 res.check_exact(0, group_padded)?;
                 payload_durable = true;
@@ -168,6 +170,14 @@ impl Shard {
 
         if let Err(io_err) = submit_result {
             self.fence_io(operation, &io_err);
+            // Preserve the raw completion errno for the agent's first-fence
+            // record while reporting the initiating wait failure to the caller.
+            let io_err = match wait_failure {
+                Some(wait) => {
+                    std::io::Error::new(io_err.kind(), format!("{wait}, {operation}: {io_err}"))
+                }
+                None => io_err,
+            };
             if !payload_durable {
                 return Err(Error::Io(io_err));
             }
