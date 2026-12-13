@@ -1,13 +1,13 @@
 //! Key lifecycle and 16-way striped `SCAN` commands.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use bytes::Bytes;
-use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
+use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT, TransactWriteAction};
 
 use super::schema::{
-    self, ATTR_EXP_MS, ATTR_PK, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType,
-    Keyspace, MAX_CMD_KEYS, META_SK,
+    self, ATTR_EXP_MS, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType, Keyspace,
+    MAX_CMD_KEYS, META_SK,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, ScanCursorState, arity_err};
@@ -50,28 +50,20 @@ fn del_atomic(
     ks: &Keyspace,
     operands: &[(&[u8], String)],
 ) -> Result<i64, RespValue> {
-    let meta_keys: Vec<TableKey> = operands
-        .iter()
-        .map(|(_, pk)| schema::table_key(pk.clone(), META_SK))
-        .collect();
-
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let items = engine.batch_get_fences(&meta_keys)?;
+        let mut existing = match engine.generation_slots(operands.iter().map(|(_, pk)| pk)) {
+            Ok(slots) => slots,
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return Err(e),
+        };
         let now = engine.now_ms();
-        let mut existing: HashMap<String, KeyMeta> = HashMap::with_capacity(items.len());
-        for mut item in items {
-            if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) {
-                let meta = schema::parse_meta(item)?;
-                existing.insert(pk, meta);
-            }
-        }
-
         let mut deleted: i64 = 0;
         let mut actions = Vec::with_capacity(operands.len() + existing.len());
-        let mut reclaim_targets: Vec<(String, KeyMeta)> = Vec::new();
+        let mut reclaim_targets = Vec::new();
 
         for &(raw_key, ref pk) in operands {
-            let observed = existing.get(pk);
+            let slot = existing.remove(pk).unwrap_or_default();
+            let observed = slot.root.as_ref();
             // Even skipped operands must still be absent or tombstoned at commit.
             let Some(meta) = observed.filter(|m| m.kind != KeyType::Deleted) else {
                 actions.push(TransactWriteAction::ConditionCheck {
@@ -85,27 +77,26 @@ fn del_atomic(
                 deleted += 1;
             }
             let mut tombstone = meta.tombstone();
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut tombstone),
-                condition: Some(schema::meta_cas_condition(Some(meta))),
-            });
+            let publication = engine.plan_publication(pk, Some(meta), false, slot.mark)?;
+            tombstone.version = publication.version;
+            let bound = publication.retirement_bound();
+            publication.publish(engine, pk, &mut tombstone, &mut actions);
             let idx_key = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
                 key: idx_key,
                 condition: None,
             });
-            reclaim_targets.push((pk.clone(), tombstone));
+            reclaim_targets.push((pk, tombstone, bound));
         }
 
         match engine.transact_write_cond(actions) {
             Ok(()) => {
-                for (pk, tombstone) in reclaim_targets {
-                    let _ = engine.reclaim_retired_rows_pk(
-                        &pk,
+                for (pk, tombstone, bound) in reclaim_targets {
+                    let _ = engine.reclaim_with_bound(
+                        pk,
                         Some(&tombstone),
-                        None,
+                        bound,
                         INLINE_RECLAIM_LIMIT,
                     );
                 }
@@ -195,24 +186,22 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             return RespValue::integer(0);
         };
 
+        let publication = match engine.publication(&pk, Some(&prev), false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         if ttl_val <= 0 {
             let idx_key = match schema::key_index_key(ks, &args[0]) {
                 Ok(k) => k,
                 Err(e) => return e,
             };
             let mut tombstone = prev.tombstone();
-            let actions = vec![
-                TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item: schema::meta_item(pk.clone(), &mut tombstone),
-                    condition: Some(schema::meta_cas_condition(Some(&prev))),
-                },
-                TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: idx_key,
-                    condition: None,
-                },
-            ];
+            let mut actions = vec![TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: idx_key,
+                condition: None,
+            }];
+            publication.publish(engine, &pk, &mut tombstone, &mut actions);
             match engine.transact_write_cond(actions) {
                 Ok(()) => {
                     if !matches!(prev.kind, KeyType::String) {
@@ -234,7 +223,6 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             return RespValue::error("ERR invalid expire time");
         };
 
-        let condition = schema::meta_cas_condition(Some(&prev));
         let mut next = prev;
         next.exp_ms = Some(exp_ms);
         next.rev = KeyMeta::next_rev(Some(&next));
@@ -242,18 +230,12 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             Ok(i) => i,
             Err(e) => return e,
         };
-        let actions = vec![
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut next),
-                condition: Some(condition),
-            },
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: idx_item,
-                condition: None,
-            },
-        ];
+        let mut actions = vec![TransactWriteAction::Put {
+            table_id: engine.table_id(),
+            item: idx_item,
+            condition: None,
+        }];
+        publication.publish(engine, &pk, &mut next, &mut actions);
         match engine.transact_write_cond(actions) {
             Ok(()) => return RespValue::integer(1),
             Err(WriteErr::Conflict) => continue,

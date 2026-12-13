@@ -11,7 +11,8 @@
 //! 5. Replicated `KvDurabilityPort` for WORM / snapshot schedule / ILM cold markers across shards
 //!    and `AgentProjectionRpc` fail-closed `Error::NotFound` + `O(1)` `projection_id` routing.
 
-use super::{bind_ephemeral_listeners, gid, http_get, rid, test_pki};
+pub(super) use super::replicated_pair::{ReplSpec, attach_repl, k4_agent_cfg};
+use super::{bind_ephemeral_listeners, http_get, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, NodeState},
@@ -30,63 +31,13 @@ use contracts::{
         ProjectionMode, ProjectionRbacScope, ProjectionSource,
     },
 };
-use gamja_agent::{AgentConfig, AgentNode};
+use gamja_agent::AgentNode;
 use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
     time::Duration,
 };
 use volume::budget::Class as BudgetClass;
-
-pub(super) fn k4_agent_cfg(
-    node_id: &str,
-    rack: &str,
-    data_dir: &Path,
-    rpc_bind: SocketAddr,
-    metrics: bool,
-    memory_mib: usize,
-) -> AgentConfig {
-    let pki = test_pki();
-    let mut cfg: AgentConfig = toml::from_str(&format!(
-        "node_id={node_id:?}\nrack={rack:?}\ndevices=[{:?}]\nrpc_bind={:?}\nheartbeat_interval_ms=1000\nmax_blocking_workers=4\ndrain_timeout_seconds=15\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[limits]\nmemory_bytes={}\n[storage]\nmedia_class=\"nvme\"\nnvme_shards_per_disk=4\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n",
-        data_dir.to_str().unwrap(),
-        rpc_bind.to_string(),
-        pki.tls_dir_str(),
-        memory_mib * 1024 * 1024,
-    ))
-    .unwrap();
-    cfg.network.metrics_bind = metrics.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    cfg
-}
-
-pub(super) struct ReplSpec<'a> {
-    pub(super) role: &'a str,
-    pub(super) replica_id: u8,
-    pub(super) group_id: u8,
-    pub(super) peer_id: u8,
-    pub(super) peer_node: &'a str,
-    pub(super) peer_rack: &'a str,
-    pub(super) peer_addr: SocketAddr,
-    pub(super) root: &'a Path,
-}
-
-pub(super) fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
-    cfg.identity.replica_id = Some(rid(spec.replica_id));
-    let catchup_dir = spec.root.join("clog");
-    let repl_toml = format!(
-        "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole={:?}\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=1000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n[[peers]]\nreplica_id=\"{}\"\nnode={:?}\nrack={:?}\naddress={:?}\nquorum=true\n",
-        rid(spec.replica_id).to_hex(),
-        gid(spec.group_id).to_hex(),
-        spec.role,
-        catchup_dir.to_str().unwrap(),
-        rid(spec.peer_id).to_hex(),
-        spec.peer_node,
-        spec.peer_rack,
-        spec.peer_addr.to_string(),
-    );
-    cfg.replication = Some(toml::from_str(&repl_toml).unwrap());
-}
 
 #[test]
 fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {

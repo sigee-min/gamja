@@ -34,41 +34,14 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             Ok(m) => m,
             Err(e) => return e,
         };
-        let now = engine.now_ms();
-        let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
-            Some(m) => {
-                if m.kind != KeyType::List {
-                    return RespValue::error(ERR_WRONGTYPE);
-                }
-                let mut next = m.clone();
-                next.rev = KeyMeta::next_rev(Some(m));
-                (next, false)
-            }
-            None => {
-                let version = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
-                    Ok(v) => v,
-                    Err(e) => return e,
-                };
-                (
-                    KeyMeta {
-                        kind: KeyType::List,
-                        version,
-                        rev: KeyMeta::next_rev(raw_meta.as_ref()),
-                        incarnation: engine.next_incarnation(),
-                        exp_ms: None,
-                        val: None,
-                        head: 0,
-                        tail: 0,
-                        len: 0,
-                    },
-                    true,
-                )
-            }
-        };
-
-        // A new list also publishes its key index. Never stage shared slots
+        let (publication, mut meta, is_new) =
+            match engine.plan_value(&pk, raw_meta.as_ref(), KeyType::List) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+        // A new list also publishes its index and generation. Never stage shared slots
         // outside the transaction fenced by this incarnation and revision.
-        let action_count = elements.len() + 1 + usize::from(is_new);
+        let action_count = elements.len() + 1 + usize::from(is_new) + publication.extra_actions();
         if action_count > MAX_TRANSACT_WRITE_ITEMS {
             return RespValue::error("ERR list push exceeds atomic transaction limit");
         }
@@ -96,11 +69,7 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
                 condition: None,
             });
         }
-        actions.push(TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: schema::meta_item(pk.clone(), &mut meta),
-            condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
-        });
+        publication.publish(engine, &pk, &mut meta, &mut actions);
         if is_new {
             let item = match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
                 Ok(item) => item,
@@ -266,11 +235,11 @@ pub(super) fn cmd_pop(
                 condition: None,
             });
         }
-        actions.push(TransactWriteAction::Put {
-            table_id,
-            item: schema::meta_item(pk.clone(), &mut meta),
-            condition: Some(schema::meta_cas_condition(Some(&prev))),
-        });
+        let publication = match engine.publication(&pk, Some(&prev), false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        publication.publish(engine, &pk, &mut meta, &mut actions);
         match engine.transact_write_cond(actions) {
             Ok(()) => {
                 if drained {

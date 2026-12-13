@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
-    KeyCondition, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, PutItemReq,
-    QueryReq, QueryResp, ReturnValues, TableId, TableKey, TableRpcRequest, TransactWriteAction,
+    KeyCondition, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
+    QueryResp, ReturnValues, TableId, TableKey, TableRpcRequest, TransactWriteAction,
     TransactWriteReq, encode_rpc_request, validate_item,
 };
 use model::ErrorKind;
@@ -29,24 +29,14 @@ pub(crate) enum WriteErr {
 
 /// Generation bound for classifying retired collection sub-rows during cleanup.
 #[derive(Debug, Clone, Copy)]
-enum RetiredBound {
+pub(super) enum RetiredBound {
     /// Key is live at `live_v`: only strictly older generations (`row_v < live_v`) are retired.
     StrictlyBefore(u64),
     /// Key is dead (tombstoned or expired) at `dead_v`: generations `row_v <= dead_v` are retired.
     UpTo(u64),
-    /// Metadata root `M` is physically absent: versioned sub-rows are orphaned while `M` stays absent.
-    AllVersionedWhileAbsent,
 }
 
 impl RetiredBound {
-    fn from_state(raw_meta: Option<&KeyMeta>, live_version: Option<u64>) -> Self {
-        match (live_version, raw_meta) {
-            (Some(live_v), _) => Self::StrictlyBefore(live_v),
-            (None, Some(meta)) => Self::UpTo(meta.version),
-            (None, None) => Self::AllVersionedWhileAbsent,
-        }
-    }
-
     fn is_retired(self, sk: &str) -> bool {
         let Some(row_v) = schema::parse_subrow_version(sk) else {
             return false;
@@ -54,13 +44,12 @@ impl RetiredBound {
         match self {
             Self::StrictlyBefore(live_v) => row_v < live_v,
             Self::UpTo(dead_v) => row_v <= dead_v,
-            Self::AllVersionedWhileAbsent => true,
         }
     }
 }
 
 /// Columns required by parse_meta for liveness and conditional writes.
-fn fence_columns() -> String {
+pub(super) fn fence_columns() -> String {
     use schema::{ATTR_EXP_MS, ATTR_INCARNATION, ATTR_REV, ATTR_TYPE, ATTR_VERSION};
     format!("{ATTR_TYPE},{ATTR_VERSION},{ATTR_REV},{ATTR_INCARNATION},{ATTR_EXP_MS}")
 }
@@ -70,7 +59,7 @@ impl KvEngine {
         self.read_item(key, None)
     }
 
-    fn read_item(
+    pub(super) fn read_item(
         &self,
         key: TableKey,
         projection_expr: Option<String>,
@@ -88,29 +77,10 @@ impl KvEngine {
             .map_err(map_table_err)
     }
 
-    pub(crate) fn put_item_cond(
-        &self,
-        item: Item,
-        condition: Option<ConditionExpr>,
-    ) -> Result<(), WriteErr> {
-        preflight_item(&item).map_err(WriteErr::Fatal)?;
-        let rpc = TableRpcRequest::PutItem(PutItemReq {
-            table_id: self.table_id,
-            item,
-            condition,
-            return_values: ReturnValues::None,
-        });
-        preflight_rpc(&rpc).map_err(WriteErr::Fatal)?;
-        let TableRpcRequest::PutItem(req) = &rpc else {
-            unreachable!()
-        };
-        self.table.put_item(req).map(|_| ()).map_err(map_write_err)
-    }
-
     /// Read the collection length and CAS fence without fetching a string payload.
     pub(super) fn get_collection_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
         let projection = format!("{},{}", fence_columns(), schema::ATTR_LEN);
-        self.read_item(schema::table_key(pk, META_SK), Some(projection))?
+        self.root_item(pk, Some(projection))?
             .map(schema::parse_meta)
             .transpose()
     }
@@ -126,7 +96,7 @@ impl KvEngine {
     }
 
     pub(crate) fn get_raw_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
-        let Some(item) = self.get_item(schema::table_key(pk, META_SK))? else {
+        let Some(item) = self.root_item(pk, None)? else {
             return Ok(None);
         };
         schema::parse_meta(item).map(Some)
@@ -137,23 +107,8 @@ impl KvEngine {
         Ok(self.get_raw_meta(pk)?.filter(|m| m.is_live(now)))
     }
 
-    /// A retained root owns the generation. Only bootstrap after physical removal.
-    pub(crate) fn next_version_for_pk(
-        &self,
-        pk: &str,
-        raw_meta: Option<&KeyMeta>,
-    ) -> Result<u64, RespValue> {
-        let highest = match raw_meta {
-            Some(meta) => meta.version,
-            None => self.highest_retained_version(pk)?,
-        };
-        highest
-            .checked_add(1)
-            .ok_or_else(|| RespValue::error("ERR generation overflow"))
-    }
-
     /// BeginsWith gives an exclusive prefix end. Fixed-width hex sorts numerically.
-    fn highest_retained_version(&self, pk: &str) -> Result<u64, RespValue> {
+    pub(super) fn highest_retained_version(&self, pk: &str) -> Result<u64, RespValue> {
         let mut highest = 0;
         for prefix in schema::SUBROW_PREFIXES {
             let mut req =
@@ -209,7 +164,19 @@ impl KvEngine {
         if max_deletes == 0 {
             return Ok(0);
         }
-        let bound = RetiredBound::from_state(raw_meta, live_version);
+        let Some(bound) = self.fence_reclamation(pk, raw_meta, live_version)? else {
+            return Ok(0);
+        };
+        self.reclaim_with_bound(pk, raw_meta, bound, max_deletes)
+    }
+
+    pub(super) fn reclaim_with_bound(
+        &self,
+        pk: &str,
+        raw_meta: Option<&KeyMeta>,
+        bound: RetiredBound,
+        max_deletes: usize,
+    ) -> Result<usize, RespValue> {
         let mut to_delete: Vec<TableKey> = Vec::new();
         let mut start_key = None;
         let mut hit_cap = false;
@@ -221,7 +188,7 @@ impl KvEngine {
                 let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) else {
                     continue;
                 };
-                if sk == META_SK {
+                if sk == META_SK || sk == schema::WATERMARK_SK {
                     continue;
                 }
                 if bound.is_retired(sk) {
@@ -244,8 +211,10 @@ impl KvEngine {
         }
 
         let fence_cond = schema::meta_cas_condition(raw_meta);
-        let delete_tombstone =
-            !hit_cap && !has_non_retired && live_version.is_none() && raw_meta.is_some();
+        let delete_tombstone = !hit_cap
+            && !has_non_retired
+            && matches!(bound, RetiredBound::UpTo(_))
+            && raw_meta.is_some();
         let meta_key = schema::table_key(pk.to_owned(), META_SK);
 
         if to_delete.is_empty() {
@@ -276,7 +245,7 @@ impl KvEngine {
             let chunk_len = req.items.len() - 1;
             match self.table.transact_write(&req).map_err(map_write_err) {
                 Ok(_) => reclaimed += chunk_len,
-                // Concurrent writer mutated, recreated, or reaped `M`; stop immediately.
+                // Concurrent writer mutated, recreated, or reaped `R`; stop immediately.
                 Err(WriteErr::Conflict) => break,
                 Err(WriteErr::Fatal(e)) => return Err(e),
             }
@@ -287,7 +256,7 @@ impl KvEngine {
 
     pub(super) fn batch_get_fences(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
         let columns = format!("{},{}", schema::ATTR_PK, fence_columns());
-        self.read_batch(keys, Some(&columns))
+        self.read_roots(keys, Some(&columns))
     }
 
     pub(super) fn batch_get_field_keys(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
@@ -295,11 +264,15 @@ impl KvEngine {
     }
 
     pub(crate) fn batch_get_chunked(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
+        if matches!(keys.first().and_then(|k| k.sk.as_ref()), Some(contracts::table::KeyScalar::String(sk)) if sk == META_SK)
+        {
+            return self.read_roots(keys, None);
+        }
         self.read_batch(keys, None)
     }
 
     /// Preserve the projection across every chunk and unprocessed-key retry.
-    fn read_batch(
+    pub(super) fn read_batch(
         &self,
         keys: &[TableKey],
         projection: Option<&str>,
@@ -346,6 +319,11 @@ impl KvEngine {
     ) -> Result<(), WriteErr> {
         if actions.is_empty() {
             return Ok(());
+        }
+        if actions.len() > MAX_TRANSACT_WRITE_ITEMS {
+            return Err(WriteErr::Fatal(RespValue::error(
+                "ERR transaction action limit exceeded",
+            )));
         }
         for action in &actions {
             if let TransactWriteAction::Put { item, .. } = action {

@@ -104,35 +104,8 @@ fn hset_atomic(
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let raw_meta = engine.get_collection_meta(pk)?;
-        let now = engine.now_ms();
-        let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
-            Some(m) => {
-                if m.kind != KeyType::Hash {
-                    return Err(RespValue::error(ERR_WRONGTYPE));
-                }
-                let mut next = m.clone();
-                next.rev = KeyMeta::next_rev(Some(m));
-                (next, false)
-            }
-            None => {
-                let version = engine.next_version_for_pk(pk, raw_meta.as_ref())?;
-                (
-                    KeyMeta {
-                        kind: KeyType::Hash,
-                        version,
-                        rev: KeyMeta::next_rev(raw_meta.as_ref()),
-                        incarnation: engine.next_incarnation(),
-                        exp_ms: None,
-                        val: None,
-                        head: 0,
-                        tail: 0,
-                        len: 0,
-                    },
-                    true,
-                )
-            }
-        };
-
+        let (publication, mut meta, is_new) =
+            engine.plan_value(pk, raw_meta.as_ref(), KeyType::Hash)?;
         let mut planned = Vec::with_capacity(operands.len());
         for &(field, val) in operands {
             let sk = schema::hash_sk(meta.version, field)?;
@@ -152,7 +125,7 @@ fn hset_atomic(
         let added = planned.len().saturating_sub(existing_count) as u64;
         meta.len = meta.len.saturating_add(added);
 
-        let mut actions = Vec::with_capacity(planned.len() + 2);
+        let mut actions = Vec::with_capacity(planned.len() + 2 + publication.extra_actions());
         for (sk, val) in planned {
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
@@ -160,11 +133,7 @@ fn hset_atomic(
                 condition: None,
             });
         }
-        actions.push(TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: schema::meta_item(pk.to_owned(), &mut meta),
-            condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
-        });
+        publication.publish(engine, pk, &mut meta, &mut actions);
         if is_new {
             let idx = schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms)?;
             actions.push(TransactWriteAction::Put {
@@ -365,11 +334,8 @@ fn hdel_atomic(
         }
         if next.len == 0 {
             let mut tombstone = prev.tombstone();
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &mut tombstone),
-                condition: Some(schema::meta_cas_condition(Some(&prev))),
-            });
+            let publication = engine.publication(pk, Some(&prev), false)?;
+            publication.publish(engine, pk, &mut tombstone, &mut actions);
             let idx = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
@@ -377,11 +343,8 @@ fn hdel_atomic(
                 condition: None,
             });
         } else {
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &mut next),
-                condition: Some(schema::meta_cas_condition(Some(&prev))),
-            });
+            let publication = engine.publication(pk, Some(&prev), false)?;
+            publication.publish(engine, pk, &mut next, &mut actions);
         }
 
         match engine.transact_write_cond(actions) {
@@ -418,38 +381,11 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
             Ok(m) => m,
             Err(e) => return e,
         };
-        let now = engine.now_ms();
-        let (mut meta, is_new_key) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
-            Some(m) => {
-                if m.kind != KeyType::Hash {
-                    return RespValue::error(ERR_WRONGTYPE);
-                }
-                let mut next = m.clone();
-                next.rev = KeyMeta::next_rev(Some(m));
-                (next, false)
-            }
-            None => {
-                let version = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
-                    Ok(v) => v,
-                    Err(e) => return e,
-                };
-                (
-                    KeyMeta {
-                        kind: KeyType::Hash,
-                        version,
-                        rev: KeyMeta::next_rev(raw_meta.as_ref()),
-                        incarnation: engine.next_incarnation(),
-                        exp_ms: None,
-                        val: None,
-                        head: 0,
-                        tail: 0,
-                        len: 0,
-                    },
-                    true,
-                )
-            }
-        };
-
+        let (publication, mut meta, is_new_key) =
+            match engine.plan_value(&pk, raw_meta.as_ref(), KeyType::Hash) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
         let sk = match schema::hash_sk(meta.version, &args[1]) {
             Ok(sk) => sk,
             Err(e) => return e,
@@ -481,18 +417,12 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
             meta.len = meta.len.saturating_add(1);
         }
 
-        let mut actions = vec![
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::binary_item(&pk, sk, next_val.to_string().into_bytes()),
-                condition: None,
-            },
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut meta),
-                condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
-            },
-        ];
+        let mut actions = vec![TransactWriteAction::Put {
+            table_id: engine.table_id(),
+            item: schema::binary_item(&pk, sk, next_val.to_string().into_bytes()),
+            condition: None,
+        }];
+        publication.publish(engine, &pk, &mut meta, &mut actions);
         if is_new_key {
             match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
                 Ok(idx) => actions.push(TransactWriteAction::Put {

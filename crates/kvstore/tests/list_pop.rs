@@ -27,7 +27,7 @@ fn list(
         panic!("invalid test list key")
     };
     let mut len = 0;
-    for chunk in values.chunks(MAX_TRANSACT_WRITE_ITEMS - 2) {
+    for chunk in values.chunks(MAX_TRANSACT_WRITE_ITEMS - 3) {
         let mut push = vec!["RPUSH", "list"];
         push.extend_from_slice(chunk);
         len += chunk.len();
@@ -110,7 +110,8 @@ fn concurrent_pop_retries_from_the_new_root() {
         exec(&engine, &mut session, &["LPOP", "list"]),
         RespValue::Null
     );
-    assert!(table.rows_for_pk(&pk).is_empty());
+    assert_eq!(table.rows_for_pk(&pk)[0].0, schema::WATERMARK_SK);
+    assert_eq!(table.row_count(), 1);
 }
 
 #[test]
@@ -171,7 +172,7 @@ fn pop_count_is_validated_before_lookup_and_only_shortened_by_live_length() {
                     table.transact_write_calls.load(Ordering::SeqCst),
                     writes + 1
                 );
-                assert_eq!(table.row_count(), 0);
+                assert_eq!(table.row_count(), 1);
             }
         }
     }
@@ -216,7 +217,7 @@ fn pop_budgets_the_index_delete_only_on_drain() {
                     RespValue::bulk("x")
                 );
             }
-            assert_eq!(table.row_count(), 0);
+            assert_eq!(table.row_count(), 1);
         }
     }
 }

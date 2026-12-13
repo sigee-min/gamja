@@ -2185,6 +2185,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "streaming",
+ "table",
  "tempfile",
  "tokio",
  "tokio-rustls",

@@ -38,7 +38,11 @@ pub const ATTR_PK: &str = "pk";
 pub const ATTR_SK: &str = "sk";
 
 /// Metadata root sort key.
-pub const META_SK: &str = "M";
+pub const META_SK: &str = "R";
+pub use super::generation::is_generation_watermark;
+
+/// Permanent generation fence occupies the original root slot.
+pub const WATERMARK_SK: &str = "M";
 
 /// Metadata and sub-row attribute names.
 pub const ATTR_TYPE: &str = "t";
@@ -143,7 +147,7 @@ impl KeyType {
     }
 }
 
-/// Decoded metadata root row (`sk = "M"`).
+/// Decoded metadata root row (`sk = "R"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMeta {
     pub kind: KeyType,
@@ -356,7 +360,7 @@ fn n_attr(v: impl ToString) -> AttributeValue {
     AttributeValue::N(v.to_string())
 }
 
-/// Build an optimistic CAS `ConditionExpr` guarding metadata root `sk = "M"`.
+/// Build an optimistic CAS `ConditionExpr` guarding metadata root `sk = "R"`.
 ///
 /// When `prev` is `Some`, fences `(inc, r, v, t, exp_ms)` with a non-reused lifetime
 /// identifier so tombstone removal + same-type recreation cannot satisfy a stale fence (ABA).
@@ -407,7 +411,7 @@ pub(super) fn binary_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
     ])
 }
 
-/// Serialize `KeyMeta` into a DDB `Item` for `sk = "M"`.
+/// Serialize `KeyMeta` into a DDB `Item` for `sk = "R"`.
 /// Moves the payload into the row, leaving the generation and CAS fields available.
 pub fn meta_item(pk: String, meta: &mut KeyMeta) -> Item {
     let mut item = BTreeMap::from([
@@ -442,7 +446,7 @@ pub fn meta_item(pk: String, meta: &mut KeyMeta) -> Item {
     item
 }
 
-/// Parse a DDB metadata item (`sk = "M"`) into `KeyMeta`.
+/// Parse a DDB metadata item (`sk = "R"`) into `KeyMeta`.
 pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
     let tag = match item.get(ATTR_TYPE) {
         Some(AttributeValue::S(s)) => s.as_str(),

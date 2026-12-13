@@ -91,33 +91,9 @@ fn zadd_atomic(
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let raw_meta = engine.get_raw_meta(pk)?;
-        let now = engine.now_ms();
-        let current = raw_meta.as_ref().filter(|m| m.is_live(now));
-        let mut meta = match current {
-            Some(m) => {
-                if m.kind != KeyType::ZSet {
-                    return Err(RespValue::error(ERR_WRONGTYPE));
-                }
-                let mut next = m.clone();
-                next.rev = KeyMeta::next_rev(Some(m));
-                next
-            }
-            None => {
-                let version = engine.next_version_for_pk(pk, raw_meta.as_ref())?;
-                KeyMeta {
-                    kind: KeyType::ZSet,
-                    version,
-                    rev: KeyMeta::next_rev(raw_meta.as_ref()),
-                    incarnation: engine.next_incarnation(),
-                    exp_ms: None,
-                    val: None,
-                    head: 0,
-                    tail: 0,
-                    len: 0,
-                }
-            }
-        };
-
+        let (publication, mut meta, is_new) =
+            engine.plan_value(pk, raw_meta.as_ref(), KeyType::ZSet)?;
+        let current = raw_meta.as_ref().filter(|_| !is_new);
         let (mut actions, added) = members::plan(
             engine,
             pk,
@@ -135,11 +111,7 @@ fn zadd_atomic(
             return Ok(0);
         }
 
-        actions.push(TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: schema::meta_item(pk.to_owned(), &mut meta),
-            condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
-        });
+        publication.publish(engine, pk, &mut meta, &mut actions);
         if current.is_none() {
             let idx = schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms)?;
             actions.push(TransactWriteAction::Put {
@@ -224,11 +196,8 @@ fn zrem_atomic(
 
         if next.len == 0 {
             let mut tombstone = prev.tombstone();
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &mut tombstone),
-                condition: Some(schema::meta_cas_condition(Some(&prev))),
-            });
+            let publication = engine.publication(pk, Some(&prev), false)?;
+            publication.publish(engine, pk, &mut tombstone, &mut actions);
             let idx = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
@@ -236,11 +205,8 @@ fn zrem_atomic(
                 condition: None,
             });
         } else {
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &mut next),
-                condition: Some(schema::meta_cas_condition(Some(&prev))),
-            });
+            let publication = engine.publication(pk, Some(&prev), false)?;
+            publication.publish(engine, pk, &mut next, &mut actions);
         }
 
         match engine.transact_write_cond(actions) {

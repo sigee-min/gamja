@@ -1,6 +1,7 @@
 //! Single-authority `TablePort` DDB command engine and session state.
 
 mod connection;
+mod generation;
 pub mod hash;
 pub mod key_scan;
 pub mod list;
@@ -11,8 +12,6 @@ pub(crate) mod storage;
 pub mod string;
 pub mod zset;
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -304,15 +303,6 @@ pub(crate) struct ScanCursorState {
     pub resume_after_sk: Option<String>,
 }
 
-/// Process-global monotonic sequence paired with a per-engine random nonce to form
-/// non-reused 128-bit key lifetime identifiers (`KeyMeta::incarnation`).
-static NEXT_INCARNATION_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn random_engine_nonce() -> u64 {
-    let nonce = RandomState::new().hash_one(std::process::id());
-    if nonce == 0 { 1 } else { nonce }
-}
-
 /// Single-authority `TablePort` KVStore command engine.
 pub struct KvEngine {
     table_id: TableId,
@@ -321,7 +311,6 @@ pub struct KvEngine {
     auth: Option<Arc<dyn AuthVerifier>>,
     scan_cursors: ShardedCache<(Keyspace, u64), ScanCursorState>,
     next_scan_cursor: AtomicU64,
-    engine_nonce: u64,
 }
 
 impl KvEngine {
@@ -340,14 +329,7 @@ impl KvEngine {
             auth,
             scan_cursors: ShardedCache::new(MAX_SCAN_CURSORS),
             next_scan_cursor: AtomicU64::new(1),
-            engine_nonce: random_engine_nonce(),
         }
-    }
-
-    /// Allocate a non-reused 128-bit lifetime identifier for a newly created key incarnation.
-    pub(crate) fn next_incarnation(&self) -> u128 {
-        let seq = NEXT_INCARNATION_SEQ.fetch_add(1, Ordering::Relaxed);
-        (u128::from(self.engine_nonce) << 64) | u128::from(seq)
     }
 
     fn next_scan_token(&self) -> u64 {

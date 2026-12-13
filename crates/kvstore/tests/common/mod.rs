@@ -75,6 +75,7 @@ pub struct InMemoryTablePort {
     pub batch_write_calls: AtomicUsize,
     pub on_prepare: Mutex<Option<PrepareHook>>,
     pub lose_commit_reply: AtomicBool,
+    pub ambiguous_request: Mutex<Option<TransactWriteReq>>,
     pub transact_write_calls: AtomicUsize,
     pub query_calls: AtomicUsize,
     pub put_calls: AtomicUsize,
@@ -592,6 +593,7 @@ impl TablePort for InMemoryTablePort {
             }
         }
         if self.lose_commit_reply.swap(false, Ordering::SeqCst) {
+            *self.ambiguous_request.lock() = Some(req.clone());
             return Err(Error::OutcomeUnknown("lost commit reply".into()));
         }
         Ok(TransactWriteResp { committed_at_ms: 0 })

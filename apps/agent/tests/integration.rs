@@ -12,6 +12,9 @@ mod auto_rag_multishard;
 mod device_evacuation;
 #[path = "integration/k4_harness.rs"]
 mod k4_harness;
+#[path = "integration/replicated_pair.rs"]
+mod replicated_pair;
+use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
 #[path = "integration/legacy_lambda_guard.rs"]
 mod legacy_lambda_guard;
 #[path = "integration/lifecycle_workers.rs"]
@@ -46,7 +49,6 @@ use contracts::{
     agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
     files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
-    replication::{ReplicaGroupId, ReplicaId},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
         TableKey, platform_specs::s3_buckets_spec,
@@ -54,175 +56,26 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
-use pki::{
-    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
-};
+use pki::{CaAuthority, PeerRole, now_secs};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use serde::de::DeserializeOwned;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use transport::{
-    AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, TableClient,
-    bootstrap::write_pki_files_atomic,
+    AgentClient, CatalogClient, ClientConfig, ObjectClient, bootstrap::write_pki_files_atomic,
 };
 
 pub(crate) fn j<T: DeserializeOwned>(s: &str) -> T {
     serde_json::from_str(s).unwrap()
 }
-pub(crate) fn id16(n: u8) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[15] = n;
-    b
-}
-pub(crate) fn rid(n: u8) -> ReplicaId {
-    ReplicaId(id16(n))
-}
-pub(crate) fn gid(n: u8) -> ReplicaGroupId {
-    ReplicaGroupId(id16(n))
-}
-
-pub(crate) struct TestAgentPki {
-    _dir: tempfile::TempDir,
-    tls_dir: std::path::PathBuf,
-    ca_pem: Vec<u8>,
-    ctrl_cert: Vec<u8>,
-    ctrl_key: Vec<u8>,
-    console_cert: Vec<u8>,
-    console_key: Vec<u8>,
-    nfs_cert: Vec<u8>,
-    nfs_key: Vec<u8>,
-    csi_cert: Vec<u8>,
-    csi_key: Vec<u8>,
-}
-
-impl TestAgentPki {
-    pub(crate) fn tls_dir(&self) -> &Path {
-        &self.tls_dir
-    }
-
-    pub(crate) fn tls_dir_str(&self) -> &str {
-        self.tls_dir.to_str().unwrap()
-    }
-
-    pub(crate) fn admin(&self, addr: SocketAddr) -> Result<AgentClient> {
-        AgentClient::with_tls(
-            ClientConfig::mtls(addr),
-            &self.ca_pem,
-            &self.ctrl_cert,
-            &self.ctrl_key,
-        )
-    }
-
-    pub(crate) fn catalog(&self, addr: SocketAddr) -> Result<CatalogClient> {
-        CatalogClient::with_tls(
-            ClientConfig::mtls(addr),
-            &self.ca_pem,
-            &self.console_cert,
-            &self.console_key,
-        )
-    }
-
-    pub(crate) fn objects(
-        &self,
-        addr: SocketAddr,
-        epoch: u64,
-        scope: &str,
-    ) -> Result<ObjectClient> {
-        ObjectClient::with_tls(
-            ClientConfig::mtls(addr),
-            epoch,
-            &self.ca_pem,
-            &self.console_cert,
-            &self.console_key,
-        )?
-        .with_scope(scope)
-    }
-
-    pub(crate) fn files(&self, addr: SocketAddr, ds: Option<DatasetId>) -> Result<FilesClient> {
-        FilesClient::with_tls(
-            ClientConfig::mtls(addr),
-            ds,
-            &self.ca_pem,
-            &self.nfs_cert,
-            &self.nfs_key,
-        )
-    }
-
-    pub(crate) fn table(&self, addr: SocketAddr) -> Result<TableClient> {
-        transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)?
-            .table_client(addr, Duration::from_secs(30))
-    }
-
-    pub(crate) fn platform_table(&self, addr: SocketAddr) -> Result<TableClient> {
-        Ok(
-            transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)?
-                .table_client(addr, Duration::from_secs(30))?
-                .with_platform(),
-        )
-    }
-
-    pub(crate) fn block(&self, addr: SocketAddr) -> Result<transport::BlockClient> {
-        transport::BlockClient::with_tls(
-            ClientConfig::mtls(addr),
-            &self.ca_pem,
-            &self.csi_cert,
-            &self.csi_key,
-        )
-    }
-
-    pub(crate) fn console_peer_pool(&self) -> transport::DirectPeerPool {
-        transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.console_cert, &self.console_key)
-            .unwrap()
-    }
-
-    pub(crate) fn csi_writer_id(&self) -> [u8; 16] {
-        pki::peer_writer_identity(&self.csi_cert).unwrap()
-    }
-
-    pub(crate) fn ctrl_tls(&self) -> (&[u8], &[u8], &[u8]) {
-        (&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)
-    }
-}
-
-pub(crate) fn test_pki() -> &'static TestAgentPki {
-    static PKI: std::sync::OnceLock<TestAgentPki> = std::sync::OnceLock::new();
-    PKI.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let now = now_secs();
-        let (_, ca) = CaAuthority::generate("agent-integration-shared-ca", now).unwrap();
-        let ca_pem = ca.cert_pem().as_bytes().to_vec();
-        let (ag_c, ag_k) = sign_leaf(&ca, now, 2, PeerRole::Agent, "test-agent-1").unwrap();
-        let (ctrl_cert, ctrl_key) = sign_leaf(&ca, now, 3, PeerRole::Controller, "ctrl-1").unwrap();
-        let (console_cert, console_key) =
-            sign_leaf(&ca, now, 4, PeerRole::Console, "console-1").unwrap();
-        let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
-        let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
-        let tls_dir = dir.path().join("pki");
-        write_pki_files_atomic(&tls_dir, &ca_pem, &ag_c, &ag_k).unwrap();
-        TestAgentPki {
-            _dir: dir,
-            tls_dir,
-            ca_pem,
-            ctrl_cert,
-            ctrl_key,
-            console_cert,
-            console_key,
-            nfs_cert,
-            nfs_key,
-            csi_cert,
-            csi_key,
-        }
-    })
-}
-
 pub(crate) fn base_cfg(image: &Path, metrics: bool) -> AgentConfig {
     let mut c: AgentConfig = toml::from_str(&format!(
         "node_id=\"test-agent-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=1000\nmax_blocking_workers=2\ndrain_timeout_seconds=15\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
@@ -285,33 +138,6 @@ pub(crate) fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
             .map(|(_, b)| b.into())
             .unwrap_or_default(),
     ))
-}
-
-pub(crate) fn bind_ephemeral_listeners(n: usize) -> Vec<transport::PreboundListener> {
-    (0..n)
-        .map(|_| transport::PreboundListener::bind_loopback_ephemeral(true).unwrap())
-        .collect()
-}
-
-pub(crate) fn sign_leaf(
-    ca: &CaAuthority,
-    now: u64,
-    serial: u64,
-    role: PeerRole,
-    node_id: &str,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let leaf = ca.sign_leaf(&LeafCertSpec {
-        serial,
-        role,
-        node_id,
-        dns_names: &["localhost".into()],
-        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        pubkey_sec1: &kp.pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: now,
-    })?;
-    Ok((leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
 }
 
 fn parse_ready_rpc_addr(stderr: &str) -> Option<SocketAddr> {

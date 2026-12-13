@@ -7,10 +7,11 @@
 //!   uniform Follower write-fencing (`Error::Conflict`), Primary shutdown + Follower restart,
 //!   and post-failover read parity across all `K = 4` shards.
 
-use super::{
-    bind_ephemeral_listeners, test_pki,
-    wave16a_multishard::{ReplSpec, attach_repl, k4_agent_cfg},
+pub(crate) use super::replicated_pair::{
+    DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_kv,
+    assert_zero_residual_storage,
 };
+use super::{replicated_pair::k4_agent_cfg, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, OnlineGcRequest},
@@ -26,7 +27,7 @@ use contracts::{
         TableOwnership, TablePort, TableSpec, TtlSpec,
     },
 };
-use gamja_agent::{AgentConfig, AgentNode};
+use gamja_agent::AgentNode;
 use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
     collections::BTreeMap,
@@ -34,9 +35,6 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-
-/// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
-pub(crate) const DEFAULT_TEST_SHARD_COUNT: usize = 4;
 
 /// Canonical agent KV prefixes expected to reach `0` after object/branch/dataset retirement + GC.
 pub(crate) const AGENT_ZERO_RESIDUAL_PREFIXES: &[&[u8]] = &[
@@ -170,165 +168,6 @@ fn analyze_capacity_rpc_reports_exact_totals_with_multiple_manifest_runs() -> Re
     node.shutdown()
 }
 
-/// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
-pub(crate) struct K4ReplicatedAgentPair {
-    _dir: tempfile::TempDir,
-    primary_cfg: AgentConfig,
-    follower_cfg: AgentConfig,
-    pub(crate) primary: Option<AgentNode>,
-    pub(crate) follower: Option<AgentNode>,
-}
-
-impl K4ReplicatedAgentPair {
-    pub(crate) fn start(tag: &str, group_id: u8) -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let mut listeners = bind_ephemeral_listeners(2).into_iter();
-        let p_listener = listeners.next().unwrap();
-        let f_listener = listeners.next().unwrap();
-        let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
-
-        let p_root = dir.path().join("primary");
-        let p_name = format!("{tag}-primary");
-        let f_name = format!("{tag}-follower");
-        let mut p_cfg = k4_agent_cfg(&p_name, "rack-a", &p_root.join("data"), p_addr, false, 32);
-        attach_repl(
-            &mut p_cfg,
-            ReplSpec {
-                role: "primary",
-                replica_id: 1,
-                group_id,
-                peer_id: 2,
-                peer_node: &f_name,
-                peer_rack: "rack-b",
-                peer_addr: f_addr,
-                root: &p_root,
-            },
-        );
-        let primary = AgentNode::start_with_listener(p_cfg.clone(), p_listener)?;
-
-        let f_root = dir.path().join("follower");
-        let mut f_cfg = k4_agent_cfg(&f_name, "rack-b", &f_root.join("data"), f_addr, false, 32);
-        attach_repl(
-            &mut f_cfg,
-            ReplSpec {
-                role: "follower",
-                replica_id: 2,
-                group_id,
-                peer_id: 1,
-                peer_node: &p_name,
-                peer_rack: "rack-a",
-                peer_addr: p_addr,
-                root: &f_root,
-            },
-        );
-        let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
-
-        assert_eq!(
-            primary.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            follower.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            primary.replication_cluster().unwrap().lane_count(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        assert_eq!(
-            follower.replication_cluster().unwrap().lane_count(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-
-        Ok(Self {
-            _dir: dir,
-            primary_cfg: p_cfg,
-            follower_cfg: f_cfg,
-            primary: Some(primary),
-            follower: Some(follower),
-        })
-    }
-
-    pub(crate) fn primary(&self) -> &AgentNode {
-        self.primary.as_ref().expect("primary node running")
-    }
-
-    pub(crate) fn follower(&self) -> &AgentNode {
-        self.follower.as_ref().expect("follower node running")
-    }
-
-    /// Restart both nodes from their persisted data, optionally promoting the follower.
-    pub(crate) fn restart(&mut self, swap_roles: bool) -> Result<()> {
-        use gamja_agent::config::ReplicationRole;
-        self.primary.take().unwrap().shutdown()?;
-        self.follower.take().unwrap().shutdown()?;
-        if swap_roles {
-            std::mem::swap(&mut self.primary_cfg, &mut self.follower_cfg);
-        }
-        let mut listeners = bind_ephemeral_listeners(2).into_iter();
-        let primary = listeners.next().unwrap();
-        let follower = listeners.next().unwrap();
-        for (cfg, role, addr, peer) in [
-            (
-                &mut self.primary_cfg,
-                ReplicationRole::Primary,
-                primary.addr(),
-                follower.addr(),
-            ),
-            (
-                &mut self.follower_cfg,
-                ReplicationRole::Follower,
-                follower.addr(),
-                primary.addr(),
-            ),
-        ] {
-            cfg.network.rpc_bind = addr;
-            let repl = cfg.replication.as_mut().unwrap();
-            repl.role = role;
-            repl.term += 1;
-            repl.peers[0].address = peer;
-        }
-        self.primary = Some(AgentNode::start_with_listener(
-            self.primary_cfg.clone(),
-            primary,
-        )?);
-        self.follower = Some(AgentNode::start_with_listener(
-            self.follower_cfg.clone(),
-            follower,
-        )?);
-        Ok(())
-    }
-
-    /// Shut down Primary, shut down Follower, and restart Follower alone on its persisted `K = 4` data.
-    pub(crate) fn failover_restart_follower(&mut self) -> Result<()> {
-        if let Some(p) = self.primary.take() {
-            p.shutdown()?;
-        }
-        if let Some(f) = self.follower.take() {
-            f.shutdown()?;
-        }
-        let mut restart_cfg = self.follower_cfg.clone();
-        restart_cfg.network.rpc_bind = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-        let restarted = AgentNode::start(restart_cfg)?;
-        assert_eq!(
-            restarted.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        self.follower = Some(restarted);
-        Ok(())
-    }
-
-    pub(crate) fn shutdown(mut self) -> Result<()> {
-        if let Some(p) = self.primary.take() {
-            p.shutdown()?;
-        }
-        if let Some(f) = self.follower.take() {
-            f.shutdown()?;
-        }
-        Ok(())
-    }
-}
-
 fn allocate_bucket_on_every_shard(
     node: &AgentNode,
     prefix: &str,
@@ -370,60 +209,6 @@ fn allocate_bucket_on_every_shard(
         "must allocate one bucket on every shard 0..{DEFAULT_TEST_SHARD_COUNT}"
     );
     Ok(chosen)
-}
-
-/// Count live extents across every slab in `SlabFabric::cas_index()`.
-pub(crate) fn slab_live_extent_count(slab: &replication::SlabFabric) -> u64 {
-    let cas = slab.cas_index();
-    slab.directory()
-        .list_slab_ids(None, usize::MAX)
-        .into_iter()
-        .filter_map(|id| cas.slab_live_extents(id))
-        .sum()
-}
-
-pub(crate) fn assert_zero_residual_kv(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
-    let router = node.microstore_router();
-    assert!(
-        router.shards().len() >= DEFAULT_TEST_SHARD_COUNT,
-        "Law 4 requires shard_count >= {DEFAULT_TEST_SHARD_COUNT}, got {}",
-        router.shards().len()
-    );
-    for shard in router.shards().iter() {
-        let snap = shard.snapshot()?;
-        for &prefix in kv_prefixes {
-            let count = snap
-                .scan_prefix_iter(prefix, volume::tree::MAX_SCAN)
-                .count();
-            assert_eq!(
-                count,
-                0,
-                "shard {} leaked {count} KV keys under prefix {:?}",
-                shard.shard_id,
-                String::from_utf8_lossy(prefix)
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Exact Zero-Residual storage assertion (`Law 4`):
-/// verifies `0` orphaned KV keys under every given prefix across all `K = 4` `MicroStoreShard`s
-/// AND `0` leaked live bytes & extents in `AgentNode::slab_fabric().cas_index()`.
-pub(crate) fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
-    assert_zero_residual_kv(node, kv_prefixes)?;
-    let slab = node.slab_fabric();
-    let live_bytes = slab.cas_index().live_bytes();
-    let live_extents = slab_live_extent_count(slab);
-    assert_eq!(
-        live_bytes, 0,
-        "AgentNode SlabFabric CasIndex leaked {live_bytes} live bytes"
-    );
-    assert_eq!(
-        live_extents, 0,
-        "AgentNode SlabFabric CasIndex leaked {live_extents} live extents"
-    );
-    Ok(())
 }
 
 /// Expected per-shard replicated state verified across Primary -> Follower failover and Follower restart.

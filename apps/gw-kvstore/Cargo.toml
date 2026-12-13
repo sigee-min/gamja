@@ -29,6 +29,7 @@ url.workspace = true
 
 [dev-dependencies]
 allocation-counter.workspace = true
+table = { path = "../../crates/table" }
 base64.workspace = true
 contracts = { path = "../../crates/contracts", features = ["table", "control", "test-support"] }
 gamja-agent = { path = "../agent" }
