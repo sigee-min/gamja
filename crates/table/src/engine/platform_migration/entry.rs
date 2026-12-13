@@ -17,9 +17,10 @@ use model::{Error, Result};
 impl MigrationKind {
     fn matches_target(self, spec: &EnsurePlatformTableSpec) -> bool {
         use contracts::table::platform_specs::{
-            function_aliases_spec, sqs_move_tasks_spec, sqs_queues_spec,
+            function_aliases_spec, sqs_move_tasks_spec, sqs_queues_spec, tx_decisions_spec,
         };
         match self {
+            Self::TxPendingIndex => *spec == tx_decisions_spec(),
             Self::FunctionAliasesV1ToV2 => *spec == function_aliases_spec(),
             Self::SqsQueuesCanonicalArn => *spec == sqs_queues_spec(),
             Self::SqsMoveTasksCanonicalArn => *spec == sqs_move_tasks_spec(),

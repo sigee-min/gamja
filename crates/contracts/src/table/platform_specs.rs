@@ -530,13 +530,22 @@ pub fn console_owners_spec() -> EnsurePlatformTableSpec {
 
 /// Durable transaction evidence. Expiry requires settlement and the replay horizon.
 pub const TX_DECISIONS_TABLE: &str = "_gamja.table.tx_decisions";
+pub const TX_PENDING_INDEX: &str = "by_pending";
+pub const TX_PENDING_ID: &str = "pending_id";
+
 pub fn tx_decisions_spec() -> EnsurePlatformTableSpec {
-    spec(
+    let mut spec = spec(
         PlatformService::Table,
         TX_DECISIONS_TABLE,
         ("bucket", AttributeType::Binary),
         Some(("logical_id", AttributeType::Binary)),
         Vec::new(),
         None,
-    )
+    );
+    spec.lsis.push(LocalSecondaryIndex {
+        name: TX_PENDING_INDEX.into(),
+        sort_key: key_attr(TX_PENDING_ID, AttributeType::Binary),
+        projection: Projection::All,
+    });
+    spec
 }

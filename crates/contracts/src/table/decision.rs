@@ -363,7 +363,7 @@ pub enum DecisionRequest {
         outcome: Outcome,
         participant: Participant,
     },
-    /// Follow next even for empty pages. The limit bounds evaluated rows.
+    /// Follow next even for empty buckets. Only pending identities count toward the limit.
     Unresolved {
         cursor: DecisionCursor,
         limit: usize,
