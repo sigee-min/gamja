@@ -1,0 +1,164 @@
+//! Lower the validator's checked pointer graph without rediscovering its edges.
+use crate::{
+    engine::{
+        DeletionPolicy, EngineError, ResourceAddr, ResourceGraph, ResourceKind as K, ResourceNode,
+    },
+    spec::ValidatedStack,
+};
+use contracts::authz::arn::Arn;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub trait TargetResolver {
+    fn physical(&self, addr: &ResourceAddr, name: Option<&str>) -> String;
+    fn arn(&self, kind: K, physical: &str) -> Arn;
+}
+pub struct MainTarget<'a> {
+    pub region: &'a str,
+    pub account: &'a str,
+}
+impl TargetResolver for MainTarget<'_> {
+    fn physical(&self, addr: &ResourceAddr, name: Option<&str>) -> String {
+        name.unwrap_or(&addr.logical).to_owned()
+    }
+    fn arn(&self, kind: K, name: &str) -> Arn {
+        let (r, a) = (self.region, self.account);
+        match kind {
+            K::Bucket | K::BucketPolicy | K::AutoIndex => Arn::s3_bucket(name),
+            K::Table => Arn::table(r, a, name),
+            K::Queue => Arn::sqs_queue(r, a, name),
+            K::Function => Arn::function(r, a, name, None),
+            K::IamRole => Arn::iam_role(a, name),
+            K::IamPolicy => Arn::iam_policy(a, name),
+            K::RdbDatabase | K::RdbRole => Arn::rdb_cluster(r, a, name),
+            K::KvCluster => Arn::kvstore_cluster(r, a, name),
+            K::Trigger => Arn::function_event_source_mapping(r, a, name),
+        }
+    }
+}
+
+fn invalid(path: &str) -> EngineError {
+    EngineError::Serialization(format!("invalid validated resource {path}"))
+}
+fn address(path: &str) -> Result<ResourceAddr, EngineError> {
+    let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+    let (kind, name) = match parts.as_slice() {
+        ["buckets", n] => (K::Bucket, *n),
+        ["buckets", n, "policy"] => (K::BucketPolicy, *n),
+        ["buckets", n, "autoIndex"] => (K::AutoIndex, *n),
+        ["tables", n] => (K::Table, *n),
+        ["rdb", n] => (K::RdbDatabase, *n),
+        ["rdb", db, "roles", n] => return Ok(ResourceAddr::new(K::RdbRole, format!("{db}.{n}"))),
+        ["kv", n] => (K::KvCluster, *n),
+        ["queues", n] => (K::Queue, *n),
+        ["functions", n] => (K::Function, *n),
+        ["triggers", n] => (K::Trigger, *n),
+        ["iam", "roles", n] => (K::IamRole, *n),
+        ["iam", "policies", n] => (K::IamPolicy, *n),
+        _ => return Err(invalid(path)),
+    };
+    Ok(ResourceAddr::new(kind, name))
+}
+
+fn resolve(policy: &mut Value, arns: &BTreeMap<String, String>) -> Result<(), EngineError> {
+    let Some(statements) = policy.get_mut("Statement") else {
+        return Ok(());
+    };
+    for stmt in many(statements) {
+        if let Some(resources) = stmt.get_mut("Resource") {
+            for value in many(resources) {
+                if let Some(token) = value.as_str().and_then(|s| s.strip_prefix("ref:")) {
+                    let key = token.strip_suffix("/*").unwrap_or(token);
+                    let arn = arns.get(key).ok_or_else(|| invalid(key))?;
+                    *value = Value::String(format!("{arn}{}", &token[key.len()..]));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn many(v: &mut Value) -> &mut [Value] {
+    match v {
+        Value::Array(a) => a.as_mut_slice(),
+        _ => std::slice::from_mut(v),
+    }
+}
+
+pub fn lower(
+    stack: &ValidatedStack,
+    target: &dyn TargetResolver,
+) -> Result<ResourceGraph, EngineError> {
+    let root = serde_json::to_value(stack.as_spec()).map_err(|e| invalid(&e.to_string()))?;
+    let mut names = BTreeMap::new();
+    let mut arns = BTreeMap::new();
+    for path in stack.1.keys() {
+        let addr = address(path)?;
+        let resource = root.pointer(path).ok_or_else(|| invalid(path))?;
+        let name = match addr.kind {
+            K::AutoIndex | K::BucketPolicy => {
+                stack.as_spec().buckets[&addr.logical].name.as_deref()
+            }
+            _ => resource.get("name").and_then(Value::as_str),
+        };
+        let physical = target.physical(&addr, name);
+        let prefix = match addr.kind {
+            K::RdbDatabase => "rdb",
+            K::KvCluster => "kv",
+            K::IamPolicy => "policy",
+            K::IamRole => "role",
+            k => k.as_str(),
+        };
+        arns.insert(
+            format!("{prefix}.{}", addr.logical),
+            target.arn(addr.kind, &physical).to_gamja_arn(),
+        );
+        names.insert(path, (addr, physical));
+    }
+    let mut nodes = vec![];
+    for (path, edges) in &stack.1 {
+        let (addr, physical) = &names[path];
+        let mut desired = root.pointer(path).ok_or_else(|| invalid(path))?.clone();
+        match addr.kind {
+            K::Bucket => {
+                if let Some(o) = desired.as_object_mut() {
+                    o.remove("policy");
+                    o.remove("autoIndex");
+                }
+            }
+            K::RdbDatabase => {
+                if let Some(o) = desired.as_object_mut() {
+                    o.remove("roles");
+                }
+            }
+            K::BucketPolicy | K::IamPolicy => resolve(&mut desired, &arns)?,
+            K::IamRole => {
+                if let Some(p) = desired.pointer_mut("/trust/document") {
+                    resolve(p, &arns)?
+                }
+            }
+            _ => {}
+        }
+        let deletion = match desired.get("deletionPolicy").and_then(Value::as_str) {
+            Some("retain") => DeletionPolicy::Retain,
+            Some("delete") => DeletionPolicy::Delete,
+            _ => addr.kind.default_deletion_policy(),
+        };
+        let adopt = desired
+            .get("adopt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let deps = edges.iter().map(|p| names[p].0.clone()).collect();
+        nodes.push(ResourceNode::new(
+            addr.clone(),
+            physical.clone(),
+            desired,
+            deps,
+            deletion,
+            adopt,
+        )?);
+    }
+    Ok(ResourceGraph::with_spec_digest(
+        nodes,
+        crate::spec::digest(stack).to_string().into(),
+    )?)
+}

@@ -248,6 +248,8 @@ define_magics! {
     TransportTableSplitWire => b"GJTBS1",
     /// Branch control `:7000` RPC wire header (`crates/contracts/src/branch_rpc.rs`).
     BranchRpcWire => b"GJBRW1",
+    /// Deployment registry GJRPC envelope.
+    StackRegistryRpcWire => b"GJSRW1",
     /// Stack branch `:7000` RPC wire header (`crates/contracts/src/branch_rpc.rs`).
     BranchStackRpcWire => b"GJBSW1",
     /// Table branch `:7000` RPC wire header (`crates/contracts/src/table/branch_rpc.rs`).

@@ -66,6 +66,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("placement", Layer::L2CoreAndTransport),
     ("transport", Layer::L2CoreAndTransport),
     // L3: Storage fabric engines
+    ("stack-client", Layer::L3StorageFabric),
     ("branch", Layer::L3StorageFabric),
     ("replication", Layer::L3StorageFabric),
     ("filesystem", Layer::L3StorageFabric),

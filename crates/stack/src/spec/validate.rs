@@ -64,7 +64,10 @@ impl std::error::Error for SpecError {}
 
 /// A validated snapshot, not a mutable borrow which could invalidate the proof.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ValidatedStack(StackSpec);
+pub struct ValidatedStack(
+    StackSpec,
+    pub(crate) std::collections::BTreeMap<String, Vec<String>>,
+);
 
 impl ValidatedStack {
     pub fn as_spec(&self) -> &StackSpec {
@@ -581,12 +584,12 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     validator.data_resources(spec);
     validator.execution_resources(spec);
     validator.identity_resources(spec);
-    validator.graph.check(&mut validator.errors);
+    let dependencies = validator.graph.check(&mut validator.errors);
     if validator.errors.is_empty() {
         let mut validated = spec.clone();
         let mut parsed = parsed.into_iter();
         super::codec::canonicalize_policies(&mut validated, |_| parsed.next().flatten());
-        Ok(ValidatedStack(validated))
+        Ok(ValidatedStack(validated, dependencies))
     } else {
         validator.errors.sort_by(|a, b| a.path.cmp(&b.path));
         Err(validator.errors)

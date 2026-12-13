@@ -51,6 +51,7 @@ members = [
     "crates/id-vault",
     "crates/kvstore",
     "crates/stack",
+    "crates/stack-client",
     "crates/workspace-hack",
 ]
 default-members = ["apps/cli"]

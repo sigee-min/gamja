@@ -12,6 +12,7 @@ mod kv_store;
 mod retire;
 mod routing;
 pub mod stack_branch;
+pub mod stack_deploy;
 
 pub use active::AdmissionLease;
 pub use branch::BranchObjectRouter;

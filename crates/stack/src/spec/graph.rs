@@ -35,7 +35,7 @@ impl Graph {
         });
     }
 
-    pub fn check(mut self, errors: &mut Vec<SpecError>) {
+    pub fn check(mut self, errors: &mut Vec<SpecError>) -> BTreeMap<String, Vec<String>> {
         for reference in self.references {
             if !self.nodes.contains_key(&reference.target) {
                 errors.push(SpecError::new(
@@ -56,6 +56,14 @@ impl Graph {
             edges.sort_by(|a, b| (&a.target, &a.path).cmp(&(&b.target, &b.path)));
         });
         check_cycles(&self.nodes, errors);
+        self.nodes
+            .into_iter()
+            .map(|(path, edges)| {
+                let mut targets = edges.into_iter().map(|e| e.target).collect::<Vec<_>>();
+                targets.dedup();
+                (path, targets)
+            })
+            .collect()
     }
 }
 

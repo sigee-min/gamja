@@ -1,6 +1,6 @@
 //! Deterministic fake drivers and shared cluster harness for testing the reconcile engine.
 
-use super::memory_state::InMemoryStackState;
+use super::TestAuthority;
 use async_trait::async_trait;
 use model::AtomicPeak;
 use parking_lot::Mutex;
@@ -118,7 +118,7 @@ impl FakeCluster {
     }
 
     /// Builds a [`DriverRegistry`] containing a [`FakeDriver`] for all 12 [`ResourceKind`]s.
-    pub fn registry(self: &Arc<Self>, authority: &InMemoryStackState) -> DriverRegistry {
+    pub fn registry(self: &Arc<Self>, authority: &TestAuthority) -> DriverRegistry {
         let mut reg = DriverRegistry::new();
         for kind in ResourceKind::ALL {
             reg.register(Arc::new(FakeDriver::new(Arc::clone(self), kind, authority)));
@@ -302,16 +302,12 @@ pub struct FakeDriver {
     kind: ResourceKind,
     replace_strategy: ReplaceStrategy,
     immutable_fields: BTreeSet<String>,
-    authority: InMemoryStackState,
+    authority: TestAuthority,
 }
 
 impl FakeDriver {
     /// Creates a fake driver with sensible default strategy and immutable fields for `kind`.
-    pub fn new(
-        cluster: Arc<FakeCluster>,
-        kind: ResourceKind,
-        authority: &InMemoryStackState,
-    ) -> Self {
+    pub fn new(cluster: Arc<FakeCluster>, kind: ResourceKind, authority: &TestAuthority) -> Self {
         let replace_strategy = match kind {
             ResourceKind::Function | ResourceKind::Trigger => ReplaceStrategy::CreateBeforeDelete,
             _ => ReplaceStrategy::DeleteBeforeCreate,

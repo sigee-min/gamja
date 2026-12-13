@@ -336,6 +336,7 @@ pub(super) const CLI_ADMIN_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/platform-table/ensure",
         "arn:gamja:rpc:::/v1/branch/call",
         "arn:gamja:rpc:::/v1/branch/stack",
+        "arn:gamja:rpc:::/v1/stack/registry",
         "arn:gamja:rpc:::/v1/projection/read",
         "arn:gamja:rpc:::/v1/projection/write",
         "arn:gamja:rpc:::/v1/autorag/read",

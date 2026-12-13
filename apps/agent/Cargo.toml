@@ -20,18 +20,22 @@ pool = { path = "../../crates/pool" }
 rdb = { path = "../../crates/rdb" }
 replication = { path = "../../crates/replication" }
 sqs = { path = "../../crates/sqs" }
+stack = { path = "../../crates/stack" }
 table = { path = "../../crates/table" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
+flate2.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+stack-client = { path = "../../crates/stack-client", features = ["conformance"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 tempfile.workspace = true

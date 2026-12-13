@@ -1949,6 +1949,7 @@ dependencies = [
  "contracts",
  "erasure",
  "filesystem",
+ "flate2",
  "gateway-kit",
  "metadata",
  "model",
@@ -1961,7 +1962,10 @@ dependencies = [
  "replication",
  "serde",
  "serde_json",
+ "sha2",
  "sqs",
+ "stack",
+ "stack-client",
  "table",
  "tempfile",
  "tokio",
@@ -5915,6 +5919,20 @@ dependencies = [
  "sha2",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "stack-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "contracts",
+ "model",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "stack",
+ "tokio",
+ "transport",
 ]
 
 [[package]]

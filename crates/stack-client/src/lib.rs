@@ -1,0 +1,283 @@
+#![forbid(unsafe_code)]
+//! Stack state over the internal, mutually authenticated agent connection pool.
+#[cfg(feature = "conformance")]
+pub mod conformance;
+use async_trait::async_trait;
+use contracts::{
+    stack_rpc::{Call, Operation, Request, Response, Summary},
+    table::MAX_TRANSACT_WRITE_ITEMS,
+};
+use stack::{
+    engine::*,
+    registry::{Changes, Registry, Row, Rows},
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Mutex;
+use transport::{AgentPool, ext_rpc::stack::REQUEST_LIMIT};
+
+type Result<T> = std::result::Result<T, StateError>;
+
+#[derive(Clone)]
+pub struct StateStore {
+    pool: AgentPool,
+    spec: Arc<Vec<u8>>,
+    manager: String,
+    takeover: bool,
+    destroy: bool,
+    writes: Arc<Mutex<()>>,
+}
+fn storage(e: impl std::fmt::Display) -> StateError {
+    StateError::Storage(e.to_string())
+}
+fn ttl_ms(ttl: Duration) -> Result<u64> {
+    ttl.as_millis().try_into().map_err(storage)
+}
+fn unit(r: Response<Row>) -> Result<()> {
+    match r {
+        Response::Unit => Ok(()),
+        _ => Err(storage("expected unit response")),
+    }
+}
+fn lease_reply(r: Response<Row>) -> Result<Lease> {
+    match r {
+        Response::Lease(l) => Ok(l),
+        _ => Err(storage("expected lease response")),
+    }
+}
+
+impl StateStore {
+    pub fn new(pool: AgentPool, spec_toml_gz: Vec<u8>) -> Self {
+        Self {
+            pool,
+            spec: Arc::new(spec_toml_gz),
+            manager: "cli".into(),
+            takeover: false,
+            destroy: false,
+            writes: Arc::default(),
+        }
+    }
+    pub fn managed(mut self, manager: String, takeover: bool, destroy: bool) -> Self {
+        self.manager = manager;
+        self.takeover = takeover;
+        self.destroy = destroy;
+        self
+    }
+    async fn call(&self, t: &StackTarget, op: Operation<JournalEntry>) -> Result<Response<Row>> {
+        let req: Call<Registry> = Request {
+            target: t.clone(),
+            op,
+        };
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Operation::Commit { spec_toml_gz, .. } = &req.op {
+                let limit = REQUEST_LIMIT;
+                if spec_toml_gz.len() > limit {
+                    return Err(StateError::SpecTooLarge {
+                        bytes: spec_toml_gz.len(),
+                        limit,
+                    });
+                }
+                let bytes = contracts::stack_rpc::encode(&req).map_err(storage)?.len();
+                if bytes > limit {
+                    return Err(StateError::SpecTooLarge { bytes, limit });
+                }
+            }
+            transport::ext_rpc::stack::call::<Registry>(&pool, &req).map_err(storage)?
+        })
+        .await
+        .map_err(storage)?
+    }
+    pub async fn get(&self, t: &StackTarget) -> Result<(Summary, DeploymentRecord, Vec<u8>)> {
+        let mut rows = Rows::default();
+        let mut cursor = None;
+        let mut etag = None;
+        let mut spec = vec![];
+        loop {
+            let Response::Deployment {
+                summary,
+                etag: version,
+                rows: page,
+                next,
+                spec_toml_gz,
+            } = self
+                .call(t, Operation::GetDeployment { cursor, etag })
+                .await?
+            else {
+                return Err(storage("expected deployment"));
+            };
+            for row in page {
+                rows.push(row)?;
+            }
+            if !spec_toml_gz.is_empty() {
+                spec = spec_toml_gz
+            }
+            if next.is_none() {
+                let mut record = rows.build()?;
+                record.generation = summary.generation;
+                record.spec_digest = Digest(summary.spec_digest.clone());
+                record.applied_digest = Digest(summary.applied_digest.clone());
+                return Ok((summary, record, spec));
+            }
+            cursor = next;
+            etag = Some(version);
+        }
+    }
+    pub async fn list(
+        &self,
+        account: &str,
+        prefix: String,
+        page: Option<String>,
+    ) -> Result<(Vec<(String, Summary)>, Option<String>)> {
+        let Response::Page { items, next } = self
+            .call(
+                &StackTarget::new(account, "", "main"),
+                Operation::ListDeployments { prefix, page },
+            )
+            .await?
+        else {
+            return Err(storage("expected page"));
+        };
+        Ok((items, next))
+    }
+    pub async fn delete(&self, t: &StackTarget) -> Result<()> {
+        unit(self.call(t, Operation::DeleteDeployment).await?)
+    }
+    async fn send_entries(
+        &self,
+        t: &StackTarget,
+        l: &Lease,
+        entries: Vec<JournalEntry>,
+    ) -> Result<()> {
+        unit(
+            self.call(
+                t,
+                Operation::Journal {
+                    lease: l.clone(),
+                    entries,
+                },
+            )
+            .await?,
+        )
+    }
+    /// Submit the longest ordered prefix that fits. Count the union of
+    /// touched keys, including transient claims and the shared header.
+    pub async fn journal_many(
+        &self,
+        t: &StackTarget,
+        l: &Lease,
+        entries: impl IntoIterator<Item = JournalEntry>,
+    ) -> Result<()> {
+        let _guard = self.writes.lock().await;
+        let mut record = self.load(t).await?;
+        let mut batch = Vec::new();
+        let mut keys = std::collections::BTreeSet::new();
+        let overhead = contracts::stack_rpc::encode(&Request {
+            target: t.clone(),
+            op: Operation::Journal {
+                lease: l.clone(),
+                entries: Vec::<JournalEntry>::new(),
+            },
+        })
+        .map_err(storage)?
+        .len();
+        let mut bytes = overhead;
+        for entry in entries {
+            let mut delta = Changes::default();
+            delta.append(&mut record, entry.clone())?;
+            let additional = delta.rows.keys().filter(|k| !keys.contains(*k)).count();
+            let size = serde_json::to_vec(&entry).map_err(storage)?.len();
+            if !batch.is_empty()
+                && (keys.len() + additional + 1 > MAX_TRANSACT_WRITE_ITEMS
+                    || bytes + size + 1 > REQUEST_LIMIT)
+            {
+                self.send_entries(t, l, std::mem::take(&mut batch)).await?;
+                keys.clear();
+                bytes = overhead;
+            }
+            bytes += size + usize::from(!batch.is_empty());
+            if bytes > REQUEST_LIMIT {
+                return Err(storage("journal entry exceeds frame limit"));
+            }
+            keys.extend(delta.rows.into_keys());
+            batch.push(entry);
+        }
+        if !batch.is_empty() {
+            self.send_entries(t, l, batch).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StackStatePort for StateStore {
+    async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
+        Ok(self.get(t).await?.1)
+    }
+    async fn acquire_lease(&self, t: &StackTarget, holder: &str, ttl: Duration) -> Result<Lease> {
+        lease_reply(
+            self.call(
+                t,
+                Operation::AcquireLease {
+                    holder: holder.into(),
+                    manager: self.manager.clone(),
+                    ttl_ms: ttl_ms(ttl)?,
+                    takeover: self.takeover,
+                    destroy: self.destroy,
+                },
+            )
+            .await?,
+        )
+    }
+    async fn renew_lease(&self, t: &StackTarget, l: &Lease, ttl: Duration) -> Result<Lease> {
+        let _guard = self.writes.lock().await;
+        lease_reply(
+            self.call(
+                t,
+                Operation::RenewLease {
+                    lease: l.clone(),
+                    ttl_ms: ttl_ms(ttl)?,
+                },
+            )
+            .await?,
+        )
+    }
+    async fn check_lease(&self, t: &StackTarget, l: &Lease) -> Result<()> {
+        unit(
+            self.call(t, Operation::CheckLease { lease: l.clone() })
+                .await?,
+        )
+    }
+    async fn release_lease(&self, t: &StackTarget, l: &Lease) -> Result<()> {
+        let _guard = self.writes.lock().await;
+        unit(
+            self.call(t, Operation::ReleaseLease { lease: l.clone() })
+                .await?,
+        )
+    }
+    async fn journal(&self, t: &StackTarget, l: &Lease, entry: JournalEntry) -> Result<()> {
+        let _guard = self.writes.lock().await;
+        self.send_entries(t, l, vec![entry]).await
+    }
+    async fn commit(
+        &self,
+        t: &StackTarget,
+        l: &Lease,
+        generation: u64,
+        d: &Digest,
+    ) -> Result<DeploymentRecord> {
+        let _guard = self.writes.lock().await;
+        unit(
+            self.call(
+                t,
+                Operation::Commit {
+                    lease: l.clone(),
+                    generation,
+                    spec_digest: d.0.clone(),
+                    spec_toml_gz: self.spec.as_ref().clone(),
+                },
+            )
+            .await?,
+        )?;
+        self.load(t).await
+    }
+}

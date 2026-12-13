@@ -325,3 +325,12 @@ pub mod branch {
     pub const MERGE_BRANCH: &str = "branch:MergeBranch";
     pub const ROLLBACK_BRANCH: &str = "branch:RollbackBranch";
 }
+
+pub mod stack {
+    pub const ALL: &str = "stack:*";
+    pub const GET_STACK: &str = "stack:GetStack";
+    pub const LIST_STACKS: &str = "stack:ListStacks";
+    pub const PLAN_STACK: &str = "stack:PlanStack";
+    pub const APPLY_STACK: &str = "stack:ApplyStack";
+    pub const DESTROY_STACK: &str = "stack:DestroyStack";
+}
