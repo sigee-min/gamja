@@ -5,6 +5,8 @@
 mod async_invoke;
 #[path = "e2e_function/cluster.rs"]
 mod cluster;
+#[path = "e2e_function/console.rs"]
+mod console;
 #[path = "e2e_function/defenses.rs"]
 mod defenses;
 #[path = "e2e_function/esm_authz.rs"]
@@ -13,6 +15,8 @@ mod esm_authz;
 mod execution_credentials;
 #[path = "e2e_function/id_vault.rs"]
 mod id_vault;
+#[path = "../../console/tests/support/oidc.rs"]
+mod oidc;
 #[path = "e2e_function/plane_isolation.rs"]
 mod plane_isolation;
 #[path = "e2e_function/s3_code.rs"]

@@ -34,12 +34,16 @@ mod table_view;
 pub mod user_storage;
 
 // User Portal modules (`gamja-console-user`).
+#[cfg(any(all(test, feature = "user"), feature = "test-support"))]
+mod function_fixture;
 #[cfg(feature = "user")]
 mod uploads;
 #[cfg(feature = "user")]
 mod user;
 #[cfg(feature = "user")]
 mod user_ops;
+#[cfg(feature = "test-support")]
+pub use function_fixture::start_function_console;
 #[cfg(feature = "test-support")]
 pub use user::branch_migration::BranchMigrationFixture;
 #[cfg(feature = "user")]

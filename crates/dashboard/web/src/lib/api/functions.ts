@@ -58,9 +58,13 @@ type DeadLetter = {
 
 export const redriveAction = 'lambda:RedriveDeadLetters';
 
-// S3 uses the canonical partition. ListFunctions returns AWS wire ARNs.
+// S3 stores canonical ARNs. ListFunctions uses the AWS root account alias.
 export function targetArn(fn: FunctionRef) {
-  return fn.FunctionArn.replace('arn:aws:lambda:', 'arn:gamja:function:');
+  return fn.FunctionArn.replace(
+    /^arn:aws:lambda:([^:]+):([^:]+):/,
+    (_, region, account) =>
+      `arn:gamja:function:${region}:${account === '000000000000' ? 'root' : account}:`,
+  );
 }
 
 export function traceStream(name: string) {

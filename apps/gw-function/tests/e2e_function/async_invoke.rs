@@ -1150,29 +1150,37 @@ async fn unknown_admission_and_lost_ack_exhaust_the_last_slot_without_another_ex
     }
 }
 
-async fn fire_first_slot(fixture: &Fixture) -> (String, String) {
-    use crate::support::FixedClock;
-    use function::{
-        esm::{EventSource, EventSourcePoller, PollOutcome, schedule::ScheduleEventSourcePoller},
-        ports::{EsmLeaseRequest, EventSourceMappingStore},
-    };
-    use std::sync::Arc;
+pub(super) fn schedule_request() -> Value {
+    json!({
+        "FunctionName": "scheduled",
+        "EventSourceArn": "arn:gamja:scheduler:us-east-1:root:schedule/console",
+        "ScheduleExpression": "rate(1 minute)"
+    })
+}
 
+async fn fire_first_slot(fixture: &Fixture) -> (String, String) {
     let response = fixture
         .request(
             Method::POST,
             "/2015-03-31/event-source-mappings",
-            Some(json!({
-                "FunctionName": "scheduled",
-                "EventSourceArn": "arn:gamja:scheduler:us-east-1:root:schedule/console",
-                "ScheduleExpression": "rate(1 minute)"
-            })),
+            Some(schedule_request()),
             &[],
         )
         .await;
     assert_status(&response, StatusCode::ACCEPTED);
     let created = json_body(&response);
     let uuid = created["UUID"].as_str().unwrap();
+
+    (uuid.to_owned(), fire_slot(fixture, uuid).await)
+}
+
+pub(super) async fn fire_slot(fixture: &Fixture, uuid: &str) -> String {
+    use crate::support::FixedClock;
+    use function::{
+        esm::{EventSource, EventSourcePoller, PollOutcome, schedule::ScheduleEventSourcePoller},
+        ports::{EsmLeaseRequest, EventSourceMappingStore},
+    };
+    use std::sync::Arc;
 
     // Advance only the schedule clock. The gateway's async pool runs the real worker.
     let store = fixture.service.metadata();
@@ -1209,7 +1217,7 @@ async fn fire_first_slot(fixture: &Fixture) -> (String, String) {
         "{outcome:?}"
     );
 
-    (uuid.to_owned(), format!("{uuid}-{slot}"))
+    format!("{uuid}-{slot}")
 }
 
 #[tokio::test]

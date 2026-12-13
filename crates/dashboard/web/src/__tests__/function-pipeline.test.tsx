@@ -8,7 +8,7 @@ import FunctionsView from '@/views/user/functions';
 
 const name = 'worker';
 const canonical = 'arn:gamja:function:us-west-2:root:function:';
-const fn = { FunctionName: name, FunctionArn: 'arn:aws:lambda:us-west-2:root:function:worker' };
+const fn = { FunctionName: name, FunctionArn: 'arn:aws:lambda:us-west-2:000000000000:function:worker' };
 const schedule = 'arn:gamja:scheduler:us-west-2:root:schedule/minutely';
 const row = {
   function_name: name,
@@ -173,6 +173,8 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
     if (route === 'triggers/s3')
       return ok([
         { function_arn: canonical + name, events: ['s3:ObjectCreated:*'] },
+        { function_arn: canonical + name + ':prod', events: ['s3:ObjectRemoved:*'] },
+        { function_arn: canonical.replace(':root:', ':123456789012:') + name, events: ['foreign'] },
         { function_arn: canonical + 'worker2', events: ['other'] },
       ]);
     if (route === 'triggers/list')
@@ -196,6 +198,8 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
   }
   await choose(user, 'S3 bucket', 'photos');
   expect(await screen.findByText(/s3:ObjectCreated/)).toBeVisible();
+  expect(screen.getByText(/s3:ObjectRemoved/)).toBeVisible();
+  expect(screen.queryByText(/foreign/)).toBeNull();
   expect(screen.queryByText(/other/)).toBeNull();
   expect(calls).toHaveBeenCalledWith('triggers/s3', { bucket: 'photos' });
 });

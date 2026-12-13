@@ -72,7 +72,8 @@ pub const UNTRUSTED_ROLE: &str = "arn:gamja:iam::root:role/ec2-exec";
 pub const ALLOWED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:allowed-dest";
 pub const DENIED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:denied-dest";
 pub const DELETED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:deleted-dest";
-const REGION: &str = "us-east-1";
+pub const PUBLIC_ORIGIN: &str = "http://127.0.0.1:8087";
+pub const REGION: &str = "us-east-1";
 const PASSWORD: &str = "Lambda-E2E-admin-2026!";
 
 #[derive(Clone, Copy)]
@@ -269,7 +270,7 @@ impl Fixture {
             .map(|pki| pki.slot(PeerRole::GatewayFunction, "gw-function-0"));
         let table = Arc::new(MemTable::new());
         let tables = PlatformTableClient::from_unified(table.clone());
-        let mut auth_cfg = Config::new("http://127.0.0.1:8087").unwrap();
+        let mut auth_cfg = Config::new(PUBLIC_ORIGIN).unwrap();
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.providers.bootstrap_admin_password = Some(PASSWORD.to_owned().into());
         let authority = Authority::new(tables.clone(), auth_cfg).await.unwrap();
