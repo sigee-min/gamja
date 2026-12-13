@@ -38,7 +38,7 @@ pub(crate) fn delete_repo(
 pub(super) fn finish_delete(
     state: &State,
     mut record: RepoRecord,
-    rev: ChunkId,
+    mut rev: ChunkId,
 ) -> std::result::Result<RepoRecord, RepoError> {
     // The marker revision binds incarnation, mode, server attempt and client
     // operation. Every destructive catalog transaction must compare it.
@@ -46,6 +46,7 @@ pub(super) fn finish_delete(
         Some(DeleteOperation::Force {
             force,
             client_operation,
+            ..
         }) => (true, force, client_operation),
         Some(DeleteOperation::IfEmpty {
             if_empty,
@@ -60,6 +61,7 @@ pub(super) fn finish_delete(
         return Err(lifecycle::invalid().into());
     }
     if is_force {
+        rev = retire_uploads(state, &mut record, rev)?;
         delete_all_repo_tags(state, &record.name, rev)?;
         delete_all_repo_manifests(state, &record, rev)?;
         delete_repo_gc_markers(state, &record.name, rev)?;
@@ -80,6 +82,7 @@ pub(super) fn fence(
     record.delete_operation = Some(if force {
         DeleteOperation::Force {
             force: wire::id()?,
+            upload_after: None,
             client_operation: operation.map(str::to_owned),
         }
     } else {
@@ -88,8 +91,35 @@ pub(super) fn fence(
             client_operation: operation.map(str::to_owned),
         }
     });
+    let rev = save_fence(state, &record, rev)?;
+    Ok((record, rev))
+}
+
+// Admission and publication compare the active marker, so this incarnation
+// cannot gain uploads behind the cursor. Checkpoint only fully retired pages.
+// A crash before checkpoint replays the remaining rows under the same fence.
+fn retire_uploads(state: &State, record: &mut RepoRecord, mut rev: ChunkId) -> Result<ChunkId> {
+    const PAGES_PER_PASS: usize = 16;
+    for _ in 0..PAGES_PER_PASS {
+        let Some(DeleteOperation::Force { upload_after, .. }) = &record.delete_operation else {
+            return Err(lifecycle::invalid());
+        };
+        let Some(next) = crate::upload::cleanup::retire_page(state, record, upload_after.clone())?
+        else {
+            return Ok(rev);
+        };
+        let Some(DeleteOperation::Force { upload_after, .. }) = &mut record.delete_operation else {
+            return Err(lifecycle::invalid());
+        };
+        *upload_after = Some(next);
+        rev = save_fence(state, record, rev)?;
+    }
+    Err(Error::busy())
+}
+
+fn save_fence(state: &State, record: &RepoRecord, rev: ChunkId) -> Result<ChunkId> {
     let tid = state.tables.repos().map_err(map_table_err)?;
-    let item = repo_record_item(&record)?;
+    let item = repo_record_item(record)?;
     state
         .tables
         .client
@@ -101,8 +131,7 @@ pub(super) fn fence(
             return_values: ReturnValues::None,
         })
         .map_err(map_table_err)?;
-    let rev = ChunkId::from_bytes(&encoded(&record)?);
-    Ok((record, rev))
+    Ok(ChunkId::from_bytes(&encoded(record)?))
 }
 
 fn restore_if_occupied(

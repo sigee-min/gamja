@@ -64,6 +64,53 @@ pub(crate) fn cancel_bound(state: &State, binding: &Binding) -> Result<TerminalS
     }
 }
 
+/// Called with the repository fenced. Foreground requests can hold the
+/// upload lock before the repository lock, so never wait in reverse order.
+/// A busy upload or an unfinished batch leaves the deletion fence in place.
+pub(crate) fn retire_page(
+    state: &State,
+    repo: &storage::RepoRecord,
+    after: Option<String>,
+) -> Result<Option<String>> {
+    let (bindings, next) = storage::repo_uploads(state, repo, after)?;
+    // A dense page must not monopolize the maintenance worker. The retired
+    // rows are gone on retry, even when the page cursor cannot yet advance.
+    const MAX_RETIREMENTS: usize = 32;
+    for (index, binding) in bindings.into_iter().enumerate() {
+        if index == MAX_RETIREMENTS {
+            return Err(Error::busy());
+        }
+        let _guard = state.try_lock_upload(&binding.id).ok_or_else(Error::busy)?;
+        if !retire(state, &binding)? {
+            return Err(Error::busy());
+        }
+    }
+    Ok(next)
+}
+
+/// Terminal decisions fence new reservations. Drain the existing ones
+/// before dropping the upload and its slot receipt, even before expiry.
+fn retire(state: &State, binding: &Binding) -> Result<bool> {
+    let mut value = match cancel_bound(state, binding)? {
+        TerminalStatus::Complete(value) | TerminalStatus::Canceled(value) => value,
+        TerminalStatus::Retired => return Ok(true),
+    };
+    let entries = storage::pending_intents(state, &value)?;
+    for (entry, intent, rev) in &entries {
+        binding.owns(&intent.binding, &intent.key)?;
+        cleanup_intent(state, entry, intent, *rev)?;
+    }
+    if !entries.is_empty() && !storage::pending_intents(state, &value)?.is_empty() {
+        return Ok(false);
+    }
+    cleanup_parts(state, &mut value, 32)?;
+    if value.cleanup != value.parts {
+        return Ok(false);
+    }
+    storage::remove_settled_upload(state, &value)?;
+    Ok(true)
+}
+
 pub(crate) fn cancel(state: &Arc<State>, repo: &str, id: &str, owner: &str) -> Result<()> {
     let (value, _) = get(state, repo, id, owner)?;
     match cancel_bound(state, &value.binding)? {
@@ -262,14 +309,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         {
             continue;
         }
-        let mut value = match cancel_bound(state, &value.binding)? {
-            TerminalStatus::Complete(value) | TerminalStatus::Canceled(value) => value,
-            TerminalStatus::Retired => continue,
-        };
-        cleanup_parts(state, &mut value, 32)?;
-        if value.cleanup == value.parts {
-            storage::remove_upload_expired(state, &key(id), &entry)?;
-        }
+        retire(state, &value.binding)?;
     }
     storage::quota_stripes::recover(state, limit)?;
     let _ = sweep_late_parts(state, limit);
@@ -525,25 +565,13 @@ mod tests {
         orphan.parts = 1;
         storage::terminal_upload_tx(&state, &key(orphan_id), rev, &orphan).unwrap();
         // An incomplete decision cannot be dropped by the expiry path.
-        assert!(
-            storage::remove_upload_expired(
-                &state,
-                &key(orphan_id),
-                &format!("expiry/{:020}/{orphan_id}", 0),
-            )
-            .is_err()
-        );
+        assert!(storage::remove_settled_upload(&state, &orphan).is_err());
         let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(orphan_id))
             .unwrap()
             .unwrap();
         orphan.cleanup = orphan.parts;
         storage::put_upload_kv_rev(&state, &key(orphan_id), rev, &orphan).unwrap();
-        storage::remove_upload_expired(
-            &state,
-            &key(orphan_id),
-            &format!("expiry/{:020}/{orphan_id}", 0),
-        )
-        .unwrap();
+        storage::remove_settled_upload(&state, &orphan).unwrap();
         cleanup(&state, 16).unwrap();
         assert_eq!(storage::counters(&state).unwrap().uploads, 1);
         cleanup(&state, 16).unwrap();
@@ -578,7 +606,7 @@ mod tests {
             let name = if i < 16 { "stale" } else { "live" };
             expired(&state, name, &id);
         }
-        storage::delete_repo(&state, "stale", true, None, None).unwrap();
+        storage::delete_repo(&state, "stale", false, None, None).unwrap();
         storage::ensure_repo(&state, "stale").unwrap();
         cleanup(&state, 16).unwrap();
         assert_eq!(storage::counters(&state).unwrap().uploads, 1);

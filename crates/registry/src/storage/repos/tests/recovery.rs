@@ -252,6 +252,7 @@ fn generated_force_attempt_resumes_only_without_a_client_operation() {
     let Some(DeleteOperation::Force {
         force,
         client_operation: None,
+        ..
     }) = &pending.delete_operation
     else {
         panic!("missing generated force attempt");

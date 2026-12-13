@@ -459,7 +459,7 @@ fn registered_part_tracks_its_owner_and_a_prepared_guard_cannot_cross_recreation
     assert!(
         storage::load_upload_kv::<upload::Part>(&state, &pk)
             .unwrap()
-            .is_some()
+            .is_none()
     );
     let state = Arc::new(state);
     assert!(upload::finish(&state, name, &id, "api", &part.sha256).is_err());

@@ -1,4 +1,12 @@
 //! AWS ECR JSON 1.1 protocol adapter backed directly by `crates/registry` storage.
+//!
+//! A name-only DeleteRepository targets the current repository. After an
+//! ambiguous reply, replaying by name could delete a replacement. For safe
+//! retries, pass the incarnation returned by CreateRepository or
+//! DescribeRepositories as `expectedIncarnation` on the first request and
+//! every retry. Keep `force` and the optional UUID `operationId` unchanged.
+//! A busy force deletion leaves a durable fence. Maintenance resumes that
+//! attempt and only removes the marker after upload retirement succeeds.
 pub mod errors;
 pub(crate) mod ops;
 pub mod types;
