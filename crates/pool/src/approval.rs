@@ -1,5 +1,6 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
 mod files;
+pub(crate) mod object_merge;
 mod objects;
 mod owner;
 mod runtime;
@@ -33,6 +34,7 @@ pub enum Resource {
     FilesData(u64, u64),
     Object(u64, ObjectKey),
     TableKv(u64),
+    Merge(DatasetId),
 }
 
 /// The ingress request and its footprint share one charged exact key.
@@ -120,6 +122,7 @@ pub struct Shared<D, const SLOTS: usize> {
     pub block: block::approval::View,
     pub files: files_approval::View,
     pub objects: object_approval::View,
+    merges: object_merge::View,
     pub executor: Executor<Footprint, D, SLOTS>,
     table_kv_observer: table_kv::ProjectObserverSlot,
 }
@@ -129,9 +132,10 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let block = block::approval::View::new(pool.store.clone())?;
         let files = files_approval::View::new(pool.store.clone())?;
         let objects = object_approval::View::new(pool.store.clone())?;
+        let merges = object_merge::View::new(pool)?;
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
-                (&block, &files, &objects),
+                (&block, &files, &objects, &merges),
                 &pool.store,
                 payload,
                 record,
@@ -151,6 +155,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             block,
             files,
             objects,
+            merges,
             executor: Executor::new(journal)?,
             table_kv_observer: parking_lot::RwLock::new(None),
         })
@@ -166,7 +171,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         router: Option<&ShardProjectHook>,
     ) -> Result<()> {
         project_decision(
-            (&self.block, &self.files, &self.objects),
+            (&self.block, &self.files, &self.objects, &self.merges),
             store,
             payload,
             record,
@@ -222,6 +227,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
+                } else if object_merge::matches(&decision) {
+                    self.merges.checkpoint(tx, pool, payload, record, decision)
                 } else if table_kv::matches(&decision) {
                     table_kv::checkpoint(tx, &pool.store, payload, record, decision)
                 } else if contracts::replication::is_shard_route(decision.mutation) {
@@ -235,6 +242,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             |cut| {
                 self.block.retire(cut)?;
                 self.files.retire(cut)?;
+                self.merges.retire(cut)?;
                 self.objects.retire(cut)
             },
         )
@@ -248,10 +256,11 @@ struct ProjectionOptions<'a> {
 
 /// The single dispatch of a committed approval decision to the view that owns its kind.
 fn project_decision(
-    (block, files, objects): (
+    (block, files, objects, merges): (
         &block::approval::View,
         &files_approval::View,
         &object_approval::View,
+        &object_merge::View,
     ),
     store: &Store,
     payload: Payload<'_>,
@@ -311,6 +320,8 @@ fn project_decision(
         files.project(payload, record, decision)
     } else if object_approval::matches(&decision) {
         objects.project(payload, record, decision)
+    } else if object_merge::matches(&decision) {
+        merges.project(payload, record, decision)
     } else if table_kv::matches(&decision) {
         table_kv::project(store, payload, record, decision, options.table_kv_observer)
     } else {

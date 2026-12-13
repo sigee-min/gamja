@@ -158,6 +158,10 @@ impl SharedObjects {
 }
 
 impl ObjectService for SharedObjects {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        self.runtime.merge_object(request)
+    }
+
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         Some((|| {
             self.runtime.require_healthy()?;

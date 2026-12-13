@@ -20,8 +20,8 @@ use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{
     MicroStoreRouter, MicroStoreShard,
     branch::{
-        DecodedTableRow, MergeApplierRegistry, MergeRuntimeResolver, S3MergeApplier,
-        TableBranchDecoder, TableMergeApplier,
+        DecodedTableRow, MergeApplierRegistry, S3MergeApplier, TableBranchDecoder,
+        TableMergeApplier,
     },
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -61,7 +61,6 @@ impl TableBranchDecoder for MicroStoreTableBranchDecoder {
 }
 
 fn build_merge_registry(
-    router: &Arc<MicroStoreRouter>,
     table_router: &Arc<MicroStoreTableRouter>,
     objects: Arc<dyn ObjectService>,
 ) -> Arc<MergeApplierRegistry> {
@@ -69,12 +68,7 @@ fn build_merge_registry(
     let decoder: Arc<dyn TableBranchDecoder> = Arc::new(MicroStoreTableBranchDecoder {
         table_router: Arc::clone(table_router),
     });
-    let runtime_router = Arc::clone(router);
-    let runtime_resolver: MergeRuntimeResolver = Arc::new(move |dataset: DatasetId| {
-        let shard = runtime_router.shard_for_dataset_healthy(dataset)?;
-        Ok(shard.runtime().clone())
-    });
-    let s3_applier = S3MergeApplier::new(runtime_resolver);
+    let s3_applier = S3MergeApplier::new(objects.clone());
     Arc::new(
         MergeApplierRegistry::new()
             .with_applier(Arc::new(TableMergeApplier::new(table_port)))
@@ -101,8 +95,7 @@ impl MicroStoreBranchRouter {
         catalog: Arc<Catalog>,
         table_router: Arc<MicroStoreTableRouter>,
     ) -> Self {
-        let merge_registry =
-            build_merge_registry(&router, &table_router, Arc::clone(&catalog.objects));
+        let merge_registry = build_merge_registry(&table_router, Arc::clone(&catalog.objects));
         Self {
             router,
             catalog,
@@ -114,7 +107,7 @@ impl MicroStoreBranchRouter {
 
     /// Override the S3 publication target with the live user ObjectService.
     pub fn with_s3_merge_pipeline(mut self, objects: Arc<dyn ObjectService>) -> Self {
-        self.merge_registry = build_merge_registry(&self.router, &self.table_router, objects);
+        self.merge_registry = build_merge_registry(&self.table_router, objects);
         self
     }
 
@@ -399,11 +392,6 @@ impl MicroStoreBranchRouter {
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
         let shard = self.shard_for_branch(&req.source_branch)?;
-        let source = shard.branch_store().get_branch(&req.source_branch)?;
-        let _admission = self
-            .dataset_for_branch_create(&source.scope)?
-            .map(|dataset| self.catalog.enter(dataset))
-            .transpose()?;
         let (report, _) = shard
             .branch_store()
             .with_merge_registry(Arc::clone(&self.merge_registry))

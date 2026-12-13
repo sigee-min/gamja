@@ -17,6 +17,11 @@ fn user(dataset: DatasetId) -> Result<()> {
     }
 }
 impl ObjectService for UserObjects {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        user(request.dataset)?;
+        self.0.merge_object(request)
+    }
+
     contracts::delegate_object_service!(self => self.0;
         cloning_as_self,
         publication_as_self,

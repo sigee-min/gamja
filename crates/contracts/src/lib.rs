@@ -171,6 +171,13 @@ pub trait OperationAllocator: Send + Sync {
 /// Input and output are streamed on bounded blocking workers by network adapters.
 #[cfg(feature = "object")]
 pub trait ObjectService: Send + Sync {
+    /// Publish through the ordinary destination route, atomically advancing its merge.
+    fn merge_object(&self, _request: branch_merge::ObjectMerge<'_>) -> Result<()> {
+        Err(model::Error::InvalidArgument(
+            "object route cannot checkpoint a branch merge".into(),
+        ))
+    }
+
     fn open_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
         None
     }

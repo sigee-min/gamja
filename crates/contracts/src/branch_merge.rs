@@ -35,6 +35,17 @@ pub struct TypedChange {
     pub payload: TypedChangePayload,
 }
 
+/// Internal, conditional native publication under a frozen source branch.
+#[derive(Clone, Copy)]
+pub struct ObjectMerge<'a> {
+    pub dataset: DatasetId,
+    pub key: &'a str,
+    pub condition: model::ObjectCondition,
+    pub receipt: Option<&'a PreparedReceipt>,
+    pub metadata: &'a [u8],
+    pub ctx: &'a MergeCtx,
+}
+
 /// Execution context passed to [`BranchMergeApplier::apply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeCtx {

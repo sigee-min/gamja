@@ -106,6 +106,7 @@ impl Runtime {
                         PreparedContext::Put(Box::new(ctx)),
                     )
                 }),
+            Action::Merge(stage) => Ok((PreparedStage::Merge(stage), PreparedContext::Merge)),
             Action::TableKvBatch(table_id, batch, applied) => {
                 crate::approval::table_kv::prepare_batch(&pool.store, table_id, batch, applied).map(
                     |(stage, ctx)| {

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Per-service [`BranchMergeApplier`] implementations for Table and S3 write paths.
 
-use crate::approval::Runtime;
 use contracts::{
     ObjectService,
     branch::{
@@ -55,38 +54,14 @@ impl BranchMergeApplier for TableMergeApplier {
     }
 }
 
-/// Resolve the approval owner of a bucket before taking the object barrier.
-pub type MergeRuntimeResolver = Arc<dyn Fn(DatasetId) -> Result<Arc<Runtime>> + Send + Sync>;
-
 pub struct S3MergeApplier {
-    runtime: MergeRuntimeResolver,
+    objects: Arc<dyn ObjectService>,
 }
 
 impl S3MergeApplier {
-    pub fn new(runtime: MergeRuntimeResolver) -> Self {
-        Self { runtime }
+    pub fn new(objects: Arc<dyn ObjectService>) -> Self {
+        Self { objects }
     }
-}
-
-fn checkpoint(raw: &mut dyn kv::RawKv, ctx: &MergeCtx) -> Result<()> {
-    let key = branch::keys::branch_merge_key(&ctx.merge_id)?;
-    let bytes = raw.get(&key)?.ok_or(Error::NotFound)?;
-    let mut progress = branch::codec::decode_merge_progress(&bytes)?;
-    if raw
-        .get(&branch::keys::branch_merge_binding_key(&ctx.source_branch))?
-        .as_deref()
-        != Some(ctx.merge_id.as_bytes())
-    {
-        return Err(Error::conflict("merge source binding changed"));
-    }
-    progress.advance(
-        ctx,
-        ApplyReport {
-            applied: 1,
-            skipped: 0,
-        },
-    )?;
-    raw.put(&key, &branch::codec::encode_merge_progress(&progress)?)
 }
 
 impl BranchMergeApplier for S3MergeApplier {
@@ -117,63 +92,23 @@ impl BranchMergeApplier for S3MergeApplier {
             MergeStrategy::PreferBranch => ObjectCondition::Any,
             _ => main_version.map_or(ObjectCondition::Missing, ObjectCondition::Version),
         };
-        if *dataset_id == DatasetId::SYSTEM
-            || receipt
-                .as_ref()
-                .is_some_and(|r| r.dataset_id != *dataset_id)
-            || ctx.cursor != contracts::branch_cow::branch_obj_key(*dataset_id, key)?
-        {
-            return Err(Error::InvalidArgument(
-                "invalid merge object identity".into(),
-            ));
-        }
-        let runtime = (self.runtime)(*dataset_id)?;
-        runtime.require_writable()?;
-        let _barrier = runtime.enter_barrier(runtime.object_footprint(*dataset_id, key)?)?;
-        runtime.settle_pending(|| {
-            runtime
-                .bound
-                .shared
-                .objects
-                .has_pending_key(*dataset_id, key)
-        })?;
-        let pool = &runtime.bound.pool;
-        let result = match receipt {
-            Some(rcpt) => pool
-                .metadata
-                .commit_native_object(
-                    pool.store.id(),
-                    *dataset_id,
-                    key,
-                    condition,
-                    application_metadata,
-                    |tx| {
-                        tx.with_raw_kv(|raw| {
-                            checkpoint(raw, ctx)?;
-                            pool.blob.clone_receipt_kv(raw, rcpt)
-                        })
-                    },
-                )
-                .and_then(|result| match result {
-                    metadata::NativeCommit::Published(_) => Ok(()),
-                    metadata::NativeCommit::OperationCollision(_) => {
-                        Err(Error::conflict("merge operation collision"))
-                    }
-                }),
-            None => pool
-                .metadata
-                .delete_object_with(*dataset_id, key, condition, |tx| {
-                    tx.with_raw_kv(|raw| checkpoint(raw, ctx))
-                }),
-        };
-        drop(_barrier);
+        let result = self
+            .objects
+            .merge_object(contracts::branch_merge::ObjectMerge {
+                dataset: *dataset_id,
+                key,
+                condition,
+                receipt: receipt.as_ref(),
+                metadata: application_metadata,
+                ctx,
+            });
         match result {
             Ok(()) => {}
 
             Err(err @ (Error::Conflict(_) | Error::NotFound))
                 if condition != ObjectCondition::Any =>
             {
-                let main = head_main_object(runtime.user_objects().as_ref(), *dataset_id, key)?;
+                let main = head_main_object(self.objects.as_ref(), *dataset_id, key)?;
                 if main.as_ref().map(|info| info.version) == *main_version {
                     return Err(err);
                 }

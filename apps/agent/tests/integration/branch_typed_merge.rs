@@ -483,6 +483,35 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     assert_eq!(metadata_diff.branch_etag, metadata_diff.main_etag);
     assert!(!serde_json::to_string(&diff).unwrap().contains("key_hex"));
 
+    // A hard cap must reject both ordinary and merged writes before publication.
+    node.quota_runtime()
+        .sync_from_quotas(&[contracts::ops::TenantQuota {
+            tenant_id: bucket_name.into(),
+            limits: contracts::ops::QuotaRule {
+                soft_bytes: 1,
+                hard_bytes: 2,
+                max_iops: 0,
+                max_bandwidth_bps: 0,
+                warn_at_pct: 80,
+            },
+        }])?;
+    assert!(matches!(
+        objs.put_object_bytes(ds, "quota-probe", b"probe", ObjectCondition::Missing, b""),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    let rejected = node.quota_runtime().hard_rejections_total();
+    let denied = br_client.call(&BranchRpcReq::MergeBranch(test_merge_req(
+        &br_id,
+        "ac2-live-s3",
+    )));
+    assert!(!matches!(denied, Ok(BranchRpcResp::Merge(_))));
+    assert_eq!(node.quota_runtime().hard_rejections_total(), rejected + 1);
+    assert_eq!(
+        objs.head_object(ds, "existing.txt")?.version,
+        base_info.version
+    );
+    node.quota_runtime().sync_from_quotas(&[])?;
+
     // Merge through live AgentBranchRpc -> S3MergeApplier -> ObjectService.
     let report = match br_client.call(&BranchRpcReq::MergeBranch(MergeBranchReq {
         source_branch: br_id,
@@ -514,10 +543,7 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
 
     let shard = node.microstore_router().shard_for_dataset_healthy(ds)?;
     let objs = Arc::new(objs);
-    let runtime = shard.runtime().clone();
-    let applier = Arc::new(pool::branch::S3MergeApplier::new(Arc::new(move |_| {
-        Ok(runtime.clone())
-    })));
+    let applier = Arc::new(pool::branch::S3MergeApplier::new(shard.user_objects()));
     let store = shard.branch_store().with_merge_registry(Arc::new(
         pool::branch::MergeApplierRegistry::new()
             .with_s3_objects(Arc::clone(&objs) as Arc<dyn ObjectService>)
@@ -965,6 +991,32 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
     assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
     drop(snap);
+    // Deterministic admission failures must not fence a branch or publish a prefix.
+    let oversized = pin("oversized-branch")?;
+    let selector = BranchSelector {
+        branch_name: Some(oversized.to_string()),
+        as_of_ms: None,
+    };
+    objs.put_object_bytes(
+        ds,
+        &selector.encode_envelope("oversized")?,
+        &vec![42; contracts::MAX_BUFFERED_PUT_BYTES + 1],
+        ObjectCondition::Any,
+        b"",
+    )?;
+    assert!(matches!(
+        store.merge_branch(&test_merge_req(&oversized, "oversized-merge")),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(store.get_branch(&oversized)?.status, BranchStatus::Active);
+    assert!(!store.has_merge_id("oversized-merge")?);
+    assert!(matches!(
+        objs.head_object(ds, "oversized"),
+        Err(model::Error::NotFound)
+    ));
+    store.delete_branch(&DeleteBranchReq {
+        branch_id: oversized,
+    })?;
     let crash_id = pin("restart-bucket")?;
     let selector = BranchSelector {
         branch_name: Some(crash_id.to_string()),
@@ -1801,8 +1853,130 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     node.shutdown()
 }
 
+fn replicate_bucket_prefix(
+    primary: &AgentNode,
+) -> Result<(DatasetId, model::ObjectInfo, model::ObjectInfo)> {
+    let pki = test_pki();
+    let catalog = pki.catalog(primary.rpc_addr())?;
+    let objects = pki.objects(primary.rpc_addr(), 1, "user")?;
+    let client = pki
+        .console_peer_pool()
+        .branch_client(primary.rpc_addr(), Duration::from_secs(5))?;
+    let name = "repl-merge-bucket";
+    let dataset = DatasetId(
+        catalog
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: name.into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: None,
+            })?
+            .dataset,
+    );
+    let shard = primary.microstore_router().pin_dataset_healthy(dataset)?;
+    let stage = |name_id: &str, body: &[u8]| -> Result<BranchId> {
+        let id = BranchId::parse(name_id)?;
+        client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket(name.into()),
+            as_of: None,
+            owner: None,
+        }))?;
+        let key = BranchSelector {
+            branch_name: Some(id.to_string()),
+            as_of_ms: None,
+        }
+        .encode_envelope("key")?;
+        objects.put_object_bytes(dataset, &key, body, ObjectCondition::Any, b"")?;
+        Ok(id)
+    };
+    let first = stage("replicated-base", b"before")?;
+    let BranchRpcResp::Merge(report) = client.call(&BranchRpcReq::MergeBranch(test_merge_req(
+        &first,
+        "bucket-base",
+    )))?
+    else {
+        panic!("expected bucket merge")
+    };
+    assert_eq!(report.applied, 1);
+    let previous = shard.user_objects().head_object(dataset, "key")?;
+    let id = stage("replicated-change", b"after")?;
+    let objects = shard.user_objects();
+    let registry = pool::branch::MergeApplierRegistry::new()
+        .with_s3_objects(objects.clone())
+        .with_applier(Arc::new(InterruptMerge {
+            inner: Arc::new(pool::branch::S3MergeApplier::new(objects.clone())),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_after: 1,
+            before: None,
+        }));
+    let store = shard.branch_store().with_merge_registry(Arc::new(registry));
+    assert!(matches!(
+        store.merge_branch(&test_merge_req(&id, "bucket-prefix")),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    shard.runtime().read_fence()?;
+    Ok((dataset, objects.head_object(dataset, "key")?, previous))
+}
+
+fn verify_bucket_prefix(
+    router: &pool::MicroStoreRouter,
+    dataset: DatasetId,
+    expected: &model::ObjectInfo,
+    previous: &model::ObjectInfo,
+) -> Result<()> {
+    use contracts::{
+        BlobPort,
+        branch_cow::{branch_hist_pair_keys, branch_obj_key},
+    };
+    let shard = router.shard_for_dataset_healthy(dataset)?;
+    let store = shard.branch_store();
+    let key = branch_obj_key(dataset, "key")?;
+    let progress = store.merge_progress("bucket-prefix")?;
+    assert_eq!(progress.next_cursor.as_ref(), Some(&key));
+    assert_eq!(
+        (progress.applied, progress.skipped, progress.completed),
+        (1, 0, false)
+    );
+    let objects = shard.user_objects();
+    let current = objects.head_object(dataset, "key")?;
+    assert_eq!(current.version, expected.version);
+    assert_eq!(current.reference, expected.reference);
+    let mut bytes = vec![];
+    objects.get_range(&current, 0, current.size, &mut bytes)?;
+    assert_eq!(bytes, b"after");
+    let changes = store.changed_since(Some(&key), 0, None, 4)?;
+    assert_eq!(changes.keys.len(), 2);
+    let (history, index) = branch_hist_pair_keys(&key, changes.keys[1].generation)?;
+    let snap = store.store().snapshot()?;
+    assert!(snap.get(&index)?.is_some());
+    let raw = snap.get(&history)?.expect("retained preimage");
+    assert_eq!(raw[0], contracts::branch_cow::OVERLAY_LIVE);
+    let objects::BranchObjectEntry::LiveReceipt { receipt, .. } =
+        objects::decode_branch_entry(&raw[1..])?
+    else {
+        panic!("missing retained object")
+    };
+    assert_eq!(
+        model::ObjectReference::Blob(receipt.clone()),
+        previous.reference
+    );
+    bytes.clear();
+    shard
+        .pool()
+        .blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut bytes)?;
+    assert_eq!(bytes, b"before");
+    Ok(())
+}
+
 #[test]
-fn table_merge_checkpoint_and_cdc_survive_primary_loss_and_follower_restart() -> Result<()> {
+fn table_merge_checkpoint_and_cdc_and_bucket_receipts_survive_primary_loss_and_follower_restart()
+-> Result<()> {
     use super::{
         bind_ephemeral_listeners,
         wave16a_multishard::{ReplSpec, attach_repl},
@@ -1861,6 +2035,8 @@ fn table_merge_checkpoint_and_cdc_survive_primary_loss_and_follower_restart() ->
     let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
     let (p_router, f_router) = (primary.microstore_router(), follower.microstore_router());
     assert_eq!((p_router.shards().len(), f_router.shards().len()), (4, 4));
+    let (dataset, expected, previous) = replicate_bucket_prefix(&primary)?;
+    verify_bucket_prefix(&f_router, dataset, &expected, &previous)?;
     let tables = primary.table_router().expect("primary table router");
     let schema = tables.create_table(&table_spec_with_stream("replicated_merge"))?;
     let tid = schema.id;
@@ -1901,6 +2077,7 @@ fn table_merge_checkpoint_and_cdc_survive_primary_loss_and_follower_restart() ->
     f_cfg.network.rpc_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let restarted = AgentNode::start(f_cfg)?;
     let stores = restarted.microstore_router();
+    verify_bucket_prefix(&stores, dataset, &expected, &previous)?;
     let shard = stores.shard_by_id(shard_id).unwrap();
     let bs = shard.branch_store();
     assert_eq!(bs.get_branch(&id)?.status, BranchStatus::Merging);

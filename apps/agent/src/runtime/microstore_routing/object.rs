@@ -124,6 +124,14 @@ impl MicroStoreObjectRouter {
 }
 
 impl ObjectService for MicroStoreObjectRouter {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        let service = match request.receipt {
+            Some(_) => self.resolve_for_write(request.dataset)?,
+            None => self.resolve(request.dataset)?,
+        };
+        service.merge_object(request)
+    }
+
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         Some(
             self.resolve(dataset)

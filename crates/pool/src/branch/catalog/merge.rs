@@ -72,6 +72,17 @@ impl BranchStore {
         ))
     }
 
+    #[cfg(feature = "test-raw-store")]
+    pub fn merge_progress(&self, id: &str) -> Result<branch::codec::MergeProgress> {
+        self.store
+            .snapshot()?
+            .get_with(
+                &keys::branch_merge_key(id)?,
+                branch::codec::decode_merge_progress,
+            )?
+            .ok_or(model::Error::NotFound)
+    }
+
     /// A retained merge identity is never reusable on another shard or incarnation.
     pub fn has_merge_id(&self, id: &str) -> Result<bool> {
         Ok(self

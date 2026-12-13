@@ -61,6 +61,16 @@ impl PreparedStage {
                     frames: &frame_buf[..frame_count],
                 }
             }
+            Self::Merge(stage) => {
+                frame_buf[0] = &stage.payload;
+                BatchRecord {
+                    batch_index,
+                    epoch: 1,
+                    encoded: &mut stage.encoded,
+                    descriptor: &[],
+                    frames: &frame_buf[..1],
+                }
+            }
             Self::TableKv(stage) => {
                 let (epoch, encoded, payload) = stage.batch_parts();
                 frame_buf[0] = payload;
@@ -192,6 +202,11 @@ impl Runtime {
             PreparedContext::Block(_, ctx) => ctx.project(&shared.block, payload, record),
             PreparedContext::Files(ctx) => ctx.project(&shared.files, payload, record),
             PreparedContext::Put(ctx) => ctx.project(&shared.objects, payload, record),
+            PreparedContext::Merge => {
+                shared
+                    .merges
+                    .project(payload, record, Decision::decode(record)?)
+            }
             PreparedContext::TableKv(ctx) => ctx.project(&pool.store, payload, record),
         }
     }
@@ -328,6 +343,7 @@ fn clone_wire_payloads(stages: &[Option<PreparedStage>]) -> Vec<Option<Bytes>> {
         .iter()
         .filter_map(|slot| slot.as_ref())
         .map(|stage| match stage {
+            PreparedStage::Merge(stage) => Some(stage.payload.clone()),
             PreparedStage::TableKv(tkv) => Some(tkv.clone_payload()),
             PreparedStage::Block(_) | PreparedStage::Files(_) | PreparedStage::Put(_) => None,
         })
@@ -392,7 +408,9 @@ fn finalize_committed_survivors(prepared: &mut PreparedMutations) {
                 ctx.record_access(&owner);
                 Ok(Outcome::Complete)
             }
-            Some(PreparedContext::Files(_) | PreparedContext::TableKv(_)) => Ok(Outcome::Complete),
+            Some(
+                PreparedContext::Merge | PreparedContext::Files(_) | PreparedContext::TableKv(_),
+            ) => Ok(Outcome::Complete),
             Some(PreparedContext::Put(mut ctx)) => ctx
                 .take_object()
                 .map(|object| Outcome::Object(Box::new(object))),

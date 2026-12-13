@@ -42,6 +42,7 @@ pub(in crate::approval) enum Action {
     Files(Arc<Files>, Box<files::Mutation>, FileCheck, bool),
     FileCommit(Arc<Files>, u64, u64, u32),
     Put(Box<s3::Mutation>, EpochCheck),
+    Merge(Box<crate::approval::object_merge::Stage>),
     TableKvBatch(
         u64,
         crate::approval::table_kv::ValidatedTableKvBatch,
@@ -62,7 +63,7 @@ impl Action {
             Self::Block(..) | Self::Flush(..) => Class::Block,
             Self::Control(..) => Class::Control,
             Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
-            Self::Put(..) | Self::TableKvBatch(..) => Class::S3,
+            Self::Merge(..) | Self::Put(..) | Self::TableKvBatch(..) => Class::S3,
         }
     }
 }

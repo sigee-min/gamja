@@ -26,6 +26,10 @@ impl UserObjectRouter {
 }
 
 impl ObjectService for UserObjectRouter {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        self.route(request.dataset).merge_object(request)
+    }
+
     contracts::delegate_object_service!(self => always_self; verified_frames, publication);
     contracts::delegate_object_service!(self => self.ordinary; cloning_as_self);
     contracts::delegate_object_service!(
@@ -144,6 +148,12 @@ impl AdmittedObjects {
 }
 
 impl ObjectService for AdmittedObjects {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        let (_lease, service) = self.enter_route(request.dataset)?;
+        self.check_key(request.dataset, request.key)?;
+        service.merge_object(request)
+    }
+
     contracts::delegate_object_service!(self => always_self; verified_frames, publication);
     contracts::delegate_object_service!(self => self.inner; cloning_as_self);
     contracts::delegate_object_service!(

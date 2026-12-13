@@ -186,6 +186,22 @@ pub(super) fn merge_branch_with_page_size(
                             "no registered service merge applier".into(),
                         ));
                     }
+                    if let contracts::branch::TypedChangePayload::S3Object {
+                        receipt,
+                        application_metadata,
+                        ..
+                    } = &change.typed.payload
+                        && !(change.main_changed && req.strategy == MergeStrategy::PreferMain)
+                    {
+                        let mut next = progress.clone();
+                        next.next_cursor = Some(change.raw_key.clone());
+                        crate::approval::object_merge::merge_frames(
+                            store,
+                            &next,
+                            receipt.as_ref(),
+                            application_metadata,
+                        )?;
+                    }
                     if req.strategy == MergeStrategy::FailOnConflict && change.main_changed {
                         conflicts.push(change.typed.entry.clone());
                     }
@@ -264,7 +280,7 @@ pub(super) fn merge_branch_with_page_size(
         )?;
         drop(snap);
 
-        // Execute in raw-key order; table appliers advance this exact cursor in the same
+        // Execute in raw-key order; service appliers advance this exact cursor in the same
         // transaction as their effect. No checkpoint can leap over an uncommitted operation.
         for change in page.changes {
             let service = change.typed.entry.service;
