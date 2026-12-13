@@ -126,6 +126,7 @@ mod tests {
             r#"{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}"#
         );
         let all_raw_commands: Vec<String> = vec![
+            r#"{"cmd":"table_publication","step":{"Activate":{"id":42,"digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}"#.into(),
             // Control (3)
             r#"{"cmd":"noop"}"#.into(),
             r#"{"cmd":"deduplicated","request_id":"req-1","command":{"cmd":"noop"}}"#.into(),

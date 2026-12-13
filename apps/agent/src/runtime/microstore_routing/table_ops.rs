@@ -335,10 +335,14 @@ impl MicroStoreTableRouter {
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
                 let mut cursor = Default::default();
+                let mut ddl_cursor = (0, None);
                 run_sharded_loop(signal, ttl_interval, lease, || {
                     let recovered = router.recover_decisions(&mut cursor);
+                    // Visit one shard page per tick even if ordinary decision
+                    // delivery stalls. A promotion starts with the same durable index.
+                    let projected = router.recover_table_publications(&mut ddl_cursor);
                     let swept = router.step_all_shards(|rt| rt.ttl_reap_step())?;
-                    Ok(swept.saturating_add(recovered?))
+                    Ok(swept.saturating_add(recovered?).saturating_add(projected?))
                 })
             })?;
             supervisor.register(worker);
@@ -403,6 +407,55 @@ impl MicroStoreTableRouter {
             Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => Ok(0),
             Err(err) => Err(err),
         }
+    }
+
+    pub(super) fn recover_table_publications(
+        self: &Arc<Self>,
+        cursor: &mut (usize, Option<Vec<u8>>),
+    ) -> Result<usize> {
+        use contracts::table::{ddl_publication::DirectDdlStore, decision::MAX_DECISION_PAGE};
+        use stack::publication::{
+            PublicationParticipant,
+            table::{DirectTables, decode_direct},
+        };
+        let shards = self.router.shards();
+        let Some(shard) = shards.get(cursor.0) else {
+            *cursor = (0, None);
+            return Ok(0);
+        };
+        let after = cursor.1.take();
+        let index = cursor.0;
+        cursor.0 = (index + 1) % shards.len();
+        if shard.is_fenced() {
+            return Ok(0);
+        }
+        let runtime = self.resolve_shard_engine(shard)?;
+        let store = runtime.engine();
+        let page = store.pending_ddl(after.as_deref(), MAX_DECISION_PAGE)?;
+        if page.next.is_some() {
+            *cursor = (index, page.next);
+        }
+        let service = crate::StackPublicationService::new(Arc::clone(self));
+        let mut count = 0;
+        let mut failure = None;
+        for raw in page.images {
+            let result = (|| {
+                let image = decode_direct(&raw)?;
+                if let Ok(outcome) = service.resolve(&image.reference) {
+                    DirectTables {
+                        store,
+                        plan: &image.plan,
+                    }
+                    .finalize(&image.reference, outcome)?;
+                    count += 1;
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                failure = Some(err);
+            }
+        }
+        failure.map_or(Ok(count), Err)
     }
 
     fn step_all_shards(&self, mut f: impl FnMut(&TableRuntime) -> Result<usize>) -> Result<usize> {

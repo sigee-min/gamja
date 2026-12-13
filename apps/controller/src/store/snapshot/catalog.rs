@@ -40,6 +40,9 @@ pub(in crate::store) struct CatalogSnapshot {
     pub(in crate::store) table_catalog: Arc<TableCatalog>,
     pub(in crate::store) partition_directory: Arc<PartitionDirectory>,
     pub(in crate::store) split_ops: PersistentMap<TableId, Arc<TableSplitOp>>,
+    pub(in crate::store) pending_ddl:
+        PersistentMap<TableId, Arc<crate::store::publication::Pending>>,
+    pub(in crate::store) ddl_names: PersistentMap<Arc<str>, TableId>,
     pub(in crate::store) schema_publications: PersistentMap<TableId, Arc<TableSchemaPublication>>,
     pub(in crate::store) platform_table_ids: Arc<PlatformTableIds>,
 }
@@ -55,6 +58,7 @@ pub(in crate::store) struct CatalogSnapshotDelta {
     pub(in crate::store) delete_directories: Vec<TableId>,
     pub(in crate::store) upsert_split_ops: Vec<TableSplitOp>,
     pub(in crate::store) delete_split_ops: Vec<TableId>,
+    pub(in crate::store) pending_ddl: BTreeMap<TableId, Option<crate::store::publication::Pending>>,
     pub(in crate::store) schema_publications: BTreeMap<TableId, Option<TableSchemaPublication>>,
     pub(in crate::store) upsert_platform_table_ids: Vec<PlatformTableIdRecord>,
 }
@@ -74,6 +78,7 @@ impl CatalogSnapshotDelta {
         self.delete_directories.extend(other.delete_directories);
         self.upsert_split_ops.extend(other.upsert_split_ops);
         self.delete_split_ops.extend(other.delete_split_ops);
+        self.pending_ddl.extend(other.pending_ddl);
         self.schema_publications.extend(other.schema_publications);
         self.upsert_platform_table_ids
             .extend(other.upsert_platform_table_ids);
@@ -126,6 +131,16 @@ impl CatalogSnapshot {
         }
         for op in delta.upsert_split_ops {
             self.split_ops.insert(op.table_id, Arc::new(op));
+        }
+        for (id, entry) in delta.pending_ddl {
+            if let Some(old) = self.pending_ddl.remove(&id) {
+                self.ddl_names.remove(old.image.plan.schema.name.as_str());
+            }
+            if let Some(work) = entry {
+                self.ddl_names
+                    .insert(Arc::from(work.image.plan.schema.name.as_str()), id);
+                self.pending_ddl.insert(id, Arc::new(work));
+            }
         }
         for (table_id, publication) in delta.schema_publications {
             match publication {

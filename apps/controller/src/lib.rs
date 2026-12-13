@@ -23,6 +23,7 @@ mod service_ctx;
 pub mod store;
 pub mod svc;
 mod table_api;
+pub use table_api::publication::TableParticipant;
 mod table_split;
 #[cfg(feature = "test-support")]
 pub use table_split::test_support as split_test_support;

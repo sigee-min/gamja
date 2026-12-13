@@ -14,6 +14,7 @@ pub(in crate::engine) fn check_visible(snap: &Snapshot, id: TableId) -> Result<(
 }
 
 pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> {
+    publication::check_id(snap, id)?;
     let key = dropping_key(id)?;
     if snap.may_contain_key(&key) && snap.get_with(&key, |_| Ok(()))?.is_some() {
         return Err(Error::NotFound);
@@ -21,10 +22,16 @@ pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> 
     Ok(())
 }
 
-pub(in crate::engine) fn check_cached(snap: &Snapshot, id: TableId) -> Result<()> {
+pub(in crate::engine) fn check_cached(
+    snap: &Snapshot,
+    id: TableId,
+    digest: Option<blake3::Hash>,
+) -> Result<bool> {
     // A peer can finalize via the overlay without changing the local cache epoch.
-    snap.get_with(&keys::meta_key(id, b"schema")?, |_| Ok(()))?
-        .ok_or(Error::NotFound)
+    snap.get_with(&keys::meta_key(id, b"schema")?, |raw| {
+        Ok(Some(blake3::hash(raw)) == digest)
+    })?
+    .ok_or(Error::NotFound)
 }
 
 pub(super) struct DeleteTablePlan {
@@ -55,6 +62,10 @@ impl DeleteTablePlan {
     }
 
     pub(super) fn check_scope(&self, snap: &Snapshot, schema: &TableSchema) -> Result<()> {
+        match &self.scope {
+            DeleteScope::Publication(attempt) => attempt.verify(snap, schema)?,
+            _ => publication::check_id(snap, schema.id)?,
+        }
         if matches!(self.scope, DeleteScope::HiddenOnly)
             && snap.get(&self.global_name_key)?.as_deref()
                 == Some(&schema.id.get().to_be_bytes()[..])
@@ -84,6 +95,14 @@ impl DeleteTablePlan {
                 return Err(Error::corruption("drop cursor skipped table keys"));
             }
             tx.delete(&self.marker)?;
+        }
+        if let DeleteScope::Publication(attempt) = &self.scope {
+            let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+            let schema = snap
+                .get_with(&self.local_schema_key, decode_table_schema)?
+                .ok_or(Error::NotFound)?;
+            attempt.verify(snap, &schema)?;
+            attempt.release(tx, &schema, contracts::table::decision::Outcome::Commit)?;
         }
         tx.delete(&self.local_schema_key)?;
         tx.delete(&self.global_id_key)?;
@@ -187,6 +206,7 @@ impl TableEngine {
             crate::engine::platform_migration::check_migration(&now, ctx.table_id, true)?;
             let marker = dropping_key(ctx.table_id)?;
             unchanged(before, &now, &marker)?;
+            unchanged(before, &now, &publication::id_key(ctx.table_id)?)?;
             let key = keys::meta_key(ctx.table_id, b"schema")?;
             unchanged(before, &now, &key)?;
             let finalizing = tx.staged_table_ops().any(|(k, put)| !put && k == key);
@@ -232,6 +252,7 @@ impl TableEngine {
             tx.drop_snapshot();
             return Ok(now);
         }
+        let settling = publication::validate_catalog_write(self, ctx, tx, before)?;
         // Overlay commits can change schemas without advancing the tree generation.
         // Keep only fixed-size fingerprints so publication needs one read permit
         // even when every other permit is occupied by concurrent callers.
@@ -286,7 +307,9 @@ impl TableEngine {
                 check_drop(&now, id)?;
                 permit.validate(self, &now, id)?;
             } else {
-                check_drop(&now, id)?;
+                if !settling || id != ctx.table_id {
+                    check_drop(&now, id)?;
+                }
                 crate::engine::platform_migration::check_migration(&now, id, true)?;
             }
             if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
@@ -299,7 +322,7 @@ impl TableEngine {
     }
 }
 
-fn unchanged(before: &Snapshot, now: &Snapshot, key: &[u8]) -> Result<()> {
+pub(super) fn unchanged(before: &Snapshot, now: &Snapshot, key: &[u8]) -> Result<()> {
     let same = before.get_with(key, |old| {
         Ok(now.get_with(key, |new| Ok(old == new))? == Some(true))
     })?;

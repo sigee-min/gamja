@@ -104,6 +104,7 @@ impl ControllerCommand {
 
     fn validate_tables(&self) -> std::result::Result<(), (RejectedKind, String)> {
         match self {
+            Self::TablePublication { step } => step.validate().map_err(map_invalid_arg),
             Self::CreateTable {
                 schema,
                 directory,

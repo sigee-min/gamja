@@ -348,7 +348,7 @@ impl TableEngine {
                 None => self.stage_create(tx, schema, None, true, &*self.now_ms)?,
                 Some(current) if changed => {
                     self.ensure_no_prepared_rows(id)?;
-                    self.stage_revision(tx, current, schema)?;
+                    self.stage_revision(tx, current, schema, (self.now_ms)())?;
                     self.schema_catalog.begin_delete(id);
                 }
                 Some(_) => {}

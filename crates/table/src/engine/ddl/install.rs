@@ -43,7 +43,7 @@ impl TableEngine {
                 schema.id,
                 None,
                 schema.stream_specification.as_ref(),
-                (self.now_ms)(),
+                clock(),
             )?;
         }
         // #889: the id watermark advances in the same commit that installs the table, so
@@ -70,6 +70,7 @@ impl TableEngine {
         tx: &mut TableWriteTx,
         current: &TableSchema,
         next: &TableSchema,
+        transition_ms: u64,
     ) -> Result<()> {
         let table_id = next.id;
         let encoded = encode_table_schema(next)?;
@@ -83,7 +84,7 @@ impl TableEngine {
                 table_id,
                 current.stream_specification.as_ref(),
                 next.stream_specification.as_ref(),
-                (self.now_ms)(),
+                transition_ms,
             )?;
         }
         Ok(())

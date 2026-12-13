@@ -1,4 +1,5 @@
 mod platform;
+mod publication;
 mod schema_pub;
 mod split;
 
@@ -225,7 +226,9 @@ pub(super) fn apply_tables_command(
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
 ) -> ApplyResult {
+    publication::check_conflicts(tx, &cmd)?;
     match cmd {
+        ControllerCommand::TablePublication { step } => publication::apply(tx, meta, step),
         ControllerCommand::CreateTable {
             schema,
             directory,

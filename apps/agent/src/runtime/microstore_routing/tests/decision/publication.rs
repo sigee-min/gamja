@@ -543,3 +543,261 @@ fn undecided_survives_restart_until_abort_cas() -> Result<()> {
 }
 
 mod bucket;
+mod table_ddl {
+    use super::*;
+    use contracts::table::{
+        StreamSpecification, StreamViewType, TableIdAuthorityPort, TableSchemaUpdate,
+        ddl_publication::{Change, Plan},
+    };
+    use stack::publication::table::{DirectTables, descriptor as bind};
+
+    struct Pause<'a> {
+        owner: DirectTables<'a>,
+        router: &'a MicroStoreTableRouter,
+        fault: Fault,
+    }
+
+    impl PublicationParticipant for Pause<'_> {
+        fn actions(&self, d: &Descriptor) -> Result<Vec<TransactWriteAction>> {
+            self.owner.actions(d)
+        }
+        fn prepare(&self, p: &Preparation) -> Result<()> {
+            self.owner.prepare(p)?;
+            self.owner.prepare(p)?;
+            let s = &self.owner.plan.schema;
+            let engine = self.router.engine_for_table(s.id)?;
+            assert!(matches!(
+                engine.get_table_schema(s.id),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert!(matches!(
+                engine.get_table_schema_by_name(&s.table_name()?),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert!(engine.list_tables().is_err());
+            assert!(engine.create_table(s).is_err());
+            assert!(engine.delete_table(s.id).is_err());
+            match &self.fault {
+                Fault::Equality(lease) => volume::transaction::DeadlineReceipt::set_test_clock(
+                    Arc::new(Fixed(lease.expires_at_ms)),
+                ),
+                Fault::Crash(commit) => {
+                    if *commit {
+                        let authority = MicroStoreTx2pcResolver(self.router);
+                        let r = record(authority.decision(&DecisionRequest::Lookup(p.decision))?);
+                        let winner =
+                            record(authority.decision(&decide(&r.reservation, Outcome::Commit))?);
+                        assert_eq!(winner.decision, Some(Outcome::Commit));
+                        assert!(winner.acknowledged.is_empty());
+                    }
+                    std::panic::panic_any(Crash);
+                }
+                _ => (),
+            }
+            Ok(())
+        }
+        fn finalize(&self, p: &Preparation, o: Outcome) -> Result<()> {
+            self.owner.finalize(p, o)
+        }
+        fn pending(&self, a: Option<&[u8]>, n: usize) -> Result<PendingPage> {
+            self.owner.pending(a, n)
+        }
+        fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
+            self.owner.released(d, id)
+        }
+    }
+
+    fn create(t: &MicroStoreTableRouter) -> Result<Plan> {
+        let mut schema = user_schema(EmbeddedTableIdCatalog.user_table_id(t)?, "orders");
+        schema.incarnation = contracts::table::allocate_table_incarnation();
+        Ok(Plan {
+            schema,
+            change: Change::Create,
+            transition_ms: 100,
+        })
+    }
+    fn pause(t: &MicroStoreTableRouter, commit: Option<bool>) -> Result<(Plan, Lease)> {
+        let lease = acquire(t, "first");
+        let plan = create(t)?;
+        let runtime = t.engine_for_table(plan.schema.id)?;
+        let owner = Pause {
+            owner: DirectTables {
+                store: runtime.engine(),
+                plan: &plan,
+            },
+            router: t,
+            fault: commit.map_or_else(|| Fault::Equality(lease.clone()), Fault::Crash),
+        };
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let d = bind(descriptor().intent, "east", &plan, &())?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            svc.publish(&scope(&principal()), &lease, &d, &owner)
+        }));
+        if commit.is_some() {
+            assert!(result.unwrap_err().is::<Crash>());
+            assert_eq!(owner.pending(None, 1)?.entries.len(), 1);
+        } else {
+            assert!(result.unwrap().is_err());
+            assert_eq!(svc.lookup(&scope(&principal()), &d.intent).unwrap(), None);
+            assert!(owner.pending(None, 1)?.entries.is_empty());
+            assert!(matches!(
+                runtime.get_table_schema(plan.schema.id),
+                Err(Error::NotFound)
+            ));
+        }
+        Ok((plan, lease))
+    }
+    fn resume(t: &MicroStoreTableRouter, (plan, lease): (Plan, Lease)) -> Result<()> {
+        let runtime = t.engine_for_table(plan.schema.id)?;
+        let owner = DirectTables {
+            store: runtime.engine(),
+            plan: &plan,
+        };
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let p = owner.pending(None, 1)?.entries.remove(0);
+        assert!(runtime.get_table_schema(plan.schema.id).is_err());
+        t.recover_decisions(&mut DecisionCursor {
+            bucket: p.decision.bucket(),
+            after: None,
+        })?;
+        let mut cursor = (0, None);
+        let router = Arc::new(t.clone());
+        let mut projected = 0;
+        for _ in 0..4 {
+            projected += router.recover_table_publications(&mut cursor)?;
+        }
+        assert_eq!(projected, 1);
+
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+        assert!(owner.prepare(&p).is_err());
+        assert_eq!(runtime.get_table_schema(plan.schema.id)?, plan.schema);
+        assert!(release(t, &lease));
+        let lease = acquire(t, "next");
+        let principal = principal();
+        let scope = scope(&principal);
+        let d = &p.descriptor;
+        assert_eq!(
+            svc.publish(&scope, &lease, d, &owner).unwrap(),
+            d.incarnation
+        );
+        let mut wrong = d.clone();
+        wrong.intent.digest = canonical_json_digest(&"changed").unwrap();
+        assert!(svc.publish(&scope, &lease, &wrong, &owner).is_err());
+        let stream = Change::Stream(TableSchemaUpdate::SetStreamSpecification(
+            StreamSpecification {
+                enabled: true,
+                view_type: Some(StreamViewType::NewImage),
+                label_ms: 110,
+            },
+        ));
+        for (op, change) in [
+            ("stream", stream.clone()),
+            ("stale", stream),
+            ("delete", Change::Delete),
+        ] {
+            let mut intent = d.intent.clone();
+            intent.operation_id = canonical_json_digest(&op).unwrap();
+            intent.mutation = if change == Change::Delete {
+                Mutation::Delete(d.incarnation.clone())
+            } else {
+                Mutation::Update(d.incarnation.clone())
+            };
+            let schema = if op == "delete" {
+                runtime.get_table_schema(plan.schema.id)?
+            } else {
+                plan.schema.clone()
+            };
+            let next = Plan {
+                schema,
+                change,
+                transition_ms: 120,
+            };
+            let bound = bind(intent, "east", &next, &())?;
+            let change_owner = DirectTables {
+                store: runtime.engine(),
+                plan: &next,
+            };
+            let result = svc.publish(&scope, &lease, &bound, &change_owner);
+            if op == "stale" {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+            if op != "delete" {
+                assert_eq!(runtime.get_table_schema(plan.schema.id)?.schema_version, 1);
+            }
+        }
+        assert!(matches!(
+            runtime.get_table_schema(plan.schema.id),
+            Err(Error::NotFound)
+        ));
+        let replacement = t.create_table(&plan.schema.clone().into())?;
+        assert_ne!(replacement.id, plan.schema.id);
+        owner.finalize(&p, Outcome::Commit)?;
+        assert_eq!(
+            t.get_table_schema_by_name(&plan.schema.table_name()?)?,
+            replacement
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_at_decision() -> Result<()> {
+        let dir = TempDir::new()?;
+        let node = Node::open(dir.path())?;
+        pause(&node.tables(Arc::new(EmbeddedTableIdCatalog)), None)?;
+        Ok(())
+    }
+    #[test]
+    fn promote_before_ack() -> Result<()> {
+        with_promotion(|t| pause(t, Some(true)), |_, state| Ok(state), resume)
+    }
+    #[test]
+    fn restart_before_ack() -> Result<()> {
+        let dir = TempDir::new()?;
+        let state = {
+            let node = Node::open(dir.path())?;
+            pause(&node.tables(Arc::new(EmbeddedTableIdCatalog)), Some(true))?
+        };
+        let node = Node::open(dir.path())?;
+        resume(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)
+    }
+    #[test]
+    fn unknown_until_abort() -> Result<()> {
+        let dir = TempDir::new()?;
+        let (plan, _) = {
+            let node = Node::open(dir.path())?;
+            pause(&node.tables(Arc::new(EmbeddedTableIdCatalog)), Some(false))?
+        };
+        let node = Node::open(dir.path())?;
+        let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        t.decision_clock = Arc::new(Fixed(u64::MAX));
+        let runtime = t.engine_for_table(plan.schema.id)?;
+        let owner = DirectTables {
+            store: runtime.engine(),
+            plan: &plan,
+        };
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let p = owner.pending(None, 1)?.entries.remove(0);
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+        assert!(matches!(
+            runtime.get_table_schema(plan.schema.id),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        t.recover_decisions(&mut DecisionCursor {
+            bucket: p.decision.bucket(),
+            after: None,
+        })?;
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
+        assert!(matches!(
+            runtime.get_table_schema(plan.schema.id),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            svc.lookup(&scope(&principal()), &p.descriptor.intent)
+                .unwrap(),
+            None
+        );
+        Ok(())
+    }
+}

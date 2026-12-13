@@ -1,6 +1,7 @@
 //! Internal owner protocol. No deserializable authority, generic RPC, or grant.
 //! Callers supply the authenticated principal and configured service region
 //! after checking the ordinary resource permission on each call, including replay.
+pub mod table;
 use crate::engine::{Digest, PhysicalId, PhysicalName, ResourceAddr, StackTarget};
 use contracts::{
     authz::Principal,
@@ -103,4 +104,21 @@ pub trait PublicationParticipant: Send + Sync {
 
     /// True only after every owner has permanently released this attempt.
     fn released(&self, descriptor: &Descriptor, decision: DecisionId) -> Result<bool>;
+}
+
+impl Preparation {
+    /// Check the logical attempt before asking the authority for its exact record.
+    pub fn validate_attempt(&self) -> Result<()> {
+        use crate::engine::canonical_json_digest;
+        use contracts::table::decision::guarded_transaction;
+        let invalid = || Error::conflict("invalid publication attempt");
+        let binding = canonical_json_digest(&self.descriptor).map_err(|_| invalid())?;
+        let attempt =
+            canonical_json_digest(&(&self.revision_digest, binding)).map_err(|_| invalid())?;
+        let expected = DecisionId::publication(guarded_transaction(attempt.as_str()));
+        if self.decision.logical_key() != expected.logical_key() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }

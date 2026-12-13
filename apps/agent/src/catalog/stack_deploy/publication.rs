@@ -274,12 +274,10 @@ impl Publications {
 
     fn decision(&self, p: &Preparation) -> Result<(Outcome, bool)> {
         let authority = MicroStoreTx2pcResolver(&self.0.router);
-        let attempt = digest(&(&p.revision_digest, digest(&p.descriptor)?))?;
-        let expected = DecisionId::publication(guarded_transaction(attempt.as_str()));
-        if p.decision.logical_key() == expected.logical_key()
-            && let DecisionReply::Record(r) = authority
-                .decision(&DecisionRequest::Lookup(p.decision))
-                .map_err(storage)?
+        p.validate_attempt().map_err(storage)?;
+        if let DecisionReply::Record(r) = authority
+            .decision(&DecisionRequest::Lookup(p.decision))
+            .map_err(storage)?
             && r.reservation.id == p.decision
             && r.reservation.digest == p.transaction_digest
             && r.reservation.commit_before_ms.is_some()

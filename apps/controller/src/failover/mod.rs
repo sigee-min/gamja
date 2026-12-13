@@ -138,6 +138,9 @@ fn reconcile_once_inner(
     if !consensus.is_leader() || !consensus.has_active_quorum() {
         return Ok(ReconcileOutcome::SkippedNotLeaderOrNoQuorum);
     }
+    for work in consensus.store().installing() {
+        let _ = crate::table_api::publication::install(consensus, &work);
+    }
     if !consensus.store().list_table_split_ops().is_empty() {
         let _ = crate::table_split::reconcile_all_table_splits(consensus);
     }

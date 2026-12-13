@@ -2093,3 +2093,210 @@ fn batched_schema_stage_then_delete_keeps_catalog_snapshot_in_raft_order() {
     assert!(reopened.list_table_schema_publications().is_empty());
     assert_parity(&reopened);
 }
+
+#[test]
+fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
+    use super::publication::{Image, Step, fingerprint};
+    use contracts::table::{
+        PartitionRange, StreamSpecification, StreamViewType, TableSchemaUpdate,
+        ddl_publication::{Change, Plan},
+        decision::{DecisionId, Outcome, guarded_transaction},
+    };
+    use stack::{
+        engine::{ResourceAddr, ResourceKind, StackTarget, canonical_json_digest},
+        publication::{Intent, Mutation, Preparation, table::descriptor},
+    };
+
+    fn image(plan: Plan, placement: &PartitionDirectorySnapshot, op: &str) -> Image {
+        let s = &plan.schema;
+        let physical = stack::publication::table::physical_id(s);
+        let mutation = match &plan.change {
+            Change::Create => Mutation::Create,
+            Change::Stream(_) => Mutation::Update(physical),
+            Change::Delete => Mutation::Delete(physical),
+        };
+        let intent = Intent {
+            target: StackTarget::new("acme", "shop", "main"),
+            address: ResourceAddr::new(ResourceKind::Table, "orders"),
+            name: "orders".into(),
+            mutation,
+            operation_id: canonical_json_digest(&op).unwrap(),
+            digest: canonical_json_digest(&plan).unwrap(),
+        };
+        let descriptor = descriptor(intent, "east", &plan, placement).unwrap();
+        let revision_digest = canonical_json_digest(&"version").unwrap();
+        let attempt = canonical_json_digest(&(
+            &revision_digest,
+            canonical_json_digest(&descriptor).unwrap(),
+        ))
+        .unwrap();
+        let decision = DecisionId::publication(guarded_transaction(attempt.as_str()));
+        Image {
+            reference: Preparation {
+                descriptor,
+                revision_digest,
+                decision,
+                transaction_digest: [2; 32],
+            },
+            plan,
+            placement: placement.clone(),
+        }
+    }
+    fn submit(s: &ControllerStore, step: Step) -> model::Result<()> {
+        let batch = s.stage_leader_batch(AuthorityTerm(2), &Cmd::TablePublication { step })?;
+        s.apply_committed_up_to(batch.last_order())?
+            .pop()
+            .unwrap()
+            .1
+            .into_result()?;
+        assert_parity(s);
+        Ok(())
+    }
+    let leader_dir = tempdir().unwrap();
+    let follower_dir = tempdir().unwrap();
+    let group = ReplicaGroupId([9; 16]);
+    let leader = ControllerStore::open(leader_dir.path(), group, ReplicaId([1; 16])).unwrap();
+    let reopen = || ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    let follower = reopen();
+    let replicate = |cmd: Cmd| {
+        let batch = leader.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
+        follower.handle_replicate_batch(&batch).unwrap();
+        for s in [&leader, &follower] {
+            s.apply_committed_up_to(batch.last_order())
+                .unwrap()
+                .pop()
+                .unwrap()
+                .1
+                .into_result()
+                .unwrap();
+        }
+    };
+    let rg = ReplicaGroupId([0x21; 16]);
+    replicate(de(&format!(
+        r#"{{"cmd":"upsert_agent","record":{}}}"#,
+        agent_json(1, "primary", Some(rg))
+    )));
+    let id = leader.allocate_user_table_id().unwrap();
+    let mut schema = de::<TableSchema>(&schema_json(id.get(), "orders"));
+    schema.incarnation = 51;
+    let placement = PartitionDirectorySnapshot {
+        table_id: id,
+        epoch: 1,
+        partitions: crate::table_api::crud::initial_partition_bounds(4)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (start_key, end_key))| PartitionRange {
+                id: PartitionId(i as u64 + 1),
+                table_id: id,
+                start_key,
+                end_key,
+                epoch: 1,
+                group_id: rg,
+            })
+            .collect(),
+    };
+    let create = image(
+        Plan {
+            schema: schema.clone(),
+            change: Change::Create,
+            transition_ms: 100,
+        },
+        &placement,
+        "create",
+    );
+    let prepare = |i: &Image| Step::Prepare(Box::new(i.clone()));
+    let resolve = |i: &Image, outcome| Step::Resolve {
+        reference: Box::new(i.reference.clone()),
+        outcome,
+    };
+    let activate = |i: &Image| Step::Activate {
+        id: i.plan.schema.id,
+        digest: fingerprint(&i.reference).unwrap(),
+    };
+    replicate(Cmd::TablePublication {
+        step: prepare(&create),
+    });
+    drop(leader);
+    drop(follower);
+    let promoted = reopen();
+    assert!(promoted.get_table_by_name("orders").is_err());
+    assert!(promoted.get_partition_directory(id).is_err());
+    assert!(promoted.list_tables().is_err());
+    assert!(submit(&promoted, activate(&create)).is_err());
+    submit(&promoted, prepare(&create)).unwrap();
+    submit(&promoted, resolve(&create, Outcome::Commit)).unwrap();
+    drop(promoted);
+    let s = reopen();
+    assert!(s.get_table_by_id(id).is_err());
+    assert!(submit(&s, resolve(&create, Outcome::Abort)).is_err());
+    submit(&s, activate(&create)).unwrap();
+    submit(&s, activate(&create)).unwrap();
+    assert_eq!(
+        s.get_partition_directory(id).unwrap(),
+        Some(placement.clone())
+    );
+    let update = image(
+        Plan {
+            schema: schema.clone(),
+            change: Change::Stream(TableSchemaUpdate::SetStreamSpecification(
+                StreamSpecification {
+                    enabled: true,
+                    view_type: Some(StreamViewType::NewImage),
+                    label_ms: 130,
+                },
+            )),
+            transition_ms: 130,
+        },
+        &placement,
+        "update",
+    );
+    submit(&s, prepare(&update)).unwrap();
+    apply_conflict_j(&s, r#"{"cmd":"delete_table","table_name":"orders"}"#);
+    submit(&s, resolve(&update, Outcome::Commit)).unwrap();
+    submit(&s, activate(&update)).unwrap();
+    let stale = image(
+        Plan {
+            schema,
+            change: Change::Delete,
+            transition_ms: 140,
+        },
+        &placement,
+        "stale",
+    );
+    assert!(submit(&s, prepare(&stale)).is_err());
+    let delete = image(
+        Plan {
+            schema: s.get_table_by_id(id).unwrap().unwrap(),
+            change: Change::Delete,
+            transition_ms: 150,
+        },
+        &placement,
+        "delete",
+    );
+    submit(&s, prepare(&delete)).unwrap();
+    submit(&s, resolve(&delete, Outcome::Commit)).unwrap();
+    submit(&s, activate(&delete)).unwrap();
+    assert_eq!(s.get_table_by_id(id).unwrap(), None);
+    assert_eq!(s.get_partition_directory(id).unwrap(), None);
+    assert!(s.ddl_page(None, 1).unwrap().entries.is_empty());
+    let next = s.allocate_user_table_id().unwrap();
+    let new = de::<TableSchema>(&schema_json(next.get(), "orders"));
+    let mut dir = placement;
+    dir.table_id = next;
+    for part in &mut dir.partitions {
+        part.table_id = next;
+        part.id = PartitionId(part.id.get() + 4);
+    }
+    apply(
+        &s,
+        &Cmd::CreateTable {
+            schema: Box::new(new.clone()),
+            directory: Box::new(dir),
+            replica_groups: vec![],
+            audit: None,
+        },
+    );
+    submit(&s, resolve(&delete, Outcome::Commit)).unwrap();
+    assert!(submit(&s, prepare(&delete)).is_err());
+    assert_eq!(s.get_table_by_name("orders").unwrap(), Some(new));
+}

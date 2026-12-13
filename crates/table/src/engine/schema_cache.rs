@@ -23,8 +23,17 @@ const CATALOG_CAPACITY: usize = 4096;
 #[cfg_attr(not(test), derive(Clone))]
 struct CachedTableSchema {
     schema: Arc<TableSchema>,
+    digest: Option<blake3::Hash>,
     verified_snap_gen: u64,
     ddl_epoch: u64,
+}
+
+// A follower can receive an overlay revision without advancing its tree
+// generation or entering this handle's DDL lock. Validate the actual frame.
+fn schema_digest(schema: &TableSchema) -> Option<blake3::Hash> {
+    contracts::table::encode_table_schema(schema)
+        .ok()
+        .map(|bytes| blake3::hash(&bytes))
 }
 
 /// Bound standalone lookups before they can exhaust read views during a
@@ -116,6 +125,7 @@ impl SchemaCatalog {
             schema.id,
             CachedTableSchema {
                 schema: arc,
+                digest: schema_digest(schema),
                 verified_snap_gen: commit_gen,
                 ddl_epoch,
             },
@@ -157,11 +167,21 @@ impl SchemaCatalog {
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
+    #[cfg(test)]
     fn lookup_cached(
         &self,
         snap_gen: u64,
         table_id: TableId,
     ) -> (u64, Option<CachedTableSchema>, Option<Arc<TableSchema>>) {
+        let (epoch, miss, hit) = self.lookup_entry(snap_gen, table_id);
+        (epoch, miss, hit.map(|entry| entry.schema))
+    }
+
+    fn lookup_entry(
+        &self,
+        snap_gen: u64,
+        table_id: TableId,
+    ) -> (u64, Option<CachedTableSchema>, Option<CachedTableSchema>) {
         // Acquire-load `known_gen` before `ddl_epoch` and `schemas` to pair with the
         // Release order in `record_upserted` / `finish_delete`.
         let known_gen = self.known_gen.load(Ordering::Acquire);
@@ -173,7 +193,7 @@ impl SchemaCatalog {
                     || (snap_gen <= known_gen
                         && entry.verified_snap_gen >= self.coverage_start.load(Ordering::Acquire)))
             {
-                return (ddl_epoch, None, Some(entry.schema));
+                return (ddl_epoch, None, Some(entry));
             }
             return (ddl_epoch, Some(entry), None);
         }
@@ -215,6 +235,7 @@ impl SchemaCatalog {
         ddl_epoch: u64,
         schema: &Arc<TableSchema>,
     ) {
+        let digest = schema_digest(schema);
         // Abort under the shard lock so a racing refill cannot overwrite a winner
         // or republish an equal generation. Decoding stays outside the lock.
         let _ = self.schemas.try_update_entry(table_id, |slot| {
@@ -227,6 +248,7 @@ impl SchemaCatalog {
                 return Err(());
             }
             *slot = Some(CachedTableSchema {
+                digest,
                 schema: Arc::clone(schema),
                 verified_snap_gen: snap_gen,
                 ddl_epoch,
@@ -252,9 +274,11 @@ impl SchemaCatalog {
         table_id.validate()?;
         check_visible(snap, table_id)?;
         let snap_gen = snap.generation();
-        let (ddl_epoch, cached, hit) = self.lookup_cached(snap_gen, table_id);
-        if let Some(schema) = hit.filter(|s| !s.is_platform_managed()) {
-            check_cached(snap, table_id)?;
+        let (ddl_epoch, cached, hit) = self.lookup_entry(snap_gen, table_id);
+        if let Some(entry) = hit.filter(|e| !e.schema.is_platform_managed())
+            && check_cached(snap, table_id, entry.digest)?
+        {
+            let schema = entry.schema;
             return Ok(schema);
         }
 
@@ -282,9 +306,11 @@ impl SchemaCatalog {
         let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         super::ddl::lifecycle::check_drop(snap, table_id)?;
         super::platform_migration::check_migration(snap, table_id, true)?;
-        let (ddl_epoch, cached, hit) = self.lookup_cached(pre_gen, table_id);
-        if let Some(schema) = hit.filter(|s| !s.is_platform_managed()) {
-            check_cached(snap, table_id)?;
+        let (ddl_epoch, cached, hit) = self.lookup_entry(pre_gen, table_id);
+        if let Some(entry) = hit.filter(|e| !e.schema.is_platform_managed())
+            && check_cached(snap, table_id, entry.digest)?
+        {
+            let schema = entry.schema;
             #[cfg(test)]
             self.write_hits.fetch_add(1, Ordering::AcqRel);
             return Ok(schema);
@@ -476,6 +502,7 @@ impl TableEngine {
     }
 
     fn bound_schema(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
+        super::ddl::publication::check_name(snap, name.as_str())?;
         let id = snap
             .get_with(&global_table_name_key(name.as_str())?, decode_name_binding)?
             .ok_or(Error::NotFound)?;
@@ -523,6 +550,7 @@ impl TableEngine {
     /// Unbound hidden staging/draining generation tables are never returned.
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
         let snap = self.store.snapshot()?;
+        super::ddl::publication::check_list(&snap)?;
         let prefix = keys::global_meta_key(b"table_names/")?;
         let mut out = Vec::new();
         store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
@@ -586,6 +614,7 @@ mod tests {
             ENTRY_COPIES.set(ENTRY_COPIES.get() + 1);
             Self {
                 schema: Arc::clone(&self.schema),
+                digest: self.digest,
                 verified_snap_gen: self.verified_snap_gen,
                 ddl_epoch: self.ddl_epoch,
             }

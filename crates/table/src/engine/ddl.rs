@@ -18,11 +18,13 @@ use model::{Error, Result};
 
 mod install;
 pub(super) mod lifecycle;
+pub(super) mod publication;
 use lifecycle::DeleteTablePlan;
 
 enum DeleteScope {
     Any,
     HiddenOnly,
+    Publication(publication::Attempt),
 }
 
 /// Global key of the durable `TableId` watermark (#889); never deleted, so it outlives drops.
@@ -195,7 +197,7 @@ impl TableEngine {
         next.validate()?;
         self.schema_catalog.begin_delete(table_id);
         let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
-            self.stage_revision(tx, &current, &next)
+            self.stage_revision(tx, &current, &next, (self.now_ms)())
         })?;
         let commit_gen = self.store.generation()?;
         self.schema_catalog.record_upserted(&next, commit_gen);
