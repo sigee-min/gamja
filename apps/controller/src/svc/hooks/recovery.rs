@@ -94,9 +94,14 @@ fn engine(store: &ControllerStore) -> HookEngine {
         ..Default::default()
     })
     .unwrap();
-    for r in store.hook_registrations().1 {
-        e.upsert_registration(&r.hook, r.incarnation).unwrap();
-    }
+    e.install_snapshot(
+        store
+            .hook_registrations()
+            .1
+            .iter()
+            .map(|r| (&r.hook, r.incarnation)),
+    )
+    .unwrap();
     e
 }
 
@@ -549,4 +554,229 @@ async fn interrupted_success_and_window_suppression_each_require_a_marker() {
     let store = open(&dir);
     assert!(progress(&store, &b).await.completed(id, incarnation));
     task.abort();
+}
+
+#[test]
+fn refresh_reconciles_delete_and_apply_resolves_only_the_live_secret() {
+    use crate::store::ApplyOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let warm = ControllerHooks::new_with_loopback(true).unwrap();
+    let id = "fig";
+    let url = "https://example.org/events";
+    let with_secret = |value: &str| {
+        let mut cmd = registration(id, url);
+        let ControllerCommand::UpsertHook { hook, .. } = &mut cmd else {
+            unreachable!()
+        };
+        hook.secret = Some(contracts::SecretString::new(value));
+        cmd
+    };
+    let apply_batch = |commands| {
+        let cmd = ControllerCommand::Batch { commands };
+        let batch = store.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
+        let results = store.apply_committed_up_to(batch.last_order()).unwrap();
+        let ApplyOutcome::Batch(items) = results.into_iter().next().unwrap().1 else {
+            panic!("expected batch")
+        };
+        items
+    };
+    let original = "synthetic-test-1234";
+    let signed = with_secret(original);
+    commit_store_cmd(&store, &signed);
+    warm.sync_from_store(&store).unwrap();
+    let preview = warm.engine.get_hook(id).unwrap().secret_masked.unwrap();
+    let masked = with_secret(&preview);
+    let redacted = with_secret(contracts::REDACTED);
+    // Even a persisted placeholder must fail before the engine can sign.
+    for cmd in [&masked, &redacted] {
+        let ControllerCommand::UpsertHook { hook, .. } = cmd else {
+            unreachable!()
+        };
+        assert!(warm.engine.install_snapshot([(hook.as_ref(), 1)]).is_err());
+    }
+    let patch = registration(id, url);
+    let edits = apply_batch(vec![patch.clone(), redacted.clone(), masked.clone()]);
+    for edit in edits {
+        let ApplyOutcome::HookUpserted { config, .. } = edit else {
+            panic!("expected preserved signing key")
+        };
+        assert_eq!(config.secret_masked.as_deref(), Some(preview.as_str()));
+    }
+    // A literal preview would have the same masked response as the real key.
+    let assert_key = |value: &str| {
+        assert_eq!(
+            store.hook_registrations().1[0].hook.secret,
+            Some(contracts::SecretString::new(value))
+        );
+    };
+    assert_key(original);
+
+    let rotated = "rotated-test-5678";
+    let rotation = apply_batch(vec![with_secret(rotated), masked.clone(), redacted.clone()]);
+    assert!(matches!(
+        rotation.as_slice(),
+        [
+            ApplyOutcome::HookUpserted { .. },
+            ApplyOutcome::Rejected { .. },
+            ApplyOutcome::HookUpserted { .. },
+        ]
+    ));
+    assert_key(rotated);
+
+    let delete = ControllerCommand::DeleteHook {
+        hook_id: id.into(),
+        audit: audit(id),
+    };
+    let items = apply_batch(vec![
+        delete.clone(),
+        redacted,
+        with_secret("****5678"),
+        masked,
+        patch,
+    ]);
+    let [
+        ApplyOutcome::Ok { .. },
+        ApplyOutcome::Rejected { .. },
+        ApplyOutcome::Rejected { .. },
+        ApplyOutcome::Rejected { .. },
+        ApplyOutcome::HookUpserted {
+            config: created, ..
+        },
+    ] = items.as_slice()
+    else {
+        panic!("unexpected hook outcomes")
+    };
+    assert!(created.secret_masked.is_none());
+    assert!(store.hook_registrations().1[0].hook.secret.is_none());
+    warm.sync_from_store(&store).unwrap();
+    let cold = ControllerHooks::new_with_loopback(true).unwrap();
+    cold.sync_from_store(&store).unwrap();
+    assert_eq!(warm.engine.list_hooks(), cold.engine.list_hooks());
+    assert_eq!(warm.engine.get_hook(id).as_ref(), Some(created.as_ref()));
+
+    commit_store_cmd(&store, &signed);
+    let mut deletion = Some(delete);
+    warm.refresh(&store, || {
+        let captured = store.hook_registrations();
+        if let Some(cmd) = deletion.take() {
+            commit_store_cmd(&store, &cmd);
+        }
+        captured
+    })
+    .unwrap();
+    assert!(warm.engine.list_hooks().is_empty());
+    assert_eq!(
+        warm.last_synced_hooks_rev.load(Ordering::Acquire),
+        store.hook_registrations().0
+    );
+}
+
+#[tokio::test]
+async fn deferred_target_survives_restart_before_cursor_and_probe_closes_circuit() {
+    use hooks::{CircuitBreakerConfig, CircuitState};
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let (good, hits, server) = endpoint(204).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    for (id, url) in [("healthy", good), ("recovering", url)] {
+        let mut cmd = registration(id, &url);
+        if let ControllerCommand::UpsertHook { hook, .. } = &mut cmd {
+            hook.dedup_window_secs = 0;
+        }
+        commit_store_cmd(&store, &cmd);
+    }
+    let e = engine(&store);
+    let breaker = CircuitBreakerConfig::default();
+    let trip = u64::from(breaker.failure_threshold);
+    let respond = |status: u16, cursor: u64| {
+        let (listener, store, engine) = (&listener, &store, &e);
+        async move {
+            let (mut socket, _) = streaming::net::accept_resilient(listener).await;
+            assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+            assert_eq!(store.outbox_dispatch_cursor(), cursor);
+            if status == 204 {
+                assert_eq!(
+                    engine.circuit_state("recovering"),
+                    Some(CircuitState::HalfOpen {
+                        probe_in_flight: true
+                    })
+                );
+            }
+            let response = format!(
+                "HTTP/1.1 {status} Reply\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    };
+    for seq in 1..=trip {
+        let rec = record(&store);
+        let p = progress(&store, &rec).await;
+        let (result, ()) = tokio::join!(
+            e.dispatch_with_progress(&rec.event, seq, p),
+            respond(503, seq - 1)
+        );
+        result.unwrap();
+        commit_store_cmd(&store, &ControllerCommand::SetOutboxDispatchCursor { seq });
+    }
+    assert_eq!(
+        e.circuit_state("recovering"),
+        Some(CircuitState::Open { opened_at_ms: trip })
+    );
+    let deferred = record(&store);
+    e.dispatch_with_progress(&deferred.event, trip + 1, progress(&store, &deferred).await)
+        .await
+        .unwrap();
+    let entry = store
+        .list_hook_dlq()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.event == deferred.event)
+        .unwrap();
+    assert_eq!(entry.attempts, 0);
+    assert!(matches!(
+        e.replay_dlq_entry_at(&entry, trip + 2).await,
+        Err(hooks::HookError::CircuitOpen(_))
+    ));
+    assert_eq!(
+        store.get_hook_dlq(&entry.entry_id).unwrap().as_ref(),
+        Some(&entry)
+    );
+    assert_eq!(store.outbox_dispatch_cursor(), trip);
+    let (result, ()) = tokio::join!(
+        e.replay_dlq_entry_at(&entry, trip + breaker.cooldown_ms),
+        respond(204, trip)
+    );
+    assert_eq!(
+        result.unwrap().record.unwrap().status,
+        HookDeliveryStatus::Delivered
+    );
+    assert_eq!(e.circuit_state("recovering"), Some(CircuitState::Closed));
+    // Lose the worker after HTTP and target commits, before cursor advancement.
+    drop(e);
+    drop(store);
+    let store = open(&dir);
+    assert_eq!(store.outbox_dispatch_cursor(), trip);
+    assert_eq!(
+        store.get_hook_dlq(&entry.entry_id).unwrap().as_ref(),
+        Some(&entry)
+    );
+    let rec = store.hook_dispatch_batch(trip, 1).unwrap().pop().unwrap();
+    assert_eq!(rec, deferred);
+    let reports = engine(&store)
+        .dispatch_with_progress(&rec.event, trip + 3, progress(&store, &rec).await)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|r| r.suppressed_dedup));
+    assert_eq!(hits.load(Ordering::SeqCst) as u64, rec.seq);
+    assert_eq!(store.raft_meta().hook_dlq_head_seq, rec.seq);
+    commit_store_cmd(
+        &store,
+        &ControllerCommand::SetOutboxDispatchCursor { seq: rec.seq },
+    );
+    assert_eq!(store.outbox_dispatch_cursor(), rec.seq);
+    assert!(!store.hook_record_pinned(rec.seq));
+    server.abort();
 }

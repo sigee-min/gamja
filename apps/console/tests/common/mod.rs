@@ -10,7 +10,7 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::{Container, Create, Directory, Kind as CK},
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
-    events::{HookConfig, HookDlqEntry, HookUpsertRequest},
+    events::{HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookUpsertRequest},
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
     replication::*,
     table::*,
@@ -2407,6 +2407,23 @@ impl TlsClusterHarness {
                     "/v1/ctrl/hooks/list" => ok(&*hooks.lock().unwrap()),
                     "/v1/ctrl/hooks/upsert" => { let up: HookUpsertRequest = js(&req.body); let cfg = HookConfig { id: up.id, name: up.name, preset: up.preset, url: up.url, secret_masked: up.secret.as_ref().map(|s| contracts::events::mask_secret(s.expose_secret())), enabled: up.enabled, dedup_window_secs: up.dedup_window_secs, filter: up.filter }; let mut g = hooks.lock().unwrap(); if let Some(i) = g.iter().position(|h| h.id == cfg.id) { g[i] = cfg.clone(); } else { g.push(cfg.clone()); } ok(&cfg) }
                     "/v1/ctrl/hooks/delete" => { let id = js::<Value>(&req.body)["hook_id"].as_str().unwrap_or("").to_owned(); hooks.lock().unwrap().retain(|h| h.id != id); Chr::json(200, br#"{"deleted":true}"#.to_vec()) }
+                    "/v1/ctrl/hooks/test" => {
+                        let transport::control::HookTestRequest { hook_id, .. } = js(&req.body);
+                        if !hooks.lock().unwrap().iter().any(|hook| hook.id == hook_id) {
+                            return nf();
+                        }
+                        ok(&HookDeliveryRecord {
+                            delivery_id: format!("delivery-test-{hook_id}"),
+                            event_id: format!("hook-test-{hook_id}"),
+                            hook_id,
+                            event_type: "io.gamja.hook.test".into(),
+                            status: HookDeliveryStatus::Delivered,
+                            attempt: 1,
+                            http_status: Some(200),
+                            error: None,
+                            updated_at_ms: 1_700_000_005_000,
+                        })
+                    }
                     "/v1/ctrl/hooks/dlq/list" => ok(&*dlq.lock().unwrap()),
                     "/v1/ctrl/hooks/dlq/replay" => { let id = js::<Value>(&req.body)["entry_id"].as_str().unwrap_or("").to_owned(); let mut g = dlq.lock().unwrap(); g.iter().position(|e| e.entry_id == id).map_or_else(nf, |i| { let e = g.remove(i); ok(&json!({"delivery_id":format!("deliv-{}", e.entry_id),"hook_id":e.hook_id,"event_id":e.event.id,"event_type":e.event.event_type,"status":"delivered","attempt":e.attempts+1,"http_status":200,"error":null,"updated_at_ms":1700000005000u64})) }) }
                     "/v1/ctrl/ops/quotas/list" => Chr::json(200, br#"[{"tenant_id":"bucket-a","soft_bytes":1000000,"hard_bytes":2000000,"max_iops":1000,"max_bandwidth_bps":10000000,"warn_at_pct":80}]"#.to_vec()),

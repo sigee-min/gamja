@@ -334,6 +334,12 @@ pub struct AgentRoleUpdate {
 /// Result produced by deterministically applying one `ControllerCommand`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApplyOutcome {
+    /// Masked at apply so a later edit or deletion cannot change the reply.
+    HookUpserted {
+        revision: u64,
+        audit: Box<AuditEntry>,
+        config: Box<contracts::events::HookConfig>,
+    },
     Ok {
         revision: u64,
         audit: Option<Box<AuditEntry>>,
@@ -422,13 +428,16 @@ impl ApplyOutcome {
         match self {
             Self::Rejected { kind, message } => Err(kind.into_error(message.clone())),
             Self::Batch(items) => items.iter().try_for_each(Self::ensure_success),
-            Self::Ok { .. } | Self::Placement { .. } => Ok(()),
+            Self::Ok { .. } | Self::Placement { .. } | Self::HookUpserted { .. } => Ok(()),
         }
     }
 
     pub fn into_result(self) -> Result<(u64, Option<AuditEntry>)> {
         match self {
             Self::Placement {
+                revision, audit, ..
+            }
+            | Self::HookUpserted {
                 revision, audit, ..
             } => Ok((revision, Some(*audit))),
             Self::Ok { revision, audit } => Ok((revision, audit.map(|b| *b))),

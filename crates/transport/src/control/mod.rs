@@ -10,8 +10,9 @@ mod types;
 
 pub use client::{ConsensusPeerClient, ControllerClient};
 pub use ops::{
-    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, RebalanceThrottleRecord,
-    RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest, UpgradeTargetRequest,
+    HookDlqReplayRequest, HookIdRequest, HookTestRequest, OutboxListRequest,
+    RebalanceThrottleRecord, RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest,
+    UpgradeTargetRequest,
 };
 pub use platform_tables::{
     ADOPT_PLATFORM_TABLES_PATH, AdoptPlatformTablesReply, AdoptPlatformTablesRequest,

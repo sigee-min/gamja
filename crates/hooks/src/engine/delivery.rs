@@ -71,7 +71,12 @@ impl HookEngine {
                 return Ok(HookDispatchReport::suppressed_dedup(hook_id));
             }
             HookGateOutcome::SkippedCircuitOpen => {
-                return Ok(HookDispatchReport::skipped_circuit_open(hook_id));
+                return Ok(HookDispatchReport::deferred_circuit_open(
+                    hook_id,
+                    event,
+                    now_ms,
+                    self.next_id_suffix(),
+                ));
             }
         };
 
@@ -96,11 +101,15 @@ impl HookEngine {
             })
             .await;
 
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let id_suffix = format!("{:x}-{seq}", self.instance_tag);
+        let id_suffix = self.next_id_suffix();
         let mut state = self.lock_state();
         probe_guard.armed = false;
         Ok(state.record_delivery_outcome(incarnation, hook_id, event, &id_suffix, now_ms, outcome))
+    }
+
+    fn next_id_suffix(&self) -> String {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("{:x}-{seq}", self.instance_tag)
     }
 
     fn gate_hook_delivery(

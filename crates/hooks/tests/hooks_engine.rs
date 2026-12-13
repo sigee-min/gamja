@@ -399,6 +399,15 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
         .await
         .unwrap();
     assert!(r3[0].skipped_circuit_open && hits.load(Ordering::SeqCst) == 6);
+    let deferred = r3[0].dlq_entry.as_ref().unwrap();
+    assert_eq!(deferred.attempts, 0);
+    assert!(deferred.last_http_status.is_none());
+    assert!(deferred.last_error.contains("circuit open"));
+    assert!(matches!(
+        eng.replay_dlq_entry_at(deferred, 4_001).await,
+        Err(hooks::HookError::CircuitOpen(_))
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 6);
     let dlq0 = r1[0].dlq_entry.as_ref().unwrap().clone();
     let dlq1 = r2[0].dlq_entry.as_ref().unwrap().clone();
     let rep0 = eng.replay_dlq_entry_at(&dlq0, 7_500).await.unwrap();
@@ -586,7 +595,7 @@ async fn hook_engine_blocks_ssrf_urls_and_dns_rebinding_by_default() {
 }
 
 #[tokio::test]
-async fn a30_a32_a33_a34_dlq_ids_half_open_secret_preserve_and_pagerduty_opsgenie_headers() {
+async fn a30_a32_a34_dlq_ids_half_open_and_pagerduty_opsgenie_headers() {
     // A34: Opsgenie `Authorization: GenieKey ...` and PagerDuty `X-Routing-Key` + payload `routing_key`.
     let (url, cap, _hits, srv) = mock_http(vec![200], Duration::ZERO).await;
     let eng = mk_engine(0, CircuitBreakerConfig::default(), 10_000);
@@ -643,42 +652,6 @@ async fn a30_a32_a33_a34_dlq_ids_half_open_secret_preserve_and_pagerduty_opsgeni
         assert_eq!(pd_body["routing_key"], json!("pd-routing-secret-5678"));
     }
 
-    // A33: Preserving HMAC secret on upsert when omitted, empty, `[REDACTED]`, or masked.
-    for replacement in [None, Some(""), Some(contracts::REDACTED), Some("****5678")] {
-        let cfg = eng
-            .upsert_hook(&HookUpsertRequest {
-                id: "pd-hook".into(),
-                name: "pd-updated".into(),
-                preset: HookTargetPreset::PagerDuty,
-                url: format!("{url}/pd"),
-                secret: replacement.map(contracts::SecretString::from),
-                enabled: true,
-                dedup_window_secs: 0,
-                filter: HookEventFilter::default(),
-            })
-            .unwrap();
-        assert_eq!(cfg.secret_masked.as_deref(), Some("****5678"));
-    }
-    let rep_after = eng.send_test_event("pd-hook", &e).await.unwrap();
-    assert_eq!(
-        rep_after.record.unwrap().status,
-        HookDeliveryStatus::Delivered
-    );
-    {
-        let reqs = cap.lock().unwrap();
-        let last = reqs.last().unwrap();
-        assert_eq!(
-            last.headers.get("x-routing-key").map(String::as_str),
-            Some("pd-routing-secret-5678")
-        );
-        assert!(verify_hmac_sha256(
-            b"pd-routing-secret-5678",
-            &last.body,
-            last.headers
-                .get(&GAMJA_SIGNATURE_HEADER.to_ascii_lowercase())
-                .unwrap()
-        ));
-    }
     srv.abort();
 
     // A32: Cancelled HalfOpen probe releases lease so circuit recovers to Closed on next success.
@@ -908,4 +881,57 @@ async fn tenant_scoped_hooks_isolate_cross_tenant_object_events_and_preserve_adm
         );
     }
     srv.abort();
+}
+
+#[tokio::test]
+async fn snapshot_is_literal_atomic_and_fences_replaced_registrations() {
+    let (url, captured, _, server) = mock_http(vec![200], Duration::ZERO).await;
+    let warm = mk_engine(0, CircuitBreakerConfig::default(), 16);
+    let cold = mk_engine(0, CircuitBreakerConfig::default(), 16);
+    let mut hook = HookUpsertRequest {
+        id: "reused".into(),
+        name: "sample".into(),
+        url,
+        preset: HookTargetPreset::Webhook,
+        secret: Some(contracts::SecretString::new("synthetic-signing-key")),
+        enabled: true,
+        dedup_window_secs: 60,
+        filter: Default::default(),
+    };
+    let event = evt("io.gamja.node.degraded", "node-1", EventSeverity::Critical);
+    warm.install_snapshot([(&hook, 1)]).unwrap();
+    warm.dispatch_event_at(&event, 1).await.unwrap();
+    assert_eq!(warm.dedup_cache_len(), 1);
+    let before = warm.list_hooks();
+    hook.secret = None;
+    let mut invalid = hook.clone();
+    invalid.id = "other".into();
+    invalid.url.clear();
+    assert!(warm.install_snapshot([(&hook, 3), (&invalid, 4)]).is_err());
+    assert_eq!(warm.list_hooks(), before);
+    assert_eq!(warm.dedup_cache_len(), 1);
+    // Even a same-incarnation complete image is never an omitted-secret patch.
+    warm.install_snapshot([(&hook, 1)]).unwrap();
+    assert!(warm.get_hook("reused").unwrap().secret_masked.is_none());
+    assert_eq!(warm.dedup_cache_len(), 1);
+    // Restore the signed image and skip the intervening deletion entirely.
+    hook.secret = Some(contracts::SecretString::new("synthetic-signing-key"));
+    warm.install_snapshot([(&hook, 1)]).unwrap();
+    hook.secret = None;
+    for engine in [&warm, &cold] {
+        engine.install_snapshot([(&hook, 3)]).unwrap();
+        assert_eq!(engine.dedup_cache_len(), 0);
+        engine.dispatch_event_at(&event, 2).await.unwrap();
+    }
+    assert_eq!(warm.list_hooks(), cold.list_hooks());
+    let requests = captured.lock().unwrap();
+    let header = GAMJA_SIGNATURE_HEADER.to_ascii_lowercase();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].headers.contains_key(&header));
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| !r.headers.contains_key(&header))
+    );
+    server.abort();
 }

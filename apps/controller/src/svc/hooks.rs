@@ -22,7 +22,6 @@ use model::{Error, Result};
 use parking_lot::Mutex;
 use pki::now_ms;
 use std::{
-    collections::BTreeSet,
     future::Future,
     sync::{
         Arc,
@@ -72,27 +71,32 @@ impl ControllerHooks {
         {
             return Ok(());
         }
+        self.refresh(store, || store.hook_registrations())
+    }
+
+    fn refresh(
+        &self,
+        store: &ControllerStore,
+        mut read: impl FnMut() -> (u64, Vec<Arc<crate::store::HookRegistration>>),
+    ) -> Result<()> {
         let _guard = self.sync_lock.lock();
-        let (locked_rev, stored) = store.hook_registrations();
-        if locked_rev != HOOKS_UNSYNCED_SENTINEL
-            && self.last_synced_hooks_rev.load(Ordering::Acquire) == locked_rev
-        {
-            return Ok(());
-        }
-        let mut desired_ids = BTreeSet::new();
-        for rec in &stored {
-            desired_ids.insert(rec.hook.id.clone());
+        loop {
+            let (revision, stored) = read();
+            if revision != HOOKS_UNSYNCED_SENTINEL
+                && self.last_synced_hooks_rev.load(Ordering::Acquire) == revision
+            {
+                return Ok(());
+            }
             self.engine
-                .upsert_registration(&rec.hook, rec.incarnation)?;
-        }
-        for existing in self.engine.list_hooks() {
-            if !desired_ids.contains(&existing.id) {
-                let _ = self.engine.remove_hook(&existing.id);
+                .install_snapshot(stored.iter().map(|r| (&r.hook, r.incarnation)))?;
+            // A delete may have committed while this snapshot was being built.
+            // Never mark that image current or let a waiting refresh regress it.
+            if store.raft_meta().domain_revisions.hooks == revision {
+                self.last_synced_hooks_rev
+                    .store(revision, Ordering::Release);
+                return Ok(());
             }
         }
-        self.last_synced_hooks_rev
-            .store(locked_rev, Ordering::Release);
-        Ok(())
     }
 
     pub async fn test_hook(
@@ -102,7 +106,7 @@ impl ControllerHooks {
         custom_event: Option<CloudEvent>,
     ) -> Result<HookDeliveryRecord> {
         self.sync_from_store(consensus.store())?;
-        if consensus.store().get_hook_internal(hook_id)?.is_none() {
+        if self.engine.get_hook(hook_id).is_none() {
             return Err(Error::NotFound);
         }
         let now_ms = now_ms();
@@ -187,7 +191,7 @@ impl ControllerHooks {
         }
         self.sync_from_store(consensus.store())?;
         if let Some(hook_id) = target_hook_id
-            && consensus.store().get_hook_internal(hook_id)?.is_none()
+            && self.engine.get_hook(hook_id).is_none()
         {
             return Err(Error::NotFound);
         }
@@ -671,7 +675,7 @@ mod tests {
         let outcomes = store.apply_committed_up_to(batch.last_order()).unwrap();
         assert!(matches!(
             outcomes[0].1,
-            crate::store::ApplyOutcome::Ok { .. }
+            crate::store::ApplyOutcome::Ok { .. } | crate::store::ApplyOutcome::HookUpserted { .. }
         ));
     }
 

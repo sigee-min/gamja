@@ -1,7 +1,7 @@
 use super::ControllerStore;
 use super::snapshot::PersistentMap;
 use contracts::{
-    events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
+    events::{HookConfig, HookDlqEntry, OutboxEventRecord},
     ops::{
         ClusterFeatureGate, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy,
         SnapshotSchedule, TenantQuota,
@@ -97,16 +97,6 @@ impl ControllerStore {
             .values()
             .map(|h| h.hook.to_masked_config())
             .collect())
-    }
-
-    pub fn get_hook_internal(&self, hook_id: &str) -> Result<Option<Arc<HookUpsertRequest>>> {
-        Ok(self
-            .snapshot
-            .load()
-            .ops
-            .hooks
-            .get(hook_id)
-            .map(|r| Arc::new(r.hook.clone())))
     }
 
     pub fn list_hook_dlq(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
