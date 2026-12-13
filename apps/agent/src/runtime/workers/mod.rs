@@ -39,24 +39,25 @@ use transport::{
 /// re-checking shutdown and retrying any still-unhandled epoch from local state.
 const EPOCH_CHANGE_WAIT: Duration = Duration::from_secs(1);
 
-pub(super) fn epoch_watch_loop(
+fn epoch_watch_loop(
     controller: ControllerClient,
-    cluster_map: SharedClusterMap,
+    watch: control_sync::FeatureWatch,
     admin: Arc<AgentAdminService>,
     tree_state: Arc<TreeSyncState>,
     slab_plane: Arc<SlabPlane>,
     replication: Option<Arc<ReplicationCluster>>,
     signal: ShutdownSignal,
 ) {
+    let cluster_map = &watch.map;
     let mut seen_revision = 0u64;
     let mut last_handled_epoch = 0u64;
     while !signal.is_stopped() {
         cluster_map.wait_for_change(seen_revision, EPOCH_CHANGE_WAIT);
+        watch.apply();
         if signal.is_stopped() {
             break;
         }
-        let Some(epoch_map) =
-            local_epoch_view(&cluster_map, &mut seen_revision, last_handled_epoch)
+        let Some(epoch_map) = local_epoch_view(cluster_map, &mut seen_revision, last_handled_epoch)
         else {
             continue;
         };
@@ -274,6 +275,7 @@ pub(super) fn maintenance_loop(
 pub(super) struct ControllerLoopContext<'a> {
     pub(super) controller: ControllerClient,
     pub(super) cluster_map: &'a SharedClusterMap,
+    pub(super) branch_format: &'a contracts::BranchFrameFormatSource,
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
     pub(super) slab_plane: &'a Arc<SlabPlane>,
@@ -329,6 +331,7 @@ mod tests {
             leader_addr: "https://127.0.0.1:7443".into(),
             delta: None,
             full_snapshot: None,
+            active_features: None,
             next_snapshot_cursor: None,
         }
     }
@@ -344,6 +347,39 @@ mod tests {
                 unavailable_replicas: Vec::new(),
             }),
             ..reply(revision, epoch)
+        }
+    }
+
+    #[test]
+    fn feature_watch_keeps_latch_across_missing_and_empty_snapshots() {
+        let watch = super::control_sync::FeatureWatch {
+            map: Default::default(),
+            format: contracts::BranchFrameFormatSource::new_gjbr01(),
+        };
+        for (revision, features) in [
+            (1, None),
+            (
+                2,
+                Some(vec![contracts::controller::BRANCH_FRAME_V2.to_owned()]),
+            ),
+            (3, None),
+            (4, Some(Vec::new())),
+        ] {
+            let mut reply = snapshot(revision, 1);
+            reply.active_features = features;
+            let wire =
+                contracts::controller::binary_codec::encode_watch_topology_delta_reply(&reply)
+                    .unwrap();
+            let decoded =
+                contracts::controller::binary_codec::decode_watch_topology_delta_reply(&wire)
+                    .unwrap();
+            assert!(watch.map.apply_if_current(revision - 1, decoded).unwrap());
+            watch.apply();
+            assert_eq!(watch.format.is_gjbr02(), revision >= 2);
+            assert_eq!(
+                watch.map.active_features().is_empty(),
+                revision == 1 || revision == 4
+            );
         }
     }
 
@@ -386,6 +422,7 @@ mod tests {
         map.apply_if_current(0, snapshot(3, 1)).unwrap();
         local_epoch_view(&map, &mut seen, 0).expect("initial snapshot");
         let partial = WatchTopologyDeltaReply {
+            active_features: None,
             next_snapshot_cursor: Some(SnapshotResyncCursor {
                 snapshot_revision: 12,
                 agent_offset: 1,

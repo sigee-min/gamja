@@ -209,6 +209,7 @@ impl ControllerClient {
         let mut assembler = binary_codec::FullResyncAssembler::new();
         let mut active_revision = first_page.revision;
         let mut first_delta = first_page.delta.clone();
+        let mut active_features = first_page.active_features.clone();
         let mut next_cursor = first_page.next_snapshot_cursor;
         let mut last_meta = (
             first_page.revision,
@@ -223,6 +224,7 @@ impl ControllerClient {
                 leader_id: last_meta.2,
                 leader_addr: last_meta.3,
                 delta: first_delta,
+                active_features,
                 full_snapshot: Some(full),
                 next_snapshot_cursor: None,
             });
@@ -252,6 +254,11 @@ impl ControllerClient {
                 assembler = binary_codec::FullResyncAssembler::new();
                 active_revision = page.revision;
                 first_delta = page.delta.clone();
+                active_features = page.active_features.clone();
+            } else if page.active_features != active_features {
+                return Err(model::Error::Corruption(
+                    "inconsistent feature snapshots across resync pages".into(),
+                ));
             }
             next_cursor = page.next_snapshot_cursor;
             last_meta = (
@@ -267,6 +274,7 @@ impl ControllerClient {
                     leader_id: last_meta.2,
                     leader_addr: last_meta.3,
                     delta: first_delta,
+                    active_features,
                     full_snapshot: Some(full),
                     next_snapshot_cursor: None,
                 });

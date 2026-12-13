@@ -10,6 +10,7 @@ mod integration {
     mod common;
     mod failover;
     mod fault_skew;
+    mod feature_gate;
     mod ops_audit;
     mod pki_quorum;
     mod platform_id_authority;

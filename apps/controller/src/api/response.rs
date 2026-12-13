@@ -34,6 +34,10 @@ pub(crate) fn require_binary_content_type(
 ) -> std::result::Result<(), ControllerHttpResponse> {
     if !req
         .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
         .eq_ignore_ascii_case(contracts::controller::CTRL_BINARY_CONTENT_TYPE)
     {
         return Err(error_json(

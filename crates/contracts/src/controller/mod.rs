@@ -25,6 +25,10 @@ pub use consensus::{
     ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, ReadIndexReply, ReadIndexRequest,
     VoteReply, VoteRequest,
 };
+/// Watch clients advertise reply codec revision 2 without changing the sealed request.
+pub const WATCH_BINARY_CONTENT_TYPE: &str = "application/vnd.gamja.ctrl+bin; watch-revision=2";
+pub const BRANCH_FRAME_V2: &str = "BranchFrameV2";
+
 pub use delta_wire::{
     CTRL_BINARY_CONTENT_TYPE, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
     HeartbeatItem, LivenessDeltaReply, MAINTENANCE_MASK_VALID, MAX_CTRL_AGENTS_PER_FRAME,

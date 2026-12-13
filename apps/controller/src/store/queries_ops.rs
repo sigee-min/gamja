@@ -143,6 +143,14 @@ impl ControllerStore {
             .collect())
     }
 
+    pub(crate) fn upgrade_snapshot(&self) -> (super::AgentsSnapshot, Arc<ClusterFeatureGate>) {
+        let snap = self.snapshot.load();
+        (
+            super::AgentsSnapshot::new(snap.topology.agents_sorted.clone()),
+            snap.topology.effective_gate(),
+        )
+    }
+
     pub fn feature_gate(&self) -> Arc<ClusterFeatureGate> {
         Arc::clone(&self.snapshot.load().topology.feature_gate)
     }

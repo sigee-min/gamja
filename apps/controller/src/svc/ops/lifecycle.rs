@@ -3,7 +3,10 @@
 use crate::{
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
-    store::ControllerCommand,
+    store::{
+        ControllerCommand,
+        feature_gate::{self, MIN_BRANCH_READER},
+    },
 };
 use contracts::{
     agent::NodeState,
@@ -20,11 +23,11 @@ pub(crate) fn build_upgrade_plan(
     target_version: &str,
 ) -> Result<UpgradePlanReport> {
     let store = consensus.store();
-    let gate = store.feature_gate();
-    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
+    let (durable, gate) = store.upgrade_snapshot();
+    let agents = consensus.ephemeral().merge_agents(&durable);
     let groups = store.list_replica_groups_arc()?;
 
-    let mut versions: Vec<&str> = agents
+    let mut versions: Vec<&str> = durable
         .iter()
         .filter_map(|a| a.last_status.as_ref().map(|s| s.version.as_str()))
         .filter(|v| !v.is_empty())
@@ -105,11 +108,15 @@ pub(crate) fn verify_and_activate_upgrade(
 ) -> std::result::Result<UpgradeVerifyReport, ProposeError> {
     let _ = consensus.require_leader()?;
     let store = consensus.store();
-    let mut gate = (*store.feature_gate()).clone();
-    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
+    let (durable, gate) = store.upgrade_snapshot();
+    let agents = consensus.ephemeral().merge_agents(&durable);
     let groups = store.list_replica_groups_arc()?;
 
+    let mut gate = (*gate).clone();
     let mut issues = Vec::new();
+    if let Some(issue) = feature_gate::branch_frame_blocker(&durable) {
+        issues.push(issue);
+    }
     if !consensus.has_active_quorum() {
         issues.push("controller quorum is not healthy".into());
     }
@@ -124,6 +131,9 @@ pub(crate) fn verify_and_activate_upgrade(
                 agent.node_state.as_str()
             ));
         }
+    }
+    // A lease can still report the previous version after the durable heartbeat commits.
+    for agent in durable.iter() {
         let ver = agent
             .last_status
             .as_ref()
@@ -162,8 +172,21 @@ pub(crate) fn verify_and_activate_upgrade(
 
     let verified = issues.is_empty();
     if verified {
+        let reader_floor = MIN_BRANCH_READER.to_string();
+        if compare_semver(&gate.min_node_version, &reader_floor).is_lt() {
+            gate.min_node_version = reader_floor;
+        }
         if compare_semver(&gate.min_node_version, target_version).is_lt() {
             gate.min_node_version = target_version.to_owned();
+        }
+        // Persisted gates can predate controller support for new formats.
+        let branch_frame = contracts::controller::BRANCH_FRAME_V2;
+        if !gate
+            .supported_features
+            .iter()
+            .any(|name| name == branch_frame)
+        {
+            gate.supported_features.push(branch_frame.into());
         }
         gate.active_features = gate.supported_features.clone();
         let now_ms = now_ms();

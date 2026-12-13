@@ -20,6 +20,15 @@ pub(super) struct InitialControllerSync {
     applied: ControlDomainRevisions,
 }
 
+impl ControllerLoopContext<'_> {
+    fn feature_watch(&self) -> super::control_sync::FeatureWatch {
+        super::control_sync::FeatureWatch {
+            map: self.cluster_map.clone(),
+            format: self.branch_format.clone(),
+        }
+    }
+}
+
 pub(super) fn perform_initial_controller_sync(
     ctx: &ControllerLoopContext<'_>,
 ) -> InitialControllerSync {
@@ -30,6 +39,7 @@ pub(super) fn perform_initial_controller_sync(
         ctx.slab_plane,
         ctx.table_router,
     );
+    ctx.feature_watch().apply();
     let revs = if let Ok(status) = ctx.admin.status() {
         let req = ctx.admin.build_heartbeat_request(status);
         match ctx.controller.heartbeat(&req) {
@@ -87,7 +97,7 @@ pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>)
         Ok(())
     })?;
     let epoch_ctrl = ctx.controller.clone();
-    let epoch_map = ctx.cluster_map.clone();
+    let epoch_map = ctx.feature_watch();
     let epoch_admin = ctx.admin.clone();
     let epoch_tree = ctx.tree_state.clone();
     let epoch_slab = ctx.slab_plane.clone();

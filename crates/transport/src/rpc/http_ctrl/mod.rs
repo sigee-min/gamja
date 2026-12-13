@@ -82,7 +82,11 @@ impl HttpCtrlClient {
             method: Method::POST,
             origin,
             path,
-            content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE,
+            content_type: if path == "/v1/ctrl/watch-delta" {
+                contracts::controller::WATCH_BINARY_CONTENT_TYPE
+            } else {
+                contracts::controller::CTRL_BINARY_CONTENT_TYPE
+            },
             body,
             max_reply_bytes,
             timeout,

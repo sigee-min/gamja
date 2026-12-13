@@ -427,7 +427,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
         );
     }
     let rev = store.raft_meta().revision;
-    let ((_, _, inc, fi), (_, _, ov, fo)) = (
+    let ((_, _, inc, fi, _), (_, _, ov, fo, _)) = (
         store.watch_topology_delta(rev - 2, Some(100), |a| a.to_vec()),
         store.watch_topology_delta(1, Some(100), |a| a.to_vec()),
     );
@@ -440,7 +440,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
 
     // Verify watch_topology_delta captures metadata, agents, and groups from one immutable
     // snapshot even if a topology commit races during liveness overlay.
-    let (snap_rev, _, _, snap_full) = store.watch_topology_delta(0, Some(100), |durable| {
+    let (snap_rev, _, _, snap_full, _) = store.watch_topology_delta(0, Some(100), |durable| {
         apply_j(
             &store,
             &format!(
@@ -583,12 +583,15 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     );
     wr.topology.delta_ring.entries.insert(
         1,
-        Arc::new(TopologyDelta {
-            from_revision: 0,
-            to_revision: 1,
-            epoch: 1,
-            ..Default::default()
-        }),
+        (
+            Arc::new(TopologyDelta {
+                from_revision: 0,
+                to_revision: 1,
+                epoch: 1,
+                ..Default::default()
+            }),
+            None,
+        ),
     );
     dt.topology.issued_certs_count = 42;
     Arc::make_mut(&mut dc.catalog.table_catalog)

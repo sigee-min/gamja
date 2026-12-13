@@ -421,6 +421,9 @@ pub struct WatchTopologyDeltaReply {
     pub delta: Option<TopologyDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_snapshot: Option<ClusterMapEpoch>,
+    /// Complete negotiated gate set. Absence conveys no information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_features: Option<Vec<String>>,
     /// Continuation cursor when `full_snapshot` is a bounded binary page of a larger cluster snapshot.
     #[serde(default, skip_serializing)]
     pub next_snapshot_cursor: Option<super::SnapshotResyncCursor>,

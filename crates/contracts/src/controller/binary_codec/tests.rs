@@ -418,6 +418,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
         leader_addr: String::new(),
         delta: None,
         full_snapshot: None,
+        active_features: None,
         next_snapshot_cursor: None,
     };
     let unchanged_bytes = encode_watch_topology_delta_reply(&unchanged_reply).unwrap();
@@ -446,6 +447,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
             leader_addr: addr.into(),
             delta: None,
             full_snapshot: None,
+            active_features: None,
             next_snapshot_cursor: None,
         };
         let bytes = encode_watch_topology_delta_reply(&ctrl_unchanged).unwrap();
@@ -474,6 +476,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
                 ..TopologyDelta::default()
             }),
             full_snapshot: None,
+            active_features: None,
             next_snapshot_cursor: None,
         };
         let noop_bytes = encode_watch_topology_delta_reply(&ctrl_noop_delta).unwrap();
@@ -509,6 +512,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
         leader_addr: "https://ctrl-1:7443".into(),
         delta: Some(delta),
         full_snapshot: None,
+        active_features: Some(vec![crate::controller::BRANCH_FRAME_V2.into()]),
         next_snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
@@ -542,6 +546,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
             replica_groups: vec![sample_group_record(1, None)],
             unavailable_replicas: vec![replica_id(5)],
         }),
+        active_features: Some(vec![crate::controller::BRANCH_FRAME_V2.into()]),
         next_snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
@@ -612,6 +617,7 @@ fn topology_delta_hash_determinism_and_tamper_rejection() {
         leader_addr: String::new(),
         delta: Some(tampered),
         full_snapshot: None,
+        active_features: None,
         next_snapshot_cursor: None,
     };
     assert!(matches!(
@@ -635,6 +641,7 @@ fn topology_delta_hash_determinism_and_tamper_rejection() {
         leader_addr: "https://127.0.0.1:7443".into(),
         delta: Some(unhashed.clone()),
         full_snapshot: None,
+        active_features: None,
         next_snapshot_cursor: None,
     };
     let encoded = encode_watch_topology_delta_reply(&reply_with_default_hash).unwrap();
@@ -847,6 +854,7 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
             replica_groups,
             unavailable_replicas,
         }),
+        active_features: Some(vec![crate::controller::BRANCH_FRAME_V2.into()]),
         next_snapshot_cursor: None,
     };
 
@@ -863,6 +871,7 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
         page_count += 1;
         let decoded = decode_watch_topology_delta_reply(&frame).unwrap();
         assert_eq!(decoded.next_snapshot_cursor, next_cursor);
+        assert_eq!(decoded.active_features, full_reply.active_features);
         if let Some(done) = assembler.push_reply(decoded).unwrap() {
             assert!(next_cursor.is_none());
             break done;
@@ -941,6 +950,7 @@ fn full_resync_assembler_leaves_state_unchanged_on_rejected_continuation() {
                 replica_groups,
                 unavailable_replicas,
             }),
+            active_features: None,
             next_snapshot_cursor,
         }
     };

@@ -263,11 +263,11 @@ pub(super) async fn dispatch_controller_json(
     } = request;
 
     let binary_route = is_controller_binary_path(&path);
-    let media = headers
+    let raw_content_type = headers
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.split(';').next().unwrap_or("").trim())
         .unwrap_or("");
+    let media = raw_content_type.split(';').next().unwrap_or("").trim();
     if binary_route {
         if !media.eq_ignore_ascii_case(contracts::controller::CTRL_BINARY_CONTENT_TYPE) {
             return reject_pre_body(
@@ -286,7 +286,12 @@ pub(super) async fn dispatch_controller_json(
         )
         .await;
     }
-    let content_type = media.to_owned();
+    let content_type = if path == "/v1/ctrl/watch-delta" {
+        raw_content_type
+    } else {
+        media
+    }
+    .to_owned();
 
     let (peer, fingerprint) = extract_peer_identity(peer);
     if state.config.enforces_role_rbac()

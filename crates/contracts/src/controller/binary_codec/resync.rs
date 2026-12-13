@@ -5,7 +5,7 @@
 //! and reassembles them fail-closed on the receiver.
 
 use super::{
-    delta::{encode_watch_topology_delta_reply, write_topology_delta},
+    delta::{encode_watch_topology_delta_reply, write_features, write_topology_delta},
     topology_records::{write_agent_record, write_replica_group_record},
 };
 use crate::controller::{
@@ -84,16 +84,16 @@ pub fn encode_full_resync_page(
     } else {
         None
     };
-    let delta_wire_len = if let Some(delta) = &page_delta {
-        let mut w = BinaryWriter::with_capacity(128);
+    let mut w = BinaryWriter::with_capacity(128);
+    if let Some(features) = &reply.active_features {
+        write_features(&mut w, features)?;
+    }
+    if let Some(delta) = &page_delta {
         write_topology_delta(&mut w, delta)?;
-        w.len()
-    } else {
-        0
-    };
+    }
     let base_bytes = FULL_RESYNC_PAGE_FIXED_OVERHEAD
         .saturating_add(reply.leader_addr.len())
-        .saturating_add(delta_wire_len);
+        .saturating_add(w.len());
     if base_bytes > MAX_CTRL_FRAME_BYTES {
         return Err(Error::InvalidArgument(
             "full-resync page header and delta exceed MAX_CTRL_FRAME_BYTES".into(),
@@ -190,6 +190,7 @@ pub fn encode_full_resync_page(
             replica_groups: page_groups,
             unavailable_replicas: page_unavail,
         }),
+        active_features: reply.active_features.clone(),
         next_snapshot_cursor: next_cursor,
     };
     let frame = encode_watch_topology_delta_reply(&page_reply)?;

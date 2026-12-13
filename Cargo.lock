@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "gamja-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -2055,6 +2055,7 @@ dependencies = [
  "pki",
  "placement",
  "replication",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -2406,6 +2407,7 @@ version = "0.1.0"
 dependencies = [
  "auth",
  "base64 0.22.1",
+ "branch",
  "bytes",
  "contracts",
  "gamja-agent",

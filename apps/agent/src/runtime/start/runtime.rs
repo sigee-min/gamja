@@ -313,6 +313,7 @@ pub(super) fn spawn_background_workers(
         spawn_controller_loops(ControllerLoopContext {
             controller: ctrl,
             cluster_map: &cluster_map,
+            branch_format: storage.microstore_router.branch_frame_format(),
             admin: &repl_shield.admin,
             tree_state: &storage.tree_state,
             slab_plane: &storage.slab_plane,

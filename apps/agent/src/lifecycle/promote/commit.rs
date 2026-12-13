@@ -7,8 +7,8 @@ use crate::{
     lifecycle::cluster::{PeerEndpoint, ReplicationCluster},
 };
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
-use model::Result;
-use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
+use model::{Error, Result};
+use replication::{ElectionOutcome, QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -65,13 +65,26 @@ impl ReplicationCluster {
         let mut coords = BTreeMap::new();
         coords.insert(0, primary_coord);
         let qpeers = quorum_peers(quorum_endpoints);
+        // Shard 0 already selected the group leader. Peers must still vote on every
+        // secondary lane, but a different leader cannot be installed for that lane.
+        let other_candidates = qpeers.iter().map(|peer| peer.replica).collect();
         for lane in self.engines.lanes.iter().skip(1) {
             for peer in quorum_endpoints {
                 let _ = lane.applier.catch_up_from(peer.client.as_ref());
             }
-            let result = lane.applier.promote_to_term(term, 0).and_then(|_| {
-                lane.applier
-                    .assume_leadership(self.quorum_config_for(lane.group_id, term), qpeers.clone())
+            // Fencing shard 0 can advance every lane on the former primary. Catch-up
+            // then observes this term without a vote. Obtain a quorum before claiming it.
+            let result = replication::run_election(
+                &lane.applier,
+                self.quorum_config_for(lane.group_id, term),
+                qpeers.clone(),
+                &other_candidates,
+            )
+            .and_then(|outcome| match outcome {
+                ElectionOutcome::Leader { coordinator, .. } => Ok(coordinator),
+                ElectionOutcome::Follower { .. } => Err(Error::Conflict(
+                    "secondary shard elected a different group leader".into(),
+                )),
             });
             match result {
                 Ok(coord) => {

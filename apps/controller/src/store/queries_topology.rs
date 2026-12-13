@@ -9,6 +9,14 @@ use std::{
     sync::Arc,
 };
 
+pub type TopologyWatch = (
+    u64,
+    u64,
+    Option<TopologyDelta>,
+    Option<ClusterMapEpoch>,
+    Option<Arc<contracts::ops::ClusterFeatureGate>>,
+);
+
 impl ControllerStore {
     /// Wait-free incremental `TopologyDelta` lookup (or `requires_full_resync` + `ClusterMapEpoch`
     /// fallback when `since_revision == 0` or `since_revision` fell out of the bounded ring).
@@ -17,13 +25,13 @@ impl ControllerStore {
         since_revision: u64,
         max_delta_entries: Option<usize>,
         merge_agents: impl FnOnce(&AgentsSnapshot) -> Vec<Arc<AgentRecord>>,
-    ) -> (u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>) {
+    ) -> TopologyWatch {
         let snap = self.snapshot.load();
         let current_rev = snap.topology.meta.revision;
         let epoch = snap.topology.meta.cluster_epoch.max(1);
 
         if since_revision >= current_rev {
-            return (current_rev, epoch, None, None);
+            return (current_rev, epoch, None, None, None);
         }
 
         let durable_agents = AgentsSnapshot::new(snap.topology.agents_sorted.clone());
@@ -34,7 +42,7 @@ impl ControllerStore {
             .delta_ring
             .entries
             .first_key_value()
-            .map(|(_, d)| d.from_revision);
+            .map(|(_, (d, _))| d.from_revision);
         let ring_covers = since_revision > 0 && oldest_from.is_some_and(|f| since_revision >= f);
 
         if ring_covers {
@@ -54,7 +62,8 @@ impl ControllerStore {
                 .map(|a| (a.replica_id, a.as_ref()))
                 .collect();
 
-            for (_, d) in snap
+            let mut gate = None;
+            for (_, (d, update)) in snap
                 .topology
                 .delta_ring
                 .entries
@@ -87,6 +96,9 @@ impl ControllerStore {
                         exceeded_single_entry = true;
                     }
                     break;
+                }
+                if update.is_some() {
+                    gate = update.clone();
                 }
                 taken += 1;
                 to_revision = d.to_revision;
@@ -144,7 +156,13 @@ impl ControllerStore {
                 if let Ok(hash) = delta.compute_delta_hash() {
                     delta.delta_hash = hash;
                 }
-                return (to_revision, last_epoch, Some(delta), None);
+                return (
+                    to_revision,
+                    last_epoch,
+                    Some(delta),
+                    None,
+                    gate.map(|g| snap.topology.filter_gate(g)),
+                );
             }
         }
 
@@ -177,6 +195,12 @@ impl ControllerStore {
         if let Ok(hash) = overflow_delta.compute_delta_hash() {
             overflow_delta.delta_hash = hash;
         }
-        (current_rev, epoch, Some(overflow_delta), Some(full))
+        (
+            current_rev,
+            epoch,
+            Some(overflow_delta),
+            Some(full),
+            Some(snap.topology.effective_gate()),
+        )
     }
 }

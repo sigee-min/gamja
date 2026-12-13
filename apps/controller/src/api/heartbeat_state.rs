@@ -65,14 +65,6 @@ pub(super) fn build_agent_status(
         item.activity_journal_waiters as usize,
     );
 
-    let version = if !descriptor.version.is_empty() {
-        descriptor.version.clone()
-    } else {
-        existing_status
-            .map(|s| s.version.clone())
-            .unwrap_or_default()
-    };
-
     AgentStatus {
         replica_id: item.replica_id,
         pool_id: descriptor.pool_id.clone(),
@@ -87,7 +79,7 @@ pub(super) fn build_agent_status(
         applied_order: item.durable_order,
         generation: existing_status.map_or(0, |s| s.generation),
         uptime_secs: existing_status.map_or(0, |s| s.uptime_secs),
-        version,
+        version: descriptor.version.clone(),
         disk,
         memory,
         replication,
@@ -178,13 +170,12 @@ pub(super) fn agent_durable_fields_changed(
             || ex.tier_role != descriptor.tier_role
             || ex.labels != descriptor.labels
             || ex.primary_affinity != descriptor.primary_affinity
-            || (!descriptor.version.is_empty()
-                && ex
-                    .last_status
-                    .as_ref()
-                    .map(|s| s.version.as_str())
-                    .unwrap_or("")
-                    != descriptor.version)
+            || ex
+                .last_status
+                .as_ref()
+                .map(|s| s.version.as_str())
+                .unwrap_or("")
+                != descriptor.version
     })
 }
 

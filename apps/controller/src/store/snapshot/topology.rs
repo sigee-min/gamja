@@ -9,7 +9,11 @@ use super::{
 };
 use crate::{
     ca::{CaRootRecord, JoinTokenRecord},
-    store::{MAX_DELTA_RING, commands::RaftMeta},
+    store::{
+        MAX_DELTA_RING,
+        commands::RaftMeta,
+        feature_gate::{self, supports_branch_frame},
+    },
 };
 use contracts::{
     controller::{
@@ -26,7 +30,8 @@ use std::{collections::BTreeMap, sync::Arc};
 /// to KV storage and therefore starts empty when rebuilding a snapshot from disk.
 #[derive(Clone, Debug, Eq)]
 pub(in crate::store) struct EphemeralDeltaRing {
-    pub(in crate::store) entries: PersistentMap<u64, Arc<TopologyDelta>>,
+    pub(in crate::store) entries:
+        PersistentMap<u64, (Arc<TopologyDelta>, Option<Arc<ClusterFeatureGate>>)>,
     pub(in crate::store) max_entries: usize,
 }
 
@@ -57,6 +62,8 @@ pub(in crate::store) struct TopologySnapshot {
         PersistentMap<(u64, [u8; 16]), Arc<JoinTokenSummary>>,
     pub(in crate::store) agents_by_replica: PersistentMap<ReplicaId, Arc<AgentRecord>>,
     pub(in crate::store) agents_by_node: PersistentMap<Arc<str>, ReplicaId>,
+    // Derived alongside the agent indexes, so gate transitions need no fleet scan.
+    pub(super) incompatible_readers: usize,
     pub(in crate::store) agents_sorted: SortedAgentsMap,
     pub(in crate::store) replica_groups: PersistentMap<ReplicaGroupId, Arc<ReplicaGroupRecord>>,
     pub(in crate::store) placement_policies: PersistentMap<Arc<str>, Arc<PlacementPolicyRecord>>,
@@ -76,6 +83,7 @@ impl Default for TopologySnapshot {
             join_token_summaries: PersistentMap::new(),
             agents_by_replica: PersistentMap::new(),
             agents_by_node: PersistentMap::new(),
+            incompatible_readers: 0,
             agents_sorted: PersistentMap::new(),
             replica_groups: PersistentMap::new(),
             placement_policies: PersistentMap::new(),
@@ -125,6 +133,21 @@ impl TopologySnapshotDelta {
 }
 
 impl TopologySnapshot {
+    fn readers_ready(&self) -> bool {
+        self.incompatible_readers == 0 && !self.agents_by_replica.is_empty()
+    }
+
+    pub(in crate::store) fn filter_gate(
+        &self,
+        gate: Arc<ClusterFeatureGate>,
+    ) -> Arc<ClusterFeatureGate> {
+        feature_gate::for_fleet(gate, self.readers_ready())
+    }
+
+    pub(in crate::store) fn effective_gate(&self) -> Arc<ClusterFeatureGate> {
+        self.filter_gate(self.feature_gate.clone())
+    }
+
     pub(in crate::store) fn apply_delta(
         &mut self,
         prev_revision: u64,
@@ -137,6 +160,7 @@ impl TopologySnapshot {
         }
 
         self.apply_join_token_delta(delta.join_tokens, delta.evicted_tokens);
+        let was_ready = self.readers_ready();
         let dedup_agents = self.apply_agent_delta(delta.agents, &delta.removed_agents, record_ring);
         let dedup_groups = apply_group_delta(
             &mut self.replica_groups,
@@ -154,11 +178,21 @@ impl TopologySnapshot {
             Vec::new(),
             |p| p.policy_id.as_str(),
         );
+        let gate_changed = delta.feature_gate.is_some();
         if let Some(gate) = delta.feature_gate {
             self.feature_gate = Arc::new(gate);
         }
 
         if record_ring {
+            // A watch may have consumed activation while a reader was incompatible.
+            // Preserve both suppression and restoration at their committed revisions.
+            let readiness_changed = was_ready != self.readers_ready()
+                && self
+                    .feature_gate
+                    .active_features
+                    .iter()
+                    .any(|f| f == contracts::controller::BRANCH_FRAME_V2);
+            let gate_update = (gate_changed || readiness_changed).then(|| self.effective_gate());
             let mut unavailable = delta.unavailable_replicas;
             unavailable.sort();
             unavailable.dedup();
@@ -177,7 +211,7 @@ impl TopologySnapshot {
             let max_ring = self.delta_ring.max_entries.max(1);
             self.delta_ring
                 .entries
-                .insert(topo_delta.to_revision, Arc::new(topo_delta));
+                .insert(topo_delta.to_revision, (Arc::new(topo_delta), gate_update));
             while self.delta_ring.entries.len() > max_ring {
                 self.delta_ring.entries.pop_first();
             }
@@ -219,6 +253,7 @@ impl TopologySnapshot {
 
         for replica_id in removed {
             if let Some(old) = self.agents_by_replica.remove(replica_id) {
+                self.incompatible_readers -= usize::from(!supports_branch_frame(&old));
                 remove_agent_from_sorted(&mut self.agents_sorted, &old);
                 sync_node_index_after_removal(
                     &mut self.agents_by_node,
@@ -229,6 +264,7 @@ impl TopologySnapshot {
             }
         }
         for agent in agents {
+            self.incompatible_readers += usize::from(!supports_branch_frame(&agent));
             let arc_agent = Arc::new(agent);
             if record_ring {
                 dedup_agents.insert(arc_agent.replica_id, Arc::clone(&arc_agent));
@@ -237,6 +273,7 @@ impl TopologySnapshot {
                 .agents_by_replica
                 .insert(arc_agent.replica_id, Arc::clone(&arc_agent))
             {
+                self.incompatible_readers -= usize::from(!supports_branch_frame(&old));
                 if old.node_id == arc_agent.node_id {
                     self.agents_sorted.insert(
                         (Arc::from(arc_agent.node_id.as_str()), arc_agent.replica_id),
@@ -272,7 +309,9 @@ impl TopologySnapshot {
 
     pub(super) fn rebuild_agent_projections(&mut self) {
         let mut sorted: SortedAgentsMap = PersistentMap::new();
+        self.incompatible_readers = 0;
         for agent in self.agents_by_replica.values() {
+            self.incompatible_readers += usize::from(!supports_branch_frame(agent));
             sorted.insert(
                 (Arc::from(agent.node_id.as_str()), agent.replica_id),
                 Arc::clone(agent),
