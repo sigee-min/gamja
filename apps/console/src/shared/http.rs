@@ -66,7 +66,7 @@ pub(crate) fn parse_bounded_limit(
     Ok(limit)
 }
 
-pub(crate) fn json_response(val: &serde_json::Value) -> Result<Response<BoxBody>> {
+pub(crate) fn json_response<T: Serialize>(val: &T) -> Result<Response<BoxBody>> {
     Ok(bytes_response(
         StatusCode::OK,
         HeaderValue::from_static(http_json::JSON_CONTENT_TYPE),

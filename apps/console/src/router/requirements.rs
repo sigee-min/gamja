@@ -5,7 +5,7 @@
 use super::requirements_admin::ADMIN_ROUTES;
 use super::requirements_routes::SESSION_ROUTES;
 #[cfg(feature = "user")]
-use super::requirements_user::USER_ROUTES;
+use super::requirements_user::{STACK_ROUTES, USER_ROUTES};
 use contracts::authz::Arn;
 use http::Method;
 use std::borrow::Cow;
@@ -19,11 +19,15 @@ pub(super) enum MethodMatch {
     Patch,
     Delete,
     GetOrPost,
+    #[cfg(feature = "user")]
+    User(super::user::UserRouteMethod),
 }
 
 impl MethodMatch {
     fn matches(self, method: &Method) -> bool {
         match self {
+            #[cfg(feature = "user")]
+            Self::User(expected) => super::user::UserRouteMethod::from_http(method) == expected,
             Self::Get => *method == Method::GET || *method == Method::HEAD,
             Self::Post => *method == Method::POST,
             #[cfg(feature = "admin")]
@@ -193,6 +197,8 @@ pub(super) const ROUTE_TABLES: &[&[RouteRule]] = &[
     SESSION_ROUTES,
     #[cfg(feature = "user")]
     USER_ROUTES,
+    #[cfg(feature = "user")]
+    STACK_ROUTES,
     #[cfg(feature = "admin")]
     ADMIN_ROUTES,
 ];

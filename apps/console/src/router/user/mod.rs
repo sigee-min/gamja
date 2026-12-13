@@ -39,7 +39,7 @@ pub(super) enum UserRouteMethod {
 }
 
 impl UserRouteMethod {
-    fn from_http(method: &Method) -> Self {
+    pub(super) fn from_http(method: &Method) -> Self {
         match *method {
             Method::GET => Self::Get,
             Method::POST => Self::Post,
@@ -180,19 +180,20 @@ impl UserRouterState {
             branch_hdr: normalized_branch,
             as_of_hdr,
         };
-        let val = self.dispatch_user_wave25(ctx).await?;
-        Ok(json_response(&val)?)
+        self.dispatch_user_wave25(ctx).await
     }
 
-    async fn dispatch_user_wave25(&self, ctx: UserRouteCtx<'_>) -> ApiResult<serde_json::Value> {
+    async fn dispatch_user_wave25(&self, ctx: UserRouteCtx<'_>) -> ApiResult<Response<BoxBody>> {
         if let Some(exact) = match_exact_route(ctx.method, ctx.path) {
             ctx.reject_unsupported_branch()?;
-            return self.dispatch_exact_user_route(ctx, exact).await;
+            return Ok(json_response(
+                &self.dispatch_exact_user_route(ctx, exact).await?,
+            )?);
         }
         let Some((domain, sub_path)) = match_domain_route(ctx.path) else {
             return Err(Error::NotFound.into());
         };
-        match domain {
+        let value = match domain {
             UserDomain::Tables => self.dispatch_user_tables(ctx, sub_path).await,
             UserDomain::Volumes => {
                 ctx.reject_unsupported_branch()?;
@@ -216,7 +217,7 @@ impl UserRouterState {
             }
             UserDomain::StackBranches => {
                 ctx.reject_unsupported_branch()?;
-                self.handle_user_stack_branches(ctx).await
+                return self.handle_user_stack_branches(ctx).await;
             }
             UserDomain::Projections => {
                 ctx.reject_unsupported_branch()?;
@@ -250,7 +251,8 @@ impl UserRouterState {
                 ctx.reject_unsupported_branch()?;
                 self.dispatch_user_rdb(ctx, sub_path).await
             }
-        }
+        }?;
+        Ok(json_response(&value)?)
     }
 }
 
