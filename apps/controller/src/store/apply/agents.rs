@@ -1,8 +1,8 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PrimaryClaimOutcome, REPLICA_GROUPS_TABLE,
-    ReplicaTermPolicy,
+    AGENTS_TABLE, AUDIT_LOG, FEATURE_GATE_CODEC, MAX_RECORDS, OPS_FEATURE_GATE_KEY, OPS_STATE,
+    PrimaryClaimOutcome, REPLICA_GROUPS_TABLE, ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind, RestoreGroupQuorumCmd},
     same_membership,
@@ -51,7 +51,13 @@ pub(super) fn apply_upsert_agent(
         }
         prev
     };
-    reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
+    // Activation may have committed since heartbeat validation, including earlier in this batch.
+    let gate = FEATURE_GATE_CODEC.get_from(&tx.open_table(OPS_STATE)?, OPS_FEATURE_GATE_KEY)?;
+    if gate.is_some_and(|gate| crate::store::feature_gate::fence_incompatible(&gate, &mut record)) {
+        delta.topology.unavailable_replicas.push(record.replica_id);
+    } else {
+        reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
+    }
 
     let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
     AGENTS_TABLE.put_into(&mut tbl, record.replica_id.as_bytes().as_slice(), &record)?;

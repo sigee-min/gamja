@@ -3,16 +3,15 @@
 use crate::consensus::ConsensusEngine;
 use contracts::{
     agent::NodeState,
-    controller::PlacementPolicyRecord,
     ops::{
         DoctorCheckItem, DoctorCheckStatus, PlacementPolicySummary, PreflightReport,
         TopologyPlanReport, compute_zero_knob_limits,
     },
-    replication::{ErasurePolicy, resolve_scheme},
+    replication::resolve_scheme,
 };
 use model::Result;
 use pki::now_ms;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 pub(crate) fn build_preflight_report(consensus: &ConsensusEngine) -> Result<PreflightReport> {
     let now_ms = now_ms();
@@ -86,7 +85,7 @@ pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<Topolog
     let meta = store.raft_meta();
     let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
-    let raw_policies = store.list_placement_policies()?;
+    let (primary_policy, named) = store.placement_plan_policies();
 
     let active_set: BTreeSet<_> = agents
         .iter()
@@ -107,17 +106,8 @@ pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<Topolog
         })
         .count();
 
-    let policies_vec = if raw_policies.is_empty() {
-        vec![Arc::new(PlacementPolicyRecord {
-            policy_id: "default".into(),
-            erasure_policy: ErasurePolicy::Auto,
-            ..PlacementPolicyRecord::default()
-        })]
-    } else {
-        raw_policies
-    };
-    let policies: Vec<PlacementPolicySummary> = policies_vec
-        .iter()
+    let policies: Vec<PlacementPolicySummary> = std::iter::once(&primary_policy)
+        .chain(&named)
         .map(|p| PlacementPolicySummary {
             policy_id: p.policy_id.clone(),
             erasure_policy: format!("{:?}", p.erasure_policy),
@@ -151,7 +141,6 @@ pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<Topolog
             "{under_replicated_groups} replica group(s) have degraded or missing members; heal or replace replicas"
         ));
     }
-    let primary_policy = &policies_vec[0];
     let current_floor = groups
         .iter()
         .filter_map(|g| g.erasure)

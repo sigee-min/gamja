@@ -343,6 +343,11 @@ pub enum ApplyOutcome {
         message: String,
     },
     Batch(Vec<ApplyOutcome>),
+    Placement {
+        revision: u64,
+        audit: Box<AuditEntry>,
+        policy: Box<contracts::controller::PlacementPolicyRecord>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,8 +417,20 @@ impl ApplyOutcome {
         })
     }
 
+    /// Validate every child before any post-commit action or success response.
+    pub(crate) fn ensure_success(&self) -> Result<()> {
+        match self {
+            Self::Rejected { kind, message } => Err(kind.into_error(message.clone())),
+            Self::Batch(items) => items.iter().try_for_each(Self::ensure_success),
+            Self::Ok { .. } | Self::Placement { .. } => Ok(()),
+        }
+    }
+
     pub fn into_result(self) -> Result<(u64, Option<AuditEntry>)> {
         match self {
+            Self::Placement {
+                revision, audit, ..
+            } => Ok((revision, Some(*audit))),
             Self::Ok { revision, audit } => Ok((revision, audit.map(|b| *b))),
             Self::Rejected { kind, message } => Err(kind.into_error(message)),
             Self::Batch(items) => {

@@ -32,6 +32,33 @@ pub(super) fn supports_branch_frame(agent: &AgentRecord) -> bool {
     )
 }
 
+pub(super) fn branch_active(gate: &ClusterFeatureGate) -> bool {
+    gate.active_features.iter().any(|f| f == BRANCH_FRAME_V2)
+}
+
+/// Admission uses the durable gate, even while publication to a mixed fleet is suppressed.
+pub(crate) fn excludes_reader(gate: &ClusterFeatureGate, raw: &str) -> bool {
+    if !branch_active(gate) {
+        return false;
+    }
+    let version = parse_version(raw);
+    !meets(version.as_ref(), &MIN_BRANCH_READER)
+        || !parse_version(&gate.min_node_version)
+            .is_some_and(|floor| meets(version.as_ref(), &floor))
+}
+
+/// Project the same fence for Raft admission, administrative state changes and reload.
+pub(super) fn fence_incompatible(gate: &ClusterFeatureGate, agent: &mut AgentRecord) -> bool {
+    if !excludes_reader(gate, agent_version(agent)) {
+        return false;
+    }
+    agent.node_state = NodeState::Fenced;
+    if let Some(status) = agent.last_status.as_mut() {
+        status.node_state = NodeState::Fenced;
+    }
+    true
+}
+
 pub(crate) fn healthy(agent: &AgentRecord) -> bool {
     matches!(agent.node_state, NodeState::Active | NodeState::Cordoned)
 }
@@ -55,7 +82,7 @@ pub(super) fn for_fleet(
     mut gate: Arc<ClusterFeatureGate>,
     compatible: bool,
 ) -> Arc<ClusterFeatureGate> {
-    if gate.active_features.iter().any(|f| f == BRANCH_FRAME_V2) && !compatible {
+    if branch_active(&gate) && !compatible {
         Arc::make_mut(&mut gate)
             .active_features
             .retain(|f| f != BRANCH_FRAME_V2);

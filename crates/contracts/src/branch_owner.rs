@@ -190,6 +190,16 @@ impl BranchFrameFormatSource {
         self.current() == BranchFrameFormat::Gjbr02
     }
 
+    /// Missing or suppressed watch updates cannot undo an observed activation.
+    pub fn observe_features(&self, features: &[String]) {
+        if features
+            .iter()
+            .any(|name| name == crate::controller::BRANCH_FRAME_V2)
+        {
+            self.latch_gjbr02();
+        }
+    }
+
     /// Monotonically raise the latch from `GJBR01` to `GJBR02` (one-way, never lowered).
     #[inline]
     pub fn latch_gjbr02(&self) {

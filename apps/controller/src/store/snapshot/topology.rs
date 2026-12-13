@@ -133,6 +133,18 @@ impl TopologySnapshotDelta {
 }
 
 impl TopologySnapshot {
+    pub(in crate::store) fn default_policy(&self) -> Arc<PlacementPolicyRecord> {
+        self.placement_policies
+            .get(PlacementPolicyRecord::DEFAULT_ID)
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(PlacementPolicyRecord {
+                    policy_id: PlacementPolicyRecord::DEFAULT_ID.into(),
+                    ..Default::default()
+                })
+            })
+    }
+
     fn readers_ready(&self) -> bool {
         self.incompatible_readers == 0 && !self.agents_by_replica.is_empty()
     }
@@ -161,6 +173,11 @@ impl TopologySnapshot {
 
         self.apply_join_token_delta(delta.join_tokens, delta.evicted_tokens);
         let was_ready = self.readers_ready();
+        let gate_changed = delta.feature_gate.is_some();
+        if let Some(gate) = delta.feature_gate {
+            self.feature_gate = Arc::new(gate);
+        }
+
         let dedup_agents = self.apply_agent_delta(delta.agents, &delta.removed_agents, record_ring);
         let dedup_groups = apply_group_delta(
             &mut self.replica_groups,
@@ -178,20 +195,11 @@ impl TopologySnapshot {
             Vec::new(),
             |p| p.policy_id.as_str(),
         );
-        let gate_changed = delta.feature_gate.is_some();
-        if let Some(gate) = delta.feature_gate {
-            self.feature_gate = Arc::new(gate);
-        }
-
         if record_ring {
             // A watch may have consumed activation while a reader was incompatible.
             // Preserve both suppression and restoration at their committed revisions.
             let readiness_changed = was_ready != self.readers_ready()
-                && self
-                    .feature_gate
-                    .active_features
-                    .iter()
-                    .any(|f| f == contracts::controller::BRANCH_FRAME_V2);
+                && feature_gate::branch_active(&self.feature_gate);
             let gate_update = (gate_changed || readiness_changed).then(|| self.effective_gate());
             let mut unavailable = delta.unavailable_replicas;
             unavailable.sort();
@@ -263,7 +271,8 @@ impl TopologySnapshot {
                 );
             }
         }
-        for agent in agents {
+        for mut agent in agents {
+            feature_gate::fence_incompatible(&self.feature_gate, &mut agent);
             self.incompatible_readers += usize::from(!supports_branch_frame(&agent));
             let arc_agent = Arc::new(agent);
             if record_ring {
@@ -310,12 +319,22 @@ impl TopologySnapshot {
     pub(super) fn rebuild_agent_projections(&mut self) {
         let mut sorted: SortedAgentsMap = PersistentMap::new();
         self.incompatible_readers = 0;
-        for agent in self.agents_by_replica.values() {
-            self.incompatible_readers += usize::from(!supports_branch_frame(agent));
-            sorted.insert(
-                (Arc::from(agent.node_id.as_str()), agent.replica_id),
-                Arc::clone(agent),
-            );
+        // The persistent root is shared. Repair pre-enforcement records in the same
+        // pass that rebuilds the indexes, without materializing a second fleet.
+        for stored in self.agents_by_replica.clone().values() {
+            let mut agent = Arc::clone(stored);
+            if agent.node_state != contracts::agent::NodeState::Fenced
+                && feature_gate::excludes_reader(
+                    &self.feature_gate,
+                    feature_gate::agent_version(&agent),
+                )
+            {
+                feature_gate::fence_incompatible(&self.feature_gate, Arc::make_mut(&mut agent));
+                self.agents_by_replica
+                    .insert(agent.replica_id, Arc::clone(&agent));
+            }
+            self.incompatible_readers += usize::from(!supports_branch_frame(&agent));
+            sorted.insert((Arc::from(agent.node_id.as_str()), agent.replica_id), agent);
         }
         let mut by_node: PersistentMap<Arc<str>, ReplicaId> = PersistentMap::new();
         for ((node_id, replica_id), _) in sorted.iter() {

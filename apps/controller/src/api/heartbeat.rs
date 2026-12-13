@@ -61,6 +61,7 @@ pub(super) fn handle_agent_heartbeat_batch(
 
     let now_ms = now_ms();
     let store = state.consensus.store();
+    let gate = store.feature_gate();
     let reporter = peer.node_id();
     let agents_snapshot = store.agents_snapshot();
     let mut relay_subtree: Option<Option<BTreeSet<String>>> = None;
@@ -191,6 +192,7 @@ pub(super) fn handle_agent_heartbeat_batch(
         });
         let desired_state = existing.as_ref().map(|a| a.node_state);
         let effective_state = resolve_effective_state(
+            &gate,
             desired_state,
             &status,
             existing_group.as_ref(),
@@ -207,6 +209,7 @@ pub(super) fn handle_agent_heartbeat_batch(
         // Advance projected group/role state so subsequent same-group heartbeats in this batch
         // reconcile against the latest membership and term/leader state.
         if let Some(gid) = group_id
+            && effective_state != NodeState::Fenced
             && group_requires_upsert(existing_group.as_ref(), &status, leader_is_follower)
         {
             let mut next_group = existing_group.clone().unwrap_or(ReplicaGroupRecord {
@@ -294,11 +297,12 @@ pub(super) fn handle_agent_heartbeat_batch(
             entry.status.last_term,
             entry.leader_is_follower,
         );
-        let group_needs_upsert = group_requires_upsert(
-            entry.existing_group.as_ref(),
-            &entry.status,
-            entry.leader_is_follower,
-        );
+        let group_needs_upsert = entry.effective_state != NodeState::Fenced
+            && group_requires_upsert(
+                entry.existing_group.as_ref(),
+                &entry.status,
+                entry.leader_is_follower,
+            );
         let durable_changed = agent_durable_fields_changed(
             entry.existing.as_deref(),
             entry.status.replica_id,
@@ -363,12 +367,21 @@ pub(super) fn handle_agent_heartbeat_batch(
     }
     commit_ephemeral_entries(state, &prepared, None, now_ms);
 
+    // A concurrent activation can fence even a first heartbeat at apply time.
+    let committed_gate = store.feature_gate();
     let desired_states: Vec<DesiredNodeState> = prepared
         .iter()
-        .filter(|entry| entry.desired_state.is_some())
-        .map(|entry| DesiredNodeState {
-            replica_id: entry.replica_id,
-            desired_state: entry.effective_state,
+        .filter_map(|entry| {
+            let incompatible =
+                crate::store::feature_gate::excludes_reader(&committed_gate, &entry.status.version);
+            (entry.desired_state.is_some() || incompatible).then_some(DesiredNodeState {
+                replica_id: entry.replica_id,
+                desired_state: if incompatible {
+                    NodeState::Fenced
+                } else {
+                    entry.effective_state
+                },
+            })
         })
         .collect();
 

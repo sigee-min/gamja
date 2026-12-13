@@ -463,15 +463,23 @@ impl ControllerStore {
             .cloned())
     }
 
-    pub fn list_placement_policies(&self) -> Result<Vec<Arc<PlacementPolicyRecord>>> {
-        Ok(self
-            .snapshot
-            .load()
+    pub fn default_placement_policy(&self) -> Arc<PlacementPolicyRecord> {
+        self.snapshot.load().topology.default_policy()
+    }
+
+    /// Resolve the default and enumerate named overrides from one revision.
+    pub fn placement_plan_policies(
+        &self,
+    ) -> (Arc<PlacementPolicyRecord>, Vec<Arc<PlacementPolicyRecord>>) {
+        let snap = self.snapshot.load();
+        let named = snap
             .topology
             .placement_policies
             .values()
+            .filter(|p| p.policy_id != PlacementPolicyRecord::DEFAULT_ID)
             .cloned()
-            .collect())
+            .collect();
+        (snap.topology.default_policy(), named)
     }
 }
 

@@ -24,7 +24,7 @@ use contracts::{
         ReplicaGroupRecord,
     },
     events::CloudEvent,
-    replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_scheme},
+    replication::{ReplicaId, quorum_size, resolve_scheme},
 };
 use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
@@ -477,22 +477,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
         Ok(g) => g,
         Err(err) => return error_response(err),
     };
-    let policies = match store.list_placement_policies() {
-        Ok(p) => p,
-        Err(err) => return error_response(err),
-    };
-    let active_policy = policies
-        .iter()
-        .find(|p| p.policy_id == "default")
-        .or_else(|| policies.first())
-        .cloned()
-        .unwrap_or_else(|| {
-            Arc::new(PlacementPolicyRecord {
-                policy_id: "default".into(),
-                erasure_policy: ErasurePolicy::Auto,
-                ..PlacementPolicyRecord::default()
-            })
-        });
+    let active_policy = store.default_placement_policy();
 
     let healthy_nodes = agents
         .iter()

@@ -541,7 +541,6 @@ fn select_primary(endpoints: &[AgentEndpoint]) -> Result<&AgentEndpoint> {
         .iter()
         .find(|ep| ep.is_primary && ep.ready)
         .or_else(|| endpoints.iter().find(|ep| ep.ready))
-        .or_else(|| endpoints.first())
         .ok_or_else(|| Error::ResourceExhausted("no gamja-agent endpoints available".into()))
 }
 

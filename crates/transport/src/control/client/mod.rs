@@ -316,6 +316,7 @@ impl ControllerClient {
         self.post_json("/v1/ctrl/placement-policy", policy, None)
     }
 
+    /// Returns this command's merged record at apply time, even if superseded before delivery.
     pub fn update_erasure_policy(
         &self,
         update: &ErasurePolicyUpdate,

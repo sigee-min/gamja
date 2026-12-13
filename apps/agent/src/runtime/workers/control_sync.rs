@@ -194,14 +194,8 @@ pub(super) struct FeatureWatch {
 
 impl FeatureWatch {
     pub(super) fn apply(&self) {
-        if !self.format.is_gjbr02()
-            && self
-                .map
-                .active_features()
-                .iter()
-                .any(|name| name == contracts::controller::BRANCH_FRAME_V2)
-        {
-            self.format.latch_gjbr02();
+        if !self.format.is_gjbr02() {
+            self.format.observe_features(&self.map.active_features());
         }
     }
 }
@@ -440,7 +434,7 @@ pub(super) fn sync_placement_policy(
     controller: &ControllerClient,
     admin: &AgentAdminService,
 ) -> bool {
-    let Ok(record) = controller.get_placement_policy(Some("default")) else {
+    let Ok(record) = controller.get_placement_policy(None) else {
         return false;
     };
     match replication::placement_policy_from_record(&record) {

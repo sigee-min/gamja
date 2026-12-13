@@ -33,6 +33,9 @@ fn validate_activation(
     if let Some(current) =
         FEATURE_GATE_CODEC.get_from(&tx.open_table(OPS_STATE)?, OPS_FEATURE_GATE_KEY)?
     {
+        if feature_gate::branch_active(&current) && !feature_gate::branch_active(gate) {
+            return Err(ApplyRejection::conflict("branch frame activation is irreversible").into());
+        }
         let previous = feature_gate::parse_version(&current.min_node_version)
             .ok_or_else(|| ApplyRejection::conflict("invalid persisted feature gate floor"))?;
         if floor.cmp_precedence(&previous).is_lt() {
