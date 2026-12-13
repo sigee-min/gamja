@@ -1378,6 +1378,36 @@ fn empty_overlay_snapshot_and_flush_failure_retry_preserve_exact_budget() -> Res
 }
 
 #[test]
+fn stale_bg_flush_wakes_do_not_rewrite_each_new_wal_tail() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "bg-flush-tail.img";
+    let limits = Limits::for_memory_budget(8 << 20)?;
+    let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+    let key = b"queue/message";
+    store.put_kv(key, b"first")?;
+    store.flush_delta_overlay()?;
+    let generation = store.generation()?;
+
+    // Model a wake queued while the preceding epoch was still charged.
+    // The next writer has already replaced the value when the worker runs.
+    for version in 1..=32u8 {
+        store.put_kv(key, &[version])?;
+        assert!(!bg_flush::run_one_bg_flush_cycle(&store));
+        assert_eq!(store.generation()?, generation);
+        assert!(!store.is_fenced());
+    }
+    assert_eq!(store.overlay_pending_ops(), 1);
+    drop(store);
+
+    let reopened = open_store(dir.path(), name, limits);
+    assert_eq!(reopened.get(key)?.as_deref(), Some([32].as_slice()));
+    reopened.put_kv(key, b"next")?;
+    reopened.flush_delta_overlay()?;
+    assert_eq!(reopened.get(key)?.as_deref(), Some(b"next".as_slice()));
+    Ok(())
+}
+
+#[test]
 fn bg_flush_pre_mutation_budget_refusal_does_not_fence_and_recovers() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::for_memory_budget(8 << 20)?;
@@ -1425,6 +1455,8 @@ fn bg_flush_pre_mutation_budget_refusal_does_not_fence_and_recovers() -> Result<
     assert!(free_with_retained < working_bytes);
     assert!(free_with_retained + retained_bytes >= working_bytes + 64 * 1024);
 
+    // Make the staged epoch eligible without racing an automatic wake.
+    store.set_overlay_flush_threshold_bytes(pending_bytes)?;
     let used_before_bg = general_used_bytes(&store);
     let more_work = bg_flush::run_one_bg_flush_cycle(&store);
     assert!(!more_work);

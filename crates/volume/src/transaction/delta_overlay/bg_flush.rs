@@ -178,6 +178,12 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
         let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) else {
             return false;
         };
+        // A queued wake can include bytes from the epoch we just committed.
+        // Recheck under the overlay lock so a stream of small concurrent writes
+        // cannot force a CoW root rewrite per write and exhaust the image.
+        if state.charged() < store.overlay_soft_watermark_bytes() {
+            return false;
+        }
         let Some(epoch) = state.begin_bg_flush() else {
             return false;
         };
@@ -220,7 +226,8 @@ pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
             state.checkpoint_wal()?;
             Ok(false)
         } else {
-            Ok(true)
+            // The active tail stays durable in the WAL until the next flush.
+            Ok(state.charged() >= store.overlay_soft_watermark_bytes())
         }
     }) else {
         return false;
