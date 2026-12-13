@@ -291,6 +291,7 @@ impl SchemaCatalog {
         snap: &volume::Snapshot,
         table_id: TableId,
         tx: Option<&TableWriteTx>,
+        bridge: &super::bridge::BridgeSlot,
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
         check_drop(snap, table_id)?;
@@ -298,10 +299,12 @@ impl SchemaCatalog {
         let (ddl_epoch, cached, hit) = self.lookup_entry(snap_gen, table_id);
         let key = keys::meta_key(table_id, b"schema")?;
         let hit = hit.filter(|entry| !entry.schema.is_platform_managed());
-        let from_tree =
-            tx.is_none_or(|tx| !tx.staged.contains_key(&key)) && snap.key_uses_tree(&key)?;
-        // Only a frame verified in this immutable tree can bypass the point read.
-        // Older snapshots can predate an overlay revision at the same generation.
+        // Replicated lookups validate the snapshot frame once, even on hits:
+        // peer publications do not participate in this catalog's DDL epoch.
+        // Only standalone lookups can certify and reuse an immutable tree hit.
+        let from_tree = bridge.is_standalone()
+            && tx.is_none_or(|tx| !tx.staged.contains_key(&key))
+            && snap.key_uses_tree(&key)?;
         if let Some(entry) = &hit
             && from_tree
             && entry.tree_verified
@@ -470,7 +473,9 @@ impl TableEngine {
         snap: &volume::Snapshot,
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
-        let schema = self.schema_catalog.lookup_schema(snap, table_id, None)?;
+        let schema = self
+            .schema_catalog
+            .lookup_schema(snap, table_id, None, &self.bridge)?;
         self.verify_schema_fence(&schema)?;
         Ok(schema)
     }
@@ -495,7 +500,7 @@ impl TableEngine {
         let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         let schema = self
             .schema_catalog
-            .lookup_schema(snap, table_id, Some(tx))?;
+            .lookup_schema(snap, table_id, Some(tx), &self.bridge)?;
         self.verify_schema_fence(&schema)?;
         Ok(schema)
     }
