@@ -147,6 +147,50 @@ impl EmbedEndpointConfig {
     }
 }
 
+/// Identity of a document derivation. Bump the domain version when the
+/// chunker, tokenizer, format tags or embedding preprocessing changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivationFingerprint(pub(crate) [u8; 32]);
+
+impl DerivationFingerprint {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn new(
+        policy: &AutoRagPolicy,
+        schema: &crate::table::TableSchema,
+        format_tag: u8,
+        cdc: Option<model::cdc::FastCdcParams>,
+    ) -> Self {
+        // Adoption can assign a provider ID to an unchanged endpoint and model.
+        // Only bucket generation needs the registry name.
+        // API keys and transport permissions never participate.
+        let mut bytes = b"gamja-auto-rag-derivation-v1\0".to_vec();
+        bytes.extend_from_slice(policy.provider_fingerprint_with_id(None).as_bytes());
+        bytes.extend_from_slice(&schema.incarnation_fingerprint().to_be_bytes());
+        bytes.extend_from_slice(&schema.schema_version.to_be_bytes());
+        for name in [
+            policy.effective_sparse_index_name(),
+            policy.effective_vector_index_name(),
+        ] {
+            bytes.extend_from_slice(&(name.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        bytes.push(format_tag);
+        if let Some(params) = cdc {
+            for size in [
+                params.min_bytes(),
+                params.target_bytes(),
+                params.max_bytes(),
+            ] {
+                bytes.extend_from_slice(&(size as u64).to_be_bytes());
+            }
+        }
+        Self(model::crypto::sha256(&bytes))
+    }
+}
+
 /// Bucket-to-Table Storage-Native Auto-RAG indexing policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,9 +327,13 @@ impl AutoRagPolicy {
     /// Changes to `provider_id`, dense embed endpoint/model/dimensions, sparse mode, or chunk
     /// sizing produce a distinct fingerprint and trigger a new RAG table generation.
     pub fn provider_fingerprint(&self) -> String {
+        self.provider_fingerprint_with_id(self.provider_id.as_deref())
+    }
+
+    fn provider_fingerprint_with_id(&self, provider_id: Option<&str>) -> String {
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(b"gamja-auto-rag-provider-v1\0");
-        match &self.provider_id {
+        match provider_id {
             Some(pid) => {
                 buf.push(1);
                 buf.extend_from_slice(&(pid.len() as u32).to_be_bytes());

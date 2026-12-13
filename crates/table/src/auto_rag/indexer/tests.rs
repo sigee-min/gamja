@@ -149,7 +149,8 @@ fn index_object_request_indexes_and_skips_unchanged_payload() -> Result<()> {
 /// A later retry sees the actual partially updated state in the canonical in-memory fake.
 struct PartialAckTarget {
     table: MemTable,
-    partial_on_batch: Option<usize>,
+    partial_on_batch: Mutex<Option<usize>>,
+    before_batch: Option<Box<dyn Fn() + Send + Sync>>,
     batch_sizes: Mutex<Vec<usize>>,
     payload_allocations: Option<Mutex<PayloadAllocations>>,
 }
@@ -181,7 +182,8 @@ impl PartialAckTarget {
         table.create_table(schema)?;
         Ok(Self {
             table,
-            partial_on_batch,
+            partial_on_batch: Mutex::new(partial_on_batch),
+            before_batch: None,
             batch_sizes: Mutex::new(Vec::new()),
             payload_allocations: None,
         })
@@ -250,9 +252,12 @@ impl TablePort for PartialAckTarget {
                     BatchWriteOp::Delete(_) => None,
                 }));
         }
+        if let Some(check) = &self.before_batch {
+            check();
+        }
         let mut sizes = self.batch_sizes.lock();
         sizes.push(entry.ops.len());
-        if self.partial_on_batch != Some(sizes.len()) {
+        if *self.partial_on_batch.lock() != Some(sizes.len()) {
             return self.table.batch_write(req);
         }
         let mut applied = entry.clone();
@@ -557,7 +562,8 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
         // No record was returned on failure. Replanning against existing data counts only new writes.
         let recovered = indexer.index_object(req)?;
         assert_eq!(recovered.indexed_chunks, (count - acknowledged) as u64);
-        assert_eq!(recovered.skipped_unchanged_chunks, acknowledged as u64);
+        // Equal rows avoid redundant writes, but no derivation was committed.
+        assert_eq!(recovered.skipped_unchanged_chunks, 0);
         assert_eq!(recovered.record.chunk_item_keys.len(), count);
         assert_eq!(target.chunk_count(&req)?, count);
     }
@@ -565,21 +571,201 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
 }
 
 #[test]
+fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> {
+    use crate::auto_rag::AutoRagWorker;
+    use contracts::auto_rag::{AutoRagEventKind, AutoRagObjectEvent};
+
+    struct Constant(f32);
+    impl ChunkEmbedder for Constant {
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![vec![self.0; 3]; texts.len()])
+        }
+    }
+
+    for (generation, edit) in [(0, false), (7, true)] {
+        let dir = tempfile::tempdir()?;
+        let group = Group::create_image(dir.path().join("rollback.img"), 16 << 20)?;
+        let engine = TableEngine::new_for_test(Arc::new(Store::new(group, Limits::default())?));
+        let a = recovery_policy(Some(3))?;
+        let mut b = a.clone();
+        b.dense_embed.as_mut().unwrap().model = "replacement".into();
+        let mut event = AutoRagObjectEvent {
+            event_id: "rollback".into(),
+            kind: AutoRagEventKind::Put,
+            bucket: a.source_bucket.clone(),
+            object_key: "guides/rollback.md".into(),
+            etag: Some("unchanged".into()),
+            content_type: Some("text/markdown".into()),
+            timestamp_ms: 123,
+            payload: Some(recovery_payload().repeat(MAX_BATCH_WRITE_ITEMS)),
+            source_chunks: None,
+        };
+        let mut target = PartialAckTarget::new(&a, None)?;
+        let schema = target.get_table_schema_by_name(&TableName::parse(&a.target_table)?)?;
+        let tid = schema.id;
+        let pk = object_partition_key(&event.bucket, &event.object_key);
+        let observer = AutoRagWorker::zero_egress(engine.clone());
+        let read = {
+            let id = a.policy_id.clone();
+            let bucket = event.bucket.clone();
+            let key = event.object_key.clone();
+            move || observer.get_index_record_for_generation(&id, generation, &bucket, &key)
+        };
+        let check = read.clone();
+        target.before_batch = Some(Box::new(move || {
+            if let Some(record) = check().unwrap() {
+                assert!(!record.committed, "proof still valid during row writes");
+            }
+        }));
+        let target = Arc::new(target);
+        let worker = |value| {
+            AutoRagWorker::new(engine.clone(), Arc::new(Constant(value)))
+                .with_table_target(target.clone())
+        };
+        let original = worker(1.0);
+        assert!(
+            original
+                .process_event_for_generation(&a, &event, Some(tid), generation, false)?
+                .succeeded
+        );
+        let prior = read()?.unwrap();
+        let can_skip = original.backfill_can_skip(&a, tid, false)?;
+        let skip = |record| {
+            can_skip(
+                record,
+                Some("text/markdown"),
+                "guides/rollback.md",
+                "unchanged",
+                100,
+            )
+        };
+        assert!(skip(&prior));
+        target.batch_sizes.lock().clear();
+        *target.partial_on_batch.lock() = Some(2);
+        let replacement = worker(2.0);
+        if generation == 0 {
+            assert!(
+                !replacement
+                    .process_event_for_policy(&b, &event)?
+                    .unwrap()
+                    .succeeded
+            );
+        } else {
+            let stage = replacement.stage_backfill_chunk_for_generation(
+                &b,
+                vec![(event.clone(), None)],
+                tid,
+                generation,
+                false,
+            )?;
+            assert_eq!(stage.failed, 1);
+            assert_eq!(
+                replacement.commit_backfill_meta_for_generation(&b, vec![stage], generation)?,
+                0
+            );
+        }
+        let mixed = batch::query_object_items(target.as_ref(), &schema, &pk)?;
+        for value in [1.0, 2.0] {
+            assert!(
+                mixed
+                    .iter()
+                    .any(|row| row["emb"] == AttributeValue::V(vec![value; 3]))
+            );
+        }
+        let interrupted = read()?.unwrap();
+        assert_eq!(interrupted.source_etag, event.etag);
+        assert!(!skip(&interrupted));
+        assert!(!original.backfill_can_skip(&a, tid, true)?(
+            &interrupted,
+            Some("text/markdown"),
+            &event.object_key,
+            "unchanged",
+            100
+        ));
+        assert_eq!(
+            original.list_indexed_docs_page(&a.policy_id, generation, None, 1)?[0].1,
+            None
+        );
+        if edit {
+            event
+                .payload
+                .as_mut()
+                .unwrap()
+                .extend_from_slice(b"New tail.");
+            event.etag = Some("edited".into());
+        }
+        // Even a direct caller retaining the old snapshot must repair B's rows.
+        let stale_request = IndexObjectRequest {
+            policy: &a,
+            bucket: &event.bucket,
+            object_key: &event.object_key,
+            etag: event.etag.as_deref(),
+            content_type: event.content_type.as_deref(),
+            payload: event.payload.as_deref().unwrap(),
+            exact_source_chunks: None,
+            prev_record: Some(&prior),
+            now_ms: 456,
+        };
+        let (repairs, _) =
+            AutoRagIndexer::new(target.as_ref(), &Constant(1.0), FastCdcParams::default())
+                .plan_object_write_ops(stale_request, &schema)?;
+        assert!(repairs.len() >= MAX_BATCH_WRITE_ITEMS);
+        for op in repairs {
+            if let BatchWriteOp::Put(row) = op {
+                assert_eq!(row["emb"], AttributeValue::V(vec![1.0; 3]));
+            }
+        }
+        let recovered = worker(1.0);
+        let stage = recovered.stage_backfill_chunk_for_generation(
+            &a,
+            vec![(event, Some(interrupted))],
+            tid,
+            generation,
+            false,
+        )?;
+        assert!(!read()?.unwrap().committed);
+        assert_eq!(
+            recovered.commit_backfill_meta_for_generation(&a, vec![stage], generation)?,
+            1
+        );
+        let repaired = read()?.unwrap();
+        assert!(repaired.committed);
+        assert_eq!(repaired.derivation, prior.derivation);
+        let rows = batch::query_object_items(target.as_ref(), &schema, &pk)?;
+        assert_eq!(rows.len(), repaired.chunk_item_keys.len());
+        assert!(
+            rows.iter()
+                .all(|row| row["emb"] == AttributeValue::V(vec![1.0; 3]))
+        );
+    }
+    Ok(())
+}
+
+fn test_derivation() -> Result<contracts::auto_rag::DerivationFingerprint> {
+    let policy = test_policy()?;
+    let schema = default_rag_table_schema(TableId(910), &policy)?;
+    Ok(contracts::auto_rag::DerivationFingerprint::new(
+        &policy, &schema, 0, None,
+    ))
+}
+
+#[test]
 fn metadata_preflight_checks_both_counts_independently() -> Result<()> {
     use contracts::auto_rag::MAX_AUTO_RAG_SOURCE_CHUNKS as LIMIT;
     use pipeline::build_chunk_record;
+    let derivation = test_derivation()?;
 
     let policy = test_policy()?;
     let req = exact_chunk_request(&policy, &[]);
     // Empty strings exercise the real codec limits without building a million table items.
-    let mut hashes =
-        build_chunk_record(&req, vec![String::new(); LIMIT], vec![])?.source_chunk_hashes;
+    let mut hashes = build_chunk_record(&req, derivation, vec![String::new(); LIMIT], vec![])?
+        .source_chunk_hashes;
     hashes.push(String::new());
-    assert!(build_chunk_record(&req, hashes, vec![]).is_err());
-    let mut keys =
-        build_chunk_record(&req, vec![], vec![Default::default(); LIMIT])?.chunk_item_keys;
+    assert!(build_chunk_record(&req, derivation, hashes, vec![]).is_err());
+    let mut keys = build_chunk_record(&req, derivation, vec![], vec![Default::default(); LIMIT])?
+        .chunk_item_keys;
     keys.push(Default::default());
-    assert!(build_chunk_record(&req, vec![], keys).is_err());
+    assert!(build_chunk_record(&req, derivation, vec![], keys).is_err());
     Ok(())
 }
 
@@ -587,6 +773,7 @@ fn metadata_preflight_checks_both_counts_independently() -> Result<()> {
 fn metadata_preflight_checks_each_encoded_field() -> Result<()> {
     use contracts::{auto_rag::MAX_AUTO_RAG_ID_BYTES, validation::MAX_OBJECT_KEY_BYTES};
     use pipeline::build_chunk_record;
+    let derivation = test_derivation()?;
 
     let mut policy = test_policy()?;
     policy.policy_id = "p".repeat(MAX_AUTO_RAG_ID_BYTES);
@@ -598,19 +785,32 @@ fn metadata_preflight_checks_each_encoded_field() -> Result<()> {
     req.bucket = &bucket;
     req.etag = Some(&etag);
     req.object_key = &key;
-    build_chunk_record(&req, vec![hash.clone()], vec![(key.clone(), key.clone())])?;
-    assert!(build_chunk_record(&req, vec![hash + "x"], vec![]).is_err());
+    build_chunk_record(
+        &req,
+        derivation,
+        vec![hash.clone()],
+        vec![(key.clone(), key.clone())],
+    )?;
+    assert!(build_chunk_record(&req, derivation, vec![hash + "x"], vec![]).is_err());
     for pair in [
         (format!("{key}x"), key.clone()),
         (key.clone(), format!("{key}x")),
     ] {
-        assert!(build_chunk_record(&req, vec![], vec![pair]).is_err());
+        assert!(build_chunk_record(&req, derivation, vec![], vec![pair]).is_err());
     }
     let over = format!("{bucket}x");
     req.bucket = &over;
-    assert!(build_chunk_record(&req, vec![], vec![]).is_err());
+    assert!(build_chunk_record(&req, derivation, vec![], vec![]).is_err());
     policy.policy_id.push('x');
-    assert!(build_chunk_record(&exact_chunk_request(&policy, &[]), vec![], vec![]).is_err());
+    assert!(
+        build_chunk_record(
+            &exact_chunk_request(&policy, &[]),
+            derivation,
+            vec![],
+            vec![]
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -869,6 +1069,81 @@ fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
         enabled: true,
     }
     .into_policy(1_700_000_000_000)
+}
+
+#[test]
+fn document_and_chunk_reuse_require_current_derivation() -> Result<()> {
+    use contracts::auto_rag::codec::{decode_chunk_index, encode_chunk_index};
+
+    let mut policy = recovery_policy(Some(3))?;
+    let target = PartialAckTarget::new(&policy, None)?;
+    let embedder = CountingDenseEmbedder::new(3);
+    let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+    let chunks = [b"unique jade".to_vec(), b"fern".to_vec()];
+    let first = indexer.index_object(exact_chunk_request(&policy, &chunks))?;
+    assert_eq!(embedder.take_embedded_texts().len(), 2);
+    let mut record = decode_chunk_index(&encode_chunk_index(&first.record)?)?;
+    assert!(record.committed);
+
+    policy.dense_embed.as_mut().unwrap().api_key =
+        Some(contracts::SecretString::new("rotated-key".to_owned()));
+    let retry = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&record),
+        ..exact_chunk_request(&policy, &chunks)
+    })?;
+    assert_eq!(retry.skipped_unchanged_chunks, 2);
+    assert!(embedder.take_embedded_texts().is_empty());
+
+    policy.dense_embed.as_mut().unwrap().model = "quartz-orbit@r17".into();
+    let request = IndexObjectRequest {
+        prev_record: Some(&record),
+        ..exact_chunk_request(&policy, &chunks)
+    };
+    // A failed replacement cannot silently return the previous model's vectors.
+    assert!(
+        AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default())
+            .index_object(request)
+            .is_err()
+    );
+    struct Quartz;
+    impl ChunkEmbedder for Quartz {
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![vec![0.5; 3]; texts.len()])
+        }
+    }
+    let swapped =
+        AutoRagIndexer::new(&target, &Quartz, FastCdcParams::default()).index_object(request)?;
+    assert_eq!(swapped.indexed_chunks, 2);
+    assert_ne!(swapped.record.derivation, record.derivation);
+    assert_eq!(swapped.skipped_unchanged_chunks, 0);
+    record = swapped.record;
+
+    let edited = [chunks[0].clone(), b"beryl".to_vec()];
+    policy.chunk_overlap += 1;
+    let updated = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&record),
+        ..exact_chunk_request(&policy, &edited)
+    })?;
+    assert_eq!(updated.skipped_unchanged_chunks, 0);
+    assert_eq!(embedder.take_embedded_texts(), ["unique jade", "beryl"]);
+    policy.chunk_tokens += 1;
+    let resized = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&updated.record),
+        ..exact_chunk_request(&policy, &edited)
+    })?;
+    assert_eq!(embedder.take_embedded_texts().len(), 2);
+    let mut missing = resized.record;
+    missing.committed = false;
+    let missing = decode_chunk_index(&encode_chunk_index(&missing)?)?;
+    for prev_record in [Some(&missing), None] {
+        let result = indexer.index_object(IndexObjectRequest {
+            prev_record,
+            ..exact_chunk_request(&policy, &edited)
+        })?;
+        assert_eq!(result.skipped_unchanged_chunks, 0);
+        assert_eq!(embedder.take_embedded_texts().len(), 2);
+    }
+    Ok(())
 }
 
 fn stale_row_from(template: &Item, stale_sk: &str, stale_idx: usize) -> Item {

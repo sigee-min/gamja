@@ -4,7 +4,7 @@
 
 use super::{
     catchup::{dirty_generation_prefix, dirty_policy_prefix},
-    indexer::{AutoRagIndexer, IndexObjectRequest, PolicyRevisionSuperseded},
+    indexer::{AutoRagIndexer, PolicyRevisionSuperseded, apply_batch_ops},
     store::{
         bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
         doc_generation_prefix, doc_key, doc_policy_prefix, encode_doc_meta_inline,
@@ -24,7 +24,7 @@ use contracts::{
         BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord, DocChunkIndexRecord,
         codec::{decode_bucket_creation_intent, decode_bucket_job, encode_bucket_creation_intent},
     },
-    table::TableId,
+    table::{TableId, TableName},
 };
 use model::{Error, Result, io, time::now_ms};
 
@@ -146,32 +146,22 @@ impl AutoRagWorker {
         .with_embed_batch_size(self.embed_batch_size);
         match event.kind {
             AutoRagEventKind::Put => {
-                if event.payload.is_none() && event.source_chunks.is_none() {
-                    return Err(Error::InvalidArgument(
-                        "Auto-RAG Put event requires payload or source_chunks".into(),
-                    ));
-                }
-                let req = IndexObjectRequest {
+                let schema = match target_table_id {
+                    Some(tid) => self.table_target.get_table_schema_by_id(tid)?,
+                    None => self
+                        .table_target
+                        .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?,
+                };
+                let (ops, outcome) = self.plan_put_event(
+                    &indexer,
                     policy,
-                    bucket: &event.bucket,
-                    object_key: &event.object_key,
-                    etag: event.etag.as_deref(),
-                    content_type: event.content_type.as_deref(),
-                    payload: event.payload.as_deref().unwrap_or(&[]),
-                    exact_source_chunks: event.source_chunks.as_deref(),
-                    prev_record: prev.as_ref(),
-                    now_ms: event.timestamp_ms.max(now_ms()),
-                };
-                let res = match target_table_id {
-                    Some(tid) => indexer.index_object_into_table_id(req, tid)?,
-                    None => indexer.index_object(req)?,
-                };
-                Ok(ExecutedOutcome {
-                    new_record: Some(res.record),
-                    indexed_chunks: res.indexed_chunks,
-                    skipped_unchanged_chunks: res.skipped_unchanged_chunks,
-                    deleted_chunks: 0,
-                })
+                    event,
+                    prev.as_ref(),
+                    &schema,
+                    generation,
+                )?;
+                apply_batch_ops(self.table_target.as_ref(), schema.id, ops)?;
+                Ok(outcome)
             }
             AutoRagEventKind::Delete => {
                 let deleted_chunks = match target_table_id {
