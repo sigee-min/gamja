@@ -66,8 +66,11 @@ pub trait TableAcquisitions: Send + Sync {
     fn pin(&mut self, ptr: ExtentPtr) -> model::Result<()>;
     fn references(&self) -> &[(Acquisition, ExtentPtr)];
     fn truncate(&mut self, keep: usize);
-    /// Preserve tokens from previously durable migration and drop intents.
-    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]);
+    /// Preserve individual tokens from durable migration records.
+    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) -> model::Result<()>;
+    /// Hand off a canonical release intent intact, preserving its batch token,
+    /// operation identity and ordinals in a single approval edit.
+    fn retire_intent(&mut self, key: &[u8], value: &[u8]) -> model::Result<()>;
     /// Commit all groups (including preflight split pins) with one owner batch.
     /// None means a failed predicate, Some carries the projection generation.
     fn publish(

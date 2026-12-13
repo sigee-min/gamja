@@ -26,7 +26,7 @@ struct Group {
     next: u32,
     refs: Vec<(Acquisition, ExtentPtr)>,
     unresolved: bool,
-    retired: Vec<([u8; 32], ExtentPtr)>,
+    retired: Vec<(Vec<u8>, Vec<u8>)>,
     submitted: bool,
 }
 
@@ -132,7 +132,7 @@ impl Group {
     }
 
     fn submit(
-        &self,
+        &mut self,
         scope: u64,
         encoded: &[u8],
         deadline: Option<model::KvCommitDeadline>,
@@ -174,11 +174,7 @@ impl Group {
         for (k, old, new) in &updates {
             ops.extend([Op::AssertEq(k, old), Op::Put(k, new)]);
         }
-        let mut intents = self
-            .retired
-            .iter()
-            .map(|(token, ptr)| retirement::existing(token, *ptr))
-            .collect::<Result<Vec<_>>>()?;
+        let mut intents = std::mem::take(&mut self.retired);
         intents.extend(retirement::intent(&self.operation, releases)?);
         for (k, v) in &intents {
             ops.push(Op::Put(k, v));
@@ -254,8 +250,15 @@ impl TableAcquisitions for Group {
         self.unresolved |= keep < self.refs.len();
         self.refs.truncate(keep);
     }
-    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) {
-        self.retired.extend_from_slice(items);
+    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        for (token, ptr) in items {
+            self.retired.push(retirement::existing(token, *ptr)?);
+        }
+        Ok(())
+    }
+    fn retire_intent(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.retired.push(retirement::persisted(key, value)?);
+        Ok(())
     }
     fn mark_published(&mut self) {
         self.submitted = true;

@@ -86,11 +86,27 @@ impl TableWriteTx {
     ) -> Result<()> {
         self.staged_extents.open()?;
         if let Some(group) = self.staged_extents.groups.first_mut() {
-            group.retire(items);
+            group.retire(items)?;
         } else {
             self.slab_port().release_idempotent_batch(items)?;
         }
         Ok(())
+    }
+
+    // A full drop intent can contain as many pointers as the entire store
+    // operation budget. Keep it grouped even when resuming an older drop.
+    pub(in crate::engine) fn drain_release_intent(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        self.staged_extents.open()?;
+        if let Some(group) = self.staged_extents.groups.first_mut() {
+            group.retire_intent(key, value)
+        } else {
+            let items = contracts::slab::release_intent::decode_release_intent_items(key, value)?;
+            self.slab_port().release_idempotent_batch(&items)
+        }
     }
 
     pub(in crate::engine) fn adopt(&mut self, mut staged: Staging) -> Result<()> {

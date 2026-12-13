@@ -317,8 +317,11 @@ impl TableAcquisitions for LostPublication {
     fn references(&self) -> &[(Acquisition, ExtentPtr)] {
         self.0.references()
     }
-    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) {
-        self.0.retire(items);
+    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        self.0.retire(items)
+    }
+    fn retire_intent(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.0.retire_intent(key, value)
     }
     fn truncate(&mut self, n: usize) {
         self.0.truncate(n)
@@ -580,5 +583,88 @@ fn imported_and_new_duplicate_pins_survive_lost_replies() -> Result<()> {
         let prefixes: Vec<_> = keys.iter().map(|(_, k, _)| k.as_slice()).collect();
         super::replicated_pair::assert_zero_residual_storage(node, &prefixes)?;
     }
+    pair.shutdown()
+}
+
+#[test]
+fn full_drop_intent_resumes_after_promotion_at_store_limit() -> Result<()> {
+    use super::replicated_pair::{assert_zero_residual_storage, k4_table_spec};
+    use contracts::slab::release_intent::{
+        build_release_intent_entry, decode_release_intent_items,
+    };
+
+    let mut pair = K4ReplicatedAgentPair::start("full-drop", 88)?;
+    for cfg in [&mut pair.primary_cfg, &mut pair.follower_cfg] {
+        cfg.limits.max_write_operations = Some(128);
+    }
+    pair.restart(false)?;
+    let router = pair.primary().table_router().unwrap();
+    let schema = router.create_table(&k4_table_spec("full_drop".into()))?;
+    let id = schema.id;
+    let rt = router.engine_for_table(id)?;
+    let ptr = pair
+        .primary()
+        .slab_fabric()
+        .put(b"full manifest repeated extent")?;
+    let pointers = [ptr; 128];
+    // Keep one independent reference on each replica to detect a double release.
+    pair.primary().slab_fabric().pin_batch(&pointers)?;
+    pair.follower().slab_fabric().pin_batch(&[ptr; 129])?;
+    counts(&pair, ptr.content_id, 129, 129);
+
+    // Persist the armed checkpoint left after the last manifest page was removed.
+    let marker =
+        table::keys::global_meta_key(&[b"dropping/".as_slice(), &id.get().to_be_bytes()].concat())?;
+    let (suffix, value) =
+        build_release_intent_entry(b"table-drop", b"manifest", &pointers)?.unwrap();
+    let mut key = table::keys::meta_key(id, b"drop_release/")?;
+    key.extend_from_slice(&suffix);
+    let batch = encode_tkv1_ops(
+        [
+            Op::Put(&marker, &schema.incarnation.to_be_bytes()),
+            Op::Put(&key, &value),
+        ],
+        value.len(),
+    )?;
+    assert!(rt.pool_runtime().commit_kv_ops(id.get(), &batch)?);
+    rt.pool_runtime().read_fence()?;
+    // An interrupted release already consumed the first token on the old primary.
+    let items = decode_release_intent_items(&suffix, &value)?;
+    pair.primary()
+        .slab_fabric()
+        .release_idempotent_batch(&items[..1])?;
+    drop((rt, router));
+    pair.restart(true)?;
+    counts(&pair, ptr.content_id, 129, 128);
+    for node in [pair.primary(), pair.follower()] {
+        let rt = node.table_router().unwrap().engine_for_table(id)?;
+        let store = rt.engine().store();
+        assert_eq!(store.limits().max_write_operations, 128);
+        assert_eq!(
+            store.snapshot()?.get(&key)?.as_deref(),
+            Some(value.as_slice())
+        );
+    }
+    let rt = pair
+        .primary()
+        .table_router()
+        .unwrap()
+        .engine_for_table(id)?;
+    rt.engine().delete_table(id)?;
+    rt.pool_runtime().read_fence()?;
+    drop(rt);
+    counts(&pair, ptr.content_id, 1, 1);
+    for node in [pair.primary(), pair.follower()] {
+        node.slab_fabric().release(&ptr)?;
+        assert_zero_residual_storage(
+            node,
+            &[
+                &table::keys::table_prefix(id)?,
+                &marker,
+                b"\x80repl/slab/table-release/v1/",
+            ],
+        )?;
+    }
+    counts(&pair, ptr.content_id, 0, 0);
     pair.shutdown()
 }

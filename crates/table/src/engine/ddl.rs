@@ -9,10 +9,7 @@ use crate::{
     },
     keys::{self, ColdManifestKind},
 };
-use contracts::slab::{
-    ExtentPtr,
-    release_intent::{build_release_intent_entry, decode_release_intent_items},
-};
+use contracts::slab::{ExtentPtr, release_intent::build_release_intent_entry};
 use contracts::table::{
     LocalTableIds, TableConflict, TableGeneration, TableId, TableIdCatalog, TableSchema,
     TableSchemaUpdate, decode_table_schema, encode_table_schema,
@@ -518,11 +515,10 @@ impl TableEngine {
             let Some((key, value)) = page.entries.first() else {
                 return Ok(());
             };
-            let items = decode_release_intent_items(&key[prefix.len()..], value)?;
             self.bridge.before_write(ctx)?;
             let (_, pending) = self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| {
                 if tx.value_equals(key, value)? {
-                    tx.drain_intents(&items)?;
+                    tx.drain_release_intent(&key[prefix.len()..], value)?;
                     tx.delete(key)?;
                 }
                 Ok(())

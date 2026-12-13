@@ -16,6 +16,12 @@ pub(super) fn existing(token: &[u8; 32], ptr: ExtentPtr) -> Result<(Vec<u8>, Vec
     Ok(([RELEASE, token].concat(), ptr.encode()?))
 }
 
+pub(super) fn persisted(key: &[u8], value: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    // Validate before the same approval deletes the table's recovery record.
+    decode_release_intent_items(key, value)?;
+    Ok(([RELEASE, key].concat(), value.to_vec()))
+}
+
 pub(super) fn intent(
     operation: &[u8; 32],
     ptrs: &[ExtentPtr],
