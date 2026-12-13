@@ -2,15 +2,20 @@
 //! `as_of` timestamp/generation resolution, ancestor-chain lookup, [`View`],
 //! [`OverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
 
+mod catalog;
+
+pub use catalog::{
+    get_branch_from_snapshot, has_live_child, list_branches_from_snapshot,
+    stored_branch_from_snapshot,
+};
+
 use crate::{
-    codec::{State, decode_ref_with_format},
+    codec::State,
     iter::{ScanRange, scan_merged_layers},
     keys::{self, OverlayEntry, OverlayHistoryEntry},
 };
 use bytes::Bytes;
-use contracts::branch::{
-    AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus,
-};
+use contracts::branch::{AsOfPoint, BranchId, BranchSelector, BranchStatus};
 use model::{Error, Result};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -30,50 +35,6 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
 
 mod as_of;
 pub use as_of::resolve_as_of_snapshot;
-
-/// Fetch branch metadata from a snapshot (`"main"` synthesizes a live trunk descriptor).
-pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result<BranchRef> {
-    if branch_id.is_main() {
-        return Ok(BranchRef {
-            branch_id: BranchId::main(),
-            parent_branch: None,
-            scope: BranchScope::Namespace("main".into()),
-            base_generation: snap.generation(),
-            base_timestamp_ms: 0,
-            created_at_ms: 0,
-            overlay_key_count: 0,
-            status: BranchStatus::Active,
-            owner: None,
-        });
-    }
-    stored_branch_from_snapshot(snap, branch_id).map(|(meta, _)| meta)
-}
-
-/// Read a persisted catalog entry with its original format for a guarded rewrite.
-pub fn stored_branch_from_snapshot(
-    snap: &Snapshot,
-    branch_id: &BranchId,
-) -> Result<(BranchRef, BranchFrameFormat)> {
-    let key = keys::branch_meta_key(branch_id);
-    snap.get_with(&key, decode_ref_with_format)?
-        .ok_or(Error::NotFound)
-}
-
-/// Whether a retained child depends on this parent's overlay history.
-pub fn has_live_child(snap: &Snapshot, parent: &BranchId) -> Result<bool> {
-    let found = snap
-        .scan_prefix_iter(keys::META, volume::tree::MAX_SCAN)
-        .visit_until(|_, raw| {
-            let entry = crate::codec::decode_ref(raw)?;
-            if entry.status != BranchStatus::Deleted && entry.parent_branch.as_ref() == Some(parent)
-            {
-                Ok(std::ops::ControlFlow::Break(()))
-            } else {
-                Ok(std::ops::ControlFlow::Continue(()))
-            }
-        })?;
-    Ok(found.is_some())
-}
 
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
 pub fn read_base_at(
@@ -581,6 +542,7 @@ impl OverlaySnapshot<'_> {
 mod tests {
     use super::*;
     use crate::codec::encode_ref;
+    use contracts::branch::{BranchRef, BranchScope};
     use std::time::Duration;
     use volume::{KvOp, Limits, device::Group};
 

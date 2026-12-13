@@ -9,7 +9,7 @@ use contracts::{
     ObjectService,
     block::VolumeId,
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchPort, BranchRef, BranchScope,
         BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq,
         MergeReport, TableMergePort,
     },
@@ -87,6 +87,7 @@ pub struct MicroStoreBranchRouter {
     table_router: Arc<MicroStoreTableRouter>,
     merge_registry: Arc<MergeApplierRegistry>,
     branch_shards: ShardedCache<String, u32>,
+    rdb: std::sync::OnceLock<Arc<rdb::RdbEngine>>,
 }
 
 impl MicroStoreBranchRouter {
@@ -101,6 +102,7 @@ impl MicroStoreBranchRouter {
             catalog,
             table_router,
             merge_registry,
+            rdb: Default::default(),
             branch_shards: ShardedCache::new(BRANCH_SHARD_CACHE_CAP),
         }
     }
@@ -109,6 +111,26 @@ impl MicroStoreBranchRouter {
     pub fn with_s3_merge_pipeline(mut self, objects: Arc<dyn ObjectService>) -> Self {
         self.merge_registry = build_merge_registry(&self.table_router, objects);
         self
+    }
+
+    pub(crate) fn with_rdb(self, engine: Arc<rdb::RdbEngine>) -> Self {
+        Self {
+            rdb: std::sync::OnceLock::from(engine),
+            ..self
+        }
+    }
+
+    fn database_port<'a>(
+        &'a self,
+        session: &'a contracts::rdb::RdbSessionContext,
+    ) -> Result<rdb::storage::branch_io::RdbBranchAdapter<'a>> {
+        let engine = self
+            .rdb
+            .get()
+            .ok_or_else(|| Error::conflict("RDB engine unavailable"))?;
+        Ok(rdb::storage::branch_io::RdbBranchAdapter::new(
+            engine, session,
+        ))
     }
 
     pub fn router(&self) -> &Arc<MicroStoreRouter> {
@@ -143,6 +165,11 @@ impl MicroStoreBranchRouter {
                 if let Ok(vol_id) = VolumeId::from_hex(name) {
                     return self.router.shard_for_key_healthy(&vol_id.0);
                 }
+            }
+            BranchScope::Database(_) => {
+                return Err(Error::InvalidArgument(
+                    "database branches require the RDB owner".into(),
+                ));
             }
             BranchScope::Namespace(name) => {
                 let shares = lookup_or_missing(self.catalog.containers(ContainerKind::Share))?;
@@ -192,6 +219,9 @@ impl MicroStoreBranchRouter {
         req: &CreateBranchReq,
         table_id: contracts::table::TableId,
     ) -> Result<BranchRef> {
+        if matches!(req.scope, BranchScope::Database(_)) {
+            return self.database_port(&Default::default())?.create_branch(req);
+        }
         if self.get_branch(&req.branch_id)?.is_some() {
             return Err(Error::conflict(format!(
                 "branch '{}' already exists",
@@ -376,6 +406,13 @@ impl MicroStoreBranchRouter {
 
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         req.validate()?;
+        if !req.source_branch.is_main()
+            && self
+                .get_branch(&req.source_branch)?
+                .is_some_and(|meta| matches!(meta.scope, BranchScope::Database(_)))
+        {
+            return self.database_port(&Default::default())?.diff_branches(req);
+        }
         let shard = if !req.source_branch.is_main() {
             self.shard_for_branch(&req.source_branch)?
         } else if !req.target_branch.is_main() {
@@ -391,6 +428,13 @@ impl MicroStoreBranchRouter {
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
+        if !req.source_branch.is_main()
+            && self
+                .get_branch(&req.source_branch)?
+                .is_some_and(|meta| matches!(meta.scope, BranchScope::Database(_)))
+        {
+            return self.database_port(&Default::default())?.merge_branch(req);
+        }
         let shard = self.shard_for_branch(&req.source_branch)?;
         let (report, _) = shard
             .branch_store()
@@ -412,6 +456,13 @@ impl MicroStoreBranchRouter {
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
+        if !req.branch_id.is_main()
+            && self
+                .get_branch(&req.branch_id)?
+                .is_some_and(|meta| matches!(meta.scope, BranchScope::Database(_)))
+        {
+            return self.database_port(&Default::default())?.delete_branch(req);
+        }
         let shard = self.shard_for_branch(&req.branch_id)?;
         shard.branch_store().delete_branch(req)?;
         self.branch_shards.remove(req.branch_id.as_str());

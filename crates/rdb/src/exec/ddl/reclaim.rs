@@ -6,9 +6,7 @@ use crate::{
     catalog::{DatabaseMeta, IndexMethod, TableMeta},
     exec::RdbEngine,
     storage::{
-        branch_io::{
-            LogicalMutation, delete_cow_branch, prune_unpinned_rdb_history, scan_prefix_all,
-        },
+        branch_io::{LogicalMutation, prune_unpinned_rdb_history_durable, scan_prefix_all},
         commit_rdb_kv_ops_durable,
         keys::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
@@ -107,7 +105,7 @@ impl RdbEngine {
     }
 
     /// Reclaim all storage, branches, vector indexes, and catalog metadata for `DROP DATABASE`.
-    pub(super) fn reclaim_database_storage(
+    pub(crate) fn reclaim_database_storage(
         &self,
         cluster: &str,
         db: &DatabaseMeta,
@@ -128,11 +126,7 @@ impl RdbEngine {
             }
         }
 
-        if let Some(branch_name) = db.branch_id.as_deref() {
-            // COW branch database: remove branch overlays, pins, metadata, and prune unpinned history.
-            let _ = delete_cow_branch(&store, branch_name, self.slab.as_ref())
-                .map_err(RdbError::from_model_error)?;
-        } else {
+        if db.branch_id.is_none() {
             // Root/primary database: reclaim all rows, secondary indexes, sequences, and history
             // on the database family's authoritative shard store.
             let db_prefixes = [
@@ -216,7 +210,7 @@ impl RdbEngine {
             delete_main_prefix_and_toast(store, durability.as_ref(), prefix, self.slab.as_ref())?;
         }
         // Also prune any residual unpinned RDB history keys + TOAST extents.
-        let _ = prune_unpinned_rdb_history(store, self.slab.as_ref())
+        let _ = prune_unpinned_rdb_history_durable(store, self.slab.as_ref(), durability.as_ref())
             .map_err(RdbError::from_model_error)?;
         Ok(())
     }

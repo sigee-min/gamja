@@ -306,6 +306,7 @@ impl TimedRendezvous {
 /// Configurable `KvDurabilityPort` used to inject deterministic handshakes into `before_write`
 /// and assert mutual exclusion + publication order per shard store.
 struct BarrierDurabilityPort {
+    reject_after: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     published_scopes: Mutex<Vec<u64>>,
@@ -316,6 +317,7 @@ struct BarrierDurabilityPort {
 impl BarrierDurabilityPort {
     fn new() -> Self {
         Self {
+            reject_after: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             published_scopes: Mutex::new(Vec::new()),
@@ -349,6 +351,13 @@ impl BarrierDurabilityPort {
 
 impl KvDurabilityPort for BarrierDurabilityPort {
     fn before_write(&self, scope_id: u64) -> Result<()> {
+        if self
+            .reject_after
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            return Err(Error::conflict("injected durability failure"));
+        }
         let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
 
@@ -389,6 +398,7 @@ impl KvDurabilityPort for BarrierDurabilityPort {
 }
 
 struct K4BarrierRouter {
+    clock: Arc<LogicalClock>,
     stores: Vec<Arc<Store>>,
     durabilities: Vec<Arc<BarrierDurabilityPort>>,
 }
@@ -424,6 +434,13 @@ impl RdbStoreRouter for K4BarrierRouter {
     }
 }
 
+struct LogicalClock(AtomicUsize);
+impl model::time::Clock for LogicalClock {
+    fn now_ms(&self) -> u64 {
+        2_000_000_000_000 + self.0.fetch_add(1, Ordering::SeqCst) as u64
+    }
+}
+
 struct TestCluster {
     dir: tempfile::TempDir,
     shard_paths: Vec<PathBuf>,
@@ -438,6 +455,10 @@ struct TestCluster {
 
 impl TestCluster {
     fn new() -> Self {
+        Self::with_config(RdbConfig::default())
+    }
+
+    fn with_config(config: RdbConfig) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let shard_paths: Vec<PathBuf> = (0..SHARD_COUNT)
             .map(|i| dir.path().join(format!("shard-{i}.img")))
@@ -446,7 +467,7 @@ impl TestCluster {
         let slab = Arc::new(InMemSlab::default());
         let cat_slab = Arc::new(InMemSlab::default());
         let (stores, cat_store, router, engine) =
-            Self::open_inner(&shard_paths, &cat_path, true, &slab, &cat_slab);
+            Self::open_inner(&shard_paths, &cat_path, true, &slab, &cat_slab, config);
         Self {
             dir,
             shard_paths,
@@ -466,6 +487,7 @@ impl TestCluster {
         create: bool,
         slab: &Arc<InMemSlab>,
         cat_slab: &Arc<InMemSlab>,
+        config: RdbConfig,
     ) -> (
         Vec<Arc<Store>>,
         Arc<Store>,
@@ -498,15 +520,17 @@ impl TestCluster {
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router = Arc::new(K4BarrierRouter {
+            clock: Arc::new(LogicalClock(AtomicUsize::new(0))),
             stores: stores.clone(),
             durabilities,
         });
-        let engine = RdbEngine::open(
+        let engine = RdbEngine::open_with_clock(
             Arc::clone(&router) as Arc<dyn RdbStoreRouter>,
             Arc::clone(slab) as Arc<dyn SlabPort>,
             platform,
             None,
-            RdbConfig::default(),
+            config,
+            router.clock.clone(),
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         (stores, cat_store, router, engine)
@@ -528,8 +552,14 @@ impl TestCluster {
         drop(router);
         drop(stores);
         drop(_cat_store);
-        let (stores, cat_store, router, engine) =
-            Self::open_inner(&shard_paths, &cat_path, false, &slab, &cat_slab);
+        let (stores, cat_store, router, engine) = Self::open_inner(
+            &shard_paths,
+            &cat_path,
+            false,
+            &slab,
+            &cat_slab,
+            RdbConfig::default(),
+        );
         Self {
             dir,
             shard_paths,
@@ -1147,4 +1177,614 @@ fn timed_rendezvous_fails_promptly_when_peer_cannot_arrive() {
         start.elapsed() < Duration::from_secs(2),
         "timed rendezvous must fail promptly instead of hanging",
     );
+}
+
+mod branch_port {
+    use super::*;
+    use contracts::branch::*;
+    use rdb::storage::branch_io::RdbBranchAdapter;
+
+    fn requests() -> (CreateBranchReq, DiffBranchReq, MergeBranchReq) {
+        let id = BranchId::parse("rdb/dev").unwrap();
+        (
+            CreateBranchReq {
+                branch_id: id.clone(),
+                scope: BranchScope::Database("postgres".into()),
+                parent_branch: None,
+                owner: None,
+                as_of: None,
+            },
+            DiffBranchReq {
+                source_branch: id.clone(),
+                target_branch: BranchId::main(),
+                cursor: None,
+                limit: None,
+            },
+            MergeBranchReq {
+                source_branch: id,
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::default(),
+                merge_id: Some("apply-1".into()),
+            },
+        )
+    }
+
+    async fn sql(c: &TestCluster, db: &str, stmt: &str) {
+        c.engine
+            .execute_statement(&sess(db), stmt, &[])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn six_typed_changes_atomic_failure_and_retry_after_restart() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(
+            &c,
+            "postgres",
+            "INSERT INTO docs VALUES (1,'a'),(2,'b'),(3,'c')",
+        )
+        .await;
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let (create, mut diff, merge) = requests();
+        port.create_branch(&create).unwrap();
+        sql(&c, "dev", "INSERT INTO docs VALUES (4,'d'),(5,'e'),(6,'f')").await;
+        sql(&c, "dev", "UPDATE docs SET val='updated' WHERE id < 3").await;
+        sql(&c, "dev", "DELETE FROM docs WHERE id=3").await;
+        diff.limit = Some(2);
+        let mut entries = vec![];
+        loop {
+            let page = port.diff_branches(&diff).unwrap();
+            entries.extend(page.entries);
+            diff.cursor = page.next_cursor;
+            if diff.cursor.is_none() {
+                break;
+            }
+        }
+        use BranchDiffKind::*;
+        assert_eq!(
+            entries.iter().map(|e| e.change).collect::<Vec<_>>(),
+            [Modified, Modified, Deleted, Added, Added, Added]
+        );
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(
+                entry.key,
+                DiffKey::Rdb {
+                    database: "postgres".into(),
+                    schema: "public".into(),
+                    table: "docs".into(),
+                    pk: vec![SqlValue::Int4(i as i32 + 1)]
+                }
+            );
+        }
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        durability.reject_after.store(1, Ordering::SeqCst);
+        assert!(port.merge_branch(&merge).is_err());
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT val FROM docs WHERE id=1").await,
+            "a"
+        );
+        assert_eq!(c.engine.tx_manager().active_tx_count(), 0);
+        let report = port.merge_branch(&merge).unwrap();
+        assert_eq!(report.applied, 6);
+        assert_eq!(durability.published_scopes().len(), 1);
+        let c = c.restart();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        assert_eq!(port.merge_branch(&merge).unwrap(), report);
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT val FROM docs WHERE id=1").await,
+            "updated"
+        );
+        assert_eq!(
+            c.engine
+                .execute_statement(&main, "SELECT * FROM docs", &[])
+                .await
+                .unwrap()
+                .rows
+                .len(),
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_and_schema_drift_fail_before_publish() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(&c, "postgres", "INSERT INTO docs VALUES (1,'a')").await;
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let (create, diff, merge) = requests();
+        port.create_branch(&create).unwrap();
+        sql(&c, "dev", "UPDATE docs SET val='branch' WHERE id=1").await;
+        sql(&c, "postgres", "UPDATE docs SET val='main' WHERE id=1").await;
+        let report = port.merge_branch(&merge).unwrap();
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.applied, 0);
+        sql(&c, "dev", "CREATE TABLE extra (id INT PRIMARY KEY)").await;
+        assert!(matches!(
+            port.diff_branches(&diff).unwrap().entries[0].key,
+            DiffKey::RdbSchema { .. }
+        ));
+        assert!(
+            port.merge_branch(&merge)
+                .unwrap_err()
+                .to_string()
+                .contains("RdbSchemaDrift")
+        );
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT val FROM docs WHERE id=1").await,
+            "main"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_primary_key_is_never_skipped() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(&c, "postgres", "CREATE TABLE logs (val TEXT)").await;
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let (create, diff, merge) = requests();
+        port.create_branch(&create).unwrap();
+        for err in [
+            port.diff_branches(&diff).unwrap_err(),
+            port.merge_branch(&merge).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("RdbTableWithoutPrimaryKey"));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_clone_and_purge_resume_after_reopen() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(&c, "postgres", "INSERT INTO docs VALUES (1,'base')").await;
+        let (create, _, _) = requests();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        c.router
+            .durability_for(&c.store_for_db("postgres"))
+            .reject_after
+            .store(2, Ordering::SeqCst);
+        assert!(port.create_branch(&create).is_err());
+        assert!(port.list_branches(None).unwrap().is_empty());
+        let c = c.restart();
+        sql(&c, "postgres", "UPDATE docs SET val='main' WHERE id=1").await;
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let meta = port.create_branch(&create).unwrap();
+        assert_eq!(port.list_branches(None).unwrap(), [meta]);
+        assert_eq!(
+            query_single_text(&c.engine, &sess("dev"), "SELECT val FROM docs WHERE id=1").await,
+            "base"
+        );
+        sql(&c, "dev", "UPDATE docs SET val='child' WHERE id=1").await;
+        let delete = DeleteBranchReq {
+            branch_id: create.branch_id,
+        };
+        c.router
+            .durability_for(&c.store_for_db("postgres"))
+            .reject_after
+            .store(2, Ordering::SeqCst);
+        assert!(port.delete_branch(&delete).is_err());
+        let c = c.restart();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        assert!(port.list_branches(None).unwrap().is_empty());
+        port.delete_branch(&delete).unwrap();
+        assert!(c.slab.live.lock().is_empty());
+        let snap = c.store_for_db("postgres").snapshot().unwrap();
+        for p in [
+            branch::keys::META,
+            branch::keys::PIN,
+            branch::keys::HIST,
+            &branch::keys::branch_overlay_prefix(&delete.branch_id),
+        ] {
+            assert!(snap.scan_prefix(p, None, 1).unwrap().entries.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn timestamp_cut_ignores_interleaved_pool_generation_after_promotion() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        c.engine.pin_time_travel("retention").unwrap();
+        sql(&c, "postgres", "INSERT INTO docs VALUES (1,'before')").await;
+        let seq = c.engine.current_commit_seq();
+        let time = model::time::Clock::now_ms(c.router.clock.as_ref());
+        // Advance the volume generation independently of the SQL sequence.
+        c.store_for_db("postgres").checkpoint().unwrap();
+        let pool_generation = pool::branch::BranchStore::with_clock(
+            c.store_for_db("postgres"),
+            Arc::new(move || time),
+            BranchFrameFormatSource::new_gjbr02(),
+        )
+        .put_main(b"non-sql", b"pool")
+        .unwrap();
+        assert_ne!(seq, pool_generation);
+        assert_eq!(
+            branch::view::resolve_as_of_snapshot(
+                &c.store_for_db("postgres").snapshot().unwrap(),
+                AsOfPoint::TimestampMs(time)
+            )
+            .unwrap(),
+            pool_generation
+        );
+        sql(&c, "postgres", "INSERT INTO docs VALUES (2,'after')").await;
+        sql(&c, "postgres", "UPDATE docs SET val='later' WHERE id=1").await;
+        let (mut create, _, _) = requests();
+        create.as_of = Some(AsOfPoint::TimestampMs(time));
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let meta = port.create_branch(&create).unwrap();
+        assert_eq!(meta.base_generation, seq);
+        assert_eq!(
+            port.resolve_as_of(AsOfPoint::TimestampMs(time)).unwrap(),
+            seq
+        );
+        // Seed unrelated service records in two other shared shard catalogs.
+        for (idx, scope) in [
+            BranchScope::Bucket("demo".into()),
+            BranchScope::Table("orders".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sibling = BranchRef {
+                branch_id: BranchId::parse(format!("other-{idx}")).unwrap(),
+                scope,
+                ..meta.clone()
+            };
+            let key = branch::keys::branch_meta_key(&sibling.branch_id);
+            let value =
+                branch::codec::encode_branch_ref(&sibling, BranchFrameFormat::Gjbr02).unwrap();
+            c.stores[idx]
+                .commit_kv_ops(
+                    &[volume::KvOp::Put(&key, &value)],
+                    volume::DEFAULT_KV_COMMIT_TIMEOUT,
+                )
+                .unwrap();
+        }
+        assert_eq!(port.list_branches(None).unwrap().len(), 3);
+        let c = c.restart();
+        assert_eq!(
+            query_single_text(&c.engine, &sess("dev"), "SELECT val FROM docs").await,
+            "before"
+        );
+        // Project the complete committed shard cut onto independent follower
+        // volumes. The SQL catalog is independently reopened on promotion.
+        let mut paths = Vec::new();
+        for (idx, source) in c.stores.iter().enumerate() {
+            let path = c.dir.path().join(format!("follower-{idx}.img"));
+            let dest = Store::new(
+                Group::create_image(&path, 16 << 20).unwrap(),
+                Limits::default(),
+            )
+            .unwrap();
+            let snap = source.snapshot().unwrap();
+            let mut cursor = None;
+            loop {
+                let page = snap.scan(cursor.as_deref(), 64).unwrap();
+                if page.entries.is_empty() {
+                    break;
+                }
+                let ops = page
+                    .entries
+                    .iter()
+                    .map(|(k, v)| volume::KvOp::Put(k, v))
+                    .collect::<Vec<_>>();
+                dest.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+                    .unwrap();
+                cursor = page.entries.last().map(|(k, _)| k.clone());
+            }
+            paths.push(path);
+        }
+        let c = TestCluster {
+            shard_paths: paths,
+            ..c
+        }
+        .restart();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        assert_eq!(port.list_branches(Some(&create.scope)).unwrap(), [meta]);
+        assert_eq!(
+            query_single_text(&c.engine, &sess("dev"), "SELECT val FROM docs").await,
+            "before"
+        );
+        assert!(c.slab.live.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_unique_violation_rolls_back_staged_insert() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(&c, "postgres", "CREATE UNIQUE INDEX uq_docs ON docs (val)").await;
+        let (create, _, merge) = requests();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        port.create_branch(&create).unwrap();
+        sql(
+            &c,
+            "dev",
+            "INSERT INTO docs VALUES (1,'first'),(2,'collision')",
+        )
+        .await;
+        sql(&c, "postgres", "INSERT INTO docs VALUES (3,'collision')").await;
+        let err = port.merge_branch(&merge).unwrap_err();
+        assert!(err.to_string().contains("unique"), "{err}");
+        assert_eq!(c.engine.tx_manager().active_unique_reservation_count(), 0);
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT val FROM docs").await,
+            "collision"
+        );
+        assert!(c.slab.live.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_page_conflict_leaves_main_and_checkpoint_untouched() {
+        let c = TestCluster::with_config(RdbConfig {
+            max_query_bytes: 1024,
+            ..Default::default()
+        });
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(
+            &c,
+            "postgres",
+            "INSERT INTO docs VALUES (1,'first'),(2,'second')",
+        )
+        .await;
+        let (create, mut diff, merge) = requests();
+        assert_eq!(merge.strategy, MergeStrategy::FailOnConflict);
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        port.create_branch(&create).unwrap();
+        let value = "a".repeat(650);
+        sql(
+            &c,
+            "dev",
+            &format!("UPDATE docs SET val='{value}' WHERE id <= 2"),
+        )
+        .await;
+        sql(&c, "postgres", "UPDATE docs SET val='main' WHERE id=2").await;
+
+        let first = port.diff_branches(&diff).unwrap();
+        assert_eq!(first.entries.len(), 1);
+        diff.cursor = Some(first.next_cursor.unwrap());
+        let second = port.diff_branches(&diff).unwrap();
+        assert_eq!(second.entries.len(), 1);
+        assert!(second.next_cursor.is_none());
+
+        let store = c.store_for_db("postgres");
+        let durability = c.router.durability_for(&store);
+        durability.reset_metrics();
+        let report = port.merge_branch(&merge).unwrap();
+        assert_eq!(report.conflicts, second.entries);
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.committed_generation, None);
+        assert!(durability.published_scopes().is_empty());
+        let key = branch::keys::branch_merge_key(merge.merge_id.as_deref().unwrap()).unwrap();
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .get_with(&key, |_| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+        for (id, expected) in [(1, "first"), (2, "main")] {
+            assert_eq!(
+                query_single_text(
+                    &c.engine,
+                    &main,
+                    &format!("SELECT val FROM docs WHERE id={id}")
+                )
+                .await,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn page_two_retry_rejects_source_changes_across_cursor_after_restart() {
+        let c = TestCluster::with_config(RdbConfig {
+            max_query_bytes: 1024,
+            ..Default::default()
+        });
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        let (create, _, merge) = requests();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        port.create_branch(&create).unwrap();
+        let value = "a".repeat(650);
+        sql(
+            &c,
+            "dev",
+            &format!("INSERT INTO docs VALUES (1,'{value}'),(2,'{value}')"),
+        )
+        .await;
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reset_metrics();
+        durability.reject_after.store(2, Ordering::SeqCst);
+        assert!(
+            port.merge_branch(&merge)
+                .unwrap_err()
+                .to_string()
+                .contains("injected durability failure")
+        );
+        assert_eq!(durability.published_scopes().len(), 1);
+        let c = c.restart();
+        sql(&c, "dev", "UPDATE docs SET val='changed' WHERE id <= 2").await;
+        let c = c.restart();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        assert!(
+            port.merge_branch(&merge)
+                .unwrap_err()
+                .to_string()
+                .contains("source changed")
+        );
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT val FROM docs").await,
+            value
+        );
+        for id in [1, 2] {
+            assert_eq!(
+                query_single_text(
+                    &c.engine,
+                    &sess("dev"),
+                    &format!("SELECT val FROM docs WHERE id={id}")
+                )
+                .await,
+                "changed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn releases_later_unique_owner_before_earlier_claim() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT UNIQUE)",
+        )
+        .await;
+        sql(&c, "postgres", "INSERT INTO docs VALUES (2,'x')").await;
+        let (create, _, merge) = requests();
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        port.create_branch(&create).unwrap();
+        sql(&c, "dev", "DELETE FROM docs WHERE id=2").await;
+        sql(&c, "dev", "INSERT INTO docs VALUES (1,'x')").await;
+        assert_eq!(port.merge_branch(&merge).unwrap().applied, 2);
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT val FROM docs WHERE id=1").await,
+            "x"
+        );
+        assert_eq!(
+            c.engine
+                .execute_statement(&main, "SELECT * FROM docs", &[])
+                .await
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(c.engine.tx_manager().active_unique_reservation_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_template_upgrades_once_and_drops_after_reopen() {
+        use branch::keys;
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(&c, "postgres", "INSERT INTO docs VALUES (1,'base')").await;
+        sql(&c, "postgres", "CREATE DATABASE dev TEMPLATE postgres").await;
+        sql(&c, "dev", "UPDATE docs SET val='old' WHERE id=1").await;
+        let (create, _, _) = requests();
+        let id = &create.branch_id;
+        let mut meta = RdbBranchAdapter::new(&c.engine, &main)
+            .get_branch(id)
+            .unwrap();
+        meta.scope = BranchScope::Namespace("dev".into());
+        let encoded = branch::codec::encode_branch_ref(&meta, BranchFrameFormat::Gjbr01).unwrap();
+        c.store_for_db("postgres")
+            .commit_kv_ops(
+                &[volume::KvOp::Put(&keys::branch_meta_key(id), &encoded)],
+                volume::DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap();
+        let c = c.restart();
+        let durability = c.router.durability_for(&c.store_for_db("postgres"));
+        durability.reject_after.store(1, Ordering::SeqCst);
+        assert!(
+            c.engine
+                .execute_statement(&sess("dev"), "UPDATE docs SET val='failed' WHERE id=1", &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            RdbBranchAdapter::new(&c.engine, &main)
+                .get_branch(id)
+                .unwrap(),
+            meta
+        );
+        sql(&c, "dev", "UPDATE docs SET val='new' WHERE id=1").await;
+        let c = c.restart();
+        meta.scope = create.scope;
+        assert_eq!(
+            RdbBranchAdapter::new(&c.engine, &main)
+                .get_branch(id)
+                .unwrap(),
+            meta
+        );
+        assert_eq!(
+            query_single_text(&c.engine, &sess("dev"), "SELECT val FROM docs").await,
+            "new"
+        );
+        sql(&c, "postgres", "DROP DATABASE dev").await;
+        assert!(
+            c.engine
+                .catalog()
+                .get_database("default", "dev")
+                .unwrap()
+                .is_none()
+        );
+        let snap = c.store_for_db("postgres").snapshot().unwrap();
+        for prefix in [
+            keys::META,
+            keys::PIN,
+            keys::HIST,
+            &keys::branch_state_key(id),
+            &keys::branch_overlay_prefix(id),
+            &keys::branch_ohist_branch_prefix(id),
+        ] {
+            assert!(
+                snap.scan_prefix(prefix, None, 1)
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
+        assert!(c.slab.live.lock().is_empty());
+    }
 }

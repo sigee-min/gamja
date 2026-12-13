@@ -6,9 +6,10 @@ pub use crate::branch_owner::{
     BranchFrameFormat, BranchFrameFormatSource, BranchOwner, MAX_BRANCH_OWNER_BYTES,
 };
 
+pub use crate::sql_value::RdbValue as SqlValue;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{fmt, str::FromStr};
 
 pub use crate::branch_merge::{
     ApplyOutcome, ApplyReport, BranchMergeApplier, MergeCtx, TableMergePort, TypedChange,
@@ -145,6 +146,7 @@ pub enum BranchScope {
     Table(String),
     Volume(String),
     Namespace(String),
+    Database(String),
 }
 
 impl BranchScope {
@@ -169,13 +171,18 @@ impl BranchScope {
             Self::Table(_) => "table",
             Self::Volume(_) => "volume",
             Self::Namespace(_) => "namespace",
+            Self::Database(_) => "database",
         }
     }
 
     /// Borrow the scope target name.
     pub fn target(&self) -> &str {
         match self {
-            Self::Bucket(s) | Self::Table(s) | Self::Volume(s) | Self::Namespace(s) => s,
+            Self::Bucket(s)
+            | Self::Table(s)
+            | Self::Volume(s)
+            | Self::Namespace(s)
+            | Self::Database(s) => s,
         }
     }
 }
@@ -387,8 +394,15 @@ pub enum DiffKey {
         pk: crate::table::Item,
     },
     Rdb {
+        database: String,
+        schema: String,
         table: String,
-        pk: BTreeMap<String, String>,
+        pk: Vec<SqlValue>,
+    },
+    RdbSchema {
+        database: String,
+        schema: String,
+        table: String,
     },
 }
 
@@ -397,7 +411,7 @@ impl DiffKey {
         match self {
             Self::S3 { .. } => MemberService::S3,
             Self::Table { .. } => MemberService::Table,
-            Self::Rdb { .. } => MemberService::Rdb,
+            Self::Rdb { .. } | Self::RdbSchema { .. } => MemberService::Rdb,
         }
     }
 }

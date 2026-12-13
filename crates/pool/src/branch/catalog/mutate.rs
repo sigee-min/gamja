@@ -8,27 +8,23 @@ use super::{
 };
 use crate::{
     SCAN_PAGE,
-    branch::commit::{
-        OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog, lock_overlay,
-    },
+    branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay},
 };
 use branch::{
-    BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
-    DEFAULT_BACKFILL_BATCH, MAX_BRANCH_DEPTH,
+    MAX_BRANCH_DEPTH,
     codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
 use contracts::{
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchStatus, CreateBranchReq,
-        DeleteBranchReq,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus,
+        CreateBranchReq, DeleteBranchReq,
     },
     branch_cow::pins::HistoryPinKind,
-    storage::tkv1_put_batch_bytes,
 };
 use model::{DatasetId, Error, Result};
-use volume::{Snapshot, Transaction, tree::MAX_KEY_BYTES};
+use volume::{Snapshot, Transaction};
 
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
@@ -137,6 +133,11 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
+        if matches!(req.scope, BranchScope::Database(_)) {
+            return Err(Error::InvalidArgument(
+                "database branches require the RDB owner".into(),
+            ));
+        }
         let frame_format = self.branch_create_format()?;
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
@@ -290,6 +291,11 @@ impl BranchStore {
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         drop(snap_check);
+        if matches!(branch_ref.scope, BranchScope::Database(_)) {
+            return Err(Error::InvalidArgument(
+                "database branches require the RDB owner".into(),
+            ));
+        }
         if branch_ref.status == BranchStatus::Merging {
             return Err(Error::Conflict(
                 "cannot delete a branch with an unfinished merge".into(),
@@ -343,7 +349,9 @@ impl BranchStore {
         let mut pending = Vec::new();
         crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
             let item = decode_ref(value)?;
-            if item.status == BranchStatus::Deleted {
+            if item.status == BranchStatus::Deleted
+                && !matches!(item.scope, BranchScope::Database(_))
+            {
                 pending.push(item);
             }
             Ok(())
@@ -416,89 +424,6 @@ impl BranchStore {
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();
         Ok(())
-    }
-
-    /// Enumerate main-trunk keys changed strictly after `base_generation` via `\x82branch_hgen/`.
-    ///
-    /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the format marker
-    /// is committed.
-    pub fn changed_since(
-        &self,
-        key_prefix: Option<&[u8]>,
-        base_generation: u64,
-        cursor: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<ChangePage> {
-        let snap = self.store.snapshot()?;
-        branch::changed_since(&snap, key_prefix, base_generation, cursor, limit)
-    }
-
-    /// Identical to [`Self::changed_since`], also returning seek and index-key read counters.
-    pub fn changed_since_counted(
-        &self,
-        key_prefix: Option<&[u8]>,
-        base_generation: u64,
-        cursor: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<(ChangePage, ChangeScanStats)> {
-        let snap = self.store.snapshot()?;
-        branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
-    }
-
-    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
-    /// `\x82branch_hgen/` through this store's [`contracts::storage::KvDurabilityPort`].
-    pub fn backfill_history_index_step(&self, batch_limit: usize) -> Result<BackfillStepReport> {
-        let _catalog_guard = lock_catalog();
-        branch::backfill_history_index_step_with(
-            &self.store,
-            self.backfill_batch_limit(batch_limit),
-            |ops| self.commit_backfill_ops(ops),
-        )
-    }
-
-    /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
-    pub fn backfill_history_index(&self) -> Result<BackfillReport> {
-        let _catalog_guard = lock_catalog();
-        branch::backfill_history_index_with(
-            &self.store,
-            self.backfill_batch_limit(DEFAULT_BACKFILL_BATCH),
-            |ops| self.commit_backfill_ops(ops),
-        )
-    }
-
-    /// Run open-time backfill only when pre-existing history or branch/timestamp metadata exists
-    /// without the ready marker, guaranteeing zero writes on unbranched stores.
-    pub fn backfill_history_index_if_needed(&self) -> Result<()> {
-        let snap = self.store.snapshot()?;
-        if !branch::needs_history_index_backfill(&snap)? {
-            return Ok(());
-        }
-        drop(snap);
-        self.backfill_history_index()?;
-        Ok(())
-    }
-
-    fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
-        branch::commit_backfill_ops_with(&self.store, ops, |guards, kv_ops| {
-            commit_conditional_branch_ops(&self.store, self.bridge(), guards, kv_ops)
-        })
-    }
-
-    fn backfill_batch_limit(&self, requested: usize) -> usize {
-        let Some(transfer_limit) = self.bridge().tkv1_transfer_limit() else {
-            return requested;
-        };
-        // Bound the replicated batch with the cursor/marker and both copies of each index key.
-        let budget = transfer_limit.min(self.store.limits().max_write_bytes);
-        let progress_bytes = tkv1_put_batch_bytes(
-            2,
-            keys::HIST_GEN_CURSOR.len()
-                + MAX_KEY_BYTES
-                + keys::HIST_GEN_MARKER.len()
-                + keys::HIST_GEN_MARKER_VALUE.len(),
-        );
-        let entry_bytes = tkv1_put_batch_bytes(2, 2 * MAX_KEY_BYTES + 1);
-        requested.min((budget.saturating_sub(progress_bytes) / entry_bytes).max(1))
     }
 
     // Called under the catalog lock after removing the lookup. Native writers

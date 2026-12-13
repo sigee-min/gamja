@@ -259,6 +259,9 @@ impl UserOpsService {
                 self.require_volume(auth, &rec, action, "volume branch access denied")
                     .await
             }
+            BranchScope::Database(_) => Err(UserApiError::Forbidden(
+                "database branches require RDB authorization",
+            )),
             BranchScope::Namespace(ns) => {
                 let (region, _, _) = self.resolve_branch_identity(auth).await?;
                 let action = if write {

@@ -22,7 +22,7 @@ pub use scram::{
 };
 pub use types::{
     MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, RdbBatchExecuteResp, RdbBeginTxResp,
-    RdbBranchSpec, RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel,
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel,
     RdbOutboxMessage, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap, RdbRoleAuthInfo,
     RdbRow, RdbSessionContext, RdbTxId, RdbValue,
 };

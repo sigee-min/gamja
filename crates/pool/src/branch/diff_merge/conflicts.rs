@@ -24,11 +24,10 @@ impl Conflicts {
                 version_id,
             } => bucket.len() + key.len() + version_id.as_ref().map_or(0, String::len),
             DiffKey::Table { table, pk } => table.len() + validated_item_bytes(pk, MAX_ITEM_BYTES)?,
-            DiffKey::Rdb { table, pk } => {
-                table.len()
-                    + pk.iter()
-                        .map(|(name, value)| name.len() + value.len())
-                        .sum::<usize>()
+            DiffKey::Rdb { .. } | DiffKey::RdbSchema { .. } => {
+                return Err(model::Error::InvalidArgument(
+                    "database conflicts require the RDB branch adapter".into(),
+                ));
             }
         };
         if bytes > MAX_CONFLICT_KEY_BYTES - self.key_bytes {

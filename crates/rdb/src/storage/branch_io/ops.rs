@@ -1,8 +1,8 @@
 //! Read, prefix-scan, and atomic WAL commit operations over canonical `crates/branch` views.
 
 use super::{
-    RDB_COMMIT_SEQ_KEY, StoreCommitGuard, has_active_child_branch, read_branch_state_snap,
-    read_main_last_gen_snap, read_persisted_commit_seq_snap,
+    RDB_COMMIT_SEQ_KEY, StoreCommitGuard, read_branch_state_snap, read_main_last_gen_snap,
+    read_persisted_commit_seq_snap,
 };
 use crate::storage::{keys::is_rdb_row_key, tuple::collect_toast_ptrs_raw};
 use branch::{BranchView, View, keys as bkeys, pin_cache_for_store};
@@ -20,6 +20,9 @@ use volume::{KvOp, Snapshot, Store};
 /// keeping `crates/branch::View::open_branch` strict for direct branch API callers).
 fn clamp_rdb_as_of(snapshot: &Snapshot, as_of: Option<AsOfPoint>) -> Result<Option<AsOfPoint>> {
     match as_of {
+        Some(AsOfPoint::TimestampMs(ms)) => Ok(Some(AsOfPoint::Generation(
+            super::timestamp_sequence(snapshot, ms)?,
+        ))),
         Some(AsOfPoint::Generation(g)) => {
             let latest = read_main_last_gen_snap(snapshot)?
                 .max(read_persisted_commit_seq_snap(snapshot)?)
@@ -245,6 +248,14 @@ pub fn commit_branch_mutations_locked(
     guard: &StoreCommitGuard<'_>,
     req: BranchCommitRequest<'_>,
 ) -> Result<CommitOutcome> {
+    commit_at(guard, req, now_ms())
+}
+
+pub(crate) fn commit_at(
+    guard: &StoreCommitGuard<'_>,
+    req: BranchCommitRequest<'_>,
+    ts_ms: u64,
+) -> Result<CommitOutcome> {
     if req.mutations.is_empty() && req.outbox_records.is_empty() {
         return Ok(CommitOutcome::default());
     }
@@ -261,14 +272,20 @@ pub fn commit_branch_mutations_locked(
             req.commit_seq, prev_seq
         )));
     }
-    let ts_ms = now_ms();
+
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
         Vec::with_capacity(req.mutations.len() * 2 + req.outbox_records.len() + 3);
     let mut retired_toast_to_release: Vec<ExtentPtr> = Vec::new();
 
     if let Some(bname) = req.branch_name {
         let bid = BranchId::parse(bname)?;
-        let has_child = has_active_child_branch(&pre_snap, &bid)?;
+        let meta = branch::view::get_branch_from_snapshot(&pre_snap, &bid)?;
+        if meta.status != contracts::branch::BranchStatus::Active
+            || !matches!(meta.scope, contracts::branch::BranchScope::Database(_))
+        {
+            return Err(Error::conflict("inactive RDB branch"));
+        }
+        let has_child = branch::view::has_live_child(&pre_snap, &bid)?;
         let mut state = read_branch_state_snap(&pre_snap, &bid)?;
         let overlay_gen = state.last_overlay_gen.saturating_add(1).max(req.commit_seq);
         for m in req.mutations {
@@ -330,8 +347,8 @@ pub fn commit_branch_mutations_locked(
             }
         }
         if pins_active {
-            let ts_key = bkeys::branch_ts_key(ts_ms, req.commit_seq);
-            owned_ops.push((ts_key.to_vec(), Some(req.commit_seq.to_be_bytes().to_vec())));
+            let ts_key = super::timestamp_key(ts_ms, req.commit_seq);
+            owned_ops.push((ts_key, Some(req.commit_seq.to_be_bytes().to_vec())));
             let prev_main = read_main_last_gen_snap(&pre_snap)?;
             if req.commit_seq > prev_main {
                 owned_ops.push((

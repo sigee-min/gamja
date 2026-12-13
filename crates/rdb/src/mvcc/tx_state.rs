@@ -109,6 +109,7 @@ pub struct StatementCheckpoint {
 /// Newly allocated TOAST extents are owned by [`StagedExtents`], guaranteeing automatic
 /// `SlabPort::release_batch` rollback on abort, conflict, idle reap, or KV commit failure.
 pub struct TxState {
+    pub(crate) merge: Option<(u64, branch::codec::MergeProgress)>,
     pub tx_id: RdbTxId,
     pub database: String,
     pub branch: Option<String>,
@@ -144,6 +145,7 @@ pub struct TxState {
 impl TxState {
     pub(super) fn new(tx_id: RdbTxId, start_seq: u64, now_ms: u64, params: BeginTxParams) -> Self {
         Self {
+            merge: None,
             tx_id,
             database: params.database,
             branch: params.branch,
