@@ -106,8 +106,25 @@ impl TableEngine {
         sweep_expired_2pc_state_impl(self, batch_limit)
     }
 
-    pub(crate) fn transact_write_impl(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+    pub(crate) fn transact_write_impl(
+        &self,
+        req: &TransactWriteReq,
+        before: Option<u64>,
+    ) -> Result<TransactWriteResp> {
         req.validate()?;
+        let binding = before
+            .map(|before_ms| {
+                contracts::table::decision::guarded_identity(req, before_ms).map(|(id, digest)| {
+                    (
+                        model::KvCommitDeadline {
+                            operation: model::OperationId(u128::from_be_bytes(id.0)),
+                            before_ms,
+                        },
+                        digest,
+                    )
+                })
+            })
+            .transpose()?;
         for action in &req.items {
             self.bridge.before_write(&WriteContext {
                 table_id: action.table_id(),
@@ -119,6 +136,18 @@ impl TableEngine {
             .client_request_token
             .as_deref()
             .map(|token| -> Result<(&str, Vec<u8>, [u8; 32])> {
+                if let Some((deadline, digest)) = binding {
+                    // Match the storage receipt's lifetime. A delayed replay
+                    // must not regenerate timestamps or re-evaluate conditions.
+                    let key = keys::global_meta_key(
+                        &[
+                            b"tx_token_before/".as_slice(),
+                            &deadline.operation.0.to_be_bytes(),
+                        ]
+                        .concat(),
+                    )?;
+                    return Ok((token, key, digest));
+                }
                 Ok((token, tx_token_key(token)?, hash_transact_write_req(req)?))
             })
             .transpose()?;
@@ -133,7 +162,7 @@ impl TableEngine {
             .iter()
             .map(TransactWriteAction::table_id)
             .collect();
-        let committed_at_ms = self
+        let result = self
             .execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
                 self.limit_table_write_ops(tx)?;
                 let now_ms = (self.now_ms)();
@@ -141,7 +170,7 @@ impl TableEngine {
                     && let Some((stored_digest, ts)) = tx.with_value(tk, decode_token_record)?
                 {
                     let expires_at_ms = ts.saturating_add(TX_TOKEN_TTL_MS);
-                    if now_ms < expires_at_ms {
+                    if binding.is_some() || now_ms < expires_at_ms {
                         TransactWriteReq::check_token_digest(&stored_digest, req_digest)?;
                         return Ok(ts);
                     }
@@ -163,6 +192,9 @@ impl TableEngine {
                     enforce_split_range_tx(tx, table_id, &key.pk)?;
                     enforce_no_active_2pc_lock(tx, &r_key, None)?;
                     let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+                    if let Some((deadline, _)) = binding {
+                        tx.guard_before(deadline, &r_key)?;
+                    }
                     seen_row_keys.insert(r_key);
                     let image = plan_action(action, &schema, &key, old.logical_item())?;
                     PlannedAction {
@@ -177,6 +209,10 @@ impl TableEngine {
                 if let Some((token, tk, req_digest)) = &token_entry {
                     let val = encode_token_record(req_digest, now_ms);
                     tx.put(tk, &val)?;
+                    if let Some((deadline, _)) = binding {
+                        tx.guard_before(deadline, tk)?;
+                        return Ok(now_ms);
+                    }
                     let expires_at_ms = now_ms.saturating_add(TX_TOKEN_TTL_MS);
                     tx.put(
                         &gc_token_key(expires_at_ms, token)?,
@@ -191,7 +227,25 @@ impl TableEngine {
                 } else {
                     error
                 }
-            })?;
+            });
+        let committed_at_ms = match result {
+            Err(error @ Error::OutcomeUnknown(_)) if binding.is_some() => {
+                // A guarded write can outlive its response. Only the matching
+                // token behind a fresh read fence proves that it committed.
+                let Some((_, key, digest)) = &token_entry else {
+                    return Err(error);
+                };
+                let lookup = || -> Result<_> {
+                    self.bridge.read_fence(primary_tid, None)?;
+                    self.store.snapshot()?.get_with(key, decode_token_record)
+                };
+                match lookup() {
+                    Ok(Some((saved, ts))) if saved == *digest => ts,
+                    _ => return Err(error),
+                }
+            }
+            other => other?,
+        };
 
         let commit_gen = self.store.generation()?;
         for action in &req.items {

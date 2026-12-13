@@ -95,6 +95,12 @@ impl Writer<'_> {
     fn write_reservation(&mut self, r: &Reservation) -> Result<()> {
         self.write_id(&r.id)?;
         self.buf.extend_from_slice(&r.digest);
+        // Zero was never a valid attempt. An older decoder rejects the
+        // extension instead of silently dropping the bound.
+        if let Some(before) = r.commit_before_ms {
+            self.u64(0);
+            self.u64(before);
+        }
         self.u64(r.attempt);
         self.vec(&r.participants, Self::write_participant)?;
         self.vec(&r.groups, |w, g| {
@@ -219,10 +225,19 @@ impl Reader<'_> {
         self.vec(MAX_TRANSACT_WRITE_ITEMS, Self::read_participant)
     }
     fn read_reservation(&mut self) -> Result<Reservation> {
+        let id = self.read_id()?;
+        let digest = self.take()?;
+        let attempt = self.u64()?;
+        let (commit_before_ms, attempt) = if attempt == 0 {
+            (Some(self.u64()?), self.u64()?)
+        } else {
+            (None, attempt)
+        };
         Ok(Reservation {
-            id: self.read_id()?,
-            digest: self.take()?,
-            attempt: self.u64()?,
+            id,
+            digest,
+            attempt,
+            commit_before_ms,
             participants: self.read_participants()?,
             groups: self.vec(MAX_TRANSACT_WRITE_ITEMS, |r| {
                 Ok(crate::replication::ReplicaGroupId(r.take()?))

@@ -405,6 +405,24 @@ impl TablePort for MicroStoreTableRouter {
         self.transact_write_sharded(req)
     }
 
+    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        transport::table_2pc::Table2pcCoordinator::execute_before(
+            &super::table_batch::MicroStoreTx2pcResolver(self),
+            req,
+            MAX_PLATFORM_ITEM_BYTES,
+            before_ms,
+        )
+    }
+
+    fn put_decision_before(
+        &self,
+        req: &PutItemReq,
+        deadline: model::KvCommitDeadline,
+    ) -> Result<()> {
+        self.table_port_for_table(req.table_id)?
+            .put_decision_before(req, deadline)
+    }
+
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         self.prepare_transact_sharded(req)
     }

@@ -448,6 +448,7 @@ fn competing_gateways_bind_one_payload_across_single_and_distributed_routes() {
 fn changed_digest_can_advance_only_after_terminal_retention() {
     let id = DecisionId::table(TransactId::from_client_token("window"));
     let reservation = |attempt, digest| Reservation {
+        commit_before_ms: None,
         id,
         attempt,
         digest: [digest; 32],

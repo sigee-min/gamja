@@ -156,6 +156,27 @@ impl TableEngine {
         let reader = (!exclusive).then(|| barrier.read());
         self.validate_and_release_snapshot(ctx, &mut wtx)?;
         let generation = (|| {
+            if let Some(guard) = &wtx.guarded {
+                use contracts::{
+                    storage::KvCommitStatus,
+                    table::{ConditionCheck, TableConflict},
+                };
+                let applied = match self.bridge.commit_conditional_before(
+                    table_id,
+                    &encoded,
+                    guard.deadline,
+                )? {
+                    KvCommitStatus::Unbridged => {
+                        wtx.apply_before(&self.store, table_id.0, self.write_timeout, guard)?
+                    }
+                    KvCommitStatus::Committed => true,
+                    KvCommitStatus::ConditionFailed => false,
+                };
+                if !applied {
+                    return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
+                }
+                return Ok(None);
+            }
             if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration) {
                 if let Some(generation) = self
                     .bridge
@@ -201,10 +222,12 @@ impl TableEngine {
             }
         })()
         .inspect_err(|err| {
-            if matches!(
-                ctx.kind,
-                WriteOpKind::VectorDirectoryMigration | WriteOpKind::VectorCompact
-            ) && matches!(err, Error::OutcomeUnknown(_))
+            if (wtx.guarded.is_some()
+                || matches!(
+                    ctx.kind,
+                    WriteOpKind::VectorDirectoryMigration | WriteOpKind::VectorCompact
+                ))
+                && matches!(err, Error::OutcomeUnknown(_))
             {
                 // Replay may publish a staged directory or cold manifest and its old-extent release intent.
                 // An unapplied commit leaves a staged reference on retry until

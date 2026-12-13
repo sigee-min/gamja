@@ -182,15 +182,40 @@ impl Table2pcCoordinator {
         let req_digest = hash_transact_write_req(req)
             .map_err(|e| Tx2pcError::Validation(format!("invalid transaction payload: {e}")))?;
 
+        Self::execute_with_refresh(resolver, req, base_tx_for_request(req)?, req_digest, None)
+    }
+
+    /// Even a co-located guarded request uses the common reservation here.
+    /// Re-routing between attempts cannot move a token into a local fast path.
+    pub fn execute_before(
+        resolver: &dyn Tx2pcResolver,
+        req: &TransactWriteReq,
+        limit: usize,
+        before_ms: u64,
+    ) -> Result<()> {
+        req.validate_with_limit(limit)?;
+        let (base, digest) = contracts::table::decision::guarded_identity(req, before_ms)?;
+        Self::execute_with_refresh(resolver, req, base, digest, Some(before_ms))
+            .map(drop)
+            .map_err(Tx2pcError::into_model_error)
+    }
+
+    fn execute_with_refresh(
+        resolver: &dyn Tx2pcResolver,
+        req: &TransactWriteReq,
+        base: TransactId,
+        req_digest: [u8; 32],
+        commit_before_ms: Option<u64>,
+    ) -> std::result::Result<TransactWriteResp, Tx2pcError> {
         // Even a request without a client token has one identity across refreshes.
-        let mut attempt = phases::Attempt::initial(base_tx_for_request(req)?);
-        match Self::execute_once(resolver, req, &mut attempt, req_digest) {
+        let mut attempt = phases::Attempt::initial(base);
+        match Self::execute_once(resolver, req, &mut attempt, req_digest, commit_before_ms) {
             Ok(resp) => Ok(resp),
             Err(Tx2pcError::PartitionMoved(tables)) => {
                 for tid in tables {
                     resolver.refresh_directory(tid);
                 }
-                Self::execute_once(resolver, req, &mut attempt, req_digest)
+                Self::execute_once(resolver, req, &mut attempt, req_digest, commit_before_ms)
             }
             Err(err) => Err(err),
         }
@@ -201,6 +226,7 @@ impl Table2pcCoordinator {
         req: &TransactWriteReq,
         attempt: &mut phases::Attempt,
         req_digest: [u8; 32],
+        commit_before_ms: Option<u64>,
     ) -> std::result::Result<TransactWriteResp, Tx2pcError> {
         let resolved = resolver.resolve_actions(req)?;
         if resolved.len() != req.items.len() {
@@ -227,7 +253,14 @@ impl Table2pcCoordinator {
             };
         }
 
-        phases::coordinate(resolver, attempt, req_digest, req, &resolved)
+        phases::coordinate(
+            resolver,
+            attempt,
+            req_digest,
+            req,
+            &resolved,
+            commit_before_ms,
+        )
     }
 }
 

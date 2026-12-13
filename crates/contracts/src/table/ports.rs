@@ -33,6 +33,21 @@ pub trait TablePort: Send + Sync {
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp>;
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp>;
 
+    /// Internal exclusive epoch-ms bound. Requires a stable client token.
+    /// Success includes replay of an already committed request.
+    fn transact_write_before(&self, _req: &TransactWriteReq, _before_ms: u64) -> Result<()> {
+        Err(Error::FeatureNotActive)
+    }
+
+    /// Authority-only conditional decision CAS. Never exposed as a raw RPC.
+    fn put_decision_before(
+        &self,
+        _req: &PutItemReq,
+        _deadline: model::KvCommitDeadline,
+    ) -> Result<()> {
+        Err(Error::FeatureNotActive)
+    }
+
     /// Two-phase commit prepare hook executed against a single owning partition.
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp>;
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()>;

@@ -238,7 +238,10 @@ impl Writer<'_> {
             TableRpcRequest::Scan(r) => self.write_scan(r),
             TableRpcRequest::BatchGet(r) => self.write_batch_get(r),
             TableRpcRequest::BatchWrite(r) => self.write_batch_write(r),
-            TableRpcRequest::TransactWrite(r) => self.write_transact_write(r),
+            TableRpcRequest::TransactWrite(r) => self.write_transact_write(r, None),
+            TableRpcRequest::TransactWriteBefore(r, before) => {
+                self.write_transact_write(r, Some(*before))
+            }
             TableRpcRequest::PrepareTransact(r) => self.write_prepare_transact(r),
             TableRpcRequest::CommitTransact(r) => {
                 self.write_transact_decision(10, r.decision_id, r.table_id, r.tx_id, r.partition_id)
@@ -442,9 +445,14 @@ impl Writer<'_> {
         self.write_batch_write_tables(&r.tables)
     }
 
-    fn write_transact_write(&mut self, r: &TransactWriteReq) -> Result<()> {
+    fn write_transact_write(&mut self, r: &TransactWriteReq, before: Option<u64>) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(8);
+        if let Some(ms) = before {
+            self.u8(super::TRANSACT_BEFORE_TAG);
+            self.u64(ms);
+        } else {
+            self.u8(8);
+        }
         self.opt(r.client_request_token.as_deref(), |w, s| w.str(s))?;
         self.vec(&r.items, Self::write_tx_action)
     }

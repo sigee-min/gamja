@@ -200,6 +200,33 @@ impl TableEngine {
         })
     }
 
+    /// The decision cannot share a combined batch with unrelated writes.
+    pub(crate) fn put_decision_before_impl(
+        &self,
+        req: &PutItemReq,
+        deadline: model::KvCommitDeadline,
+    ) -> Result<()> {
+        let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
+        if schema.name != contracts::table::platform_specs::TX_DECISIONS_TABLE || cond.is_none() {
+            return Err(Error::Unauthorized);
+        }
+        let ctx = WriteContext {
+            table_id: req.table_id,
+            kind: WriteOpKind::PutItem,
+        };
+        self.with_table_io_class(&schema, || {
+            self.bridge.before_write(&ctx)?;
+            self.execute_write_tx(req.table_id, &ctx, |tx| {
+                tx.guard_before(deadline, &keys::row_key(req.table_id, &key)?)?;
+                self.apply_put_item_tx(tx, &schema, req, &key, cond.as_ref())
+                    .map(drop)
+            })?;
+            self.bridge.after_commit(&ctx, self.store.generation()?)?;
+            self.record_write(req.table_id);
+            Ok(())
+        })
+    }
+
     fn apply_put_item_tx(
         &self,
         tx: &mut TableWriteTx,

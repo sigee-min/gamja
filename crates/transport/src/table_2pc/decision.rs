@@ -127,7 +127,23 @@ impl DecisionStore<'_> {
                 }
                 record.decision = Some(*outcome);
                 record.revision += 1;
-                if rows.put(record.reservation.id, record.encode()?, Some(expected))? {
+                if *outcome == Outcome::Commit
+                    && let Some(deadline) = reservation.commit_guard()
+                {
+                    // Only this transition may mint a commit. A definite
+                    // rejection still needs a durable abort against the exact
+                    // undecided generation. Never infer abort from an error.
+                    if rows.write(
+                        reservation.id,
+                        record.encode()?,
+                        Some(expected.clone()),
+                        Some(deadline),
+                    )? {
+                        return Ok(DecisionReply::Record(record));
+                    }
+                    record.decision = Some(Outcome::Abort);
+                }
+                if rows.put(reservation.id, record.encode()?, Some(expected))? {
                     return Ok(DecisionReply::Record(record));
                 }
                 let winner = rows.required(reservation.id)?.into_parts().0;
@@ -225,6 +241,16 @@ impl Rows<'_> {
     }
     // Compare the entire prior value, including identity, revision and undecided state.
     fn put(&self, id: DecisionId, encoded: Vec<u8>, expected: Option<Vec<u8>>) -> Result<bool> {
+        self.write(id, encoded, expected, None)
+    }
+
+    fn write(
+        &self,
+        id: DecisionId,
+        encoded: Vec<u8>,
+        expected: Option<Vec<u8>>,
+        deadline: Option<model::KvCommitDeadline>,
+    ) -> Result<bool> {
         let condition = match expected {
             None => ConditionExpr {
                 expression: "attribute_not_exists(logical_id)".into(),
@@ -237,7 +263,7 @@ impl Rows<'_> {
                 expr_attr_values: [(":old".into(), AttributeValue::B(bytes))].into(),
             },
         };
-        let result = self.table.put_item(&PutItemReq {
+        let req = PutItemReq {
             table_id: self.id,
             item: [
                 ("bucket".into(), AttributeValue::B(vec![id.bucket()])),
@@ -247,7 +273,11 @@ impl Rows<'_> {
             .into(),
             condition: Some(condition),
             return_values: ReturnValues::None,
-        });
+        };
+        let result = match deadline {
+            Some(d) => self.table.put_decision_before(&req, d),
+            None => self.table.put_item(&req).map(drop),
+        };
         match result {
             Ok(_) => Ok(true),
             Err(e) if TableConflictReason::of(&e) == Some(TableConflictReason::ConditionFailed) => {

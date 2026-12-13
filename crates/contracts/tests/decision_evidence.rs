@@ -53,6 +53,7 @@ fn logical_order_and_bucket_match_owned_keys_without_allocating() {
 
 fn decided(n: usize) -> DecisionRecord {
     let reservation = Reservation {
+        commit_before_ms: None,
         id: DecisionId::table(TransactId([1; 16])),
         digest: [2; 32],
         attempt: 1,

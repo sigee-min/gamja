@@ -187,6 +187,7 @@ fn interrupt(
         })
         .collect();
     let r = Reservation {
+        commit_before_ms: None,
         id,
         digest,
         attempt: 1,

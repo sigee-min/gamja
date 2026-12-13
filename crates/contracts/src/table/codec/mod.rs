@@ -92,6 +92,7 @@ pub enum TableRpcRequest {
     BatchGet(BatchGetReq),
     BatchWrite(BatchWriteReq),
     TransactWrite(TransactWriteReq),
+    TransactWriteBefore(TransactWriteReq, u64),
     PrepareTransact(PrepareTransactReq),
     CommitTransact(CommitTransactReq),
     AbortTransact(AbortTransactReq),
@@ -125,6 +126,8 @@ pub enum TableRpcRequest {
         inner: Box<TableRpcRequest>,
     },
 }
+
+const TRANSACT_BEFORE_TAG: u8 = 34;
 
 /// Maximum number of `(TableId, incarnation_fingerprint)` entries in a single fenced table RPC.
 pub const MAX_SCHEMA_FENCES: usize = 128;
