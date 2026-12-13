@@ -1067,14 +1067,14 @@ mod secondary_keys {
                 tx_id,
                 decision_id,
                 partition_id,
-                action: TransactWriteAction::Put {
+                action: Arc::new(TransactWriteAction::Put {
                     table_id: ID,
                     condition: None,
                     item: Item::from([
                         ("pk".into(), AttributeValue::S("nova".into())),
                         ("val".into(), AttributeValue::N("42".into())),
                     ]),
-                },
+                }),
             })?;
             blocked(writer)?;
             authorities.push(authority);
