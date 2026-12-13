@@ -1,5 +1,6 @@
 use super::*;
 use contracts::{
+    events::{TraceCloudEvent, TraceEventPublisher, TraceEventType},
     sqs::DURABLE_SEND_DEDUP_LIFETIME_MS,
     table::{
         AttributeValue, KeyCondition, MAX_PLATFORM_WIRE_FRAME_BYTES, QueryReq,
@@ -378,7 +379,14 @@ enum SendFault {
     LoseAck,
 }
 
+impl TraceEventPublisher for ScheduleTestQueue {
+    fn publish(&self, event: TraceCloudEvent) {
+        self.traces.lock().push(event);
+    }
+}
+
 struct ScheduleTestQueue {
+    traces: Mutex<Vec<TraceCloudEvent>>,
     delivery: TestAsyncQueue,
     accepted: Mutex<BTreeSet<String>>,
     reject_sends: AtomicBool,
@@ -389,6 +397,7 @@ struct ScheduleTestQueue {
 impl ScheduleTestQueue {
     fn new(tx: mpsc::UnboundedSender<AsyncInvocationEnvelope>) -> Self {
         Self {
+            traces: Mutex::default(),
             delivery: TestAsyncQueue(Some(tx)),
             accepted: Mutex::default(),
             reject_sends: AtomicBool::default(),
@@ -489,9 +498,10 @@ fn schedule_service(
             store,
             NoopBundles,
             MockRuntime::new(bridge),
-            queue,
+            queue.clone(),
         )
-        .unwrap(),
+        .unwrap()
+        .with_event_publisher(queue),
     )
 }
 
@@ -650,6 +660,7 @@ async fn recover_pending(interruption: Interruption) {
     } else {
         assert!(invocations.try_recv().is_err());
     }
+    assert!(queue.traces.lock().is_empty());
     drop((service, store));
 
     let expired = matches!(interruption, Interruption::Expired);
@@ -704,6 +715,24 @@ async fn recover_pending(interruption: Interruption) {
         PollOutcome::Processed { .. }
     ));
     received(&mut invocations, uuid, next).await;
+    {
+        let traces = queue.traces.lock();
+        let expected = if expired {
+            vec![next]
+        } else {
+            vec![slot, next]
+        };
+        assert_eq!(traces.len(), expected.len());
+        for (event, fired) in traces.iter().zip(expected) {
+            event.validate().unwrap();
+            assert_eq!(event.event_type, TraceEventType::ScheduleFired);
+            assert_eq!(event.data.namespace, NS);
+            assert_eq!(event.data.account, NS);
+            assert_eq!(event.data.function_name, "scheduled");
+            assert_eq!(event.data.schedule_id.as_deref(), Some(uuid));
+            assert_eq!(event.data.invocation_id, Some(format!("{uuid}-{fired}")));
+        }
+    }
     let updated = restarted
         .metadata()
         .get_event_source_mapping(NS, uuid)
