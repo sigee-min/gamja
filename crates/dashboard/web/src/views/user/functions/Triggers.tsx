@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,7 +9,7 @@ import { useLatestRequest } from '@/hooks/useLatestRequest';
 import type { UserInventoryState } from '@/hooks/useUserInventory';
 import { ApiError, toError } from '@/lib/api/client';
 import { targetArn, type FunctionClient, type FunctionRef } from '@/lib/api/functions';
-import { Pager, rowStyle, selectStyle } from './Controls';
+import { Pager, rowStyle, FunctionSelect } from './Controls';
 
 type Props = { api: FunctionClient; fn: FunctionRef; buckets: UserInventoryState['buckets'] };
 
@@ -28,35 +29,33 @@ function Notifications({ api, fn, buckets }: Props) {
   return (
     <>
       <label className="flex flex-wrap items-center gap-2 text-xs">
-        S3 notifications
-        <select
-          aria-label="S3 bucket"
-          className={selectStyle}
+        {t('functions.notifications')}
+        <FunctionSelect
+          label={t('functions.bucket')}
           value={bucket}
-          onChange={(e) => setBucket(e.target.value)}
-        >
-          <option value="">Choose a bucket</option>
-          {buckets.items.map((item) => (
-            <option key={item}>{item}</option>
-          ))}
-        </select>
-        <span className="text-muted">Manage these rules in S3.</span>
+          onChange={setBucket}
+          options={[
+            { value: '', label: t('functions.choose_bucket') },
+            ...buckets.items.map((value) => ({ value, label: value })),
+          ]}
+        />
+        <span className="text-muted">{t('functions.manage')}</span>
       </label>
-      {buckets.error && <ErrorState error={buckets.error} subject="Buckets" />}
+      {buckets.error && <ErrorState error={buckets.error} subject={t('nav.buckets')} />}
       {bucket && (
         <ResourceView
           resource={rules}
-          subject="S3 notifications"
+          subject={t('functions.notifications')}
           isEmpty={(rows) => !rows.length}
-          empty={{ title: 'No notifications for this function in this bucket' }}
+          empty={{ title: t('functions.no_notifications') }}
         >
           {(rows) =>
             rows.map((rule, i) => (
               <div key={i} className={rowStyle}>
                 <strong>{bucket}</strong>
                 {rule.id} · {rule.events.join(', ')}
-                {rule.prefix && <span>Prefix {rule.prefix}</span>}
-                {rule.suffix && <span>Suffix {rule.suffix}</span>}
+                {rule.prefix && <span>{t('functions.prefix', { value: rule.prefix })}</span>}
+                {rule.suffix && <span>{t('functions.suffix', { value: rule.suffix })}</span>}
               </div>
             ))
           }
@@ -80,14 +79,14 @@ export function Triggers({ api, fn, buckets }: Props) {
     void mutation.run(
       work,
       () => {
-        toast('Trigger updated', 'success');
+        toast(t('functions.updated'), 'success');
         if (page) go(undefined);
         else void list.reload();
       },
       (error) => {
         const detail =
           error instanceof ApiError && error.code ? error.code : toError(error).message;
-        toastFailure(toast, 'Trigger update failed. ' + detail, error);
+        toastFailure(toast, t('functions.failed', { detail }), error);
       },
       () => setBusy(false),
     );
@@ -113,16 +112,17 @@ export function Triggers({ api, fn, buckets }: Props) {
           );
         }}
       >
-        <select
-          aria-label="Trigger source"
-          className={selectStyle}
-          onChange={(e) => setSchedule(e.target.value === 'schedule')}
-        >
-          <option value="schedule">Schedule</option>
-          <option value="sqs">SQS</option>
-        </select>
+        <FunctionSelect
+          label={t('functions.source')}
+          value={schedule ? 'schedule' : 'sqs'}
+          onChange={(value) => setSchedule(value === 'schedule')}
+          options={[
+            { value: 'schedule', label: t('functions.schedule') },
+            { value: 'sqs', label: 'SQS' },
+          ]}
+        />
         <label className="min-w-0 grow">
-          Event source ARN
+          {t('functions.arn')}
           <Input
             key={String(schedule)}
             name="arn"
@@ -137,23 +137,23 @@ export function Triggers({ api, fn, buckets }: Props) {
         {schedule && (
           <>
             <label>
-              Schedule expression
+              {t('functions.expression')}
               <Input name="expression" required placeholder="rate(1 minute)" />
             </label>
             <label>
-              Time zone
+              {t('functions.zone')}
               <Input name="zone" placeholder="UTC" />
             </label>
           </>
         )}
         <Button type="submit" variant="primary" loading={busy}>
-          Create trigger
+          {t('functions.create')}
         </Button>
       </form>
-      <ResourceView resource={list} subject="Triggers">
+      <ResourceView resource={list} subject={t('functions.triggers')}>
         {({ EventSourceMappings: rows, NextMarker }) => (
           <>
-            {!rows.length && <EmptyState title="No event source mappings on this page" />}
+            {!rows.length && <EmptyState title={t('functions.no_mappings')} />}
             {rows.map((row) => {
               const enabled = row.State === 'Enabled';
               return (
@@ -169,18 +169,18 @@ export function Triggers({ api, fn, buckets }: Props) {
                       change(() => api.change(enabled ? 'disable' : 'enable', row.UUID))
                     }
                   >
-                    {enabled ? 'Disable' : 'Enable'}
+                    {enabled ? t('functions.disable') : t('functions.enable')}
                   </Button>
                   <Button
                     size="sm"
                     variant="danger"
                     disabled={busy}
                     onClick={() => {
-                      if (window.confirm('Delete trigger ' + row.EventSourceArn + '?'))
+                      if (window.confirm(t('functions.confirm', { arn: row.EventSourceArn })))
                         change(() => api.change('delete', row.UUID));
                     }}
                   >
-                    Delete
+                    {t('user.delete')}
                   </Button>
                 </div>
               );

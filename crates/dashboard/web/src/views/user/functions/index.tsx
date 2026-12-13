@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -9,9 +10,14 @@ import { LiveTrace } from './LiveTrace';
 import { History } from './History';
 import { Triggers } from './Triggers';
 import { DeadLetters } from './DeadLetters';
-import { Pager, selectStyle } from './Controls';
+import { Pager, FunctionSelect } from './Controls';
 
-const panels = ['Live trace', 'Invocation history', 'Triggers', 'Dead letters'];
+const panels = [
+  'functions.live_trace',
+  'functions.history',
+  'functions.triggers',
+  'functions.letters',
+];
 
 export default function FunctionsView({
   csrf,
@@ -27,27 +33,27 @@ export default function FunctionsView({
   const [tab, setTab] = useState(panels[0]);
   const catalog = useResource(({ signal }) => api.list(marker, signal), [], { key: marker });
   const fn = catalog.data?.Functions.find((item) => item.FunctionName === name);
-  const choose = <EmptyState title="Select a function above" />;
+  const choose = <EmptyState title={t('functions.choose')} />;
   return (
     <section className="space-y-4 text-sm text-ink">
       <div className="flex flex-wrap items-center gap-3">
-        <h2 className="text-lg font-semibold">Functions</h2>
-        <ResourceView resource={catalog} subject="Functions">
+        <h2 className="text-lg font-semibold">{t('nav.functions')}</h2>
+        <ResourceView resource={catalog} subject={t('nav.functions')}>
           {(data) => (
             <>
-              <select
-                aria-label="Function"
-                className={selectStyle}
+              <FunctionSelect
+                label={t('functions.function')}
                 disabled={moving}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
-              >
-                <option value="">All functions</option>
-                {name && !fn && <option value={name}>{name} (unavailable)</option>}
-                {data.Functions.map((item) => (
-                  <option key={item.FunctionArn}>{item.FunctionName}</option>
-                ))}
-              </select>
+                onChange={setName}
+                options={[
+                  { value: '', label: t('functions.all') },
+                  ...(name && !fn
+                    ? [{ value: name, label: t('functions.unavailable', { name }) }]
+                    : []),
+                  ...data.Functions.map(({ FunctionName: value }) => ({ value, label: value })),
+                ]}
+              />
               {!moving && (
                 <Pager
                   page={marker}
@@ -63,7 +69,7 @@ export default function FunctionsView({
                 loading={catalog.refreshing}
                 onClick={() => void catalog.reload()}
               >
-                Refresh functions
+                {t('functions.refresh')}
               </Button>
             </>
           )}
@@ -71,10 +77,10 @@ export default function FunctionsView({
       </div>
       <Tabs value={tab} onValueChange={setTab}>
         <div className="overflow-x-auto">
-          <TabsList aria-label="Function tools">
+          <TabsList aria-label={t('functions.tools')}>
             {panels.map((p) => (
               <TabsTrigger key={p} value={p}>
-                {p}
+                {t(p)}
               </TabsTrigger>
             ))}
           </TabsList>

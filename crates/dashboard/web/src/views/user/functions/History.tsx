@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -9,7 +10,7 @@ import {
   type HistoryFilter,
   type InvocationKey,
 } from '@/lib/api/functions';
-import { Detail, Pager, rowStyle, selectStyle } from './Controls';
+import { Detail, Pager, rowStyle, FunctionSelect } from './Controls';
 
 export function History({ name, api }: { name: string; api: FunctionClient }) {
   const [filter, setFilter] = useState<HistoryFilter>({});
@@ -27,7 +28,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
     <div className="space-y-3">
       <div className="flex flex-wrap items-end gap-3 text-xs">
         <label>
-          From (local)
+          {t('functions.from')}
           <Input
             type="datetime-local"
             onChange={(e) =>
@@ -36,7 +37,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
           />
         </label>
         <label>
-          Until (local)
+          {t('functions.until')}
           <Input
             type="datetime-local"
             onChange={(e) =>
@@ -44,31 +45,30 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
             }
           />
         </label>
-        <select
-          aria-label="Invocation status"
-          className={selectStyle}
-          onChange={(e) => apply({ status: outcomes.find((status) => status === e.target.value) })}
-        >
-          <option value="">All statuses</option>
-          {outcomes.map((s) => (
-            <option key={s}>{s}</option>
-          ))}
-        </select>
+        <FunctionSelect
+          label={t('functions.invocation_status')}
+          value={filter.status ?? ''}
+          onChange={(value) => apply({ status: outcomes.find((status) => status === value) })}
+          options={[
+            { value: '', label: t('functions.all_statuses') },
+            ...outcomes.map((value) => ({ value, label: value })),
+          ]}
+        />
         <Button loading={result.refreshing} onClick={() => void result.reload()}>
-          Refresh
+          {t('nav.refresh')}
         </Button>
       </div>
       {lookup && <Detail api={api} lookup={lookup} close={() => open(undefined)} />}
-      <ResourceView resource={result} subject="Invocation history">
+      <ResourceView resource={result} subject={t('functions.history')}>
         {({ invocations, next_page }) => (
           <>
-            {!invocations.length && <EmptyState title="No matching invocations on this page" />}
+            {!invocations.length && <EmptyState title={t('functions.no_invocations')} />}
             {invocations.map((row) => (
               <div className={rowStyle} key={row.request_id + ':' + row.started_ms}>
                 <time>{new Date(row.started_ms).toLocaleString()}</time>
                 <strong>{row.status}</strong>
-                <span>Attempts {row.attempts}</span>
-                <span>{row.duration_ms} ms</span>
+                <span>{t('functions.attempts', { count: row.attempts })}</span>
+                <span>{t('functions.duration', { ms: row.duration_ms })}</span>
                 {row.error_type && <span className="text-danger">{row.error_type}</span>}
                 <Button
                   size="sm"
@@ -76,7 +76,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
                     open({ function: name, started_ms: row.started_ms, request_id: row.request_id })
                   }
                 >
-                  Open {row.request_id}
+                  {t('functions.open', { id: row.request_id })}
                 </Button>
               </div>
             ))}

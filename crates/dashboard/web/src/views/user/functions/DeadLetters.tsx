@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState, ResourceView } from '@/components/shared/state';
@@ -52,11 +53,14 @@ export function DeadLetters({
         setMoved(count);
         cursor = result.next_page;
       } while (cursor);
-      toast(`Redrove ${count} ${count === 1 ? 'message' : 'messages'}`, 'success');
+      toast(
+        t(count === 1 ? 'functions.redrove_one' : 'functions.redrove_many', { count }),
+        'success',
+      );
     } catch (error) {
       if (!request.isCurrent(token)) return;
       if (error instanceof ApiError && error.status === 403) permission.mutate(() => false);
-      toastFailure(toast, 'Redrive stopped. ' + toError(error).message, error);
+      toastFailure(toast, t('functions.stopped', { detail: toError(error).message }), error);
     } finally {
       if (request.isCurrent(token)) {
         setBusy(false);
@@ -80,7 +84,7 @@ export function DeadLetters({
           }
           onClick={() => void move()}
         >
-          Redrive {name ?? 'all functions'}
+          {name ? t('functions.redrive', { name }) : t('functions.redrive_all')}
         </Button>
         <Button
           disabled={busy}
@@ -90,31 +94,38 @@ export function DeadLetters({
             void letters.reload();
           }}
         >
-          Refresh
+          {t('nav.refresh')}
         </Button>
-        <ResourceView resource={permission} subject="Redrive permission">
+        <ResourceView resource={permission} subject={t('functions.permission')}>
           {(allowed) =>
             !arn ? (
-              <span>Function scope unavailable</span>
+              <span>{t('functions.scope')}</span>
             ) : !allowed ? (
-              <span>Missing {redriveAction}</span>
+              <span>{t('functions.denied', { action: redriveAction })}</span>
             ) : null
           }
         </ResourceView>
         {moved !== undefined && (
           <span role="status">
-            {busy ? 'Moving' : 'Moved'} {moved} {moved === 1 ? 'message' : 'messages'}
+            {t(
+              busy
+                ? moved === 1
+                  ? 'functions.moving_one'
+                  : 'functions.moving_many'
+                : moved === 1
+                  ? 'functions.moved_one'
+                  : 'functions.moved_many',
+              { count: moved },
+            )}
           </span>
         )}
       </div>
-      <ResourceView resource={letters} subject="Dead letters">
+      <ResourceView resource={letters} subject={t('functions.letters')}>
         {({ dead_letters, next_page }) => (
           <>
             {!dead_letters.length && (
               <EmptyState
-                title={
-                  next_page ? 'No matching messages on this page' : 'No dead letters on this page'
-                }
+                title={next_page ? t('functions.no_matching') : t('functions.no_letters')}
               />
             )}
             {dead_letters.map((row) => (
@@ -124,7 +135,7 @@ export function DeadLetters({
                 <span>{row.request_id}</span>
                 {row.failure && (
                   <>
-                    <span>Attempts {row.failure.attempts}</span>
+                    <span>{t('functions.attempts', { count: row.failure.attempts })}</span>
                     <span className="text-danger">{row.failure.last_error_type}</span>
                     <span className="break-all">{row.failure.last_error_message}</span>
                   </>

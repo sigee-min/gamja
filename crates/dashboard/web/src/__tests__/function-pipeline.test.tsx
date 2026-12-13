@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { getLocale, setLocale } from '@/lib/i18n';
 import { functionClient } from '@/lib/api/functions';
 import FunctionsView from '@/views/user/functions';
 
@@ -54,6 +55,11 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+async function choose(user: ReturnType<typeof userEvent.setup>, label: string, option: string) {
+  await user.click(await screen.findByRole('combobox', { name: label }));
+  await user.click(await screen.findByRole('option', { name: option }));
+}
+
 async function mount(
   reply: (route: string, body: Record<string, unknown>) => Response,
   all = false,
@@ -68,17 +74,19 @@ async function mount(
     return calls(path.replace(url, ''), JSON.parse(String(init.body)));
   });
   const user = userEvent.setup();
-  const view = render(
+  const page = () => (
     <NotificationProvider>
       <FunctionsView csrf="session" buckets={{ status: 'ready', items: ['photos'], error: null }} />
-    </NotificationProvider>,
+    </NotificationProvider>
   );
-  const selector = await screen.findByLabelText('Function');
-  if (!all) await user.selectOptions(selector, name);
+  const view = render(page());
+  if (all) await screen.findByRole('combobox', { name: 'Function' });
+  else await choose(user, 'Function', name);
   return {
     calls,
     user,
     tab: (label: string) => user.click(screen.getByRole('tab', { name: label })),
+    refreshLocale: () => view.rerender(page()),
     ...view,
   };
 }
@@ -125,7 +133,7 @@ it('creates a schedule, retains its events, retries late detail and pages throug
   });
   await tab('Live trace');
   expect(screen.getByText('gamja.schedule.fired')).toBeVisible();
-  await user.selectOptions(screen.getByLabelText('Event status'), 'succeeded');
+  await choose(user, 'Event status', 'succeeded');
   expect(screen.queryByText('gamja.schedule.fired')).toBeNull();
   await user.type(screen.getByLabelText('Event type'), 'invocation');
   await user.click(screen.getByText('Open req1'));
@@ -137,7 +145,7 @@ it('creates a schedule, retains its events, retries late detail and pages throug
     request_id: 'req1',
   });
   await tab('Invocation history');
-  await user.selectOptions(screen.getByLabelText('Invocation status'), 'Succeeded');
+  await choose(user, 'Invocation status', 'Succeeded');
   const since = '2026-01-01T12:00';
   fireEvent.change(screen.getByLabelText('From (local)'), { target: { value: since } });
   await user.click(await screen.findByText('Next page'));
@@ -171,7 +179,7 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
     return ok({});
   });
   await tab('Triggers');
-  await user.selectOptions(screen.getByLabelText('Trigger source'), 'sqs');
+  await choose(user, 'Trigger source', 'SQS');
   fireEvent.change(screen.getByLabelText('Event source ARN'), { target: { value: arn } });
   await user.click(screen.getByText('Create trigger'));
   expect(calls).toHaveBeenCalledWith('triggers/create', {
@@ -182,7 +190,7 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
     await user.click(await screen.findByText(action));
     expect(calls).toHaveBeenCalledWith('triggers/' + action.toLowerCase(), { uuid: 'id' });
   }
-  await user.selectOptions(screen.getByLabelText('S3 bucket'), 'photos');
+  await choose(user, 'S3 bucket', 'photos');
   expect(await screen.findByText(/s3:ObjectCreated/)).toBeVisible();
   expect(screen.queryByText(/other/)).toBeNull();
   expect(calls).toHaveBeenCalledWith('triggers/s3', { bucket: 'photos' });
@@ -297,8 +305,28 @@ it('reports SSE gaps, deduplicates replay and clears events on function change',
   });
   expect(screen.getByRole('alert')).toHaveTextContent('Some events were missed');
   expect(screen.getAllByText('gamja.schedule.fired')).toHaveLength(1);
-  await user.selectOptions(screen.getByLabelText('Function'), '');
+  await choose(user, 'Function', 'All functions');
   expect(stream.close).toHaveBeenCalledOnce();
   expect(Stream.current.url).toBe('/console/api/user/events/stream');
   expect(screen.queryByText('gamja.schedule.fired')).toBeNull();
+});
+
+it('keeps the selected function, tab and stream when switching languages', async () => {
+  const locale = getLocale();
+  const { tab, refreshLocale, user } = await mount(() => ok({ invocations: [] }));
+  const stream = Stream.current;
+  await tab('Invocation history');
+  await screen.findByText('No matching invocations on this page');
+  try {
+    setLocale('ko');
+    refreshLocale();
+    expect(screen.getByRole('tab', { name: '호출 기록' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('combobox', { name: '함수' })).toHaveTextContent(name);
+    expect(stream.close).not.toHaveBeenCalled();
+    await choose(user, '호출 상태', 'Succeeded');
+    await choose(user, '호출 상태', '모든 상태');
+    expect(screen.getByRole('combobox', { name: '호출 상태' })).toHaveTextContent('모든 상태');
+  } finally {
+    setLocale(locale);
+  }
 });
