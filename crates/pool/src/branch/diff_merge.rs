@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 //! Typed branch diff and resumable per-service write-path merge. Main-target scans are delta-only.
 
+mod conflicts;
+#[cfg(test)]
+mod tests;
+
 use super::{
     commit::{OwnedKvOp, commit_branch_ops},
     diff_scan::{ScanCtx, scan_typed_page},
@@ -11,6 +15,7 @@ use branch::{
     keys,
     view::{get_branch_from_snapshot, stored_branch_from_snapshot},
 };
+use conflicts::Conflicts;
 use contracts::{
     branch::{
         ApplyOutcome, ApplyReport, BranchDiffEntry, BranchDiffKind, BranchScope, BranchStatus,
@@ -178,9 +183,9 @@ pub(super) fn merge_branch_with_page_size(
         // snapshot. Table application also checks the pinned base at the owning writer so a
         // concurrent main mutation cannot silently overwrite a conflict after this scan.
         {
-            let mut conflicts = Vec::new();
+            let mut conflicts = Conflicts::default();
             let mut cursor = progress.next_cursor.clone();
-            loop {
+            let overflow = 'pages: loop {
                 let mut scan_ctx = ScanCtx {
                     history_index_visits: 0,
                     store,
@@ -196,7 +201,7 @@ pub(super) fn merge_branch_with_page_size(
                     cursor.as_deref(),
                     page_limit,
                 )?;
-                for change in &page.changes {
+                for change in page.changes {
                     if registry.applier(change.typed.entry.service).is_none() {
                         return Err(Error::InvalidArgument(
                             "no registered service merge applier".into(),
@@ -218,16 +223,19 @@ pub(super) fn merge_branch_with_page_size(
                             application_metadata,
                         )?;
                     }
-                    if req.strategy == MergeStrategy::FailOnConflict && change.main_changed {
-                        conflicts.push(change.typed.entry.clone());
+                    if req.strategy == MergeStrategy::FailOnConflict
+                        && change.main_changed
+                        && !conflicts.retain(change.typed.entry)?
+                    {
+                        break 'pages true;
                     }
                 }
                 if !page.has_more {
-                    break;
+                    break false;
                 }
                 cursor = page.last_raw_key;
-            }
-            if !conflicts.is_empty() {
+            };
+            if overflow || !conflicts.entries.is_empty() {
                 if source.status == BranchStatus::Merging
                     && !matches!(source.scope, BranchScope::Table(_))
                     && has_no_committed_effects(&progress)
@@ -242,7 +250,12 @@ pub(super) fn merge_branch_with_page_size(
                         &merge_key,
                     )?;
                 }
-                return Ok(report(&progress, conflicts));
+                if overflow {
+                    return Err(Error::ResourceExhausted(
+                        "merge conflict report exceeds entry or key byte limit".into(),
+                    ));
+                }
+                return Ok(report(&progress, conflicts.entries));
             }
         }
         drop(snap);
@@ -310,49 +323,36 @@ pub(super) fn merge_branch_with_page_size(
                 now_ms,
                 cursor: change.raw_key,
             };
-            if service != MemberService::Table && change.main_changed {
-                if req.strategy == MergeStrategy::FailOnConflict {
-                    if has_no_committed_effects(&progress) {
-                        unfence_zero_effect_merge(
-                            store,
-                            bridge,
-                            &req.source_branch,
-                            &merge_id,
-                            &binding_key,
-                            &merge_key,
-                            &progress,
-                        )?;
-                    }
-                    return Ok(report(&progress, vec![change.typed.entry]));
-                }
-                if req.strategy == MergeStrategy::PreferMain {
-                    progress.advance(
-                        &ctx,
-                        ApplyReport {
-                            applied: 0,
-                            skipped: 1,
-                        },
-                    )?;
-                    commit_branch_ops(
+            // Table writers recheck main and checkpoint even their skips atomically.
+            let scan_conflict = service != MemberService::Table && change.main_changed;
+            let outcome = if scan_conflict && req.strategy == MergeStrategy::PreferMain {
+                ApplyOutcome::Advanced(ApplyReport {
+                    applied: 0,
+                    skipped: 1,
+                })
+            } else if scan_conflict && req.strategy == MergeStrategy::FailOnConflict {
+                if has_no_committed_effects(&progress) {
+                    unfence_zero_effect_merge(
                         store,
                         bridge,
-                        &[OwnedKvOp::Put(
-                            merge_key.clone(),
-                            encode_merge_progress(&progress)?,
-                        )],
-                        true,
+                        &req.source_branch,
+                        &merge_id,
+                        &binding_key,
+                        &merge_key,
+                        &progress,
                     )?;
-                    continue;
                 }
-            }
-            let applier = registry.applier(service).ok_or_else(|| {
-                Error::InvalidArgument(
-                    format!("no BranchMergeApplier registered for service '{service}'").into(),
-                )
-            })?;
-            let outcome = applier.apply(std::slice::from_ref(&change.typed), &ctx)?;
-            match outcome {
-                ApplyOutcome::Advanced(result) => progress.advance(&ctx, result)?,
+                return Ok(report(&progress, vec![change.typed.entry]));
+            } else {
+                let applier = registry.applier(service).ok_or_else(|| {
+                    Error::InvalidArgument(
+                        format!("no BranchMergeApplier registered for service '{service}'").into(),
+                    )
+                })?;
+                applier.apply(std::slice::from_ref(&change.typed), &ctx)?
+            };
+            let result = match outcome {
+                ApplyOutcome::Advanced(result) => result,
                 ApplyOutcome::Conflict {
                     main_etag,
                     main_version,
@@ -380,13 +380,9 @@ pub(super) fn merge_branch_with_page_size(
                     }
                     return Ok(report(&progress, vec![entry]));
                 }
-            }
-            if service == MemberService::Table
-                || matches!(
-                    outcome,
-                    ApplyOutcome::Advanced(ApplyReport { applied: 1, .. })
-                )
-            {
+            };
+            progress.advance(&ctx, result)?;
+            if service == MemberService::Table || result.applied == 1 {
                 let durable = store
                     .snapshot()?
                     .get_with(&merge_key, decode_merge_progress)?;
@@ -396,7 +392,7 @@ pub(super) fn merge_branch_with_page_size(
                     ));
                 }
             } else {
-                // A conditional write lost a race under PreferMain. Only the skip is durable.
+                // Both a scan skip and a lost conditional write need one Pool checkpoint.
                 commit_branch_ops(
                     store,
                     bridge,
