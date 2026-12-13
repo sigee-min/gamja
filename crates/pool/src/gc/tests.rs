@@ -784,7 +784,8 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
         tx.put(&br_stage_key, &st.encode())
     })?;
     let branch_view = branches.open_view(&branch_id, None)?;
-    branch_view.put_receipt(b"branch-rcpt", &branch_rcpt, b"meta")?;
+    let receipt_key = contracts::branch_cow::branch_obj_key(branch_rcpt.dataset_id, "branch-rcpt")?;
+    branch_view.put_receipt(&receipt_key, &branch_rcpt, b"meta")?;
 
     let br_row_key = b"\x82tbl/vec/parity/branch";
     branch_view.put(br_row_key, &branch_row_data)?;
@@ -861,9 +862,13 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
     );
     let r_view = r_branches.open_view(&branch_id, None)?;
     assert_eq!(r_view.get(br_row_key)?.unwrap().as_ref(), branch_row_data);
-    let encoded = r_view.get(b"branch-rcpt")?.unwrap();
+    let encoded = r_view.get(&receipt_key)?.unwrap();
     let (receipt, meta) = crate::branch::keys::decode_receipt_payload(&encoded)?.unwrap();
-    assert_eq!((receipt, meta), (branch_rcpt.clone(), b"meta".as_slice()));
+    assert_eq!(receipt, branch_rcpt);
+    assert_eq!(
+        meta,
+        contracts::branch_cow::encode_receipt_entry_meta(None, b"meta")?
+    );
     for (receipt, expected) in [
         (object_receipt(&base_pinned), base_pinned_data),
         (object_receipt(&deleted), post_pin_data),

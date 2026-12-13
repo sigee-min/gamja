@@ -9,7 +9,17 @@ use volume::{PageCursorIter, Snapshot, tree::MAX_SCAN};
 pub fn visit_history_pins(
     snap: &Snapshot,
     now_ms: u64,
+    visit: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    visit_history_pins_with_expiry(snap, now_ms, visit, |_| Ok(()))
+}
+
+/// Report expired dataset pin keys during the same scan as active generations.
+pub(crate) fn visit_history_pins_with_expiry(
+    snap: &Snapshot,
+    now_ms: u64,
     mut visit: impl FnMut(u64) -> Result<()>,
+    mut expired: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     for prefix in [keys::PIN, pins::PREFIX] {
         if !snap.may_contain_prefix(prefix) {
@@ -24,9 +34,10 @@ pub fn visit_history_pins(
             }
             let pin = pins::decode(key, value)?;
             if pin.kind.active(now_ms) {
-                visit(pin.generation)?;
+                visit(pin.generation)
+            } else {
+                expired(key)
             }
-            Ok(())
         })?;
     }
     Ok(())

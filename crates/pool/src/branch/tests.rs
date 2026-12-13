@@ -267,10 +267,186 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
 }
 
 #[test]
+fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("binary-keys.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let id = BranchId::parse("binary")?;
+    {
+        let branches = BranchStore::new(open_test_store(&image, 64 << 20), format.clone());
+        branches.put_main(b"k", b"short")?;
+        branches.put_main(b"k\0live", b"long")?;
+        branches.put_main(b"other", b"stable")?;
+        create_branch(&branches, &id, None, BranchScope::Namespace("ns".into()))?;
+        branches.put_main(b"k\0live", b"changed")?;
+        branches.put_main(b"other\0new", b"added")?;
+        // The first eight bytes after the separator sort between the base
+        // and the later exact preimage, forcing multiple pages of collisions.
+        let generation = branches.put_main(b"counter", b"tick")?;
+        for i in 0..17u8 {
+            let key = [b"k\0".as_slice(), &generation.to_be_bytes(), &[i]].concat();
+            branches.put_main(&key, b"collision")?;
+        }
+        branches.put_main(b"k", b"latest")?;
+    }
+    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?), format);
+    let view = branches.open_view(&id, None)?;
+    assert_eq!(view.get(b"k")?.as_deref(), Some(b"short".as_slice()));
+    assert_eq!(view.get(b"k\0live")?.as_deref(), Some(b"long".as_slice()));
+    assert_eq!(view.get(b"other")?.as_deref(), Some(b"stable".as_slice()));
+    assert_eq!(view.get(b"other\0new")?, None);
+    let (diff, _) = branches.diff_branches_with_stats(&DiffBranchReq {
+        source_branch: id,
+        target_branch: BranchId::main(),
+        cursor: None,
+        limit: Some(32),
+    })?;
+    assert!(diff.entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<()> {
+    use contracts::branch_cow::pins::{self, HistoryPinKind};
+    let kinds = [
+        HistoryPinKind::Branch,
+        HistoryPinKind::PitSaga,
+        HistoryPinKind::Retention {
+            expires_at_ms: u64::MAX,
+        },
+    ];
+    for selected in [&kinds[..1], &kinds[1..2], &kinds[2..], &kinds[..]] {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("protected.img");
+        let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+        let id = BranchId::parse("keep")?;
+        let dataset = DatasetId(9);
+        let branches = BranchStore::new(open_test_store(&image, 64 << 20), format.clone());
+        let base = branches.put_main(b"k", b"before")?;
+        for &kind in selected {
+            branches.pin_history(dataset, base, kind, &id)?;
+        }
+        let latest = branches.put_main(b"k", b"after")?;
+        assert_eq!(branches.prune_history_through(Some(latest))?, 1);
+        drop(branches);
+        let store = Arc::new(Store::open(&[image], Limits::default())?);
+        let branches = BranchStore::new(Arc::clone(&store), format);
+        let (hist, index) = branch::keys::branch_hist_pair_keys(b"k", latest)?;
+        for &kind in selected {
+            assert_eq!(branches.prune_history_through(None)?, 0);
+            let snap = store.snapshot()?;
+            assert!(snap.get(&hist)?.is_some() && snap.get(&index)?.is_some());
+            let view = branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(base)))?;
+            assert_eq!(view.get(b"k")?.as_deref(), Some(b"before".as_slice()));
+            branches.unpin_history(dataset, base, kind, &id)?;
+        }
+        assert_eq!(branches.prune_history_through(None)?, 1);
+        let snap = store.snapshot()?;
+        for prefix in [
+            pins::PREFIX,
+            branch::keys::HIST,
+            branch::keys::HIST_GEN,
+            branch::keys::TS,
+        ] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_release_reopens_with_protected_pairs_and_retries() -> model::Result<()> {
+    use contracts::branch_cow::pins::HistoryPinKind;
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("interrupted-release.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let branches = BranchStore::new(open_test_store(&image, 64 << 20), format.clone());
+    let base = branches.put_main(b"k", b"before")?;
+    let id = BranchId::parse("protected")?;
+    branches.pin_history(DatasetId(9), base, HistoryPinKind::PitSaga, &id)?;
+    let latest = branches.put_main(b"k", b"after")?;
+    let interrupted = branches.with_durability(Arc::new(
+        object_history_index::InterruptAfterCutRelease::default(),
+    ));
+    assert!(matches!(
+        interrupted.prune_history_through(None),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    drop(interrupted);
+    let store = Arc::new(Store::open(&[image], Limits::default())?);
+    let branches = BranchStore::new(Arc::clone(&store), format);
+    for generation in [base, latest] {
+        let (hist, index) = branch::keys::branch_hist_pair_keys(b"k", generation)?;
+        let snap = store.snapshot()?;
+        assert!(snap.get(&hist)?.is_some() && snap.get(&index)?.is_some());
+    }
+    assert_eq!(branches.prune_history_through(None)?, 1);
+    assert_eq!(
+        branch::read_base_at(&store.snapshot()?, None, base, b"k")?.as_deref(),
+        Some(b"before".as_slice())
+    );
+    branches.unpin_history(DatasetId(9), base, HistoryPinKind::PitSaga, &id)?;
+    assert_eq!(branches.prune_history_through(None)?, 1);
+    for prefix in [branch::keys::HIST, branch::keys::HIST_GEN, branch::keys::TS] {
+        assert!(
+            store
+                .snapshot()?
+                .scan_prefix(prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn receipt_roots_require_an_object_domain_and_valid_payload() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("roots.img"), 64 << 20);
+    let branches = BranchStore::new(
+        Arc::clone(&store),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let id = BranchId::parse("roots")?;
+    create_branch(&branches, &id, None, BranchScope::Bucket("bucket".into()))?;
+    let view = branches.open_view(&id, None)?;
+    let receipt = model::PreparedReceipt {
+        dataset_id: DatasetId(1),
+        operation_id: OperationId(17),
+        content_hash: model::ChunkId::from_bytes(b"real"),
+        logical_bytes: 4,
+    };
+    let key = contracts::branch_cow::branch_obj_key(receipt.dataset_id, "real")?;
+    let magic = contracts::branch::BRANCH_RECEIPT_MAGIC;
+    view.put(b"app/short", magic)?;
+    let full = contracts::branch_cow::encode_object_preimage_bytes(Some((&receipt, b"meta")))?;
+    view.put(b"app/complete", &full)?;
+    assert!(view.put_receipt(b"app/invalid", &receipt, b"").is_err());
+    view.put_receipt(&key, &receipt, b"meta")?;
+    let roots = || -> model::Result<_> {
+        let mut found = Vec::new();
+        visit_branch_live_receipts(&store.snapshot()?, &mut |root| {
+            found.push(root.receipt);
+            Ok(())
+        })?;
+        Ok(found)
+    };
+    assert_eq!(roots()?, [receipt]);
+    for bad in [magic, &full[..full.len() - 1], b"wrong magic"] {
+        view.put(&key, bad)?;
+        assert!(matches!(roots(), Err(model::Error::Corruption(_))));
+    }
+    Ok(())
+}
+
+#[test]
 fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("mutation.img"), 64 << 20);
-    store.transaction(|tx| tx.put(b"obj/base", b"main-value"))?;
+    let child_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "child")?;
+    let new_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "new")?;
+    let base_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "base")?;
+    store.transaction(|tx| tx.put(&base_key, b"main-value"))?;
     let branches = BranchStore::new(
         Arc::clone(&store),
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
@@ -284,31 +460,32 @@ fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<(
     let parent = BranchId::parse("mutation/parent")?;
     create_branch(&branches, &parent, None, BranchScope::Bucket("b".into()))?;
     let view = branches.open_view(&parent, None)?;
+    let suffix = contracts::branch_cow::encode_receipt_entry_meta(None, b"meta")?;
     let put = |view: &BranchOverlayView, key: &[u8]| {
-        view.put_receipt_with(key, &receipt, b"meta", |raw| Ok(raw.map(<[u8]>::to_vec)))
+        view.put_receipt_with(key, &receipt, &suffix, |raw| Ok(raw.map(<[u8]>::to_vec)))
     };
     // The domain sees the exact inherited value, or absence, before publication.
     assert_eq!(
-        put(&view, b"obj/base")?.as_deref(),
+        put(&view, &base_key)?.as_deref(),
         Some(b"main-value".as_slice())
     );
-    assert_eq!(put(&view, b"obj/new")?, None);
-    assert_eq!(put(&view, b"obj/new")?, view.get(b"obj/new")?);
+    assert_eq!(put(&view, &new_key)?, None);
+    assert_eq!(put(&view, &new_key)?, view.get(&new_key)?);
     // A low-level overlay tombstone masks the key. Object-level deletion records are
     // values interpreted by the object service instead, not by the generic overlay.
-    view.delete(b"obj/new")?;
-    assert_eq!(put(&view, b"obj/new")?, None);
-    view.delete(b"obj/base")?;
-    assert_eq!(put(&view, b"obj/base")?, None);
+    view.delete(&new_key)?;
+    assert_eq!(put(&view, &new_key)?, None);
+    view.delete(&base_key)?;
+    assert_eq!(put(&view, &base_key)?, None);
 
-    let before = view.get(b"obj/new")?;
-    let rejected = view.put_receipt_with(b"obj/new", &receipt, b"different-meta", |_| {
+    let before = view.get(&new_key)?;
+    let rejected = view.put_receipt_with(&new_key, &receipt, &suffix, |_| {
         Err::<(), _>(model::Error::Conflict(
             "inspection rejected publication".into(),
         ))
     });
     assert!(matches!(rejected, Err(model::Error::Conflict(_))));
-    assert_eq!(view.get(b"obj/new")?, before);
+    assert_eq!(view.get(&new_key)?, before);
 
     // A child resolves through its parent overlay chain.
     let child = BranchId::parse("mutation/child")?;
@@ -319,10 +496,10 @@ fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<(
         BranchScope::Bucket("b".into()),
     )?;
     let child_view = branches.open_view(&child, None)?;
-    assert_eq!(put(&child_view, b"obj/new")?, before);
-    assert_eq!(put(&child_view, b"obj/child")?, None);
+    assert_eq!(put(&child_view, &new_key)?, before);
+    assert_eq!(put(&child_view, &child_key)?, None);
     // The parent did not observe the child's writes.
-    assert_eq!(put(&view, b"obj/child")?, None);
+    assert_eq!(put(&view, &child_key)?, None);
     Ok(())
 }
 
@@ -388,7 +565,7 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
             tx.put(&key, &stage.encode())
         })?;
         branches.open_view(&branch_id, None)?.put_receipt(
-            b"branch-only-obj",
+            &contracts::branch_cow::branch_obj_key(dataset, "branch-only-obj")?,
             &branch_receipt,
             b"meta",
         )?;
@@ -492,6 +669,14 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
         "history retained by a timestamp-only cut must survive pin expiry and ordinary pruning"
     );
     drop(snap);
+    OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    drop((branches, pool));
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let branches = BranchStore::new(
+        pool.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let ts_only_view =
         branches.open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(1_000)))?;
     let ts_only_meta = ts_only_view
@@ -500,6 +685,14 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
     let (ts_only_receipt, _) =
         super::keys::decode_receipt_payload(&ts_only_meta)?.ok_or(model::Error::NotFound)?;
     assert_eq!(ts_only_receipt, base_receipt);
+    let mut bytes = Vec::new();
+    pool.blob().read_range(
+        &ts_only_receipt,
+        0,
+        ts_only_receipt.logical_bytes,
+        &mut bytes,
+    )?;
+    assert_eq!(bytes, base_payload);
     drop(ts_only_view);
 
     // Explicit release removes both the timestamp cut and the retained history, allowing GC.

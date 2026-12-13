@@ -2,14 +2,14 @@
 
 use contracts::{
     BlobPort, NamespacePort,
-    branch::{BRANCH_RECEIPT_MAGIC, BranchSelector},
+    branch::BranchSelector,
     branch_cow::{
         BRANCH_OBJ_PREFIX, BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED, branch_obj_key,
         branch_obj_prefix, encode_deleted_object_entry, encode_object_preimage_bytes,
     },
 };
 use model::{
-    ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
+    DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
 };
 
 const TAG_DELETED: u8 = BRANCH_OBJ_TAG_DELETED;
@@ -95,31 +95,30 @@ pub(crate) fn encode_receipt_entry_meta(
     contracts::branch_cow::encode_receipt_entry_meta(modified_secs, application_metadata)
 }
 
-fn decode_receipt_payload_bytes(raw: &[u8]) -> Result<Option<(PreparedReceipt, &[u8])>> {
-    const HEADER: usize = BRANCH_RECEIPT_MAGIC.len() + 8 + 16 + 32 + 8;
-    let Some(rest) = raw.strip_prefix(BRANCH_RECEIPT_MAGIC) else {
-        return Ok(None);
-    };
-    if rest.len() < HEADER - BRANCH_RECEIPT_MAGIC.len() {
-        return Err(Error::Corruption("truncated branch receipt payload".into()));
-    }
-    let dataset_id = DatasetId(model::binary::read_u64_be(&rest[..8])?);
-    let operation_id = model::OperationId(model::binary::read_u128_be(&rest[8..24])?);
-    let content_hash = ChunkId(model::binary::read_bytes::<32>(&rest[24..56])?);
-    let logical_bytes = model::binary::read_u64_be(&rest[56..64])?;
-    Ok(Some((
-        PreparedReceipt {
-            dataset_id,
-            operation_id,
-            content_hash,
-            logical_bytes,
+pub fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
+    Ok(match decode_branch_record(raw)? {
+        None => BranchObjectEntry::Deleted,
+        Some(record) => BranchObjectEntry::LiveReceipt {
+            modified_secs: record.modified_secs,
+            application_metadata: record.metadata.to_vec(),
+            receipt: record.receipt,
         },
-        &rest[64..],
-    )))
+    })
 }
 
-pub fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
-    if let Some((receipt, meta_bytes)) = decode_receipt_payload_bytes(raw)? {
+/// Validate the complete object record without copying metadata during GC.
+pub fn decode_branch_receipt(raw: &[u8]) -> Result<Option<PreparedReceipt>> {
+    Ok(decode_branch_record(raw)?.map(|record| record.receipt))
+}
+
+struct BranchRecord<'a> {
+    receipt: PreparedReceipt,
+    modified_secs: Option<u64>,
+    metadata: &'a [u8],
+}
+
+fn decode_branch_record(raw: &[u8]) -> Result<Option<BranchRecord<'_>>> {
+    if let Some((receipt, meta_bytes)) = contracts::branch_cow::decode_receipt_payload(raw)? {
         if meta_bytes.len() < 13 {
             return Err(Error::Corruption("truncated branch receipt meta".into()));
         }
@@ -133,11 +132,11 @@ pub fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
         if meta_len > MAX_META_BYTES || meta_bytes.len() != 13 + meta_len {
             return Err(Error::Corruption("invalid branch receipt meta len".into()));
         }
-        return Ok(BranchObjectEntry::LiveReceipt {
+        return Ok(Some(BranchRecord {
             modified_secs,
-            application_metadata: meta_bytes[13..].to_vec(),
+            metadata: &meta_bytes[13..],
             receipt,
-        });
+        }));
     }
 
     let Some(rest) = raw.strip_prefix(BRANCH_OBJ_RECORD_MAGIC) else {
@@ -153,7 +152,7 @@ pub fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
             if !body.is_empty() {
                 return Err(Error::Corruption("invalid branch object delete tag".into()));
             }
-            Ok(BranchObjectEntry::Deleted)
+            Ok(None)
         }
         _ => Err(Error::Corruption("unknown branch object tag".into())),
     }
@@ -189,7 +188,8 @@ pub(crate) fn entry_to_object_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{OperationDecision, OperationId};
+    use contracts::branch::BRANCH_RECEIPT_MAGIC;
+    use model::{ChunkId, OperationDecision, OperationId};
     use std::{
         io::{Read, Write},
         sync::Arc,

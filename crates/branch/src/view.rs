@@ -134,14 +134,26 @@ pub fn read_base_at(
     if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;
         let after = keys::branch_hist_key(key, as_of_gen)?;
-        let page = snap.scan_prefix(&hist_pfx, Some(&after), 1)?;
-        if let Some((hkey, hval)) = page.entries.first()
-            && hkey.starts_with(&hist_pfx)
-        {
-            return match keys::decode_overlay_value(hval)? {
-                OverlayEntry::Live(bytes) => Ok(Some(Bytes::copy_from_slice(bytes))),
-                OverlayEntry::Tombstone => Ok(None),
-            };
+        // Binary keys may contain the separator, so a prefix hit can belong
+        // to a longer key. Only interpret the matching preimage's value.
+        let found =
+            volume::PageCursorIter::from_fetcher(&hist_pfx, 8, |cursor: Option<&[u8]>, limit| {
+                snap.scan_prefix(&hist_pfx, cursor.or(Some(&after)), limit)
+            })
+            .visit_until(|candidate, value| {
+                let (user_key, generation) = keys::decode_branch_hist_key(candidate)?;
+                if user_key != key || generation <= as_of_gen {
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                Ok(std::ops::ControlFlow::Break(
+                    match keys::decode_overlay_value(value)? {
+                        OverlayEntry::Live(bytes) => Some(Bytes::copy_from_slice(bytes)),
+                        OverlayEntry::Tombstone => None,
+                    },
+                ))
+            })?;
+        if let Some(value) = found {
+            return Ok(value);
         }
     }
     Ok(snap.get(key)?.map(Bytes::from_owner))

@@ -8,8 +8,7 @@
 use crate::{MetadataStore, format::OperationRecord};
 use contracts::branch_cow::{
     BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, HistoryChangeKind,
-    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_overlay_value,
-    encode_object_preimage_bytes, pins,
+    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_object_preimage, pins,
 };
 use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
 
@@ -163,13 +162,13 @@ impl MetadataStore {
             for preimage in preimages {
                 let obj_key = branch_obj_key(preimage.dataset, &preimage.key)?;
                 let (hist_key, gen_key) = branch_hist_pair_keys(&obj_key, write_gen)?;
-                let payload = encode_object_preimage_bytes(
+                let encoded = encode_live_object_preimage(
                     preimage
                         .previous
                         .as_ref()
                         .map(|(receipt, meta)| (receipt, meta.as_slice())),
+                    volume::tree::MAX_VALUE_BYTES,
                 )?;
-                let encoded = encode_live_overlay_value(&payload, volume::tree::MAX_VALUE_BYTES)?;
                 raw.put(&hist_key, &encoded)?;
                 raw.put(&gen_key, &preimage.change.encode())?;
                 #[cfg(test)]

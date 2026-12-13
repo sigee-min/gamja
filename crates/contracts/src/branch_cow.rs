@@ -192,62 +192,181 @@ pub fn encode_live_overlay_value(payload: &[u8], max_value_bytes: usize) -> Resu
 /// Encode an object branch deletion/absence marker (`GJBO0001 || 0`).
 pub fn encode_deleted_object_entry() -> Vec<u8> {
     let mut out = Vec::with_capacity(BRANCH_OBJ_RECORD_MAGIC.len() + 1);
-    out.extend_from_slice(BRANCH_OBJ_RECORD_MAGIC);
-    out.push(BRANCH_OBJ_TAG_DELETED);
+    append_deleted_object(&mut out);
     out
 }
 
-/// Encode the metadata suffix of a receipt-backed branch object record.
-pub fn encode_receipt_entry_meta(
-    modified_secs: Option<u64>,
-    application_metadata: &[u8],
-) -> Result<Vec<u8>> {
-    model::validate_meta(application_metadata)?;
-    let mut out = Vec::with_capacity(1 + 8 + 4 + application_metadata.len());
-    out.push(u8::from(modified_secs.is_some()));
-    out.extend_from_slice(&modified_secs.unwrap_or_default().to_be_bytes());
-    out.extend_from_slice(
-        &model::binary::checked_u32_len(
-            application_metadata.len(),
-            "branch receipt application metadata",
-        )?
-        .to_be_bytes(),
-    );
-    out.extend_from_slice(application_metadata);
-    Ok(out)
+fn append_deleted_object(out: &mut Vec<u8>) {
+    out.extend_from_slice(BRANCH_OBJ_RECORD_MAGIC);
+    out.push(BRANCH_OBJ_TAG_DELETED);
 }
 
-/// Encode a receipt-backed object pre-image payload (`GJBR0001 || receipt || meta`).
-pub fn encode_object_receipt_preimage(
-    receipt: &PreparedReceipt,
-    application_metadata: &[u8],
-) -> Result<Vec<u8>> {
-    let meta = encode_receipt_entry_meta(None, application_metadata)?;
-    let mut out = Vec::with_capacity(BRANCH_RECEIPT_MAGIC.len() + 8 + 16 + 32 + 8 + meta.len());
+const RECEIPT_HEADER_BYTES: usize = BRANCH_RECEIPT_MAGIC.len() + 8 + 16 + 32 + 8;
+
+const OBJECT_META_HEADER_BYTES: usize = 1 + 8 + 4;
+
+fn append_receipt(out: &mut Vec<u8>, receipt: &PreparedReceipt) {
     out.extend_from_slice(BRANCH_RECEIPT_MAGIC);
     out.extend_from_slice(&receipt.dataset_id.0.to_be_bytes());
     out.extend_from_slice(&receipt.operation_id.0.to_be_bytes());
     out.extend_from_slice(&receipt.content_hash.0);
     out.extend_from_slice(&receipt.logical_bytes.to_be_bytes());
-    out.extend_from_slice(&meta);
+}
+
+/// Encode a receipt with an opaque, domain-owned suffix.
+pub fn encode_receipt_payload(
+    receipt: &PreparedReceipt,
+    suffix: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let total = RECEIPT_HEADER_BYTES
+        .checked_add(suffix.len())
+        .filter(|&n| n <= limit)
+        .ok_or_else(|| {
+            Error::InvalidArgument("branch receipt payload exceeds value limit".into())
+        })?;
+    let mut out = Vec::with_capacity(total);
+    append_receipt(&mut out, receipt);
+    out.extend_from_slice(suffix);
     Ok(out)
 }
 
-/// Encode an object's pre-mutation COW history payload:
-/// - `None` (object did not exist before the `main` write) -> encoded deletion marker
-/// - `Some((receipt, metadata))` -> receipt + metadata header
-pub fn encode_object_preimage_bytes(
-    preimage: Option<(&PreparedReceipt, &[u8])>,
-) -> Result<Vec<u8>> {
-    match preimage {
-        None => Ok(encode_deleted_object_entry()),
-        Some((receipt, metadata)) => encode_object_receipt_preimage(receipt, metadata),
+/// Decode a receipt-tagged branch overlay value if it carries [`BRANCH_RECEIPT_MAGIC`].
+pub fn decode_receipt_payload(bytes: &[u8]) -> Result<Option<(PreparedReceipt, &[u8])>> {
+    let Some(rest) = bytes.strip_prefix(BRANCH_RECEIPT_MAGIC) else {
+        return Ok(None);
+    };
+    if rest.len() < RECEIPT_HEADER_BYTES - BRANCH_RECEIPT_MAGIC.len() {
+        return Err(Error::Corruption("truncated branch receipt payload".into()));
     }
+    let dataset_id = DatasetId(model::binary::read_u64_be(&rest[..8])?);
+    let operation_id = model::OperationId(model::binary::read_u128_be(&rest[8..24])?);
+    let content_hash = model::ChunkId(model::binary::read_bytes::<32>(&rest[24..56])?);
+    let logical_bytes = model::binary::read_u64_be(&rest[56..64])?;
+    Ok(Some((
+        PreparedReceipt {
+            dataset_id,
+            operation_id,
+            content_hash,
+            logical_bytes,
+        },
+        &rest[64..],
+    )))
+}
+
+fn append_object_meta(out: &mut Vec<u8>, modified_secs: Option<u64>, meta: &[u8]) {
+    out.push(u8::from(modified_secs.is_some()));
+    out.extend_from_slice(&modified_secs.unwrap_or_default().to_be_bytes());
+    // Validated against MAX_META_BYTES before allocation.
+    out.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    out.extend_from_slice(meta);
+}
+
+/// Encode the metadata suffix of a receipt-backed branch object record.
+pub fn encode_receipt_entry_meta(modified_secs: Option<u64>, meta: &[u8]) -> Result<Vec<u8>> {
+    model::validate_meta(meta)?;
+    let mut out = Vec::with_capacity(OBJECT_META_HEADER_BYTES + meta.len());
+    append_object_meta(&mut out, modified_secs, meta);
+    Ok(out)
+}
+
+fn object_preimage(
+    prefix: &[u8],
+    previous: Option<(&PreparedReceipt, &[u8])>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let payload_len = match previous {
+        Some((_, meta)) => {
+            model::validate_meta(meta)?;
+            RECEIPT_HEADER_BYTES + OBJECT_META_HEADER_BYTES + meta.len()
+        }
+        None => BRANCH_OBJ_RECORD_MAGIC.len() + 1,
+    };
+    let total = prefix
+        .len()
+        .checked_add(payload_len)
+        .filter(|&n| n <= limit)
+        .ok_or_else(|| {
+            Error::InvalidArgument("branch overlay value exceeds tree value limit".into())
+        })?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(prefix);
+    if let Some((receipt, meta)) = previous {
+        append_receipt(&mut out, receipt);
+        append_object_meta(&mut out, None, meta);
+    } else {
+        append_deleted_object(&mut out);
+    }
+    Ok(out)
+}
+
+/// Encode an object preimage without its enclosing overlay tag.
+pub fn encode_object_preimage_bytes(
+    previous: Option<(&PreparedReceipt, &[u8])>,
+) -> Result<Vec<u8>> {
+    object_preimage(&[], previous, usize::MAX)
+}
+
+/// Write the live tag, receipt and borrowed metadata directly into the final history value.
+pub fn encode_live_object_preimage(
+    previous: Option<(&PreparedReceipt, &[u8])>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    object_preimage(&[OVERLAY_LIVE], previous, limit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_object_preimages_use_one_exact_size_buffer() -> Result<()> {
+        let receipt = PreparedReceipt {
+            dataset_id: DatasetId(7),
+            operation_id: model::OperationId(42),
+            content_hash: model::ChunkId::from_bytes(b"content"),
+            logical_bytes: 7,
+        };
+        for len in [0, 127, model::MAX_META_BYTES] {
+            let meta = vec![0x5a; len];
+            let expected = [
+                &[OVERLAY_LIVE][..],
+                BRANCH_RECEIPT_MAGIC,
+                &7u64.to_be_bytes(),
+                &42u128.to_be_bytes(),
+                &receipt.content_hash.0,
+                &7u64.to_be_bytes(),
+                &[0; 9],
+                &(len as u32).to_be_bytes(),
+                &meta,
+            ]
+            .concat();
+            let previous = Some((&receipt, meta.as_slice()));
+            let encoded = encode_live_object_preimage(previous, expected.len())?;
+            assert_eq!(encoded, expected);
+            assert_eq!(encoded.capacity(), encoded.len());
+            assert_eq!(encode_object_preimage_bytes(previous)?, &encoded[1..]);
+            assert!(encode_live_object_preimage(previous, expected.len() - 1).is_err());
+            let (decoded, suffix) = decode_receipt_payload(&encoded[1..])?.unwrap();
+            assert_eq!(decoded, receipt);
+            assert_eq!(
+                suffix.as_ptr(),
+                encoded[1 + RECEIPT_HEADER_BYTES..].as_ptr()
+            );
+            assert_eq!(&suffix[OBJECT_META_HEADER_BYTES..], meta);
+        }
+        assert!(
+            encode_live_object_preimage(
+                Some((&receipt, &vec![0; model::MAX_META_BYTES + 1])),
+                usize::MAX
+            )
+            .is_err()
+        );
+        let deleted = encode_live_overlay_value(&encode_deleted_object_entry(), usize::MAX)?;
+        assert_eq!(encode_live_object_preimage(None, deleted.len())?, deleted);
+        assert!(encode_live_object_preimage(None, deleted.len() - 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn dataset_prefix_appends_in_place_and_matches_full_key() -> Result<()> {

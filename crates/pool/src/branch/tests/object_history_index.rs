@@ -59,6 +59,8 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
         );
     }
     drop(before_prune);
+    assert_eq!(branches.prune_history_through(None)?, 0);
+    branches.release_snapshot_anchor("sk-object-index", 1)?;
 
     assert_eq!(
         branches.prune_history_through(Some(changes[0].generation))?,
@@ -85,7 +87,7 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
 }
 
 #[derive(Default)]
-struct InterruptAfterCutRelease(AtomicUsize);
+pub(super) struct InterruptAfterCutRelease(AtomicUsize);
 
 impl KvDurabilityPort for InterruptAfterCutRelease {
     fn before_write(&self, _scope_id: u64) -> model::Result<()> {

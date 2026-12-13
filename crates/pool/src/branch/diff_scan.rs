@@ -90,7 +90,7 @@ pub(super) fn scan_typed_page(
                         ctx.source_ref.base_generation,
                         dataset,
                         pins::HistoryPinKind::Branch,
-                        ctx.source_ref.branch_id.as_str(),
+                        &ctx.source_ref.branch_id,
                     ))?
                     .is_none()
             {
