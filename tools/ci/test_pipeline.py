@@ -1271,38 +1271,46 @@ class CacheReplayTests(unittest.TestCase):
                 return subprocess.run(["sccache", *args], env=env | extra, cwd=tmp, timeout=15,
                                       capture_output=True, check=True).stdout
 
+            def replay(hits):
+                run("--zero-stats")
+                start = time.monotonic()
+                for name, expr in (("base", "2" if scenario == "shared" else "1"),
+                                   ("leaf", "base::value()+2" if scenario == "leaf" else "base::value()+1"),
+                                   ("peer", "base::value()")):
+                    (root / f"{name}.rs").write_text("pub fn value()->u32{" + expr + "}")
+                    args = [] if name == "base" else ["--extern", f"base={root}/libbase.rlib"]
+                    if scenario == "global":
+                        args.extend(["-C", "opt-level=1"])
+                    out = root / f"lib{name}.rlib"
+                    out.unlink(missing_ok=True)
+                    run("rustc", "--crate-name", name, "--crate-type", "rlib", "--emit=dep-info,link",
+                        "--out-dir", tmp, *args, name + ".rs")
+                    self.assertGreater(out.stat().st_size, 0)
+                stats = json.loads(run("--show-stats", "--stats-format=json"))["stats"]
+                self.assertEqual(sum(stats["cache_hits"]["counts"].values()), hits, scenario)
+                self.assertEqual(sum(stats["cache_misses"]["counts"].values()), 3 - hits, scenario)
+                if scenario != "cold":
+                    self.assertEqual(set(calls), {"GetCacheEntryDownloadURL"})
+                print(f"loopback {scenario} hits={hits}/3 bytes={sum(sizes)} wall={time.monotonic()-start:.3f}s")
+                calls.clear()
+                sizes.clear()
+
             try:
                 self.assertIn(compiler.VERSION, run("--version").decode())
-                for scenario, hits in (("cold", 0), ("warm", 3), ("leaf", 2), ("shared", 0),
-                                       ("global", 0), ("corrupt", 0), ("outage", 0)):
-                    calls.clear()
-                    sizes.clear()
-                    env["SCCACHE_SERVER_UDS"] = str(root / scenario)
+                # Reuse compiler discovery and hashing across read-only replays.
+                # Only the cold server may populate the loopback cache.
+                readonly = (("warm", 3), ("leaf", 2), ("shared", 0), ("global", 0),
+                            ("corrupt", 0), ("outage", 0))
+                for mode, cases in (("READ_WRITE", (("cold", 0),)), ("READ_ONLY", readonly)):
+                    scenario = "startup"
+                    env["SCCACHE_SERVER_UDS"] = str(root / mode)
                     run("--start-server", SCCACHE_GHA_ENABLED="on", ACTIONS_CACHE_SERVICE_V2="true",
-                        SCCACHE_GHA_RW_MODE="READ_WRITE" if scenario == "cold" else "READ_ONLY",
-                        ACTIONS_RUNTIME_TOKEN="fixture", ACTIONS_RESULTS_URL=url)
+                        SCCACHE_GHA_RW_MODE=mode, ACTIONS_RUNTIME_TOKEN="fixture", ACTIONS_RESULTS_URL=url)
                     try:
-                        start = time.monotonic()
-                        for name, expr in (("base", "2" if scenario == "shared" else "1"),
-                                           ("leaf", "base::value()+2" if scenario == "leaf" else "base::value()+1"),
-                                           ("peer", "base::value()")):
-                            (root / f"{name}.rs").write_text("pub fn value()->u32{" + expr + "}")
-                            args = [] if name == "base" else ["--extern", f"base={root}/libbase.rlib"]
-                            if scenario == "global":
-                                args.extend(["-C", "opt-level=1"])
-                            out = root / f"lib{name}.rlib"
-                            out.unlink(missing_ok=True)
-                            run("rustc", "--crate-name", name, "--crate-type", "rlib", "--emit=dep-info,link",
-                                "--out-dir", tmp, *args, name + ".rs")
-                            self.assertGreater(out.stat().st_size, 0)
-                        stats = json.loads(run("--show-stats", "--stats-format=json"))["stats"]
+                        for scenario, hits in cases:
+                            replay(hits)
                     finally:
                         run("--stop-server")
-                    self.assertEqual(sum(stats["cache_hits"]["counts"].values()), hits, scenario)
-                    self.assertEqual(sum(stats["cache_misses"]["counts"].values()), 3 - hits, scenario)
-                    if scenario != "cold":
-                        self.assertEqual(set(calls), {"GetCacheEntryDownloadURL"})
-                    print(f"loopback {scenario} hits={hits}/3 bytes={sum(sizes)} wall={time.monotonic()-start:.3f}s")
             finally:
                 server.shutdown()
 
@@ -1374,7 +1382,10 @@ class TierTests(unittest.TestCase):
             (crate / "src").mkdir(parents=True)
             (crate / "tests").mkdir()
             (root / "Cargo.toml").write_text('[workspace]\nmembers=["apps/*"]\nresolver="3"\n')
-            (crate / "Cargo.toml").write_text('[package]\nname="orchard"\nversion="0.1.0"\nedition="2024"\n')
+            # The integration suite runs the executable. No empty unit harness is needed.
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname="orchard"\nversion="0.1.0"\nedition="2024"\n'
+                '[[bin]]\nname="orchard"\npath="src/main.rs"\ntest=false\n')
             (crate / "src/main.rs").write_text('fn main() { println!("fruit"); }')
             (crate / "tests/fruit.txt").write_text("fruit")
             (crate / "tests/harvest.rs").write_text(
@@ -1392,7 +1403,8 @@ class TierTests(unittest.TestCase):
                                         for profile, case in (("heavy", "soak"), ("durability", "restart"))))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("SCCACHE_", "RUSTC_", "CARGO_TARGET_"))}
             # Keep this dependency-free fixture off the concurrent workspace build's package lock.
-            env.update(CARGO_NET_OFFLINE="true", CARGO_HOME=str(root / ".cargo-home"))
+            env.update(CARGO_NET_OFFLINE="true", CARGO_HOME=str(root / ".cargo-home"),
+                       CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
                     tiers, "CONFIG", config), mock.patch.object(
                     planning, "load_timings", return_value=dict(timing.load_timings(), profile_sample={
