@@ -1726,15 +1726,8 @@ fn scoped_req(name: &str) -> CreateStackReq {
     }
 }
 
-#[test]
-fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
-    let fx = K4Fixture::open_new(1_700_000_100_000);
-    fx.create_bucket("scope-photos");
-    let east = alice_ctx();
-    let west = StackAuthContext::new("alice", "root", "us-west-2");
-    let other = StackAuthContext::new("alice", "other", "us-east-1");
-    let name = "scope-crash";
-    let crashing = StackBranchService::new(StackBranchDeps {
+fn crashing_stack(fx: &K4Fixture) -> StackBranchService {
+    StackBranchService::new(StackBranchDeps {
         branch_router: fx.branch_router.clone(),
         catalog: fx.catalog.clone(),
         table_router: fx.table_router.clone(),
@@ -1747,7 +1740,18 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
             SagaFaultAction::SimulateCrash
         }
         _ => SagaFaultAction::Continue,
-    }));
+    }))
+}
+
+#[test]
+fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let east = alice_ctx();
+    let west = StackAuthContext::new("alice", "root", "us-west-2");
+    let other = StackAuthContext::new("alice", "other", "us-east-1");
+    let name = "scope-crash";
+    let crashing = crashing_stack(&fx);
     crashing.create(&east, scoped_req(name)).unwrap_err();
     let reg = &fx.stack.registry;
     let before = reg.get(&east, name).unwrap().unwrap();
@@ -1936,4 +1940,132 @@ fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
         .unwrap();
     fx.stack.delete(&ctx, name).unwrap();
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+}
+
+#[test]
+fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let ctx = alice_ctx();
+    let reg = &fx.stack.registry;
+    let expected = ["snap-b", "snap-c", "snap-e"];
+    for name in expected {
+        fx.stack.create(&ctx, scoped_req(name)).unwrap();
+    }
+    let mut foreign = reg.get(&ctx, expected[0]).unwrap().unwrap();
+    foreign.stack.region = "us-west-2".into();
+    for prefix in ["snap-a", "snap-f"] {
+        for i in 0..105 {
+            foreign.stack.name = format!("{prefix}-foreign-{i:03}");
+            reg.insert_creating(&foreign).unwrap();
+        }
+    }
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut empty_pages = 0;
+    for _ in 0..16 {
+        let before = reg.list_queries.load(Ordering::Relaxed);
+        let page = fx
+            .stack
+            .list(
+                &ctx,
+                ListStackReq {
+                    prefix: Some("snap-".into()),
+                    page: PageReq {
+                        limit: Some(1),
+                        cursor: cursor.take(),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.list_queries.load(Ordering::Relaxed) - before, 1);
+        assert!(page.items.len() <= 1);
+        seen.extend(page.items.into_iter().map(|stack| stack.name));
+        cursor = page.next_cursor;
+        let Some(token) = &cursor else { break };
+        assert_eq!(token.len(), 26);
+        assert!(token.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if seen.is_empty() {
+            empty_pages += 1;
+        }
+    }
+    assert!(cursor.is_none());
+    assert!(empty_pages > 0);
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn reconcile_resumes_after_a_full_batch_without_regions() {
+    use contracts::table::platform_specs::{branch_stack_attrs as attrs, branch_stack_pk};
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let ctx = alice_ctx();
+    let name = "valid-crash";
+    crashing_stack(&fx)
+        .create(&ctx, scoped_req(name))
+        .unwrap_err();
+    let reg = &fx.stack.registry;
+    let table_id = reg.existing_table_id().unwrap().unwrap();
+    let read = |pk| {
+        fx.table_router
+            .get_item(&GetItemReq {
+                table_id,
+                key: TableKey {
+                    pk: KeyScalar::String(pk),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .unwrap()
+    };
+    let mut template = read(branch_stack_pk(&ctx.account, name));
+    template.remove(attrs::REGION);
+    template.insert(
+        attrs::UPDATED_AT_MS.into(),
+        AttributeValue::N((fx.clock.now_ms() - 1).to_string()),
+    );
+    let mut malformed = Vec::new();
+    for i in 0..64 {
+        let bad_name = format!("bad-{i:02}");
+        let pk = branch_stack_pk(&ctx.account, &bad_name);
+        let mut item = template.clone();
+        item.insert(attrs::PK.into(), AttributeValue::S(pk.clone()));
+        item.insert(attrs::STACK_NAME.into(), AttributeValue::S(bad_name));
+        fx.table_router
+            .put_item(&PutItemReq {
+                table_id,
+                item: item.clone(),
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+        malformed.push((pk, item));
+    }
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    assert_eq!(
+        fx.stack.reconcile_once().unwrap(),
+        ReconcileReport::default()
+    );
+    assert_eq!(
+        reg.get(&ctx, name).unwrap().unwrap().stack.state,
+        StackState::Creating
+    );
+    assert_eq!(
+        fx.stack.reconcile_once().unwrap(),
+        ReconcileReport {
+            resumed_creating: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        reg.get(&ctx, name).unwrap().unwrap().stack.state,
+        StackState::Ready
+    );
+    for (pk, original) in malformed {
+        assert_eq!(read(pk), original);
+    }
 }

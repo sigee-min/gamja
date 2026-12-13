@@ -5,7 +5,7 @@
 use contracts::{
     branch_stack::{
         Page, PageReq, StackAuthContext, StackBranchError, StackBranchResult, StackMember,
-        StackRef, StackShardCut, StackState, stack_arn,
+        StackRef, StackShardCut, StackState, generate_stack_ulid, stack_arn,
     },
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq,
@@ -17,7 +17,8 @@ use contracts::{
         },
     },
 };
-use model::Error;
+use model::{Error, cache::ShardedCache};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
@@ -33,12 +34,24 @@ pub(super) struct StackRow {
     pub(super) shard_cuts: Vec<StackShardCut>,
 }
 
+#[derive(Clone)]
+struct ListCursor {
+    region: String,
+    prefix: Option<String>,
+    key: TableKey,
+}
+
 /// Platform-table registry adapter for `_gamja.branch.stacks`.
 pub(super) struct StackRegistry {
     table: Arc<dyn TablePort>,
     ensure: Arc<dyn PlatformTableEnsurePort>,
     directory: Arc<dyn PartitionDirectoryPort>,
     table_id: OnceLock<TableId>,
+    // Keep physical GSI keys private. Eviction or Agent restart requires a fresh list.
+    cursors: ShardedCache<String, ListCursor>,
+    recovery: Mutex<BTreeMap<&'static str, TableKey>>,
+    #[cfg(test)]
+    pub(super) list_queries: std::sync::atomic::AtomicUsize,
 }
 
 impl StackRegistry {
@@ -52,6 +65,10 @@ impl StackRegistry {
             ensure,
             directory,
             table_id: OnceLock::new(),
+            cursors: ShardedCache::new(4096),
+            recovery: Mutex::default(),
+            #[cfg(test)]
+            list_queries: Default::default(),
         }
     }
 
@@ -181,7 +198,8 @@ impl StackRegistry {
             }
             None => format!("{} = :acc", attrs::ACCOUNT),
         };
-        let mut query = QueryReq {
+        let limit = page.effective_limit();
+        let query = QueryReq {
             table_id,
             index_name: Some(BRANCH_STACKS_BY_ACCOUNT_INDEX.to_owned()),
             key_condition: KeyCondition {
@@ -194,50 +212,63 @@ impl StackRegistry {
             expr_attr_names: BTreeMap::new(),
             consistent_read: false,
             scan_index_forward: true,
-            limit: page.effective_limit(),
+            // One bounded read even for a sparse region and a one-item page.
+            limit: limit.max(PageReq::default().effective_limit()),
             exclusive_start_key: page
                 .cursor
                 .as_deref()
-                .map(|token| decode_cursor(token, ctx, prefix))
+                .map(|token| {
+                    self.cursors
+                        .get(token)
+                        .filter(|c| {
+                            c.region == ctx.region
+                                && c.prefix.as_deref() == prefix
+                                && matches!(&c.key.pk, KeyScalar::String(a) if a == &ctx.account)
+                        })
+                        .map(|c| c.key)
+                        .ok_or_else(|| {
+                            StackBranchError::InvalidArgument("invalid stack cursor".into())
+                        })
+                })
                 .transpose()?,
         };
-        let limit = query.limit;
-        let mut items = Vec::with_capacity(limit);
-        let mut next_cursor = None;
-        loop {
-            let resp = self.table.query(&query).map_err(map_table_err)?;
-            for raw in &resp.items {
-                if !in_scope(raw, ctx) {
-                    continue;
-                }
-                if items.len() == limit {
-                    return Ok(Page { items, next_cursor });
-                }
-                items.push(decode_row(raw)?.stack);
-            }
-            let Some(key) = resp.last_evaluated_key else {
-                return Ok(Page {
-                    items,
-                    next_cursor: None,
-                });
-            };
+        #[cfg(test)]
+        self.list_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let resp = self.table.query(&query).map_err(map_table_err)?;
+        let mut visible = resp.items.iter().filter(|row| in_scope(row, ctx));
+        let items = visible
+            .by_ref()
+            .take(limit)
+            .map(|row| decode_row(row).map(|r| r.stack))
+            .collect::<StackBranchResult<Vec<_>>>()?;
+
+        // If another visible stack fits in the read batch, resume immediately after
+        // the last returned stack. Otherwise advance past all trailing foreign rows.
+        let position = match (visible.next(), items.last()) {
+            (Some(_), Some(last)) => Some(account_position(table_id, last)?),
+            _ => resp.last_evaluated_key,
+        };
+        let next_cursor = if let Some(key) = position {
             if query.exclusive_start_key.as_ref() == Some(&key) {
                 return Err(StackBranchError::Internal(
                     "stack index cursor did not advance".into(),
                 ));
             }
-            // Stop exactly on a visible row. Look ahead across foreign rows so neither
-            // their keys nor a trailing empty page escape through the public cursor.
-            if items.len() == limit {
-                if next_cursor.is_none() {
-                    next_cursor = Some(encode_cursor(&key, ctx, prefix)?);
-                    query.limit = PageReq::default().effective_limit();
-                }
-            } else {
-                query.limit = limit - items.len();
-            }
-            query.exclusive_start_key = Some(key);
-        }
+            let token = generate_stack_ulid(model::time::now_ms())?;
+            self.cursors.insert(
+                token.clone(),
+                ListCursor {
+                    region: ctx.region.clone(),
+                    prefix: prefix.map(str::to_owned),
+                    key,
+                },
+            );
+            Some(token)
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
     }
 
     /// Discovery for recovery is read-only: an empty deployment has no saga to resume.
@@ -273,6 +304,7 @@ impl StackRegistry {
             ":cutoff".to_owned(),
             AttributeValue::N(cutoff_ms.to_string()),
         );
+        let start = self.recovery.lock().get(state.as_str()).cloned();
         let resp = self
             .table
             .query(&QueryReq {
@@ -289,10 +321,20 @@ impl StackRegistry {
                 consistent_read: false,
                 scan_index_forward: true,
                 limit: limit.max(1),
-                exclusive_start_key: None,
+                exclusive_start_key: start,
             })
             .map_err(map_table_err)?;
 
+        // One page per state per sweep, even when every row lacks scope.
+        // Wrap at the end so earlier leases can become eligible again.
+        {
+            let mut recovery = self.recovery.lock();
+            if let Some(key) = resp.last_evaluated_key {
+                recovery.insert(state.as_str(), key);
+            } else {
+                recovery.remove(state.as_str());
+            }
+        }
         let mut out = Vec::with_capacity(resp.items.len());
         for raw in &resp.items {
             // One malformed scope cannot authorize recovery or block valid peers.
@@ -338,31 +380,20 @@ fn write_condition(stack: &StackRef, etag: u64) -> ConditionExpr {
     }
 }
 
-fn encode_cursor(
-    key: &TableKey,
-    ctx: &StackAuthContext,
-    prefix: Option<&str>,
-) -> StackBranchResult<String> {
-    serde_json::to_string(&(&ctx.region, prefix, key))
-        .map_err(|e| StackBranchError::Internal(format!("encode stack cursor: {e}")))
-}
-
-fn decode_cursor(
-    token: &str,
-    ctx: &StackAuthContext,
-    prefix: Option<&str>,
-) -> StackBranchResult<TableKey> {
-    let invalid = || StackBranchError::InvalidArgument("invalid stack cursor".into());
-    let (region, bound_prefix, key): (String, Option<String>, TableKey) =
-        serde_json::from_str(token).map_err(|_| invalid())?;
-    if region != ctx.region
-        || bound_prefix.as_deref() != prefix
-        || !matches!(&key.pk, KeyScalar::String(account) if account == &ctx.account)
-        || !matches!(&key.sk, Some(KeyScalar::Binary(_)))
-    {
-        return Err(invalid());
-    }
-    Ok(key)
+fn account_position(table_id: TableId, stack: &StackRef) -> StackBranchResult<TableKey> {
+    let pk = KeyScalar::String(stack.account.clone());
+    let position = table::keys::gsi_key(
+        table_id,
+        table::keys::deterministic_index_id(BRANCH_STACKS_BY_ACCOUNT_INDEX),
+        &pk,
+        Some(&KeyScalar::String(stack.name.clone())),
+        &primary_key(&stack.account, &stack.name),
+    )
+    .map_err(map_table_err)?;
+    Ok(TableKey {
+        pk,
+        sk: Some(KeyScalar::Binary(position)),
+    })
 }
 
 fn primary_key(account: &str, name: &str) -> TableKey {
