@@ -12,6 +12,10 @@ use model::Error;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, future::Future};
 
+mod request;
+
+const MAX_RESOURCE_BYTES: usize = 255;
+
 /// Maximum byte length for a user-supplied stack branch name.
 pub const MAX_STACK_NAME_LEN: usize = 128;
 
@@ -123,7 +127,9 @@ impl fmt::Display for StackState {
 /// Caller specification for a single resource member to include in a stack branch.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MemberSpec {
+    #[serde(deserialize_with = "request::service")]
     pub service: MemberService,
+    #[serde(deserialize_with = "request::string::<_, MAX_RESOURCE_BYTES>")]
     pub resource: String,
 }
 
@@ -141,23 +147,21 @@ impl MemberSpec {
             return Err(StackBranchError::UnsupportedService(self.service));
         }
         if self.resource.is_empty()
-            || self.resource.len() > 255
+            || self.resource.len() > MAX_RESOURCE_BYTES
             || self.resource.chars().any(char::is_control)
             || self.resource.contains('/')
             || matches!(self.resource.as_str(), "." | "..")
         {
-            return Err(StackBranchError::InvalidArgument(format!(
-                "invalid resource name '{}' for service '{}'",
-                self.resource, self.service
-            )));
+            return Err(StackBranchError::InvalidArgument(
+                "invalid stack member resource name".into(),
+            ));
         }
         if matches!(self.service, MemberService::Table | MemberService::Vector)
             && self.resource.starts_with("_gamja.")
         {
-            return Err(StackBranchError::InvalidArgument(format!(
-                "platform table '{}' cannot be included in a user stack branch",
-                self.resource
-            )));
+            return Err(StackBranchError::InvalidArgument(
+                "platform tables cannot be included in a user stack branch".into(),
+            ));
         }
         Ok(())
     }
@@ -242,7 +246,9 @@ impl StackAuthContext {
 /// Request to create a point-in-time stack branch across multiple resources.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateStackReq {
+    #[serde(deserialize_with = "request::string::<_, MAX_STACK_NAME_LEN>")]
     pub name: String,
+    #[serde(deserialize_with = "request::members")]
     pub members: Vec<MemberSpec>,
     pub as_of: AsOfPoint,
 }
