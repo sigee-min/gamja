@@ -546,6 +546,7 @@ mod tests {
         next_id: AtomicU64,
         fail_audit_once: AtomicU64,
         fail_policy: AtomicU64,
+        before_lease_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         before_policy_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         items: Mutex<BTreeMap<(TableId, String), Item>>,
     }
@@ -558,6 +559,7 @@ mod tests {
                 items: Mutex::new(BTreeMap::new()),
                 fail_audit_once: AtomicU64::default(),
                 fail_policy: AtomicU64::default(),
+                before_lease_put: Mutex::default(),
                 before_policy_put: Mutex::default(),
             })
         }
@@ -654,6 +656,12 @@ mod tests {
 
     impl TablePort for MockCasPlatformTable {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            if req.item.contains_key(LEASE_PK_ATTR) {
+                let pause = self.before_lease_put.lock().take();
+                if let Some(pause) = pause {
+                    pause();
+                }
+            }
             if req.item.contains_key("mode") {
                 if self.fail_policy.swap(0, Ordering::Relaxed) != 0 {
                     return Err(Error::backend_message("interrupted policy write"));
@@ -757,6 +765,23 @@ mod tests {
         b.release_lease().unwrap();
         a.try_become_leader(1200).unwrap();
         assert_eq!(a.load_mode().unwrap(), Some(ManualOnly));
+    }
+
+    #[test]
+    fn subscriber_keeps_leadership_when_approval_renews_the_same_epoch() {
+        let table = MockCasPlatformTable::new();
+        let leader = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        leader.try_become_leader(100).unwrap();
+        let approval = Arc::clone(&leader);
+        *table.before_lease_put.lock() = Some(Box::new(move || {
+            assert_eq!(approval.verify_lease_at(201).unwrap(), 1);
+        }));
+        assert_eq!(
+            leader.try_become_leader(200).unwrap(),
+            LeaseAcquireOutcome::Leader { fence_epoch: 1 }
+        );
+        assert_eq!(leader.read_lease().unwrap().unwrap().expires_at_ms, 1201);
+        assert_eq!(leader.verify_lease_at(202).unwrap(), 1);
     }
 
     #[test]

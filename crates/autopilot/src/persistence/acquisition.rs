@@ -108,24 +108,44 @@ impl PlatformTableAutopilotStore {
                         return Err(Error::Conflict("autopilot bootstrap superseded".into()));
                     }
                 }
-            } else if let Err(err) = self.read_policy() {
-                self.held_epoch.store(0, Ordering::Release);
-                return Err(err);
+                self.held_epoch.store(next_epoch, Ordering::Release);
+            } else {
+                return self.confirm_renewal(next_epoch);
             }
-            self.held_epoch.store(next_epoch, Ordering::Release);
             return Ok(LeaseAcquireOutcome::Leader {
                 fence_epoch: next_epoch,
             });
         }
 
-        // CAS lost to a concurrent replica; report the active winner as Standby.
+        // An approval can renew our lease between the subscriber's read and CAS.
+        // Keep its newer expiry without briefly fencing in-flight approvals.
+        let winner = self.read_lease().map_err(Error::backend_message);
+        if let Ok(Some(rec)) = &winner
+            && my_epoch == Some(next_epoch)
+            && self.held_epoch() == my_epoch
+            && rec.holder_id == self.holder_id
+            && rec.fence_epoch == next_epoch
+            && rec.policy_init_epoch != 0
+            && rec.policy_init_epoch == next.policy_init_epoch
+            && rec.expires_at_ms > at_ms
+        {
+            return self.confirm_renewal(next_epoch);
+        }
         self.held_epoch.store(0, Ordering::Release);
-        match self.read_lease().map_err(Error::backend_message)? {
+        match winner? {
             Some(winner) => Ok(winner.standby_outcome()),
             None => Err(Error::Conflict(
                 "autopilot lease CAS raced with delete".into(),
             )),
         }
+    }
+
+    fn confirm_renewal(&self, fence_epoch: u64) -> Result<LeaseAcquireOutcome> {
+        if let Err(err) = self.read_policy() {
+            self.held_epoch.store(0, Ordering::Release);
+            return Err(err);
+        }
+        Ok(LeaseAcquireOutcome::Leader { fence_epoch })
     }
 
     pub(super) fn owned_lease_condition(&self, epoch: u64) -> ConditionExpr {
