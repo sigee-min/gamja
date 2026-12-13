@@ -287,6 +287,9 @@ impl ReplicatedLog {
     }
 
     fn archive_locked(&self, state: &mut ArchiveState, order: u64) -> Result<u64> {
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _stage = crate::trace::start(crate::trace::Stage::Archive);
+
         let journal = self.journal()?;
         let target = order;
         if target > journal.last_order() {

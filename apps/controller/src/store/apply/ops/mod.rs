@@ -1,4 +1,5 @@
 mod catalog;
+mod progress;
 mod runtime;
 mod topology;
 
@@ -85,21 +86,23 @@ pub(super) fn apply_ops_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-    allow_loopback_hooks: bool,
+    ctx: super::ApplyContext,
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::RecordOutboxEvent {
             event,
             created_at_ms,
         } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
-        ControllerCommand::SetOutboxDispatchCursor { seq } => {
-            runtime::apply_set_outbox_dispatch_cursor(meta, seq)
-        }
+        ControllerCommand::PinHookBatch { first } => progress::pin(tx, meta, first),
+        ControllerCommand::SetOutboxDispatchCursor { seq } => progress::advance(tx, meta, seq),
         ControllerCommand::UpsertHook { hook, audit } => {
-            catalog::apply_upsert_hook(tx, meta, *hook, *audit, allow_loopback_hooks)
+            catalog::apply_upsert_hook(tx, meta, *hook, *audit, ctx)
         }
         ControllerCommand::DeleteHook { hook_id, audit } => {
             catalog::apply_delete_hook(tx, meta, hook_id, *audit)
+        }
+        ControllerCommand::CompleteHookTarget { target, entry } => {
+            progress::complete(tx, meta, *target, entry)
         }
         ControllerCommand::UpsertHookDlq { entry } => {
             catalog::apply_upsert_hook_dlq(tx, meta, *entry)

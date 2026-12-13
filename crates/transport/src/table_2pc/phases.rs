@@ -116,10 +116,19 @@ impl Attempt {
         }
     }
 
+    pub(super) fn publication(base: TransactId) -> Self {
+        Self {
+            id: DecisionId::publication(base),
+            number: 1,
+        }
+    }
+
     pub(super) fn is_initial(&self) -> bool {
         self.number == 1
     }
 }
+
+type OwnerVote<'a> = &'a mut dyn FnMut(&Reservation) -> model::Result<()>;
 
 pub(super) fn coordinate(
     authority: &dyn DecisionPort,
@@ -128,6 +137,7 @@ pub(super) fn coordinate(
     req: &TransactWriteReq,
     resolved: &[ResolvedTxAction],
     commit_before_ms: Option<u64>,
+    prepare_owner: Option<OwnerVote<'_>>,
 ) -> Result<TransactWriteResp, Tx2pcError> {
     let mut id = cursor.id;
     let mut attempt = cursor.number;
@@ -160,6 +170,11 @@ pub(super) fn coordinate(
             if existing.decision == Some(Outcome::Commit) && !expired {
                 return committed(&existing);
             }
+            if prepare_owner.is_some() {
+                return Err(Tx2pcError::Request(
+                    contracts::table::TableConflict::TransactionAborted.into(),
+                ));
+            }
             if !advanced {
                 attempt = existing
                     .reservation
@@ -182,6 +197,14 @@ pub(super) fn coordinate(
     let mut failure = None;
     if record.decision.is_none() {
         failure = prepare_parallel(id, req, &jobs).err();
+        // All registry conditions are now reserved. The owner must durably
+        // stage its immutable effect before we can vote for commit. Recovery
+        // can only abort an abandoned vote through the same revision CAS.
+        if failure.is_none()
+            && let Some(prepare) = prepare_owner
+        {
+            failure = prepare(&record.reservation).err().map(Tx2pcError::Request);
+        }
         let outcome = if failure.is_some() {
             Outcome::Abort
         } else {
@@ -236,6 +259,22 @@ pub(super) fn coordinate(
     }
 }
 
+// A publication may include multiple keys on the same local approval
+// lane (at least the header and receipt). Issue this bounded set in order,
+// without serializing independent publications or ordinary table requests.
+fn run_phase<T: Send + 'static, U: Send + 'static>(
+    id: DecisionId,
+    jobs: Vec<T>,
+    apply: impl Fn(T) -> U + Send + Sync + 'static,
+) -> Result<Vec<U>, Tx2pcError> {
+    if id.scope == DecisionId::publication(id.transaction).scope {
+        return Ok(jobs.into_iter().map(apply).collect());
+    }
+    model::exec::global_fanout_pool()
+        .map(jobs, apply)
+        .map_err(|_| uncertain())
+}
+
 fn deliver(
     authority: &dyn DecisionPort,
     record: &mut DecisionRecord,
@@ -246,15 +285,13 @@ fn deliver(
         .into_iter()
         .filter(|j| record.acknowledged.binary_search(&j.participant).is_err())
         .collect();
-    let results = model::exec::global_fanout_pool()
-        .map(pending, move |job: PreparedEntry| {
-            let delivered = match outcome {
-                Outcome::Commit => commit_entry_with_retry(&job).is_ok(),
-                Outcome::Abort => abort_entry(&job),
-            };
-            (job.participant, delivered)
-        })
-        .map_err(|_| uncertain())?;
+    let results = run_phase(record.reservation.id, pending, move |job: PreparedEntry| {
+        let delivered = match outcome {
+            Outcome::Commit => commit_entry_with_retry(&job).is_ok(),
+            Outcome::Abort => abort_entry(&job),
+        };
+        (job.participant, delivered)
+    })?;
     let mut confirmed = true;
     for (participant, delivered) in results {
         if !delivered {
@@ -343,37 +380,33 @@ fn prepare_parallel(
         .zip(entries.iter().cloned())
         .enumerate()
         .collect();
-    let slots = model::exec::global_fanout_pool()
-        .map(jobs, move |(index, (action, entry))| {
-            let p = entry.participant;
-            let request = PrepareTransactReq {
-                decision_id,
-                tx_id: p.action,
-                partition_id: p.partition,
-                action,
-            };
-            match catch_unwind(AssertUnwindSafe(|| {
-                entry.port.prepare_transact_item(&request)
-            })) {
-                Ok(Ok(resp)) if resp.prepared => PrepareSlot::Prepared,
-                Ok(Ok(_)) => PrepareSlot::Failed {
-                    index,
-                    failure: PrepareFailure::Cancel(
-                        Tx2pcCancelKind::ConditionalCheckFailed,
-                        "Transaction item prepare returned false".into(),
-                    ),
-                },
-                Ok(Err(err)) if is_partition_moved_error(&err) => {
-                    PrepareSlot::PartitionMoved(p.table)
-                }
-                Ok(Err(err)) => PrepareSlot::Failed {
-                    index,
-                    failure: PrepareFailure::from_error(err),
-                },
-                Err(_) => PrepareSlot::Panicked,
-            }
-        })
-        .map_err(|_| uncertain())?;
+    let slots = run_phase(decision_id, jobs, move |(index, (action, entry))| {
+        let p = entry.participant;
+        let request = PrepareTransactReq {
+            decision_id,
+            tx_id: p.action,
+            partition_id: p.partition,
+            action,
+        };
+        match catch_unwind(AssertUnwindSafe(|| {
+            entry.port.prepare_transact_item(&request)
+        })) {
+            Ok(Ok(resp)) if resp.prepared => PrepareSlot::Prepared,
+            Ok(Ok(_)) => PrepareSlot::Failed {
+                index,
+                failure: PrepareFailure::Cancel(
+                    Tx2pcCancelKind::ConditionalCheckFailed,
+                    "Transaction item prepare returned false".into(),
+                ),
+            },
+            Ok(Err(err)) if is_partition_moved_error(&err) => PrepareSlot::PartitionMoved(p.table),
+            Ok(Err(err)) => PrepareSlot::Failed {
+                index,
+                failure: PrepareFailure::from_error(err),
+            },
+            Err(_) => PrepareSlot::Panicked,
+        }
+    })?;
     let mut moved_tables = BTreeSet::new();
     let mut cancel_failures: Vec<Tx2pcItemFailure> = Vec::new();
     let mut request_failure: Option<model::Error> = None;

@@ -6,8 +6,8 @@ use super::{
     wal_codec::{
         OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE_TOKEN,
         OP_RESERVE_SLAB, OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops,
-        encode_allocation_fence, encode_pending_delete_slab, encode_ptr_op, encode_slab_loc_op,
-        encode_stripe_record,
+        encode_acquisition, encode_allocation_fence, encode_pending_delete_slab, encode_ptr_op,
+        encode_slab_loc_op, encode_stripe_record,
     },
     writer::StripeDir,
 };
@@ -232,6 +232,7 @@ fn apply_checkpoint_ops(
     let mut restore_entries: Vec<(ExtentPtr, u64)> = Vec::new();
     for op in ops {
         match op {
+            WalOp::Acquisition(token, ptr) => restore_marker(cas, token, ptr)?,
             WalOp::CheckpointBegin => {}
             WalOp::AllocationFence(id) => acc.observe(id),
             WalOp::CheckpointStripe(record) => {
@@ -268,6 +269,13 @@ fn apply_checkpoint_ops(
     cas.restore_checkpoint_entries(&restore_entries)
 }
 
+fn restore_marker(cas: &CasIndex, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
+    if cas.acquisitions.lock().insert(token, ptr).is_some() {
+        return Err(Error::corruption("duplicate MetaWal acquisition"));
+    }
+    Ok(())
+}
+
 fn apply_incremental_wal_op(
     op: WalOp,
     directory: &StripeDir,
@@ -276,6 +284,7 @@ fn apply_incremental_wal_op(
     acc: &mut ReplayAcc,
 ) -> Result<()> {
     match op {
+        WalOp::Acquisition(token, ptr) => restore_marker(cas, token, ptr)?,
         WalOp::Stripe(record) => {
             let slab_id = record.header.slab_id;
             acc.resolve(slab_id);
@@ -426,11 +435,13 @@ pub(super) fn build_ring_snapshot(
 ) -> Result<(HashSet<SlabId>, Option<Vec<u8>>)> {
     let stripes = directory.snapshot_all_stripes();
     let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
+    let acquisitions = cas.acquisitions.lock();
     let release_tokens: Vec<[u8; 32]> = cas.release_tokens.lock().iter().copied().collect();
     let pending: Vec<Arc<SlabLoc>> = pending_deletes.lock().values().cloned().collect();
     let content_ops = stripes.len()
         + slab_totals.len()
         + live_entries.len()
+        + acquisitions.len()
         + release_tokens.len()
         + pending.len()
         + reserved.len()
@@ -465,6 +476,9 @@ pub(super) fn build_ring_snapshot(
     for &(ptr, rc) in &live_entries {
         encode_ptr_op(&mut w, OP_RESTORE_LIVE, &ptr)?;
         w.write_u64_be(rc);
+    }
+    for (token, ptr) in acquisitions.iter() {
+        encode_acquisition(&mut w, token, ptr)?;
     }
     for tok in &release_tokens {
         w.write_u8(OP_RELEASE_TOKEN);

@@ -749,7 +749,32 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
 
 #[test]
 fn fused_publish_survives_unavailable_fsync_and_recovers_cancelled_proof() -> Result<()> {
-    use crate::device::{DirectOp, direct_io::CANCEL_AT};
+    check_cancelled_write(1, "fused_proof_dsync")
+}
+
+#[test]
+fn cancelled_payload_fences_until_reopen() -> Result<()> {
+    check_cancelled_write(0, "fused_payload_dsync")
+}
+
+fn check_cancelled_write(index: usize, operation: &str) -> Result<()> {
+    use rustix::io::Errno;
+    check_failed_write(index, operation, Errno::CANCELED, None)?;
+    check_failed_write(index, operation, Errno::CANCELED, Some(Errno::IO))?;
+    check_failed_write(index, operation, Errno::IO, None)
+}
+
+fn check_failed_write(
+    index: usize,
+    operation: &str,
+    completion: rustix::io::Errno,
+    wait_error: Option<rustix::io::Errno>,
+) -> Result<()> {
+    use crate::device::{
+        DirectOp,
+        direct_io::{BatchFailure, FAIL_AT},
+    };
+    use rustix::io::Errno;
 
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
@@ -769,9 +794,13 @@ fn fused_publish_survives_unavailable_fsync_and_recovers_cancelled_proof() -> Re
 
     // The former WRITE -> FSYNC -> WRITE -> FSYNC chain would receive
     // ECANCELED at its first barrier even after writing the entire payload.
-    CANCEL_AT.set(Some(|ops| {
-        ops.iter()
-            .position(|op| matches!(op, DirectOp::Fsync { .. }))
+    FAIL_AT.set(Some(BatchFailure {
+        select: |ops| {
+            ops.iter()
+                .position(|op| matches!(op, DirectOp::Fsync { .. }))
+        },
+        completion: Errno::CANCELED,
+        wait_error: None,
     }));
     for (seq, bytes) in [(1, b"docs".as_slice()), (2, b"runbook".as_slice())] {
         let published = publish(&shard, bytes)?;
@@ -784,9 +813,17 @@ fn fused_publish_survives_unavailable_fsync_and_recovers_cancelled_proof() -> Re
             .operations,
         2
     );
-    // A real cancellation of the proof itself must still fence, with no
+    // Cancellation of either durable write must still fence, with no
     // replay of the failed mutation and no further work on the old owner.
-    CANCEL_AT.set(Some(|ops| {
+    FAIL_AT.set(Some(BatchFailure {
+        select: match index {
+            0 => |ops| fused_pair(ops).then_some(0),
+            _ => |ops| fused_pair(ops).then_some(1),
+        },
+        completion,
+        wait_error,
+    }));
+    fn fused_pair(ops: &[DirectOp<'_>]) -> bool {
         matches!(
             ops,
             [
@@ -794,22 +831,62 @@ fn fused_publish_survives_unavailable_fsync_and_recovers_cancelled_proof() -> Re
                 DirectOp::DurableWrite { link: false, .. },
             ]
         )
-        .then_some(1)
-    }));
-    let result = publish(&shard, b"cancelled");
-    CANCEL_AT.set(None);
-    assert!(matches!(result, Err(Error::OutcomeUnknown(_))));
+    }
+    let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+    let result = publish(&shard, b"private-payload");
+    FAIL_AT.set(None);
+    let Err(error) = result else {
+        panic!("failed write acknowledged")
+    };
+    if index == 0 {
+        assert!(matches!(error, Error::Io(_)));
+    } else {
+        assert!(matches!(error, Error::OutcomeUnknown(_)));
+    }
+    if let Some(wait) = wait_error {
+        let cancelled = -Errno::CANCELED.raw_os_error();
+        let payload = if index == 0 {
+            cancelled
+        } else {
+            PAGE_BYTES as i32
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(&std::io::Error::from(wait).to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("cqes=[{payload}, {cancelled}]")),
+            "{message}"
+        );
+        assert!(message.contains(operation), "{message}");
+        let logs = capture.snapshot();
+        assert!(
+            logs.lines().any(|line| {
+                line.contains("io_uring_enter failed")
+                    && line.contains(&format!("Some({})", wait.raw_os_error()))
+                    && line.contains(&format!("[{payload}, {cancelled}]"))
+                    && !line.contains("private-payload")
+            }),
+            "{logs}"
+        );
+    }
     assert!(shard.healthy().is_err());
+    assert!(matches!(
+        publish(&shard, b"blocked"),
+        Err(Error::OutcomeUnknown(_))
+    ));
     let failure = shard.sync.first_failure.get().unwrap();
-    assert_eq!(failure.operation, "fused_proof_dsync");
+    assert_eq!(failure.operation, operation);
     assert!(
-        matches!(&failure.error, Error::Io(e) if e.raw_os_error() == Some(rustix::io::Errno::CANCELED.raw_os_error()))
+        matches!(&failure.error, Error::Io(e) if e.raw_os_error() == Some(completion.raw_os_error()))
     );
     drop((shard, store));
 
     let store = reopen_pool(dir.path());
     let reopened = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
     assert_eq!(reopened.state()?.committed.sequence, 2);
+    assert!(reopened.record(3, 0)?.is_none());
     let mut data = [0; 7];
     reopened.read_payload(reopened.record(2, 0)?.unwrap().extent(), &mut data)?;
     assert_eq!(&data, b"runbook");

@@ -86,6 +86,8 @@ impl QuorumCoordinator {
         self.validate_batch_identity(&batch)?;
         let _in_flight = self.enter_replication_in_flight()?;
 
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _round = self.trace_round(batch.last_order(), false);
         let last_order = batch.last_order();
         let batch_term = batch.term;
 
@@ -132,6 +134,8 @@ impl QuorumCoordinator {
                 .min(self.shared.progress.committed_order.load(Ordering::Acquire)),
         };
         request.validate()?;
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _round = self.trace_round(request.read_order, true);
         let votes = self.fan_out_votes(|votes| PeerCommand::ReadFence { request, votes });
         self.settle_read_fence_votes(&votes)
     }
@@ -193,10 +197,18 @@ impl QuorumCoordinator {
     /// Wait for `votes` and apply the single vote-outcome policy: step down on a
     /// higher term, fence on a poisoned vote, and report [`QuorumRound::failure`].
     fn settle_votes(&self, votes: &VoteState, round: QuorumRound) -> Result<()> {
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        let _quorum = crate::trace::start(crate::trace::Stage::Quorum);
         let outcome = votes.wait(
             self.shared.identity.quorum,
             self.shared.identity.rpc_timeout,
         );
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        match outcome {
+            VoteOutcome::TimedOut => crate::trace::report(crate::trace::Failure::Timeout),
+            VoteOutcome::QuorumReached => {}
+            _ => crate::trace::report(crate::trace::Failure::Quorum),
+        }
         match outcome {
             VoteOutcome::StaleTerm(higher) => self.shared.handle_stale_term(higher),
             VoteOutcome::Poisoned => self.shared.fence_poisoned(),

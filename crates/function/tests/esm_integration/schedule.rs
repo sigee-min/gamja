@@ -1,5 +1,6 @@
 use super::*;
 use contracts::{
+    events::{TraceCloudEvent, TraceEventPublisher, TraceEventType},
     sqs::DURABLE_SEND_DEDUP_LIFETIME_MS,
     table::{
         AttributeValue, KeyCondition, MAX_PLATFORM_WIRE_FRAME_BYTES, QueryReq,
@@ -73,7 +74,7 @@ async fn received(
     invocations: &mut UnboundedReceiver<AsyncInvocationEnvelope>,
     uuid: &str,
     slot: u64,
-) {
+) -> AsyncInvocationEnvelope {
     let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(4), invocations.recv()).await
     else {
         panic!("slot {slot} should enqueue");
@@ -93,6 +94,7 @@ async fn received(
         })
     );
     assert!(invocations.try_recv().is_err());
+    event
 }
 
 #[tokio::test]
@@ -378,7 +380,14 @@ enum SendFault {
     LoseAck,
 }
 
+impl TraceEventPublisher for ScheduleTestQueue {
+    fn publish(&self, event: TraceCloudEvent) {
+        self.traces.lock().push(event);
+    }
+}
+
 struct ScheduleTestQueue {
+    traces: Mutex<Vec<TraceCloudEvent>>,
     delivery: TestAsyncQueue,
     accepted: Mutex<BTreeSet<String>>,
     reject_sends: AtomicBool,
@@ -389,6 +398,7 @@ struct ScheduleTestQueue {
 impl ScheduleTestQueue {
     fn new(tx: mpsc::UnboundedSender<AsyncInvocationEnvelope>) -> Self {
         Self {
+            traces: Mutex::default(),
             delivery: TestAsyncQueue(Some(tx)),
             accepted: Mutex::default(),
             reject_sends: AtomicBool::default(),
@@ -489,9 +499,10 @@ fn schedule_service(
             store,
             NoopBundles,
             MockRuntime::new(bridge),
-            queue,
+            queue.clone(),
         )
-        .unwrap(),
+        .unwrap()
+        .with_event_publisher(queue),
     )
 }
 
@@ -650,6 +661,7 @@ async fn recover_pending(interruption: Interruption) {
     } else {
         assert!(invocations.try_recv().is_err());
     }
+    assert!(queue.traces.lock().is_empty());
     drop((service, store));
 
     let expired = matches!(interruption, Interruption::Expired);
@@ -703,7 +715,44 @@ async fn recover_pending(interruption: Interruption) {
         poller.poll_once(&successor, &cancel).await,
         PollOutcome::Processed { .. }
     ));
-    received(&mut invocations, uuid, next).await;
+    let mut dispatched = received(&mut invocations, uuid, next).await;
+    {
+        let traces = queue.traces.lock();
+        let expected = if expired {
+            vec![next]
+        } else {
+            vec![slot, next]
+        };
+        assert_eq!(traces.len(), expected.len());
+        for (event, fired) in traces.iter().zip(expected) {
+            event.validate().unwrap();
+            assert_eq!(event.event_type, TraceEventType::ScheduleFired);
+            assert_eq!(event.data.namespace, NS);
+            assert_eq!(event.data.account, NS);
+            assert_eq!(event.data.function_name, "scheduled");
+            assert_eq!(event.data.schedule_id.as_deref(), Some(uuid));
+            assert_eq!(event.data.invocation_id, Some(format!("{uuid}-{fired}")));
+        }
+    }
+    // Dispatch alone must never report execution success. Exercise the publisher
+    // used by the async worker with the next slot enqueued after recovery.
+    dispatched.attempt = 1;
+    let started = clock.now_ms();
+    restarted.publish_async_succeeded(&dispatched, started, 3);
+    {
+        let traces = queue.traces.lock();
+        let success = traces.last().unwrap();
+        success.validate().unwrap();
+        assert_eq!(
+            success.event_type,
+            TraceEventType::FunctionInvocationSucceeded
+        );
+        assert_eq!(success.data.function_name, "scheduled");
+        assert_eq!(success.data.namespace, NS);
+        assert_eq!(success.data.invocation_id, Some(dispatched.request_id));
+        assert_eq!(success.data.started_ms, Some(started));
+        assert_eq!(success.data.attempt, Some(dispatched.attempt));
+    }
     let updated = restarted
         .metadata()
         .get_event_source_mapping(NS, uuid)

@@ -721,6 +721,66 @@ async fn heartbeat_keeps_its_cadence_while_agent_poll_is_pending() {
     release.send(()).unwrap();
 }
 
+#[tokio::test]
+async fn schedule_fired_survives_busy_single_agent_after_stream_opens() {
+    struct BusyAgent {
+        source: RingEventsSource,
+        polls: AtomicUsize,
+    }
+
+    impl UserEventsSource for BusyAgent {
+        fn poll_all_nodes(
+            &self,
+            req: &LiveEventsPollRequest,
+            cursors: &ResumePosition,
+        ) -> Result<RingReplies> {
+            if self.polls.fetch_add(1, Ordering::Relaxed) == 1 {
+                self.source.rings[0].1.push(TraceCloudEvent::schedule_fired(
+                    "acct-a",
+                    "acct-a",
+                    "us-east-1",
+                    "console-scheduled",
+                    "schedule-1",
+                    Some("req-1".into()),
+                ));
+                return Err(Error::ResourceExhausted("RPC workers are busy".into()));
+            }
+            self.source.poll_all_nodes(req, cursors)
+        }
+    }
+
+    let ring = Arc::new(LiveEventRing::new(16));
+    ring.push(success("before-connect"));
+    let source = Arc::new(BusyAgent {
+        source: RingEventsSource {
+            rings: vec![("agent".into(), ring)],
+        },
+        polls: AtomicUsize::new(0),
+    });
+    let (_stop, mut body) = open_test_stream(
+        scope(),
+        source,
+        allow_arns("acct-a", &["fn-a", "console-scheduled"]),
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+    let frame = read_frame(&mut body).await;
+    let event: TraceCloudEvent = serde_json::from_str(
+        frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(event.event_type, TraceEventType::ScheduleFired);
+    assert_eq!(event.data.function_name, "console-scheduled");
+    assert_eq!(event.data.invocation_id.as_deref(), Some("req-1"));
+    assert_eq!(
+        decode_position(&frame_position(&frame)).unwrap()["agent"].seq,
+        2
+    );
+}
+
 struct FlakyNodeEventsSource {
     rings: Vec<(String, Arc<LiveEventRing>)>,
     omitted_nodes: parking_lot::Mutex<HashSet<String>>,

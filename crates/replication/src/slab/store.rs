@@ -274,6 +274,21 @@ impl SlabFabric {
         self.retired_slabs.read().len()
     }
 
+    /// Project an approved pin and its receipt in a single MetaWal frame.
+    pub fn apply_acquisition(&self, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("acquisition requires MetaWal".into()))?;
+        self.checkpoint_wal_if_needed()?;
+        wal.pin_frame(&self.cas, &[ptr], true, Some((token, ptr)))?;
+        self.checkpoint_wal_if_needed()
+    }
+
+    pub fn acquisition_marker(&self, token: &[u8; 32]) -> Option<ExtentPtr> {
+        self.cas.acquisitions.lock().get(token).copied()
+    }
+
     /// Current occupied bytes in the embedded `RingLane::MetaWal` (`0` when unattached).
     pub fn meta_wal_used_bytes(&self) -> u64 {
         self.wal.as_ref().map_or(0, MetaWal::used_bytes)

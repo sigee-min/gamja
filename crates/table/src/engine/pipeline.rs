@@ -259,7 +259,34 @@ impl TableEngine {
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.read_point(req, false)
+    }
+
+    /// Owner-only point read for resources participating in guarded publication.
+    /// Checking the lock on another snapshot could report false absence after
+    /// the decision but before delivery, including on a promoted replica.
+    pub fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        if !req.consistent_read {
+            return Err(Error::invalid_input(
+                "consistent_read",
+                "required for settled reads",
+            ));
+        }
+        self.read_point(req, true)
+    }
+
+    fn read_point(&self, req: &GetItemReq, settled: bool) -> Result<GetItemResp> {
         let (snap, schema, proj) = self.prepare_get_item(req)?;
+        if settled {
+            let row = keys::row_key(req.table_id, &req.key)?;
+            let lock = super::codec::PreparedTxRecord::global_lock_key(&row)?;
+            if snap
+                .get_with(&lock, super::codec::decode_lock_holder)?
+                .is_some()
+            {
+                return Err(TableConflict::ItemLocked.into());
+            }
+        }
         self.with_table_io_class(&schema, || {
             enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
             let item = load_projected_row(

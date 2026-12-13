@@ -28,6 +28,7 @@ pub struct ImageFilter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EcrRepository {
+    pub incarnation: String,
     pub repository_arn: String,
     pub registry_id: String,
     pub repository_name: String,
@@ -123,6 +124,8 @@ pub(crate) struct DescribeRepositoriesResp {
 pub(crate) struct DeleteRepositoryReq {
     pub repository_name: String,
     pub force: Option<bool>,
+    pub expected_incarnation: Option<String>,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

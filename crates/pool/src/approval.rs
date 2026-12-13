@@ -1,4 +1,5 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
+mod acquisition;
 mod files;
 pub(crate) mod object_merge;
 mod objects;
@@ -6,6 +7,7 @@ mod owner;
 mod runtime;
 pub(crate) mod slot_window;
 pub(crate) mod table_kv;
+mod table_kv_cow;
 pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{
@@ -124,6 +126,7 @@ pub struct Shared<D, const SLOTS: usize> {
     pub objects: object_approval::View,
     merges: object_merge::View,
     pub executor: Executor<Footprint, D, SLOTS>,
+    fabric: Option<Arc<replication::slab::SlabFabric>>,
     table_kv_observer: table_kv::ProjectObserverSlot,
     slab: Arc<dyn contracts::slab::SlabPort>,
 }
@@ -144,6 +147,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 ProjectionOptions {
                     slab: pool.blob.slab().as_ref(),
                     router: None,
+                    fabric: pool.blob.fabric().map(Arc::as_ref),
                     table_kv_observer: None,
                 },
             )
@@ -160,6 +164,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             merges,
             executor: Executor::new(journal)?,
             slab: Arc::clone(pool.blob.slab()),
+            fabric: pool.blob.fabric().cloned(),
             table_kv_observer: parking_lot::RwLock::new(None),
         })
     }
@@ -182,6 +187,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             ProjectionOptions {
                 router,
                 slab: self.slab.as_ref(),
+                fabric: self.fabric.as_deref(),
                 table_kv_observer: Some(&self.table_kv_observer),
             },
         )
@@ -255,6 +261,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
 
 struct ProjectionOptions<'a> {
     slab: &'a dyn contracts::slab::SlabPort,
+    fabric: Option<&'a replication::slab::SlabFabric>,
     router: Option<&'a ShardProjectHook>,
     table_kv_observer: Option<&'a table_kv::ProjectObserverSlot>,
 }
@@ -335,6 +342,7 @@ fn project_decision(
             decision,
             options.table_kv_observer,
             Some(options.slab),
+            options.fabric,
         )
     } else {
         Err(unknown_decision())

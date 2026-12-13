@@ -30,19 +30,12 @@ def metrics(action):
     root = Path(os.environ["RUNNER_TEMP"])
     current = root / "gamja-ci/metrics-current.json"
     baseline = root / "metrics-baseline/metrics-baseline.json"
-    report = root / "metrics-report.md"
     if action == "ready":
         if current.is_file():
             publish("ready")
     elif action == "stage":
         baseline.parent.mkdir(exist_ok=True)
         shutil.copyfile(current, baseline)
-    elif action == "compare":
-        flags = ["--baseline", str(baseline)] if baseline.is_file() else []
-        subprocess.run([sys.executable, "tools/ci/metrics.py", "compare", "--current", str(current),
-                        "--markdown-out", str(report), *flags], check=True, timeout=60)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-            out.write(report.read_text())
     else:
         raise ValueError(action)
 

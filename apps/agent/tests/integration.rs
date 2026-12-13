@@ -35,6 +35,8 @@ mod runtime_features;
 mod shared_approval;
 #[path = "integration/shield_sync.rs"]
 mod shield_sync;
+#[path = "integration/slab_acquisition.rs"]
+mod slab_acquisition;
 #[path = "integration/sqs_rpc.rs"]
 mod sqs_rpc;
 #[path = "integration/stack_deploy.rs"]

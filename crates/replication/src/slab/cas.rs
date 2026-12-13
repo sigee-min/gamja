@@ -90,6 +90,7 @@ pub struct CasIndex {
     pub(super) live_stored_bytes: CachePadded<AtomicU64>,
     pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
     pub(super) slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) acquisitions: Mutex<HashMap<[u8; 32], ExtentPtr>>,
     pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
     pub(super) base_pins: BasePinTable,
 }
@@ -109,6 +110,7 @@ impl CasIndex {
             live_stored_bytes: CachePadded::new(AtomicU64::new(0)),
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
+            acquisitions: Mutex::default(),
             release_tokens: Mutex::new(HashSet::new()),
             base_pins: BasePinTable::new(),
         }

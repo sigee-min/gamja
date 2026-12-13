@@ -147,6 +147,7 @@ pub trait ScheduleSlotStore: Send + Sync {
 trait ScheduleRuntime: Send + Sync + 'static {
     fn slots(&self) -> &dyn ScheduleSlotStore;
     fn metrics(&self) -> &FunctionMetrics;
+    fn fired(&self, mapping: &EventSourceMappingRecord, function_name: &str, request_id: String);
 
     async fn prepare(
         &self,
@@ -171,6 +172,15 @@ where
 
     fn metrics(&self) -> &FunctionMetrics {
         self.metrics()
+    }
+
+    fn fired(&self, mapping: &EventSourceMappingRecord, function_name: &str, request_id: String) {
+        self.publish_schedule_fired(
+            &mapping.namespace,
+            function_name,
+            &mapping.uuid,
+            Some(request_id),
+        );
     }
 
     async fn prepare(
@@ -285,15 +295,27 @@ impl ScheduleEventSourcePoller {
         }
         let age = self.clock.now_ms().saturating_sub(pending.claimed_at_ms);
         let expired = age >= DURABLE_SEND_DEDUP_LIFETIME_MS;
-        if !expired {
+        let dispatched = if expired {
+            None
+        } else {
+            // A recovered dispatch may predate a change to the mapping's target.
+            let function_name = pending.envelope.function_name.clone();
+            let request_id = pending.envelope.request_id.clone();
             self.runtime.dispatch(pending.envelope).await?;
-        }
+            Some((function_name, request_id))
+        };
+        // Only the owner that clears this slot reports the deduplicated send.
         let removed = self
             .runtime
             .slots()
             .complete_schedule_dispatch(mapping, pending.slot_ms)
             .await?;
-        if expired && removed {
+        if !removed {
+            return Ok(!expired);
+        }
+        if let Some((function_name, request_id)) = dispatched {
+            self.runtime.fired(mapping, &function_name, request_id);
+        } else {
             self.runtime.metrics().inc_schedule_dispatches_expired();
             model::log::warn(
                 "function",

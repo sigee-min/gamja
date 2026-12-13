@@ -34,6 +34,10 @@ mod table_view;
 pub mod user_storage;
 
 // User Portal modules (`gamja-console-user`).
+#[cfg(all(test, feature = "user"))]
+mod function_fixture;
+#[cfg(all(test, feature = "user"))]
+pub mod function_trace_tests;
 #[cfg(feature = "user")]
 mod uploads;
 #[cfg(feature = "user")]

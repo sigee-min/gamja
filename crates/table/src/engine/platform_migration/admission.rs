@@ -28,7 +28,9 @@ fn checkpoint(snap: &Snapshot, id: TableId) -> Result<Option<MigrationState>> {
 
 pub(in crate::engine) fn check_migration(snap: &Snapshot, id: TableId, write: bool) -> Result<()> {
     if let Some(state) = checkpoint(snap, id)?
-        && (write
+        // Decision recovery must resume a checkpoint even after schema publication,
+        // when reads would succeed but every acknowledgment would still be fenced.
+        && (write || state.kind == super::specs::MigrationKind::TxPendingIndex
             || matches!(
                 state.phase,
                 MigrationPhase::Switching | MigrationPhase::Applying

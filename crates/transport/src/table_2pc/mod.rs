@@ -200,6 +200,35 @@ impl Table2pcCoordinator {
             .map_err(Tx2pcError::into_model_error)
     }
 
+    /// Single-use guarded publication. Refreshes and retries need a new
+    /// attempt because an external owner can still hold the old decision ID.
+    pub fn publish_before(
+        resolver: &dyn Tx2pcResolver,
+        req: &TransactWriteReq,
+        before_ms: u64,
+        mut prepare: impl FnMut(&contracts::table::decision::Reservation) -> Result<()>,
+    ) -> Result<()> {
+        req.validate()?;
+        let (base, digest) = contracts::table::decision::guarded_identity(req, before_ms)?;
+        let resolved = resolver
+            .resolve_actions(req)
+            .map_err(Tx2pcError::into_model_error)?;
+        if resolved.len() != req.items.len() {
+            return Err(Error::outcome_unknown("incomplete publication routes"));
+        }
+        phases::coordinate(
+            resolver,
+            &mut phases::Attempt::publication(base),
+            digest,
+            req,
+            &resolved,
+            Some(before_ms),
+            Some(&mut prepare),
+        )
+        .map(drop)
+        .map_err(Tx2pcError::into_model_error)
+    }
+
     fn execute_with_refresh(
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
@@ -260,6 +289,7 @@ impl Table2pcCoordinator {
             req,
             &resolved,
             commit_before_ms,
+            None,
         )
     }
 }

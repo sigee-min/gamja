@@ -259,8 +259,7 @@ mod tests {
             annotations: Default::default(),
             pushed_at_secs: 0,
         };
-        storage::put_manifest_bundle(&gateway.state, "repo", Some("latest"), &record, "test")
-            .unwrap();
+        storage::seed_manifest(&gateway.state, "repo", Some("latest"), &record).unwrap();
         let command = |head, reference: &str, accept| {
             // Manifest reads deliberately ignore Range as before.
             let mut headers = range_headers(Some("bytes=0-1"));

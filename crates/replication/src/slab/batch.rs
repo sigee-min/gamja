@@ -234,6 +234,73 @@ impl SlabFabric {
         collect_order_results(order, &resolved)
     }
 
+    /// Write data without taking a durable reference. Keep the target out of
+    /// reclamation until the fenced journal has projected the acquisition.
+    pub fn stage_acquisition<T>(
+        &self,
+        raw: &[u8],
+        publish: impl FnOnce(ExtentPtr) -> Result<T>,
+    ) -> Result<T> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("acquisition requires MetaWal".into()))?;
+        if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {
+            return Err(Error::InvalidArgument(
+                "invalid slab acquisition length".into(),
+            ));
+        }
+        if is_all_zero(raw) {
+            return publish(ExtentPtr::zero(raw.len() as u32));
+        }
+        let cid = ContentId::from_bytes(raw);
+        let mut pins = self.cas.slab_write_pins();
+        if let Some(ptr) = self.cas.lookup_live_ptr(cid) {
+            pins.pin(ptr.slab_id)?;
+            if self.cas.lookup_live_ptr(cid) != Some(ptr) {
+                return Err(Error::Conflict("dedup candidate moved".into()));
+            }
+            return publish(ptr);
+        }
+        let item = UniqueBatchChunk {
+            raw,
+            sketch: model::cdc::GearTable::DEFAULT.sketch(raw),
+            cid,
+            ref_delta: 1,
+        };
+        let limit = self.effective_max_slab_bytes();
+        self.checkpoint_wal_if_needed()?;
+        let staged =
+            self.stage_batch_misses(&[item], &[0], limit, (&mut [None], &mut pins), false)?;
+        let ready =
+            self.append_staged_stripes(staged.stripes, self.cas.epoch(), limit, &mut pins)?;
+        let [(record, extents, _)] = ready.as_slice() else {
+            return Err(Error::corruption("expected one acquisition stripe"));
+        };
+        let [ptr] = extents.as_slice() else {
+            return Err(Error::corruption("expected one acquisition extent"));
+        };
+        // Keep the stripe discoverable after restart, without a CommitLive
+        // operation. A lost conditional race leaves only reclaimable bytes.
+        if let Err(err) = wal.apply_committed_stripes(
+            || Ok(((), vec![Arc::clone(record)], vec![], vec![])),
+            |()| {
+                self.directory.insert_arc(Arc::clone(record));
+                self.cas.register_slab_bytes(
+                    record.header.slab_id,
+                    u64::from(record.header.payload_bytes),
+                );
+                Ok(())
+            },
+        ) {
+            self.record_abandoned_records([record.as_ref()]);
+            drop(pins);
+            self.reclaim_abandoned_slabs();
+            return Err(err);
+        }
+        publish(*ptr)
+    }
+
     fn stage_batch_misses(
         &self,
         unique_items: &[UniqueBatchChunk<'_>],
