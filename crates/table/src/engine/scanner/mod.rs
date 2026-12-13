@@ -151,13 +151,20 @@ impl TableEngine {
     }
 
     pub(crate) fn query_impl(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.read_query(req, false)
+    }
+
+    pub(super) fn read_query(&self, req: &QueryReq, settled: bool) -> Result<QueryResp> {
         let prepared = self.prepare_query(req)?;
+        if settled && !req.consistent_read {
+            self.bridge.read_fence(req.table_id, None)?;
+        }
         self.with_table_io_class(&prepared.schema, || {
             let snap = self.store.snapshot()?;
             self.validate_plan(&snap, &prepared.schema)?;
             // An invisible prepared create has no index entry to check. Probe
-            // the base locks on this snapshot, including for sparse DLQ GSIs.
-            if prepared.schema.name == contracts::table::platform_specs::SQS_QUEUES_TABLE {
+            // the base locks on this snapshot, including for sparse indexes.
+            if settled {
                 let rows = match prepared.index() {
                     ResolvedIndex::Primary => {
                         keys::row_pk_prefix(req.table_id, &prepared.parsed.pk)?

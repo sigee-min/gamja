@@ -1279,33 +1279,31 @@ fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
         SqsConfig::default(),
     );
 
-    // Find a queue name whose pk ("root/<name>") hashes to shard[1].
-    let mut target_name = None;
-    for i in 0..256 {
-        let name = format!("orders-q-{i}");
-        let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
-        let route_key = pool::microstore::sqs_queue_route_key(pk.as_bytes());
-        if fx.router.shard_for_key_healthy(&route_key)?.shard_id == 1 {
-            target_name = Some((name, pk));
-            break;
-        }
-    }
-    let (qname, qpk) = target_name.expect("queue mapping to shard 1");
-
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let created = engine
-            .create_queue(&CreateQueueReq {
-                namespace: "root".into(),
-                queue_name: qname.clone(),
-                attributes: BTreeMap::new(),
-                tags: BTreeMap::new(),
-            })
-            .await
-            .unwrap();
+        let mut target = None;
+        for i in 0..256 {
+            let name = format!("orders-q-{i}");
+            let created = engine
+                .create_queue(&CreateQueueReq {
+                    namespace: "root".into(),
+                    queue_name: name.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
+            let key = engine.queue_storage_key(&pk).unwrap();
+            let rk = pool::microstore::sqs_queue_route_key(key.as_bytes());
+            if fx.router.shard_for_key_healthy(&rk).unwrap().shard_id == 1 {
+                target = Some((created, key));
+                break;
+            }
+        }
+        let (created, qpk) = target.expect("queue mapping to shard 1");
         engine
             .send_message(&SendMessageReq {
                 queue_url: created.queue_url.clone(),

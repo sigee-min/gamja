@@ -68,7 +68,7 @@ impl QueueRuntime {
         max_resident_per_cell: usize,
     ) -> SqsResult<Self> {
         let cap = max_resident_per_cell.max(1);
-        let qhash = queue_hash(&queue.pk);
+        let qhash = queue_hash(&queue.storage_key);
         let now = clock.now_ms();
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
 

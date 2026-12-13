@@ -277,7 +277,7 @@ impl TableEngine {
 
     fn read_point(&self, req: &GetItemReq, settled: bool) -> Result<GetItemResp> {
         let (snap, schema, proj) = self.prepare_get_item(req)?;
-        if settled || schema.name == contracts::table::platform_specs::SQS_QUEUES_TABLE {
+        if settled {
             let row = keys::row_key(req.table_id, &req.key)?;
             let lock = super::codec::PreparedTxRecord::global_lock_key(&row)?;
             if snap

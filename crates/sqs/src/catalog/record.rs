@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueRecord {
     pub pk: String,
+    /// Immutable input to both the durable route pin and cell key prefix.
+    pub storage_key: String,
     pub namespace: String,
     pub queue_name: String,
     pub queue_arn: String,
@@ -44,6 +46,10 @@ pub struct QueueRecord {
 }
 
 impl QueueRecord {
+    pub(super) fn generation_key(pk: &str, generation: u64) -> String {
+        format!("{pk}#{generation:016x}")
+    }
+
     pub fn parsed_redrive_policy(&self) -> Option<RedrivePolicy> {
         self.redrive_policy
             .as_deref()
@@ -92,6 +98,10 @@ impl QueueRecord {
 
     pub(crate) fn to_item(&self) -> Item {
         let mut item = BTreeMap::new();
+        item.insert(
+            "storage_key".into(),
+            AttributeValue::S(self.storage_key.clone()),
+        );
         item.insert("pk".into(), AttributeValue::S(self.pk.clone()));
         item.insert(
             "namespace".into(),
@@ -187,8 +197,22 @@ impl QueueRecord {
         let tags: BTreeMap<String, String> = attr_opt_str(item, "tags_json")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let pk = attr_str(item, "pk")?;
+        let generation = version(item, "generation")?;
+        // Rows created before generation-scoped routing already own the bare
+        // key. Keep that identity through edits, including the tombstone.
+        let storage_key = match item.get("storage_key") {
+            None => pk.clone(),
+            Some(AttributeValue::S(key))
+                if key == &pk || *key == Self::generation_key(&pk, generation) =>
+            {
+                key.clone()
+            }
+            _ => return Err(SqsError::internal("invalid queue storage identity")),
+        };
         Ok(Self {
-            pk: attr_str(item, "pk")?,
+            pk,
+            storage_key,
             namespace: attr_str(item, "namespace")?,
             queue_name: attr_str(item, "queue_name")?,
             queue_arn: attr_str(item, "queue_arn")?,
@@ -221,7 +245,7 @@ impl QueueRecord {
             last_modified_ts: attr_u64(item, "last_modified_ts", 0),
             last_purge_ms: attr_u64(item, "last_purge_ms", 0),
             deleting: attr_bool(item, "deleting", false),
-            generation: version(item, "generation")?,
+            generation,
             revision: version(item, "revision")?,
         })
     }

@@ -160,7 +160,9 @@ impl SqsCatalog {
     fn new_queue(&self, req: &CreateQueueReq, ns: &str, fifo: bool) -> SqsResult<QueueRecord> {
         let pk = Self::queue_pk(ns, &req.queue_name);
         let now = self.clock.now_secs();
+        let generation = Self::allocate_generation()?;
         let mut rec = QueueRecord {
+            storage_key: QueueRecord::generation_key(&pk, generation),
             pk,
             namespace: ns.to_owned(),
             queue_name: req.queue_name.clone(),
@@ -192,7 +194,7 @@ impl SqsCatalog {
             last_modified_ts: now,
             last_purge_ms: 0,
             deleting: false,
-            generation: Self::allocate_generation()?,
+            generation,
             revision: 1,
         };
         apply_attributes(&mut rec, &req.attributes, true)?;
@@ -269,7 +271,7 @@ impl SqsCatalog {
         let (namespace, queue_name) = Self::split_queue_pk(pk)?;
         let resp = self
             .table
-            .get_item(&GetItemReq {
+            .get_settled_item(&GetItemReq {
                 table_id: id,
                 key: TableKey {
                     pk: KeyScalar::String(namespace.to_owned()),
@@ -323,7 +325,7 @@ impl SqsCatalog {
         let tables = self.ensure_tables()?;
         let resp = self
             .table
-            .query(&QueryReq {
+            .query_settled(&QueryReq {
                 table_id: tables.queues_id,
                 index_name: Some(SQS_QUEUE_ARN_INDEX.to_owned()),
                 key_condition: KeyCondition {
@@ -412,7 +414,7 @@ impl SqsCatalog {
         });
         let resp = self
             .table
-            .query(&QueryReq {
+            .query_settled(&QueryReq {
                 table_id: tables.queues_id,
                 index_name: None,
                 key_condition: KeyCondition {
@@ -473,7 +475,7 @@ impl SqsCatalog {
             .transpose()?;
         let resp = self
             .table
-            .query(&QueryReq {
+            .query_settled(&QueryReq {
                 table_id: tables.queues_id,
                 index_name: Some(SQS_DLQ_TARGET_INDEX.to_owned()),
                 key_condition: KeyCondition {

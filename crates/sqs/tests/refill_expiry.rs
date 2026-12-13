@@ -200,6 +200,7 @@ impl KvDurabilityPort for FailingDeleteDurability {
 
 fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> QueueRecord {
     QueueRecord {
+        storage_key: format!("root/{name}"),
         pk: format!("root/{name}"),
         namespace: "root".into(),
         queue_name: name.into(),

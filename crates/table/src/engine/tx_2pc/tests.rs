@@ -1013,6 +1013,95 @@ mod secondary_keys {
         schema
     }
 
+    #[test]
+    fn settled_reads_fence_unpublished_observations_after_promotion() -> Result<()> {
+        let mut cluster = crate::test_support::K4TableCluster::new("settled-reads")?;
+        let mut authorities = Vec::new();
+        let tx_id = TransactId([61; 16]);
+        let decision_id = decision::DecisionId::table(tx_id);
+        let partition_id = PartitionId(1);
+        let point = GetItemReq {
+            table_id: ID,
+            key: tkey("nova", None),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        };
+        let query = |index: Option<&str>, field: &str, value| QueryReq {
+            table_id: ID,
+            index_name: index.map(str::to_owned),
+            key_condition: KeyCondition {
+                expression: format!("{field} = :v"),
+                expr_attr_names: Default::default(),
+                expr_attr_values: [(":v".into(), value)].into(),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            consistent_read: index.is_none(),
+            scan_index_forward: true,
+            limit: 1,
+            exclusive_start_key: None,
+        };
+        let primary = query(None, "pk", AttributeValue::S("nova".into()));
+        let secondary = query(
+            Some("orbit-by-elevation"),
+            "val",
+            AttributeValue::N("42".into()),
+        );
+        let blocked = |reader: &dyn TablePort| -> Result<()> {
+            assert!(reader.get_item(&point)?.item.is_none());
+            assert_conflict(reader.get_settled_item(&point), TableConflict::ItemLocked);
+            for req in [&primary, &secondary] {
+                assert!(reader.query(req)?.items.is_empty());
+                assert_conflict(reader.query_settled(req), TableConflict::ItemLocked);
+            }
+            Ok(())
+        };
+        for writer in &cluster.primary_engines {
+            writer.create_table(&indexed_schema())?;
+            let authority = Arc::new(decision::TestDecisions::default());
+            authority.reserve(tx_id, ID, partition_id);
+            writer.attach_decisions(authority.clone())?;
+            writer.prepare_transact_item(&PrepareTransactReq {
+                tx_id,
+                decision_id,
+                partition_id,
+                action: TransactWriteAction::Put {
+                    table_id: ID,
+                    condition: None,
+                    item: Item::from([
+                        ("pk".into(), AttributeValue::S("nova".into())),
+                        ("val".into(), AttributeValue::N("42".into())),
+                    ]),
+                },
+            })?;
+            blocked(writer)?;
+            authorities.push(authority);
+        }
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        for (reader, authority) in cluster.primary_engines.iter().zip(authorities) {
+            reader.attach_decisions(authority.clone())?;
+            authority.finish(tx_id, decision::Outcome::Abort);
+            blocked(reader)?;
+            reader.abort_transact(&AbortTransactReq {
+                decision_id,
+                tx_id,
+                partition_id,
+                table_id: ID,
+            })?;
+            assert!(reader.get_settled_item(&point)?.item.is_none());
+            for req in [&primary, &secondary] {
+                assert!(reader.query_settled(req)?.items.is_empty());
+            }
+            for prefix in [b"2pc/".as_slice(), b"2pc_lock/"] {
+                assert_eq!(count_global_prefix(reader, prefix)?, 0);
+            }
+        }
+        Ok(())
+    }
+
     struct Participant {
         engine: TableEngine,
         commits: AtomicUsize,

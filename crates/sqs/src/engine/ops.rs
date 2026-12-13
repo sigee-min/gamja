@@ -67,7 +67,7 @@ impl SqsPort for SqsEngine {
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
             let lifecycle = self.queue_lifecycle_lock(&pk);
             let lc_guard = lifecycle.state.read();
-            if *lc_guard == crate::engine::QueueLifecycle::Deleting {
+            if matches!(*lc_guard, crate::engine::QueueLifecycle::Deleting(_)) {
                 return Err(SqsError::new(
                     contracts::sqs::SqsErrorCode::QueueDeletedRecently,
                     "A queue with this name is currently being deleted",
