@@ -22,18 +22,6 @@ pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> 
     Ok(())
 }
 
-pub(in crate::engine) fn check_cached(
-    snap: &Snapshot,
-    id: TableId,
-    digest: Option<blake3::Hash>,
-) -> Result<bool> {
-    // A peer can finalize via the overlay without changing the local cache epoch.
-    snap.get_with(&keys::meta_key(id, b"schema")?, |raw| {
-        Ok(Some(blake3::hash(raw)) == digest)
-    })?
-    .ok_or(Error::NotFound)
-}
-
 pub(super) struct DeleteTablePlan {
     scope: DeleteScope,
     marker: Vec<u8>,
@@ -310,7 +298,11 @@ impl TableEngine {
                 if !settling || id != ctx.table_id {
                     check_drop(&now, id)?;
                 }
-                crate::engine::platform_migration::check_migration(&now, id, true)?;
+                // The digest comparison below also fences the ownership decision.
+                // A missing or stale cache entry must still check the checkpoint.
+                if !self.schema_catalog.verified_user_schema(id, expected) {
+                    crate::engine::platform_migration::check_migration(&now, id, true)?;
+                }
             }
             if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
                 return Err(Error::Conflict(

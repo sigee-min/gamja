@@ -1,9 +1,9 @@
 //! Sharded epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
-use super::ddl::lifecycle::{check_cached, check_visible, dropping_key};
+use super::ddl::lifecycle::{check_drop, check_visible, dropping_key};
 use super::registry::{WRITE_LOCK_SHARDS, write_lock_shard_index};
 use crate::{
-    engine::{TableEngine, projection::load_schema_tx, store_io, write_tx::TableWriteTx},
+    engine::{TableEngine, store_io, write_tx::TableWriteTx},
     keys,
 };
 use contracts::{
@@ -266,68 +266,59 @@ impl SchemaCatalog {
         snap.get_with(&keys::meta_key(table_id, b"schema")?, decode_table_schema)
     }
 
-    pub(super) fn get_from_snap(
+    // Only an exact frame match proves user ownership across peer overlay writes.
+    pub(super) fn verified_user_schema(&self, id: TableId, digest: Option<blake3::Hash>) -> bool {
+        digest.is_some()
+            && self
+                .schemas
+                .get(&id)
+                .is_some_and(|entry| entry.digest == digest && !entry.schema.is_platform_managed())
+    }
+
+    fn lookup_schema(
         &self,
         snap: &volume::Snapshot,
         table_id: TableId,
+        tx: Option<&TableWriteTx>,
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
-        check_visible(snap, table_id)?;
+        check_drop(snap, table_id)?;
         let snap_gen = snap.generation();
         let (ddl_epoch, cached, hit) = self.lookup_entry(snap_gen, table_id);
-        if let Some(entry) = hit.filter(|e| !e.schema.is_platform_managed())
-            && check_cached(snap, table_id, entry.digest)?
-        {
-            let schema = entry.schema;
-            return Ok(schema);
-        }
-
-        #[cfg(test)]
-        self.snap_lookups.fetch_add(1, Ordering::AcqRel);
-        let Some(decoded) = Self::read_schema(snap, table_id)? else {
-            self.evict_on_not_found(table_id, snap_gen, cached);
-            return Err(Error::NotFound);
-        };
-
-        let schema = Arc::new(decoded);
-        self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema);
-        Ok(schema)
-    }
-
-    /// Resolves `table_id`'s schema for an active write transaction at `pre_gen` via the
-    /// sharded schema cache, falling back to `load_schema_tx` only on cache miss or epoch/gen mismatch.
-    pub(super) fn get_for_write(
-        &self,
-        tx: &TableWriteTx,
-        pre_gen: u64,
-        table_id: TableId,
-    ) -> Result<Arc<TableSchema>> {
-        table_id.validate()?;
-        let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
-        super::ddl::lifecycle::check_drop(snap, table_id)?;
-        super::platform_migration::check_migration(snap, table_id, true)?;
-        let (ddl_epoch, cached, hit) = self.lookup_entry(pre_gen, table_id);
-        if let Some(entry) = hit.filter(|e| !e.schema.is_platform_managed())
-            && check_cached(snap, table_id, entry.digest)?
-        {
-            let schema = entry.schema;
-            #[cfg(test)]
-            self.write_hits.fetch_add(1, Ordering::AcqRel);
-            return Ok(schema);
-        }
-
-        #[cfg(test)]
-        self.write_lookups.fetch_add(1, Ordering::AcqRel);
-        let schema = match load_schema_tx(tx, table_id) {
-            Ok(decoded) => Arc::new(decoded),
-            Err(Error::NotFound) => {
-                self.evict_on_not_found(table_id, pre_gen, cached);
-                return Err(Error::NotFound);
+        let key = keys::meta_key(table_id, b"schema")?;
+        // Validate and, on a peer revision, decode the very same frame.
+        let resolve = |raw: &[u8]| -> Result<_> {
+            if let Some(entry) = hit.filter(|e| !e.schema.is_platform_managed())
+                && entry.digest == Some(blake3::hash(raw))
+            {
+                #[cfg(test)]
+                if tx.is_some() {
+                    self.write_hits.fetch_add(1, Ordering::AcqRel);
+                }
+                return Ok(entry.schema);
             }
-            Err(err) => return Err(err),
+            #[cfg(test)]
+            if tx.is_some() {
+                self.write_lookups.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.snap_lookups.fetch_add(1, Ordering::AcqRel);
+            }
+            let schema = Arc::new(decode_table_schema(raw)?);
+            // Only platform-owned tables participate in checkpointed migrations.
+            if schema.is_platform_managed() {
+                super::platform_migration::check_migration(snap, table_id, tx.is_some())?;
+            }
+            self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema);
+            Ok(schema)
         };
-        self.populate_live_epoch(table_id, pre_gen, ddl_epoch, &schema);
-        Ok(schema)
+        let schema = match tx {
+            Some(tx) => tx.with_value(&key, resolve)?,
+            None => snap.get_with(&key, resolve)?,
+        };
+        schema.ok_or_else(|| {
+            self.evict_on_not_found(table_id, snap_gen, cached);
+            Error::NotFound
+        })
     }
 
     #[cfg(test)]
@@ -441,7 +432,7 @@ impl TableEngine {
         snap: &volume::Snapshot,
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
-        let schema = self.schema_catalog.get_from_snap(snap, table_id)?;
+        let schema = self.schema_catalog.lookup_schema(snap, table_id, None)?;
         self.verify_schema_fence(&schema)?;
         Ok(schema)
     }
@@ -463,11 +454,10 @@ impl TableEngine {
         tx: &TableWriteTx,
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
-        let pre_gen = tx
-            .snapshot_ref()
-            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
-            .generation();
-        let schema = self.schema_catalog.get_for_write(tx, pre_gen, table_id)?;
+        let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+        let schema = self
+            .schema_catalog
+            .lookup_schema(snap, table_id, Some(tx))?;
         self.verify_schema_fence(&schema)?;
         Ok(schema)
     }
