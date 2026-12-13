@@ -235,6 +235,8 @@ export interface UserTablesCatalog {
   canCreate: boolean;
 }
 
+/** Editable items carry DynamoDB tagged values, including decimal strings for N and NS.
+ * JSON from the editor remains untrusted until the server validates every tag. */
 export type TableItemRecord = Record<string, unknown>;
 
 export interface TableItemsQueryRequest {

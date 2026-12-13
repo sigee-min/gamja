@@ -14,11 +14,11 @@ use crate::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
 use contracts::table::{
-    ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, KeyCondition, KeySchema, PutItemReq,
-    QueryReq, TableKey, TableSchema, UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
+    ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, KeyCondition, PutItemReq, QueryReq,
+    TableKey, TableSchema, UpdateExpr, UpdateItemReq, json_codec::QueryCursor,
 };
 use serde_json::{Map, Value};
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 /// Execute `run` against `initial_schema`, retrying once against a refreshed schema when the
 /// retired `TableId` fails with a definitive `ResourceNotFoundException` (e.g. table recreated
@@ -347,7 +347,7 @@ pub(super) fn handle_query(
 
     let (active_schema, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         admission.admit_read(s.id, s.throughput, rcu)?;
-        let last_key_schema = query_cursor_schema(s, index_name.as_deref(), branch_ctx.is_some())?;
+        let last_key_schema = query_cursor_schema(s, index_name.as_deref())?;
         let exclusive_start_key = match obj.get("ExclusiveStartKey") {
             Some(v) => {
                 crate::leading_keys::resolve_query_partition_key(obj, s)
@@ -396,8 +396,7 @@ pub(super) fn handle_query(
             }
         }
     })?;
-    let last_key_schema =
-        query_cursor_schema(&active_schema, index_name.as_deref(), branch_ctx.is_some())?;
+    let last_key_schema = query_cursor_schema(&active_schema, index_name.as_deref())?;
 
     let items: Vec<Value> = resp
         .items
@@ -418,23 +417,15 @@ pub(super) fn handle_query(
 fn query_cursor_schema<'a>(
     schema: &'a TableSchema,
     index_name: Option<&str>,
-    branch: bool,
 ) -> Result<QueryCursor<'a>, DynamoError> {
     let Some(idx) = index_name else {
-        return Ok(QueryCursor::Logical(Cow::Borrowed(&schema.key_schema)));
+        return Ok(QueryCursor::Primary(&schema.key_schema));
     };
-    if let Some(lsi) = schema.lsis.iter().find(|l| l.name == idx) {
-        return Ok(QueryCursor::Logical(Cow::Owned(KeySchema {
-            partition_key: schema.key_schema.partition_key.clone(),
-            sort_key: Some(lsi.sort_key.clone()),
-        })));
+    if schema.lsis.iter().any(|l| l.name == idx) {
+        return Ok(QueryCursor::Secondary(&schema.key_schema.partition_key));
     }
     if let Some(gsi) = schema.gsis.iter().find(|g| g.name == idx) {
-        return Ok(if branch {
-            QueryCursor::Logical(Cow::Borrowed(&gsi.key_schema))
-        } else {
-            QueryCursor::Gsi(&gsi.key_schema.partition_key)
-        });
+        return Ok(QueryCursor::Secondary(&gsi.key_schema.partition_key));
     }
     Err(DynamoError::not_found(format!("index '{idx}' not found")))
 }
@@ -446,8 +437,8 @@ mod tests {
         MapCluster, TestTablePort, impl_table_port, make_schema, split_dir, test_adm,
     };
     use contracts::table::{
-        AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyScalar, PartitionId,
-        Projection, QueryResp,
+        AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyScalar, KeySchema,
+        PartitionId, Projection, QueryResp,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -482,7 +473,7 @@ mod tests {
     impl_table_port!(Index);
 
     #[test]
-    fn query_round_trips_physical_gsi_positions_and_keeps_branch_keys_logical() {
+    fn query_round_trips_secondary_positions() {
         for kind in [
             None,
             Some(AttributeType::String),
@@ -503,18 +494,12 @@ mod tests {
                     }),
                 },
             });
-            let branch = query_cursor_schema(&schema, Some("by-orbit"), true).unwrap();
-            let logical = TableKey {
-                pk: KeyScalar::String("orbit".into()),
-                sk: kind.map(|k| {
-                    if k == AttributeType::String {
-                        KeyScalar::String("tie".into())
-                    } else {
-                        KeyScalar::Number("7".into())
-                    }
-                }),
-            };
-            assert_eq!(branch.decode(&branch.encode(&logical)).unwrap(), logical);
+            let codec = query_cursor_schema(&schema, Some("by-orbit")).unwrap();
+            assert!(
+                codec
+                    .decode(&json!({"group_id":{"S":"orbit"},"rank":{"N":"7"}}))
+                    .is_err()
+            );
             let dir = split_dir(schema.id, 1, &[]);
             let exec = MapCluster::with_ports(
                 Some(schema),

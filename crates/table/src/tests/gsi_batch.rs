@@ -446,3 +446,105 @@ fn cdc_retention_one_second_soak_survives_k4_restart_and_failover() -> Result<()
     assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
     Ok(())
 }
+
+#[test]
+fn secondary_cursor_ties_survive_filtering_on_main_and_branch() -> Result<()> {
+    use crate::test_support::{K4TableCluster, branch_ctx, create_branch_meta};
+    use contracts::table::codec::{
+        TableRpcRequest, TableRpcResponse, decode_rpc_request, decode_rpc_response,
+        encode_rpc_request, encode_rpc_response,
+    };
+    use contracts::table::{FilterExpr, LocalSecondaryIndex, json_codec::QueryCursor};
+
+    let mut cluster = K4TableCluster::new("cursor-ties")?;
+    let shard = cluster.shard_for_pk("tie");
+    let engine = &cluster.primary_engines[shard];
+    let tid = TableId(77);
+    let mut schema = gsi_schema(tid);
+    schema.incarnation = 1;
+    schema.lsis.push(LocalSecondaryIndex {
+        name: "by-score".into(),
+        sort_key: schema.gsis[0].key_schema.sort_key.clone().unwrap(),
+        projection: Projection::All,
+    });
+    engine.create_table(&schema)?;
+    for sk in 1..=3 {
+        put(engine, tid, gsi_item("tie", sk, "tie", 7, "tie", "row"))?;
+    }
+    GsiApplier::new(engine).apply_local_gsi_batch(tid, 32)?;
+    cluster.restart();
+    let engine = &cluster.primary_engines[shard];
+    let follower = &cluster.follower_engines[shard];
+    for store in [
+        &cluster.primary_stores[shard],
+        &cluster.follower_stores[shard],
+    ] {
+        create_branch_meta(store, "cursor-test", None, "gsi-batch-tbl", None, 1000);
+    }
+    let branch = branch_ctx("cursor-test", None);
+    for (idx, pk) in [
+        ("by-score", &schema.key_schema.partition_key),
+        ("gsi_all", &schema.gsis[0].key_schema.partition_key),
+        ("gsi_inc", &schema.gsis[1].key_schema.partition_key),
+    ] {
+        let codec = QueryCursor::Secondary(pk);
+        for ctx in [None, Some(&branch)] {
+            for forward in [true, false] {
+                let mut req = QueryReq {
+                    table_id: tid,
+                    index_name: Some(idx.into()),
+                    key_condition: KeyCondition {
+                        expression: format!("{} = :v", pk.name),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":v".into(),
+                            AttributeValue::S("tie".into()),
+                        )]),
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: false,
+                    scan_index_forward: forward,
+                    limit: 1,
+                    exclusive_start_key: None,
+                };
+                for i in 1..=3 {
+                    let page = engine.query_branch(&req, ctx)?;
+                    assert_eq!(page, follower.query_branch(&req, ctx)?);
+                    let response = TableRpcResponse::Query(page.clone());
+                    assert_eq!(
+                        decode_rpc_response(&encode_rpc_response(&response)?)?,
+                        response
+                    );
+                    let expected = if forward { i } else { 4 - i };
+                    assert_eq!(page.items.len(), 1, "{idx} {i}");
+                    assert_eq!(page.items[0]["sk"], AttributeValue::N(expected.to_string()));
+                    assert_eq!(page.last_evaluated_key.is_some(), i < 3);
+                    req.filter = Some(FilterExpr {
+                        expression: "title = :missing".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":missing".into(),
+                            AttributeValue::S("absent".into()),
+                        )]),
+                    });
+                    let empty = engine.query_branch(&req, ctx)?;
+                    assert!(empty.items.is_empty());
+                    assert_eq!(empty.scanned_count, 1);
+                    assert_eq!(empty.last_evaluated_key, page.last_evaluated_key);
+                    req.filter = None;
+                    req.exclusive_start_key = empty
+                        .last_evaluated_key
+                        .map(|k| codec.decode(&codec.encode(&k)))
+                        .transpose()?;
+                    let request = TableRpcRequest::Query(req.clone());
+                    assert_eq!(decode_rpc_request(&encode_rpc_request(&request)?)?, request);
+                }
+                req.exclusive_start_key = Some(tkey("tie", Some(7)));
+                assert!(engine.query_branch(&req, ctx).is_err());
+            }
+        }
+    }
+    Ok(())
+}

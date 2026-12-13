@@ -59,7 +59,8 @@ pub struct PutUserTableItemRequest {
 #[serde(deny_unknown_fields)]
 pub struct UpdateUserTableItemRequest {
     pub key: Value,
-    pub updates: Value,
+    pub set: Value,
+    pub remove: Vec<String>,
     #[serde(default)]
     pub branch_name: Option<String>,
     #[serde(default)]

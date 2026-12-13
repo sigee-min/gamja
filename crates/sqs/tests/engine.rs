@@ -2729,3 +2729,64 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
         fifo_resp.successful[1].sequence_number
     );
 }
+
+#[test]
+fn dlq_pages_keep_namespace_and_queue_name_across_deleting_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (store, _engine) = open_harness(&dir, slab.clone(), 60);
+    let table = Arc::new(TableEngine::new(
+        store,
+        slab,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
+    let catalog =
+        sqs::catalog::SqsCatalog::new(table.clone(), table, "us-east-1", "https://sqs.test");
+    let arn = "arn:gamja:sqs:us-east-1:root:target";
+    let mut expected = Vec::new();
+    for (ns, name) in [("alpha", "one"), ("alpha", "two"), ("beta", "one")] {
+        let (queue, _) = catalog
+            .create_queue(&CreateQueueReq {
+                namespace: ns.into(),
+                queue_name: name.into(),
+                attributes: BTreeMap::from([(
+                    "RedrivePolicy".into(),
+                    serde_json::json!({
+                        "deadLetterTargetArn": arn, "maxReceiveCount": 3
+                    })
+                    .to_string(),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        if name == "two" {
+            catalog
+                .mark_queue_deleting_by_url(&queue.queue_url, ns)
+                .unwrap();
+        } else {
+            expected.push(queue.queue_url);
+        }
+    }
+    let page = |token: Option<&str>| catalog.list_dlq_source_queues(arn, token, Some(1)).unwrap();
+    let (first, token) = page(None);
+    assert_eq!(first, expected[..1]);
+    let token = token.unwrap();
+    for (target, bad) in [
+        (arn, "alpha/one"),
+        (arn, "deadbeef"),
+        ("arn:gamja:sqs:us-east-1:root:other", token.as_str()),
+    ] {
+        assert_eq!(
+            catalog
+                .list_dlq_source_queues(target, Some(bad), Some(1))
+                .unwrap_err()
+                .code,
+            SqsErrorCode::InvalidParameterValue
+        );
+    }
+    let (empty, next) = page(Some(&token));
+    assert!(empty.is_empty());
+    let (last, end) = page(Some(&next.unwrap()));
+    assert_eq!(last, expected[1..]);
+    assert!(end.is_none());
+}

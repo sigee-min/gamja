@@ -116,7 +116,7 @@ impl<'a> Reader<'a> {
     pub(crate) fn read_query_cursor(&mut self) -> Result<TableKey> {
         let key = TableKey {
             pk: self.read_scalar()?,
-            sk: self.opt(|r| r.read_scalar_value(crate::table::item::MAX_GSI_POSITION_BYTES))?,
+            sk: self.opt(|r| r.read_scalar_value(crate::table::item::MAX_INDEX_POSITION_BYTES))?,
         };
         key.validate_query_cursor()?;
         Ok(key)

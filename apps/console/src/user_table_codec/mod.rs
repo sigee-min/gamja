@@ -3,10 +3,7 @@
 //! [`contracts::table::json_codec`].
 
 pub use contracts::table::json_codec::CreateUserTableRequest;
-pub(crate) use contracts::table::json_codec::{
-    document_json_to_item as json_to_item, document_json_to_table_key as json_to_table_key,
-    item_to_document_json as item_to_json, parse_key_scalar_str,
-};
+pub(crate) use contracts::table::json_codec::parse_key_scalar_str;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::{

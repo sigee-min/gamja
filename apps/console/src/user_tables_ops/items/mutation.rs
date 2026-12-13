@@ -5,10 +5,11 @@ use super::{
     resolve_table_branch_context, send_branch_table_rpc,
 };
 use crate::table_view::resolve_table;
-use crate::user_table_codec::{client_for_key, item_to_json, json_to_item, json_to_table_key};
+use crate::user_table_codec::client_for_key;
+use contracts::table::json_codec::{decode_item, decode_key, encode_item};
 use contracts::table::{
-    BranchTableRpcReq, BranchTableRpcResp, DeleteItemReq, PutItemReq, ReturnValues, TableKey,
-    TablePort, UpdateExpr, UpdateItemReq, validate_item,
+    BranchTableRpcReq, BranchTableRpcResp, DeleteItemReq, KeySchema, PutItemReq, ReturnValues,
+    TableKey, TablePort, UpdateExpr, UpdateItemReq,
 };
 use model::{Error, Result};
 use serde_json::Value;
@@ -23,8 +24,7 @@ pub fn put_table_item(
 ) -> Result<Value> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let item = json_to_item(&req.item, &schema)?;
-    validate_item(&item)?;
+    let item = decode_item(&req.item)?;
     let key = TableKey::from_item(&item, &schema.key_schema)?;
     let put_req = PutItemReq {
         table_id: schema.id,
@@ -46,6 +46,56 @@ pub fn put_table_item(
     Ok(serde_json::json!({ "ok": true }))
 }
 
+pub(super) fn build_patch(
+    schema: &KeySchema,
+    set: &Value,
+    remove: Vec<String>,
+) -> Result<UpdateExpr> {
+    let values = decode_item(set)?;
+    let mut names = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in values.keys().chain(&remove) {
+        if name == &schema.partition_key.name
+            || schema.sort_key.as_ref().is_some_and(|sk| &sk.name == name)
+        {
+            return Err(Error::InvalidArgument(
+                "key attributes are immutable".into(),
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(Error::InvalidArgument(
+                "duplicate attribute in update".into(),
+            ));
+        }
+    }
+    let mut clauses = Vec::new();
+    if !values.is_empty() {
+        let mut assignments = Vec::with_capacity(values.len());
+        for (i, (name, value)) in values.into_iter().enumerate() {
+            names.insert(format!("#u{i}"), name);
+            bindings.insert(format!(":u{i}"), value);
+            assignments.push(format!("#u{i} = :u{i}"));
+        }
+        clauses.push(format!("SET {}", assignments.join(", ")));
+    }
+    if !remove.is_empty() {
+        let mut removals = Vec::with_capacity(remove.len());
+        for (i, name) in remove.into_iter().enumerate() {
+            names.insert(format!("#r{i}"), name);
+            removals.push(format!("#r{i}"));
+        }
+        clauses.push(format!("REMOVE {}", removals.join(", ")));
+    }
+    let update = UpdateExpr {
+        expression: clauses.join(" "),
+        expr_attr_names: names,
+        expr_attr_values: bindings,
+    };
+    update.validate()?;
+    Ok(update)
+}
+
 pub fn update_table_item(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
@@ -54,33 +104,8 @@ pub fn update_table_item(
 ) -> Result<Value> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let key = json_to_table_key(&req.key, &schema.key_schema)?;
-    let updates_item = json_to_item(&req.updates, &schema)?;
-    let pk_name = &schema.key_schema.partition_key.name;
-    let sk_name = schema.key_schema.sort_key.as_ref().map(|k| k.name.as_str());
-
-    let mut clauses = Vec::new();
-    let mut expr_attr_names = BTreeMap::new();
-    let mut expr_attr_values = BTreeMap::new();
-    for (idx, (attr, val)) in updates_item.into_iter().enumerate() {
-        if attr == *pk_name || sk_name == Some(attr.as_str()) {
-            continue;
-        }
-        let n_ph = format!("#u{idx}");
-        let v_ph = format!(":u{idx}");
-        clauses.push(format!("{n_ph} = {v_ph}"));
-        expr_attr_names.insert(n_ph, attr);
-        expr_attr_values.insert(v_ph, val);
-    }
-    if clauses.is_empty() {
-        return Ok(serde_json::json!({ "ok": true }));
-    }
-    let update = UpdateExpr {
-        expression: format!("SET {}", clauses.join(", ")),
-        expr_attr_names,
-        expr_attr_values,
-    };
-    update.validate()?;
+    let key = decode_key(&req.key, &schema.key_schema)?;
+    let update = build_patch(&schema.key_schema, &req.set, req.remove)?;
     let update_req = UpdateItemReq {
         table_id: schema.id,
         key: key.clone(),
@@ -109,7 +134,7 @@ pub fn update_table_item(
     };
     Ok(serde_json::json!({
         "ok": true,
-        "attributes": resp.attributes.map(item_to_json),
+        "attributes": resp.attributes.as_ref().map(encode_item).transpose()?,
     }))
 }
 
@@ -121,7 +146,7 @@ pub fn delete_table_item(
 ) -> Result<Value> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let key = json_to_table_key(&req.key, &schema.key_schema)?;
+    let key = decode_key(&req.key, &schema.key_schema)?;
     let delete_req = DeleteItemReq {
         table_id: schema.id,
         key: key.clone(),

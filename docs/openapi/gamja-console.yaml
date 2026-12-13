@@ -2440,11 +2440,12 @@ paths:
               $ref: '#/components/schemas/JsonObject'
       responses:
         '200':
-          description: Matching items and pagination cursor
+          description: Matching items encoded as tagged DynamoDB attributes, including decimal strings for N and NS, plus the pagination cursor
   /console/api/user/tables/{table}/items/put:
     post:
       tags: [User Space]
       summary: Put an item into an authorized table
+      description: Provide item as a map of tagged DynamoDB attributes. Use decimal strings for N and NS and base64 for B and BS.
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -2463,6 +2464,7 @@ paths:
     post:
       tags: [User Space]
       summary: Update attributes on an item in an authorized table
+      description: Provide key and set as tagged attribute maps and remove as an array of attribute names. Both operations exclude key fields and must be disjoint. Untouched attributes are preserved.
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -2481,6 +2483,7 @@ paths:
     post:
       tags: [User Space]
       summary: Delete an item from an authorized table
+      description: Provide key as a map of tagged DynamoDB key attributes.
       security:
         - SessionCookie: []
           CsrfToken: []

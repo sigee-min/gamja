@@ -191,7 +191,7 @@ export function TableItemsPanel({
                 setItemEditorMode('put');
                 setEditingItem(null);
                 const seed = Object.fromEntries(
-                  exampleTableKeys(activeTable).map(({ name, value }) => [name, value]),
+                  exampleTableKeys(activeTable).map(({ name, kind, value }) => [name, { [kind]: String(value) }]),
                 );
                 setItemJson(JSON.stringify(seed, null, 2));
                 setItemEditorOpen(true);

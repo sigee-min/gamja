@@ -327,6 +327,8 @@ pub struct QueryReq {
     pub scan_index_forward: bool,
     /// Maximum items evaluated before applying the filter.
     pub limit: usize,
+    /// Primary queries use the base key. Secondary queries echo the complete
+    /// prior cursor, including the opaque physical index and base position.
     pub exclusive_start_key: Option<TableKey>,
 }
 

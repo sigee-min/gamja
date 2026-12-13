@@ -1,19 +1,21 @@
 //! Canonical JSON codecs for `AttributeValue`, `TableKey`, `Item`, and `TableSchema`.
 //!
 //! Single Source of Truth shared across `gamja-gw-table` (DynamoDB JSON 1.0 wire format)
-//! and `gamja-console` (User Table document JSON + schema creation DTOs).
+//! and `gamja-console` (typed User Table items and schema creation DTOs).
 
-mod document;
+use super::{AttributeType, KeyScalar};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use model::{Error, Result};
 mod dynamo;
 mod schema;
 mod schema_ext;
 mod schema_user;
 
 /// The partition remains visible to routing and leading-key authorization.
-/// Only live GSIs use an opaque physical position. Branches use logical keys.
+/// Secondary indexes carry an opaque physical position including the base key.
 pub enum QueryCursor<'a> {
-    Logical(std::borrow::Cow<'a, super::KeySchema>),
-    Gsi(&'a super::KeyAttribute),
+    Primary(&'a super::KeySchema),
+    Secondary(&'a super::KeyAttribute),
 }
 
 impl QueryCursor<'_> {
@@ -27,8 +29,8 @@ impl QueryCursor<'_> {
 
     pub fn encode(&self, key: &super::TableKey) -> serde_json::Value {
         match self {
-            Self::Logical(schema) => serde_json::Value::Object(encode_key(key, schema)),
-            Self::Gsi(pk) => {
+            Self::Primary(schema) => serde_json::Value::Object(encode_key(key, schema)),
+            Self::Secondary(pk) => {
                 let schema = super::KeySchema {
                     partition_key: (*pk).clone(),
                     sort_key: Some(super::KeyAttribute {
@@ -43,11 +45,11 @@ impl QueryCursor<'_> {
 
     pub fn decode(&self, value: &serde_json::Value) -> model::Result<super::TableKey> {
         match self {
-            Self::Logical(schema) => decode_key(value, schema),
-            Self::Gsi(pk) => {
+            Self::Primary(schema) => decode_key(value, schema),
+            Self::Secondary(pk) => {
                 let mut fields = decode_item(value)?;
                 let invalid =
-                    || model::Error::InvalidArgument("invalid GSI continuation key".into());
+                    || model::Error::InvalidArgument("invalid secondary continuation key".into());
                 let Some(super::AttributeValue::B(position)) =
                     fields.remove(Self::position_name(pk))
                 else {
@@ -70,10 +72,22 @@ impl QueryCursor<'_> {
     }
 }
 
-pub use document::{
-    attr_to_document_json, document_json_to_item, document_json_to_table_key,
-    item_to_document_json, parse_key_scalar_str,
-};
+/// Parse a string-encoded partition/sort key scalar according to `kind`.
+pub fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<KeyScalar> {
+    let scalar = match kind {
+        AttributeType::String => KeyScalar::String(raw.to_owned()),
+        AttributeType::Number => KeyScalar::Number(raw.to_owned()),
+        AttributeType::Binary => {
+            let bytes = STANDARD
+                .decode(raw)
+                .map_err(|_| Error::InvalidArgument("invalid base64 binary key".into()))?;
+            KeyScalar::Binary(bytes)
+        }
+    };
+    scalar.validate()?;
+    Ok(scalar)
+}
+
 pub use dynamo::{
     decode_attr_names, decode_attr_value, decode_attr_values, decode_f32_vector, decode_item,
     decode_key, decode_multi_vector, decode_return_values, decode_sparse_vector, encode_attr_value,

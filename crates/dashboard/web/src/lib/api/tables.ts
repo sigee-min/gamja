@@ -96,13 +96,18 @@ export const updateUserTableItem = (
   updates: Record<string, unknown>,
   csrf: string,
   options: RequestOptions = {},
-) =>
-  jsonPost<unknown>(
+) => {
+  // A bare null explicitly removes a field. A stored null is tagged { NULL: true }.
+  const changes = Object.entries(updates);
+  const set = Object.fromEntries(changes.filter(([, value]) => value !== null));
+  const remove = changes.filter(([, value]) => value === null).map(([name]) => name);
+  return jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/update`,
-    { key, updates, ...withTableTimeTravel(options) },
+    { key, set, remove, ...withTableTimeTravel(options) },
     csrf,
     options,
   );
+};
 
 export const deleteUserTableItem = (
   table: string,

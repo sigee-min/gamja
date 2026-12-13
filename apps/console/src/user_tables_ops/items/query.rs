@@ -5,13 +5,11 @@ use super::{
     resolve_table_branch_context, send_branch_table_rpc,
 };
 use crate::table_view::resolve_table;
-use crate::user_table_codec::{
-    client_for_key, decode_cursor, encode_cursor, item_to_json, parse_key_scalar_str,
-};
+use crate::user_table_codec::{client_for_key, decode_cursor, encode_cursor, parse_key_scalar_str};
 use contracts::table::{
     AttributeType, BranchTableRpcReq, BranchTableRpcResp, GetItemReq, Item, KeyCondition,
     KeyScalar, MAX_QUERY_LIMIT, PartitionDirectorySnapshot, QueryReq, ScanReq, TableBranchContext,
-    TableKey, TablePort, TableScanPort, TableSchema,
+    TableKey, TablePort, TableScanPort, TableSchema, json_codec::encode_item,
 };
 use model::{Error, Result};
 use serde_json::Value;
@@ -79,11 +77,14 @@ fn parse_required_pk(
     parse_key_scalar_str(pk_raw, kind)
 }
 
-fn build_items_response(
+pub(super) fn build_items_response(
     raw_items: Vec<Item>,
     last_evaluated_key: Option<TableKey>,
 ) -> Result<TableItemsResponse> {
-    let items: Vec<Value> = raw_items.into_iter().map(item_to_json).collect();
+    let items = raw_items
+        .iter()
+        .map(|item| encode_item(item).map(Value::Object))
+        .collect::<Result<Vec<_>>>()?;
     let count = items.len();
     let next_cursor = last_evaluated_key.as_ref().map(encode_cursor).transpose()?;
     Ok(TableItemsResponse {
@@ -139,13 +140,7 @@ fn run_get_item(
         let client = client_for_key(pool, controller, dir, schema.id, &key)?;
         client.get_item(&get_req)?
     };
-    let items: Vec<Value> = resp.item.into_iter().map(item_to_json).collect();
-    let count = items.len();
-    Ok(TableItemsResponse {
-        items,
-        count,
-        next_cursor: None,
-    })
+    build_items_response(resp.item.into_iter().collect(), None)
 }
 
 fn run_query_items(

@@ -21,6 +21,7 @@ import {
   listUserBranches,
   listUserProjections,
   putUserTableItem,
+  updateUserTableItem,
   queryUserTableItems,
   renameUserFile,
   request,
@@ -347,12 +348,21 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
 
     // Main branch and non-positive asOfMs are omitted from payload
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ ok: true }));
-    await putUserTableItem('docs', { pk: '1' }, 'csrf-t', { branchName: 'main', asOfMs: 0 });
+    await putUserTableItem('docs', { pk: { N: '1' } }, 'csrf-t', { branchName: 'main', asOfMs: 0 });
     expect(fetchMock).toHaveBeenLastCalledWith(
       '/console/api/user/tables/docs/items/put',
       expect.objectContaining({
-        body: JSON.stringify({ item: { pk: '1' } }),
+        body: JSON.stringify({ item: { pk: { N: '1' } } }),
       }),
+    );
+
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ ok: true }));
+    const key = { pk: { N: '9007199254740993' } };
+    const set = { flag: { NULL: true }, label: { S: 'edited' } };
+    await updateUserTableItem('docs', key, { ...set, old: null }, 'csrf-t');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/console/api/user/tables/docs/items/update',
+      expect.objectContaining({ body: JSON.stringify({ key, set, remove: ['old'] }) }),
     );
 
     // Auto-RAG list retains the valid empty envelope and encodes bucket params.

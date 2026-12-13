@@ -8,7 +8,7 @@ mod primary;
 pub(crate) use filter::{
     PageCollector, gsi_sk_bounds, lsi_sk_bounds, pk_segment, primary_sk_bounds,
 };
-pub(crate) use gsi::{gsi_query_start_after, lsi_query_start_after};
+pub(crate) use gsi::secondary_start_after;
 pub(crate) use primary::primary_query_start_after;
 
 use crate::{

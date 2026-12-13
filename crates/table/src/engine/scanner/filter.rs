@@ -52,6 +52,22 @@ impl<'a> PageCollector<'a> {
         true
     }
 
+    // Only the final evaluated entry can become a continuation. Capture its
+    // position before filtering, even when no item is returned to the caller.
+    pub(crate) fn accept_secondary(
+        &mut self,
+        pk: KeyScalar,
+        item: Item,
+        position: impl FnOnce(&KeyScalar) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let sk = if self.scanned_count + 1 == self.limit {
+            Some(KeyScalar::Binary(position(&pk)?))
+        } else {
+            None
+        };
+        self.accept(TableKey { pk, sk }, item)
+    }
+
     pub(crate) fn accept(&mut self, key: TableKey, item: Item) -> Result<()> {
         self.scanned_count += 1;
         self.last_key = Some(key);

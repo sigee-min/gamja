@@ -213,7 +213,13 @@ export function TableItemDialogs({
     if (busy || branchRequestOptions === null) return;
     let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(itemJson) as Record<string, unknown>;
+      parsed = JSON.parse(itemJson, (_name, value: unknown) => {
+        // JSON.stringify silently converts overflowed numbers to null.
+        if (typeof value === 'number' && !Number.isFinite(value)) {
+          throw new Error(t('tables.invalid_json', undefined, locale));
+        }
+        return value;
+      }) as Record<string, unknown>;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error(t('tables.item_json_object', undefined, locale));
       }
