@@ -1,13 +1,14 @@
 use super::{
     IndexTarget,
-    collect::{CollectedDeltaBatch, PendingUpsert},
+    collect::{CollectedDeltaBatch, Delta, PendingUpsert},
 };
 use crate::{
     engine::{
         TableEngine, WriteContext,
         codec::{
             SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key, encode_spfresh_table_key,
-            pk_hash_u64, release_slab_blob_tx, stored_raw_or_slab_bytes,
+            encode_vec_delta_live, encode_vec_delta_tombstone, pk_hash_u64, release_slab_blob_tx,
+            stored_raw_or_slab_bytes,
         },
         store_io,
         vector_tiering::ColdVectorManifest,
@@ -42,6 +43,13 @@ pub(super) struct RetainedLogicalInventory {
 }
 
 impl RetainedLogicalInventory {
+    fn write_hot_bytes(self, tx: &mut TableWriteTx, target: &IndexTarget) -> Result<()> {
+        tx.put(
+            &keys::spfresh_hot_bytes_key(target.table_id, target.vidx_id)?,
+            &self.hot_extent_bytes.to_be_bytes(),
+        )
+    }
+
     pub(super) fn total_bytes(self) -> u64 {
         self.hot_extent_bytes
             .saturating_add(self.cold_extent_bytes)
@@ -63,25 +71,70 @@ impl RetainedLogicalInventory {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static INVENTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn load_inventory(
+    snap: &Snapshot,
+    target: &IndexTarget,
+    cold_manifest: Option<&ColdVectorManifest>,
+    manifest: &VecIndexManifest,
+) -> Result<(RetainedLogicalInventory, bool)> {
+    let cold_extent_bytes = cold_manifest.map_or(0, ColdVectorManifest::total_logical_bytes);
+
+    let dir_key = keys::spfresh_dir_key(target.table_id, target.vidx_id)?;
+    let directory_bytes = match snap.get(&dir_key)? {
+        Some(raw) => stored_raw_or_slab_bytes(&raw)? as u64,
+        None => 0,
+    };
+
+    let hot_key = keys::spfresh_hot_bytes_key(target.table_id, target.vidx_id)?;
+    if let Some(hot_extent_bytes) = snap.get_with(&hot_key, model::binary::read_u64_be)? {
+        let inventory = RetainedLogicalInventory {
+            hot_extent_bytes,
+            cold_extent_bytes,
+            directory_bytes,
+        };
+        if inventory.total_bytes() == manifest.total_bytes {
+            return Ok((inventory, false));
+        }
+    }
+    // Rebuild once for an unstamped index or on manifest disagreement.
+    Ok((
+        RetainedLogicalInventory {
+            hot_extent_bytes: measure_hot_bytes(snap, target)?,
+            cold_extent_bytes,
+            directory_bytes,
+        },
+        true,
+    ))
+}
+
+fn measure_hot_bytes(snap: &Snapshot, target: &IndexTarget) -> Result<u64> {
+    let mut bytes = 0u64;
+    for prefix in [
+        keys::vec_list_extent_index_prefix(target.table_id, target.vidx_id)?,
+        keys::vec_raw_extent_index_prefix(target.table_id, target.vidx_id)?,
+    ] {
+        store_io::scan_snapshot_prefix(snap, &prefix, None, true, |_, v| {
+            #[cfg(test)]
+            INVENTORY_VISITS.set(INVENTORY_VISITS.get() + 1);
+            bytes = bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
+            Ok(true)
+        })?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
 pub(super) fn measure_retained_logical_inventory(
     snap: &Snapshot,
     target: &IndexTarget,
     cold_manifest: Option<&ColdVectorManifest>,
 ) -> Result<RetainedLogicalInventory> {
-    let mut hot_extent_bytes = 0u64;
-
-    let list_prefix = keys::vec_list_extent_index_prefix(target.table_id, target.vidx_id)?;
-    store_io::scan_snapshot_prefix(snap, &list_prefix, None, true, |_, v| {
-        hot_extent_bytes = hot_extent_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
-        Ok(true)
-    })?;
-
-    let raw_prefix = keys::vec_raw_extent_index_prefix(target.table_id, target.vidx_id)?;
-    store_io::scan_snapshot_prefix(snap, &raw_prefix, None, true, |_, v| {
-        hot_extent_bytes = hot_extent_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
-        Ok(true)
-    })?;
-
+    let hot_extent_bytes = measure_hot_bytes(snap, target)?;
     let cold_extent_bytes = cold_manifest.map_or(0, ColdVectorManifest::total_logical_bytes);
 
     let dir_key = keys::spfresh_dir_key(target.table_id, target.vidx_id)?;
@@ -101,14 +154,15 @@ pub(super) fn measure_retained_logical_inventory(
 pub(super) struct ManifestReconcile<'a> {
     pub(super) manifest_key: &'a [u8],
     pub(super) old_manifest: &'a VecIndexManifest,
-    pub(super) reconciled_total_bytes: u64,
+    pub(super) inventory: RetainedLogicalInventory,
+    pub(super) target: IndexTarget,
 }
 
 pub(super) struct PersistPlan<'a> {
     pub(super) manifest_key: &'a [u8],
     pub(super) outcome: &'a LireOutcome,
     pub(super) kv_ops: &'a [KvOp],
-    pub(super) delta_keys_to_clear: &'a [(Vec<u8>, Vec<u8>)],
+    pub(super) delta_keys_to_clear: &'a [Delta],
     pub(super) vector_count: u64,
     pub(super) list_count: u32,
     pub(super) next_record_id: u64,
@@ -282,9 +336,10 @@ fn stage_manifest_reconcile(tx: &mut TableWriteTx, reconcile: ManifestReconcile<
     let expected = reconcile.old_manifest.encode();
     if tx.value_equals(reconcile.manifest_key, &expected)? {
         let updated = VecIndexManifest {
-            total_bytes: reconcile.reconciled_total_bytes,
+            total_bytes: reconcile.inventory.total_bytes(),
             ..*reconcile.old_manifest
         };
+        reconcile.inventory.write_hot_bytes(tx, &reconcile.target)?;
         tx.put(reconcile.manifest_key, &updated.encode())?;
     }
     Ok(())
@@ -299,21 +354,30 @@ pub(super) fn reconcile_manifest_total_bytes(
     engine.execute_write_tx(table_id, ctx, |tx| stage_manifest_reconcile(tx, reconcile))
 }
 
+fn clear_if_unchanged(tx: &mut TableWriteTx, delta: &Delta) -> Result<()> {
+    let expected = match &delta.vector {
+        Some(vector) => encode_vec_delta_live(vector)?,
+        None => encode_vec_delta_tombstone(),
+    };
+    if tx.value_equals(&delta.key, &expected)? {
+        tx.delete(&delta.key)?;
+    }
+    Ok(())
+}
+
 pub(super) fn clear_delta_keys(
     engine: &TableEngine,
     table_id: TableId,
     ctx: &WriteContext,
-    delta_keys: &[(Vec<u8>, Vec<u8>)],
+    delta_keys: &[Delta],
     mut manifest_reconcile: Option<ManifestReconcile<'_>>,
 ) -> Result<()> {
     let max_ops = (engine.store.limits().write_limit().operations / 2).max(16);
     for chunk in delta_keys.chunks(max_ops) {
         let reconcile_now = manifest_reconcile.take();
         engine.execute_write_tx(table_id, ctx, |tx| {
-            for (dk, expected_val) in chunk {
-                if tx.value_equals(dk, expected_val)? {
-                    tx.delete(dk)?;
-                }
+            for delta in chunk {
+                clear_if_unchanged(tx, delta)?;
             }
             if let Some(reconcile) = reconcile_now {
                 stage_manifest_reconcile(tx, reconcile)?;
@@ -332,12 +396,14 @@ pub(super) fn stage_tx_batch(
 ) -> Result<bool> {
     // Only split publications need staging. A complete first transaction
     // keeps the normal atomic pair + directory write and release path.
-    let (defer, invalidated_now) =
-        if stage_updated_lists(tx, target, plan, state)? || stage_kv_ops(tx, plan, state)? {
-            (true, false)
-        } else {
-            stage_directory(tx, target, plan, state)?
-        };
+    let (defer, invalidated_now) = if stage_updated_lists(tx, target, plan, state)?
+        || stage_kv_ops(tx, plan, state)?
+        || stage_deleted_lists(tx, target, plan, state)?
+    {
+        (true, false)
+    } else {
+        stage_directory(tx, target, plan, state)?
+    };
     if defer {
         tx.defer_lire_batch(&keys::LireKeys::new(target.table_id, target.vidx_id)?)?;
         if !state.deferred {
@@ -346,18 +412,16 @@ pub(super) fn stage_tx_batch(
         }
         return Ok(false);
     }
-    if invalidated_now && state.deferred {
-        tx.mark_lire(target.table_id, target.vidx_id, true)?;
-    }
-    let (del_budget_hit, removed_deleted_bytes) = stage_deleted_lists(tx, target, plan, state)?;
-    if invalidated_now || removed_deleted_bytes > 0 {
+    if invalidated_now {
+        // All list changes are now either in this transaction or in the redo
+        // log. Publish their final logical inventory with the directory.
+        state.inventory.write_hot_bytes(tx, target)?;
         stage_manifest(tx, plan, state)?;
-    }
-    // A staged map is invisible to projection until drain_lire installs it.
-    // Keep the delta through the directory commit so a concurrent removal
-    // writes a tombstone. The next batch clears only unchanged deltas.
-    if del_budget_hit || (invalidated_now && state.deferred) {
-        return Ok(invalidated_now);
+        if state.deferred {
+            tx.mark_lire(target.table_id, target.vidx_id, true)?;
+            // Keep delta tombstones visible until drain_lire installs the map.
+            return Ok(true);
+        }
     }
     stage_delta_clears(tx, plan, state)?;
     Ok(invalidated_now)
@@ -486,14 +550,15 @@ fn stage_deleted_lists(
     target: &IndexTarget,
     plan: &PersistPlan<'_>,
     state: &mut PersistState,
-) -> Result<(bool, u64)> {
-    let mut removed_bytes = 0u64;
+) -> Result<bool> {
+    // Like updated lists, overflow deletes become empty LIRE values. Before
+    // publication rollback discards them without retiring the live extents.
     while state.del_list_idx < plan.outcome.deleted_list_ids.len() {
         if tx.staged_len() > 0
             && (tx.staged_tx_ops() + 4 >= plan.max_ops
                 || tx.estimated_tkv1_bytes() + 256 >= plan.max_bytes)
         {
-            return Ok((true, removed_bytes));
+            return Ok(true);
         }
         let old_b = store_io::delete_posting_list(
             tx,
@@ -502,10 +567,9 @@ fn stage_deleted_lists(
             plan.outcome.deleted_list_ids[state.del_list_idx],
         )?;
         state.record_hot_extent_delta(old_b, 0);
-        removed_bytes = removed_bytes.saturating_add(old_b);
         state.del_list_idx += 1;
     }
-    Ok((false, removed_bytes))
+    Ok(false)
 }
 
 fn stage_delta_clears(
@@ -514,16 +578,14 @@ fn stage_delta_clears(
     state: &mut PersistState,
 ) -> Result<()> {
     while state.delta_idx < plan.delta_keys_to_clear.len() {
-        let (dk, expected_val) = &plan.delta_keys_to_clear[state.delta_idx];
+        let delta = &plan.delta_keys_to_clear[state.delta_idx];
         if tx.staged_len() > 0
             && (tx.staged_tx_ops() >= plan.max_ops
-                || tx.estimated_tkv1_bytes() + dk.len() + 16 >= plan.max_bytes)
+                || tx.estimated_tkv1_bytes() + delta.key.len() + 16 >= plan.max_bytes)
         {
             return Ok(());
         }
-        if tx.value_equals(dk, expected_val)? {
-            tx.delete(dk)?;
-        }
+        clear_if_unchanged(tx, delta)?;
         state.delta_idx += 1;
     }
     Ok(())

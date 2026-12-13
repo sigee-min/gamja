@@ -29,7 +29,23 @@ fn publication(raw: &[u8]) -> Result<(u32, bool)> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INTERRUPT_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl TableEngine {
+    #[cfg(test)]
+    pub(crate) fn take_lire_visits() -> usize {
+        VISITED.replace(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interrupt_lire_after(commits: usize) {
+        INTERRUPT_AFTER.set(Some(commits));
+    }
+
     fn lire_publication(&self, table: TableId) -> Result<Option<(u32, bool)>> {
         self.store
             .snapshot()?
@@ -89,20 +105,33 @@ impl TableEngine {
         let limit = (limits.write_limit().operations / 4).clamp(1, volume::tree::MAX_SCAN);
         let bytes = limits.max_transfer_bytes.min(limits.write_limit().bytes) / 2;
         self.invalidate_spfresh_index(table, index);
+        // Exclusive posting access keeps the log immutable except for our
+        // own committed prefix. Retain the unread suffix across release barriers.
+        let mut page: Option<volume::Scan> = None;
+        let mut offset = 0;
         loop {
             let _shard = self.lock_write_shard(table);
             self.drain_vector_directory_release_locked(ctx, &releases)?;
-            let page = self
-                .store
-                .snapshot()?
-                .scan_prefix(&keys.prefix, None, limit)?;
-            let done = page.entries.is_empty();
+            let current = if let Some(current) = &page {
+                current
+            } else {
+                let next = self
+                    .store
+                    .snapshot()?
+                    .scan_prefix(&keys.prefix, None, limit)?;
+                #[cfg(test)]
+                VISITED.set(VISITED.get() + next.entries.len());
+                offset = 0;
+                page.insert(next)
+            };
+            let entries = &current.entries;
+            let done = entries.is_empty();
             let (_, pending) = self.run_write_tx_locked_deferred(table, ctx, |tx| {
                 if done {
                     return tx.delete(&keys::lire_commit_key(table)?);
                 }
                 let mut retired = Vec::new();
-                for (key, value) in &page.entries {
+                for (key, value) in &entries[offset..] {
                     if !tx.is_empty()
                         && tx.estimated_tkv1_bytes() + key.len() * 2 + value.len() + 64 >= bytes
                     {
@@ -122,6 +151,7 @@ impl TableEngine {
                         retired.extend(decode_slab_row_ptrs(value)?);
                     }
                     tx.delete(key)?;
+                    offset += 1;
                     if !retired.is_empty() {
                         break;
                     }
@@ -129,6 +159,16 @@ impl TableEngine {
                 stage_retirement(tx, &releases, &keys.prefix, &retired)
             })?;
             pending.flush();
+            #[cfg(test)]
+            if let Some(count) = INTERRUPT_AFTER.get() {
+                INTERRUPT_AFTER.set(count.checked_sub(1).filter(|&n| n > 0));
+                if count == 1 {
+                    return Err(Error::backend_message("interrupted LIRE drain"));
+                }
+            }
+            if offset == entries.len() {
+                page = None;
+            }
             if done {
                 return Ok(());
             }

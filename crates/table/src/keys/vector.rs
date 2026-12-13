@@ -78,6 +78,15 @@ pub fn spfresh_cold_meta_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>>
     super::ColdManifestKind::Dense.key(table_id, vidx_id)
 }
 
+/// Logical hot posting + raw bytes, committed alongside the index manifest.
+pub(crate) fn spfresh_hot_bytes_key(table: TableId, index: u32) -> Result<Vec<u8>> {
+    table_header(
+        table,
+        &[META_TAG, b"spfresh_hot_bytes/", &index.to_be_bytes()],
+        0,
+    )
+}
+
 /// Returns `\x82tbl/<table_id_be>/meta/spfresh_dir/<vidx_id_be>`.
 pub fn spfresh_dir_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
     table_header(
