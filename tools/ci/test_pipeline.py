@@ -1624,6 +1624,41 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["true"]}), 0)
         self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["false"]}), 1)
 
+    def test_lint_isolates_selected_pipeline_tests_and_reports_all_results(self) -> None:
+        parallel = ["dag", "workspace-hack"]
+        pipeline_only = ["pipeline-tests"]
+        for dag, pipeline_tests, exit_code, groups in (
+            (True, True, 0, [pipeline_only, parallel]),
+            (True, True, 124, [pipeline_only, parallel]),
+            (True, False, 0, [parallel]),
+            (False, True, 0, [pipeline_only]),
+        ):
+            with self.subTest(dag=dag, pipeline_tests=pipeline_tests, exit_code=exit_code):
+                scope = dict(dag=dag, pipeline_tests=pipeline_tests, affected_tests=False,
+                             workflow=False, full=False, clippy_packages=[], console=False, smoke=False)
+                plan = {"scope": scope, "phase_seconds": ci_policy.PHASE_SECONDS}
+
+                def execute(label, *args, **kwargs):
+                    return exit_code if label == "pipeline-tests" else 0
+
+                with (mock.patch.dict(os.environ, CI_PLAN=json.dumps(plan)),
+                      mock.patch.object(lint, "validate"),
+                      mock.patch.object(runner, "_run_prefixed", side_effect=execute) as run,
+                      mock.patch.object(runner, "run_parallel", wraps=runner.run_parallel) as launch,
+                      mock.patch.object(runner, "write_job_summary") as summary,
+                      mock.patch("sys.stderr") as stderr):
+                    self.assertEqual(lint.main(), int(bool(exit_code)))
+                self.assertEqual(run.call_args_list[0].args[0], "fetch")
+                self.assertEqual([[name for name, _ in call.args[0]] for call in launch.call_args_list], groups)
+                summary.assert_called_once()
+                phases = summary.call_args.args[0]["phases"]
+                self.assertCountEqual([p["phase"] for p in phases], list(lint.commands(scope)))
+                if pipeline_tests:
+                    self.assertEqual(run.call_args_list[1].kwargs["budget"], 60)
+                    self.assertEqual((phases[0]["phase"], phases[0]["exit_code"]), ("pipeline-tests", exit_code))
+                if exit_code:
+                    stderr.write.assert_any_call("ERROR: failed: pipeline-tests")
+
     def test_partition_errors_prove_exactly_once(self) -> None:
         full = {"b t1", "b t2", "b t3"}
         self.assertEqual(execution.partition_errors(full, [{"b t1", "b t3"}, {"b t2"}]), [])
