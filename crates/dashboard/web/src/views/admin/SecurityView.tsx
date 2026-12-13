@@ -23,7 +23,8 @@ import { useExternalAuth } from './security/useExternalAuth';
 export function SecurityView({
   snapshot,
   csrfToken,
-}: AdminViewsSharedProps) {
+  signal,
+}: AdminViewsSharedProps & { signal: AbortSignal }) {
   const [tab, setTab] = React.useState<'sso' | 'pki' | 'audit' | 'shield'>('sso');
   const [editing, setEditing] = React.useState<SsoProvider | null>(null);
   const {
@@ -127,7 +128,7 @@ export function SecurityView({
       </TabsContent>
 
       <TabsContent value="shield" className="space-y-4">
-        <ShieldSection csrfToken={csrfToken} />
+        <ShieldSection signal={signal} csrfToken={csrfToken} />
       </TabsContent>
     </PageTabs>
   );

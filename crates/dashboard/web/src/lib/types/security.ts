@@ -210,8 +210,17 @@ export interface QuarantinedPrincipal {
   quarantined_by: string;
 }
 
-export interface ShieldStatusReply {
+export interface ShieldPolicyUpdate {
+  expected_policy_revision: number;
   policy: ShieldPolicy;
+}
+
+export interface ShieldPolicyReply {
+  policy_revision: number;
+  policy: ShieldPolicy;
+}
+
+export interface ShieldStatusReply extends ShieldPolicyReply {
   active_worm_locks: WormLockRecord[];
   quarantined_principals: QuarantinedPrincipal[];
   suspected_alerts_total: number;

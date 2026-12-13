@@ -123,7 +123,9 @@ fn shield_lifecycle_reopen_rbac_and_purged_ops_routes_404() -> Result<()> {
         .unwrap()
         .into_result()?;
     api1.run_cases(&admin, &format!(r#"
-/v1/ctrl/ops/shield/policy | 200 | {pol_raw}
+/v1/ctrl/ops/shield/policy | 400 | {pol_raw}
+/v1/ctrl/ops/shield/policy | 200 | {{"expected_policy_revision":0,"policy":{pol_raw}}}
+/v1/ctrl/ops/shield/policy | 409 | {{"expected_policy_revision":0,"policy":{pol_raw}}}
 /v1/ctrl/ops/shield/worm/seal | 200 | {{"lock_id":"worm-active-42","scope":"bucket:finance","snapshot_id":"pre-42","base_generation":42,"retain_secs":86400,"principal_id":"user:mallory","reason":"rw","sealed_by":"native"}} | {{"lock_id":"worm-active-42"}}
 /v1/ctrl/ops/shield/worm/seal | 409 | {{"lock_id":"worm-active-42","scope":"bucket:finance","snapshot_id":"pre-42","base_generation":42,"retain_secs":86400,"principal_id":"user:mallory","reason":"rw","sealed_by":"native"}}
 /v1/ctrl/ops/shield/worm/delete | 403 | {{"lock_id":"worm-active-42"}}
@@ -166,6 +168,13 @@ fn shield_lifecycle_reopen_rbac_and_purged_ops_routes_404() -> Result<()> {
             && fin.quarantined_principals.is_empty()
             && fin.suspected_alerts_total == 1
     );
+
+    assert_eq!(fin.policy_revision, st.policy_revision);
+    let saved = sh2.update_policy(contracts::security_shield::ShieldPolicyUpdate {
+        expected_policy_revision: st.policy_revision,
+        policy: fin.policy,
+    })?;
+    assert!(saved.policy_revision > st.policy_revision);
 
     // 4. Fail-closed: stopping the storage agent makes WORM restore fail closed.
     mock_agent.stop_server();

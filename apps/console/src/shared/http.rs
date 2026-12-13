@@ -1,7 +1,8 @@
 //! Shared HTTP response builders, query/pagination parsers, and JSON body decoders.
 
+pub(crate) use auth::http::wire::checked_security_headers as apply_security_headers;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
+use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use model::{Error, Result};
@@ -15,7 +16,6 @@ pub(crate) use transport::http_json::{
 pub(crate) type BoxBody = http_json::BoxHttpBody;
 
 const MAX_JSON_BODY: usize = 64 * 1024;
-const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 pub(crate) async fn read_json_body(req: Request<Incoming>) -> Result<Bytes> {
     http_json::read_bounded_body(req.into_body(), MAX_JSON_BODY).await
@@ -67,9 +67,11 @@ pub(crate) fn parse_bounded_limit(
 }
 
 pub(crate) fn json_response(val: &serde_json::Value) -> Result<Response<BoxBody>> {
-    let mut resp = http_json::json_response(StatusCode::OK, val)?;
-    apply_csp_header(&mut resp);
-    Ok(resp)
+    Ok(bytes_response(
+        StatusCode::OK,
+        HeaderValue::from_static(http_json::JSON_CONTENT_TYPE),
+        Bytes::from(http_json::encode_json_bytes(val)?),
+    ))
 }
 
 pub(crate) fn bytes_response(
@@ -97,22 +99,79 @@ pub(crate) fn boxed_text(status: u16, msg: &str) -> Response<BoxBody> {
     )
 }
 
-fn apply_csp_header<B>(response: &mut Response<B>) {
-    response.headers_mut().insert(
-        HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CSP_HEADER),
-    );
-}
-
-pub(crate) fn apply_security_headers<B>(response: &mut Response<B>) {
-    http_json::apply_default_security_headers(response);
-    apply_csp_header(response);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    use crate::console_http::assets::{ConsoleAsset, console_static_response};
+
+    // Independent wire fixture. Review any policy change against the static stylesheet shim.
+    const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+    fn assert_security_headers<B>(resp: &Response<B>) {
+        for (name, expected) in [
+            (http::header::CONTENT_SECURITY_POLICY, EXPECTED_CSP),
+            (http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (http::header::REFERRER_POLICY, "no-referrer"),
+            (http::header::X_FRAME_OPTIONS, "DENY"),
+        ] {
+            let mut values = resp.headers().get_all(&name).iter();
+            assert_eq!(
+                values.next().map(HeaderValue::as_bytes),
+                Some(expected.as_bytes()),
+                "{name}"
+            );
+            assert!(values.next().is_none(), "duplicate {name}");
+        }
+    }
+
+    #[test]
+    fn static_shell_stylesheet_and_missing_page_preserve_security_headers() {
+        for (method, path, status) in [
+            (http::Method::GET, "/console/", StatusCode::OK),
+            (
+                http::Method::GET,
+                "/console/assets/lichen-7.css",
+                StatusCode::OK,
+            ),
+            (
+                http::Method::HEAD,
+                "/console/assets/lichen-7.css",
+                StatusCode::OK,
+            ),
+            (http::Method::GET, "/console/missing", StatusCode::NOT_FOUND),
+        ] {
+            let resp = console_static_response(
+                "/console/",
+                |path| {
+                    Some(ConsoleAsset {
+                        content_type: if path.ends_with(".css") {
+                            "text/css"
+                        } else {
+                            "text/html"
+                        },
+                        bytes: b"fixture",
+                    })
+                },
+                &method,
+                path,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(resp.status(), status);
+            assert_eq!(resp.headers()[http::header::CACHE_CONTROL], "no-cache");
+            assert_security_headers(&resp);
+        }
+    }
+
+    #[test]
+    fn error_response_preserves_security_headers() {
+        let resp = boxed_text(403, "forbidden");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers()[http::header::CACHE_CONTROL], "no-store");
+        assert_security_headers(&resp);
+    }
 
     #[tokio::test]
     async fn json_response_preserves_csp_and_default_security_headers() {
@@ -127,19 +186,7 @@ mod tests {
             resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
-        assert_eq!(
-            resp.headers().get("content-security-policy").unwrap(),
-            CSP_HEADER
-        );
-        assert_eq!(
-            resp.headers().get("x-content-type-options").unwrap(),
-            "nosniff"
-        );
-        assert_eq!(
-            resp.headers().get("referrer-policy").unwrap(),
-            "no-referrer"
-        );
-        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_security_headers(&resp);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let decoded: serde_json::Value = parse_json(&bytes).unwrap();
         assert_eq!(decoded, payload);

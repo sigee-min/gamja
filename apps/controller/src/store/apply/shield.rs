@@ -86,9 +86,11 @@ pub(super) fn apply_shield_command(
     cmd: ControllerCommand,
 ) -> ApplyResult {
     match cmd {
-        ControllerCommand::UpsertShieldPolicy { policy, audit } => {
-            apply_upsert_shield_policy(tx, meta, *policy, *audit)
-        }
+        ControllerCommand::UpsertShieldPolicy {
+            expected_policy_revision,
+            policy,
+            audit,
+        } => apply_upsert_shield_policy(tx, meta, expected_policy_revision, *policy, *audit),
         ControllerCommand::SealWormSnapshot { lock, audit } => {
             apply_seal_worm_snapshot(tx, meta, *lock, *audit)
         }
@@ -113,15 +115,22 @@ pub(super) fn apply_shield_command(
 fn apply_upsert_shield_policy(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
+    expected_policy_revision: u64,
     policy: ShieldPolicy,
     audit: AuditInput,
 ) -> ApplyResult {
+    if expected_policy_revision != meta.shield_policy_revision {
+        return Err(ApplyRejection::conflict("Shield policy changed since it was read").into());
+    }
     policy.validate().map_err(ApplyRejection::invalid)?;
+    let next_rev = meta
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| ApplyRejection::resource_exhausted("Shield policy revision exhausted"))?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     SHIELD_POLICY_CODEC.put_into(&mut tbl, OPS_SHIELD_POLICY_KEY, &policy)?;
     drop(tbl);
 
-    let next_rev = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         security: SecuritySnapshotDelta {
             shield_policy: Some(policy.clone()),
@@ -148,7 +157,9 @@ fn apply_upsert_shield_policy(
         })?,
     );
     let ts = audit.timestamp_ms;
-    finalize_shield_tx(tx, meta, delta, evt, ts, audit)
+    let applied = finalize_shield_tx(tx, meta, delta, evt, ts, audit)?;
+    meta.shield_policy_revision = meta.revision;
+    Ok(applied)
 }
 
 fn apply_seal_worm_snapshot(

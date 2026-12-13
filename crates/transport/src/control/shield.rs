@@ -5,8 +5,9 @@
 use crate::control::ControllerClient;
 use contracts::security_shield::{
     MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, MAX_WORM_RETAIN_SECS, QuarantineTarget,
-    QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord, WormLockTarget,
-    validate_identifier, validate_non_empty_text as validate_text, validate_path_safe_id,
+    QuarantinedPrincipal, ShieldPolicyReply, ShieldPolicyUpdate, ShieldStatusReply, WormLockRecord,
+    WormLockTarget, validate_identifier, validate_non_empty_text as validate_text,
+    validate_path_safe_id,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -201,9 +202,9 @@ impl ControllerClient {
         self.query_json("/v1/ctrl/ops/shield/status", &serde_json::json!({}), None)
     }
 
-    pub fn shield_update_policy(&self, policy: &ShieldPolicy) -> Result<ShieldPolicy> {
-        policy.validate()?;
-        self.post_json("/v1/ctrl/ops/shield/policy", policy, None)
+    pub fn shield_update_policy(&self, update: &ShieldPolicyUpdate) -> Result<ShieldPolicyReply> {
+        update.policy.validate()?;
+        self.post_json("/v1/ctrl/ops/shield/policy", update, None)
     }
 
     pub fn shield_seal_worm(&self, req: &SealWormRequest) -> Result<WormLockRecord> {

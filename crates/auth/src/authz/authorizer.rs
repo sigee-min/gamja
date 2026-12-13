@@ -27,6 +27,7 @@ use model::{
     Error, Result,
     time::{Clock, SystemClock},
 };
+use std::cell::OnceCell;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -35,15 +36,19 @@ use std::sync::{
 /// Hook checking whether a federated issuer URL is currently active.
 pub type ActiveIssuerCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+pub(crate) type IssuerCheck = Arc<dyn Fn(&str, VerificationFreshness) -> bool + Send + Sync>;
+
 /// Optional hook checking whether a credential has been explicitly revoked.
 pub type CredentialRevokedCheck = Arc<dyn Fn(&Principal) -> bool + Send + Sync>;
 
 /// Snapshot of authz epochs and wall-clock timestamp shared across a single authorization scope.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct EvalSnapshot {
     pub(super) policy_epoch: u64,
     pub(super) resource_epoch: u64,
     pub(super) now_ms: u64,
+    // Each evaluation scope has one principal, including a capabilities batch.
+    issuer_active: OnceCell<bool>,
 }
 
 enum PreparedEval {
@@ -62,7 +67,7 @@ pub struct Authorizer {
     last_security_sync_ms: Arc<AtomicU64>,
     revocation_epoch: Arc<AtomicU64>,
     local_authz_epochs: Arc<AuthzEpochTracker>,
-    is_issuer_active: ActiveIssuerCheck,
+    is_issuer_active: IssuerCheck,
     is_credential_revoked: CredentialRevokedCheck,
 }
 
@@ -87,7 +92,7 @@ impl Authorizer {
             last_security_sync_ms: Arc::new(AtomicU64::new(now_ms)),
             revocation_epoch: Arc::new(AtomicU64::new(0)),
             local_authz_epochs,
-            is_issuer_active: Arc::new(|_| true),
+            is_issuer_active: Arc::new(|_, _| true),
             is_credential_revoked: Arc::new(|_| false),
         }
     }
@@ -99,7 +104,11 @@ impl Authorizer {
         self
     }
 
-    pub fn with_issuer_check(mut self, check: ActiveIssuerCheck) -> Self {
+    pub fn with_issuer_check(self, check: ActiveIssuerCheck) -> Self {
+        self.with_fresh_issuer_check(Arc::new(move |issuer, _| check(issuer)))
+    }
+
+    pub(crate) fn with_fresh_issuer_check(mut self, check: IssuerCheck) -> Self {
         self.is_issuer_active = check;
         self
     }
@@ -163,7 +172,7 @@ impl Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<Decision> {
         let snapshot = self.eval_snapshot(freshness)?;
-        match self.prepare_stage4(principal, req, freshness, snapshot)? {
+        match self.prepare_stage4(principal, req, freshness, &snapshot)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 let kind = reason.kind;
                 let build_trace = || {
@@ -231,7 +240,7 @@ impl Authorizer {
     ) -> Result<EvalTrace> {
         let snapshot = self.eval_snapshot(freshness)?;
         let mut tracer = Recorder::new();
-        let decision = self.evaluate_inner(principal, req, freshness, snapshot, &mut tracer)?;
+        let decision = self.evaluate_inner(principal, req, freshness, &snapshot, &mut tracer)?;
         Ok(tracer.into_eval_trace(decision))
     }
 
@@ -261,7 +270,7 @@ impl Authorizer {
         let mut out = Vec::with_capacity(reqs.len());
         for req in reqs {
             let decision =
-                self.evaluate_inner(principal, req, freshness, snapshot, &mut NoTrace)?;
+                self.evaluate_inner(principal, req, freshness, &snapshot, &mut NoTrace)?;
             out.push(CapabilityResult {
                 action: req.action.to_owned(),
                 resource: req.resource.to_owned(),
@@ -285,6 +294,7 @@ impl Authorizer {
             policy_epoch,
             resource_epoch,
             now_ms: self.clock.now_ms(),
+            issuer_active: OnceCell::new(),
         })
     }
 
@@ -296,7 +306,7 @@ impl Authorizer {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
-        snapshot: EvalSnapshot,
+        snapshot: &EvalSnapshot,
     ) -> Result<PreparedEval> {
         // Keep the structured AuthzRequest ID separate from the ambient log span: both
         // are useful when diagnosing correlation across asynchronous gateway boundaries.
@@ -315,7 +325,7 @@ impl Authorizer {
         let now_secs = now_ms / 1_000;
 
         // Stage 1: Credential validity, revocation epoch, issuer status, SCIM active kill-switch.
-        if let Some(reason) = self.check_credential_stage(principal, now_secs) {
+        if let Some(reason) = self.check_credential_stage(principal, snapshot, freshness) {
             return Ok(PreparedEval::PrePolicyDeny(
                 EvalStage::Credential,
                 "denied at stage Credential",
@@ -375,7 +385,7 @@ impl Authorizer {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
-        snapshot: EvalSnapshot,
+        snapshot: &EvalSnapshot,
         tracer: &mut T,
     ) -> Result<Decision> {
         match self.prepare_stage4(principal, req, freshness, snapshot)? {
@@ -461,7 +471,13 @@ impl Authorizer {
         Ok(true)
     }
 
-    fn check_credential_stage(&self, principal: &Principal, now_secs: u64) -> Option<DenyReason> {
+    fn check_credential_stage(
+        &self,
+        principal: &Principal,
+        snapshot: &EvalSnapshot,
+        freshness: VerificationFreshness,
+    ) -> Option<DenyReason> {
+        let now_secs = snapshot.now_ms / 1_000;
         if principal.kind() == PrincipalKind::Anonymous {
             return None;
         }
@@ -487,10 +503,11 @@ impl Authorizer {
                 | AuthMethod::OidcCookie
                 | AuthMethod::SamlCookie
                 | AuthMethod::SigV4
-        ) && principal
-            .issuer()
-            .is_some_and(|iss| !(self.is_issuer_active)(iss))
-        {
+        ) && principal.issuer().is_some_and(|iss| {
+            !*snapshot
+                .issuer_active
+                .get_or_init(|| (self.is_issuer_active)(iss, freshness))
+        }) {
             return Some(DenyReason::CREDENTIAL);
         }
         if matches!(

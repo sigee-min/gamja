@@ -319,7 +319,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
             r#"{{"cmd":"set_scrub_iops","config":{{"target_node_id":"node-1","iops_limit":500,"updated_at_ms":100}},"audit":{AUD}}}"#
         ),
         format!(
-            r#"{{"cmd":"upsert_shield_policy","policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{AUD}}}"#
+            r#"{{"cmd":"upsert_shield_policy","expected_policy_revision":0,"policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{AUD}}}"#
         ),
     ] {
         apply_j(&store, &raw);
@@ -687,6 +687,92 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
 }
 
 #[test]
+fn shield_policy_revision_survives_reopen_and_delayed_reply() {
+    use contracts::security_shield::ShieldPolicyUpdate;
+    let dir = tempdir().unwrap();
+    let open =
+        || ControllerStore::open(dir.path(), ReplicaGroupId([27; 16]), ReplicaId([3; 16])).unwrap();
+    // Seed the pre-revision on-disk shape with a non-default policy.
+    let original = ShieldPolicy {
+        exempt_principals: vec!["svc:cinder-431".into()],
+        ..Default::default()
+    };
+    {
+        let legacy = open();
+        let tx = legacy.db.begin_write().unwrap();
+        let mut metadata = serde_json::to_value(legacy.raft_meta()).unwrap();
+        metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("shield_policy_revision");
+        let bytes = serde_json::to_vec(&metadata).unwrap();
+        tx.open_table(super::RAFT_META_TABLE.def())
+            .unwrap()
+            .insert(super::META_KEY, bytes.as_slice())
+            .unwrap();
+        super::SHIELD_POLICY_CODEC
+            .put_into(
+                &mut tx.open_table(super::OPS_STATE).unwrap(),
+                super::apply::shield::OPS_SHIELD_POLICY_KEY,
+                &original,
+            )
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let store = open();
+    assert_eq!(store.shield_status().policy, original);
+    assert_eq!(store.shield_status().policy_revision, 0);
+    let policy = ShieldPolicy {
+        exempt_buckets: vec!["obsidian-vault-724".into()],
+        ..Default::default()
+    };
+    assert!(
+        serde_json::from_value::<ShieldPolicyUpdate>(serde_json::json!({"policy": policy}))
+            .is_err()
+    );
+    let commit = |s: &ControllerStore, expected_policy_revision, policy| {
+        let cmd = Cmd::UpsertShieldPolicy {
+            expected_policy_revision,
+            policy: Box::new(policy),
+            audit: Box::new(de(AUD)),
+        };
+        let batch = s.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
+        s.apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+    };
+    let first = commit(&store, 0, policy.clone());
+    let observed = store.shield_status();
+    assert_eq!(observed.policy, policy);
+    assert!(observed.policy_revision > 0);
+    let next = commit(&store, observed.policy_revision, ShieldPolicy::default())
+        .into_result()
+        .unwrap()
+        .0;
+    let delayed = first.into_shield_policy_reply(policy).unwrap();
+    assert_eq!(delayed.policy_revision, observed.policy_revision);
+    assert_eq!(delayed.policy, observed.policy);
+    assert!(next > delayed.policy_revision);
+    drop(store);
+
+    let reopened = open();
+    let before = reopened.raft_meta();
+    assert_eq!(reopened.shield_status().policy_revision, next);
+    assert!(matches!(
+        commit(&reopened, delayed.policy_revision, delayed.policy).into_result(),
+        Err(Error::Conflict(_))
+    ));
+    let after = reopened.raft_meta();
+    assert_eq!(before.outbox_head_seq, after.outbox_head_seq);
+    assert_eq!(before.audit_head_seq, after.audit_head_seq);
+    assert_eq!(reopened.shield_status().policy, ShieldPolicy::default());
+    assert_eq!(reopened.shield_status().policy_revision, next);
+    assert_parity(&reopened);
+}
+
+#[test]
 fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
     use contracts::{
         controller::{ControlDomainRevisions, PlacementPolicyRecord},
@@ -817,6 +903,7 @@ fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
     commit(
         &store,
         &Cmd::UpsertShieldPolicy {
+            expected_policy_revision: 0,
             policy: Box::new(ShieldPolicy::default()),
             audit: Box::new(de(AUD)),
         },
