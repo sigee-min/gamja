@@ -8,6 +8,7 @@ fn registry(shard: &pool::MicroStoreShard) -> model::Result<State> {
         store,
         bridge,
         shard.pool().blob().fabric().unwrap().clone(),
+        shard.branch_frame_format.clone(),
     );
     let client = contracts::table::PlatformTableClient::from_unified(Arc::new(engine));
     let mut state = test_state();

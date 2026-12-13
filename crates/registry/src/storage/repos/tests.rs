@@ -186,6 +186,7 @@ impl Node {
             disks,
             32 << 20,
             fabric,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), 4);
         router.project_secondary_tails()?;
