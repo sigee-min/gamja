@@ -217,6 +217,7 @@ impl Store {
                     #[cfg(test)]
                     eligibility_scan_steps: AtomicU64::new(0),
                 },
+                logical_key_reads: model::CachePadded::new(AtomicU64::new(0)),
                 read_sample_seq: model::CachePadded::new(AtomicU64::new(0)),
                 changed: Condvar::new(),
                 fenced: AtomicBool::new(false),
@@ -374,6 +375,14 @@ impl Store {
             Kind::Journal | Kind::Collection | Kind::View => unreachable!("separate admission"),
         }
         Ok(Permit::new(self.inner.clone(), kind))
+    }
+
+    /// Monotonic count of logical KV point lookups and materialized scan rows, including
+    /// metadata and misses. Take deltas on an isolated store for deterministic read accounting.
+    pub fn logical_key_reads(&self) -> u64 {
+        self.inner
+            .logical_key_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {

@@ -971,6 +971,7 @@ fn cow_mount_on_inactive_branch_fails_closed_before_staging() -> Result<()> {
         source_branch: branch_id.clone(),
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
+        merge_id: None,
     })?;
 
     let span = prepare_span(&pool, DatasetId(12), 0x99, 0, b"payload")?;

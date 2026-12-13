@@ -44,7 +44,8 @@ use transport::{
 
 pub(super) struct DataServices {
     pub(super) catalog: Arc<Catalog>,
-    pub(super) branched_user: Arc<dyn ObjectService>,
+    user_objects: Arc<dyn ObjectService>,
+    shield: Arc<AgentShieldRuntime>,
     pub(super) s3_parts: Arc<dyn ObjectService>,
     pub(super) web_parts: Arc<dyn ObjectService>,
     pub(super) registry_objects: Arc<dyn ObjectService>,
@@ -172,11 +173,20 @@ pub(super) fn init_data_services(
     let has_tls = storage.tls_tuple().is_some();
     let (block_admin, block_router, services) =
         attach_block_services(config, storage.pool_id, router, has_tls, services)?;
-    let branch_router = Arc::new(MicroStoreBranchRouter::new(
+    let shield = Arc::new(AgentShieldRuntime::new(
+        config.identity.node_id.clone(),
         Arc::clone(router),
         catalog.clone(),
-        Arc::clone(&table_router),
     ));
+    let user_objects = shield.wrap_objects(branched_user);
+    let branch_router = Arc::new(
+        MicroStoreBranchRouter::new(
+            Arc::clone(router),
+            catalog.clone(),
+            Arc::clone(&table_router),
+        )
+        .with_s3_merge_pipeline(user_objects.clone()),
+    );
     let stack_branch = Arc::new(StackBranchService::new(StackBranchDeps {
         branch_router: Arc::clone(&branch_router),
         catalog: catalog.clone(),
@@ -188,7 +198,8 @@ pub(super) fn init_data_services(
     Ok((
         DataServices {
             catalog,
-            branched_user,
+            user_objects,
+            shield,
             s3_parts,
             web_parts,
             registry_objects,
@@ -498,12 +509,8 @@ pub(super) fn init_replication_and_shield(
         services = services.with_quorum(repl.quorum_service());
     }
 
-    let shield = Arc::new(AgentShieldRuntime::new(
-        config.identity.node_id.clone(),
-        Arc::clone(&storage.microstore_router),
-        data.catalog.clone(),
-    ));
-    let user_objects: Arc<dyn ObjectService> = shield.wrap_objects(data.branched_user.clone());
+    let shield = data.shield.clone();
+    let user_objects = data.user_objects.clone();
     let object_services = ObjectServices::scoped()
         .with_scope("user", user_objects.clone())
         .with_scope("tenant:s3-parts", data.s3_parts.clone())

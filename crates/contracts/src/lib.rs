@@ -23,6 +23,8 @@ pub mod branch;
 #[cfg(feature = "object")]
 pub mod branch_cow;
 #[cfg(feature = "object")]
+pub mod branch_merge;
+#[cfg(feature = "object")]
 mod branch_owner;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
@@ -108,10 +110,11 @@ pub use auto_rag::{
 };
 #[cfg(feature = "object")]
 pub use branch::{
-    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchFrameFormat, BranchFrameFormatSource,
-    BranchId, BranchOwner, BranchPort, BranchRef, BranchScope, BranchSelector, BranchStatus,
-    CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH, MAX_BRANCH_OWNER_BYTES,
-    MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+    ApplyReport, AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchFrameFormat,
+    BranchFrameFormatSource, BranchId, BranchMergeApplier, BranchOwner, BranchPort, BranchRef,
+    BranchScope, BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+    DiffKey, DiffPage, MAIN_BRANCH, MAX_BRANCH_OWNER_BYTES, MergeBranchReq, MergeCtx, MergeReport,
+    MergeStrategy, TableMergePort, TypedChange, TypedChangePayload,
 };
 #[cfg(feature = "object")]
 pub use branch_stack::{
@@ -168,6 +171,13 @@ pub trait OperationAllocator: Send + Sync {
 /// Input and output are streamed on bounded blocking workers by network adapters.
 #[cfg(feature = "object")]
 pub trait ObjectService: Send + Sync {
+    /// Publish through the ordinary destination route, atomically advancing its merge.
+    fn merge_object(&self, _request: branch_merge::ObjectMerge<'_>) -> Result<()> {
+        Err(model::Error::InvalidArgument(
+            "object route cannot checkpoint a branch merge".into(),
+        ))
+    }
+
     fn open_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
         None
     }

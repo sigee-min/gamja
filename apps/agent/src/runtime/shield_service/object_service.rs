@@ -122,6 +122,16 @@ impl ShieldObjectService {
 }
 
 impl ObjectService for ShieldObjectService {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        let principal = self.check_write()?;
+        self.inner.merge_object(request)?;
+        if request.receipt.is_none() {
+            self.shield
+                .observe_delete(&principal, request.dataset, request.key);
+        }
+        Ok(())
+    }
+
     contracts::delegate_object_service!(self => self.inner;
         shard,
         cloning_as_self,

@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-object = ["dep:tokio"]
+object = ["dep:tokio", "table"]
 files = ["object", "dep:blake3"]
 block = []
 table = ["dep:base64"]

@@ -1,6 +1,7 @@
 import type * as React from 'react';
 import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import {
   Dialog,
   DialogContent,
@@ -26,15 +27,13 @@ import {
 } from '@/components/ui/table';
 import { t } from '@/lib/i18n';
 import type { BranchRef, MergeReport, MergeStrategy } from '@/lib/types';
+import { formatDiffKey } from './BranchDiffDialog';
 
 export interface BranchMergeDialogProps {
   source: BranchRef | null;
-  target: string;
   strategy: MergeStrategy;
-  branches: BranchRef[];
   busy: boolean;
   conflictReport: MergeReport | null;
-  onTargetChange: (target: string) => void;
   onStrategyChange: (strategy: MergeStrategy) => void;
   onSubmit: (event: React.FormEvent) => void;
   onClose: () => void;
@@ -42,12 +41,9 @@ export interface BranchMergeDialogProps {
 
 export function BranchMergeDialog({
   source,
-  target,
   strategy,
-  branches,
   busy,
   conflictReport,
-  onTargetChange,
   onStrategyChange,
   onSubmit,
   onClose,
@@ -63,23 +59,7 @@ export function BranchMergeDialog({
         </DialogHeader>
         <form onSubmit={onSubmit} className="min-w-0 space-y-3">
           <FormField label={t('branches.merge_target')} className="space-y-1">
-            {(control) => (
-              <Select value={target} onValueChange={onTargetChange} disabled={busy}>
-                <SelectTrigger {...control}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="main">main</SelectItem>
-                  {branches
-                    .filter((b) => b.status === 'active' && b.branch_id !== source?.branch_id)
-                    .map((b) => (
-                      <SelectItem key={b.branch_id} value={b.branch_id}>
-                        {b.branch_id}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-            )}
+            {(control) => <Input {...control} value="main" readOnly disabled={busy} />}
           </FormField>
 
           <FormField label={t('branches.strategy')} className="space-y-1">
@@ -94,8 +74,8 @@ export function BranchMergeDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="fail_on_conflict">fail_on_conflict</SelectItem>
-                  <SelectItem value="fast_forward">fast_forward</SelectItem>
-                  <SelectItem value="source_wins">source_wins</SelectItem>
+                  <SelectItem value="prefer_branch">prefer_branch</SelectItem>
+                  <SelectItem value="prefer_main">prefer_main</SelectItem>
                 </SelectContent>
               </Select>
             )}
@@ -144,19 +124,24 @@ function MergeConflictDetails({ report }: { report: MergeReport }) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {report.conflicts.map((conflict) => (
-                <TableRow key={conflict.key_hex}>
-                  <TableCell className="break-all font-code text-xs">{conflict.key_hex}</TableCell>
-                  <TableCell className="font-code text-xs">{conflict.source_kind}</TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {conflict.source_size ?? '-'}
-                  </TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {conflict.target_size ?? '-'}
-                  </TableCell>
-                  <TableCell className="break-words text-xs">{conflict.reason}</TableCell>
-                </TableRow>
-              ))}
+              {report.conflicts.map((conflict) => {
+                const label = formatDiffKey(conflict.key);
+                return (
+                  <TableRow key={label}>
+                    <TableCell className="break-all font-code text-xs">{label}</TableCell>
+                    <TableCell className="font-code text-xs">{conflict.change}</TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {conflict.branch_etag ?? '-'}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {conflict.main_etag ?? '-'}
+                    </TableCell>
+                    <TableCell className="break-words text-xs">
+                      {conflict.base_etag ?? '-'}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </div>

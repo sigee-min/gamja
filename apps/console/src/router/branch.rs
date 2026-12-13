@@ -40,20 +40,22 @@ impl AdminRouterState {
             (true, false, "/console/api/admin/branches/diff") => {
                 let params = parse_query(query)?;
                 let req = parse_diff_from_query(&params)?;
-                let entries = branches.diff_branches(&req)?;
+                let page = branches.diff_branches(&req)?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
                     "target_branch": req.target_branch,
-                    "entries": entries,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             (false, true, "/console/api/admin/branches/diff") => {
                 let req: DiffBranchReq = parse_json(body_bytes)?;
-                let entries = branches.diff_branches(&req)?;
+                let page = branches.diff_branches(&req)?;
                 Ok(serde_json::json!({
                     "source_branch": req.source_branch,
                     "target_branch": req.target_branch,
-                    "entries": entries,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             (false, true, "/console/api/admin/branches/merge") => {

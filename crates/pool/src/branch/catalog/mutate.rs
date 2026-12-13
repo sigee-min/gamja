@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Branch catalog mutations (`create_branch`, `delete_branch`, `put_main`, `delete_main`, `merge_branch`).
+//! Branch catalog mutations (`create_branch`, `delete_branch`, `put_main`, `delete_main`).
 
 use super::{
     BranchStore,
@@ -8,11 +8,8 @@ use super::{
 };
 use crate::{
     SCAN_PAGE,
-    branch::{
-        commit::{
-            OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog, lock_overlay,
-        },
-        diff_merge,
+    branch::commit::{
+        OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog, lock_overlay,
     },
 };
 use branch::{
@@ -24,8 +21,8 @@ use branch::{
 };
 use contracts::{
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchStatus, CreateBranchReq,
+        DeleteBranchReq,
     },
     branch_cow::pins::HistoryPinKind,
     storage::tkv1_put_batch_bytes,
@@ -152,6 +149,11 @@ impl BranchStore {
         let now_ms = self.now_ms();
 
         let _catalog_guard = lock_catalog();
+        let _parent_guard = req
+            .parent_branch
+            .as_ref()
+            .filter(|parent| !parent.is_main())
+            .map(lock_overlay);
         let snap = match self.store.snapshot() {
             Ok(s) => s,
             Err(err) => {
@@ -283,16 +285,21 @@ impl BranchStore {
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         drop(snap_check);
+        if branch_ref.status == BranchStatus::Merging {
+            return Err(Error::Conflict(
+                "cannot delete a branch with an unfinished merge".into(),
+            ));
+        }
         if branch_ref.status != BranchStatus::Deleted {
             let active_branches = self.list_branches(None)?;
             for other in &active_branches {
                 if other.branch_id != req.branch_id
-                    && other.status == BranchStatus::Active
+                    && other.status != BranchStatus::Deleted
                     && other.parent_branch.as_ref() == Some(&req.branch_id)
                 {
                     return Err(Error::Conflict(
                         format!(
-                            "cannot delete branch '{}' while child branch '{}' is active",
+                            "cannot delete branch '{}' while child branch '{}' is retained",
                             req.branch_id, other.branch_id
                         )
                         .into(),
@@ -393,30 +400,12 @@ impl BranchStore {
             OwnedKvOp::Delete(keys::branch_pin_key(generation, &branch_ref.branch_id)),
             OwnedKvOp::Delete(meta_key),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
+            OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
         ];
         final_ops.extend(scoped_pins.into_iter().map(OwnedKvOp::Delete));
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();
         Ok(())
-    }
-
-    /// Compute `O(|delta|)` key differences between `source_branch` and `target_branch`.
-    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
-        req.validate()?;
-        diff_merge::diff_branches(&self.store, req)
-    }
-
-    /// Atomically merge `source_branch` into `target_branch` under the requested [`contracts::branch::MergeStrategy`].
-    pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
-        req.validate()?;
-        diff_merge::merge_branch(
-            &self.store,
-            self.bridge(),
-            &self.pin_cache,
-            req,
-            self.now_ms(),
-            self.frame_format.current(),
-        )
     }
 
     /// Enumerate main-trunk keys changed strictly after `base_generation` via `\x82branch_hgen/`.

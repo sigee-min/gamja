@@ -16,8 +16,8 @@ use std::ffi::OsString;
 pub const BRANCH_USAGE: &str = "Usage:
   gamja branch create <branch-id> --scope <bucket|table|volume|namespace>:<target> [--parent <branch>] [--as-of <latest|gen:<n>|ts:<ms>|<ms>>] [--json]
   gamja branch list [--scope <bucket|table|volume|namespace>:<target>] [--json]
-  gamja branch diff --source <branch> [--target <branch>] [--prefix-hex <hex>] [--limit <n>] [--json]
-  gamja branch merge --source <branch> [--target <branch>] [--strategy fast-forward|source-wins|fail-on-conflict] [--json]
+  gamja branch diff --source <branch> [--target <branch>] [--cursor <token>] [--limit <n>] [--json]
+  gamja branch merge --source <branch> [--strategy fail-on-conflict|prefer-branch|prefer-main] [--merge-id <id>] [--json]
   gamja branch delete <branch-id> [--json]
 
 Target Flags (Cluster mTLS):
@@ -150,7 +150,7 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     let mut json_flag = false;
     let mut source: Option<String> = None;
     let mut target: Option<String> = None;
-    let mut prefix_hex: Option<String> = None;
+    let mut page_cursor: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
@@ -158,7 +158,7 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
             "--json" => json_flag = true,
             "--source" => source = Some(cursor.next_string("--source requires branch id")?),
             "--target" => target = Some(cursor.next_string("--target requires branch id")?),
-            "--prefix-hex" => prefix_hex = Some(cursor.next_string("--prefix-hex requires hex")?),
+            "--cursor" => page_cursor = Some(cursor.next_string("--cursor requires token")?),
             "--limit" => limit = Some(cursor.next_num("--limit requires count")?),
             other if !other.starts_with('-') => {
                 if source.is_none() {
@@ -180,7 +180,7 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
             Some(t) => BranchId::parse(t)?,
             None => BranchId::main(),
         },
-        prefix_hex,
+        cursor: page_cursor,
         limit,
     };
     req.validate()?;
@@ -191,7 +191,7 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     };
     let client = conn.connect_agent_pool()?.branch_client()?;
     match client.call(&BranchRpcReq::DiffBranches(req))? {
-        BranchRpcResp::Diff(entries) => out_fmt.present(&json!({ "entries": entries })),
+        BranchRpcResp::Diff(page) => out_fmt.present(&page),
         _ => Err(unexpected_reply("Diff")),
     }
 }
@@ -199,28 +199,22 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
 fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut json_flag = false;
     let mut source: Option<String> = None;
-    let mut target: Option<String> = None;
     let mut strategy = MergeStrategy::FailOnConflict;
+    let mut merge_id: Option<String> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         match flag {
             "--json" => json_flag = true,
             "--source" => source = Some(cursor.next_string("--source requires branch id")?),
-            "--target" => target = Some(cursor.next_string("--target requires branch id")?),
             "--strategy" => {
                 strategy = cursor.next_parsed(
-                    "--strategy requires fast-forward|source-wins|fail-on-conflict",
+                    "--strategy requires fail-on-conflict|prefer-branch|prefer-main",
                     parse_strategy,
                 )?;
             }
-            other if !other.starts_with('-') => {
-                if source.is_none() {
-                    source = Some(other.to_owned());
-                } else if target.is_none() {
-                    target = Some(other.to_owned());
-                } else {
-                    return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
-                }
+            "--merge-id" => merge_id = Some(cursor.next_string("--merge-id requires id")?),
+            other if !other.starts_with('-') && source.is_none() => {
+                source = Some(other.to_owned());
             }
             _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
@@ -229,11 +223,9 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         source_branch: BranchId::parse(source.ok_or(Error::InvalidArgument(
             "branch merge requires --source <branch>".into(),
         ))?)?,
-        target_branch: match target {
-            Some(t) => BranchId::parse(t)?,
-            None => BranchId::main(),
-        },
+        target_branch: BranchId::main(),
         strategy,
+        merge_id,
     };
     req.validate()?;
     let out_fmt = if json_flag {
@@ -305,11 +297,11 @@ pub fn parse_scope(raw: &str) -> Result<BranchScope> {
 
 pub fn parse_strategy(raw: &str) -> Result<MergeStrategy> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "fast-forward" | "fast_forward" => Ok(MergeStrategy::FastForward),
-        "source-wins" | "source_wins" => Ok(MergeStrategy::SourceWins),
         "fail-on-conflict" | "fail_on_conflict" => Ok(MergeStrategy::FailOnConflict),
+        "prefer-branch" | "prefer_branch" => Ok(MergeStrategy::PreferBranch),
+        "prefer-main" | "prefer_main" => Ok(MergeStrategy::PreferMain),
         _ => Err(Error::InvalidArgument(
-            "invalid merge strategy (expected fast-forward, source-wins, or fail-on-conflict)"
+            "invalid merge strategy (expected fail-on-conflict, prefer-branch, or prefer-main)"
                 .into(),
         )),
     }

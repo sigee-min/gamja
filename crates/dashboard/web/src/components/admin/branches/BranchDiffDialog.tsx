@@ -27,8 +27,19 @@ import {
 } from '@/components/ui/table';
 import type { Settled } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { BranchDiffEntry, BranchRef } from '@/lib/types';
+import type { BranchDiffEntry, BranchRef, DiffKey } from '@/lib/types';
 import { BRANCH_DIFF_REQUEST_LIMIT } from './useAdminBranches';
+
+export function formatDiffKey(key: DiffKey): string {
+  switch (key.service) {
+    case 's3':
+      return key.version_id ? `${key.bucket}/${key.key}@${key.version_id}` : `${key.bucket}/${key.key}`;
+    case 'table':
+      return `${key.table}:${JSON.stringify(key.pk)}`;
+    case 'rdb':
+      return `${key.table}:${JSON.stringify(key.pk)}`;
+  }
+}
 
 export interface BranchDiffDialogProps {
   source: BranchRef | null;
@@ -126,15 +137,18 @@ function BranchDiffResults({ entries }: { entries: BranchDiffEntry[] }) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {paged.rows.map((entry) => (
-                <TableRow key={entry.key_hex}>
-                  <TableCell className="font-code text-xs">{entry.key_hex}</TableCell>
-                  <TableCell className="font-code text-xs uppercase">{entry.kind}</TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {entry.source_size ?? '-'} / {entry.target_size ?? '-'}
-                  </TableCell>
-                </TableRow>
-              ))}
+              {paged.rows.map((entry) => {
+                const label = formatDiffKey(entry.key);
+                return (
+                  <TableRow key={label}>
+                    <TableCell className="font-code text-xs">{label}</TableCell>
+                    <TableCell className="font-code text-xs uppercase">{entry.change}</TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {entry.branch_etag ?? '-'} / {entry.main_etag ?? '-'}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </div>

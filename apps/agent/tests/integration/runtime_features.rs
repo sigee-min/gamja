@@ -1191,8 +1191,8 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     use contracts::{
         auto_rag::AutoRagPolicy,
         branch::{
-            BranchDiffEntry, BranchDiffKind, BranchRef, DiffBranchReq, MergeBranchReq, MergeReport,
-            MergeStrategy,
+            BranchDiffKind, BranchRef, DiffBranchReq, DiffKey, DiffPage, MergeBranchReq,
+            MergeReport, MergeStrategy,
         },
         projection::{
             CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
@@ -1420,43 +1420,66 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         };
     assert_eq!(con_fetched, created);
 
-    // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
-    let orders_shard = node
-        .microstore_router()
-        .shard_for_key_healthy(&orders.id.get().to_be_bytes())?;
-    let raw_store = orders_shard.raw_store();
-    let view = orders_shard
-        .branch_store()
-        .open_view(&created.branch_id, None)?;
-    view.put(b"order/100", b"branch-value-100")?;
+    let branch_table = con_pool.branch_table_client(node.rpc_addr(), t)?;
+    let order_item = contracts::table::Item::from([
+        ("pk".into(), AttributeValue::S("order-100".into())),
+        ("val".into(), AttributeValue::S("branch-value-100".into())),
+    ]);
+    let BranchTableRpcResp::PutItem(_) = branch_table.call(&BranchTableRpcReq::PutItem {
+        req: PutItemReq {
+            table_id: orders.id,
+            item: order_item.clone(),
+            condition: None,
+            return_values: ReturnValues::None,
+        },
+        ctx: TableBranchContext {
+            branch_name: Some(created.branch_id.to_string()),
+            as_of_ms: None,
+        },
+    })?
+    else {
+        panic!("expected PutItem reply");
+    };
 
     let diff_req = DiffBranchReq {
         source_branch: BranchId::parse("exp/ctrl-3way")?,
         target_branch: BranchId::main(),
-        prefix_hex: None,
+        cursor: None,
         limit: Some(64),
     };
-    let diff: Vec<BranchDiffEntry> = match ctrl_br.call(&BranchRpcReq::DiffBranches(diff_req))? {
+    let diff: DiffPage = match ctrl_br.call(&BranchRpcReq::DiffBranches(diff_req))? {
         BranchRpcResp::Diff(d) => d,
         other => panic!("unexpected branch diff reply: {other:?}"),
     };
-    assert_eq!(diff.len(), 1);
-    assert_eq!(diff[0].kind, BranchDiffKind::Added);
+    assert_eq!(diff.entries.len(), 1);
+    assert_eq!(diff.entries[0].change, BranchDiffKind::Added);
+    assert!(matches!(
+        &diff.entries[0].key,
+        DiffKey::Table { table, .. } if table == "orders"
+    ));
 
     let merge_req = MergeBranchReq {
         source_branch: BranchId::parse("exp/ctrl-3way")?,
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
+        merge_id: Some("ctrl-3way-merge".into()),
     };
     let report: MergeReport = match ctrl_br.call(&BranchRpcReq::MergeBranch(merge_req))? {
         BranchRpcResp::Merge(r) => r,
         other => panic!("unexpected branch merge reply: {other:?}"),
     };
-    assert_eq!(report.merged_keys, 1);
-    assert_eq!(
-        raw_store.snapshot()?.get(b"order/100")?.as_deref(),
-        Some(b"branch-value-100".as_slice())
-    );
+    assert_eq!(report.applied, 1);
+    let merged_item = ctrl_table.get_item(&GetItemReq {
+        table_id: orders.id,
+        key: TableKey {
+            pk: KeyScalar::String("order-100".into()),
+            sk: None,
+        },
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+    })?;
+    assert_eq!(merged_item.item, Some(order_item));
     ctrl_br.call(&BranchRpcReq::DeleteBranch(
         contracts::branch::DeleteBranchReq {
             branch_id: BranchId::parse("exp/ctrl-3way")?,

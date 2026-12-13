@@ -158,7 +158,26 @@ impl QuotaObjectService {
         )
     }
 
-    fn admit_buffered_and_commit<T: AsRef<ObjectInfo>>(
+    fn commit_delete(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _target = self.quota.object_targets.lock(dataset, &[key]);
+        let scopes = self.quota.resolve_scopes(dataset, false);
+        let prev_size = self.existing_size(dataset, key, ObjectCondition::Any, !scopes.is_empty());
+        commit()?;
+        self.quota.refresh_after_commit(
+            dataset,
+            &scopes,
+            signed_delta(0, prev_size),
+            QuotaReservation::default(),
+        );
+        Ok(())
+    }
+
+    fn admit_buffered_and_commit<T>(
         &self,
         _target: super::targets::TargetGuard,
         dataset: DatasetId,
@@ -177,7 +196,7 @@ impl QuotaObjectService {
         self.quota.refresh_after_commit(
             dataset,
             &scopes,
-            signed_delta(info.as_ref().size, prev_size),
+            signed_delta(new_bytes, prev_size),
             reservation,
         );
         Ok(info)
@@ -213,6 +232,23 @@ impl QuotaObjectService {
 }
 
 impl ObjectService for QuotaObjectService {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        let commit = || self.inner.merge_object(request);
+        match request.receipt {
+            Some(receipt) => self.admit_buffered_and_commit(
+                self.quota
+                    .object_targets
+                    .lock(request.dataset, &[request.key]),
+                request.dataset,
+                request.key,
+                receipt.logical_bytes,
+                request.condition,
+                commit,
+            ),
+            None => self.commit_delete(request.dataset, request.key, commit),
+        }
+    }
+
     contracts::delegate_object_service!(self => self.inner;
         shard,
         open_read,
@@ -335,17 +371,9 @@ impl ObjectService for QuotaObjectService {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()> {
-        let _target = self.quota.object_targets.lock(dataset, &[key]);
-        let scopes = self.quota.resolve_scopes(dataset, false);
-        let prev_size = self.existing_size(dataset, key, ObjectCondition::Any, !scopes.is_empty());
-        self.inner.delete_object(dataset, key, condition)?;
-        self.quota.refresh_after_commit(
-            dataset,
-            &scopes,
-            signed_delta(0, prev_size),
-            QuotaReservation::default(),
-        );
-        Ok(())
+        self.commit_delete(dataset, key, || {
+            self.inner.delete_object(dataset, key, condition)
+        })
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {

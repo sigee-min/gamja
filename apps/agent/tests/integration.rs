@@ -8,6 +8,8 @@
 mod asymmetric_replication;
 #[path = "integration/auto_rag_multishard.rs"]
 mod auto_rag_multishard;
+#[path = "integration/branch_typed_merge.rs"]
+mod branch_typed_merge;
 #[path = "integration/device_evacuation.rs"]
 mod device_evacuation;
 #[path = "integration/k4_harness.rs"]

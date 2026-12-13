@@ -242,7 +242,7 @@ components:
         target_branch:
           type: string
           default: main
-        prefix_hex:
+        cursor:
           type: string
         limit:
           type: integer
@@ -1877,7 +1877,7 @@ paths:
   /console/api/admin/branches/diff:
     get:
       tags: [Admin Data Management]
-      summary: Diff two COW branches via query parameters (`source`, `target`, `prefix_hex`, `limit`)
+      summary: Diff two COW branches via query parameters (`source`, `target`, `cursor`, `limit`)
       security:
         - SessionCookie: []
       parameters:
@@ -1891,7 +1891,7 @@ paths:
           schema:
             type: string
             default: main
-        - name: prefix_hex
+        - name: cursor
           in: query
           schema:
             type: string

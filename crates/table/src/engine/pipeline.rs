@@ -20,7 +20,7 @@ use contracts::table::{
     ConditionCheck, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, PutItemReq,
     PutItemResp, TableConflict, TableId, TableKey, TableSchema, UpdateItemReq, UpdateItemResp,
 };
-use model::Result;
+use model::{Error, Result};
 use std::sync::Arc;
 use volume::Snapshot;
 
@@ -408,6 +408,127 @@ impl TableEngine {
             )?;
         }
         compute_put_delete_return(req.return_values, old.logical_item(), None)
+    }
+}
+
+impl contracts::branch::TableMergePort for TableEngine {
+    fn apply_merge_item(
+        &self,
+        table_id: TableId,
+        key: &TableKey,
+        item: Option<&Item>,
+        base_etag: Option<&str>,
+        merge: &contracts::branch::MergeCtx,
+    ) -> Result<contracts::branch::ApplyOutcome> {
+        use branch::{
+            codec::{decode_merge_progress, encode_merge_progress},
+            keys as br,
+        };
+        use contracts::branch::{ApplyOutcome, ApplyReport, BranchStatus, MergeStrategy};
+        let row_key = keys::row_key(table_id, key)?;
+        if row_key != merge.cursor {
+            return Err(Error::InvalidArgument(
+                "table merge cursor does not identify row".into(),
+            ));
+        }
+        let schema = self.get_table_schema(table_id)?;
+        validate_key_against_schema(key, &schema.key_schema)?;
+        validate_platform_key_not_reserved(&schema, key)?;
+        let put = item.map(|item| PutItemReq {
+            table_id,
+            item: item.clone(),
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        });
+        let delete = DeleteItemReq {
+            table_id,
+            key: key.clone(),
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        };
+        let (prepared_schema, prepared_put_key) = if let Some(req) = &put {
+            let prepared = self.prepare_put_item(req)?;
+            if keys::row_key(table_id, &prepared.key)? != row_key {
+                return Err(Error::InvalidArgument(
+                    "table merge item has different primary key".into(),
+                ));
+            }
+            (prepared.schema, Some(prepared.key))
+        } else {
+            (self.prepare_delete_item(&delete)?.schema, None)
+        };
+        if prepared_schema != schema {
+            return Err(Error::Conflict(
+                "table schema changed during merge preparation".into(),
+            ));
+        }
+        let ctx = WriteContext {
+            table_id,
+            kind: if put.is_some() {
+                WriteOpKind::PutItem
+            } else {
+                WriteOpKind::DeleteItem
+            },
+        };
+        self.with_table_io_class(&schema, || {
+            self.bridge.before_write(&ctx)?;
+            let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
+                let progress_key = br::branch_merge_key(&merge.merge_id)?;
+                let mut progress = tx
+                    .get(&progress_key)?
+                    .map(|raw| decode_merge_progress(&raw))
+                    .transpose()?
+                    .ok_or_else(|| Error::Conflict("missing durable merge checkpoint".into()))?;
+                let binding = tx.get(&br::branch_merge_binding_key(&merge.source_branch))?;
+                let source = tx
+                    .get(&br::branch_meta_key(&merge.source_branch))?
+                    .map(|raw| branch::decode_ref(&raw))
+                    .transpose()?;
+                if binding.as_deref() != Some(merge.merge_id.as_bytes())
+                    || source.is_none_or(|source| source.status != BranchStatus::Merging)
+                {
+                    return Err(Error::Conflict(
+                        "source branch merge fence is not held".into(),
+                    ));
+                }
+                let current = tx.get(&row_key)?.as_deref().map(branch::codec::row_etag);
+                let conflict = current.as_deref() != base_etag;
+                let report = if conflict && merge.strategy == MergeStrategy::FailOnConflict {
+                    return Ok(ApplyOutcome::Conflict {
+                        main_etag: current,
+                        main_version: None,
+                    });
+                } else if conflict && merge.strategy == MergeStrategy::PreferMain {
+                    ApplyReport {
+                        applied: 0,
+                        skipped: 1,
+                    }
+                } else {
+                    match (&put, &prepared_put_key) {
+                        (Some(req), Some(put_key)) => {
+                            self.apply_put_item_tx(tx, &prepared_schema, req, put_key, None)?;
+                        }
+                        _ => {
+                            self.apply_delete_item_tx(tx, &prepared_schema, &delete, None)?;
+                        }
+                    }
+                    ApplyReport {
+                        applied: 1,
+                        skipped: 0,
+                    }
+                };
+                progress.advance(merge, report)?;
+                tx.put_branch_kv(&progress_key, &encode_merge_progress(&progress)?)?;
+                Ok(ApplyOutcome::Advanced(report))
+            })?;
+            if let ApplyOutcome::Advanced(report) = outcome {
+                self.bridge.after_commit(&ctx, self.store.generation()?)?;
+                if report.applied != 0 {
+                    self.record_write(table_id);
+                }
+            }
+            Ok(outcome)
+        })
     }
 }
 

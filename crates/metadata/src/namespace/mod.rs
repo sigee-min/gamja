@@ -199,66 +199,7 @@ impl NamespacePort for MetadataStore {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()> {
-        let encoded = object_key(dataset, key)?;
-        for _ in 0..crate::database::COUNTER_CAS_RETRIES {
-            let (tx, capture_cow) = self.begin_object_mutation_tx(dataset)?;
-            let (removed_bytes, preimage) = {
-                let mut objects = tx.open_table(OBJECTS)?;
-                let (current, preimage) = match objects.get(encoded.as_slice())? {
-                    Some(value) => {
-                        let raw = value.value();
-                        let decoded = decode_object(raw, dataset, key)?;
-                        let pre = if capture_cow {
-                            Some(crate::cow::ObjectPreimage::from_raw(
-                                dataset,
-                                key,
-                                Some(raw),
-                                HistoryChangeKind::Delete,
-                            )?)
-                        } else {
-                            None
-                        };
-                        (Some(decoded), pre)
-                    }
-                    None => (None, None),
-                };
-                match condition {
-                    ObjectCondition::Any => {}
-                    ObjectCondition::Missing => {
-                        if current.is_some() {
-                            return Err(Error::conflict("object exists"));
-                        }
-                    }
-                    ObjectCondition::Version(expected) => {
-                        let object = current
-                            .as_ref()
-                            .ok_or_else(|| Error::conflict("object no longer exists"))?;
-                        if ObjectInfo::from_blob(object.clone(), Vec::new())?.version != expected {
-                            return Err(Error::conflict("object version changed"));
-                        }
-                    }
-                }
-                let Some(existing) = current else {
-                    return Ok(());
-                };
-                let removed = existing.receipt.logical_bytes;
-                objects.remove(encoded.as_slice())?;
-                (removed, preimage)
-            };
-            if let Some(pre) = preimage {
-                self.stage_cow_preimages(&tx, &[pre])?;
-            }
-            if removed_bytes > 0 {
-                let delta = contracts::ops::signed_usage_delta(0, removed_bytes);
-                self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
-            }
-            if tx.commit_checked()? {
-                return Ok(());
-            }
-        }
-        Err(Error::conflict(
-            "dataset quota counter contention exhausted retries",
-        ))
+        self.delete_object_checked(dataset, key, condition)
     }
 
     fn list_objects(
@@ -362,6 +303,110 @@ impl NamespacePort for MetadataStore {
                 let delta = contracts::ops::signed_usage_delta(0, replaced_bytes);
                 self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
             }
+            if tx.commit_checked()? {
+                return Ok(());
+            }
+        }
+        Err(Error::conflict(
+            "dataset quota counter contention exhausted retries",
+        ))
+    }
+}
+
+impl MetadataStore {
+    /// Apply an approved deletion in the same writer as its journal cut and service cursor.
+    pub fn stage_native_delete<'a>(
+        &self,
+        raw: volume::Transaction<'a>,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<volume::Transaction<'a>> {
+        let tx = self.database.adopt_native_write(raw)?;
+        let capture_cow = tx.with_raw_kv(crate::cow::has_branch_history_demand_raw)?;
+        self.stage_delete(
+            &tx,
+            dataset,
+            key,
+            &object_key(dataset, key)?,
+            ObjectCondition::Any,
+            capture_cow,
+        )?;
+        tx.into_staged_native()
+    }
+
+    fn stage_delete(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        dataset: DatasetId,
+        key: &str,
+        encoded: &[u8],
+        condition: ObjectCondition,
+        capture_cow: bool,
+    ) -> Result<()> {
+        let (removed_bytes, preimage) = {
+            let mut objects = tx.open_table(OBJECTS)?;
+            let (current, preimage) = match objects.get(encoded)? {
+                Some(value) => {
+                    let raw = value.value();
+                    let decoded = decode_object(raw, dataset, key)?;
+                    let pre = if capture_cow {
+                        Some(crate::cow::ObjectPreimage::from_raw(
+                            dataset,
+                            key,
+                            Some(raw),
+                            HistoryChangeKind::Delete,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (Some(decoded), pre)
+                }
+                None => (None, None),
+            };
+            match condition {
+                ObjectCondition::Any => {}
+                ObjectCondition::Missing => {
+                    if current.is_some() {
+                        return Err(Error::conflict("object exists"));
+                    }
+                }
+                ObjectCondition::Version(expected) => {
+                    let object = current
+                        .as_ref()
+                        .ok_or_else(|| Error::conflict("object no longer exists"))?;
+                    if ObjectInfo::from_blob(object.clone(), Vec::new())?.version != expected {
+                        return Err(Error::conflict("object version changed"));
+                    }
+                }
+            }
+            let removed = if let Some(existing) = current {
+                objects.remove(encoded)?;
+                existing.receipt.logical_bytes
+            } else {
+                0
+            };
+            (removed, preimage)
+        };
+        if let Some(pre) = preimage {
+            self.stage_cow_preimages(tx, &[pre])?;
+        }
+        if removed_bytes > 0 {
+            let delta = contracts::ops::signed_usage_delta(0, removed_bytes);
+            self.stage_dataset_bytes_delta(tx, dataset, delta)?;
+        }
+        Ok(())
+    }
+
+    fn delete_object_checked(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<()> {
+        let encoded = object_key(dataset, key)?;
+        for _ in 0..crate::database::COUNTER_CAS_RETRIES {
+            let (tx, capture_cow) = self.begin_object_mutation_tx(dataset)?;
+            self.stage_delete(&tx, dataset, key, &encoded, condition, capture_cow)?;
             if tx.commit_checked()? {
                 return Ok(());
             }

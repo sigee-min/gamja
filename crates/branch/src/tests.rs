@@ -43,6 +43,30 @@ fn put_branch_meta(
 }
 
 #[test]
+fn merge_progress_codec_contract_and_key_classification() {
+    let key = keys::branch_merge_key("merge-001").unwrap();
+    assert!(keys::is_internal_branch_key(&key));
+    let sample = codec::MergeProgress {
+        merge_id: "merge-001".to_owned(),
+        source_branch: BranchId::parse("exp/v2").unwrap(),
+        target_branch: BranchId::main(),
+        strategy: contracts::branch::MergeStrategy::PreferBranch,
+        next_cursor: Some(b"\x82obj/1/hello.txt".to_vec()),
+        applied: 42,
+        skipped: 3,
+        completed: false,
+        committed_generation: Some(99),
+        merged_at_ms: 1_700_000_000_000,
+    };
+    model::binary::contract::assert_codec_contract(
+        &sample,
+        codec::encode_merge_progress,
+        codec::decode_merge_progress,
+    );
+    model::binary::contract::assert_rejects_legacy_json(codec::decode_merge_progress);
+}
+
+#[test]
 fn keyspace_round_trips_and_internal_key_classification() {
     let bid = BranchId::parse("team/exp-1").unwrap();
     assert_eq!(
@@ -182,7 +206,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
             base_timestamp_ms: 50,
             created_at_ms: 60,
             overlay_key_count: 8,
-            status: BranchStatus::Active,
+            status: BranchStatus::Merging,
             owner: None,
         },
     ];

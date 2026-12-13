@@ -185,7 +185,7 @@ fn snapshot_display_name(branch_id: &str) -> String {
 
 const fn snapshot_state(status: BranchStatus) -> &'static str {
     match status {
-        BranchStatus::Active | BranchStatus::Merged => "ready",
+        BranchStatus::Active | BranchStatus::Merging | BranchStatus::Merged => "ready",
         BranchStatus::Deleted => "deleted",
     }
 }
@@ -238,8 +238,8 @@ mod tests {
             BlockVolumeRestoreResp, BlockVolumeStatus,
         },
         branch::{
-            AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, BranchStatus,
-            CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+            AsOfPoint, BranchId, BranchPort, BranchRef, BranchScope, BranchStatus, CreateBranchReq,
+            DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
         },
         routing::{OwnerEpoch, ShardId},
     };
@@ -486,8 +486,8 @@ mod tests {
         fn delete_branch(&self, _req: &DeleteBranchReq) -> Result<()> {
             Ok(())
         }
-        fn diff_branches(&self, _req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
-            Ok(Vec::new())
+        fn diff_branches(&self, _req: &DiffBranchReq) -> Result<DiffPage> {
+            Ok(DiffPage::default())
         }
         fn merge_branch(&self, _req: &MergeBranchReq) -> Result<MergeReport> {
             Err(Error::InvalidArgument("unsupported".into()))

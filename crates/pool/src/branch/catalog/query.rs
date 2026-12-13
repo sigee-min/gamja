@@ -96,18 +96,3 @@ pub(crate) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
         })?
         .unwrap_or(0))
 }
-
-pub(in crate::branch) fn has_active_child_branch_snap(
-    snap: &Snapshot,
-    parent_id: &BranchId,
-) -> Result<bool> {
-    let found = crate::scan_prefix_paged(snap, keys::META).visit_until(|_, value| {
-        let item = decode_ref(value)?;
-        if item.status == BranchStatus::Active && item.parent_branch.as_ref() == Some(parent_id) {
-            Ok(std::ops::ControlFlow::Break(()))
-        } else {
-            Ok(std::ops::ControlFlow::Continue(()))
-        }
-    })?;
-    Ok(found.is_some())
-}

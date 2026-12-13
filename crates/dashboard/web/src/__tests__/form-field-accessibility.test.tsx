@@ -148,10 +148,10 @@ describe('FormField accessibility', () => {
     });
   });
 
-  it('links both merge selects to their visible labels', async () => {
+  it('labels the fixed merge target and strategy control', async () => {
     const user = userEvent.setup();
     function Merge() {
-      const [strategy, setStrategy] = useState<'fail_on_conflict' | 'fast_forward' | 'source_wins'>(
+      const [strategy, setStrategy] = useState<'fail_on_conflict' | 'prefer_branch' | 'prefer_main'>(
         'fail_on_conflict',
       );
       return (
@@ -166,12 +166,9 @@ describe('FormField accessibility', () => {
             overlay_key_count: 0,
             status: 'active',
           }}
-          target="main"
           strategy={strategy}
-          branches={[]}
           busy={false}
           conflictReport={null}
-          onTargetChange={vi.fn()}
           onStrategyChange={setStrategy}
           onSubmit={vi.fn()}
           onClose={vi.fn()}
@@ -180,8 +177,8 @@ describe('FormField accessibility', () => {
     }
     render(<Merge />);
     const dialog = within(screen.getByRole('dialog'));
-    expectLabelledControl(dialog, 'combobox', 'Merge target branch');
-    await selectOption(user, dialog, 'Merge strategy', 'source_wins');
+    expect(await expectNativeField(user, dialog, 'Merge target branch')).toHaveAttribute('readonly');
+    await selectOption(user, dialog, 'Merge strategy', 'prefer_branch');
   });
 
   it('links the user branch dialog labels without weakening as-of validation', async () => {

@@ -114,6 +114,7 @@ pub(crate) struct Inner {
     pub cache: Arc<cache::Cache>,
     pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
     pub(crate) reclaim: ReclaimState,
+    pub(crate) logical_key_reads: model::CachePadded<AtomicU64>,
     pub(crate) read_sample_seq: model::CachePadded<AtomicU64>,
     pub changed: Condvar,
     pub fenced: AtomicBool,
@@ -124,6 +125,12 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
+    #[inline]
+    pub(crate) fn count_key_reads(&self, count: u64) {
+        self.logical_key_reads
+            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn reserve(&self, bytes: usize, class: Class) -> Result<crate::budget::Lease> {
         let effective = if class == Class::General {
             crate::budget::io_budget_class()

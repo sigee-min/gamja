@@ -7,14 +7,14 @@
 
 use super::BranchOverlayView;
 use crate::branch::{
-    catalog::{has_active_child_branch_snap, read_internal_state_snap},
+    catalog::read_internal_state_snap,
     commit::{commit_kv_ops, lock_overlay},
     keys as pool_keys,
 };
 use branch::{
     codec::{State, encode_branch_rewrite},
     keys,
-    view::{OverlaySnapshot, stored_branch_from_snapshot},
+    view::{OverlaySnapshot, has_live_child, stored_branch_from_snapshot},
 };
 use contracts::{
     branch::BranchStatus,
@@ -212,7 +212,7 @@ impl OverlayMutation<'_> {
             .saturating_add(1)
             .max(snap.generation().saturating_add(1));
 
-        let has_children = has_active_child_branch_snap(snap, &branch_id)?;
+        let has_children = has_live_child(snap, &branch_id)?;
         let meta_key = keys::branch_meta_key(&branch_id);
         let tombstone = keys::encode_tombstone();
         // Read the frame format once per batch and use it for both sizing and commit.

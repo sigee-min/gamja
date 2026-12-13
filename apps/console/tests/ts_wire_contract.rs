@@ -19,8 +19,8 @@ use contracts::{
         AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, EmbedEndpointConfig,
     },
     branch::{
-        BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchScope, BranchStatus,
-        MergeConflict, MergeReport, MergeStrategy,
+        BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchScope, BranchStatus, DiffKey,
+        MemberService, MergeReport, MergeStrategy,
     },
     controller::{
         AdminOpReply, AuditEntry, AuditListReply, ControllerPeerStatus, JoinTokenSummary, PeerRole,
@@ -82,6 +82,7 @@ struct BranchDiffReplyWire {
     source_branch: String,
     target_branch: String,
     entries: Vec<BranchDiffEntry>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -618,30 +619,32 @@ fn sample_branch_contracts() -> Result<(BranchRef, BranchDiffReplyWire, MergeRep
         status: BranchStatus::Active,
         owner: None,
     };
+    let diff_entry = BranchDiffEntry {
+        service: MemberService::S3,
+        key: DiffKey::S3 {
+            bucket: "docs-bucket".to_owned(),
+            key: "docs/a.md".to_owned(),
+            version_id: None,
+        },
+        change: BranchDiffKind::Modified,
+        base_etag: Some("etag-base".to_owned()),
+        branch_etag: Some("etag-branch".to_owned()),
+        main_etag: Some("etag-main".to_owned()),
+    };
     let diff = BranchDiffReplyWire {
         source_branch: "exp-rerank-v2".to_owned(),
         target_branch: "main".to_owned(),
-        entries: vec![BranchDiffEntry {
-            key_hex: "646f63732f612e6d64".to_owned(),
-            kind: BranchDiffKind::Modified,
-            source_size: Some(4096),
-            target_size: Some(2048),
-        }],
+        entries: vec![diff_entry.clone()],
+        next_cursor: None,
     };
     let merge = MergeReport {
+        merge_id: "merge-sample-1".to_owned(),
         source_branch: BranchId::parse("exp-rerank-v2")?,
         target_branch: BranchId::parse("main")?,
         strategy: MergeStrategy::FailOnConflict,
-        merged_keys: 13,
-        deleted_keys: 1,
-        overwritten_keys: 0,
-        conflicts: vec![MergeConflict {
-            key_hex: "646f63732f612e6d64".to_owned(),
-            source_kind: BranchDiffKind::Modified,
-            source_size: Some(4096),
-            target_size: Some(2048),
-            reason: "target modified concurrently".to_owned(),
-        }],
+        applied: 13,
+        skipped: 1,
+        conflicts: vec![diff_entry],
         committed_generation: Some(89),
         merged_at_ms: SAMPLE_TS_MS,
     };

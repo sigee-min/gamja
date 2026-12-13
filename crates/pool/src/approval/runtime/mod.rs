@@ -100,6 +100,7 @@ impl Runtime {
             fenced: AtomicBool::new(false),
         });
         super::files::install_files_approval(&runtime)?;
+        runtime.settle_merges()?;
         Ok(runtime)
     }
 
@@ -180,9 +181,9 @@ impl Runtime {
         *slot = Some(observer);
     }
 
-    fn fence_poisoned(&self, message: &'static str) -> Error {
+    pub(super) fn fence_poisoned(&self, message: &str) -> Error {
         self.fenced.store(true, Ordering::Release);
-        Error::OutcomeUnknown(message.into())
+        Error::outcome_unknown(message.to_owned())
     }
 
     pub fn last_order(&self) -> u64 {
@@ -231,6 +232,7 @@ impl Runtime {
             })?;
         self.notify_checkpoint_progress();
         self.notify_checkpoint_if_needed();
+        self.settle_merges()?;
         Ok(projected)
     }
 

@@ -6,8 +6,8 @@ use crate::{
         BlockVolumeRestoreResp, VolumeId,
     },
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
-        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_stack::{
         CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult, StackRef,
@@ -53,7 +53,7 @@ pub enum BranchRpcResp {
     Branch(Option<BranchRef>),
     ResolvedGen(u64),
     CreatedBranch(BranchRef),
-    Diff(Vec<BranchDiffEntry>),
+    Diff(DiffPage),
     Merge(MergeReport),
     Unit,
     FrameFormat(BranchFrameFormat),

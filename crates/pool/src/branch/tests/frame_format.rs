@@ -268,12 +268,11 @@ fn gjbr01_mutates_legacy_frames_and_refuses_new_branches() -> Result<()> {
             owner: None,
         },
     )?;
-    let src_view = BranchOverlayView::open(Arc::clone(&store), &b_src, None, source.clone())?;
-    src_view.put(b"merge/k", b"merge-v")?;
     branches.merge_branch(&MergeBranchReq {
         source_branch: b_src.clone(),
-        target_branch: b_tgt.clone(),
-        strategy: MergeStrategy::FastForward,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+        merge_id: None,
     })?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_src)?, &b_src);
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_tgt)?, &b_tgt);
@@ -441,12 +440,11 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     )?;
 
     // 4. Merge preserves BOTH source (Merged) and target adopted owners as GJBR02.
-    let src_view = BranchOverlayView::open(Arc::clone(&store), &b_src, None, source.clone())?;
-    src_view.put(b"merge/k", b"merge-v2")?;
     branches.merge_branch(&MergeBranchReq {
         source_branch: b_src.clone(),
-        target_branch: b_tgt.clone(),
-        strategy: MergeStrategy::FastForward,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+        merge_id: None,
     })?;
     let src_raw = raw_ref_bytes(&store, &b_src)?;
     assert_gjbr02_frame(&src_raw, &b_src, Some(&alice));
@@ -538,12 +536,13 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
         )?;
     }
     source.latch_gjbr02();
-    branches.open_view(&child, None)?.put(b"key", b"v")?;
+    branches.open_view(&target, None)?.put(b"key", b"v")?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &child)?, &child);
     branches.merge_branch(&MergeBranchReq {
         source_branch: child.clone(),
-        target_branch: target.clone(),
-        strategy: MergeStrategy::FastForward,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+        merge_id: None,
     })?;
     assert_eq!(branches.get_branch(&child)?.status, BranchStatus::Merged);
     assert_eq!(branches.get_branch(&target)?.overlay_key_count, 1);

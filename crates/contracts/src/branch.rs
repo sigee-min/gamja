@@ -8,7 +8,12 @@ pub use crate::branch_owner::{
 
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
+
+pub use crate::branch_merge::{
+    ApplyOutcome, ApplyReport, BranchMergeApplier, MergeCtx, TableMergePort, TypedChange,
+    TypedChangePayload,
+};
 
 /// Reserved canonical name for the default trunk branch.
 pub const MAIN_BRANCH: &str = "main";
@@ -26,7 +31,28 @@ pub const MAX_BRANCH_ID_BYTES: usize = crate::validation::MAX_BRANCH_ID_BYTES;
 pub const MAX_BRANCH_SCOPE_BYTES: usize = 256;
 
 /// Maximum number of entries returned by a single `diff_branches` page.
-pub const MAX_BRANCH_DIFF_LIMIT: usize = 4096;
+pub const MAX_BRANCH_DIFF_LIMIT: usize = 1000;
+
+/// Maximum byte length of a validated resumable merge identifier (`merge_id`).
+pub const MAX_MERGE_ID_BYTES: usize = 128;
+
+/// Maximum byte length of an opaque diff pagination cursor.
+pub const MAX_DIFF_CURSOR_BYTES: usize = 8192;
+
+/// Validate a resumable `merge_id` (`1..=128` ASCII `[a-zA-Z0-9._/-]`).
+pub fn validate_merge_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > MAX_MERGE_ID_BYTES
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return Err(Error::InvalidArgument(
+            "merge_id must be 1..=128 ASCII [a-zA-Z0-9._/-] bytes".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Validated branch identifier (`1..=128` ASCII `[a-zA-Z0-9._/-]`).
 ///
@@ -305,6 +331,7 @@ fn reject_control_chars(value: &str, label: &str) -> Result<()> {
 pub enum BranchStatus {
     #[default]
     Active,
+    Merging,
     Merged,
     Deleted,
 }
@@ -313,6 +340,7 @@ impl BranchStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Merging => "merging",
             Self::Merged => "merged",
             Self::Deleted => "deleted",
         }
@@ -342,7 +370,39 @@ pub struct BranchRef {
     pub owner: Option<BranchOwner>,
 }
 
-/// Classification of a key-level difference between two branches.
+pub use crate::branch_stack::MemberService;
+
+/// Typed key identifying a single entity in a branch diff or merge conflict.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "service", rename_all = "snake_case")]
+pub enum DiffKey {
+    S3 {
+        bucket: String,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version_id: Option<String>,
+    },
+    Table {
+        table: String,
+        pk: crate::table::Item,
+    },
+    Rdb {
+        table: String,
+        pk: BTreeMap<String, String>,
+    },
+}
+
+impl DiffKey {
+    pub const fn service(&self) -> MemberService {
+        match self {
+            Self::S3 { .. } => MemberService::S3,
+            Self::Table { .. } => MemberService::Table,
+            Self::Rdb { .. } => MemberService::Rdb,
+        }
+    }
+}
+
+/// Classification of a typed entity-level difference between two branches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchDiffKind {
@@ -351,53 +411,53 @@ pub enum BranchDiffKind {
     Deleted,
 }
 
-/// Single key-level delta entry returned by [`BranchPort::diff_branches`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Single typed delta entry returned by [`BranchPort::diff_branches`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchDiffEntry {
-    pub key_hex: String,
-    pub kind: BranchDiffKind,
+    pub service: MemberService,
+    pub key: DiffKey,
+    pub change: BranchDiffKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_size: Option<u64>,
+    pub base_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_size: Option<u64>,
+    pub branch_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_etag: Option<String>,
 }
 
-/// Conflict-handling policy applied by [`BranchPort::merge_branch`].
+/// One bounded page of typed branch diff entries (at most [`MAX_BRANCH_DIFF_LIMIT`] entries).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffPage {
+    #[serde(default)]
+    pub entries: Vec<BranchDiffEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Three-way conflict-handling policy applied by [`BranchPort::merge_branch`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeStrategy {
-    FastForward,
-    SourceWins,
     #[default]
     FailOnConflict,
-}
-
-/// Structured conflict entry emitted when `FailOnConflict` detects concurrent overlay changes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MergeConflict {
-    pub key_hex: String,
-    pub source_kind: BranchDiffKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_size: Option<u64>,
-    pub reason: String,
+    PreferBranch,
+    PreferMain,
 }
 
 /// Outcome summary of a [`BranchPort::merge_branch`] invocation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeReport {
+    pub merge_id: String,
     pub source_branch: BranchId,
     pub target_branch: BranchId,
     pub strategy: MergeStrategy,
-    pub merged_keys: u64,
-    pub deleted_keys: u64,
-    pub overwritten_keys: u64,
+    pub applied: u64,
+    pub skipped: u64,
     #[serde(default)]
-    pub conflicts: Vec<MergeConflict>,
+    pub conflicts: Vec<BranchDiffEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_generation: Option<u64>,
     pub merged_at_ms: u64,
@@ -439,47 +499,54 @@ impl CreateBranchReq {
     }
 }
 
-/// Request to compute `O(|delta|)` key differences between `source_branch` and `target_branch`.
+/// Request for typed differences; main-target comparisons scan the source delta, while
+/// historical branch comparisons also examine lineage and history candidates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffBranchReq {
     pub source_branch: BranchId,
     pub target_branch: BranchId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix_hex: Option<String>,
+    pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
 
 impl DiffBranchReq {
     pub fn validate(&self) -> Result<()> {
-        if let Some(prefix_hex) = &self.prefix_hex
-            && (!prefix_hex.len().is_multiple_of(2)
-                || prefix_hex.len() > 4096
-                || !prefix_hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        if let Some(cursor) = &self.cursor
+            && (cursor.is_empty()
+                || cursor.len() > MAX_DIFF_CURSOR_BYTES
+                || cursor.chars().any(char::is_control))
         {
             return Err(Error::InvalidArgument(
-                "diff prefix_hex must be even-length hex <= 4096 chars".into(),
+                "diff cursor must be 1..=8192 non-control bytes".into(),
             ));
         }
         if let Some(limit) = self.limit
             && (limit == 0 || limit > MAX_BRANCH_DIFF_LIMIT)
         {
             return Err(Error::InvalidArgument(
-                "diff limit must be within 1..=4096".into(),
+                "diff limit must be within 1..=1000".into(),
             ));
         }
         Ok(())
     }
 }
 
-/// Request to atomically merge `source_branch` into `target_branch`.
+/// Request to merge `source_branch` into `target_branch` through service write paths.
+/// An unfinished table merge can resume with `PreferMain` after `FailOnConflict`
+/// reports conflicts. The original merge identity and cursor are retained, and the new
+/// policy is persisted before any further effects. An omitted ID uses the source binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeBranchReq {
     pub source_branch: BranchId,
     pub target_branch: BranchId,
+    #[serde(default)]
     pub strategy: MergeStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_id: Option<String>,
 }
 
 impl MergeBranchReq {
@@ -489,10 +556,13 @@ impl MergeBranchReq {
                 "source_branch cannot be reserved 'main'".into(),
             ));
         }
-        if self.source_branch == self.target_branch {
+        if !self.target_branch.is_main() {
             return Err(Error::InvalidArgument(
-                "source_branch and target_branch must differ".into(),
+                "typed branch merge supports target_branch = main only".into(),
             ));
+        }
+        if let Some(id) = &self.merge_id {
+            validate_merge_id(id)?;
         }
         Ok(())
     }
@@ -522,7 +592,7 @@ pub trait BranchPort: Send + Sync {
     fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef>;
     fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>>;
     fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()>;
-    fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>>;
+    fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage>;
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport>;
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64>;
     /// CAS set-if-absent adoption of a legacy owner onto an existing branch record.

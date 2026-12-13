@@ -110,7 +110,18 @@ struct ShardedBranchBackend {
 
 impl ShardedBranchBackend {
     fn resolve(&self, dataset: DatasetId) -> Result<Arc<BranchedObjectService>> {
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        self.on_shard(dataset, self.router.shard_for_dataset_healthy(dataset)?)
+    }
+
+    fn resolve_for_write(&self, dataset: DatasetId) -> Result<Arc<BranchedObjectService>> {
+        self.on_shard(dataset, self.router.pin_dataset_healthy(dataset)?)
+    }
+
+    fn on_shard(
+        &self,
+        dataset: DatasetId,
+        shard: Arc<MicroStoreShard>,
+    ) -> Result<Arc<BranchedObjectService>> {
         shard.branch_store().check_dataset_history(dataset)?;
         let mut guard = self.shards.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
@@ -158,6 +169,13 @@ impl BranchObjectRouter {
 }
 
 impl ObjectService for BranchObjectRouter {
+    fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
+        if Self::split_key(request.key)?.is_some() {
+            return Err(Error::InvalidArgument("merge target must be main".into()));
+        }
+        self.inner.merge_object(request)
+    }
+
     contracts::delegate_object_service!(self => self.inner; cloning, publication);
     contracts::delegate_object_service!(
         self, key => when !key.starts_with(BRANCH_ENVELOPE_PREFIX) => self.inner;
@@ -214,7 +232,7 @@ impl ObjectService for BranchObjectRouter {
     ) -> Result<model::PutOutcome> {
         match Self::split_key(key)? {
             Some((sel, inner_key)) => {
-                let outcome = self.backend.resolve(dataset)?.put_object_branch(
+                let outcome = self.backend.resolve_for_write(dataset)?.put_object_branch(
                     dataset,
                     inner_key,
                     input,
@@ -345,7 +363,7 @@ impl ObjectService for BranchObjectRouter {
             (None, None) => self.inner.rename_object(dataset, source, destination),
             (Some((src_sel, inner_src)), Some((dst_sel, inner_dst))) if src_sel == dst_sel => self
                 .backend
-                .resolve(dataset)?
+                .resolve_for_write(dataset)?
                 .rename_object_branch(dataset, inner_src, inner_dst, Some(&src_sel)),
             _ => Err(Error::InvalidArgument(
                 "rename source and destination must use the same branch selector".into(),

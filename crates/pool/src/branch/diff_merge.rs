@@ -1,604 +1,589 @@
 #![forbid(unsafe_code)]
-//! `O(|delta|)` branch diff and atomic multi-strategy branch merge.
+//! Typed branch diff and resumable per-service write-path merge. Main-target scans are delta-only.
 
-use super::catalog::{
-    BranchPinPresenceCache, has_active_child_branch_snap, read_internal_state_snap,
-    read_main_last_write_gen_snap, record_main_preimage_ops,
-};
-use crate::branch::commit::{
-    OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay, lock_two_overlays,
+use super::{
+    commit::{OwnedKvOp, commit_branch_ops},
+    diff_scan::{ScanCtx, scan_typed_page},
+    registry::MergeApplierRegistry,
 };
 use branch::{
-    codec::{State, encode_branch_rewrite},
-    iter::{RangeScanner, ScanRange},
-    keys::{self, HistoryChangeKind, OverlayEntry},
-    view::{get_branch_from_snapshot, read_base_at},
+    codec::{MergeProgress, decode_merge_progress, encode_branch_rewrite, encode_merge_progress},
+    keys,
+    view::{get_branch_from_snapshot, stored_branch_from_snapshot},
 };
-use contracts::branch::{
-    BranchDiffEntry, BranchDiffKind, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
-    DiffBranchReq, MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport,
-    MergeStrategy,
+use contracts::{
+    branch::{
+        ApplyOutcome, ApplyReport, BranchDiffEntry, BranchDiffKind, BranchScope, BranchStatus,
+        DiffBranchReq, DiffPage, MAX_BRANCH_DIFF_LIMIT, MemberService, MergeBranchReq, MergeCtx,
+        MergeReport, MergeStrategy,
+    },
+    storage::KvDurabilityPort,
 };
-use contracts::storage::KvDurabilityPort;
 use model::{Error, Result};
-use std::{cmp::Ordering, sync::Arc};
-use volume::{Snapshot, Store};
+use std::sync::Arc;
+use volume::Store;
 
-type OverlayRow = (Vec<u8>, Option<Vec<u8>>);
+/// Logical volume read delta across the entire operation (including service writes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffReadStats {
+    pub logical_key_reads: u64,
+    pub history_index_visits: u64,
+}
 
-/// Scan ONLY `\x82br/<source>\0` and `\x82br/<target>\0` overlay key ranges (`O(|delta|)`).
+impl DiffReadStats {
+    pub const fn total_data_reads(self) -> u64 {
+        self.logical_key_reads
+    }
+}
+/// Scan the source overlay for main-target diffs, and effective historical table candidates
+/// for branch-to-branch diffs; return one bounded typed page.
 pub(super) fn diff_branches(
     store: &Arc<Store>,
+    registry: &MergeApplierRegistry,
     req: &DiffBranchReq,
-) -> Result<Vec<BranchDiffEntry>> {
+) -> Result<(DiffPage, u64)> {
     let snap = store.snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
-    let target_ref = get_branch_from_snapshot(&snap, &req.target_branch)?;
     if req.source_branch == req.target_branch {
-        return Ok(Vec::new());
+        return Ok((DiffPage::default(), 0));
     }
-    let prefix_bytes = req
-        .prefix_hex
-        .as_deref()
-        .map(model::hex::decode_vec)
-        .transpose()?
-        .unwrap_or_default();
-    let end_bytes = keys::prefix_end(&prefix_bytes);
-    let range = ScanRange {
-        start_inclusive: &prefix_bytes,
-        end_exclusive: end_bytes.as_deref(),
-        after_exclusive: None,
-        forward: true,
+    let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
+    let limit = req
+        .limit
+        .unwrap_or(MAX_BRANCH_DIFF_LIMIT)
+        .min(MAX_BRANCH_DIFF_LIMIT);
+    let mut scan_ctx = ScanCtx {
+        history_index_visits: 0,
+        store,
+        snap: &snap,
+        registry,
+        source_ref: &source_ref,
+        decode_payload: false,
+        merge_candidates: false,
     };
-    let limit = req.limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT);
-
-    let mut src_iter = RangeScanner::new(&snap, &req.source_branch, range)?;
-    let mut dst_iter = RangeScanner::new(&snap, &req.target_branch, range)?;
-    let mut entries = Vec::new();
-
-    while entries.len() < limit {
-        src_iter.ensure_buffered()?;
-        dst_iter.ensure_buffered()?;
-        enum TakeSide {
-            Src,
-            Dst,
-            Both,
-        }
-        let side = match (src_iter.head_key(), dst_iter.head_key()) {
-            (None, None) => break,
-            (Some(_), None) => TakeSide::Src,
-            (None, Some(_)) => TakeSide::Dst,
-            (Some(sk), Some(dk)) => match sk.cmp(dk) {
-                Ordering::Less => TakeSide::Src,
-                Ordering::Greater => TakeSide::Dst,
-                Ordering::Equal => TakeSide::Both,
-            },
-        };
-        let (user_key, src_val, dst_val) = match side {
-            TakeSide::Src => {
-                let Some((k, v)) = src_iter.head_entry()? else {
-                    break;
-                };
-                let row = (k.to_vec(), v.map(<[u8]>::to_vec));
-                src_iter.discard_head();
-                (row.0, Some(row.1), None)
-            }
-            TakeSide::Dst => {
-                let Some((k, v)) = dst_iter.head_entry()? else {
-                    break;
-                };
-                let row = (k.to_vec(), v.map(<[u8]>::to_vec));
-                dst_iter.discard_head();
-                (row.0, None, Some(row.1))
-            }
-            TakeSide::Both => {
-                let Some((k, sv)) = src_iter.head_entry()? else {
-                    break;
-                };
-                let Some((_, dv)) = dst_iter.head_entry()? else {
-                    break;
-                };
-                let key = k.to_vec();
-                let s = sv.map(<[u8]>::to_vec);
-                let d = dv.map(<[u8]>::to_vec);
-                src_iter.discard_head();
-                dst_iter.discard_head();
-                (key, Some(s), Some(d))
-            }
-        };
-
-        if let Some(diff) = classify_diff(
-            &snap,
-            &source_ref,
-            &target_ref,
-            &user_key,
-            src_val.as_ref(),
-            dst_val.as_ref(),
-        )? {
-            entries.push(diff);
-        }
+    let page = scan_typed_page(&mut scan_ctx, &req.target_branch, after.as_deref(), limit)?;
+    let next_cursor = if page.has_more {
+        page.last_raw_key.as_deref().map(encode_cursor)
+    } else {
+        None
+    };
+    let entries = page.changes.into_iter().map(|c| c.typed.entry).collect();
+    if next_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > contracts::branch::MAX_DIFF_CURSOR_BYTES)
+    {
+        return Err(Error::InvalidArgument(
+            "diff key exceeds cursor capacity".into(),
+        ));
     }
-    Ok(entries)
+    Ok((
+        DiffPage {
+            entries,
+            next_cursor,
+        },
+        scan_ctx.history_index_visits,
+    ))
 }
 
-fn classify_diff(
-    snap: &Snapshot,
-    source_ref: &BranchRef,
-    target_ref: &BranchRef,
-    user_key: &[u8],
-    src_val: Option<&Option<Vec<u8>>>,
-    dst_val: Option<&Option<Vec<u8>>>,
-) -> Result<Option<BranchDiffEntry>> {
-    let key_hex = model::hex::encode(user_key);
-    let entry = match (src_val, dst_val) {
-        (Some(Some(s)), Some(Some(t))) => {
-            if s == t {
-                return Ok(None);
-            }
-            BranchDiffEntry {
-                key_hex,
-                kind: BranchDiffKind::Modified,
-                source_size: Some(s.len() as u64),
-                target_size: Some(t.len() as u64),
-            }
-        }
-        (Some(Some(s)), Some(None)) => BranchDiffEntry {
-            key_hex,
-            kind: BranchDiffKind::Added,
-            source_size: Some(s.len() as u64),
-            target_size: None,
-        },
-        (Some(None), Some(Some(t))) => BranchDiffEntry {
-            key_hex,
-            kind: BranchDiffKind::Deleted,
-            source_size: None,
-            target_size: Some(t.len() as u64),
-        },
-        (Some(None), Some(None)) => return Ok(None),
-        (Some(Some(s)), None) => {
-            let base = read_base_at(snap, None, target_ref.base_generation, user_key)?;
-            match base {
-                Some(bv) if bv.as_ref() == s.as_slice() => return Ok(None),
-                Some(bv) => BranchDiffEntry {
-                    key_hex,
-                    kind: BranchDiffKind::Modified,
-                    source_size: Some(s.len() as u64),
-                    target_size: Some(bv.len() as u64),
-                },
-                None => BranchDiffEntry {
-                    key_hex,
-                    kind: BranchDiffKind::Added,
-                    source_size: Some(s.len() as u64),
-                    target_size: None,
-                },
-            }
-        }
-        (Some(None), None) => {
-            let base = read_base_at(snap, None, target_ref.base_generation, user_key)?;
-            BranchDiffEntry {
-                key_hex,
-                kind: BranchDiffKind::Deleted,
-                source_size: None,
-                target_size: base.map(|b| b.len() as u64),
-            }
-        }
-        (None, Some(Some(t))) => {
-            let base = read_base_at(snap, None, source_ref.base_generation, user_key)?;
-            match base {
-                Some(sv) if sv.as_ref() == t.as_slice() => return Ok(None),
-                Some(sv) => BranchDiffEntry {
-                    key_hex,
-                    kind: BranchDiffKind::Modified,
-                    source_size: Some(sv.len() as u64),
-                    target_size: Some(t.len() as u64),
-                },
-                None => BranchDiffEntry {
-                    key_hex,
-                    kind: BranchDiffKind::Deleted,
-                    source_size: None,
-                    target_size: Some(t.len() as u64),
-                },
-            }
-        }
-        (None, Some(None)) => {
-            let base = read_base_at(snap, None, source_ref.base_generation, user_key)?;
-            match base {
-                Some(sv) => BranchDiffEntry {
-                    key_hex,
-                    kind: BranchDiffKind::Added,
-                    source_size: Some(sv.len() as u64),
-                    target_size: None,
-                },
-                None => return Ok(None),
-            }
-        }
-        (None, None) => return Ok(None),
-    };
-    Ok(Some(entry))
-}
-
-/// Atomically merge `source_branch` into `target_branch` through [`KvDurabilityPort`].
-pub(super) fn merge_branch(
+/// Resumable, three-way, per-service write-path branch merge.
+pub(super) fn merge_branch_with_page_size(
     store: &Arc<Store>,
     bridge: &dyn KvDurabilityPort,
-    pin_cache: &BranchPinPresenceCache,
+    registry: &MergeApplierRegistry,
     req: &MergeBranchReq,
     now_ms: u64,
-    frame_format: BranchFrameFormat,
+    page_size: usize,
+    check_identity: impl FnOnce(&str) -> Result<()>,
 ) -> Result<MergeReport> {
     bridge.before_write(0)?;
-    let _catalog_guard = lock_catalog();
-    let _overlay_locks = if req.target_branch.is_main() {
-        (lock_overlay(&req.source_branch), None)
-    } else {
-        lock_two_overlays(&req.source_branch, &req.target_branch)
+    let page_limit = page_size.clamp(1, MAX_BRANCH_DIFF_LIMIT);
+    let binding_key = keys::branch_merge_binding_key(&req.source_branch);
+    // A caller without an explicit ID can retry an interrupted invocation by its durable source
+    // binding. A completed ID cannot attach to a different incarnation after deletion.
+    let merge_id = match &req.merge_id {
+        Some(id) => id.clone(),
+        None => match store.snapshot()?.get(&binding_key)? {
+            Some(raw) => decode_binding(&raw)?,
+            None => generate_merge_id()?,
+        },
     };
-    let source_entries = collect_branch_overlay(store, &req.source_branch)?;
-    let snap = store.snapshot()?;
-    let (mut source_ref, source_state, source_format) =
-        load_active_branch_in_snap(&snap, &req.source_branch, "source")?;
-    let mut target_branch_state = if req.target_branch.is_main() {
-        None
-    } else {
-        Some(load_active_branch_in_snap(
-            &snap,
-            &req.target_branch,
-            "target",
-        )?)
+    let _execution = keys::lock_merge(&merge_id);
+    check_identity(&merge_id)?;
+    let merge_key = keys::branch_merge_key(&merge_id)?;
+
+    let (source_ref, mut progress) = {
+        let _catalog = keys::lock_catalog();
+        let _source = keys::lock_overlay(&req.source_branch);
+        let snap = store.snapshot()?;
+        let (mut source, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
+        let binding = snap.get(&binding_key)?;
+        let existing = snap.get_with(&merge_key, decode_merge_progress)?;
+        let recovering = existing.as_ref().is_some_and(|progress| {
+            !progress.completed
+                && progress.strategy == MergeStrategy::FailOnConflict
+                && (req.strategy == MergeStrategy::PreferMain
+                    || (has_no_committed_effects(progress)
+                        && matches!(source.scope, BranchScope::Bucket(_))
+                        && req.strategy == MergeStrategy::PreferBranch))
+        });
+        let mut progress = match existing {
+            Some(progress) => {
+                if binding.as_deref() != Some(merge_id.as_bytes())
+                    || progress.source_branch != req.source_branch
+                    || progress.target_branch != req.target_branch
+                    || (progress.strategy != req.strategy && !recovering)
+                {
+                    return Err(Error::Conflict(
+                        "merge_id is bound to another source incarnation or merge parameters"
+                            .into(),
+                    ));
+                }
+                if progress.completed {
+                    if source.status != BranchStatus::Merged {
+                        return Err(Error::Corruption(
+                            "completed merge source is not merged".into(),
+                        ));
+                    }
+                    return Ok(report(&progress, Vec::new()));
+                }
+                if source.status != BranchStatus::Merging {
+                    return Err(Error::Corruption(
+                        "unfinished merge has no source lifecycle fence".into(),
+                    ));
+                }
+                progress
+            }
+            None => {
+                if source.status != BranchStatus::Active || binding.is_some() {
+                    return Err(Error::Conflict(
+                        "source branch already has a merge or is not active".into(),
+                    ));
+                }
+                MergeProgress {
+                    merge_id: merge_id.clone(),
+                    source_branch: req.source_branch.clone(),
+                    target_branch: req.target_branch.clone(),
+                    strategy: req.strategy,
+                    next_cursor: None,
+                    applied: 0,
+                    skipped: 0,
+                    completed: false,
+                    committed_generation: None,
+                    merged_at_ms: now_ms,
+                }
+            }
+        };
+
+        // A fresh preflight (and the remaining suffix on resume) sees a single immutable
+        // snapshot. Table application also checks the pinned base at the owning writer so a
+        // concurrent main mutation cannot silently overwrite a conflict after this scan.
+        {
+            let mut conflicts = Vec::new();
+            let mut cursor = progress.next_cursor.clone();
+            loop {
+                let mut scan_ctx = ScanCtx {
+                    history_index_visits: 0,
+                    store,
+                    snap: &snap,
+                    registry,
+                    source_ref: &source,
+                    decode_payload: false,
+                    merge_candidates: true,
+                };
+                let page = scan_typed_page(
+                    &mut scan_ctx,
+                    &req.target_branch,
+                    cursor.as_deref(),
+                    page_limit,
+                )?;
+                for change in &page.changes {
+                    if registry.applier(change.typed.entry.service).is_none() {
+                        return Err(Error::InvalidArgument(
+                            "no registered service merge applier".into(),
+                        ));
+                    }
+                    if let contracts::branch::TypedChangePayload::S3Object {
+                        receipt,
+                        application_metadata,
+                        ..
+                    } = &change.typed.payload
+                        && !(change.main_changed && req.strategy == MergeStrategy::PreferMain)
+                    {
+                        let mut next = progress.clone();
+                        next.next_cursor = Some(change.raw_key.clone());
+                        crate::approval::object_merge::merge_frames(
+                            store,
+                            &next,
+                            receipt.as_ref(),
+                            application_metadata,
+                        )?;
+                    }
+                    if req.strategy == MergeStrategy::FailOnConflict && change.main_changed {
+                        conflicts.push(change.typed.entry.clone());
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                cursor = page.last_raw_key;
+            }
+            if !conflicts.is_empty() {
+                if source.status == BranchStatus::Merging
+                    && !matches!(source.scope, BranchScope::Table(_))
+                    && has_no_committed_effects(&progress)
+                {
+                    drop(snap);
+                    unfence_zero_effect_merge_locked(
+                        store,
+                        bridge,
+                        &mut source,
+                        format,
+                        &binding_key,
+                        &merge_key,
+                    )?;
+                }
+                return Ok(report(&progress, conflicts));
+            }
+        }
+        drop(snap);
+        if recovering {
+            // Persist the recovery policy before the writer consumes the existing cursor.
+            progress.strategy = req.strategy;
+            commit_branch_ops(
+                store,
+                bridge,
+                &[OwnedKvOp::Put(
+                    merge_key.clone(),
+                    encode_merge_progress(&progress)?,
+                )],
+                true,
+            )?;
+        }
+        if source.status == BranchStatus::Active {
+            source.status = BranchStatus::Merging;
+            progress.merged_at_ms = now_ms;
+            commit_branch_ops(
+                store,
+                bridge,
+                &[
+                    OwnedKvOp::Put(
+                        keys::branch_meta_key(&source.branch_id),
+                        encode_branch_rewrite(&source, format, format)?,
+                    ),
+                    OwnedKvOp::Put(binding_key.clone(), merge_id.as_bytes().to_vec()),
+                    OwnedKvOp::Put(merge_key.clone(), encode_merge_progress(&progress)?),
+                ],
+                true,
+            )?;
+        }
+        (source, progress)
     };
 
-    if req.strategy == MergeStrategy::FastForward {
-        check_fast_forward_precondition_snap(
-            &snap,
+    loop {
+        let snap = store.snapshot()?;
+        let mut scan_ctx = ScanCtx {
+            history_index_visits: 0,
+            store,
+            snap: &snap,
+            registry,
+            source_ref: &source_ref,
+            decode_payload: true,
+            merge_candidates: true,
+        };
+        let page = scan_typed_page(
+            &mut scan_ctx,
             &req.target_branch,
-            &source_ref,
-            source_state,
-            target_branch_state.as_ref(),
+            progress.next_cursor.as_deref(),
+            page_limit,
         )?;
+        drop(snap);
+
+        // Execute in raw-key order; service appliers advance this exact cursor in the same
+        // transaction as their effect. No checkpoint can leap over an uncommitted operation.
+        for change in page.changes {
+            let service = change.typed.entry.service;
+            let ctx = MergeCtx {
+                merge_id: merge_id.clone(),
+                source_branch: req.source_branch.clone(),
+                target_branch: req.target_branch.clone(),
+                strategy: req.strategy,
+                now_ms,
+                cursor: change.raw_key,
+            };
+            if service != MemberService::Table && change.main_changed {
+                if req.strategy == MergeStrategy::FailOnConflict {
+                    if has_no_committed_effects(&progress) {
+                        unfence_zero_effect_merge(
+                            store,
+                            bridge,
+                            &req.source_branch,
+                            &merge_id,
+                            &binding_key,
+                            &merge_key,
+                            &progress,
+                        )?;
+                    }
+                    return Ok(report(&progress, vec![change.typed.entry]));
+                }
+                if req.strategy == MergeStrategy::PreferMain {
+                    progress.advance(
+                        &ctx,
+                        ApplyReport {
+                            applied: 0,
+                            skipped: 1,
+                        },
+                    )?;
+                    commit_branch_ops(
+                        store,
+                        bridge,
+                        &[OwnedKvOp::Put(
+                            merge_key.clone(),
+                            encode_merge_progress(&progress)?,
+                        )],
+                        true,
+                    )?;
+                    continue;
+                }
+            }
+            let applier = registry.applier(service).ok_or_else(|| {
+                Error::InvalidArgument(
+                    format!("no BranchMergeApplier registered for service '{service}'").into(),
+                )
+            })?;
+            let outcome = applier.apply(std::slice::from_ref(&change.typed), &ctx)?;
+            match outcome {
+                ApplyOutcome::Advanced(result) => progress.advance(&ctx, result)?,
+                ApplyOutcome::Conflict {
+                    main_etag,
+                    main_version,
+                } => {
+                    let mut entry = change.typed.entry;
+                    entry.change = match (&entry.branch_etag, &main_etag) {
+                        (None, _) => BranchDiffKind::Deleted,
+                        (Some(_), None) => BranchDiffKind::Added,
+                        (Some(_), Some(_)) => BranchDiffKind::Modified,
+                    };
+                    entry.main_etag = main_etag;
+                    if let contracts::branch::DiffKey::S3 { version_id, .. } = &mut entry.key {
+                        *version_id = main_version.map(|version| version.to_string());
+                    }
+                    if service != MemberService::Table && has_no_committed_effects(&progress) {
+                        unfence_zero_effect_merge(
+                            store,
+                            bridge,
+                            &req.source_branch,
+                            &merge_id,
+                            &binding_key,
+                            &merge_key,
+                            &progress,
+                        )?;
+                    }
+                    return Ok(report(&progress, vec![entry]));
+                }
+            }
+            if service == MemberService::Table
+                || matches!(
+                    outcome,
+                    ApplyOutcome::Advanced(ApplyReport { applied: 1, .. })
+                )
+            {
+                let durable = store
+                    .snapshot()?
+                    .get_with(&merge_key, decode_merge_progress)?;
+                if durable.as_ref() != Some(&progress) {
+                    return Err(Error::Corruption(
+                        "service merge effect did not atomically advance its checkpoint".into(),
+                    ));
+                }
+            } else {
+                // A conditional write lost a race under PreferMain. Only the skip is durable.
+                commit_branch_ops(
+                    store,
+                    bridge,
+                    &[OwnedKvOp::Put(
+                        merge_key.clone(),
+                        encode_merge_progress(&progress)?,
+                    )],
+                    true,
+                )?;
+            }
+        }
+        if page.has_more {
+            continue;
+        }
+
+        // Completion is serialized with deletion/recreation and concurrent branch writers.
+        let _catalog = keys::lock_catalog();
+        let _source = keys::lock_overlay(&req.source_branch);
+        let snap = store.snapshot()?;
+        let (mut source_ref, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
+        if source_ref.status != BranchStatus::Merging
+            || snap.get(&binding_key)?.as_deref() != Some(merge_id.as_bytes())
+            || snap.get_with(&merge_key, decode_merge_progress)?.as_ref() != Some(&progress)
+        {
+            return Err(Error::Conflict(
+                "source lifecycle or merge checkpoint changed during merge".into(),
+            ));
+        }
+        let committed_gen = snap.generation();
+        drop(snap);
+        progress.next_cursor = None;
+        progress.completed = true;
+        progress.committed_generation = Some(committed_gen);
+        progress.merged_at_ms = now_ms;
+        source_ref.status = BranchStatus::Merged;
+        commit_branch_ops(
+            store,
+            bridge,
+            &[
+                OwnedKvOp::Put(
+                    keys::branch_meta_key(&req.source_branch),
+                    encode_branch_rewrite(&source_ref, format, format)?,
+                ),
+                OwnedKvOp::Put(merge_key, encode_merge_progress(&progress)?),
+            ],
+            true,
+        )?;
+        return Ok(report(&progress, Vec::new()));
     }
+}
 
-    let conflicts = detect_conflicts_in_snap(
-        &snap,
-        &req.target_branch,
-        source_ref.base_generation,
-        &source_entries,
-    )?;
+fn has_no_committed_effects(progress: &MergeProgress) -> bool {
+    !progress.completed
+        && progress.applied == 0
+        && progress.skipped == 0
+        && progress.next_cursor.is_none()
+}
 
-    if req.strategy == MergeStrategy::FastForward
-        && req.target_branch.is_main()
-        && !conflicts.is_empty()
+fn unfence_zero_effect_merge(
+    store: &Arc<Store>,
+    bridge: &dyn KvDurabilityPort,
+    source_branch: &contracts::branch::BranchId,
+    merge_id: &str,
+    binding_key: &[u8],
+    merge_key: &[u8],
+    expected: &MergeProgress,
+) -> Result<()> {
+    let _catalog = keys::lock_catalog();
+    let _source = keys::lock_overlay(source_branch);
+    let snap = store.snapshot()?;
+    let (mut source, format) = stored_branch_from_snapshot(&snap, source_branch)?;
+    if source.status != BranchStatus::Merging
+        || snap.get(binding_key)?.as_deref() != Some(merge_id.as_bytes())
+        || snap.get_with(merge_key, decode_merge_progress)?.as_ref() != Some(expected)
     {
         return Err(Error::Conflict(
-            "fast-forward merge rejected: main keys changed since branch base generation".into(),
+            "source lifecycle or merge checkpoint changed during merge".into(),
         ));
     }
-
-    if req.strategy == MergeStrategy::FailOnConflict && !conflicts.is_empty() {
-        return Ok(conflict_report(req, conflicts, now_ms));
-    }
-
-    let write_gen = snap.generation().saturating_add(1);
-    let overwritten_keys = conflicts.len() as u64;
-    let mut ops = Vec::with_capacity(source_entries.len().saturating_mul(2) + 4);
-    let (merged_keys, deleted_keys) = if req.target_branch.is_main() {
-        apply_merge_to_main_ops(
-            &snap,
-            pin_cache,
-            &source_entries,
-            write_gen,
-            now_ms,
-            &mut ops,
-        )?
-    } else if let Some((mut tref, mut tstate, target_format)) = target_branch_state.take() {
-        apply_merge_to_branch_ops(
-            &snap,
-            &req.target_branch,
-            &mut tref,
-            &mut tstate,
-            &source_entries,
-            &mut ops,
-            (target_format, frame_format),
-        )?
-    } else {
-        (0, 0)
-    };
-
-    source_ref.status = BranchStatus::Merged;
-    let encoded_src = encode_branch_rewrite(&source_ref, source_format, frame_format)?;
-    ops.push(OwnedKvOp::Put(
-        keys::branch_meta_key(&req.source_branch),
-        encoded_src,
-    ));
     drop(snap);
-
-    commit_branch_ops(store, bridge, &ops, true)?;
-    Ok(MergeReport {
-        source_branch: req.source_branch.clone(),
-        target_branch: req.target_branch.clone(),
-        strategy: req.strategy,
-        merged_keys,
-        deleted_keys,
-        overwritten_keys,
-        conflicts: Vec::new(),
-        committed_generation: Some(write_gen),
-        merged_at_ms: now_ms,
-    })
+    unfence_zero_effect_merge_locked(store, bridge, &mut source, format, binding_key, merge_key)
 }
 
-fn conflict_report(
-    req: &MergeBranchReq,
-    conflicts: Vec<MergeConflict>,
-    now_ms: u64,
-) -> MergeReport {
-    MergeReport {
-        source_branch: req.source_branch.clone(),
-        target_branch: req.target_branch.clone(),
-        strategy: req.strategy,
-        merged_keys: 0,
-        deleted_keys: 0,
-        overwritten_keys: 0,
-        conflicts,
-        committed_generation: None,
-        merged_at_ms: now_ms,
-    }
-}
-
-fn load_active_branch_in_snap(
-    snap: &Snapshot,
-    branch_id: &BranchId,
-    role: &str,
-) -> Result<(BranchRef, State, BranchFrameFormat)> {
-    let (branch_ref, stored) = branch::view::stored_branch_from_snapshot(snap, branch_id)?;
-    if branch_ref.status != BranchStatus::Active {
-        return Err(Error::Conflict(
-            format!("{role} branch '{branch_id}' is not active").into(),
-        ));
-    }
-    let state = read_internal_state_snap(snap, branch_id, branch_ref.base_generation)?;
-    Ok((branch_ref, state, stored))
-}
-
-fn apply_merge_to_main_ops(
-    snap: &Snapshot,
-    pin_cache: &BranchPinPresenceCache,
-    source_entries: &[OverlayRow],
-    write_gen: u64,
-    now_ms: u64,
-    ops: &mut Vec<OwnedKvOp>,
-) -> Result<(u64, u64)> {
-    let mut merged_keys = 0u64;
-    let mut deleted_keys = 0u64;
-    let pinned = pin_cache.has_any_pins_snap(snap)?;
-    let stamp_marker = pinned && branch::should_stamp_ready_marker(snap)?;
-    for (uk, val_opt) in source_entries {
-        if pinned {
-            let change = if val_opt.is_some() {
-                HistoryChangeKind::Put
-            } else {
-                HistoryChangeKind::Delete
-            };
-            ops.extend(record_main_preimage_ops(snap, uk, write_gen, change)?);
-        }
-        match val_opt {
-            Some(val) => {
-                ops.push(OwnedKvOp::Put(uk.clone(), val.clone()));
-                merged_keys = merged_keys.saturating_add(1);
-            }
-            None => {
-                ops.push(OwnedKvOp::Delete(uk.clone()));
-                deleted_keys = deleted_keys.saturating_add(1);
-            }
-        }
-    }
-    if stamp_marker {
-        ops.push(OwnedKvOp::Put(
-            keys::HIST_GEN_MARKER.to_vec(),
-            keys::HIST_GEN_MARKER_VALUE.to_vec(),
-        ));
-    }
-    ops.push(OwnedKvOp::Put(
-        keys::MAIN_LAST_GEN.to_vec(),
-        write_gen.to_be_bytes().to_vec(),
-    ));
-    ops.push(OwnedKvOp::Put(
-        keys::branch_ts_key(now_ms, write_gen).to_vec(),
-        write_gen.to_be_bytes().to_vec(),
-    ));
-    Ok((merged_keys, deleted_keys))
-}
-
-fn apply_merge_to_branch_ops(
-    snap: &Snapshot,
-    target_branch: &BranchId,
-    tref: &mut BranchRef,
-    tstate: &mut State,
-    source_entries: &[OverlayRow],
-    ops: &mut Vec<OwnedKvOp>,
-    (stored, frame_format): (BranchFrameFormat, BranchFrameFormat),
-) -> Result<(u64, u64)> {
-    let write_gen = tstate
-        .last_overlay_gen
-        .saturating_add(1)
-        .max(snap.generation().saturating_add(1));
-    let has_children = has_active_child_branch_snap(snap, target_branch)?;
-    let mut merged_keys = 0u64;
-    let mut deleted_keys = 0u64;
-    for (uk, val_opt) in source_entries {
-        let okey = keys::branch_overlay_key(target_branch, uk)?;
-        let prev = if has_children {
-            let existing = snap.get(&okey)?;
-            let hist_val = match &existing {
-                Some(raw) => {
-                    let _ = keys::decode_overlay_value(raw)?;
-                    raw.to_vec()
-                }
-                None => keys::encode_absent().to_vec(),
-            };
-            ops.push(OwnedKvOp::Put(
-                keys::branch_ohist_key(target_branch, uk, write_gen)?,
-                hist_val,
-            ));
-            existing.is_none()
-        } else {
-            snap.get_with(&okey, |_| Ok(()))?.is_none()
-        };
-        if prev {
-            tref.overlay_key_count = tref.overlay_key_count.saturating_add(1);
-        }
-        match val_opt {
-            Some(val) => {
-                ops.push(OwnedKvOp::Put(okey, keys::encode_live_value(val)?));
-                merged_keys = merged_keys.saturating_add(1);
-            }
-            None => {
-                ops.push(OwnedKvOp::Put(okey, keys::encode_tombstone().to_vec()));
-                deleted_keys = deleted_keys.saturating_add(1);
-            }
-        }
-    }
-    tstate.last_overlay_gen = write_gen;
-    let encoded_tref = encode_branch_rewrite(tref, stored, frame_format)?;
-    ops.push(OwnedKvOp::Put(
-        keys::branch_meta_key(target_branch),
-        encoded_tref,
-    ));
-    ops.push(OwnedKvOp::Put(
-        keys::branch_state_key(target_branch),
-        tstate.encode().to_vec(),
-    ));
-    Ok((merged_keys, deleted_keys))
-}
-
-fn check_fast_forward_precondition_snap(
-    snap: &Snapshot,
-    target_branch: &BranchId,
-    source_ref: &BranchRef,
-    source_state: State,
-    target_state_opt: Option<&(BranchRef, State, BranchFrameFormat)>,
+fn unfence_zero_effect_merge_locked(
+    store: &Arc<Store>,
+    bridge: &dyn KvDurabilityPort,
+    source: &mut contracts::branch::BranchRef,
+    format: contracts::branch::BranchFrameFormat,
+    binding_key: &[u8],
+    merge_key: &[u8],
 ) -> Result<()> {
-    if target_branch.is_main() {
-        let current_main_gen = read_main_last_write_gen_snap(snap)?;
-        let effective_base_main_gen = source_state
-            .base_main_write_gen
-            .min(source_ref.base_generation);
-        if current_main_gen > effective_base_main_gen {
-            return Err(Error::Conflict(
-                "fast-forward merge rejected: main changed since branch point".into(),
-            ));
-        }
-        return Ok(());
-    }
-    let Some((tref, tstate, _)) = target_state_opt else {
-        return Err(Error::NotFound);
-    };
-    let same_lineage = source_ref.parent_branch.as_ref() == Some(target_branch);
-    let target_mutated = if same_lineage {
-        tstate.last_overlay_gen > source_state.base_target_overlay_gen
-    } else {
-        tref.overlay_key_count > 0 || tstate.last_overlay_gen > 0
-    };
-    if target_mutated {
-        return Err(Error::Conflict(
-            "fast-forward merge rejected: target branch overlay changed since branch point".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn detect_conflicts_in_snap(
-    snap: &Snapshot,
-    target_branch: &BranchId,
-    source_base_gen: u64,
-    source_entries: &[(Vec<u8>, Option<Vec<u8>>)],
-) -> Result<Vec<MergeConflict>> {
-    let mut conflicts = Vec::new();
-    for (uk, src_val) in source_entries {
-        let source_kind = if src_val.is_some() {
-            BranchDiffKind::Modified
-        } else {
-            BranchDiffKind::Deleted
-        };
-        let source_size = src_val.as_ref().map(|v| v.len() as u64);
-
-        if target_branch.is_main() {
-            if main_key_changed_since_snap(snap, uk, source_base_gen)? {
-                let cur_target = snap.get(uk)?;
-                if cur_target.as_deref() != src_val.as_deref() {
-                    conflicts.push(MergeConflict {
-                        key_hex: model::hex::encode(uk),
-                        source_kind,
-                        source_size,
-                        target_size: cur_target.map(|v| v.len() as u64),
-                        reason: "key modified on main since branch point".into(),
-                    });
-                }
-            }
-        } else {
-            let okey = keys::branch_overlay_key(target_branch, uk)?;
-            if let Some(raw_target) = snap.get(&okey)? {
-                let target_val = match keys::decode_overlay_value(&raw_target)? {
-                    OverlayEntry::Live(bytes) => Some(bytes),
-                    OverlayEntry::Tombstone => None,
-                };
-                if target_val != src_val.as_deref() {
-                    conflicts.push(MergeConflict {
-                        key_hex: model::hex::encode(uk),
-                        source_kind,
-                        source_size,
-                        target_size: target_val.map(|v| v.len() as u64),
-                        reason: format!(
-                            "overlapping key modified in both source and target '{}' overlays",
-                            target_branch
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    Ok(conflicts)
-}
-
-fn main_key_changed_since_snap(
-    snap: &Snapshot,
-    user_key: &[u8],
-    source_base_gen: u64,
-) -> Result<bool> {
-    let hist_prefix = keys::branch_hist_prefix(user_key)?;
-    if !snap.may_contain_prefix(&hist_prefix) {
-        return Ok(false);
-    }
-    let initial_after = keys::branch_hist_key(user_key, source_base_gen)?;
-    let changed = volume::PageCursorIter::from_fetcher(
-        &hist_prefix,
-        8,
-        |after: Option<&[u8]>, limit: usize| {
-            snap.scan_prefix(&hist_prefix, after.or(Some(&initial_after)), limit)
-        },
+    source.status = BranchStatus::Active;
+    commit_branch_ops(
+        store,
+        bridge,
+        &[
+            OwnedKvOp::Put(
+                keys::branch_meta_key(&source.branch_id),
+                encode_branch_rewrite(source, format, format)?,
+            ),
+            OwnedKvOp::Delete(binding_key.to_vec()),
+            OwnedKvOp::Delete(merge_key.to_vec()),
+        ],
+        true,
     )
-    .visit_until(|hk, _| {
-        let (hk_user, write_gen) = keys::decode_branch_hist_key(hk)?;
-        if hk_user == user_key && write_gen > source_base_gen {
-            return Ok(std::ops::ControlFlow::Break(true));
-        }
-        Ok(std::ops::ControlFlow::Continue(()))
-    })?
-    .unwrap_or(false);
-    Ok(changed)
 }
 
-fn collect_branch_overlay(store: &Arc<Store>, branch_id: &BranchId) -> Result<Vec<OverlayRow>> {
-    let snap = store.snapshot()?;
-    let prefix = keys::branch_overlay_prefix(branch_id);
-    let mut entries = Vec::new();
-    crate::scan_prefix_paged(&snap, &prefix).visit(|k, v| {
-        if let Some(uk) = k.strip_prefix(prefix.as_slice()) {
-            let decoded = match keys::decode_overlay_value(v)? {
-                OverlayEntry::Live(bytes) => Some(bytes.to_vec()),
-                OverlayEntry::Tombstone => None,
-            };
-            entries.push((uk.to_vec(), decoded));
+fn decode_binding(raw: &[u8]) -> Result<String> {
+    let id = std::str::from_utf8(raw)
+        .map_err(|_| Error::Corruption("invalid merge binding encoding".into()))?;
+    contracts::branch::validate_merge_id(id)
+        .map_err(|_| Error::Corruption("invalid merge binding identity".into()))?;
+    Ok(id.to_owned())
+}
+
+fn report(progress: &MergeProgress, conflicts: Vec<BranchDiffEntry>) -> MergeReport {
+    MergeReport {
+        merge_id: progress.merge_id.clone(),
+        source_branch: progress.source_branch.clone(),
+        target_branch: progress.target_branch.clone(),
+        strategy: progress.strategy,
+        applied: progress.applied,
+        skipped: progress.skipped,
+        conflicts,
+        committed_generation: progress.committed_generation,
+        merged_at_ms: progress.merged_at_ms,
+    }
+}
+
+fn generate_merge_id() -> Result<String> {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf)
+        .map_err(|_| Error::Backend("failed to generate merge_id entropy".into()))?;
+    Ok(format!("mrg-{}", model::hex::encode(&buf)))
+}
+
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn encode_cursor(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_URL[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_URL[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_URL[((n >> 6) & 0x3f) as usize] as char);
         }
-        Ok(())
-    })?;
-    Ok(entries)
+        if chunk.len() > 2 {
+            out.push(B64_URL[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_cursor(s: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Result<u32> {
+        match b {
+            b'A'..=b'Z' => Ok(u32::from(b - b'A')),
+            b'a'..=b'z' => Ok(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Ok(u32::from(b - b'0' + 52)),
+            b'-' => Ok(62),
+            b'_' => Ok(63),
+            _ => Err(Error::InvalidArgument(
+                "invalid diff cursor encoding".into(),
+            )),
+        }
+    }
+    let raw = s.as_bytes();
+    if raw.len() % 4 == 1 {
+        return Err(Error::InvalidArgument("invalid diff cursor length".into()));
+    }
+    let mut out = Vec::with_capacity((raw.len() * 3) / 4);
+    for chunk in raw.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk.len() > 2 {
+            let c = val(chunk[2])?;
+            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+            if chunk.len() > 3 {
+                let d = val(chunk[3])?;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    Ok(out)
 }

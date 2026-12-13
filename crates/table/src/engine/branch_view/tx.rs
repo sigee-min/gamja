@@ -39,10 +39,19 @@ fn write_overlay_kv(
     user_key: &[u8],
     val_opt: Option<&[u8]>,
     added_keys: &mut u64,
+    history_gen: Option<u64>,
 ) -> Result<()> {
     let okey = branch_overlay_key(branch_id, user_key)?;
-    if !tx.contains_key(&okey)? {
+    let previous = tx.get(&okey)?;
+    if previous.is_none() {
         *added_keys = added_keys.saturating_add(1);
+    }
+    if let Some(write_gen) = history_gen {
+        let history = br_keys::branch_ohist_key(branch_id, user_key, write_gen)?;
+        tx.put_branch_kv(
+            &history,
+            previous.as_deref().unwrap_or(&br_keys::encode_absent()),
+        )?;
     }
     match val_opt {
         Some(v) => tx.put_branch_kv(&okey, &br_keys::encode_live_value(v)?)?,
@@ -79,6 +88,12 @@ pub(crate) fn apply_branch_transition(
         .last_overlay_gen
         .saturating_add(1)
         .max(snap_gen.saturating_add(1));
+    let history_gen = branch::view::has_live_child(
+        tx.snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
+        branch_id,
+    )?
+    .then_some(write_gen);
     let mut added = 0u64;
     let r_key = keys::row_key(schema.id, key)?;
 
@@ -90,9 +105,16 @@ pub(crate) fn apply_branch_transition(
             ));
         }
         let encoded = encode_row_for_write_tx(tx, item, None)?;
-        write_overlay_kv(tx, branch_id, &r_key, Some(&encoded), &mut added)?;
+        write_overlay_kv(
+            tx,
+            branch_id,
+            &r_key,
+            Some(&encoded),
+            &mut added,
+            history_gen,
+        )?;
     } else if old_item.is_some() {
-        write_overlay_kv(tx, branch_id, &r_key, None, &mut added)?;
+        write_overlay_kv(tx, branch_id, &r_key, None, &mut added, history_gen)?;
     }
 
     if !schema.lsis.is_empty() {
@@ -119,11 +141,11 @@ pub(crate) fn apply_branch_transition(
             if let Some(ok) = &old_k
                 && new_k.as_ref() != Some(ok)
             {
-                write_overlay_kv(tx, branch_id, ok, None, &mut added)?;
+                write_overlay_kv(tx, branch_id, ok, None, &mut added, history_gen)?;
             }
             if let (Some(nk), Some(item)) = (&new_k, new_item) {
                 let enc = encode_lsi_value(item)?;
-                write_overlay_kv(tx, branch_id, nk, Some(&enc), &mut added)?;
+                write_overlay_kv(tx, branch_id, nk, Some(&enc), &mut added, history_gen)?;
             }
         }
     }

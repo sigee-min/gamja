@@ -1,0 +1,359 @@
+//! A merge decision carries a sealed cursor, the typed object entry and its bytes.
+//! Replicas build their own extents. The journal cut, receipt, namespace, history and
+//! cursor all move in the same checkpoint writer, including during recovery.
+use super::{
+    Footprint, Resource, Runtime,
+    runtime::Action,
+    slot_window::{SlotEntry, SlotWindow},
+};
+use crate::{
+    Pool,
+    blob::{EncodedBlob, MAX_SMALL_BYTES, NativeBlob},
+};
+use branch::{
+    codec::{MERGE_PROGRESS_MAGIC, MergeProgress, decode_merge_progress, encode_merge_progress},
+    keys,
+};
+use bytes::Bytes;
+use contracts::{
+    BlobPort,
+    branch::ApplyReport,
+    branch_cow::{branch_obj_key, encode_object_preimage_bytes},
+    branch_merge::ObjectMerge,
+};
+use model::{CommittedObject, Error, ObjectInfo, OperationId, Result, binary};
+use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
+use std::sync::Arc;
+use volume::{
+    Transaction,
+    budget::MemoryLease,
+    journal::{
+        Record,
+        approval::{Access, Checkpoint, Decision, Payload},
+    },
+};
+
+const HEADER: usize = Decision::HEADER_BYTES;
+const PREFIX: usize = MERGE_PROGRESS_MAGIC.len();
+
+pub(super) struct Stage {
+    pub encoded: [u8; HEADER + PREFIX + 16],
+    pub payload: Bytes,
+    _memory: MemoryLease,
+}
+
+pub(super) fn matches(decision: &Decision<'_>) -> bool {
+    decision.mutation.starts_with(MERGE_PROGRESS_MAGIC)
+}
+
+/// Size both typed frames before fencing the source, including its exact raw cursor.
+/// A record that cannot fit the journal must leave the branch editable.
+pub(crate) fn merge_frames(
+    store: &volume::Store,
+    progress: &MergeProgress,
+    receipt: Option<&model::PreparedReceipt>,
+    metadata: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let cursor = encode_merge_progress(progress)?;
+    let entry = encode_object_preimage_bytes(receipt.map(|r| (r, metadata)))?;
+    let size = receipt.map_or(0, |r| r.logical_bytes);
+    if size > MAX_SMALL_BYTES as u64
+        || size.saturating_add((cursor.len() + entry.len()) as u64)
+            > store.limits().max_transfer_bytes as u64
+    {
+        return Err(Error::ResourceExhausted(
+            "object merge exceeds approval payload limit".into(),
+        ));
+    }
+    Ok((cursor, entry))
+}
+
+impl Runtime {
+    pub(super) fn settle_merges(&self) -> Result<()> {
+        self.settle_pending(|| self.bound.shared.merges.slots.any(|_| true))
+            .map_err(|e| {
+                self.fence_poisoned(&format!(
+                    "approved merge checkpoint failed, reopen required: {e}"
+                ))
+            })
+    }
+
+    pub(super) fn merge_object(&self, req: ObjectMerge<'_>) -> Result<()> {
+        self.require_writable()?;
+        let ObjectMerge {
+            dataset,
+            key,
+            condition,
+            receipt,
+            metadata,
+            ctx,
+        } = req;
+        if !ctx.target_branch.is_main()
+            || ctx.cursor != branch_obj_key(dataset, key)?
+            || receipt.is_some_and(|r| r.dataset_id != dataset)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid merge object identity".into(),
+            ));
+        }
+        contracts::object_meta::validate_application_metadata(metadata)?;
+        // The inline barrier owns the exact object through checkpoint. Its journal
+        // submission only takes the merge resource, never a second object lock.
+        let barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
+        self.settle_merges()?;
+        self.settle_pending(|| self.bound.shared.objects.has_pending_key(dataset, key))?;
+        let current = match self.head_object(dataset, key) {
+            Ok(info) => Some(info),
+            Err(Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        crate::storage::check_condition(condition, current.as_ref())?;
+        let pool = &self.bound.pool;
+        let snap = pool.store.snapshot()?;
+        let mut progress = snap
+            .get_with(
+                &keys::branch_merge_key(&ctx.merge_id)?,
+                decode_merge_progress,
+            )?
+            .ok_or(Error::NotFound)?;
+        if snap.get_with(&keys::branch_merge_binding_key(&ctx.source_branch), |v| {
+            Ok(v == ctx.merge_id.as_bytes())
+        })? != Some(true)
+        {
+            return Err(Error::conflict("merge source binding changed"));
+        }
+        progress.advance(
+            ctx,
+            ApplyReport {
+                applied: 1,
+                skipped: 0,
+            },
+        )?;
+        drop(snap);
+        let generation = current
+            .as_ref()
+            .map_or(0, |o| o.generation)
+            .checked_add(1)
+            .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
+        let size = receipt.map_or(0, |r| r.logical_bytes);
+        kv::check_guarded_u64_delta_preflight(
+            &pool.store,
+            &contracts::ops::quota_dataset_bytes_key(dataset),
+            contracts::ops::QUOTA_BASELINE_READY_KEY,
+            contracts::ops::signed_usage_delta(size, current.as_ref().map_or(0, |o| o.size)),
+        )?;
+        let (cursor, entry) = merge_frames(&pool.store, &progress, receipt, metadata)?;
+        let overhead = cursor.len() + entry.len();
+        let memory = pool.store.reserve_memory(overhead + size as usize)?;
+        let mut body = Vec::with_capacity(overhead + size as usize);
+        body.extend_from_slice(&cursor);
+        body.extend_from_slice(&entry);
+        if let Some(receipt) = receipt {
+            pool.blob.read_range(receipt, 0, size, &mut body)?;
+            if body.len() != overhead + size as usize
+                || model::ChunkId::from_bytes(&body[overhead..]) != receipt.content_hash
+            {
+                return Err(Error::corruption(
+                    "merge body does not match the frozen receipt",
+                ));
+            }
+        }
+        let mut encoded = [0; HEADER + PREFIX + 16];
+        encoded[HEADER..HEADER + PREFIX].copy_from_slice(MERGE_PROGRESS_MAGIC);
+        let header = &mut encoded[HEADER + PREFIX..];
+        header[..4]
+            .copy_from_slice(&binary::checked_u32_len(cursor.len(), "merge cursor")?.to_be_bytes());
+        header[4..8]
+            .copy_from_slice(&binary::checked_u32_len(entry.len(), "merge entry")?.to_be_bytes());
+        header[8..].copy_from_slice(&generation.to_be_bytes());
+        let stage = Stage {
+            encoded,
+            payload: Bytes::from(body),
+            _memory: memory,
+        };
+        let footprint = Footprint::Single([Access {
+            resource: Resource::Merge(dataset),
+            start: 0,
+            end: 1,
+            write: true,
+        }]);
+        self.admit(footprint, None, 0)?
+            .submit(Action::Merge(Box::new(stage)), 0)?
+            .blocking_wait()?;
+        let result = self.settle_merges();
+        drop(barrier);
+        result
+    }
+}
+
+struct Installed {
+    incarnation: [u8; 16],
+    sequence: u64,
+    progress: MergeProgress,
+    put: Option<(ObjectInfo, EncodedBlob, OperationId)>,
+    _memory: MemoryLease,
+}
+
+impl SlotEntry for Installed {
+    fn incarnation(&self) -> [u8; 16] {
+        self.incarnation
+    }
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+pub(super) struct View {
+    blob: Arc<NativeBlob>,
+    slots: SlotWindow<Installed>,
+}
+
+fn target(progress: &MergeProgress) -> Result<(model::DatasetId, &str)> {
+    progress
+        .next_cursor
+        .as_deref()
+        .and_then(parse_dataset_obj_key)
+        .ok_or_else(|| Error::corruption("missing approved object cursor"))
+}
+
+impl View {
+    pub(super) fn new(pool: &Pool) -> Result<Self> {
+        Ok(Self {
+            blob: pool.blob(),
+            slots: SlotWindow::new(pool.store.clone(), "object merge")?,
+        })
+    }
+    pub(super) fn retire(&self, cut: &Checkpoint) -> Result<()> {
+        self.slots.retire(cut)
+    }
+
+    pub(super) fn project(
+        &self,
+        payload: Payload<'_>,
+        record: &Record,
+        decision: Decision<'_>,
+    ) -> Result<()> {
+        self.slots.check_payload(&payload)?;
+        let store = self.blob.store();
+        let header = decision
+            .mutation
+            .strip_prefix(MERGE_PROGRESS_MAGIC)
+            .filter(|v| v.len() == 16)
+            .ok_or_else(|| Error::corruption("invalid merge decision"))?;
+        let cursor_len = binary::read_u32_be(&header[..4])? as usize;
+        let entry_len = binary::read_u32_be(&header[4..8])? as usize;
+        let generation = binary::read_u64_be(&header[8..])?;
+        if record.payload_bytes() > store.limits().max_transfer_bytes as u64 {
+            return Err(Error::corruption("oversized object merge"));
+        }
+        let size = record.payload_bytes() as usize;
+        let mut memory = store.reserve_memory(size + 1024)?;
+        let mut bytes = vec![0; size];
+        payload.read(&mut bytes)?;
+        let (cursor, rest) = bytes
+            .split_at_checked(cursor_len)
+            .ok_or_else(|| Error::corruption("short merge cursor"))?;
+        let (entry, body) = rest
+            .split_at_checked(entry_len)
+            .ok_or_else(|| Error::corruption("short merge entry"))?;
+        let progress = decode_merge_progress(cursor)?;
+        let (dataset, key) = target(&progress)?;
+        let put = match decode_branch_entry(entry)? {
+            BranchObjectEntry::Deleted if body.is_empty() => None,
+            BranchObjectEntry::LiveReceipt {
+                mut receipt,
+                application_metadata,
+                ..
+            } => {
+                let encoded = self.blob.encode_small(dataset, body)?;
+                if receipt.dataset_id != dataset
+                    || encoded.logical_bytes() != receipt.logical_bytes
+                    || encoded.content_hash() != receipt.content_hash
+                {
+                    return Err(Error::corruption("approved merge receipt mismatch"));
+                }
+                let operation = OperationId(payload.operation_id_for(&decision, 0));
+                receipt.operation_id = operation;
+                let object = ObjectInfo::from_blob(
+                    CommittedObject {
+                        dataset_id: dataset,
+                        key: key.to_owned(),
+                        generation,
+                        receipt,
+                    },
+                    application_metadata,
+                )?;
+                Some((object, encoded, operation))
+            }
+            _ => return Err(Error::corruption("merge delete carried data")),
+        };
+        drop(bytes);
+        memory.resize(cursor_len * 2 + entry_len + 1024)?;
+        self.slots.insert(
+            &payload,
+            record,
+            Arc::new(Installed {
+                incarnation: payload.incarnation(),
+                sequence: record.sequence(),
+                progress,
+                put,
+                _memory: memory,
+            }),
+        )
+    }
+
+    pub(super) fn checkpoint<'a>(
+        &self,
+        mut tx: Transaction<'a>,
+        pool: &Pool,
+        payload: Payload<'_>,
+        record: &Record,
+        decision: Decision<'_>,
+    ) -> Result<(Transaction<'a>, bool)> {
+        self.slots.check_payload(&payload)?;
+        let row = self
+            .slots
+            .read_slots(
+                || None,
+                |slots| {
+                    Ok(slots
+                        .iter()
+                        .flatten()
+                        .find(|row| {
+                            row.incarnation == payload.incarnation()
+                                && row.sequence == record.sequence()
+                        })
+                        .cloned())
+                },
+            )?
+            .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
+        let progress = &row.progress;
+        let (dataset, key) = target(progress)?;
+        let merge_key = keys::branch_merge_key(&progress.merge_id)?;
+        let current = decode_merge_progress(
+            &tx.get(&merge_key)?
+                .ok_or_else(|| Error::corruption("missing merge intent"))?,
+        )?;
+        if current.source_branch != progress.source_branch
+            || current.target_branch != progress.target_branch
+        {
+            return Err(Error::corruption("approved merge identity changed"));
+        }
+        let mut tx = if let Some((object, encoded, operation)) = &row.put {
+            if operation.0 != payload.operation_id_for(&decision, 0) {
+                return Err(Error::corruption("wrong approved merge identity"));
+            }
+            pool.metadata.stage_native_object(tx, object, |raw| {
+                pool.blob
+                    .prepare_named_encoded_in(raw, &[encoded], Some(&[*operation]))
+            })?
+        } else {
+            pool.metadata.stage_native_delete(tx, dataset, key)?
+        };
+        // A follower may learn a later completion in the same commit prefix.
+        if !current.completed && current.next_cursor < progress.next_cursor {
+            tx.put(&merge_key, &encode_merge_progress(progress)?)?;
+        }
+        Ok((tx, true))
+    }
+}

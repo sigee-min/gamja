@@ -270,7 +270,7 @@ export type AsOfPoint =
   | { kind: 'generation'; value: number }
   | { kind: 'timestamp_ms'; value: number };
 
-export type BranchStatus = 'active' | 'merged' | 'deleted';
+export type BranchStatus = 'active' | 'merging' | 'merged' | 'deleted';
 
 export interface BranchRef {
   branch_id: string;
@@ -285,31 +285,32 @@ export interface BranchRef {
 
 export type BranchDiffKind = 'added' | 'modified' | 'deleted';
 
+export type MemberService = 's3' | 'table' | 'rdb';
+
+export type DiffKey =
+  | { service: 's3'; bucket: string; key: string; version_id?: string | null }
+  | { service: 'table'; table: string; pk: Record<string, unknown> }
+  | { service: 'rdb'; table: string; pk: Record<string, string> };
+
 export interface BranchDiffEntry {
-  key_hex: string;
-  kind: BranchDiffKind;
-  source_size?: number | null;
-  target_size?: number | null;
+  service: MemberService;
+  key: DiffKey;
+  change: BranchDiffKind;
+  base_etag?: string | null;
+  branch_etag?: string | null;
+  main_etag?: string | null;
 }
 
-export type MergeStrategy = 'fast_forward' | 'source_wins' | 'fail_on_conflict';
-
-export interface MergeConflict {
-  key_hex: string;
-  source_kind: BranchDiffKind;
-  source_size?: number | null;
-  target_size?: number | null;
-  reason: string;
-}
+export type MergeStrategy = 'fail_on_conflict' | 'prefer_branch' | 'prefer_main';
 
 export interface MergeReport {
+  merge_id: string;
   source_branch: string;
   target_branch: string;
   strategy: MergeStrategy;
-  merged_keys: number;
-  deleted_keys: number;
-  overwritten_keys: number;
-  conflicts: MergeConflict[];
+  applied: number;
+  skipped: number;
+  conflicts: BranchDiffEntry[];
   committed_generation?: number | null;
   merged_at_ms: number;
 }
@@ -324,7 +325,7 @@ export interface CreateBranchRequest {
 export interface DiffBranchRequest {
   source_branch: string;
   target_branch: string;
-  prefix_hex?: string | null;
+  cursor?: string | null;
   limit?: number | null;
 }
 
@@ -332,12 +333,14 @@ export interface MergeBranchRequest {
   source_branch: string;
   target_branch: string;
   strategy: MergeStrategy;
+  merge_id?: string | null;
 }
 
 export interface BranchDiffResponse {
   source_branch: string;
   target_branch: string;
   entries: BranchDiffEntry[];
+  next_cursor?: string | null;
 }
 
 export type ProjectionSource =

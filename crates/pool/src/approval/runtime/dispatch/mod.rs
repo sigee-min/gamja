@@ -21,6 +21,7 @@ pub(super) enum PreparedStage {
     Block(block::approval::PreparedStage),
     Files(Box<files::PreparedStage>),
     Put(Box<s3::PreparedStage>),
+    Merge(Box<crate::approval::object_merge::Stage>),
     TableKv(Box<crate::approval::table_kv::TableKvPreparedStage>),
 }
 
@@ -31,6 +32,7 @@ pub(super) enum PreparedContext {
     ),
     Files(files::PreparedContext),
     Put(Box<s3::PreparedContext>),
+    Merge,
     TableKv(crate::approval::table_kv::TableKvPreparedContext),
 }
 

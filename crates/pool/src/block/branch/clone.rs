@@ -11,10 +11,7 @@ use crate::{
 };
 use contracts::{
     block::{SECTOR_BYTES, VolumeId, checked_end},
-    branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq,
-        DiffBranchReq, MergeBranchReq, MergeReport, MergeStrategy,
-    },
+    branch::{AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
     routing::ShardId,
 };
 use model::{Error, Result};
@@ -236,24 +233,18 @@ impl BlockBranchVolume {
         Ok(())
     }
 
-    /// Compute `O(|modified_sectors|)` sector diff against `target_branch` (defaults to `main`).
-    pub fn diff(&self, target_branch: Option<&BranchId>) -> Result<Vec<BranchDiffEntry>> {
+    /// Count modified sector overlay entries in this COW block branch (`O(|modified_sectors|)`).
+    pub fn modified_sector_count(&self) -> Result<usize> {
         let scope = Scope::new(self.shard, self.volume)?;
-        self.branch_store.diff_branches(&DiffBranchReq {
-            source_branch: self.branch_id.clone(),
-            target_branch: target_branch.cloned().unwrap_or_else(BranchId::main),
-            prefix_hex: Some(model::hex::encode(scope.key())),
-            limit: None,
-        })
-    }
-
-    /// Atomically restore/merge this branch's modified sectors back into `main`.
-    pub fn restore_to_main(&self, strategy: MergeStrategy) -> Result<MergeReport> {
-        self.branch_store.merge_branch(&MergeBranchReq {
-            source_branch: self.branch_id.clone(),
-            target_branch: BranchId::main(),
-            strategy,
-        })
+        let snap = self.branch_store.store().snapshot()?;
+        let mut prefix = branch::keys::branch_overlay_prefix(&self.branch_id);
+        prefix.extend_from_slice(scope.key());
+        let mut count = 0usize;
+        crate::scan_prefix_paged(&snap, &prefix).visit(|_, _| {
+            count = count.saturating_add(1);
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     /// Delete this COW block branch and release its GC pins and modified sector overlays.

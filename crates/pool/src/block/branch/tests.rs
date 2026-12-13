@@ -174,7 +174,7 @@ fn branch_mutations_enforce_transfer_limit() -> Result<()> {
         );
     }
     assert_contents(&branch, &initial)?;
-    assert_eq!(branch.diff(None)?.len(), 2);
+    assert_eq!(branch.modified_sector_count()?, 2);
 
     branch.discard(0, limit)?;
     assert_contents(&branch, &[0; 2 * SECTOR_BYTES])
@@ -254,7 +254,7 @@ fn branch_mutations_charge_encoded_values_and_previous_sector_bytes() -> Result<
         branch.write(0, &all_live),
         Err(Error::ResourceExhausted(_))
     ));
-    assert!(branch.diff(None)?.is_empty());
+    assert_eq!(branch.modified_sector_count()?, 0);
     branch.write(0, &mixed)?;
     assert_contents(&branch, &mixed)?;
     branch.write(last_sector_offset as u64, &live)?;
@@ -321,7 +321,7 @@ fn runtime_backed_branch_preflights_encoded_transfer_before_materialization() ->
         );
     }
     assert_eq!(visits.get(), 2);
-    assert!(branch.diff(None)?.is_empty());
+    assert_eq!(branch.modified_sector_count()?, 0);
 
     branch.write(0, &live)?;
     branch.write(SECTOR_BYTES as u64, &live)?;

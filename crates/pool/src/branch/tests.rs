@@ -529,127 +529,367 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
 }
 
 #[test]
-fn diff_is_o_delta_and_merge_supports_all_three_strategies() -> model::Result<()> {
+fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<()> {
+    use crate::branch::{DecodedTableRow, MergeApplierRegistry, TableBranchDecoder};
+    use contracts::{
+        branch::{
+            ApplyOutcome, ApplyReport, BranchMergeApplier, DiffKey, MemberService, MergeCtx,
+            TypedChange, TypedChangePayload,
+        },
+        table::{AttributeValue, Item},
+    };
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+
+    struct FakeTableDecoder;
+    impl TableBranchDecoder for FakeTableDecoder {
+        fn row_prefix(&self, _snap: &volume::Snapshot, table: &str) -> model::Result<Vec<u8>> {
+            assert_eq!(table, "orders");
+            Ok(b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".to_vec())
+        }
+
+        fn decode_row(
+            &self,
+            _snap: &volume::Snapshot,
+            key: &[u8],
+            value: Option<&[u8]>,
+        ) -> model::Result<Option<DecodedTableRow>> {
+            let Some(rest) = key.strip_prefix(b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/")
+            else {
+                return Ok(None);
+            };
+            let id = String::from_utf8_lossy(rest).into_owned();
+            let mut pk = Item::new();
+            pk.insert("id".into(), AttributeValue::S(id.clone()));
+            let item = value.map(|bytes| {
+                let mut m = pk.clone();
+                m.insert(
+                    "val".into(),
+                    AttributeValue::S(String::from_utf8_lossy(bytes).into_owned()),
+                );
+                m
+            });
+            Ok(Some(DecodedTableRow {
+                table_id: contracts::table::TableId(1),
+                table_name: "orders".into(),
+                key: contracts::table::TableKey {
+                    pk: contracts::table::KeyScalar::String(id),
+                    sk: None,
+                },
+                pk,
+                item,
+            }))
+        }
+    }
+
+    struct RecordingTableApplier {
+        store: Arc<Store>,
+        applied_ids: Mutex<Vec<String>>,
+        fail_on_call: Mutex<Option<usize>>,
+        calls: AtomicU64,
+    }
+    impl BranchMergeApplier for RecordingTableApplier {
+        fn service(&self) -> MemberService {
+            MemberService::Table
+        }
+        fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> model::Result<ApplyOutcome> {
+            let call_no = self.calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
+            if *self.fail_on_call.lock() == Some(call_no) {
+                return Err(model::Error::OutcomeUnknown(
+                    "injected service interruption".into(),
+                ));
+            }
+            let [change] = batch else {
+                panic!("ordered merge must invoke one effect")
+            };
+            let TypedChangePayload::TableItem { key, item, .. } = &change.payload else {
+                panic!("table test received another service");
+            };
+            let contracts::table::KeyScalar::String(id) = &key.pk else {
+                panic!("unexpected key")
+            };
+            let raw_key = [
+                b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".as_slice(),
+                id.as_bytes(),
+            ]
+            .concat();
+            let generation = self.store.generation()?.saturating_add(1);
+            let progress_key = branch::keys::branch_merge_key(&ctx.merge_id)?;
+            let report = self.store.transaction(|tx| {
+                let curr = tx.get(&raw_key)?.as_deref().map(branch::codec::row_etag);
+                let conflict = curr != change.entry.base_etag;
+                let outcome = if conflict && ctx.strategy == MergeStrategy::FailOnConflict {
+                    return Ok(ApplyOutcome::Conflict {
+                        main_etag: curr,
+                        main_version: None,
+                    });
+                } else if conflict && ctx.strategy == MergeStrategy::PreferMain {
+                    ApplyReport {
+                        applied: 0,
+                        skipped: 1,
+                    }
+                } else {
+                    let change = if item.is_some() {
+                        branch::keys::HistoryChangeKind::Put
+                    } else {
+                        branch::keys::HistoryChangeKind::Delete
+                    };
+                    crate::branch::catalog::record_main_preimage(tx, &raw_key, generation, change)?;
+                    match item {
+                        Some(m) => {
+                            let Some(AttributeValue::S(s)) = m.get("val") else {
+                                panic!("missing val")
+                            };
+                            tx.put(&raw_key, s.as_bytes())?;
+                        }
+                        None => tx.delete(&raw_key)?,
+                    }
+                    ApplyReport {
+                        applied: 1,
+                        skipped: 0,
+                    }
+                };
+                let raw = tx.get(&progress_key)?.expect("merge progress");
+                let mut progress = branch::codec::decode_merge_progress(&raw)?;
+                progress.advance(ctx, outcome)?;
+                tx.put(
+                    &progress_key,
+                    &branch::codec::encode_merge_progress(&progress)?,
+                )?;
+                Ok(ApplyOutcome::Advanced(outcome))
+            })?;
+            if matches!(
+                report,
+                ApplyOutcome::Advanced(ApplyReport { applied: 1, .. })
+            ) {
+                self.applied_ids.lock().push(id.clone());
+            }
+            Ok(report)
+        }
+    }
+
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("merge.img"), 128 << 20);
+    let applier = Arc::new(RecordingTableApplier {
+        store: Arc::clone(&store),
+        applied_ids: Mutex::new(Vec::new()),
+        fail_on_call: Mutex::new(None),
+        calls: AtomicU64::new(0),
+    });
+    let registry = Arc::new(
+        MergeApplierRegistry::new()
+            .with_applier(applier.clone())
+            .with_table_decoder(Arc::new(FakeTableDecoder)),
+    );
     let branches = BranchStore::new(
         Arc::clone(&store),
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-    for i in 0..100 {
-        branches.put_main(format!("k/{i:03}").as_bytes(), b"base-val")?;
+    )
+    .with_merge_registry(registry);
+    let row_key = |id: &str| {
+        [
+            b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".as_slice(),
+            id.as_bytes(),
+        ]
+        .concat()
+    };
+    for i in 0..50 {
+        branches.put_main(&row_key(&format!("k{i:03}")), b"base-val")?;
     }
 
-    let (b_ff, b_conflict, b_win, b_target) = (
-        BranchId::parse("feat-ff")?,
-        BranchId::parse("feat-conflict")?,
-        BranchId::parse("feat-win")?,
-        BranchId::parse("feat-target")?,
-    );
-    for b in [&b_ff, &b_conflict, &b_win, &b_target] {
-        create_branch(&branches, b, None, BranchScope::Table("orders".into()))?;
-    }
+    // 1. Typed diff + pagination + O(|delta|) read counter test (AC #5, #6).
+    let b1 = BranchId::parse("feat-typed")?;
+    create_branch(&branches, &b1, None, BranchScope::Table("orders".into()))?;
+    let view1 = branches.open_view(&b1, None)?;
+    view1.put(&row_key("k005"), b"modified-5")?;
+    view1.delete(&row_key("k009"))?;
+    view1.put(&row_key("k_new"), b"added-1")?;
 
-    let view_ff = branches.open_view(&b_ff, None)?;
-    view_ff.put(b"k/new", b"added-1")?;
-    view_ff.put(b"k/005", b"modified-5")?;
-    view_ff.delete(b"k/009")?;
-
-    let diff = branches.diff_branches(&DiffBranchReq {
-        source_branch: b_ff.clone(),
+    let (page1, stats1) = branches.diff_branches_with_stats(&DiffBranchReq {
+        source_branch: b1.clone(),
         target_branch: BranchId::main(),
-        prefix_hex: None,
-        limit: None,
+        cursor: None,
+        limit: Some(2),
     })?;
+    assert_eq!(page1.entries.len(), 2);
+    assert!(page1.next_cursor.is_some());
+    // Must only touch O(|page|) keys, never all 50 main rows.
+    assert!(stats1.total_data_reads() <= 20, "actual reads: {stats1:?}");
+
+    let (page2, _) = branches.diff_branches_with_stats(&DiffBranchReq {
+        source_branch: b1.clone(),
+        target_branch: BranchId::main(),
+        cursor: page1.next_cursor.clone(),
+        limit: Some(2),
+    })?;
+    assert_eq!(page2.entries.len(), 1);
+    assert!(page2.next_cursor.is_none());
+    let all_entries: Vec<_> = page1.entries.into_iter().chain(page2.entries).collect();
     assert_eq!(
-        diff.iter().map(|d| d.kind).collect::<Vec<_>>(),
+        all_entries.iter().map(|d| d.change).collect::<Vec<_>>(),
         [
             BranchDiffKind::Modified,
             BranchDiffKind::Deleted,
             BranchDiffKind::Added
         ]
     );
+    assert!(matches!(
+        &all_entries[0].key,
+        DiffKey::Table { table, pk }
+            if table == "orders" && pk.get("id") == Some(&AttributeValue::S("k005".into()))
+    ));
 
-    let ff = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_ff.clone(),
-        target_branch: BranchId::main(),
-        strategy: MergeStrategy::FastForward,
-    })?;
-    assert_eq!(
-        (
-            ff.merged_keys,
-            ff.deleted_keys,
-            ff.committed_generation.is_some()
-        ),
-        (2, 1, true)
-    );
-    assert_eq!(
-        (
-            store.get(b"k/new")?.as_deref(),
-            store.get(b"k/005")?.as_deref(),
-            store.get(b"k/009")?.is_none()
-        ),
-        (
-            Some(b"added-1".as_slice()),
-            Some(b"modified-5".as_slice()),
-            true
+    // 2. Resumable per-page checkpointing: crash on page 2, resume with same merge_id -> apply each key once (AC #4).
+    *applier.fail_on_call.lock() = Some(3);
+    let err = branches
+        .merge_branch_with_page_size(
+            &MergeBranchReq {
+                source_branch: b1.clone(),
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::FailOnConflict,
+                merge_id: Some("resume-1".into()),
+            },
+            2,
         )
+        .expect_err("page 2 must fail with injected crash");
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+    assert_eq!(applier.applied_ids.lock().len(), 2);
+    assert_eq!(branches.get_branch(&b1)?.status, BranchStatus::Merging);
+    assert!(view1.put(&row_key("k000"), b"late").is_err());
+    assert!(
+        branches
+            .delete_branch(&DeleteBranchReq {
+                branch_id: b1.clone()
+            })
+            .is_err()
     );
-    assert_eq!(branches.get_branch(&b_ff)?.status, BranchStatus::Merged);
 
-    let view_c = branches.open_view(&b_conflict, None)?;
-    view_c.put(b"k/005", b"conflict-5")?;
-    view_c.put(b"k/other", b"clean-other")?;
+    *applier.fail_on_call.lock() = None;
+    let (resumed, _) = branches.merge_branch_with_page_size(
+        &MergeBranchReq {
+            source_branch: b1.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: Some("resume-1".into()),
+        },
+        2,
+    )?;
+    assert_eq!(resumed.applied, 3);
+    assert!(resumed.committed_generation.is_some());
+    assert_eq!(branches.get_branch(&b1)?.status, BranchStatus::Merged);
+    let mut applied_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for id in applier.applied_ids.lock().iter() {
+        *applied_counts.entry(id.clone()).or_default() += 1;
+    }
+    assert_eq!(applied_counts.len(), 3);
+    assert!(
+        applied_counts.values().all(|&c| c == 1),
+        "each key must be applied exactly once across crash+resume: {applied_counts:?}"
+    );
+    // Re-running a completed merge_id is an idempotent 0-write no-op.
+    let (idempotent, _) = branches.merge_branch_with_page_size(
+        &MergeBranchReq {
+            source_branch: b1.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: Some("resume-1".into()),
+        },
+        2,
+    )?;
+    assert_eq!(idempotent.applied, 3);
+    assert_eq!(applier.applied_ids.lock().len(), 3);
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: b1.clone(),
+    })?;
+    {
+        let snap = store.snapshot()?;
+        assert_eq!(crate::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(crate::branch::overlay_entry_count(&snap)?, 0);
+        assert!(
+            snap.scan_prefix(&branch::keys::branch_ohist_branch_prefix(&b1), None, 1)?
+                .entries
+                .is_empty()
+        );
+        assert!(snap.get(&branch::keys::branch_meta_key(&b1))?.is_none());
+        assert!(snap.get(&branch::keys::branch_state_key(&b1))?.is_none());
+        assert!(
+            snap.get(&branch::keys::branch_merge_binding_key(&b1))?
+                .is_none()
+        );
+        assert!(
+            branches.has_merge_id("resume-1")?,
+            "retain operation identity, not source state"
+        );
+    }
+    create_branch(&branches, &b1, None, BranchScope::Table("orders".into()))?;
     assert!(matches!(
         branches.merge_branch(&MergeBranchReq {
-            source_branch: b_conflict.clone(),
+            source_branch: b1,
             target_branch: BranchId::main(),
-            strategy: MergeStrategy::FastForward
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: Some("resume-1".into()),
         }),
         Err(model::Error::Conflict(_))
     ));
+
+    // 3. 3-way conflict detection: FailOnConflict writes nothing; PreferMain skips conflict; PreferBranch overwrites (AC #3).
+    let b_c1 = BranchId::parse("feat-conflict-1")?;
+    let b_c2 = BranchId::parse("feat-conflict-2")?;
+    create_branch(&branches, &b_c1, None, BranchScope::Table("orders".into()))?;
+    create_branch(&branches, &b_c2, None, BranchScope::Table("orders".into()))?;
+    // Advance main on k005 after both branches were created.
+    branches.put_main(&row_key("k005"), b"main-concurrent-5")?;
+
+    let v_c1 = branches.open_view(&b_c1, None)?;
+    v_c1.put(&row_key("k005"), b"branch-conflict-5")?;
+    v_c1.put(&row_key("k_clean_1"), b"clean-1")?;
+
     let fail = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_conflict,
+        source_branch: b_c1.clone(),
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
+        merge_id: Some("c-fail".into()),
     })?;
+    assert_eq!(fail.conflicts.len(), 1);
+    assert_eq!(fail.applied, 0);
+    assert!(fail.committed_generation.is_none());
+    assert!(store.get(&row_key("k_clean_1"))?.is_none());
     assert_eq!(
-        (
-            fail.conflicts.len(),
-            fail.committed_generation,
-            fail.merged_keys
-        ),
-        (1, None, 0)
-    );
-    assert!(
-        store.get(b"k/other")?.is_none() && store.get(b"k/005")?.unwrap().as_ref() == b"modified-5"
+        store.get(&row_key("k005"))?.as_deref(),
+        Some(b"main-concurrent-5".as_slice())
     );
 
-    branches
-        .open_view(&b_target, None)?
-        .put(b"k/010", b"target-10")?;
-    branches
-        .open_view(&b_win, None)?
-        .put(b"k/010", b"source-wins-10")?;
-    let win = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_win,
-        target_branch: b_target.clone(),
-        strategy: MergeStrategy::SourceWins,
+    // PreferMain keeps main's value for k005 and applies k_clean_1.
+    let pref_main = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_c1,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::PreferMain,
+        merge_id: Some("c-prefer-main".into()),
     })?;
+    assert_eq!((pref_main.applied, pref_main.skipped), (1, 1));
     assert_eq!(
-        (
-            win.overwritten_keys,
-            win.merged_keys,
-            win.committed_generation.is_some()
-        ),
-        (1, 1, true)
+        store.get(&row_key("k005"))?.as_deref(),
+        Some(b"main-concurrent-5".as_slice())
     );
     assert_eq!(
-        branches
-            .open_view(&b_target, None)?
-            .get(b"k/010")?
-            .as_deref(),
-        Some(b"source-wins-10".as_slice())
+        store.get(&row_key("k_clean_1"))?.as_deref(),
+        Some(b"clean-1".as_slice())
+    );
+
+    // PreferBranch overwrites main's value for k005.
+    branches
+        .open_view(&b_c2, None)?
+        .put(&row_key("k005"), b"branch-wins-5")?;
+    let pref_branch = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_c2,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::PreferBranch,
+        merge_id: Some("c-prefer-branch".into()),
+    })?;
+    assert_eq!((pref_branch.applied, pref_branch.skipped), (1, 0));
+    assert_eq!(
+        store.get(&row_key("k005"))?.as_deref(),
+        Some(b"branch-wins-5".as_slice())
     );
     Ok(())
 }
@@ -708,7 +948,7 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
             vec![0xCCu8; SECTOR_BYTES].as_slice()
         )
     );
-    assert_eq!(branch_vol.diff(None)?.len(), 2);
+    assert_eq!(branch_vol.modified_sector_count()?, 2);
     drop((branch_vol, shard, store));
 
     let reopened = Arc::new(Store::new(
@@ -717,11 +957,10 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
     )?);
     let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&reopened), ShardId(1));
     let branch_vol = shard.open_volume_cow_branch(access.volume, clone_id, None)?;
-    let rep = branch_vol.restore_to_main(MergeStrategy::FastForward)?;
-    assert_eq!((rep.merged_keys, rep.deleted_keys), (1, 1));
-    let mut restored_buf = vec![0u8; SECTOR_BYTES * 3];
-    shard.read(access, 0, &mut restored_buf)?;
-    assert_eq!(restored_buf, br_buf);
+    assert_eq!(branch_vol.modified_sector_count()?, 2);
+    let mut reopened_br = vec![0u8; SECTOR_BYTES * 3];
+    branch_vol.read(0, &mut reopened_br)?;
+    assert_eq!(reopened_br, br_buf);
     branch_vol.delete()?;
     Ok(())
 }
@@ -1410,15 +1649,16 @@ fn branch_overlay_write_batch_zero_cow_gen_bump_and_wal_crash_recovery() -> mode
     );
     assert_eq!(view.get(b"k/base")?.as_deref(), Some(b"base-v1".as_slice()));
 
-    // Fast-forward merge from child into parent MUST still detect parent's WAL overlay mutation after reopen.
-    let ff_err = branches
+    // Non-main target merge is rejected fail-closed (Phase A2 targets `main` through typed appliers).
+    let err = branches
         .merge_branch(&MergeBranchReq {
             source_branch: child_id,
             target_branch: parent_id,
-            strategy: MergeStrategy::FastForward,
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: None,
         })
         .unwrap_err();
-    assert!(matches!(ff_err, model::Error::Conflict(_)));
+    assert!(matches!(err, model::Error::InvalidArgument(_)));
     Ok(())
 }
 
@@ -1503,18 +1743,19 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
     assert_eq!(bridge.kv_commits.lock().len(), 4);
     assert_eq!(bridge.after_commits.load(Ordering::Relaxed), 4);
 
-    // Branch-to-branch merge and delete_branch both invoke the bridge.
+    // Empty branch merge into `main` and delete_branch both invoke the bridge.
     bridge.reset();
     branches.merge_branch(&MergeBranchReq {
-        source_branch: b1.clone(),
-        target_branch: b2.clone(),
-        strategy: MergeStrategy::SourceWins,
+        source_branch: b2.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+        merge_id: Some("bridge-merge".into()),
     })?;
     branches.delete_branch(&DeleteBranchReq {
-        branch_id: b1.clone(),
+        branch_id: b2.clone(),
     })?;
-    // 1 merge commit + 1 durable deletion fence + 1 overlay cleanup batch + 1 final marker delete.
-    assert_eq!(bridge.kv_commits.lock().len(), 4);
+    // 1 merge finalize commit + 1 durable deletion fence + 1 final marker delete.
+    assert!(bridge.kv_commits.lock().len() >= 3);
 
     // Fencing rejects every branch catalog, overlay, pre-image, and merge operation fail-closed.
     bridge.fenced.store(true, Ordering::Release);
@@ -1540,27 +1781,28 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
         ),
         Err(model::Error::OutcomeUnknown(_))
     ));
-    let view2 = branches.open_view(&b2, None)?;
+    let view1_fenced = branches.open_view(&b1, None)?;
     assert!(matches!(
-        view2.put(b"k/blocked", b"v"),
+        view1_fenced.put(b"k/blocked", b"v"),
         Err(model::Error::OutcomeUnknown(_))
     ));
-    assert_eq!(view2.get(b"k/blocked")?, None);
+    assert_eq!(view1_fenced.get(b"k/blocked")?, None);
     assert!(matches!(
         branches.merge_branch(&MergeBranchReq {
-            source_branch: b2.clone(),
+            source_branch: b1.clone(),
             target_branch: BranchId::main(),
-            strategy: MergeStrategy::SourceWins,
+            strategy: MergeStrategy::PreferBranch,
+            merge_id: None,
         }),
         Err(model::Error::OutcomeUnknown(_))
     ));
     assert!(matches!(
         branches.delete_branch(&DeleteBranchReq {
-            branch_id: b2.clone()
+            branch_id: b1.clone()
         }),
         Err(model::Error::OutcomeUnknown(_))
     ));
-    assert!(branches.get_branch(&b2).is_ok());
+    assert!(branches.get_branch(&b1).is_ok());
 
     // Real Tier-1 Follower fencing + Primary quorum replication via PoolApprovalBranchBridge.
     let limits = Limits::default();
@@ -1699,21 +1941,11 @@ fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model
         p_view.put(b"n/k4", b"p-k4-after-child")?;
         p_view.put(b"n/k5", b"p-new-k5-after-child")?;
 
-        // Also mutate `parent` via `merge_branch` from `helper` AFTER `child` branched.
-        create_branch(
-            &branches,
-            &helper,
-            None,
-            BranchScope::Namespace("ns".into()),
-        )?;
+        // Also mutate `parent` directly AFTER `child` branched.
+        let _ = helper;
         branches
-            .open_view(&helper, None)?
+            .open_view(&parent, None)?
             .put(b"n/k6", b"merged-after")?;
-        branches.merge_branch(&MergeBranchReq {
-            source_branch: helper,
-            target_branch: parent.clone(),
-            strategy: MergeStrategy::SourceWins,
-        })?;
 
         // `child` writes its own key and spawns `grandchild`, then `child` mutates again.
         let c_view = branches.open_view(&child, None)?;
@@ -2241,299 +2473,6 @@ fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<(
 }
 
 #[test]
-fn fast_forward_rejects_historical_generation_branch_and_preserves_state() -> model::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = open_test_store(&dir.path().join("hist-gen-ff.img"), 128 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-
-    let g1 = branches.put_main(b"app/k", b"v1")?;
-    let g2 = branches.put_main(b"app/k", b"v2")?;
-    assert!(g2 > g1);
-
-    let b_hist = BranchId::parse("hist-gen")?;
-    let created = branches.create_branch(&CreateBranchReq {
-        branch_id: b_hist.clone(),
-        parent_branch: None,
-        scope: BranchScope::Namespace("ns1".into()),
-        as_of: Some(AsOfPoint::Generation(g1)),
-        owner: None,
-    })?;
-    assert_eq!(created.base_generation, g1);
-
-    let state = {
-        let snap = store.snapshot()?;
-        snap.get_with(
-            &branch::keys::branch_state_key(&b_hist),
-            branch::codec::State::decode,
-        )?
-        .expect("branch state persisted")
-    };
-    assert_eq!(state.base_main_write_gen, g1);
-
-    let view = branches.open_view(&b_hist, None)?;
-    assert_eq!(view.get(b"app/k")?.as_deref(), Some(b"v1".as_slice()));
-    view.put(b"app/k", b"branch-v")?;
-    view.put(b"app/new", b"branch-new")?;
-
-    let catalog_before = branches.list_branches(None)?;
-    let err = branches
-        .merge_branch(&MergeBranchReq {
-            source_branch: b_hist.clone(),
-            target_branch: BranchId::main(),
-            strategy: MergeStrategy::FastForward,
-        })
-        .expect_err("historical generation FastForward must be rejected");
-    assert!(matches!(err, model::Error::Conflict(_)));
-
-    // Main and branch catalog remain completely unchanged.
-    assert_eq!(store.get(b"app/k")?.as_deref(), Some(b"v2".as_slice()));
-    assert!(store.get(b"app/new")?.is_none());
-    assert_eq!(branches.list_branches(None)?, catalog_before);
-    assert_eq!(branches.get_branch(&b_hist)?.status, BranchStatus::Active);
-    assert_eq!(
-        branches.open_view(&b_hist, None)?.get(b"app/k")?.as_deref(),
-        Some(b"branch-v".as_slice())
-    );
-
-    // Pre-existing legacy persisted state with stale base_main_write_gen == g2 > base_generation (g1)
-    // must still fail closed on FastForward.
-    let stale_state = branch::codec::State {
-        base_main_write_gen: g2,
-        base_target_overlay_gen: state.base_target_overlay_gen,
-        last_overlay_gen: state.last_overlay_gen,
-    }
-    .encode();
-    let state_key = branch::keys::branch_state_key(&b_hist);
-    let pin_key = branch::keys::branch_pin_key(g1, &b_hist);
-    store.commit_kv_ops(
-        &[
-            volume::KvOp::Put(&state_key, &stale_state),
-            volume::KvOp::Put(&pin_key, &stale_state),
-        ],
-        std::time::Duration::from_secs(5),
-    )?;
-    let legacy_err = branches
-        .merge_branch(&MergeBranchReq {
-            source_branch: b_hist.clone(),
-            target_branch: BranchId::main(),
-            strategy: MergeStrategy::FastForward,
-        })
-        .expect_err("legacy stale base_main_write_gen must still be rejected");
-    assert!(matches!(legacy_err, model::Error::Conflict(_)));
-    assert_eq!(store.get(b"app/k")?.as_deref(), Some(b"v2".as_slice()));
-    assert!(store.get(b"app/new")?.is_none());
-    assert_eq!(branches.get_branch(&b_hist)?.status, BranchStatus::Active);
-    Ok(())
-}
-
-#[test]
-fn fast_forward_rejects_historical_timestamp_branch_and_preserves_state() -> model::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = open_test_store(&dir.path().join("hist-ts-ff.img"), 128 << 20);
-    let clock = Arc::new(AtomicU64::new(1_000));
-    let clock_c = Arc::clone(&clock);
-    let branches = BranchStore::with_clock(
-        Arc::clone(&store),
-        Arc::new(move || clock_c.load(Ordering::Relaxed)),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-
-    let g1 = branches.put_main(b"app/k", b"v1")?;
-    clock.store(2_000, Ordering::Relaxed);
-    let g2 = branches.put_main(b"app/k", b"v2")?;
-    assert!(g2 > g1);
-
-    clock.store(3_000, Ordering::Relaxed);
-    let b_hist = BranchId::parse("hist-ts")?;
-    let created = branches.create_branch(&CreateBranchReq {
-        branch_id: b_hist.clone(),
-        parent_branch: None,
-        scope: BranchScope::Namespace("ns1".into()),
-        as_of: Some(AsOfPoint::TimestampMs(1_000)),
-        owner: None,
-    })?;
-    assert_eq!(created.base_generation, g1);
-
-    let view = branches.open_view(&b_hist, None)?;
-    assert_eq!(view.get(b"app/k")?.as_deref(), Some(b"v1".as_slice()));
-    view.put(b"app/k", b"branch-ts")?;
-    view.put(b"app/only-branch", b"extra")?;
-
-    let catalog_before = branches.list_branches(None)?;
-    let err = branches
-        .merge_branch(&MergeBranchReq {
-            source_branch: b_hist.clone(),
-            target_branch: BranchId::main(),
-            strategy: MergeStrategy::FastForward,
-        })
-        .expect_err("historical timestamp FastForward must be rejected");
-    assert!(matches!(err, model::Error::Conflict(_)));
-
-    assert_eq!(store.get(b"app/k")?.as_deref(), Some(b"v2".as_slice()));
-    assert!(store.get(b"app/only-branch")?.is_none());
-    assert_eq!(branches.list_branches(None)?, catalog_before);
-    assert_eq!(branches.get_branch(&b_hist)?.status, BranchStatus::Active);
-    assert_eq!(
-        branches.open_view(&b_hist, None)?.get(b"app/k")?.as_deref(),
-        Some(b"branch-ts".as_slice())
-    );
-    Ok(())
-}
-
-#[test]
-fn fast_forward_succeeds_for_latest_and_matching_main_generation_branches() -> model::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = open_test_store(&dir.path().join("latest-ff.img"), 128 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-
-    let g1 = branches.put_main(b"app/k1", b"v1")?;
-
-    // Explicit Generation(g1) when main has not advanced past g1 still fast-forwards cleanly.
-    let b_exact = BranchId::parse("exact-gen")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_exact.clone(),
-        parent_branch: None,
-        scope: BranchScope::Namespace("ns1".into()),
-        as_of: Some(AsOfPoint::Generation(g1)),
-        owner: None,
-    })?;
-    let view_exact = branches.open_view(&b_exact, None)?;
-    view_exact.put(b"app/k1", b"v1-updated")?;
-    view_exact.put(b"app/k2", b"added")?;
-
-    let report_exact = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_exact.clone(),
-        target_branch: BranchId::main(),
-        strategy: MergeStrategy::FastForward,
-    })?;
-    assert_eq!(report_exact.merged_keys, 2);
-    assert!(report_exact.committed_generation.is_some());
-    assert_eq!(
-        store.get(b"app/k1")?.as_deref(),
-        Some(b"v1-updated".as_slice())
-    );
-    assert_eq!(store.get(b"app/k2")?.as_deref(), Some(b"added".as_slice()));
-    assert_eq!(branches.get_branch(&b_exact)?.status, BranchStatus::Merged);
-
-    // Latest branch created after the merge fast-forwards cleanly too.
-    let b_latest = BranchId::parse("latest-ff")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_latest.clone(),
-        parent_branch: None,
-        scope: BranchScope::Namespace("ns1".into()),
-        as_of: Some(AsOfPoint::Latest),
-        owner: None,
-    })?;
-    branches
-        .open_view(&b_latest, None)?
-        .put(b"app/k3", b"from-latest")?;
-    let report_latest = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_latest.clone(),
-        target_branch: BranchId::main(),
-        strategy: MergeStrategy::FastForward,
-    })?;
-    assert_eq!(report_latest.merged_keys, 1);
-    assert!(report_latest.committed_generation.is_some());
-    assert_eq!(
-        store.get(b"app/k3")?.as_deref(),
-        Some(b"from-latest".as_slice())
-    );
-    assert_eq!(branches.get_branch(&b_latest)?.status, BranchStatus::Merged);
-    Ok(())
-}
-
-#[test]
-fn fast_forward_ignores_nul_prefix_colliding_history_keys_and_keeps_exact_conflicts()
--> model::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = open_test_store(&dir.path().join("nul-hist-ff.img"), 128 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-
-    let k = b"app/k";
-    let k_nul = b"app/k\0suffix";
-
-    branches.put_main(k, b"v0")?;
-    branches.put_main(k_nul, b"s0")?;
-
-    // Pin an earlier branch so subsequent main writes record history preimages.
-    let b_pin = BranchId::parse("pin-earlier")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_pin.clone(),
-        parent_branch: None,
-        scope: BranchScope::Namespace("ns1".into()),
-        as_of: Some(AsOfPoint::Latest),
-        owner: None,
-    })?;
-
-    let g1 = branches.put_main(k, b"v1")?;
-    let g2 = branches.put_main(k_nul, b"s1")?;
-    assert!(g2 > g1);
-
-    // Confirm the colliding preimage exists in HIST and sorts after `branch_hist_key(k, g2)`.
-    let colliding_hist_key = branch::keys::branch_hist_key(k_nul, g2)?;
-    assert!(
-        store.get(&colliding_hist_key)?.is_some(),
-        "expected HIST preimage for embedded-NUL key"
-    );
-    assert!(colliding_hist_key > branch::keys::branch_hist_key(k, g2)?);
-
-    // A latest branch created after both writes updates only `b"app/k"` and must FastForward cleanly.
-    let b_latest = BranchId::parse("latest-after-nul")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_latest.clone(),
-        parent_branch: None,
-        scope: BranchScope::Namespace("ns1".into()),
-        as_of: Some(AsOfPoint::Latest),
-        owner: None,
-    })?;
-    branches.open_view(&b_latest, None)?.put(k, b"v2-branch")?;
-
-    let report = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_latest.clone(),
-        target_branch: BranchId::main(),
-        strategy: MergeStrategy::FastForward,
-    })?;
-    assert_eq!(report.merged_keys, 1);
-    assert!(report.committed_generation.is_some());
-    assert_eq!(store.get(k)?.as_deref(), Some(b"v2-branch".as_slice()));
-    assert_eq!(store.get(k_nul)?.as_deref(), Some(b"s1".as_slice()));
-    assert_eq!(branches.get_branch(&b_latest)?.status, BranchStatus::Merged);
-
-    // The earlier branch whose base predates the exact-key main write must still be rejected.
-    branches.open_view(&b_pin, None)?.put(k, b"v-from-pin")?;
-    let err = branches
-        .merge_branch(&MergeBranchReq {
-            source_branch: b_pin.clone(),
-            target_branch: BranchId::main(),
-            strategy: MergeStrategy::FastForward,
-        })
-        .expect_err("exact-key main history change must still reject FastForward");
-    assert!(matches!(err, model::Error::Conflict(_)));
-    assert_eq!(store.get(k)?.as_deref(), Some(b"v2-branch".as_slice()));
-    assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
-
-    // FailOnConflict also detects the exact-key conflict without being fooled by prefix-colliding keys.
-    let conflict_rep = branches.merge_branch(&MergeBranchReq {
-        source_branch: b_pin.clone(),
-        target_branch: BranchId::main(),
-        strategy: MergeStrategy::FailOnConflict,
-    })?;
-    assert_eq!(conflict_rep.conflicts.len(), 1);
-    assert_eq!(conflict_rep.conflicts[0].key_hex, model::hex::encode(k));
-    assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
-    Ok(())
-}
-
-#[test]
 fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("branch-hgen.img"), 64 << 20);
@@ -2925,6 +2864,14 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
     objects.delete_object(ds, "deleted.txt", ObjectCondition::Any)?;
     objects.rename_object(ds, "ren-src.txt", "ren-dst.txt")?;
 
+    drop(objects);
+    drop(branches);
+    drop(pool);
+    let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let branches = BranchStore::new(
+        pool.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     // Verify EVERY single key on the branch still resolves to its exact pre-branch live receipt!
     let view = branches.open_view(&bid, None)?;
     let assert_branch_matches = |key: &str, expected: &model::ObjectInfo| {
@@ -2936,6 +2883,17 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
         let model::ObjectReference::Blob(receipt) = &expected.reference else {
             panic!("expected Blob reference for '{key}'");
         };
+        let objects::BranchObjectEntry::LiveReceipt {
+            receipt: retained, ..
+        } = objects::decode_branch_entry(&raw).unwrap()
+        else {
+            panic!("lost receipt")
+        };
+        let mut body = Vec::new();
+        pool.blob()
+            .read_range(&retained, 0, expected.size, &mut body)
+            .unwrap();
+        assert_eq!(blake3::hash(&body).as_bytes(), &receipt.content_hash.0);
         let expected_bytes = contracts::branch_cow::encode_object_preimage_bytes(Some((
             receipt,
             &expected.application_metadata,

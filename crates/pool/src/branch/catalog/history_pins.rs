@@ -343,7 +343,7 @@ pub(super) fn history_pin_op(
     )
 }
 
-pub(super) fn matching_history_pin_keys(
+pub(in crate::branch) fn matching_history_pin_keys(
     snap: &Snapshot,
     generation: u64,
     branch: &BranchId,

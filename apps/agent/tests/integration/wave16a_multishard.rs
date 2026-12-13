@@ -380,45 +380,41 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
     let diff = match br_client.call(&BranchRpcReq::DiffBranches(DiffBranchReq {
         source_branch: branch_id.clone(),
         target_branch: BranchId::main(),
-        prefix_hex: None,
+        cursor: None,
         limit: Some(64),
     }))? {
-        BranchRpcResp::Diff(entries) => entries,
+        BranchRpcResp::Diff(page) => page,
         other => panic!("unexpected DiffBranches resp: {other:?}"),
     };
     assert!(
-        !diff.is_empty() && diff.iter().any(|e| e.kind == BranchDiffKind::Added),
+        !diff.entries.is_empty()
+            && diff
+                .entries
+                .iter()
+                .any(|e| e.change == BranchDiffKind::Added),
         "expected non-empty Added diff on owning shard, got {diff:?}"
     );
+    assert!(matches!(
+        &diff.entries[0].key,
+        contracts::branch::DiffKey::S3 { key, .. } if key == "delta.txt"
+    ));
 
     let report = match br_client.call(&BranchRpcReq::MergeBranch(MergeBranchReq {
         source_branch: branch_id.clone(),
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
+        merge_id: Some("w16a-merge".into()),
     }))? {
         BranchRpcResp::Merge(r) => r,
         other => panic!("unexpected MergeBranch resp: {other:?}"),
     };
-    assert_eq!(report.merged_keys, 1);
+    assert_eq!(report.applied, 1);
 
-    // After merge, the overlay key is promoted into `owner_shard`'s main keyspace (NOT Shard 0).
-    let diff_key_bytes = model::hex::decode_vec(&diff[0].key_hex)?;
-    assert!(
-        owner_shard
-            .branch_store()
-            .open_view(&BranchId::main(), None)?
-            .get(&diff_key_bytes)?
-            .is_some(),
-        "merged branch key must be visible on owning shard's main view"
-    );
-    assert!(
-        router
-            .primary_shard()
-            .snapshot()?
-            .get(&diff_key_bytes)?
-            .is_none(),
-        "merged branch key must NOT leak into Shard 0"
-    );
+    // After merge through S3MergeApplier, `delta.txt` is readable on `main` via ObjectService.
+    let main_info = objs.head_object(ds, "delta.txt")?;
+    let mut main_got = Vec::new();
+    objs.get_range(&main_info, 0, main_info.size, &mut main_got)?;
+    assert_eq!(main_got, b"branch-delta-payload");
 
     // DeleteBranch must leave exact zero residual branch keys across ALL 4 shards.
     br_client.call(&BranchRpcReq::DeleteBranch(DeleteBranchReq {

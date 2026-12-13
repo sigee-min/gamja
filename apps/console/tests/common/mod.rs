@@ -439,23 +439,36 @@ impl MockBranchStateHandler {
                 }
                 let ts = g.table_state.lock().unwrap();
                 let mut entries = Vec::new();
-                for ((br, _tid), map) in &ts.branch_overlays {
+                for ((br, tid), map) in &ts.branch_overlays {
                     if br == req.source_branch.as_str() {
                         for (k, v) in map {
+                            let mut pk = contracts::table::Item::new();
+                            pk.insert(
+                                "pk".to_owned(),
+                                contracts::table::AttributeValue::S(k.clone()),
+                            );
                             entries.push(BranchDiffEntry {
-                                key_hex: model::hex::encode(k.as_bytes()),
-                                kind: if v.is_some() {
+                                service: contracts::branch::MemberService::Table,
+                                key: contracts::branch::DiffKey::Table {
+                                    table: format!("table-{tid}"),
+                                    pk,
+                                },
+                                change: if v.is_some() {
                                     BranchDiffKind::Modified
                                 } else {
                                     BranchDiffKind::Deleted
                                 },
-                                source_size: v.as_ref().map(|_| 1),
-                                target_size: None,
+                                base_etag: None,
+                                branch_etag: None,
+                                main_etag: None,
                             });
                         }
                     }
                 }
-                Ok(BranchRpcResp::Diff(entries))
+                Ok(BranchRpcResp::Diff(contracts::branch::DiffPage {
+                    entries,
+                    next_cursor: None,
+                }))
             }
             BranchRpcReq::MergeBranch(req) => {
                 req.validate()?;
@@ -464,8 +477,7 @@ impl MockBranchStateHandler {
                     .get_mut(req.source_branch.as_str())
                     .ok_or(Error::NotFound)?;
                 src.status = BranchStatus::Merged;
-                let mut merged_keys = 0u64;
-                let mut deleted_keys = 0u64;
+                let mut applied = 0u64;
                 if req.target_branch.is_main() {
                     let mut ts = g.table_state.lock().unwrap();
                     let matching: Vec<(String, u64)> = ts
@@ -481,11 +493,11 @@ impl MockBranchStateHandler {
                                 match opt_item {
                                     Some(it) => {
                                         main_tbl.insert(rk, it);
-                                        merged_keys += 1;
+                                        applied += 1;
                                     }
                                     None => {
                                         main_tbl.remove(&rk);
-                                        deleted_keys += 1;
+                                        applied += 1;
                                     }
                                 }
                             }
@@ -494,12 +506,12 @@ impl MockBranchStateHandler {
                 }
                 g.next_gen += 1;
                 Ok(BranchRpcResp::Merge(MergeReport {
+                    merge_id: req.merge_id.unwrap_or_else(|| "mock-merge".to_owned()),
                     source_branch: req.source_branch,
                     target_branch: req.target_branch,
                     strategy: req.strategy,
-                    merged_keys,
-                    deleted_keys,
-                    overwritten_keys: 0,
+                    applied,
+                    skipped: 0,
                     conflicts: Vec::new(),
                     committed_generation: Some(g.next_gen),
                     merged_at_ms: 1_700_000_000_000 + g.next_gen,

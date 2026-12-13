@@ -1316,7 +1316,7 @@ POST /console/api/user/autorag/rag-a/delete | 403 | {}
         .run_cases(
             r#"
 POST /console/api/admin/branches | 200 | {"branch_id":"admin/r1","scope":{"kind":"namespace","target":"global"}}
-POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fast_forward"}
+POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fail_on_conflict","merge_id":"admin-r1-merge"} | {"merge_id":"admin-r1-merge","strategy":"fail_on_conflict","applied":0,"skipped":0,"conflicts":[]}
 POST /console/api/admin/branches/delete | 200 | {"branch_id":"admin/r1"}
 POST /console/api/admin/projections/create | 200 | {"projection_id":"proj-admin","export_path":"/admin/s","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
 POST /console/api/admin/projections/proj-admin/delete | 200 | {}
@@ -1601,7 +1601,7 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
             r#"{"source_branch":"tenant-a/1","target_branch":"main","strategy":"fail_on_conflict"}"#,
         )
         .await;
-    assert_eq!(merge["merged_keys"], 1);
+    assert_eq!(merge["applied"], 2);
     fx.a.run_cases(
         r#"
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v3"}}]}
