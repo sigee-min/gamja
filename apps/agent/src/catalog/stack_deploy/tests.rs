@@ -159,12 +159,45 @@ async fn lease_and_spec() {
         Err(StateError::ManagedElsewhere { .. })
     ));
     let s = s.managed("operator:uid/ns/name".into(), true, false);
+    let graph = ResourceGraph::with_spec_digest(vec![], d.clone()).unwrap();
+    let drivers = DriverRegistry::new();
+    let opts = ApplyOptions::default();
+    for _ in 0..2 {
+        let report = apply(&t, &graph, &s, &drivers, &opts).await.unwrap();
+        assert_eq!(report.generation, 1);
+        assert!(report.applied.is_empty());
+        assert_eq!(s.get(&t).await.unwrap().0.state, Status::Idle);
+    }
+    assert!(matches!(
+        s.finalize_unchanged(&t, &l, 1, &d).await,
+        Err(StateError::LeaseLost { .. })
+    ));
+    drop((s, other));
+    server.shutdown().unwrap();
+    f.reopen_clean();
+    let (server, pool, _) = serve(&f);
+    let s = StackRegistryClient::new(pool, gzip(100)).managed(
+        "operator:uid/ns/name".into(),
+        false,
+        false,
+    );
+    let (summary, _, read) = s.get(&t).await.unwrap();
+    assert_eq!(summary.manager.as_deref(), Some("operator:uid/ns/name"));
+    assert_eq!(summary.generation, 1);
+    assert_eq!(summary.state, Status::Idle);
+    assert_eq!(read, gz);
+    let stale = ApplyOptions {
+        expected_plan_digest: Some("stale".into()),
+        ..opts
+    };
+    assert!(apply(&t, &graph, &s, &drivers, &stale).await.is_err());
+    assert_eq!(s.get(&t).await.unwrap().0.state, Status::Failed);
     let l = s.acquire_lease(&t, "changed", TTL).await.unwrap();
     s.commit(&t, &l, 2, &d).await.unwrap();
     s.release_lease(&t, &l).await.unwrap();
     s.delete(&t).await.unwrap();
     assert_eq!(s.load(&t).await.unwrap(), DeploymentRecord::default());
-    drop((other, s));
+    drop(s);
     server.shutdown().unwrap();
 }
 
@@ -416,7 +449,16 @@ fn crash_before_publish() {
             id,
             t: &t,
         };
-        let items = db.journal(vec![publish(1, "id")], &mut vec![]).unwrap();
+        let items = db
+            .journal(
+                vec![publish(1, "id")],
+                &mut vec![],
+                &mut Header {
+                    blockers: Some(0),
+                    ..Header::default()
+                },
+            )
+            .unwrap();
         let req = db
             .prepare(
                 None,
@@ -453,5 +495,476 @@ async fn engine_smoke() {
         .await
         .unwrap();
     drop(s);
+    server.shutdown().unwrap();
+}
+
+thread_local! {
+    pub(super) static PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOSE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn transaction_reply() -> model::Result<()> {
+    if LOSE_REPLY.take() {
+        Err(model::Error::Backend("lost transaction reply".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn invoke(s: &Service, t: &StackTarget, op: Operation<JournalEntry>) -> Reply<Registry> {
+    s.handle(Call::<Registry> {
+        target: t.clone(),
+        op,
+    })
+}
+
+fn acquire(s: &Service, t: &StackTarget, destroy: bool) -> Lease {
+    let Response::Lease(l) = invoke(
+        s,
+        t,
+        Operation::AcquireLease {
+            holder: "first".into(),
+            manager: "cli".into(),
+            takeover: false,
+            ttl_ms: 120000,
+            destroy,
+        },
+    )
+    .unwrap() else {
+        panic!("expected lease")
+    };
+    l
+}
+
+fn page(cursor: Option<String>, etag: Option<String>) -> Operation<JournalEntry> {
+    Operation::GetDeployment {
+        cursor,
+        etag,
+        state_only: true,
+    }
+}
+
+#[test]
+fn renewal_preserves_pages_but_journal_and_takeover_invalidate_them() {
+    let f = K4Fixture::open_new(1000);
+    let svc = Service::new(f.tables());
+    let t = target("paging");
+    let l = acquire(&svc, &t, false);
+    let mut expected = DeploymentRecord::default();
+    for start in [0, 25] {
+        let entries: Vec<_> = (start..start + 25)
+            .map(|n| publish(n, format!("old{n}")))
+            .collect();
+        for entry in &entries {
+            expected.apply_journal(entry.clone()).unwrap();
+        }
+        invoke(
+            &svc,
+            &t,
+            Operation::Journal {
+                lease: l.clone(),
+                entries,
+            },
+        )
+        .unwrap();
+    }
+    let mut collected = stack::registry::Rows::default();
+    let mut request = page(None, None);
+    let mut pages = 0;
+    loop {
+        let Response::Deployment {
+            rows, next, etag, ..
+        } = invoke(&svc, &t, request.clone()).unwrap()
+        else {
+            panic!()
+        };
+        pages += 1;
+        for row in rows {
+            collected.push(row).unwrap();
+        }
+        let Some(next) = next else { break };
+        invoke(
+            &svc,
+            &t,
+            Operation::RenewLease {
+                lease: l.clone(),
+                ttl_ms: 180000,
+            },
+        )
+        .unwrap();
+        request = page(Some(next), Some(etag));
+    }
+    assert!(pages >= 3);
+    assert_eq!(collected.build().unwrap(), expected);
+    invoke(
+        &svc,
+        &t,
+        Operation::Journal {
+            lease: l.clone(),
+            entries: vec![replace(0)],
+        },
+    )
+    .unwrap();
+    assert!(invoke(&svc, &t, request).is_err());
+    let Response::Deployment { next, etag, .. } = invoke(&svc, &t, page(None, None)).unwrap()
+    else {
+        panic!()
+    };
+    invoke(&svc, &t, Operation::ReleaseLease { lease: l }).unwrap();
+    acquire(&svc, &t, false);
+    assert!(invoke(&svc, &t, page(next, Some(etag))).is_err());
+}
+
+#[derive(PartialEq)]
+pub(super) enum Stage {
+    Claims,
+    Write,
+}
+
+struct Pause {
+    stage: Stage,
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+thread_local! {
+    static PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pause(stage: Stage) {
+    if let Some(gate) = PAUSE.take() {
+        if gate.stage == stage {
+            gate.reached.send(()).unwrap();
+            gate.resume.recv().unwrap();
+        } else {
+            PAUSE.set(Some(gate));
+        }
+    }
+}
+
+fn overlap(svc: &Service, t: &StackTarget, op: Operation<JournalEntry>, retry_stage: Stage) {
+    let id = svc.table_id().unwrap();
+    let table = svc.router.engine_for_table(id).unwrap();
+    let db = Db {
+        table: table.as_ref(),
+        id,
+        t,
+    };
+    let etag = || db.header().unwrap().unwrap().etag;
+    let initial = etag();
+    std::thread::scope(|scope| {
+        let start = |stage, request| {
+            let (reached, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let call = scope.spawn(move || {
+                PAUSE.set(Some(Pause {
+                    stage,
+                    reached,
+                    resume: wait,
+                }));
+                invoke(svc, t, request)
+            });
+            ready.recv().unwrap();
+            (resume, call)
+        };
+        // Both requests have planned against the same pre-publication rows.
+        let (publish, first) = start(Stage::Write, op.clone());
+        let (resume, retry) = start(retry_stage, op);
+        publish.send(()).unwrap();
+        assert!(matches!(first.join().unwrap().unwrap(), Response::Unit));
+        let committed = etag();
+        assert_ne!(initial, committed);
+        resume.send(()).unwrap();
+        assert!(matches!(retry.join().unwrap().unwrap(), Response::Unit));
+        assert_eq!(etag(), committed);
+    });
+}
+
+#[test]
+fn overlapping_journals_and_releases_share_one_transition() {
+    let f = K4Fixture::open_new(1000);
+    let svc = Service::new(f.tables());
+    let t = target("overlap");
+    let lease = acquire(&svc, &t, false);
+    let journal = |lease: &Lease, n| Operation::Journal {
+        lease: lease.clone(),
+        entries: vec![publish(n, format!("id{n}"))],
+    };
+    overlap(&svc, &t, journal(&lease, 0), Stage::Claims);
+    overlap(&svc, &t, journal(&lease, 1), Stage::Write);
+    let mut rival = lease.clone();
+    rival.holder = "rival".into();
+    assert!(matches!(
+        invoke(&svc, &t, journal(&rival, 1)),
+        Err(StateError::LeaseLost { .. })
+    ));
+    let other = target("other");
+    let other_lease = acquire(&svc, &other, false);
+    assert!(matches!(
+        invoke(&svc, &other, journal(&other_lease, 1)),
+        Err(StateError::OwnedByOther { .. })
+    ));
+    let release = Operation::ReleaseLease {
+        lease: lease.clone(),
+    };
+    overlap(&svc, &t, release.clone(), Stage::Write);
+    assert!(matches!(
+        invoke(&svc, &t, Operation::ReleaseLease { lease: rival }),
+        Err(StateError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        invoke(&svc, &t, journal(&lease, 1)),
+        Err(StateError::LeaseLost { .. })
+    ));
+    let next = acquire(&svc, &t, false);
+    invoke(&svc, &t, journal(&next, 1)).unwrap();
+    assert!(matches!(
+        invoke(&svc, &t, journal(&lease, 1)),
+        Err(StateError::LeaseLost { .. })
+    ));
+    invoke(&svc, &t, Operation::ReleaseLease { lease: next }).unwrap();
+    assert!(matches!(
+        invoke(&svc, &t, release),
+        Err(StateError::LeaseLost { .. })
+    ));
+}
+
+#[test]
+fn committed_journal_replies_survive_promotion() {
+    use crate::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+    let mut pair = K4ReplicatedAgentPair::start("journal-reply", 83).unwrap();
+    let service =
+        |pair: &K4ReplicatedAgentPair| Service::new(pair.primary().table_router().unwrap());
+    let t = target("ambiguous");
+    let svc = service(&pair);
+    let id = svc.table_id().unwrap();
+    let l = acquire(&svc, &t, true);
+    let journal = |entry| Operation::Journal {
+        lease: l.clone(),
+        entries: vec![entry],
+    };
+    let commit = |generation| Operation::Commit {
+        lease: l.clone(),
+        generation,
+        spec_digest: "d".into(),
+        spec_toml_gz: gzip(64),
+    };
+    let lost = |svc: &Service, op| {
+        LOSE_REPLY.set(true);
+        invoke(svc, &t, op).unwrap();
+        assert!(!LOSE_REPLY.take());
+    };
+    lost(&svc, journal(publish(0, "old0")));
+    drop(svc);
+    pair.restart(true).unwrap();
+    let svc = service(&pair);
+    invoke(&svc, &t, journal(publish(0, "old0"))).unwrap();
+    invoke(&svc, &t, commit(1)).unwrap();
+    assert!(invoke(&svc, &t, journal(publish(1, "old0"))).is_err());
+    let summary = |svc: &Service| {
+        let Response::Deployment { summary, .. } = invoke(svc, &t, page(None, None)).unwrap()
+        else {
+            panic!()
+        };
+        summary.state
+    };
+    assert_eq!(summary(&svc), Status::Idle);
+    lost(&svc, journal(replace(0)));
+    drop(svc);
+    pair.restart(true).unwrap();
+    let svc = service(&pair);
+    assert_eq!(summary(&svc), Status::Destroying);
+    invoke(&svc, &t, journal(replace(0))).unwrap();
+    let mut changed = replace(0);
+    if let JournalEntry::ReplacementCreated { item, .. } = &mut changed {
+        item.digest = "different".into();
+    }
+    assert!(invoke(&svc, &t, journal(changed)).is_err());
+    assert_eq!(
+        invoke(&svc, &t, commit(2)).unwrap_err(),
+        StateError::PendingNotEmpty(1)
+    );
+    let release = Operation::ReleaseLease { lease: l.clone() };
+    lost(&svc, release.clone());
+    drop(svc);
+    pair.restart(true).unwrap();
+    let svc = service(&pair);
+    invoke(&svc, &t, release.clone()).unwrap();
+    assert_eq!(summary(&svc), Status::Failed);
+    let next = acquire(&svc, &t, false);
+    assert!(matches!(
+        invoke(&svc, &t, release),
+        Err(StateError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        invoke(&svc, &t, journal(replace(0))),
+        Err(StateError::LeaseLost { .. })
+    ));
+    invoke(
+        &svc,
+        &t,
+        Operation::Journal {
+            lease: next.clone(),
+            entries: vec![
+                JournalEntry::Retired {
+                    addr: addr(0),
+                    id: "old0".into(),
+                },
+                JournalEntry::Removed { addr: addr(0) },
+            ],
+        },
+    )
+    .unwrap();
+    invoke(
+        &svc,
+        &t,
+        Operation::Commit {
+            lease: next.clone(),
+            generation: 2,
+            spec_digest: "empty".into(),
+            spec_toml_gz: gzip(64),
+        },
+    )
+    .unwrap();
+    assert_eq!(summary(&svc), Status::Idle);
+    invoke(&svc, &t, Operation::ReleaseLease { lease: next }).unwrap();
+    invoke(&svc, &t, Operation::DeleteDeployment).unwrap();
+    drop(svc);
+    pair.primary()
+        .microstore_shard_for_key(&id.0.to_be_bytes())
+        .runtime()
+        .read_fence()
+        .unwrap();
+    for node in [pair.primary(), pair.follower()] {
+        assert_zero_residual_storage(node, &[&table::keys::row_prefix(id).unwrap()]).unwrap();
+    }
+    pair.shutdown().unwrap();
+}
+
+#[test]
+fn blocker_count_survives_reopen_and_failed_journal() {
+    let mut f = K4Fixture::open_new(1000);
+    let svc = Service::new(f.tables());
+    let t = target("blockers");
+    let lease = acquire(&svc, &t, false);
+    let submit = |entries| Operation::Journal {
+        lease: lease.clone(),
+        entries,
+    };
+    for start in [0, 10, 20, 30] {
+        invoke(&svc, &t, submit((start..start + 10).map(replace).collect())).unwrap();
+    }
+    let pending = |n| {
+        JournalEntry::Pending(Pending {
+            addr: addr(n),
+            op: PendingOp::Create,
+            physical: "create".into(),
+            desired_digest: "d".into(),
+            operation_id: "op".into(),
+            desired: serde_json::Value::String("x".repeat(4096)),
+            deletion: DeletionPolicy::Delete,
+            deps: vec![],
+            bindings: vec![],
+        })
+    };
+    invoke(&svc, &t, submit((40..80).map(pending).collect())).unwrap();
+    invoke(&svc, &t, submit(vec![pending(40), pending(40)])).unwrap();
+    assert!(invoke(&svc, &t, submit(vec![pending(81), publish(82, "old0")])).is_err());
+    drop(svc);
+    f.reopen_clean();
+    let svc = Service::new(f.tables());
+    let commit = Operation::Commit {
+        lease: lease.clone(),
+        generation: 1,
+        spec_digest: "d".into(),
+        spec_toml_gz: gzip(64),
+    };
+    PAGES.set(0);
+    assert_eq!(
+        invoke(&svc, &t, commit.clone()).unwrap_err(),
+        StateError::PendingNotEmpty(80)
+    );
+    assert_eq!(PAGES.take(), 0);
+    invoke(
+        &svc,
+        &t,
+        submit(
+            (40..80)
+                .map(|i| JournalEntry::Removed { addr: addr(i) })
+                .collect(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        invoke(&svc, &t, commit).unwrap_err(),
+        StateError::PendingNotEmpty(40)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_only_load_skips_missing_spec_chunks() {
+    let f = K4Fixture::open_new(1000);
+    let svc = Service::new(f.tables());
+    let t = target("incomplete");
+    let id = svc.table_id().unwrap();
+    let table = svc.router.engine_for_table(id).unwrap();
+    let db = Db {
+        table: table.as_ref(),
+        id,
+        t: &t,
+    };
+    let mut h = Header {
+        etag: token().unwrap(),
+        ..Header::default()
+    };
+    let gz = gzip(MAX_SPEC_BYTES);
+    let mut chunks = db.replace_spec(&mut h, 1, &gz).unwrap();
+    assert!(chunks.len() > 1);
+    let last = chunks.pop().unwrap();
+    table
+        .transact_write(&db.prepare(None, Some(&h), chunks).unwrap())
+        .unwrap();
+    let (server, pool, _) = serve(&f);
+    let client = StackRegistryClient::new(pool, vec![]);
+    assert_eq!(client.load(&t).await.unwrap(), DeploymentRecord::default());
+    assert_eq!(
+        client.get(&t).await.unwrap_err(),
+        storage("missing spec chunk")
+    );
+    table
+        .transact_write(&contracts::table::TransactWriteReq::untokenized(vec![last]))
+        .unwrap();
+    let measure = |state_only| {
+        let mut output = None;
+        let stats = allocation_counter::measure(|| {
+            output = Some(
+                invoke(
+                    &svc,
+                    &t,
+                    Operation::GetDeployment {
+                        cursor: None,
+                        etag: None,
+                        state_only,
+                    },
+                )
+                .unwrap(),
+            );
+        });
+        let Some(Response::Deployment { spec_toml_gz, .. }) = output else {
+            panic!()
+        };
+        assert_eq!(
+            spec_toml_gz.as_slice(),
+            if state_only { &[][..] } else { gz.as_slice() }
+        );
+        stats.bytes_total
+    };
+    let state = measure(true);
+    let full = measure(false);
+    assert!(
+        state + gz.len() as u64 <= full,
+        "state={state}, full={full}"
+    );
+    drop(client);
     server.shutdown().unwrap();
 }

@@ -1,5 +1,7 @@
 use super::*;
-use contracts::table::{AttributeValue, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction};
+use contracts::table::{
+    AttributeValue, BatchGetReq, BatchGetTableKeys, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
+};
 use stack::{
     engine::{JournalEntry, PhysicalId, ResourceAddr},
     registry::{Changes, Key, Rows},
@@ -41,10 +43,44 @@ impl Db<'_> {
         }
         Ok(())
     }
+    // Changes coalesces every touched address, so subtract each existing
+    // pending row once, even for a Pending -> Committed batch.
+    fn pending_before(&self, changes: &Changes) -> Result<usize> {
+        let keys: Vec<_> = changes
+            .rows
+            .keys()
+            .filter(|key| matches!(key, Key::Pending(_)))
+            .map(|key| self.key(&key.sk(self.t)))
+            .collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let response = self
+            .table
+            .batch_get(&BatchGetReq {
+                page_bytes: None,
+                tables: vec![BatchGetTableKeys {
+                    table_id: self.id,
+                    keys,
+                    consistent_read: true,
+                    projection_expr: Some("sk".into()),
+                    expr_attr_names: BTreeMap::new(),
+                }],
+            })
+            .map_err(storage)?;
+        match response.tables.as_slice() {
+            [table] if table.table_id == self.id && table.unprocessed_keys.is_empty() => {
+                Ok(table.items.len())
+            }
+            _ => Err(storage("incomplete pending key lookup")),
+        }
+    }
+
     pub(super) fn journal(
         &self,
         entries: Vec<JournalEntry>,
         claims: &mut Vec<Claim>,
+        header: &mut Header,
     ) -> Result<Vec<TransactWriteAction>> {
         if entries.is_empty() {
             return Err(storage("empty journal"));
@@ -61,6 +97,9 @@ impl Db<'_> {
                 keys.insert(Key::Retirement(a.clone(), id.clone()));
             }
         }
+        // Only a settled lease needs a before-image to distinguish an
+        // effective mutation from a redundant publish or absent delete.
+        let mut settled = (header.summary.state == Status::Idle).then(BTreeMap::new);
         let mut rows = Rows::default();
         for key in keys {
             if let Some(bytes) = self.get(&key.sk(self.t))? {
@@ -68,10 +107,14 @@ impl Db<'_> {
                 if !key.matches_row(&row) {
                     return Err(storage("registry key identity mismatch"));
                 }
+                if let Some(original) = &mut settled {
+                    original.insert(key, bytes);
+                }
                 rows.push(row)?
             }
         }
         let mut r = rows.build()?;
+        let before = r.retiring().len();
         let mut changes = Changes::default();
         for entry in entries {
             if let Err(e) = changes.append(&mut r, entry) {
@@ -87,6 +130,20 @@ impl Db<'_> {
                 return Err(storage("journal exceeds transaction limit"));
             }
         }
+        let count = header
+            .blockers
+            .ok_or_else(|| storage("missing blocker count"))?;
+        let pending = if count > before {
+            self.pending_before(&changes)?
+        } else {
+            0
+        };
+        header.blockers = Some(
+            count
+                .checked_sub(before + pending)
+                .and_then(|n| n.checked_add(r.pending().len() + r.retiring().len()))
+                .ok_or_else(|| storage("invalid blocker count"))?,
+        );
         let mut actions = Vec::new();
         let mut written = BTreeSet::new();
         for (key, (before, after)) in changes.rows {
@@ -111,13 +168,16 @@ impl Db<'_> {
                     .transpose()?;
                 actions.push(self.write(sk, value, Some(condition)));
             } else {
-                actions.push(self.write(
-                    sk,
-                    key.into_row(&r).as_ref().map(pack).transpose()?,
-                    None,
-                ));
+                let original = settled.as_ref().and_then(|rows| rows.get(&key));
+                let value = key.into_row(&r).as_ref().map(pack).transpose()?;
+                if settled.is_some() && original != value.as_ref() {
+                    header.activate();
+                }
+                actions.push(self.write(sk, value, None));
             }
         }
+        #[cfg(test)]
+        tests::pause(tests::Stage::Claims);
         self.verify_claims(claims)?;
         Ok(actions)
     }

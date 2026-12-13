@@ -100,12 +100,64 @@ struct Header {
     #[serde(default)]
     deployment: String,
     etag: String,
+    // Renewal rotates the writer CAS but leaves this snapshot intact.
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    destroy: bool,
+    blockers: Option<usize>,
+    last_journal: Option<stack::engine::Digest>,
+    released: Option<Lease>,
     summary: Summary,
     lease: Option<Lease>,
     candidate: Option<String>,
     spec: Option<spec::Manifest>,
 }
+enum Receipt {
+    Journal(stack::engine::Digest),
+    Release,
+    None,
+}
+
 impl Header {
+    // Release consumes the lease. All other receipts require a live fence,
+    // even when the ordered batch matches a previous writer's digest.
+    fn check_receipt(&self, lease: &Lease, now: u64, receipt: &Receipt) -> Result<bool> {
+        if matches!(receipt, Receipt::Release)
+            && self.lease.is_none()
+            && self
+                .released
+                .as_ref()
+                .is_some_and(|r| r.token == lease.token && r.holder == lease.holder)
+        {
+            return Ok(true);
+        }
+        self.check(lease, now)?;
+        Ok(
+            matches!(receipt, Receipt::Journal(digest) if self.last_journal.as_ref() == Some(digest)),
+        )
+    }
+
+    fn activate(&mut self) {
+        self.summary.state = if self.destroy {
+            Status::Destroying
+        } else {
+            Status::Applying
+        };
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        let count = self
+            .blockers
+            .ok_or_else(|| storage("missing blocker count"))?;
+        if count != 0 {
+            return Err(StateError::PendingNotEmpty(count));
+        }
+        self.summary.state = Status::Idle;
+        self.summary.manager.clone_from(&self.candidate);
+        Ok(())
+    }
+
     fn check(&self, lease: &Lease, now: u64) -> Result<()> {
         if self.lease.as_ref().is_some_and(|l| {
             l.token == lease.token && l.holder == lease.holder && l.expires_at_ms > now
@@ -182,24 +234,52 @@ impl Db<'_> {
         let previous = initial.as_ref().map(|h| h.etag.clone());
         let mut h = initial.unwrap_or_default();
         let now = clock.now_ms();
+        let renewal = matches!(op, RenewLease { .. });
+        let receipt = match &op {
+            ReleaseLease { .. } => Receipt::Release,
+            Journal { entries, .. } => {
+                // Hash the ordered batch directly without buffering pending values.
+                Receipt::Journal(stack::engine::canonical_json_digest(entries).map_err(storage)?)
+            }
+            _ => Receipt::None,
+        };
         let mut actions = vec![];
         let mut response = Response::Unit;
         let mut remove = false;
         let mut claims = vec![];
         let fence = match &op {
             Journal { lease, .. }
+            | FinalizeUnchanged { lease, .. }
             | Commit { lease, .. }
             | RenewLease { lease, .. }
             | CheckLease { lease }
             | ReleaseLease { lease } => Some(lease.clone()),
             _ => None,
         };
-        if let Some(l) = &fence {
-            h.check(l, now)?;
+        if let Some(l) = &fence
+            && h.check_receipt(l, now, &receipt)?
+        {
+            return Ok(Response::Unit);
+        }
+        if h.blockers.is_none()
+            && matches!(
+                op,
+                AcquireLease { .. } | Journal { .. } | Commit { .. } | FinalizeUnchanged { .. }
+            )
+        {
+            h.blockers = Some(if previous.is_none() {
+                0
+            } else {
+                self.count_blockers()?
+            });
         }
         let deadline = h.lease.as_ref().map(|l| l.expires_at_ms);
         match op {
-            GetDeployment { cursor, etag } => return self.read(h, cursor, etag),
+            GetDeployment {
+                cursor,
+                etag,
+                state_only,
+            } => return self.read(h, cursor, etag, state_only),
             ListDeployments { .. } => return Err(storage("invalid list dispatch")),
             AcquireLease {
                 holder,
@@ -227,11 +307,10 @@ impl Db<'_> {
                 };
                 h.lease = Some(l.clone());
                 h.candidate = Some(manager);
-                h.summary.state = if destroy {
-                    Status::Destroying
-                } else {
-                    Status::Applying
-                };
+                h.destroy = destroy;
+                h.released = None;
+                h.last_journal = None;
+                h.activate();
                 response = Response::Lease(l)
             }
             RenewLease { mut lease, ttl_ms } => {
@@ -240,15 +319,46 @@ impl Db<'_> {
                 response = Response::Lease(lease)
             }
             ReleaseLease { .. } => {
-                h.lease = None;
+                h.released = h.lease.take();
                 h.candidate = None;
                 if h.summary.state != Status::Idle {
                     h.summary.state = Status::Failed
                 }
             }
             CheckLease { .. } => return Ok(Response::Unit),
-            Journal { entries, .. } => {
-                actions = self.journal(entries, &mut claims)?;
+            Journal { lease, entries } => {
+                // Planning reads rows separately from the initial header. An
+                // overlapping publish can already have changed those rows.
+                actions = match self.journal(entries, &mut claims, &mut h) {
+                    Ok(actions) => actions,
+                    Err(error) => {
+                        if let Some(current) = self.header()?
+                            && current.check_receipt(&lease, clock.now_ms(), &receipt)?
+                        {
+                            return Ok(Response::Unit);
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Receipt::Journal(intent) = &receipt {
+                    h.last_journal = Some(intent.clone());
+                }
+            }
+            FinalizeUnchanged {
+                generation,
+                spec_digest,
+                ..
+            } => {
+                if generation == 0 || generation != h.summary.generation {
+                    return Err(StateError::GenerationConflict {
+                        expected: h.summary.generation,
+                        actual: generation,
+                    });
+                }
+                if spec_digest != h.summary.spec_digest {
+                    return Err(storage("unchanged deployment digest mismatch"));
+                }
+                h.settle()?;
             }
             Commit {
                 generation,
@@ -267,29 +377,11 @@ impl Db<'_> {
                         actual: generation,
                     });
                 }
-                let mut count = 0;
-                for kind in ["pend", "ret"] {
-                    let mut cursor = None;
-                    loop {
-                        let (rows, next) = self.page(&self.prefix(kind), cursor.as_deref(), 32)?;
-                        count += rows.len();
-                        cursor = next;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                }
-                if count != 0 {
-                    return Err(StateError::PendingNotEmpty(count));
-                }
+                h.settle()?;
                 actions = self.replace_spec(&mut h, generation, &spec_toml_gz)?;
-                h.summary = Summary {
-                    generation,
-                    applied_digest: spec_digest.clone(),
-                    spec_digest,
-                    state: Status::Idle,
-                    manager: h.candidate.clone(),
-                };
+                h.summary.generation = generation;
+                h.summary.applied_digest.clone_from(&spec_digest);
+                h.summary.spec_digest = spec_digest;
             }
             DeleteDeployment => {
                 h.busy(now)?;
@@ -309,6 +401,9 @@ impl Db<'_> {
             h.deployment = token()?;
         }
         h.etag = token()?;
+        if !renewal {
+            h.revision.clone_from(&h.etag);
+        }
         if let Some(l) = &fence
             && deadline.is_none_or(|d| d <= clock.now_ms())
         {
@@ -319,6 +414,8 @@ impl Db<'_> {
         let mut req = self.prepare(previous.clone(), (!remove).then_some(&h), actions)?;
         // A renewal is still subject to the OLD lease. Release must also
         // serialize at the writer with takeover and outstanding publications.
+        #[cfg(test)]
+        tests::pause(tests::Stage::Write);
         let result = if fence.is_some() {
             req.client_request_token = Some(h.etag.clone());
             self.table.transact_write_before(
@@ -328,27 +425,43 @@ impl Db<'_> {
         } else {
             self.table.transact_write(&req).map(drop)
         };
+        #[cfg(test)]
+        let result = result.and_then(|()| tests::transaction_reply());
         if let Err(e) = result.map_err(storage) {
-            self.verify_claims(&claims)?;
-            if let Some(current) = self.header()?
-                && Some(current.etag.clone()) != previous
+            let current = self.header()?;
+            // The unique CAS value and every row were written atomically.
+            // Check our receipt before testing the pre-write ownership claims.
+            if !remove && current.as_ref().is_some_and(|v| v.etag == h.etag) {
+                return Ok(response);
+            }
+            if let Some(current) = current
+                && Some(&current.etag) != previous.as_ref()
             {
                 if let Some(l) = fence {
-                    current.check(&l, clock.now_ms())?
+                    if current.check_receipt(&l, clock.now_ms(), &receipt)? {
+                        return Ok(Response::Unit);
+                    }
                 } else {
                     current.busy(clock.now_ms())?
                 }
             }
+            self.verify_claims(&claims)?;
             return Err(e);
         }
         Ok(response)
     }
 
-    fn read(&self, h: Header, cursor: Option<String>, etag: Option<String>) -> Reply<Registry> {
-        if etag.as_ref().is_some_and(|v| v != &h.etag) || cursor.is_some() && etag.is_none() {
+    fn read(
+        &self,
+        h: Header,
+        cursor: Option<String>,
+        etag: Option<String>,
+        state_only: bool,
+    ) -> Reply<Registry> {
+        if etag.as_ref().is_some_and(|v| v != &h.revision) || cursor.is_some() && etag.is_none() {
             return Err(storage("deployment changed during read"));
         }
-        let spec_toml_gz = if cursor.is_none() {
+        let spec_toml_gz = if !state_only && cursor.is_none() {
             self.read_spec(&h)?
         } else {
             vec![]
@@ -368,12 +481,12 @@ impl Db<'_> {
             .iter()
             .map(|i| unpack::<Row>(payload(i)?))
             .collect::<Result<_>>()?;
-        if self.header()?.map(|v| v.etag).unwrap_or_default() != h.etag {
+        if self.header()?.map(|v| v.revision).unwrap_or_default() != h.revision {
             return Err(storage("deployment changed during read"));
         }
         Ok(Response::Deployment {
             summary: h.summary,
-            etag: h.etag,
+            etag: h.revision,
             rows,
             next,
             spec_toml_gz,

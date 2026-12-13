@@ -320,6 +320,17 @@ impl DeploymentRecord {
                 self.unpublish(&addr);
             }
             JournalEntry::ReplacementCreated { addr, item, old } => {
+                // A replay can arrive after the replacement was published.
+                // Both complete rows must match, including dependency bindings.
+                if !self.pending.contains_key(&addr)
+                    && self.inventory.get(&addr) == Some(&item)
+                    && self
+                        .retiring
+                        .get(&(addr.clone(), old.id.clone()))
+                        .is_some_and(|row| row.old == old)
+                {
+                    return Ok(());
+                }
                 self.check_identity(&addr, &item.id)?;
                 self.check_identity(&addr, &old.id)?;
                 if item.id == old.id {
@@ -435,6 +446,18 @@ pub trait StackStatePort: Send + Sync {
         lease: &Lease,
         entry: JournalEntry,
     ) -> Result<(), StateError>;
+
+    /// Publish a successful unchanged plan under the same generation.
+    /// Stores without deployment summaries only need to fence completion.
+    async fn finalize_unchanged(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+        _generation: u64,
+        _spec_digest: &Digest,
+    ) -> Result<(), StateError> {
+        self.check_lease(target, lease).await
+    }
 
     /// Finalizes a generation after all mutations have settled (`pending` and `retiring` must be empty).
     async fn commit(
