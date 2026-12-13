@@ -270,7 +270,7 @@ fn direct_io_submit_batch_linked_ordering_validation_and_aligned_tear_rmw() -> R
     Ok(())
 }
 
-mod ring_wait_tests {
+pub(super) mod ring_wait_tests {
     use super::super::ring_wait::{
         FailStopPolicy, FailStopReason, InFlightGuard, ReapedCqe, RingWaitDriver,
         is_transient_wait_error, wait_and_reap,
@@ -294,6 +294,32 @@ mod ring_wait_tests {
             guard.record_accepted();
         }
         guard
+    }
+
+    pub(in crate::device::direct_io) fn cancel_after_wait_error(
+        codes: &[i32],
+        index: usize,
+        error: Errno,
+    ) -> io::Result<super::BatchResults> {
+        let mut ready: Vec<_> = codes
+            .iter()
+            .enumerate()
+            .map(|(idx, &result)| ReapedCqe {
+                user_data: idx as u64,
+                result,
+            })
+            .collect();
+        let mut cancelled = ready.split_off(index);
+        cancelled.reverse();
+        let mut driver = MockRingDriver::new(
+            vec![WaitStep::Err(error.into(), ready)],
+            Some(CancelAction::Ok(cancelled)),
+        );
+        let fail_stop = RecordingFailStop::new(Arc::new(AtomicBool::new(false)));
+        let results = wait_and_reap(&mut driver, armed_guard(codes.len(), &fail_stop))?;
+        assert_eq!(driver.cancel_calls, 1);
+        assert!(fail_stop.events().is_empty());
+        Ok(results)
     }
 
     enum WaitStep {
@@ -496,12 +522,12 @@ mod ring_wait_tests {
             )],
             Some(CancelAction::Ok(vec![
                 ReapedCqe {
-                    user_data: 1,
+                    user_data: 2,
                     result: canceled,
                 },
                 ReapedCqe {
-                    user_data: 2,
-                    result: canceled,
+                    user_data: 1,
+                    result: -Errno::NOSPC.raw_os_error(),
                 },
             ])),
         );
@@ -510,10 +536,14 @@ mod ring_wait_tests {
         assert_eq!(driver.cancel_calls, 1);
         assert!(fail_stop.events().is_empty());
         assert_eq!(res.len(), 3);
+        assert_eq!(
+            res.wait_error.as_ref().and_then(io::Error::raw_os_error),
+            Some(Errno::IO.raw_os_error())
+        );
         res.check_exact(0, PAGE_BYTES)?;
         assert_eq!(
             res.result(1).err().and_then(|e| e.raw_os_error()),
-            Some(Errno::CANCELED.raw_os_error())
+            Some(Errno::NOSPC.raw_os_error())
         );
         assert_eq!(
             res.result(2).err().and_then(|e| e.raw_os_error()),
@@ -547,6 +577,10 @@ mod ring_wait_tests {
         let res = wait_and_reap(&mut driver, armed_guard(2, &fail_stop))?;
         assert_eq!(driver.cancel_calls, 0);
         assert!(fail_stop.events().is_empty());
+        assert_eq!(
+            res.wait_error.as_ref().and_then(io::Error::raw_os_error),
+            Some(Errno::FAULT.raw_os_error())
+        );
         res.check_exact(0, PAGE_BYTES)?;
         assert_eq!(res.result(1)?, 0);
         Ok(())
