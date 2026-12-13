@@ -708,13 +708,18 @@ class WorkflowTests(unittest.TestCase):
         metadata = _metadata()
         backend = "crates/vector/src/lib.rs"
         web = "crates/dashboard/web/package-lock.json"
+        website = "apps/website/app/page.tsx"
         verify = planning.verify_results
 
         for paths, main, has_web, has_build in (
-            ([backend], False, False, True), ([web], False, True, True),
-            ([backend, web], False, True, True), (["README.md"], False, False, False),
-            (["unknown/path"], False, True, True), ([], True, True, True),
+            ([backend], False, False, True),
+            ([web], False, True, True),
+            ([backend, web], False, True, True),
+            (["README.md"], False, False, False),
+            (["unknown/path"], False, True, True),
+            ([], True, True, True),
             ([affected.CONSOLE_AUDIT_SCRIPT], False, True, False),
+            ([website], False, False, False),
             (["crates/dashboard/web/vite.config.ts"], False, True, True),
             (["crates/dashboard/ui/favicon.svg"], False, True, True),
         ):
@@ -724,7 +729,7 @@ class WorkflowTests(unittest.TestCase):
                 outputs.update(local_test="success" if outputs["packed"] == "true" else "skipped")
                 self.assertEqual(outputs["web"], str(has_web).lower())
                 self.assertEqual(outputs["build"], str(has_build).lower())
-                if paths == [web]:
+                if paths in ([web], [website], ["README.md"]):
                     self.assertEqual(outputs["clippy_scope"], "")
                 plan = json.loads(outputs["plan"])
                 active = [i for i, a in enumerate(plan["assignments"], 1) if a]
@@ -738,39 +743,73 @@ class WorkflowTests(unittest.TestCase):
                 results["build"]["outputs"] = {"active_jobs": json.dumps(active, separators=(",", ":"))}
                 verify(results)
                 for key in ("base_sha", "head_sha", "revision"):
-                    stale = outputs | {"plan": json.dumps(plan | {"scope": scope | {key: "stale"}, **planning.expected(scope, plan)})}
+                    stale = outputs | {"plan": json.dumps(plan | {"scope": scope | {key: "stale"}})}
                     with self.assertRaises(SystemExit):
                         verify(results | {"lint": {"result": "success", "outputs": stale}})
-                for job in results:
-                    for status in ("cancelled", "failure", "skipped", "success"):
-                        if status != results[job]["result"]:
-                            with self.assertRaises(SystemExit):
-                                verify(results | {job: results[job] | {"result": status}})
-                for field in ("web", "build", "plan", "lint", "lint_ui", "build_ui"):
-                    with self.assertRaises(KeyError):
-                        verify(results | {"lint": {"result": "success", "outputs":
-                               {k: v for k, v in outputs.items() if k != field}}})
-                if outputs["packed"] == "true":
-                    packed = {**results, "build": {"result": "skipped"}, "test": {"result": "skipped"}}
-                    for outcome in ("success", "failure", "skipped", "cancelled"):
-                        packed["lint"] = {"result": "success", "outputs": outputs | dict(packed="true", local_test=outcome)}
-                        if outcome == "success":
-                            verify(packed)
-                        else:
-                            with self.assertRaises(SystemExit):
-                                verify(packed)
                 if main:
-                    for source, job in (("format", "lint"), ("clippy", "lint"), ("archive", "build"),
-                                        ("web", "web"), ("test (1)", "test"), ("test (2)", "test")):
-                        with self.subTest(failure=source), self.assertRaises(SystemExit):
-                            verify(results | {job: results[job] | {"result": "failure"}})
-                if has_build:
-                    invalid = ["", "[]", "[3]", "[1,1]"]
-                    if len(active) > 1:
-                        invalid.extend(json.dumps([job]) for job in active)
-                    for bad in invalid:
-                        with self.assertRaises(SystemExit):
-                            verify(results | {"build": {"result": "success", "outputs": {"active_jobs": bad}}})
+                    skipped = {"result": "skipped", "outputs": {}}
+                    cascade = results | {"build": skipped, "test": skipped}
+                    with self.assertRaisesRegex(SystemExit, "build ended with skipped, expected success"):
+                        verify(cascade)
+                    with self.assertRaisesRegex(SystemExit, "lint ended with failure, expected success"):
+                        verify(cascade | {"lint": {"result": "failure", "outputs": {}}})
+                # The remaining cases mutate only job results and outputs. Reuse the
+                # validated plan without rereading timings and budgets for each case.
+                with mock.patch.object(planning, "validate", lambda candidate: self.assertEqual(candidate, plan)):
+                    self._check_gate_results(results, active, main, has_build)
+
+    def _check_gate_results(self, results, active, main, has_build):
+        verify = planning.verify_results
+        outputs = results["lint"]["outputs"]
+
+        def check_lint(values):
+            verify(results | {"lint": {"result": "success", "outputs": values}})
+
+        for job in results:
+            for status in ("cancelled", "failure", "skipped", "success"):
+                if status != results[job]["result"]:
+                    with self.assertRaisesRegex(SystemExit, f"{job} ended with {status}"):
+                        verify(results | {job: {"result": status, "outputs": {}}})
+        stripped = {k: v for k, v in outputs.items() if k != "clippy_scope"}
+        if outputs["clippy_scope"] == "":
+            check_lint(stripped)
+        else:
+            with self.assertRaisesRegex(SystemExit, "clippy_scope"):
+                check_lint(stripped)
+        for invalid_scope in (None, "-p unexpected"):
+            with self.assertRaisesRegex(SystemExit, "clippy_scope"):
+                check_lint(outputs | {"clippy_scope": invalid_scope})
+        for field in ("web", "build", "plan", "lint", "lint_ui", "build_ui", "metrics", "packed", "local_test"):
+            with self.assertRaisesRegex(SystemExit, f"lint output: {field}"):
+                check_lint({k: v for k, v in outputs.items() if k != field})
+        if main:
+            for missing in (None, {}, {"plan": None}, {"plan": ""}, {"plan": "{"}):
+                with self.assertRaisesRegex(SystemExit, "lint output.*plan"):
+                    check_lint(missing)
+            for missing in ({}, {"outputs": {}}, {"outputs": {"active_jobs": None}}):
+                with self.assertRaisesRegex(SystemExit, "build output.*active_jobs"):
+                    verify(results | {"build": {"result": "success", **missing}})
+        if outputs["packed"] == "true":
+            packed = {**results, "build": {"result": "skipped"}, "test": {"result": "skipped"}}
+            for outcome in ("success", "failure", "skipped", "cancelled"):
+                packed["lint"] = {"result": "success", "outputs": outputs | dict(packed="true", local_test=outcome)}
+                if outcome == "success":
+                    verify(packed)
+                else:
+                    with self.assertRaises(SystemExit):
+                        verify(packed)
+        if main:
+            for source, job in (("format", "lint"), ("clippy", "lint"), ("archive", "build"),
+                                ("web", "web"), ("test (1)", "test"), ("test (2)", "test")):
+                with self.subTest(failure=source), self.assertRaises(SystemExit):
+                    verify(results | {job: results[job] | {"result": "failure"}})
+        if has_build:
+            invalid = ["", "[]", "[3]", "[1,1]"]
+            if len(active) > 1:
+                invalid.extend(json.dumps([job]) for job in active)
+            for bad in invalid:
+                with self.assertRaises(SystemExit):
+                    verify(results | {"build": {"result": "success", "outputs": {"active_jobs": bad}}})
 
     def test_check_names_cancellation_and_failure_propagation(self) -> None:
         self.assertEqual([ci_policy.PR_JOBS[j] for j in ci_policy.REQUIRED_GATES],
@@ -1232,38 +1271,46 @@ class CacheReplayTests(unittest.TestCase):
                 return subprocess.run(["sccache", *args], env=env | extra, cwd=tmp, timeout=15,
                                       capture_output=True, check=True).stdout
 
+            def replay(hits):
+                run("--zero-stats")
+                start = time.monotonic()
+                for name, expr in (("base", "2" if scenario == "shared" else "1"),
+                                   ("leaf", "base::value()+2" if scenario == "leaf" else "base::value()+1"),
+                                   ("peer", "base::value()")):
+                    (root / f"{name}.rs").write_text("pub fn value()->u32{" + expr + "}")
+                    args = [] if name == "base" else ["--extern", f"base={root}/libbase.rlib"]
+                    if scenario == "global":
+                        args.extend(["-C", "opt-level=1"])
+                    out = root / f"lib{name}.rlib"
+                    out.unlink(missing_ok=True)
+                    run("rustc", "--crate-name", name, "--crate-type", "rlib", "--emit=dep-info,link",
+                        "--out-dir", tmp, *args, name + ".rs")
+                    self.assertGreater(out.stat().st_size, 0)
+                stats = json.loads(run("--show-stats", "--stats-format=json"))["stats"]
+                self.assertEqual(sum(stats["cache_hits"]["counts"].values()), hits, scenario)
+                self.assertEqual(sum(stats["cache_misses"]["counts"].values()), 3 - hits, scenario)
+                if scenario != "cold":
+                    self.assertEqual(set(calls), {"GetCacheEntryDownloadURL"})
+                print(f"loopback {scenario} hits={hits}/3 bytes={sum(sizes)} wall={time.monotonic()-start:.3f}s")
+                calls.clear()
+                sizes.clear()
+
             try:
                 self.assertIn(compiler.VERSION, run("--version").decode())
-                for scenario, hits in (("cold", 0), ("warm", 3), ("leaf", 2), ("shared", 0),
-                                       ("global", 0), ("corrupt", 0), ("outage", 0)):
-                    calls.clear()
-                    sizes.clear()
-                    env["SCCACHE_SERVER_UDS"] = str(root / scenario)
+                # Reuse compiler discovery and hashing across read-only replays.
+                # Only the cold server may populate the loopback cache.
+                readonly = (("warm", 3), ("leaf", 2), ("shared", 0), ("global", 0),
+                            ("corrupt", 0), ("outage", 0))
+                for mode, cases in (("READ_WRITE", (("cold", 0),)), ("READ_ONLY", readonly)):
+                    scenario = "startup"
+                    env["SCCACHE_SERVER_UDS"] = str(root / mode)
                     run("--start-server", SCCACHE_GHA_ENABLED="on", ACTIONS_CACHE_SERVICE_V2="true",
-                        SCCACHE_GHA_RW_MODE="READ_WRITE" if scenario == "cold" else "READ_ONLY",
-                        ACTIONS_RUNTIME_TOKEN="fixture", ACTIONS_RESULTS_URL=url)
+                        SCCACHE_GHA_RW_MODE=mode, ACTIONS_RUNTIME_TOKEN="fixture", ACTIONS_RESULTS_URL=url)
                     try:
-                        start = time.monotonic()
-                        for name, expr in (("base", "2" if scenario == "shared" else "1"),
-                                           ("leaf", "base::value()+2" if scenario == "leaf" else "base::value()+1"),
-                                           ("peer", "base::value()")):
-                            (root / f"{name}.rs").write_text("pub fn value()->u32{" + expr + "}")
-                            args = [] if name == "base" else ["--extern", f"base={root}/libbase.rlib"]
-                            if scenario == "global":
-                                args.extend(["-C", "opt-level=1"])
-                            out = root / f"lib{name}.rlib"
-                            out.unlink(missing_ok=True)
-                            run("rustc", "--crate-name", name, "--crate-type", "rlib", "--emit=dep-info,link",
-                                "--out-dir", tmp, *args, name + ".rs")
-                            self.assertGreater(out.stat().st_size, 0)
-                        stats = json.loads(run("--show-stats", "--stats-format=json"))["stats"]
+                        for scenario, hits in cases:
+                            replay(hits)
                     finally:
                         run("--stop-server")
-                    self.assertEqual(sum(stats["cache_hits"]["counts"].values()), hits, scenario)
-                    self.assertEqual(sum(stats["cache_misses"]["counts"].values()), 3 - hits, scenario)
-                    if scenario != "cold":
-                        self.assertEqual(set(calls), {"GetCacheEntryDownloadURL"})
-                    print(f"loopback {scenario} hits={hits}/3 bytes={sum(sizes)} wall={time.monotonic()-start:.3f}s")
             finally:
                 server.shutdown()
 
@@ -1305,7 +1352,10 @@ class TierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unclassified"):
             tiers.validate_inventory(data, [set()])
         nightly = {"bin " + name for name in tiers.heavy_cases()}
-        self.assertEqual(len(nightly), 5)
+        self.assertEqual(len(nightly), 6)
+        routed = "approval::table_kv::page_budget_tests::routed_tkv1_throughput"
+        self.assertIn("bin " + routed, nightly)
+        tiers.validate_inventory({"rust-suites": {"pool": {"testcases": {routed: cases["new"]}}}}, [set()])
         tiers.check_heavy(nightly)
         nightly.pop()
         with self.assertRaises(ValueError):
@@ -1335,7 +1385,10 @@ class TierTests(unittest.TestCase):
             (crate / "src").mkdir(parents=True)
             (crate / "tests").mkdir()
             (root / "Cargo.toml").write_text('[workspace]\nmembers=["apps/*"]\nresolver="3"\n')
-            (crate / "Cargo.toml").write_text('[package]\nname="orchard"\nversion="0.1.0"\nedition="2024"\n')
+            # The integration suite runs the executable. No empty unit harness is needed.
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname="orchard"\nversion="0.1.0"\nedition="2024"\n'
+                '[[bin]]\nname="orchard"\npath="src/main.rs"\ntest=false\n')
             (crate / "src/main.rs").write_text('fn main() { println!("fruit"); }')
             (crate / "tests/fruit.txt").write_text("fruit")
             (crate / "tests/harvest.rs").write_text(
@@ -1353,7 +1406,8 @@ class TierTests(unittest.TestCase):
                                         for profile, case in (("heavy", "soak"), ("durability", "restart"))))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("SCCACHE_", "RUSTC_", "CARGO_TARGET_"))}
             # Keep this dependency-free fixture off the concurrent workspace build's package lock.
-            env.update(CARGO_NET_OFFLINE="true", CARGO_HOME=str(root / ".cargo-home"))
+            env.update(CARGO_NET_OFFLINE="true", CARGO_HOME=str(root / ".cargo-home"),
+                       CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
                     tiers, "CONFIG", config), mock.patch.object(
                     planning, "load_timings", return_value=dict(timing.load_timings(), profile_sample={
@@ -1426,7 +1480,9 @@ class TierTests(unittest.TestCase):
         limits = tiers.budgets(tiers.CONFIG.read_text())
         heavy = len(tiers.heavy_cases())
         costs = timing.profile_costs(sample, limits, heavy)
-        self.assertAlmostEqual(costs["heavy"], 818.909)
+        # The original five-case schedule costs 818.909s. Each additional unmeasured
+        # case is charged at the existing heavy deadline.
+        self.assertAlmostEqual(costs["heavy"], 818.909 + (heavy - 5) * limits["heavy"])
         self.assertGreater(costs["durability"], 0)
         for profile in ("fast", "durability", "heavy"):
             with self.assertRaises(ValueError):
@@ -1491,9 +1547,9 @@ class TierTests(unittest.TestCase):
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
         outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
         outputs.update(packed="true", local_test="failure" if result.returncode else "success")
-        results = {"lint": {"outputs": outputs, "result": "failure"}}
-        with self.assertRaisesRegex(SystemExit, "packed"):
-            planning.verify_results(results)
+        for status, message in (("failure", "lint ended with failure"), ("success", "packed")):
+            with self.assertRaisesRegex(SystemExit, message):
+                planning.verify_results({"lint": {"outputs": outputs, "result": status}})
 
 
 class ExecutionTests(unittest.TestCase):
@@ -1572,6 +1628,41 @@ class ExecutionTests(unittest.TestCase):
     def test_parallel_cli_fails_when_any_command_fails(self) -> None:
         self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["true"]}), 0)
         self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["false"]}), 1)
+
+    def test_lint_isolates_selected_pipeline_tests_and_reports_all_results(self) -> None:
+        parallel = ["dag", "workspace-hack"]
+        pipeline_only = ["pipeline-tests"]
+        for dag, pipeline_tests, exit_code, groups in (
+            (True, True, 0, [pipeline_only, parallel]),
+            (True, True, 124, [pipeline_only, parallel]),
+            (True, False, 0, [parallel]),
+            (False, True, 0, [pipeline_only]),
+        ):
+            with self.subTest(dag=dag, pipeline_tests=pipeline_tests, exit_code=exit_code):
+                scope = dict(dag=dag, pipeline_tests=pipeline_tests, affected_tests=False,
+                             workflow=False, full=False, clippy_packages=[], console=False, smoke=False)
+                plan = {"scope": scope, "phase_seconds": ci_policy.PHASE_SECONDS}
+
+                def execute(label, *args, **kwargs):
+                    return exit_code if label == "pipeline-tests" else 0
+
+                with (mock.patch.dict(os.environ, CI_PLAN=json.dumps(plan)),
+                      mock.patch.object(lint, "validate"),
+                      mock.patch.object(runner, "_run_prefixed", side_effect=execute) as run,
+                      mock.patch.object(runner, "run_parallel", wraps=runner.run_parallel) as launch,
+                      mock.patch.object(runner, "write_job_summary") as summary,
+                      mock.patch("sys.stderr") as stderr):
+                    self.assertEqual(lint.main(), int(bool(exit_code)))
+                self.assertEqual(run.call_args_list[0].args[0], "fetch")
+                self.assertEqual([[name for name, _ in call.args[0]] for call in launch.call_args_list], groups)
+                summary.assert_called_once()
+                phases = summary.call_args.args[0]["phases"]
+                self.assertCountEqual([p["phase"] for p in phases], list(lint.commands(scope)))
+                if pipeline_tests:
+                    self.assertEqual(run.call_args_list[1].kwargs["budget"], 60)
+                    self.assertEqual((phases[0]["phase"], phases[0]["exit_code"]), ("pipeline-tests", exit_code))
+                if exit_code:
+                    stderr.write.assert_any_call("ERROR: failed: pipeline-tests")
 
     def test_partition_errors_prove_exactly_once(self) -> None:
         full = {"b t1", "b t2", "b t3"}

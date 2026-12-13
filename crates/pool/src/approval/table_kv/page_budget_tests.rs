@@ -382,7 +382,7 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
 }
 
 #[test]
-#[ignore = "manual routed TKV1 projection throughput comparison"]
+#[ignore = "heavy: routed TKV1 projection throughput comparison"]
 fn routed_tkv1_throughput() -> Result<()> {
     let mut samples = Vec::new();
     for _ in 0..7 {
