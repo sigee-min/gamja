@@ -743,65 +743,73 @@ class WorkflowTests(unittest.TestCase):
                 results["build"]["outputs"] = {"active_jobs": json.dumps(active, separators=(",", ":"))}
                 verify(results)
                 for key in ("base_sha", "head_sha", "revision"):
-                    stale = outputs | {"plan": json.dumps(plan | {"scope": scope | {key: "stale"}, **planning.expected(scope, plan)})}
+                    stale = outputs | {"plan": json.dumps(plan | {"scope": scope | {key: "stale"}})}
                     with self.assertRaises(SystemExit):
                         verify(results | {"lint": {"result": "success", "outputs": stale}})
-                for job in results:
-                    for status in ("cancelled", "failure", "skipped", "success"):
-                        if status != results[job]["result"]:
-                            with self.assertRaises(SystemExit):
-                                verify(results | {job: results[job] | {"result": status}})
-                stripped = {
-                    k: v for k, v in outputs.items() if k != "clippy_scope" and v != ""
-                }
-                if outputs["clippy_scope"] == "":
-                    verify(results | {"lint": results["lint"] | {"outputs": stripped}})
-                else:
-                    with self.assertRaisesRegex(SystemExit, "clippy_scope"):
-                        verify(
-                            results | {"lint": results["lint"] | {"outputs": stripped}}
-                        )
-                for invalid_scope in (None, "-p unexpected"):
-                    invalid_outputs = outputs | {"clippy_scope": invalid_scope}
-                    with self.assertRaisesRegex(SystemExit, "clippy_scope"):
-                        verify(
-                            results
-                            | {"lint": results["lint"] | {"outputs": invalid_outputs}}
-                        )
-                for field in (
-                    "web",
-                    "build",
-                    "plan",
-                    "lint",
-                    "lint_ui",
-                    "build_ui",
-                    "metrics",
-                    "packed",
-                ):
-                    with self.assertRaises(KeyError):
-                        verify(results | {"lint": {"result": "success", "outputs":
-                               {k: v for k, v in outputs.items() if k != field}}})
-                if outputs["packed"] == "true":
-                    packed = {**results, "build": {"result": "skipped"}, "test": {"result": "skipped"}}
-                    for outcome in ("success", "failure", "skipped", "cancelled"):
-                        packed["lint"] = {"result": "success", "outputs": outputs | dict(packed="true", local_test=outcome)}
-                        if outcome == "success":
-                            verify(packed)
-                        else:
-                            with self.assertRaises(SystemExit):
-                                verify(packed)
                 if main:
-                    for source, job in (("format", "lint"), ("clippy", "lint"), ("archive", "build"),
-                                        ("web", "web"), ("test (1)", "test"), ("test (2)", "test")):
-                        with self.subTest(failure=source), self.assertRaises(SystemExit):
-                            verify(results | {job: results[job] | {"result": "failure"}})
-                if has_build:
-                    invalid = ["", "[]", "[3]", "[1,1]"]
-                    if len(active) > 1:
-                        invalid.extend(json.dumps([job]) for job in active)
-                    for bad in invalid:
-                        with self.assertRaises(SystemExit):
-                            verify(results | {"build": {"result": "success", "outputs": {"active_jobs": bad}}})
+                    skipped = {"result": "skipped", "outputs": {}}
+                    cascade = results | {"build": skipped, "test": skipped}
+                    with self.assertRaisesRegex(SystemExit, "build ended with skipped, expected success"):
+                        verify(cascade)
+                    with self.assertRaisesRegex(SystemExit, "lint ended with failure, expected success"):
+                        verify(cascade | {"lint": {"result": "failure", "outputs": {}}})
+                # The remaining cases mutate only job results and outputs. Reuse the
+                # validated plan without rereading timings and budgets for each case.
+                with mock.patch.object(planning, "validate", lambda candidate: self.assertEqual(candidate, plan)):
+                    self._check_gate_results(results, active, main, has_build)
+
+    def _check_gate_results(self, results, active, main, has_build):
+        verify = planning.verify_results
+        outputs = results["lint"]["outputs"]
+
+        def check_lint(values):
+            verify(results | {"lint": {"result": "success", "outputs": values}})
+
+        for job in results:
+            for status in ("cancelled", "failure", "skipped", "success"):
+                if status != results[job]["result"]:
+                    with self.assertRaisesRegex(SystemExit, f"{job} ended with {status}"):
+                        verify(results | {job: {"result": status, "outputs": {}}})
+        stripped = {k: v for k, v in outputs.items() if k != "clippy_scope"}
+        if outputs["clippy_scope"] == "":
+            check_lint(stripped)
+        else:
+            with self.assertRaisesRegex(SystemExit, "clippy_scope"):
+                check_lint(stripped)
+        for invalid_scope in (None, "-p unexpected"):
+            with self.assertRaisesRegex(SystemExit, "clippy_scope"):
+                check_lint(outputs | {"clippy_scope": invalid_scope})
+        for field in ("web", "build", "plan", "lint", "lint_ui", "build_ui", "metrics", "packed", "local_test"):
+            with self.assertRaisesRegex(SystemExit, f"lint output: {field}"):
+                check_lint({k: v for k, v in outputs.items() if k != field})
+        if main:
+            for missing in (None, {}, {"plan": None}, {"plan": ""}, {"plan": "{"}):
+                with self.assertRaisesRegex(SystemExit, "lint output.*plan"):
+                    check_lint(missing)
+            for missing in ({}, {"outputs": {}}, {"outputs": {"active_jobs": None}}):
+                with self.assertRaisesRegex(SystemExit, "build output.*active_jobs"):
+                    verify(results | {"build": {"result": "success", **missing}})
+        if outputs["packed"] == "true":
+            packed = {**results, "build": {"result": "skipped"}, "test": {"result": "skipped"}}
+            for outcome in ("success", "failure", "skipped", "cancelled"):
+                packed["lint"] = {"result": "success", "outputs": outputs | dict(packed="true", local_test=outcome)}
+                if outcome == "success":
+                    verify(packed)
+                else:
+                    with self.assertRaises(SystemExit):
+                        verify(packed)
+        if main:
+            for source, job in (("format", "lint"), ("clippy", "lint"), ("archive", "build"),
+                                ("web", "web"), ("test (1)", "test"), ("test (2)", "test")):
+                with self.subTest(failure=source), self.assertRaises(SystemExit):
+                    verify(results | {job: results[job] | {"result": "failure"}})
+        if has_build:
+            invalid = ["", "[]", "[3]", "[1,1]"]
+            if len(active) > 1:
+                invalid.extend(json.dumps([job]) for job in active)
+            for bad in invalid:
+                with self.assertRaises(SystemExit):
+                    verify(results | {"build": {"result": "success", "outputs": {"active_jobs": bad}}})
 
     def test_check_names_cancellation_and_failure_propagation(self) -> None:
         self.assertEqual([ci_policy.PR_JOBS[j] for j in ci_policy.REQUIRED_GATES],
@@ -1522,9 +1530,9 @@ class TierTests(unittest.TestCase):
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
         outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
         outputs.update(packed="true", local_test="failure" if result.returncode else "success")
-        results = {"lint": {"outputs": outputs, "result": "failure"}}
-        with self.assertRaisesRegex(SystemExit, "packed"):
-            planning.verify_results(results)
+        for status, message in (("failure", "lint ended with failure"), ("success", "packed")):
+            with self.assertRaisesRegex(SystemExit, message):
+                planning.verify_results({"lint": {"outputs": outputs, "result": status}})
 
 
 class ExecutionTests(unittest.TestCase):
