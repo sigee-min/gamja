@@ -351,7 +351,29 @@ impl K4Fixture {
         Ok(buf)
     }
 
-    fn kv_key_set_across_all_shards(&self) -> BTreeSet<Vec<u8>> {
+    fn assert_empty_cas(&self) {
+        for shard in self.router.shards().iter() {
+            let blob = shard.pool().blob();
+            let fabric = blob.fabric().unwrap();
+            let cas = fabric.cas_index();
+            assert_eq!(cas.live_bytes(), 0, "shard {}", shard.shard_id);
+            for id in fabric
+                .directory()
+                .list_slab_ids(None, usize::MAX)
+                .into_iter()
+                .chain([fabric.active_slab_id()])
+            {
+                assert_eq!(
+                    cas.slab_live_extents(id).unwrap_or_default(),
+                    0,
+                    "shard {} slab {id:?} retained references",
+                    shard.shard_id
+                );
+            }
+        }
+    }
+
+    fn kv_key_set_across_all_shards(&self) -> BTreeSet<(u32, Vec<u8>)> {
         let mut keys = BTreeSet::new();
         for shard in self.router.shards().iter() {
             let snap = shard.raw_store().snapshot().unwrap();
@@ -359,7 +381,7 @@ impl K4Fixture {
             loop {
                 let page = snap.scan_prefix(b"", cursor.as_deref(), 128).unwrap();
                 for (k, _) in &page.entries {
-                    keys.insert(k.clone());
+                    keys.insert((shard.shard_id, k.clone()));
                 }
                 let Some(next) = page.next_cursor.clone() else {
                     break;
@@ -976,7 +998,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         let mut stack_rows = 0usize;
         let mut branch_hist = 0usize;
         let mut member_data_copies = 0usize;
-        for k in after.difference(&before) {
+        for (_, k) in after.difference(&before) {
             if k.starts_with(BRANCH_META_PREFIX)
                 || k.starts_with(BRANCH_PIN_PREFIX)
                 || k.starts_with(BRANCH_STATE_PREFIX)
@@ -1003,7 +1025,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         }
         let branch_core = after
             .difference(&before)
-            .filter(|k| k.starts_with(BRANCH_META_PREFIX))
+            .filter(|(_, k)| k.starts_with(BRANCH_META_PREFIX))
             .count();
         (
             branch_core,
@@ -1751,9 +1773,41 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     let west = StackAuthContext::new("alice", "root", "us-west-2");
     let other = StackAuthContext::new("alice", "other", "us-east-1");
     let name = "scope-crash";
+    // Provision the persistent registry and history-index markers before measuring.
+    let reg = &fx.stack.registry;
+    assert!(reg.get(&east, name).unwrap().is_none());
+    for shard in fx.router.shards().iter() {
+        shard.branch_store().backfill_history_index().unwrap();
+    }
+    let mut expected_keys = fx.kv_key_set_across_all_shards();
+    fx.assert_empty_cas();
+    let mut check_cleanup = |stack: &contracts::branch_stack::StackRef| {
+        // Pool retains one Released fence per cut so even a later lease cannot
+        // resurrect this incarnation. No pin, member, registry or other key may remain.
+        let [member] = stack.members.as_slice() else {
+            panic!("expected one bucket member");
+        };
+        let shard = fx.router.shard_by_id(member.shard_id).unwrap();
+        let branches = shard.branch_store();
+        assert!(
+            branches
+                .get_snapshot_anchor(&stack.stack_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            branches.anchor_snapshot_cut(&stack.stack_id, AsOfPoint::Latest, None, u64::MAX),
+            Err(Error::Conflict(_))
+        ));
+        assert!(expected_keys.insert((
+            member.shard_id,
+            contracts::branch_cow::branch_anchor_key(&stack.stack_id),
+        )));
+        assert_eq!(fx.kv_key_set_across_all_shards(), expected_keys);
+        fx.assert_empty_cas();
+    };
     let crashing = crashing_stack(&fx);
     crashing.create(&east, scoped_req(name)).unwrap_err();
-    let reg = &fx.stack.registry;
     let before = reg.get(&east, name).unwrap().unwrap();
     assert_eq!(before.stack.state, StackState::Creating);
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
@@ -1794,6 +1848,7 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     assert_eq!(fx.stack.get(&east, name), Err(absent));
     assert!(reg.get(&east, name).unwrap().is_none());
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+    check_cleanup(&stale.stack);
     let recreated = fx.stack.create(&west, scoped_req(name)).unwrap();
     assert_ne!(stale.stack.stack_id, recreated.stack_id);
     assert_eq!(
@@ -1814,6 +1869,7 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     }
     assert_eq!(fx.stack.get(&west, name).unwrap(), recreated);
     fx.stack.delete(&west, name).unwrap();
+    check_cleanup(&recreated);
     assert!(reg.get(&west, name).unwrap().is_none());
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
 }
