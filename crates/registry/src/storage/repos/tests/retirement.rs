@@ -2,6 +2,7 @@ use super::*;
 use crate::manifest::{self, Orphan};
 use contracts::slab::SlabPort;
 use storage::blobs;
+mod settlement;
 
 fn registry(shard: &pool::MicroStoreShard) -> model::Result<State> {
     let (store, bridge) = shard.engine_composition_store();
@@ -192,15 +193,22 @@ fn check_interrupted_upload(state: &Arc<State>, shard: usize, proof: &str) {
 
 #[test]
 fn interrupted_manifest_delete_survives_four_shard_promotion() -> model::Result<()> {
-    promotion(false)
+    promotion(CrashCase::Manifest)
 }
 
 #[test]
 fn interrupted_blob_publication_survives_four_shard_promotion() -> model::Result<()> {
-    promotion(true)
+    promotion(CrashCase::Blob)
 }
 
-fn promotion(layers: bool) -> model::Result<()> {
+enum CrashCase {
+    Manifest,
+    Blob,
+    Settlement,
+}
+fn promotion(case: CrashCase) -> model::Result<()> {
+    let layers = matches!(case, CrashCase::Blob);
+    let settlement = matches!(case, CrashCase::Settlement);
     const ROOT: &str = "REGISTRY_RETIREMENT_CRASH_ROOT";
     const EXIT: i32 = 73;
     if let Some(root) = std::env::var_os(ROOT) {
@@ -229,6 +237,11 @@ fn promotion(layers: bool) -> model::Result<()> {
         for (i, shard) in primary.router.shards().iter().enumerate() {
             let mut state = registry(shard)?;
             state.config.upload_ttl = Duration::ZERO;
+            if settlement {
+                let (object, id) = settlement::interrupt(Arc::new(state), i);
+                evidence.push((object, Vec::new(), id));
+                continue;
+            }
             if layers {
                 if i == 3 {
                     let other = novel_scope(shard)?;
@@ -390,6 +403,11 @@ fn promotion(layers: bool) -> model::Result<()> {
     let workers = promoted.start();
     for (i, shard) in promoted.router.shards().iter().enumerate() {
         let state = Arc::new(registry(shard)?);
+        if settlement {
+            settlement::resume(&state, i, &evidence[i].0, &evidence[i].2);
+            objects.push(evidence[i].0.clone());
+            continue;
+        }
         if layers {
             if i == 3 {
                 let other = novel_scope(shard)?;
@@ -506,6 +524,9 @@ fn promotion(layers: bool) -> model::Result<()> {
     for (i, shard) in restarted.router.shards().iter().enumerate() {
         let snap = shard.snapshot()?;
         let state = registry(shard)?;
+        if settlement {
+            settlement::verify_restart(&state, shard)?;
+        }
         assert!(matches!(
             state.objects.head_object(state.config.dataset, &objects[i]),
             Err(model::Error::NotFound)

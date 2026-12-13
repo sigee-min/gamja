@@ -26,7 +26,7 @@ pub(crate) fn get(
 
 pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
     let marker = storage::ensure_repo(state, repo)?;
-    let _counter = state.lock_counter();
+
     for _ in 0..8 {
         let counters = storage::counters(state)?;
         if counters.uploads >= state.config.max_uploads {

@@ -1,6 +1,6 @@
 use super::{
     encoded, extract_val, map_table_err,
-    quota_stripes::{transact_with_upload_slot_dec, transact_with_upload_slot_inc},
+    quota_stripes::{self, transact_with_upload_slot_dec, transact_with_upload_slot_inc},
     repos::guard,
     rev_cond,
 };
@@ -14,9 +14,28 @@ use contracts::table::{
     MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey, TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
+pub(super) fn put(
+    state: &State,
+    key: &str,
+    value: &impl Serialize,
+    previous: Option<ChunkId>,
+) -> Result<TransactWriteAction> {
+    Ok(TransactWriteAction::Put {
+        table_id: state.tables.uploads()?,
+        item: upload_item(key, &encoded(value)?)?,
+        condition: Some(previous.map_or_else(absent_cond, rev_cond)),
+    })
+}
+pub(super) fn remove(state: &State, key: &str, rev: ChunkId) -> Result<TransactWriteAction> {
+    Ok(TransactWriteAction::Delete {
+        table_id: state.tables.uploads()?,
+        key: upload_key(key),
+        condition: Some(rev_cond(rev)),
+    })
+}
 const MAX_UPLOAD_ROW_BYTES: usize = 60 * 1024;
 
 impl super::RegistryTables {
@@ -113,7 +132,7 @@ pub(crate) fn put_intent(
     intent: &Intent,
     expires: u64,
 ) -> Result<ChunkId> {
-    save_intent(state, key, intent, expires, absent_cond())
+    save_intent(state, key, intent, expires, None)
 }
 
 /// Record the actual reservation once streamed length is known. The original
@@ -133,7 +152,7 @@ pub(crate) fn bind_reservation(
     if ChunkId::from_bytes(&encoded(&original)?) != rev {
         return Err(Error::unknown());
     }
-    save_intent(state, key, intent, expires, rev_cond(rev))
+    save_intent(state, key, intent, expires, Some(rev))
 }
 
 fn save_intent(
@@ -141,7 +160,7 @@ fn save_intent(
     key: &str,
     intent: &Intent,
     expires: u64,
-    condition: ConditionExpr,
+    original: Option<ChunkId>,
 ) -> Result<ChunkId> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(intent)?;
@@ -154,9 +173,11 @@ fn save_intent(
     if intent.claimed || upload.phase != "active" || upload.expires != expires {
         return Err(Error::unknown());
     }
-    state
-        .tables
-        .transact_upload(vec![
+    quota_stripes::charge(
+        state,
+        intent,
+        original.is_some(),
+        vec![
             upload_guard(state, &upload_k, &upload)?,
             TransactWriteAction::ConditionCheck {
                 table_id: tid,
@@ -166,10 +187,10 @@ fn save_intent(
             TransactWriteAction::Put {
                 table_id: tid,
                 item: upload_item(key, &bytes)?,
-                condition: Some(condition),
+                condition: Some(original.map_or_else(absent_cond, rev_cond)),
             },
-        ])
-        .map_err(map_table_err)?;
+        ],
+    )?;
     Ok(rev)
 }
 
@@ -310,7 +331,6 @@ pub(crate) fn create_upload_tx(
 ) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(value)?;
-    let exp_key = format!("expiry/{:020}/{}", value.expires, value.binding.id);
     let actions = vec![
         TransactWriteAction::Put {
             table_id: uploads_id,
@@ -318,14 +338,8 @@ pub(crate) fn create_upload_tx(
             condition: Some(absent_cond()),
         },
         upload_guard(state, upload_k, value)?,
-        TransactWriteAction::Put {
-            table_id: uploads_id,
-            item: upload_item(&exp_key, &[1])?,
-            condition: Some(absent_cond()),
-        },
     ];
-    transact_with_upload_slot_inc(&state.tables, uploads_id, max_uploads, actions)
-        .map_err(map_table_err)
+    transact_with_upload_slot_inc(state, value, max_uploads, actions)
 }
 
 pub(crate) fn terminal_upload_tx(
@@ -346,14 +360,22 @@ pub(super) fn decide_upload(
 ) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(value)?;
-    let mut actions = vec![
-        TransactWriteAction::Put {
-            table_id: uploads_id,
-            item: upload_item(upload_k, &bytes)?,
-            condition: Some(rev_cond(old_rev)),
-        },
-        upload_guard(state, upload_k, value)?,
-    ];
+    let mut actions = vec![TransactWriteAction::Put {
+        table_id: uploads_id,
+        item: upload_item(upload_k, &bytes)?,
+        condition: Some(rev_cond(old_rev)),
+    }];
+    // An expired upload can outlive its repository. Its immutable binding,
+    // slot and upload revision authorize private cancellation only.
+    value.binding.verify(state)?;
+    if upload_k != upload::key(&value.binding.id) {
+        return Err(Error::unknown());
+    }
+    match value.phase.as_str() {
+        "complete" => actions.push(upload_guard(state, upload_k, value)?),
+        "canceled" if extra.is_empty() => {}
+        _ => return Err(Error::unknown()),
+    }
     let gc_key = format!("gc/{}", value.binding.id);
     if value.cleanup < value.parts {
         actions.push(TransactWriteAction::Put {
@@ -369,7 +391,7 @@ pub(super) fn decide_upload(
         });
     }
     actions.append(&mut extra);
-    transact_with_upload_slot_dec(&state.tables, uploads_id, actions).map_err(map_table_err)
+    transact_with_upload_slot_dec(state, value, actions)
 }
 
 pub(crate) fn cleanup_part_tx(
@@ -379,7 +401,7 @@ pub(crate) fn cleanup_part_tx(
     next: &Upload,
     part_k: &str,
     part_rev: ChunkId,
-    remove_gc: bool,
+    part: &Part,
 ) -> Result<()> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(next)?;
@@ -395,20 +417,24 @@ pub(crate) fn cleanup_part_tx(
             condition: Some(rev_cond(part_rev)),
         },
     ];
-    if remove_gc {
+    if next.cleanup == next.parts {
         actions.push(TransactWriteAction::Delete {
             table_id: tid,
             key: upload_key(&format!("gc/{}", next.binding.id)),
             condition: None,
         });
     }
-    state
-        .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq::untokenized(actions))
-        .map_err(map_table_err)?;
-    Ok(())
+    quota_stripes::settle(state, &part.binding, &part.key, part.bytes, actions)
+}
+
+pub(crate) fn settle_intent(state: &State, key: &str, intent: &Intent, rev: ChunkId) -> Result<()> {
+    quota_stripes::settle(
+        state,
+        &intent.binding,
+        &intent.key,
+        intent.bytes,
+        vec![remove(state, key, rev)?],
+    )
 }
 
 pub(crate) fn clear_gc_marker(state: &State, key: &str) -> Result<()> {
@@ -428,29 +454,25 @@ pub(crate) fn clear_gc_marker(state: &State, key: &str) -> Result<()> {
 }
 
 pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &str) -> Result<()> {
-    let tid = state.tables.uploads().map_err(map_table_err)?;
-    state
-        .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: vec![
-                TransactWriteAction::Delete {
-                    table_id: tid,
-                    key: upload_key(upload_k),
-                    condition: None,
-                }
-                .into(),
-                TransactWriteAction::Delete {
-                    table_id: tid,
-                    key: upload_key(expiry_k),
-                    condition: None,
-                }
-                .into(),
-            ],
-        })
-        .map_err(map_table_err)?;
+    let Some((value, rev)) = load_upload_kv::<Upload>(state, upload_k)? else {
+        return Ok(());
+    };
+    if upload_k != upload::key(&value.binding.id)
+        || !matches!(value.phase.as_str(), "complete" | "canceled")
+        || expiry_k != quota_stripes::expiry(&value)
+        || value.cleanup != value.parts
+    {
+        return Err(Error::unknown());
+    }
+    value.binding.verify(state)?;
+    state.tables.transact_upload(vec![
+        remove(state, upload_k, rev)?,
+        TransactWriteAction::Delete {
+            table_id: state.tables.uploads()?,
+            key: upload_key(expiry_k),
+            condition: None,
+        },
+    ])?;
     Ok(())
 }
 
@@ -460,6 +482,7 @@ pub(crate) enum CleanupQueue {
     Gc,
     Expiry,
     Blob,
+    Credit,
 }
 
 /// A deleted boundary is still a valid lower bound. Advance before processing
@@ -477,6 +500,7 @@ pub(crate) fn cleanup_page(
         CleanupQueue::Gc => "gc",
         CleanupQueue::Expiry => "expiry",
         CleanupQueue::Blob => "blob-gc",
+        CleanupQueue::Credit => "credit",
     };
     let cursor = &state.tables.upload_after[queue as usize];
     let after = cursor.lock().clone();
@@ -553,7 +577,7 @@ mod tests {
                 binding: next.binding.clone(),
             };
             assert!(put_intent(&state, &wrong, &intent, next.expires).is_err());
-            state.reserve_spool_quota(intent.bytes).unwrap();
+
             let ir = put_intent(&state, &valid, &intent, next.expires).unwrap();
             let ds = state.config.dataset;
             state

@@ -10,15 +10,9 @@ pub(crate) fn cleanup_intent(
     intent.binding.verify(state)?;
     intent.binding.owns(&intent.binding, &intent.key)?;
     let intent_rev = storage::claim_intent(state, intent_key, intent, intent_rev)?;
-    match state
-        .objects
-        .delete_object(state.config.dataset, &intent.key, ObjectCondition::Any)
-    {
-        Ok(()) | Err(model::Error::NotFound) => {}
-        Err(error) => return Err(error.into()),
-    }
-    match storage::delete_intent(state, intent_key, intent_rev) {
-        Ok(()) => state.release_spool_quota(intent.bytes),
+    remove_private(state, &intent.key, None)?;
+    match storage::settle_intent(state, intent_key, intent, intent_rev) {
+        Ok(()) => Ok(()),
         Err(error) => {
             if storage::load_upload_kv::<Intent>(state, intent_key)?.is_none() {
                 return Ok(());
@@ -31,35 +25,55 @@ pub(crate) fn cleanup_intent(
     }
 }
 
-pub(super) fn terminal(state: &State, value: &mut Upload, rev: ChunkId) -> Result<()> {
-    let _counter = state.lock_counter();
-    let k = key(&value.binding.id);
-    if let Err(error) = storage::terminal_upload_tx(state, &k, rev, value) {
-        let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &k)? else {
-            return Err(error);
-        };
-        if stored.binding != value.binding
-            || stored.owner != value.owner
-            || stored.phase != "canceled"
-        {
-            return Err(error);
-        }
-        *value = stored;
+/// A repository retirement worker can replay this operation for one
+/// immutable binding without traversing or reopening the repository.
+pub(crate) enum TerminalStatus {
+    Canceled(Upload),
+    Complete(Upload),
+    Retired,
+}
+
+pub(crate) fn cancel_bound(state: &State, binding: &Binding) -> Result<TerminalStatus> {
+    binding.verify(state)?;
+    let k = key(&binding.id);
+    let Some((mut value, rev)) = storage::load_upload_kv::<Upload>(state, &k)? else {
+        return Ok(TerminalStatus::Retired);
+    };
+    if value.binding != *binding {
+        return Err(Error::unknown());
     }
-    Ok(())
+    if matches!(value.phase.as_str(), "active" | "finalizing") {
+        value.phase = "canceled".into();
+        if let Err(error) = storage::terminal_upload_tx(state, &k, rev, &value) {
+            let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &k)? else {
+                return Ok(TerminalStatus::Retired);
+            };
+            if stored.binding != *binding
+                || stored.owner != value.owner
+                || !matches!(stored.phase.as_str(), "canceled" | "complete")
+            {
+                return Err(error);
+            }
+            value = stored;
+        }
+    }
+    match value.phase.as_str() {
+        "canceled" => Ok(TerminalStatus::Canceled(value)),
+        "complete" => Ok(TerminalStatus::Complete(value)),
+        _ => Err(Error::unknown()),
+    }
 }
 
 pub(crate) fn cancel(state: &Arc<State>, repo: &str, id: &str, owner: &str) -> Result<()> {
-    let (mut value, rev) = get(state, repo, id, owner)?;
-    if value.phase == "complete" {
-        return Err(Error::unknown());
+    let (value, _) = get(state, repo, id, owner)?;
+    match cancel_bound(state, &value.binding)? {
+        TerminalStatus::Complete(_) => Err(Error::unknown()),
+        TerminalStatus::Retired => Ok(()),
+        TerminalStatus::Canceled(mut end) => {
+            let _ = cleanup_parts(state, &mut end, 32);
+            Ok(())
+        }
     }
-    if value.phase != "canceled" {
-        value.phase = "canceled".into();
-        terminal(state, &mut value, rev)?;
-    }
-    let _ = cleanup_parts(state, &mut value, 32);
-    Ok(())
 }
 
 pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Result<()> {
@@ -70,90 +84,121 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             "cleanup requested for active upload",
         ));
     }
-    let complete_at_entry = value.cleanup == value.parts;
-    for index in value.cleanup..value.parts.min(value.cleanup + limit) {
-        if index < value.cleanup {
-            continue;
+    let id = value.binding.id.clone();
+    storage::quota_stripes::drain(state, &id)?;
+    let k = key(&id);
+    for _ in 0..limit {
+        let Some((current, rev)) = storage::load_upload_kv::<Upload>(state, &k)? else {
+            return Ok(());
+        };
+        if current.binding != value.binding
+            || current.phase != value.phase
+            || current.cleanup > current.parts
+        {
+            return Err(Error::unknown());
         }
-        let pkey = part_key(&value.binding.id, index);
-        let Some((part, part_rev)) = storage::load_upload_kv::<Part>(state, &pkey)? else {
-            if let Some((stored, _)) =
-                storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
-                && stored.cleanup > index
+        *value = current;
+        if value.cleanup == value.parts {
+            storage::clear_gc_marker(state, &format!("gc/{id}"))?;
+            return Ok(());
+        }
+        let index = value.cleanup;
+        let pk = part_key(&id, index);
+        let Some((part, part_rev)) = storage::load_upload_kv::<Part>(state, &pk)? else {
+            if storage::load_upload_kv::<Upload>(state, &k)?
+                .is_none_or(|(stored, _)| stored.cleanup > index)
             {
-                *value = stored;
                 continue;
             }
             return Err(Error::new(500, "UNKNOWN", "cleanup part record missing"));
         };
         value.binding.verify(state)?;
         value.binding.owns(&part.binding, &part.key)?;
-        match state
-            .objects
-            .delete_object(state.config.dataset, &part.key, ObjectCondition::Any)
-        {
-            Ok(()) | Err(model::Error::NotFound) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let mut cur = value.clone();
-        let mut cur_rev = storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
-            .map(|(_, r)| r)
-            .unwrap_or_else(|| ChunkId::from_bytes(&encoded(&cur).unwrap_or_default()));
-        let mut next = cur.clone();
-        next.cleanup = index + 1;
-        let mut done = false;
-        let mut released_here = false;
-        for _ in 0..8 {
-            let last = next.cleanup == next.parts;
-            match storage::cleanup_part_tx(
-                state,
-                &key(&value.binding.id),
-                cur_rev,
-                &next,
-                &pkey,
-                part_rev,
-                last,
-            ) {
-                Ok(()) => {
-                    done = true;
-                    released_here = true;
-                    break;
-                }
-                Err(error) => {
-                    if let Some((stored, fresh_rev)) =
-                        storage::load_upload_kv::<Upload>(state, &key(&value.binding.id))?
-                    {
-                        if stored.cleanup >= next.cleanup {
-                            next = stored;
-                            done = true;
-                            if !matches!(error.status, 409) {
-                                released_here = true;
-                            }
-                            break;
-                        }
-                        if matches!(error.status, 409) {
-                            cur = stored;
-                            cur_rev = fresh_rev;
-                            next = cur.clone();
-                            next.cleanup = index + 1;
-                            continue;
-                        }
-                    }
-                    return Err(error);
-                }
+        remove_private(state, &part.key, Some(&part))?;
+        let mut next = value.clone();
+        next.cleanup += 1;
+        if let Err(error) = storage::cleanup_part_tx(state, &k, rev, &next, &pk, part_rev, &part) {
+            let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &k)? else {
+                return Ok(());
+            };
+            if stored.binding != value.binding || stored.cleanup <= index {
+                return Err(error);
             }
-        }
-        if !done {
-            return Err(Error::busy());
-        }
-        if released_here {
-            state.release_spool_quota(part.bytes)?;
+            next = stored;
         }
         *value = next;
+        if value.cleanup == value.parts {
+            break;
+        }
     }
-    if complete_at_entry {
-        let gc_key = format!("gc/{}", value.binding.id);
-        let _ = storage::clear_gc_marker(state, &gc_key);
+    Ok(())
+}
+
+fn remove_private(state: &State, key: &str, part: Option<&Part>) -> Result<()> {
+    let dataset = state.config.dataset;
+    let info = match state.objects.head_object(dataset, key) {
+        Ok(info) => info,
+        Err(model::Error::NotFound) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if info.dataset_id != dataset
+        || info.key != key
+        || part.is_some_and(|p| {
+            p.bytes != info.size || p.object_version != model::hex::encode(&info.version.0)
+        })
+    {
+        return Err(Error::unknown());
+    }
+    match state
+        .objects
+        .delete_object(dataset, key, ObjectCondition::Version(info.version))
+    {
+        Ok(()) | Err(model::Error::NotFound) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// A PUT can finish after the intent was claimed and removed. Every live
+// producer and registered part has an unbroken charge for its unique nonce.
+// Skip even uncharged keys until the upload itself has retired.
+fn sweep_late_parts(state: &State, limit: usize) -> Result<()> {
+    if limit == 0 {
+        return Ok(());
+    }
+    let cursor = &state.tables.part_after;
+    let after = cursor.lock().clone();
+    let page = state.objects.list_objects(
+        state.config.dataset,
+        "upload-data/",
+        after.as_deref(),
+        limit.min(32),
+    )?;
+    *cursor.lock() = page.next_cursor;
+    for info in page.objects {
+        let Ok((entry, intent)) =
+            serde_json::from_slice::<(String, Intent)>(&info.application_metadata)
+        else {
+            continue;
+        };
+        let Ok(expires) = Intent::expiry(&entry) else {
+            continue;
+        };
+        let id = &intent.binding.id;
+        if info.dataset_id == state.config.dataset
+            && !intent.claimed
+            && intent.key == info.key
+            && (intent.bytes == 0 || intent.bytes == info.size)
+            && intent.binding.verify(state).is_ok()
+            && intent.verify_location(&entry, expires).is_ok()
+            && storage::load_upload_kv::<Upload>(state, &key(id))?.is_none()
+            && !storage::quota_stripes::tracked(state, id, &info.key)?
+        {
+            state.objects.delete_object(
+                info.dataset_id,
+                &info.key,
+                ObjectCondition::Version(info.version),
+            )?;
+        }
     }
     Ok(())
 }
@@ -192,7 +237,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             storage::clear_gc_marker(state, &entry)?;
         }
     }
-    state.flush_spool_lease()?;
+
     for entry in storage::cleanup_page(state, storage::CleanupQueue::Expiry, limit)? {
         let Some((_, tail)) = entry.split_once('/') else {
             continue;
@@ -209,7 +254,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         let Some(_guard) = state.try_lock_upload(id) else {
             continue;
         };
-        let Some((mut value, rev)) = storage::load_upload_kv::<Upload>(state, &key(id))? else {
+        let Some((value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? else {
             storage::clear_gc_marker(state, &entry)?;
             continue;
         };
@@ -217,24 +262,17 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         {
             continue;
         }
-        if matches!(value.phase.as_str(), "active" | "finalizing") {
-            // A previous incarnation's reservation remains tracked for settlement.
-            // It must not prevent expiry processing for unrelated live repositories.
-            if let Err(error) = value.binding.active(state) {
-                if error.status == 409 {
-                    continue;
-                }
-                return Err(error);
-            }
-            value.phase = "canceled".into();
-            terminal(state, &mut value, rev)?;
-        }
+        let mut value = match cancel_bound(state, &value.binding)? {
+            TerminalStatus::Complete(value) | TerminalStatus::Canceled(value) => value,
+            TerminalStatus::Retired => continue,
+        };
         cleanup_parts(state, &mut value, 32)?;
         if value.cleanup == value.parts {
             storage::remove_upload_expired(state, &key(id), &entry)?;
         }
     }
-    state.flush_spool_lease()?;
+    storage::quota_stripes::recover(state, limit)?;
+    let _ = sweep_late_parts(state, limit);
     Ok(())
 }
 
@@ -346,7 +384,7 @@ mod tests {
                 key: format!("upload-data/{id}/{nonce}"),
                 bytes: 3,
             };
-            state.reserve_spool_quota(3).unwrap();
+
             let ir = storage::put_intent(&state, &ik, &intent, value.expires).unwrap();
             state
                 .objects
@@ -486,6 +524,20 @@ mod tests {
         orphan.phase = "complete".into();
         orphan.parts = 1;
         storage::terminal_upload_tx(&state, &key(orphan_id), rev, &orphan).unwrap();
+        // An incomplete decision cannot be dropped by the expiry path.
+        assert!(
+            storage::remove_upload_expired(
+                &state,
+                &key(orphan_id),
+                &format!("expiry/{:020}/{orphan_id}", 0),
+            )
+            .is_err()
+        );
+        let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(orphan_id))
+            .unwrap()
+            .unwrap();
+        orphan.cleanup = orphan.parts;
+        storage::put_upload_kv_rev(&state, &key(orphan_id), rev, &orphan).unwrap();
         storage::remove_upload_expired(
             &state,
             &key(orphan_id),
@@ -529,9 +581,9 @@ mod tests {
         storage::delete_repo(&state, "stale", true, None, None).unwrap();
         storage::ensure_repo(&state, "stale").unwrap();
         cleanup(&state, 16).unwrap();
-        assert_eq!(storage::counters(&state).unwrap().uploads, 17);
+        assert_eq!(storage::counters(&state).unwrap().uploads, 1);
         cleanup(&state, 16).unwrap();
-        assert_eq!(storage::counters(&state).unwrap().uploads, 16);
+        assert_eq!(storage::counters(&state).unwrap().uploads, 0);
         assert!(
             storage::load_upload_kv::<Upload>(&state, &key(&ordered_id(16)))
                 .unwrap()
