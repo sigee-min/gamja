@@ -6,6 +6,11 @@ use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{marker::PhantomData, sync::Arc};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OUTBOX_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Strongly typed JSON codec for KV store records with fail-closed `Error::Corruption` decoding.
 pub(crate) struct TypedKvCodec<T> {
     corrupt_msg: &'static str,
@@ -34,6 +39,12 @@ impl<T> TypedKvCodec<T> {
     where
         T: DeserializeOwned,
     {
+        #[cfg(test)]
+        if std::any::type_name::<T>()
+            == std::any::type_name::<contracts::events::OutboxEventRecord>()
+        {
+            OUTBOX_DECODES.update(|n| n + 1);
+        }
         serde_json::from_slice(raw).map_err(|_| Error::Corruption(self.corrupt_msg.into()))
     }
 

@@ -48,7 +48,7 @@ pub(super) fn apply_upsert_hook(
     meta: &mut RaftMeta,
     mut hook: HookUpsertRequest,
     audit: AuditInput,
-    ctx: crate::store::apply::ApplyContext,
+    ctx: crate::store::apply::ApplyContext<'_>,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_CONFIGS_TABLE.def())?;
     let revision = next_hook_revision(meta)?;

@@ -1,5 +1,5 @@
 use super::{ControllerCommand, ControllerStore, TypedKvCodec};
-use contracts::events::HookUpsertRequest;
+use contracts::events::{CloudEvent, HookUpsertRequest, OutboxEventRecord};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -19,6 +19,35 @@ pub struct HookTarget {
     pub source: String,
     pub hook_id: String,
     pub incarnation: u64,
+}
+
+/// Only this digest travels with a failure. Apply resolves the event from
+/// the same immutable sequence that was admitted before delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PinnedEvent([u8; 32]);
+
+impl PinnedEvent {
+    pub fn of(event: &CloudEvent) -> model::Result<Self> {
+        let bytes = TypedKvCodec::<CloudEvent>::new("invalid hook event").encode(event)?;
+        Ok(Self(model::ChunkId::from_bytes(&bytes).0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PinnedEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Historical Raft entries carry the inline event. Normalize it at
+        // decode so it passes exactly the same validation against the pin.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Encoded {
+            Digest([u8; 32]),
+            Inline(Box<CloudEvent>),
+        }
+        match Encoded::deserialize(d)? {
+            Encoded::Digest(digest) => Ok(Self(digest)),
+            Encoded::Inline(event) => Self::of(&event).map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl HookTarget {
@@ -44,6 +73,21 @@ impl ControllerStore {
             snap.topology.meta.domain_revisions.hooks,
             snap.ops.hooks.values().cloned().collect(),
         )
+    }
+
+    pub fn verify_hook_pin(&self, record: &OutboxEventRecord) -> model::Result<()> {
+        let snap = self.snapshot.load();
+        if !snap
+            .ops
+            .hook_batch
+            .get(&record.seq)
+            .is_some_and(|pin| pin.event == record.event)
+        {
+            return Err(model::Error::Conflict(
+                "hook dispatch does not match pinned event".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn hook_record_pinned(&self, seq: u64) -> bool {

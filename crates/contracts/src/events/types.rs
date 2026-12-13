@@ -390,15 +390,36 @@ pub struct HookDeliveryRecord {
 /// Dead-letter queue entry captured after bounded hook delivery retries are exhausted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HookDlqEntry {
+pub struct HookDlqEntry<E = CloudEvent> {
+    /// Creation revision, preserved across edits. Entries predating identity
+    /// tracking remain readable but cannot be replayed, even to generation zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
     pub entry_id: String,
     pub hook_id: String,
-    pub event: CloudEvent,
+    pub event: E,
     pub attempts: u32,
     pub last_error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_http_status: Option<u16>,
     pub failed_at_ms: u64,
+}
+
+impl<E> HookDlqEntry<E> {
+    /// Preserve failure metadata while replacing the event by its pinned reference
+    /// for replication, or resolving that reference for durable DLQ storage.
+    pub fn map_event<T>(self, map: impl FnOnce(E) -> T) -> HookDlqEntry<T> {
+        HookDlqEntry {
+            incarnation: self.incarnation,
+            entry_id: self.entry_id,
+            hook_id: self.hook_id,
+            event: map(self.event),
+            attempts: self.attempts,
+            last_error: self.last_error,
+            last_http_status: self.last_http_status,
+            failed_at_ms: self.failed_at_ms,
+        }
+    }
 }
 
 /// Sequenced transactional outbox record pairing a monotonically increasing sequence with an event.

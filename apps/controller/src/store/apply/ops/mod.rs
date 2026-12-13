@@ -94,14 +94,14 @@ pub(super) fn apply_ops_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-    ctx: super::ApplyContext,
+    ctx: super::ApplyContext<'_>,
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::RecordOutboxEvent {
             event,
             created_at_ms,
         } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
-        ControllerCommand::PinHookBatch { first } => progress::pin(tx, meta, first),
+        ControllerCommand::PinHookBatch { first } => progress::pin(tx, meta, first, ctx),
         ControllerCommand::SetOutboxDispatchCursor { seq } => progress::advance(tx, meta, seq),
         ControllerCommand::UpsertHook { hook, audit } => {
             catalog::apply_upsert_hook(tx, meta, *hook, *audit, ctx)
@@ -110,7 +110,7 @@ pub(super) fn apply_ops_command(
             catalog::apply_delete_hook(tx, meta, hook_id, *audit)
         }
         ControllerCommand::CompleteHookTarget { target, entry } => {
-            progress::complete(tx, meta, *target, entry)
+            progress::complete(tx, meta, *target, entry, ctx)
         }
         ControllerCommand::UpsertHookDlq { entry } => {
             catalog::apply_upsert_hook_dlq(tx, meta, *entry)

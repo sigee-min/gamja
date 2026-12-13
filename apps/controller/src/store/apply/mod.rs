@@ -121,7 +121,10 @@ fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ApplyContext {
+pub(super) struct ApplyContext<'a> {
+    // O(1) structural clone of the applied snapshot plus pins created by
+    // earlier commands in this transaction. The cursor excludes retired pins.
+    hook_batch: &'a std::cell::RefCell<super::snapshot::PersistentMap<u64, Arc<OutboxEventRecord>>>,
     pub(super) hook_identity_version: u8,
     pub(super) allow_loopback_hooks: bool,
     pub(super) max_dedup_entries: usize,
@@ -160,7 +163,9 @@ pub(super) fn apply_locked(
         if hook_identity_version > 1 {
             return Err(Error::Corruption("unknown hook identity version".into()));
         }
+        let hook_batch = std::cell::RefCell::new(snapshot.load().ops.hook_batch.clone());
         let ctx = ApplyContext {
+            hook_batch: &hook_batch,
             hook_identity_version,
             allow_loopback_hooks: guard.allow_loopback_hooks,
             max_dedup_entries: guard.max_dedup_entries,
@@ -217,7 +222,7 @@ fn apply_command_in_tx(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-    ctx: ApplyContext,
+    ctx: ApplyContext<'_>,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     // Batch sub-commands carry independent outcomes, so validate only leaf commands upfront.
     if !matches!(cmd, ControllerCommand::Batch { .. })
@@ -246,7 +251,7 @@ fn apply_control_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-    ctx: ApplyContext,
+    ctx: ApplyContext<'_>,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     match cmd {
         ControllerCommand::Noop => Ok((

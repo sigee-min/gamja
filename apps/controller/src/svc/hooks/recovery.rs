@@ -74,6 +74,7 @@ async fn progress(store: &Arc<ControllerStore>, rec: &OutboxEventRecord) -> Outb
     let writer = store.clone();
     let proposals = Mutex::new(());
     let progress = OutboxProgress {
+        active: Arc::new(|| true),
         store: store.clone(),
         source: rec.event.source.clone(),
         seq: rec.seq,
@@ -83,7 +84,7 @@ async fn progress(store: &Arc<ControllerStore>, rec: &OutboxEventRecord) -> Outb
             Ok(())
         }),
     };
-    progress.admit().await.unwrap();
+    progress.admit(rec).await.unwrap();
     progress
 }
 
@@ -779,4 +780,154 @@ async fn deferred_target_survives_restart_before_cursor_and_probe_closes_circuit
     assert_eq!(store.outbox_dispatch_cursor(), rec.seq);
     assert!(!store.hook_record_pinned(rec.seq));
     server.abort();
+}
+
+#[tokio::test]
+async fn replay_requires_original_registration_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let (url, hits, first) = endpoint(503).await;
+    let id = "pear";
+    register(&store, id, &url);
+    let rec = record(&store);
+    engine(&store)
+        .dispatch_with_progress(&rec.event, 1, progress(&store, &rec).await)
+        .await
+        .unwrap();
+    let entry = store.list_hook_dlq().unwrap().pop().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        entry.incarnation,
+        Some(store.hook_registrations().1[0].incarnation)
+    );
+    drop(store);
+    let store = open(&dir);
+    let entry = store.get_hook_dlq(&entry.entry_id).unwrap().unwrap();
+    let (url, hits, second) = endpoint(204).await;
+    register(&store, id, &url);
+    let mut legacy = serde_json::to_value(entry.as_ref()).unwrap();
+    legacy.as_object_mut().unwrap().remove("incarnation");
+    let legacy = serde_json::from_value(legacy).unwrap();
+    let e = engine(&store);
+    assert!(e.replay_dlq_entry(&legacy).await.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    e.replay_dlq_entry(&entry).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    commit_store_cmd(
+        &store,
+        &ControllerCommand::DeleteHook {
+            hook_id: id.into(),
+            audit: audit(id),
+        },
+    );
+    register(&store, id, &url);
+    assert!(engine(&store).replay_dlq_entry(&entry).await.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.get_hook_dlq(&entry.entry_id).unwrap().as_ref(),
+        Some(&entry)
+    );
+    first.abort();
+    second.abort();
+}
+
+#[test]
+fn pin_decodes_once_per_event_and_compact_failures_validate_exact_body() {
+    use crate::store::{ApplyOutcome, OUTBOX_DECODES, PinnedEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let batch = |commands| {
+        let b = store
+            .stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Batch { commands })
+            .unwrap();
+        let outcomes = store.apply_committed_up_to(b.last_order()).unwrap();
+        let ApplyOutcome::Batch(results) = &outcomes[0].1 else {
+            panic!("expected batch")
+        };
+        assert!(
+            results
+                .iter()
+                .all(|o| !matches!(o, ApplyOutcome::Rejected { .. }))
+        );
+    };
+    batch(
+        (0..100)
+            .map(|i| registration(&format!("hook-{i}"), "https://example.org/events"))
+            .collect(),
+    );
+    let registrations = store.hook_registrations().1;
+    for seq in 1..=64 {
+        let mut event = make_test_outbox_event(seq).event;
+        event.data = serde_json::json!("x".repeat(64_000));
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::RecordOutboxEvent {
+                event: Box::new(event),
+                created_at_ms: 1,
+            },
+        );
+    }
+    OUTBOX_DECODES.set(0);
+    commit_store_cmd(&store, &ControllerCommand::PinHookBatch { first: 1 });
+    let records = store.hook_dispatch_batch(0, 64).unwrap();
+    assert_eq!(records.len(), 64);
+    assert_eq!(OUTBOX_DECODES.get(), 64);
+    let mut expected = Vec::new();
+    for rec in &records {
+        let mut commands = Vec::new();
+        for (i, reg) in registrations.iter().enumerate() {
+            let target = Box::new(HookTarget {
+                seq: rec.seq,
+                source: rec.event.source.clone(),
+                hook_id: reg.hook.id.clone(),
+                incarnation: reg.incarnation,
+            });
+            let mut cmd = ControllerCommand::CompleteHookTarget {
+                target,
+                entry: None,
+            };
+            assert!(serde_json::to_vec(&cmd).unwrap().len() < 256);
+            if rec.seq % 16 == 0 && i == 0 {
+                let mut wrong = (**rec).clone();
+                wrong.event.data = serde_json::json!("different");
+                assert!(store.verify_hook_pin(&wrong).is_err());
+                let ControllerCommand::CompleteHookTarget { target, .. } = &cmd else {
+                    unreachable!()
+                };
+                let failure = |event| ControllerCommand::CompleteHookTarget {
+                    target: target.clone(),
+                    entry: Some(Box::new(HookDlqEntry {
+                        incarnation: Some(reg.incarnation),
+                        entry_id: String::new(),
+                        hook_id: reg.hook.id.clone(),
+                        event: PinnedEvent::of(event).unwrap(),
+                        attempts: 1,
+                        last_error: "HTTP 503".into(),
+                        last_http_status: Some(503),
+                        failed_at_ms: 1,
+                    })),
+                };
+                let b = store
+                    .stage_leader_batch(AuthorityTerm(1), &failure(&wrong.event))
+                    .unwrap();
+                assert!(matches!(
+                    store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
+                    ApplyOutcome::Rejected { .. }
+                ));
+                cmd = failure(&rec.event);
+                assert!(serde_json::to_vec(&cmd).unwrap().len() < 512);
+                expected.push(rec.event.clone());
+            }
+            commands.push(cmd);
+        }
+        batch(commands);
+    }
+    assert_eq!(OUTBOX_DECODES.get(), 64);
+    drop(store);
+    let store = open(&dir);
+    let failures = store.list_hook_dlq().unwrap();
+    assert_eq!(failures.len(), expected.len());
+    for event in expected {
+        assert!(failures.iter().any(|f| f.event == event));
+    }
 }

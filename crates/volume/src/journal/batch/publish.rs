@@ -5,7 +5,7 @@ use super::super::{
 use crate::{
     Error, PAGE_BYTES, Result,
     budget::MemoryLease,
-    device::{DirectOp, IoFile, IoOp, JournalPhase, direct_io, frame_io as frames},
+    device::{IoFile, IoOp, JournalPhase, direct_io, frame_io as frames},
 };
 use std::{borrow::Cow, sync::atomic::Ordering};
 
@@ -24,9 +24,9 @@ pub(super) enum FusedPublish<S> {
 }
 
 impl Shard {
-    /// Link data-synchronous writes so proof I/O cannot start before durable
-    /// payload completion. Separate io_uring fsync requests always need a
-    /// blocking worker and can be cancelled even after a full write.
+    /// One queue admission covers ordered data-synchronous writes. Proof
+    /// I/O begins only after the payload has completed in full. No part of
+    /// this chain is submitted to a cancellable io_uring worker.
     pub(super) fn try_publish_fused<S>(
         &self,
         items: &mut [BatchPayload<'_>],
@@ -133,27 +133,25 @@ impl Shard {
         let mut payload_durable = false;
         let submit_result = self.io.log.observe_journal_phase(JournalPhase::Proof, || {
             self.io.log.queued(IoOp::DurableWrite, total_bytes, || {
-                let mut ops = [
-                    DirectOp::DurableWrite {
+                let ops = [
+                    direct_io::DurableWrite {
                         file: segment,
                         offset: seg_at,
                         buf: payload_buf,
-                        link: true,
                     },
-                    DirectOp::DurableWrite {
+                    direct_io::DurableWrite {
                         file: &self.io.log,
                         offset: at0,
                         buf: &proof_buf[..first_bytes],
-                        link: second_run != 0,
                     },
-                    DirectOp::DurableWrite {
+                    direct_io::DurableWrite {
                         file: &self.io.log,
                         offset: offsets(1)[0],
                         buf: &proof_buf[first_bytes..],
-                        link: false,
                     },
                 ];
-                let res = direct_io::submit_batch(&mut ops[..2 + usize::from(second_run != 0)])?;
+                let res =
+                    direct_io::submit_durable_chain(&ops[..2 + usize::from(second_run != 0)])?;
                 wait_failure = res.wait_failure();
                 operation = "fused_payload_dsync";
                 res.check_exact(0, group_padded)?;

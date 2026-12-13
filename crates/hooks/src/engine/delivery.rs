@@ -14,11 +14,18 @@ use model::ExponentialBackoff;
 use std::sync::atomic::Ordering;
 use transport::http_client::{Bytes, HttpRequest};
 
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Automatic(u64),
+    Replay(u64),
+    Test,
+}
+
 enum HookGateOutcome {
     Deliver(Box<HookConfig>, Option<SecretString>, u64),
     SkippedFilter,
     SuppressedDedup,
-    SkippedCircuitOpen,
+    SkippedCircuitOpen(u64),
 }
 
 struct ProbeLeaseGuard<'a> {
@@ -58,10 +65,12 @@ impl HookEngine {
         hook_id: &str,
         event: &CloudEvent,
         now_ms: u64,
-        expected: Option<u64>,
+        mode: Mode,
+        progress: &impl super::DeliveryProgress,
     ) -> Result<HookDispatchReport> {
+        progress.check_active()?;
         let (config, secret, incarnation) = match self
-            .gate_hook_delivery(hook_id, event, now_ms, expected)?
+            .gate_hook_delivery(hook_id, event, now_ms, mode)?
         {
             HookGateOutcome::Deliver(config, secret, incarnation) => (config, secret, incarnation),
             HookGateOutcome::SkippedFilter => {
@@ -70,12 +79,13 @@ impl HookEngine {
             HookGateOutcome::SuppressedDedup => {
                 return Ok(HookDispatchReport::suppressed_dedup(hook_id));
             }
-            HookGateOutcome::SkippedCircuitOpen => {
+            HookGateOutcome::SkippedCircuitOpen(incarnation) => {
                 return Ok(HookDispatchReport::deferred_circuit_open(
                     hook_id,
                     event,
                     now_ms,
                     self.next_id_suffix(),
+                    incarnation,
                 ));
             }
         };
@@ -91,16 +101,22 @@ impl HookEngine {
         contracts::events::validate_hook_url_with_loopback(&config.url, self.config.allow_loopback)
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let outcome = self
-            .send_with_retries(&DeliverySendParams {
-                preset: config.preset,
-                url: &config.url,
-                event,
-                payload_bytes,
-                secret: secret.as_ref(),
-                signature: signature.as_deref(),
-            })
-            .await;
+            .send_with_retries(
+                &DeliverySendParams {
+                    preset: config.preset,
+                    url: &config.url,
+                    event,
+                    payload_bytes,
+                    secret: secret.as_ref(),
+                    signature: signature.as_deref(),
+                },
+                progress,
+            )
+            .await?;
 
+        // A request already in flight may finish after demotion. Release the
+        // probe without mutating the successor's circuit or dedup state.
+        progress.check_active()?;
         let id_suffix = self.next_id_suffix();
         let mut state = self.lock_state();
         probe_guard.armed = false;
@@ -117,26 +133,37 @@ impl HookEngine {
         hook_id: &str,
         event: &CloudEvent,
         now_ms: u64,
-        expected: Option<u64>,
+        mode: Mode,
     ) -> Result<HookGateOutcome> {
         let mut state = self.lock_state();
         let hook = state
             .hooks
             .get(hook_id)
             .ok_or_else(|| HookError::NotFound(format!("hook {hook_id} not found")))?;
-        if expected.is_some_and(|i| i != hook.incarnation) {
+        if let Mode::Replay(i) = mode
+            && i != hook.incarnation
+        {
+            return Err(HookError::InvalidArgument(
+                "dead letter belongs to another hook registration".into(),
+            ));
+        }
+        if let Mode::Automatic(i) = mode
+            && i != hook.incarnation
+        {
             return Err(HookError::Internal(
                 "hook registration changed during dispatch".into(),
             ));
         }
-        if expected.is_some()
+        if matches!(mode, Mode::Automatic(_))
             && (!hook.config.enabled
                 || !matches_hook_filter(&hook.config.id, &hook.config.filter, event))
         {
             return Ok(HookGateOutcome::SkippedFilter);
         }
         let dedup_window_secs = hook.config.dedup_window_secs;
-        if expected.is_some() && state.suppressed(hook_id, event, dedup_window_secs, now_ms) {
+        if matches!(mode, Mode::Automatic(_))
+            && state.suppressed(hook_id, event, dedup_window_secs, now_ms)
+        {
             return Ok(HookGateOutcome::SuppressedDedup);
         }
         let hook_mut = state
@@ -144,7 +171,7 @@ impl HookEngine {
             .get_mut(hook_id)
             .ok_or_else(|| HookError::NotFound(format!("hook {hook_id} not found")))?;
         if !hook_mut.circuit.allow_request(now_ms) {
-            return Ok(HookGateOutcome::SkippedCircuitOpen);
+            return Ok(HookGateOutcome::SkippedCircuitOpen(hook_mut.incarnation));
         }
         Ok(HookGateOutcome::Deliver(
             Box::new(hook_mut.config.clone()),
@@ -153,7 +180,11 @@ impl HookEngine {
         ))
     }
 
-    async fn send_with_retries(&self, params: &DeliverySendParams<'_>) -> DeliveryOutcome {
+    async fn send_with_retries(
+        &self,
+        params: &DeliverySendParams<'_>,
+        progress: &impl super::DeliveryProgress,
+    ) -> Result<DeliveryOutcome> {
         let total_attempts = self.config.max_retries.saturating_add(1);
         let mut backoff = ExponentialBackoff::from_millis(
             self.config.base_backoff_ms,
@@ -168,6 +199,7 @@ impl HookEngine {
             attempts_run = attempt;
             let req = build_delivery_request(params);
 
+            progress.check_active()?;
             match req {
                 Ok(req) => match self.http.send(req).await {
                     Ok(resp) => {
@@ -191,6 +223,7 @@ impl HookEngine {
             }
 
             if attempt < total_attempts {
+                progress.check_active()?;
                 let delay = backoff.next_delay();
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -198,12 +231,12 @@ impl HookEngine {
             }
         }
 
-        DeliveryOutcome {
+        Ok(DeliveryOutcome {
             delivered,
             attempts_run,
             last_http_status,
             last_error,
-        }
+        })
     }
 }
 

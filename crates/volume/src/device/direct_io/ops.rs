@@ -26,13 +26,6 @@ pub(crate) enum DirectOp<'a> {
         buf: &'a [u8],
         link: bool,
     },
-    /// Successful completion includes data durability for this exact range.
-    DurableWrite {
-        file: &'a IoFile,
-        offset: u64,
-        buf: &'a [u8],
-        link: bool,
-    },
     Fsync {
         file: &'a IoFile,
         datasync: bool,
@@ -45,6 +38,7 @@ pub(crate) struct BatchResults {
     codes: [i32; MAX_BATCH_OPS],
     len: usize,
     pub(super) wait_error: Option<io::Error>,
+    pub(super) reaped_before_cancel: u64,
 }
 
 impl BatchResults {
@@ -53,6 +47,7 @@ impl BatchResults {
             codes,
             len,
             wait_error: None,
+            reaped_before_cancel: 0,
         }
     }
 
@@ -61,7 +56,8 @@ impl BatchResults {
     pub(crate) fn wait_failure(&self) -> Option<String> {
         self.wait_error.as_ref().map(|error| {
             format!(
-                "io_uring_enter failed: {error}, cqes={:?}",
+                "io_uring_enter failed: {error}, reaped_mask_before_cancel={}, cqes={:?}",
+                self.reaped_before_cancel,
                 &self.codes[..self.len]
             )
         })
@@ -93,6 +89,61 @@ impl BatchResults {
     }
 }
 
+/// Kept out of DirectOp so a durable link cannot be submitted to the ring.
+pub(crate) struct DurableWrite<'a> {
+    pub file: &'a IoFile,
+    pub offset: u64,
+    pub buf: &'a [u8],
+}
+
+/// One admitted payload -> proof -> optional wrap chain. Validate every
+/// range before issuing I/O. A short write or errno stops the chain and
+/// the unissued suffix never reaches the device.
+pub(super) fn submit_durable_chain(
+    ops: &[DurableWrite<'_>],
+    mut write: impl FnMut(&IoFile, u64, &[u8]) -> io::Result<usize>,
+) -> io::Result<BatchResults> {
+    if ops.len() > MAX_BATCH_OPS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut offsets = [0; MAX_BATCH_OPS];
+    for (i, op) in ops.iter().enumerate() {
+        validate_write(op.offset, op.buf)?;
+        offsets[i] = op.file.translate_range(op.offset, op.buf.len())?;
+    }
+    let mut codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
+    for (i, op) in ops.iter().enumerate() {
+        match write(op.file, offsets[i], op.buf) {
+            Ok(n) => {
+                codes[i] = i32::try_from(n).unwrap_or(i32::MAX);
+                if n != op.buf.len() {
+                    break;
+                }
+            }
+            Err(error) => {
+                codes[i] = -error
+                    .raw_os_error()
+                    .unwrap_or(rustix::io::Errno::IO.raw_os_error());
+                break;
+            }
+        }
+    }
+    Ok(BatchResults::new(codes, ops.len()))
+}
+
+fn validate_write(offset: u64, buf: &[u8]) -> io::Result<()> {
+    if !is_aligned_range(offset, buf.len())
+        || !is_aligned_ptr(buf.as_ptr())
+        || buf.len() > u32::MAX as usize
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "direct I/O write requires 4 KiB-aligned offset, length, and pointer",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_batch_ops(ops: &[DirectOp<'_>]) -> io::Result<()> {
     if ops.len() > MAX_BATCH_OPS {
         return Err(io::Error::new(
@@ -113,17 +164,7 @@ pub(super) fn validate_batch_ops(ops: &[DirectOp<'_>]) -> io::Result<()> {
                     ));
                 }
             }
-            DirectOp::Write { offset, buf, .. } | DirectOp::DurableWrite { offset, buf, .. } => {
-                if !is_aligned_range(*offset, buf.len())
-                    || !is_aligned_ptr(buf.as_ptr())
-                    || buf.len() > u32::MAX as usize
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "direct I/O write requires 4 KiB-aligned offset, length, and pointer",
-                    ));
-                }
-            }
+            DirectOp::Write { offset, buf, .. } => validate_write(*offset, buf)?,
             DirectOp::Fsync { .. } => {}
         }
     }

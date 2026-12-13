@@ -8,7 +8,7 @@ mod apply;
 mod commands;
 pub(crate) mod feature_gate;
 mod hook_progress;
-pub use hook_progress::{HookRegistration, HookTarget};
+pub use hook_progress::{HookRegistration, HookTarget, PinnedEvent};
 mod platform_ownership;
 mod queries;
 mod queries_ops;
@@ -18,6 +18,8 @@ mod replica_term_policy;
 mod replication;
 mod snapshot;
 mod typed;
+#[cfg(test)]
+pub(crate) use typed::OUTBOX_DECODES;
 
 #[cfg(test)]
 mod platform_id_tests;

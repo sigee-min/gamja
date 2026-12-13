@@ -31,7 +31,7 @@ pub(crate) use aligned::StagedAllocObserver;
 pub(crate) use aligned::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool};
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use aligned::{StagingWriter, is_aligned_range};
-pub(crate) use ops::{BatchResults, DirectOp, tear_write};
+pub(crate) use ops::{BatchResults, DirectOp, DurableWrite, tear_write};
 
 #[forbid(unsafe_code)]
 pub(crate) fn verify_io_backend() -> Result<()> {
@@ -80,14 +80,15 @@ pub(crate) fn open_device_file(path: &Path, flags: DirectOpenFlags) -> Result<Fi
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct BatchFailure {
-    pub select: fn(&[DirectOp<'_>]) -> Option<usize>,
+    pub index: usize,
     pub completion: rustix::io::Errno,
     pub wait_error: Option<rustix::io::Errno>,
 }
 
 #[cfg(test)]
 thread_local! {
-    // Fail a selected SQE and cancel its linked suffix after executing the prefix.
+    pub(crate) static CANCEL_LINKED_SQES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    // Inject a device failure after executing the durable prefix.
     pub(crate) static FAIL_AT: std::cell::Cell<Option<BatchFailure>> =
         const { std::cell::Cell::new(None) };
 }
@@ -95,14 +96,33 @@ thread_local! {
 #[forbid(unsafe_code)]
 pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     #[cfg(test)]
+    if CANCEL_LINKED_SQES.get() && ops.len() > 1 {
+        let codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
+        return tests::ring_wait_tests::cancel_after_wait_error(
+            &codes[..ops.len()],
+            0,
+            rustix::io::Errno::IO,
+        );
+    }
+    #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
+    let _sync = ops
+        .iter()
+        .any(|op| matches!(op, DirectOp::Fsync { .. }))
+        .then(|| crate::durability::start(crate::durability::Stage::SyncBatch));
+    platform::submit_batch(ops)
+}
+
+pub(crate) fn submit_durable_chain(ops: &[DurableWrite<'_>]) -> io::Result<BatchResults> {
+    #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
+    let _sync = crate::durability::start(crate::durability::Stage::SyncBatch);
+    #[cfg(test)]
     if let Some(BatchFailure {
-        select,
+        index,
         completion,
         wait_error,
     }) = FAIL_AT.get()
-        && let Some(index) = select(ops)
     {
-        let prefix = platform::submit_batch(&mut ops[..index])?;
+        let prefix = ops::submit_durable_chain(&ops[..index], platform::write_durable)?;
         let mut codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
         for (idx, code) in codes[..index].iter_mut().enumerate() {
             *code = prefix.result(idx)? as i32;
@@ -117,14 +137,7 @@ pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
         }
         return Ok(BatchResults::new(codes, ops.len()));
     }
-    // Linux submits linked fsync and durable-write SQEs directly. The
-    // portable backend already passes through sync_file for each one.
-    #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
-    let _sync = ops
-        .iter()
-        .any(|op| matches!(op, DirectOp::Fsync { .. } | DirectOp::DurableWrite { .. }))
-        .then(|| crate::durability::start(crate::durability::Stage::SyncBatch));
-    platform::submit_batch(ops)
+    ops::submit_durable_chain(ops, platform::write_durable)
 }
 
 #[forbid(unsafe_code)]

@@ -133,11 +133,12 @@ impl HookEngine {
         let mut hook = self.registration(req, 0)?;
         let mut state = self.lock_state();
         if let Some(existing) = state.hooks.get(&req.id) {
-            if existing.incarnation == hook.incarnation {
-                hook.circuit = existing.circuit.clone();
-            } else {
-                state.forget_hook(&req.id);
-            }
+            hook.incarnation = existing.incarnation;
+            hook.circuit = existing.circuit.clone();
+        } else {
+            // Standalone registrations have no Raft creation revision. Never
+            // reuse the deleted registration's identity on a new upsert.
+            hook.incarnation = getrandom::u64().map_err(|e| HookError::Internal(e.to_string()))?;
         }
         let config = hook.config.clone();
         state.hooks.insert(req.id.clone(), hook);
@@ -245,12 +246,23 @@ impl HookEngine {
         let mut failure = None;
         let mut ordered = vec![None; hook_ids.len()];
         let mut pending = hook_ids.into_iter().enumerate();
+        let mut cancelled = false;
         let mut join_set = tokio::task::JoinSet::new();
         let shared_event = Arc::new(event.clone());
 
         loop {
-            let available = MAX_CONCURRENT_FANOUT - join_set.len();
+            let available = if cancelled {
+                0
+            } else {
+                MAX_CONCURRENT_FANOUT - join_set.len()
+            };
             for (idx, (hook_id, incarnation)) in pending.by_ref().take(available) {
+                if let Err(err) = progress.check_active() {
+                    failure.get_or_insert(err);
+                    // Drain already admitted work without scheduling another target.
+                    cancelled = true;
+                    break;
+                }
                 let progress = progress.clone();
                 let engine = self.clone();
                 let event = Arc::clone(&shared_event);
@@ -286,10 +298,21 @@ impl HookEngine {
         hook_id: &str,
         event: &CloudEvent,
     ) -> Result<HookDispatchReport> {
+        self.send_targeted(hook_id, event, &()).await
+    }
+
+    /// Manual targeting bypasses filters but still requires a live dispatch authority.
+    pub async fn send_targeted(
+        &self,
+        hook_id: &str,
+        event: &CloudEvent,
+        progress: &impl DeliveryProgress,
+    ) -> Result<HookDispatchReport> {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        self.dispatch_to_hook(hook_id, event, now_ms(), None).await
+        self.dispatch_to_hook(hook_id, event, now_ms(), delivery::Mode::Test, progress)
+            .await
     }
 
     /// Replay a persisted [`HookDlqEntry`] supplied by the external DLQ authority using current time.
@@ -310,8 +333,17 @@ impl HookEngine {
             .event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        let incarnation = entry.incarnation.ok_or_else(|| {
+            HookError::InvalidArgument("dead letter has no registration identity".into())
+        })?;
         let mut report = self
-            .dispatch_to_hook(&entry.hook_id, &entry.event, now_ms, None)
+            .dispatch_to_hook(
+                &entry.hook_id,
+                &entry.event,
+                now_ms,
+                delivery::Mode::Replay(incarnation),
+                &(),
+            )
             .await?;
         if report.skipped_circuit_open {
             return Err(HookError::CircuitOpen(format!(

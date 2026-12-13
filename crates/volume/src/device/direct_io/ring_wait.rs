@@ -268,6 +268,9 @@ pub(super) fn wait_and_reap<D: RingWaitDriver, P: FailStopPolicy>(
                     ],
                 );
                 let mut results = state.into_results();
+                // Distinguish a cancellation already on the CQ from a result
+                // collected during cleanup, even when both have the same errno.
+                results.reaped_before_cancel = before_cancel;
                 results.wait_error = Some(error);
                 return Ok(results);
             }
