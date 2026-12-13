@@ -1,7 +1,8 @@
 //! Shared transaction footprint and row projection, derived from the engine transition.
 use crate::engine::*;
-use contracts::stack_rpc::Protocol;
+use contracts::{stack_rpc::Protocol, table::MAX_SORT_KEY_BYTES};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 pub struct Registry;
@@ -17,6 +18,14 @@ pub enum Row {
     Inventory(ResourceAddr, InventoryItem),
     Pending(Pending),
     Retirement(Retirement),
+}
+
+/// Same externally tagged wire representation as Row, borrowing the final state.
+#[derive(Serialize)]
+pub enum RowRef<'a> {
+    Inventory(&'a ResourceAddr, &'a InventoryItem),
+    Pending(&'a Pending),
+    Retirement(&'a Retirement),
 }
 
 #[derive(Default)]
@@ -51,27 +60,65 @@ pub enum Key {
     Owner(ResourceKind, PhysicalId),
 }
 impl Key {
+    /// Validate the pending address before the driver runs. The longest
+    /// possible compact retirement suffix is independent of the returned ID.
+    pub fn validate_address(t: &StackTarget, a: &ResourceAddr) -> Result<(), StateError> {
+        a.validate_logical()
+            .map_err(|e| StateError::Storage(e.to_string()))?;
+        let base_len = t.stack.len() + 1 + t.target.len();
+        let pending = "pend/".len() + base_len + 1 + a.to_key().len();
+        let compact = "ret/".len() + base_len + "/#".len() + 2 * size_of::<[u8; 32]>();
+        if pending.max(compact) > MAX_SORT_KEY_BYTES {
+            return Err(StateError::Storage(
+                "stack registry key exceeds table limit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Keep every representable key stable. A '#' in place of the resource
+    /// kind is disjoint from every valid kind. The journal checks the full
+    /// identity in the row before accepting a compact key.
     pub fn sk(&self, t: &StackTarget) -> String {
+        self.encode_key(t).0
+    }
+
+    /// The compact flag requires identity verification for ownership CAS.
+    pub fn encode_key(&self, t: &StackTarget) -> (String, bool) {
         let base = format!("{}/{}", t.stack, t.target);
-        match self {
-            Self::Inventory(a) => format!("inv/{base}/{}", a.to_key()),
-            Self::Pending(a) => format!("pend/{base}/{}", a.to_key()),
-            Self::Retirement(a, id) => format!("ret/{base}/{}/{id}", a.to_key()),
-            Self::Owner(kind, id) => format!("own/{}/{id}", kind.as_str()),
+        let (prefix, suffix) = match self {
+            Self::Inventory(a) => return (format!("inv/{base}/{}", a.to_key()), false),
+            Self::Pending(a) => return (format!("pend/{base}/{}", a.to_key()), false),
+            Self::Retirement(a, id) => (format!("ret/{base}/"), format!("{}/{id}", a.to_key())),
+            Self::Owner(kind, id) => ("own/".to_owned(), format!("{}/{id}", kind.as_str())),
+        };
+        if prefix.len() + suffix.len() > MAX_SORT_KEY_BYTES {
+            (
+                format!("{prefix}#{}", model::hex::encode(&Sha256::digest(suffix))),
+                true,
+            )
+        } else {
+            (prefix + &suffix, false)
         }
     }
-    pub fn row(&self, r: &DeploymentRecord) -> Option<Row> {
+
+    pub fn matches_row(&self, row: &Row) -> bool {
+        match (self, row) {
+            (Self::Inventory(a), Row::Inventory(addr, _)) => a == addr,
+            (Self::Pending(a), Row::Pending(p)) => a == &p.addr,
+            (Self::Retirement(a, id), Row::Retirement(r)) => a == &r.addr && id == &r.old.id,
+            _ => false,
+        }
+    }
+
+    pub fn into_row(self, r: &DeploymentRecord) -> Option<RowRef<'_>> {
         match self {
             Self::Inventory(a) => r
                 .inventory()
-                .get(a)
-                .map(|i| Row::Inventory(a.clone(), i.clone())),
-            Self::Pending(a) => r.pending().get(a).cloned().map(Row::Pending),
-            Self::Retirement(a, id) => r
-                .retiring()
-                .get(&(a.clone(), id.clone()))
-                .cloned()
-                .map(Row::Retirement),
+                .get_key_value(&a)
+                .map(|(addr, i)| RowRef::Inventory(addr, i)),
+            Self::Pending(a) => r.pending().get(&a).map(RowRef::Pending),
+            Self::Retirement(a, id) => r.retiring().get(&(a, id)).map(RowRef::Retirement),
             Self::Owner(..) => None,
         }
     }
@@ -145,5 +192,81 @@ impl Changes {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projections_pack_without_allocating_and_reopen_identically() {
+        let addr = ResourceAddr::new(ResourceKind::Queue, "jobs");
+        let pending = Pending {
+            addr: addr.clone(),
+            op: PendingOp::Create,
+            physical: "jobs".into(),
+            desired_digest: "d".into(),
+            operation_id: "op".into(),
+            desired: serde_json::Value::String("x".repeat(390 * 1024)),
+            deletion: DeletionPolicy::Delete,
+            deps: vec![addr.clone(); 128],
+            bindings: vec![],
+        };
+        let current = pending.item("new".into());
+        let old = pending.item("old".into());
+        let retirement = Retirement {
+            addr: addr.clone(),
+            old,
+        };
+        let rows = [
+            (
+                Key::Inventory(addr.clone()),
+                Row::Inventory(addr.clone(), current),
+            ),
+            (Key::Pending(addr.clone()), Row::Pending(pending)),
+            (
+                Key::Retirement(addr, retirement.old.id.clone()),
+                Row::Retirement(retirement),
+            ),
+        ];
+        let mut original = Rows::default();
+        for (_, row) in &rows {
+            original.push(row.clone()).unwrap();
+        }
+        let record = original.build().unwrap();
+        let mut reopened = Rows::default();
+        for (key, row) in rows {
+            let bytes = serde_json::to_vec(&row).unwrap();
+            let mut packed = Vec::with_capacity(bytes.len());
+            let mut key = Some(key);
+            let stats = allocation_counter::measure(|| {
+                let projection = key.take().unwrap().into_row(&record).unwrap();
+                serde_json::to_writer(&mut packed, &projection).unwrap();
+            });
+            assert_eq!(stats.count_total, 0);
+            assert_eq!(packed, bytes);
+            reopened
+                .push(serde_json::from_slice(&packed).unwrap())
+                .unwrap();
+        }
+        assert_eq!(reopened.build().unwrap(), record);
+    }
+
+    #[test]
+    fn compact_keys_preserve_the_exact_sort_key_boundary() {
+        let t = StackTarget::new("a", "s".repeat(128), format!("branch/{}", "b".repeat(128)));
+        let addr = ResourceAddr::rdb_role(&"d".repeat(255), &"r".repeat(128)).unwrap();
+        Key::validate_address(&t, &addr).unwrap();
+        let invalid = StackTarget::new("a", "x".repeat(MAX_SORT_KEY_BYTES), "main");
+        assert!(Key::validate_address(&invalid, &addr).is_err());
+        let prefix = format!("ret/{}/{}/{}/", t.stack, t.target, addr.to_key());
+        for len in [1023, 1024, 1025] {
+            let id = "i".repeat(len - prefix.len());
+            let sk = Key::Retirement(addr.clone(), id.clone().into()).sk(&t);
+            assert!(sk.len() <= MAX_SORT_KEY_BYTES);
+            assert_eq!(sk == format!("{prefix}{id}"), len <= MAX_SORT_KEY_BYTES);
+        }
+        assert!(Key::Owner(addr.kind, "x".repeat(2048).into()).sk(&t).len() <= MAX_SORT_KEY_BYTES);
     }
 }

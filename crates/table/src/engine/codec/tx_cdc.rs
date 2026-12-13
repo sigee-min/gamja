@@ -8,6 +8,7 @@ use crate::{
     keys,
 };
 use contracts::slab::SlabPort;
+use contracts::table::decision::{DecisionId, Participant};
 use contracts::table::{
     AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES,
     PartitionId, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
@@ -24,8 +25,7 @@ const CDC_REC_MAGIC: &[u8; 6] = &Magic::TableCdcRecord.as_6();
 const MAX_LOCK_KEY_BYTES: usize = 64 * 1024;
 const LOCK_HOLDER_BYTES: usize = 16 + 8;
 
-/// Encodes the 24-byte lock-holder payload (`tx_id: 16B || partition_id_be: 8B`) stored at
-/// `2pc_lock/<row_key>`.
+/// Encodes the 24-byte lock-holder identity shared by the GC key and lock value.
 pub fn encode_lock_holder(tx_id: TransactId, partition_id: PartitionId) -> [u8; LOCK_HOLDER_BYTES] {
     let mut out = [0u8; LOCK_HOLDER_BYTES];
     out[..16].copy_from_slice(&tx_id.0);
@@ -33,7 +33,7 @@ pub fn encode_lock_holder(tx_id: TransactId, partition_id: PartitionId) -> [u8; 
     out
 }
 
-/// Decodes the 24-byte lock-holder payload stored at `2pc_lock/<row_key>`.
+/// Decodes the 24-byte lock-holder identity shared by the GC key and lock value.
 pub fn decode_lock_holder(bytes: &[u8]) -> Result<(TransactId, PartitionId)> {
     if bytes.len() != LOCK_HOLDER_BYTES {
         return Err(Error::corruption("invalid 2pc_lock holder payload length"));
@@ -45,6 +45,64 @@ pub fn decode_lock_holder(bytes: &[u8]) -> Result<(TransactId, PartitionId)> {
     partition_id.validate()?;
     cur.finish()?;
     Ok((tx_id, partition_id))
+}
+
+/// Bounded recovery evidence stored inline at the row lock, atomically with the prepare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowLock {
+    pub participant: Participant,
+    pub decision: DecisionId,
+    pub expiry: u64,
+}
+
+impl RowLock {
+    // The row lock is the sealed fixed-width header of the prepared record.
+    const HEADER_LEN: usize = DecisionId::ENCODED_LEN + LOCK_HOLDER_BYTES + 16;
+
+    fn write_header(self, out: &mut Vec<u8>) -> Result<()> {
+        self.decision.transaction.validate()?;
+        self.decision.encode_into(out);
+        let p = self.participant;
+        out.extend_from_slice(&encode_lock_holder(p.action, p.partition));
+        out.extend_from_slice(&p.table.get().to_be_bytes());
+        out.extend_from_slice(&self.expiry.to_be_bytes());
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        seal_blake3_frame_with(LOCK_REC_MAGIC, Self::HEADER_LEN, |out| {
+            self.write_header(out)
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut cur = ByteCursor::new(verify_blake3_frame(
+            bytes,
+            LOCK_REC_MAGIC,
+            Self::HEADER_LEN,
+        )?);
+        let lock = Self::read_header(&mut cur)?;
+        cur.finish()?;
+        Ok(lock)
+    }
+
+    fn read_header(cur: &mut ByteCursor<'_>) -> Result<Self> {
+        let decision = DecisionId::decode_from(cur)?;
+        decision.transaction.validate()?;
+        let (action, partition) = decode_lock_holder(cur.read_slice(LOCK_HOLDER_BYTES)?)?;
+        let table = TableId(cur.read_u64_be()?);
+        table.validate()?;
+        let expiry = cur.read_u64_be()?;
+        Ok(Self {
+            participant: Participant {
+                table,
+                action,
+                partition,
+            },
+            decision,
+            expiry,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +123,18 @@ pub struct PreparedTxRecord {
 }
 
 impl PreparedTxRecord {
+    pub(crate) fn row_lock(&self) -> RowLock {
+        RowLock {
+            participant: Participant {
+                table: self.table_id,
+                partition: self.partition_id,
+                action: self.tx_id,
+            },
+            decision: self.decision_id,
+            expiry: self.expires_at_ms,
+        }
+    }
+
     pub(crate) fn store_tx(&self, tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
         let stored = super::encode_raw_or_slab_owned_tx(tx, self.encode()?, None)?;
         tx.put_value_owned(key, stored)
@@ -113,12 +183,7 @@ impl PreparedTxRecord {
 
         let body_hint = 128 + self.row_key.len() + self.lock_key.len();
         seal_blake3_frame_with(LOCK_REC_MAGIC, body_hint, |out| {
-            self.decision_id.transaction.validate()?;
-            self.decision_id.encode_into(out);
-            out.extend_from_slice(&self.tx_id.0);
-            out.extend_from_slice(&self.partition_id.get().to_be_bytes());
-            out.extend_from_slice(&self.table_id.get().to_be_bytes());
-            out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+            self.row_lock().write_header(out)?;
             out.extend_from_slice(&row_len.to_be_bytes());
             out.extend_from_slice(&self.row_key);
             out.extend_from_slice(&lock_len.to_be_bytes());
@@ -159,15 +224,16 @@ impl PreparedTxRecord {
         const MIN_BODY_BYTES: usize = 16 + 8 + 8 + 8 + 4 + 4 + 1 + 4;
         let body = verify_blake3_frame(bytes, LOCK_REC_MAGIC, MIN_BODY_BYTES)?;
         let mut cur = ByteCursor::new(body);
-        let decision_id = contracts::table::decision::DecisionId::decode_from(&mut cur)?;
-        decision_id.transaction.validate()?;
-        let tx_id = TransactId(cur.read_bytes::<16>()?);
-        tx_id.validate()?;
-        let partition_id = PartitionId(cur.read_u64_be()?);
-        partition_id.validate()?;
-        let table_id = TableId(cur.read_u64_be()?);
-        table_id.validate()?;
-        let expires_at_ms = cur.read_u64_be()?;
+        let RowLock {
+            decision: decision_id,
+            expiry: expires_at_ms,
+            participant:
+                Participant {
+                    action: tx_id,
+                    partition: partition_id,
+                    table: table_id,
+                },
+        } = RowLock::read_header(&mut cur)?;
 
         let row_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc row_key")?.to_vec();
         let lock_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc lock_key")?.to_vec();

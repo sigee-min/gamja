@@ -577,6 +577,11 @@ impl MicroStoreRouter {
         updated.dataset_routes.extend(discovered.datasets);
         updated.key_routes.extend(discovered.keys);
         updated.shards.extend(new_shards);
+        let updated = routing::RouterTopology::new(
+            updated.shards,
+            updated.dataset_routes,
+            updated.key_routes,
+        );
 
         self.lock_disks()?.insert(disk_id);
         self.topology.store(Arc::new(updated));

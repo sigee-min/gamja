@@ -86,6 +86,7 @@ impl Catalog {
             phase: RetirePhase::FenceHistory,
             history_fenced: false,
             owner_shard: None,
+            history_shard: None,
         };
         if self.records.load(&key)?.is_some() {
             return Ok(());
@@ -275,17 +276,28 @@ impl Catalog {
                     )?;
                 }
                 retired.history_fenced = true;
+                retired.history_shard = None;
                 retired.phase = RetirePhase::DrainPayload;
                 self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
             RetirePhase::DrainPayload => {
-                for shard in &*self.microstore_router.shards() {
-                    if shard
+                for shard in self
+                    .microstore_router
+                    .shards_from_id(retired.history_shard)?
+                {
+                    let more = shard
                         .branch_store()
-                        .purge_dataset_history_batch(ds, retired.kind)?
-                        > 0
-                    {
-                        self.save_retire_cursor(key, cursor)?;
+                        .purge_dataset_history_batch(ds, retired.kind)?;
+                    let previous = retired.history_shard.replace(shard.shard_id);
+                    if more {
+                        if previous == retired.history_shard {
+                            self.save_retire_cursor(key, cursor)?;
+                        } else {
+                            self.commit_retire(vec![
+                                put_kv(key.to_owned(), encode(&retired)?),
+                                cursor_kv(),
+                            ])?;
+                        }
                         return Ok(RecordStep::Advanced(None));
                     }
                 }

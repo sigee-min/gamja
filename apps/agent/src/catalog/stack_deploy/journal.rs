@@ -1,7 +1,7 @@
 use super::*;
 use contracts::table::{AttributeValue, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction};
 use stack::{
-    engine::{JournalEntry, ResourceAddr},
+    engine::{JournalEntry, PhysicalId, ResourceAddr},
     registry::{Changes, Key, Rows},
 };
 use std::collections::BTreeSet;
@@ -11,15 +11,18 @@ pub(super) struct Owner {
     stack: String,
     target: String,
     addr: ResourceAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_id: Option<PhysicalId>,
 }
 type Claim = (String, Option<Owner>);
 
 impl Db<'_> {
-    fn owner(&self, addr: ResourceAddr) -> Owner {
+    fn owner(&self, addr: ResourceAddr, compact_id: Option<&PhysicalId>) -> Owner {
         Owner {
             stack: self.t.stack.clone(),
             target: self.t.target.clone(),
             addr,
+            compact_id: compact_id.cloned(),
         }
     }
     pub(super) fn verify_claims(&self, claims: &[Claim]) -> Result<()> {
@@ -49,7 +52,7 @@ impl Db<'_> {
         let mut keys = BTreeSet::new();
         for entry in &entries {
             let a = entry.address();
-            a.validate_logical().map_err(storage)?;
+            Key::validate_address(self.t, a)?;
             keys.insert(Key::Inventory(a.clone()));
             for id in entry.identities() {
                 if id.as_str().is_empty() {
@@ -61,7 +64,11 @@ impl Db<'_> {
         let mut rows = Rows::default();
         for key in keys {
             if let Some(bytes) = self.get(&key.sk(self.t))? {
-                rows.push(unpack(&bytes)?)?
+                let row = unpack(&bytes)?;
+                if !key.matches_row(&row) {
+                    return Err(storage("registry key identity mismatch"));
+                }
+                rows.push(row)?
             }
         }
         let mut r = rows.build()?;
@@ -81,10 +88,15 @@ impl Db<'_> {
             }
         }
         let mut actions = Vec::new();
+        let mut written = BTreeSet::new();
         for (key, (before, after)) in changes.rows {
-            let sk = key.sk(self.t);
-            if matches!(key, Key::Owner(..)) {
-                let expected = before.map(|a| self.owner(a));
+            let (sk, compact) = key.encode_key(self.t);
+            if compact && !written.insert(sk.clone()) {
+                return Err(storage("registry key collision"));
+            }
+            if let Key::Owner(_, id) = &key {
+                let compact_id = compact.then_some(id);
+                let expected = before.map(|a| self.owner(a, compact_id));
                 let condition = db::condition(
                     "payload",
                     expected
@@ -94,10 +106,16 @@ impl Db<'_> {
                         .map(AttributeValue::B),
                 );
                 claims.push((sk.clone(), expected));
-                let value = after.map(|a| pack(&self.owner(a))).transpose()?;
+                let value = after
+                    .map(|a| pack(&self.owner(a, compact_id)))
+                    .transpose()?;
                 actions.push(self.write(sk, value, Some(condition)));
             } else {
-                actions.push(self.write(sk, key.row(&r).as_ref().map(pack).transpose()?, None));
+                actions.push(self.write(
+                    sk,
+                    key.into_row(&r).as_ref().map(pack).transpose()?,
+                    None,
+                ));
             }
         }
         self.verify_claims(claims)?;

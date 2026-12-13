@@ -191,3 +191,101 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
     }
     restarted.shutdown()
 }
+
+#[test]
+fn fenced_retirement_resumes_after_promotion_without_revisiting_leading_rows() -> Result<()> {
+    use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+    use contracts::{
+        branch_cow::{BRANCH_OHIST_PREFIX, BRANCH_OVERLAY_PREFIX, branch_obj_key, pins},
+        containers::RetireKind,
+    };
+    let mut pair = K4ReplicatedAgentPair::start("retire-history", 83)?;
+    let parent = BranchId::parse("retire-parent")?;
+    let live = DatasetId(101);
+    let retiring = DatasetId(102);
+    let kind = RetireKind::Bucket;
+    let size = |id: u32| if id.is_multiple_of(2) { 64 } else { 128 };
+    let fence = pins::retire_fence_key(retiring, kind);
+    let mut cursors = BTreeMap::new();
+    for shard in pair.primary().microstore_router().shards_from_id(None)? {
+        let store = shard.branch_store();
+        for (branch_id, parent_branch) in [
+            (parent.clone(), None),
+            (BranchId::parse("retire-child")?, Some(parent.clone())),
+        ] {
+            store.create_branch(&CreateBranchReq {
+                branch_id,
+                parent_branch,
+                scope: BranchScope::Bucket("history".into()),
+                as_of: None,
+                owner: None,
+            })?;
+        }
+        let view = store.open_view(&parent, None)?;
+        for ds in [live, retiring] {
+            let keys = (0..size(shard.shard_id))
+                .map(|n| branch_obj_key(ds, &format!("key-{n}")))
+                .collect::<Result<Vec<_>>>()?;
+            for chunk in keys.chunks(32) {
+                let ops: Vec<_> = chunk
+                    .iter()
+                    .map(|key| (key.as_slice(), Some(b"value".as_slice())))
+                    .collect();
+                view.write_batch(&ops)?;
+            }
+        }
+        store.fence_dataset_history(retiring, kind)?;
+        // A whole page of unrelated keys still advances the durable cursor.
+        assert!(store.purge_dataset_history_batch(retiring, kind)?);
+        // Also commit the first deletion batch, then lose the caller's progress.
+        for _ in 0..size(shard.shard_id) / 64 {
+            assert!(store.purge_dataset_history_batch(retiring, kind)?);
+        }
+        shard.runtime().read_fence()?;
+        let cursor = shard.snapshot()?.get(&fence)?.unwrap().to_vec();
+        assert!(cursor.starts_with(BRANCH_OVERLAY_PREFIX));
+        cursors.insert(shard.shard_id, cursor);
+    }
+    assert_eq!(cursors.len(), 4);
+    pair.restart(true)?;
+    for shard in pair.primary().microstore_router().shards_from_id(None)? {
+        let store = shard.branch_store();
+        store.fence_dataset_history(retiring, kind)?;
+        assert_eq!(
+            shard.snapshot()?.get(&fence)?.unwrap().as_slice(),
+            cursors[&shard.shard_id]
+        );
+        let n = size(shard.shard_id);
+        let mut pages = 1 + n / 64;
+        while store.purge_dataset_history_batch(retiring, kind)? {
+            pages += 1;
+            assert!(pages <= 4 * n / 64);
+        }
+        assert_eq!(pages, 4 * n / 64);
+        let view = store.open_view(&parent, None)?;
+        for i in 0..n {
+            let key = format!("key-{i}");
+            assert!(view.get(&branch_obj_key(retiring, &key)?)?.is_none());
+            assert_eq!(
+                view.get(&branch_obj_key(live, &key)?)?.as_deref(),
+                Some(b"value".as_slice())
+            );
+        }
+        store.clear_dataset_history_fence(retiring, kind)?;
+        store.fence_dataset_history(live, kind)?;
+        while store.purge_dataset_history_batch(live, kind)? {}
+        store.clear_dataset_history_fence(live, kind)?;
+        shard.runtime().read_fence()?;
+    }
+    for node in [pair.primary(), pair.follower()] {
+        assert_zero_residual_storage(
+            node,
+            &[
+                BRANCH_OVERLAY_PREFIX,
+                BRANCH_OHIST_PREFIX,
+                pins::RETIRE_FENCE_PREFIX,
+            ],
+        )?;
+    }
+    pair.shutdown()
+}
