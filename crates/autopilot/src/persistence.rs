@@ -55,8 +55,15 @@ pub struct PersistedEngineState {
 /// Outcome of attempting to acquire or renew the active Autopilot replica lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseAcquireOutcome {
-    Leader { fence_epoch: u64 },
-    Standby { holder_id: String, fence_epoch: u64 },
+    Leader {
+        fence_epoch: u64,
+    },
+    /// Another replica reserved the lease but has not published the initial policy.
+    PendingPolicy,
+    Standby {
+        holder_id: String,
+        fence_epoch: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -753,6 +760,31 @@ mod tests {
     }
 
     #[test]
+    fn standby_waits_for_policy_and_takes_over_while_first_writer_is_paused() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", AutoApprove);
+        let b = Arc::new(replica(&table, "b", ManualOnly));
+        let standby = Arc::clone(&b);
+        *table.before_policy_put.lock() = Some(Box::new(move || {
+            assert_eq!(
+                standby.try_become_leader(1099).unwrap(),
+                LeaseAcquireOutcome::PendingPolicy
+            );
+            assert_eq!(standby.held_epoch(), None);
+            assert!(standby.save_mode(AutoApprove).is_err());
+            assert_eq!(
+                standby.try_become_leader(1101).unwrap(),
+                LeaseAcquireOutcome::Leader { fence_epoch: 2 }
+            );
+        }));
+        assert!(a.try_become_leader(100).is_err());
+        assert_eq!(a.held_epoch(), None);
+        assert_eq!(b.load_mode().unwrap(), Some(ManualOnly));
+        assert_eq!(b.read_lease().unwrap().unwrap().policy_init_epoch, 2);
+    }
+
+    #[test]
     fn interrupted_bootstrap_can_be_completed_by_successor() {
         use Tier2ApprovalMode::{Advisory, ManualOnly};
         let table = MockCasPlatformTable::new();
@@ -777,10 +809,15 @@ mod tests {
         let a = replica(&table, "a", AutoApprove);
         a.try_become_leader(100).unwrap();
         a.save_mode(ManualOnly).unwrap();
-        a.release_lease().unwrap();
         let key = (a.state_table, MODE_STATE_KEY.to_owned());
         assert!(table.items.lock().remove(&key).is_some());
         let b = replica(&table, "b", AutoApprove);
+        assert!(matches!(
+            b.try_become_leader(150).unwrap(),
+            LeaseAcquireOutcome::Standby { .. }
+        ));
+        assert!(matches!(b.read_policy(), Err(Error::Corruption(_))));
+        a.release_lease().unwrap();
         for at in [200, 201] {
             assert!(matches!(b.try_become_leader(at), Err(Error::Corruption(_))));
             assert_eq!(b.held_epoch(), None);

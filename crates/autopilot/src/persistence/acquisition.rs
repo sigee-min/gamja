@@ -1,6 +1,19 @@
 //! Lease reservation and policy publication before exposing leadership.
 use super::*;
 
+impl ReplicaLeaseRecord {
+    fn standby_outcome(&self) -> LeaseAcquireOutcome {
+        if self.policy_init_epoch == 0 {
+            LeaseAcquireOutcome::PendingPolicy
+        } else {
+            LeaseAcquireOutcome::Standby {
+                holder_id: self.holder_id.clone(),
+                fence_epoch: self.fence_epoch,
+            }
+        }
+    }
+}
+
 impl PlatformTableAutopilotStore {
     /// Acquire or renew the active replica lease at `at_ms` using conditional CAS.
     pub fn try_become_leader(&self, at_ms: u64) -> Result<LeaseAcquireOutcome> {
@@ -11,10 +24,7 @@ impl PlatformTableAutopilotStore {
             && rec.expires_at_ms > at_ms
         {
             self.held_epoch.store(0, Ordering::Release);
-            return Ok(LeaseAcquireOutcome::Standby {
-                holder_id: rec.holder_id.clone(),
-                fence_epoch: rec.fence_epoch,
-            });
+            return Ok(rec.standby_outcome());
         }
 
         let my_epoch = self.held_epoch();
@@ -111,10 +121,7 @@ impl PlatformTableAutopilotStore {
         // CAS lost to a concurrent replica; report the active winner as Standby.
         self.held_epoch.store(0, Ordering::Release);
         match self.read_lease().map_err(Error::backend_message)? {
-            Some(winner) => Ok(LeaseAcquireOutcome::Standby {
-                holder_id: winner.holder_id,
-                fence_epoch: winner.fence_epoch,
-            }),
+            Some(winner) => Ok(winner.standby_outcome()),
             None => Err(Error::Conflict(
                 "autopilot lease CAS raced with delete".into(),
             )),

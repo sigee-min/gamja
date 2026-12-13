@@ -35,6 +35,51 @@ fn mk_invalid_subject_anomaly(seq: u64, subject: &str) -> OutboxEventRecord {
 }
 
 #[tokio::test]
+async fn startup_retries_pending_policy_until_takeover_and_reloads_it() {
+    use autopilot::Tier2ApprovalMode::{AutoApprove, ManualOnly};
+    use std::sync::atomic::AtomicU64;
+
+    struct RetryClock(AtomicU64);
+    impl model::time::Clock for RetryClock {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(20, Ordering::Relaxed)
+        }
+    }
+
+    let table = FaultInjectingPlatformTable::new();
+    let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
+    table.fail_mode_write.store(true, Ordering::Release);
+    assert!(a.try_become_leader(100).is_err());
+    table.fail_mode_write.store(false, Ordering::Release);
+
+    let b = Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "b", 1000)
+            .unwrap()
+            .with_bootstrap_mode(ManualOnly),
+    );
+    let clock = Arc::new(RetryClock(AtomicU64::new(1090)));
+    wait_for_policy(&b, MIN_POLL_INTERVAL, clock.clone())
+        .await
+        .unwrap();
+    assert_eq!(clock.0.load(Ordering::Relaxed), 1130);
+    assert_eq!(b.held_epoch(), Some(2));
+    let service = AutopilotService::new_with_durability_for_test(
+        autopilot::AutopilotConfig {
+            tier2_approval_mode: AutoApprove,
+            ..Default::default()
+        },
+        Arc::new(crate::backend::MockDisconnectedBackend),
+        b,
+    )
+    .unwrap();
+    assert_eq!(service.engine_lock().await.policy_epoch(), Some(2));
+    assert_eq!(
+        service.status().await.unwrap().tier2_approval_mode,
+        ManualOnly
+    );
+}
+
+#[tokio::test]
 async fn permanently_invalid_record_is_skipped_without_stalling_later_anomalies() {
     let table = FaultInjectingPlatformTable::new();
     let store = Arc::new(

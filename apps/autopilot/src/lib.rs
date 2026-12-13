@@ -130,15 +130,20 @@ impl AutopilotNode {
 
         let bootstrap_mode = config.ai.tier2_approval_mode;
         let state_store = tokio::task::spawn_blocking(move || -> Result<_> {
-            let store = Arc::new(
+            Ok(Arc::new(
                 PlatformTableAutopilotStore::open(platform_tables, holder_id, ttl_ms)?
                     .with_bootstrap_mode(bootstrap_mode),
-            );
-            store.try_become_leader(autopilot::now_ms())?;
-            Ok(store)
+            ))
         })
         .await
         .map_err(|_| Error::ResourceExhausted("autopilot store init failed".into()))??;
+
+        subscriber::wait_for_policy(
+            &state_store,
+            poll_interval,
+            Arc::new(model::time::SystemClock),
+        )
+        .await?;
 
         let backend = Arc::new(ControllerBackend::new(controller.clone()));
         let ai_cfg = config.ai;
