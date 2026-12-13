@@ -1,5 +1,5 @@
 import type { UploadStatusResponse } from '../../types';
-import { ApiError, jsonPost, type RequestOptions } from '../client';
+import { ApiError, apiErrorFromBody, jsonPost, type RequestOptions } from '../client';
 
 export interface UploadContext {
   csrf: string;
@@ -52,7 +52,7 @@ function sendXhrUpload({
     xhr.onload = () => {
       finish();
       if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
-      else reject(new ApiError(xhr.status));
+      else reject(apiErrorFromBody(xhr.status, xhr.response));
     };
     xhr.onerror = xhr.ontimeout = () => {
       finish();

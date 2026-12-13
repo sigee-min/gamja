@@ -76,8 +76,18 @@ impl ConsoleHttpHandler {
         let cookie = request_cookie(&request, contracts::headers::CONSOLE_SESSION_COOKIE)
             .unwrap_or_default();
         let space = Space::from_path(request.uri().path());
-        self.storage_access(&cookie, None, space, &share, &path, "get")
-            .await?;
+        if self
+            .authorized_storage_access(&cookie, None, space, &share, &path, &["get"])
+            .await?
+            .is_none()
+        {
+            // The authorizer recorded the denied object read under the current
+            // request ID. Let the user router include that ID in the 403 body.
+            return match space {
+                Space::Objects => Ok(boxed_reply(text(403, "object download denied"))),
+                Space::Files => Err(Error::Unauthorized),
+            };
+        }
         let (s, p) = (share.clone(), path.clone());
         let node = self
             .storage_work(space, false, move |f| f.stat(&s, &p))

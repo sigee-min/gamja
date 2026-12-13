@@ -15,6 +15,7 @@ export const ko = {
   'nav.registry': '레지스트리',
   'nav.block_volumes': '블록 볼륨',
   'nav.webhooks': '웹훅 및 CDC',
+  'nav.denials': '접근 거부 내역',
   'nav.credentials': '자격 증명',
   'nav.account': '자격 증명',
   'nav.admin': '관리자',

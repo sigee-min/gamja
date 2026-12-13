@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -138,8 +138,8 @@ export function ShareActionDialogs({
         await onRefresh();
       },
       {
-        onError: () => {
-          toast(t('files.share_not_empty', undefined, locale), 'error');
+        onError: (err) => {
+          toastFailure(toast, t('files.share_not_empty', undefined, locale), err);
         },
       },
     );

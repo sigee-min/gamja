@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { uploadCommand, uploadFile, type UploadContext } from '@/lib/api';
 import { byteText } from '@/lib/format';
@@ -121,7 +121,7 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
             toast(err.message, 'error');
             await onReload();
           } else {
-            toast(t(objects ? 'user.upload_failed' : 'files.upload_failed', name, locale), 'error');
+            toastFailure(toast, t(objects ? 'user.upload_failed' : 'files.upload_failed', name, locale), err);
           }
         }
       },
@@ -135,8 +135,8 @@ export function useStorageUpload({ canDispatch, onReload, locale }: StorageUploa
         await uploadCommand(target, 'abort', { id: sessionId });
         toast(t('user.upload_discarded', undefined, locale), 'success');
         await onReload();
-      } catch {
-        toast(t('user.upload_discard_failed', undefined, locale), 'error');
+      } catch (err) {
+        toastFailure(toast, t('user.upload_discard_failed', undefined, locale), err);
       }
     });
   }

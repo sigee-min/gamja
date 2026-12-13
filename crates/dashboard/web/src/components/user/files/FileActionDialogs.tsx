@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -77,8 +77,8 @@ export function FileActionDialogs({
       setFolderName('');
       toast(t('files.folder_created', undefined, locale), 'success');
       await onReloadDirectory();
-    } catch {
-      toast(t('files.folder_create_failed', undefined, locale), 'error');
+    } catch (err) {
+      toastFailure(toast, t('files.folder_create_failed', undefined, locale), err);
     } finally {
       setBusy(false);
     }
@@ -113,11 +113,12 @@ export function FileActionDialogs({
       onRenameTargetChange(null);
       await onReloadDirectory();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('files.rename_failed_status', { status: err.status }, locale)
           : t('files.rename_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);
@@ -144,9 +145,9 @@ export function FileActionDialogs({
       await onReloadDirectory();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        toast(t('files.delete_conflict', undefined, locale), 'error');
+        toastFailure(toast, t('files.delete_conflict', undefined, locale), err);
       } else {
-        toast(t('files.delete_failed', undefined, locale), 'error');
+        toastFailure(toast, t('files.delete_failed', undefined, locale), err);
       }
     } finally {
       setBusy(false);
