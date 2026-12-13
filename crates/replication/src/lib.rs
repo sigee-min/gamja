@@ -32,6 +32,8 @@ mod quorum;
 #[cfg(feature = "tier2-slab")]
 pub mod slab;
 mod state;
+#[cfg(any(test, feature = "test-diagnostics"))]
+mod trace;
 
 #[cfg(all(test, feature = "tier2-slab"))]
 mod behavior_tests;

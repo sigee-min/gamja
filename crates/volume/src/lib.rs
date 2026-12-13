@@ -8,6 +8,9 @@ pub mod block_container;
 #[cfg_attr(target_os = "linux", forbid(unsafe_code))]
 pub mod budget;
 pub mod device;
+#[cfg(feature = "test-diagnostics")]
+#[forbid(unsafe_code)]
+pub mod durability;
 #[forbid(unsafe_code)]
 pub mod fault;
 #[forbid(unsafe_code)]

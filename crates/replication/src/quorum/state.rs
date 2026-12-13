@@ -22,6 +22,8 @@ pub(super) const LIFECYCLE_LOCK_LEVEL: u8 = 7;
 pub(super) const CURSOR_LOCK_LEVEL: u8 = 8;
 
 pub(super) struct VoteState {
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    pub(super) context: crate::trace::Context,
     #[allow(clippy::disallowed_types)]
     // Paired with std::sync::Condvar + fail-closed poison fence.
     lock: Mutex<Votes>,
@@ -38,6 +40,8 @@ struct Votes {
 impl VoteState {
     pub(super) fn new(peer_count: usize) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(any(test, feature = "test-diagnostics"))]
+            context: crate::trace::current(),
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             lock: Mutex::new(Votes {
                 successes: 1, // Local Primary is already counted (durable or active).
@@ -211,6 +215,10 @@ impl Drop for BatchGuard {
 }
 
 pub(super) struct PeerQueue {
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    replica: ReplicaId,
+    #[cfg(any(test, feature = "test-diagnostics"))]
+    queued: parking_lot::Mutex<VecDeque<crate::trace::Span>>,
     #[allow(clippy::disallowed_types)]
     // Paired with std::sync::Condvar + fail-closed poison fence.
     items: Mutex<VecDeque<PeerCommand>>,
@@ -219,8 +227,14 @@ pub(super) struct PeerQueue {
 }
 
 impl PeerQueue {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(
+        #[cfg(any(test, feature = "test-diagnostics"))] replica: ReplicaId,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(any(test, feature = "test-diagnostics"))]
+            replica,
+            #[cfg(any(test, feature = "test-diagnostics"))]
+            queued: parking_lot::Mutex::default(),
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             items: Mutex::new(VecDeque::with_capacity(MAX_PEER_QUEUE)),
             ready: Condvar::new(),
@@ -239,6 +253,18 @@ impl PeerQueue {
         if self.closed.load(Ordering::Acquire) || queue.len() >= MAX_PEER_QUEUE {
             return false;
         }
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        if let PeerCommand::Replicate { votes, .. } | PeerCommand::ReadFence { votes, .. } =
+            &command
+        {
+            self.queued.lock().push_back(crate::trace::start_for(
+                crate::trace::Stage::Queue,
+                crate::trace::Context {
+                    peer: self.replica.0,
+                    ..votes.context
+                },
+            ));
+        }
         queue.push_back(command);
         self.ready.notify_one();
         true
@@ -250,6 +276,8 @@ impl PeerQueue {
             self.ready.notify_all();
             return;
         };
+        #[cfg(any(test, feature = "test-diagnostics"))]
+        self.queued.lock().clear();
         // Wake any still-queued callers immediately as failed before pushing Shutdown.
         while let Some(cmd) = queue.pop_front() {
             match cmd {
@@ -271,6 +299,13 @@ impl PeerQueue {
         };
         loop {
             if let Some(cmd) = queue.pop_front() {
+                #[cfg(any(test, feature = "test-diagnostics"))]
+                if matches!(
+                    cmd,
+                    PeerCommand::Replicate { .. } | PeerCommand::ReadFence { .. }
+                ) {
+                    self.queued.lock().pop_front();
+                }
                 return cmd;
             }
             let Ok(next) = self.ready.wait(queue) else {
@@ -309,6 +344,8 @@ impl PeerQueue {
             let Some(PeerCommand::Replicate { batch, votes }) = queue.pop_front() else {
                 break;
             };
+            #[cfg(any(test, feature = "test-diagnostics"))]
+            self.queued.lock().pop_front();
             cur_tail = batch.last_order();
             cur_entries += batch.entries.len();
             cur_bytes += next_bytes;

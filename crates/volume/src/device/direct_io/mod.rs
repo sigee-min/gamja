@@ -98,6 +98,13 @@ pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
         }
         return Ok(BatchResults::new(codes, ops.len()));
     }
+    // Linux submits linked fsync and durable-write SQEs directly. The
+    // portable backend already passes through sync_file for each one.
+    #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
+    let _sync = ops
+        .iter()
+        .any(|op| matches!(op, DirectOp::Fsync { .. } | DirectOp::DurableWrite { .. }))
+        .then(|| crate::durability::start(crate::durability::Stage::SyncBatch));
     platform::submit_batch(ops)
 }
 
@@ -134,6 +141,8 @@ pub(crate) fn sync_file(file: &IoFile, datasync: bool) -> io::Result<()> {
     if fast_sync_enabled() {
         return Ok(());
     }
+    #[cfg(feature = "test-diagnostics")]
+    let _sync = crate::durability::start(crate::durability::Stage::DeviceSync);
     platform::sync_file(file, datasync)
 }
 

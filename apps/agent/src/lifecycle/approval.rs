@@ -861,6 +861,14 @@ mod tests {
 
     #[test]
     fn fenced_agent_replays_after_live_demotion_and_process_restart() -> Result<()> {
+        let result = run_fenced_agent();
+        if result.is_err() {
+            volume::durability::report(volume::durability::Failure::Test);
+        }
+        result
+    }
+
+    fn run_fenced_agent() -> Result<()> {
         use crate::{
             AgentNode, Stop,
             config::ReplicationRole::{Follower, Primary},

@@ -8,7 +8,9 @@ publish.workspace = true
 [features]
 # Strictly non-production dev/test-only opt-in for GAMJA_TEST_FAST_SYNC=1.
 # Compile-time forbidden in release builds (`not(debug_assertions)`).
-test-fast-sync = []
+test-fast-sync = ["test-diagnostics"]
+# Diagnostics alone do not enable fast sync or raw-store test capabilities.
+test-diagnostics = []
 
 [dependencies]
 arc-swap.workspace = true
