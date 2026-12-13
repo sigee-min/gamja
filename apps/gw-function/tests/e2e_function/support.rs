@@ -1071,6 +1071,7 @@ pub struct InMemorySqsPort {
     pub nacks: std::sync::atomic::AtomicUsize,
     pub lose_claim: std::sync::atomic::AtomicBool,
     pub lose_ack: std::sync::atomic::AtomicBool,
+    pub acknowledged: parking_lot::Mutex<Vec<Option<contracts::sqs::ExecutionAdmission>>>,
     pub attempts: parking_lot::Mutex<Vec<u32>>,
     seq: std::sync::atomic::AtomicU64,
     queues: parking_lot::Mutex<std::collections::BTreeMap<String, Vec<StoredMsg>>>,
@@ -1202,10 +1203,15 @@ impl SqsPort for InMemorySqsPort {
                         .iter_mut()
                         .find(|m| m.receipt_handle == req.receipt_handle)
                         .unwrap();
-                    msg.visible_at = tokio::time::Instant::now();
+                    msg.visible_at = tokio::time::Instant::now() + Duration::from_millis(50);
                     return Err(SqsError::internal("ack lost"));
                 }
-                msgs.retain(|m| m.receipt_handle != req.receipt_handle);
+                if let Some(pos) = msgs
+                    .iter()
+                    .position(|m| m.receipt_handle == req.receipt_handle)
+                {
+                    self.acknowledged.lock().push(msgs.remove(pos).execution);
+                }
             }
             Ok(())
         })
@@ -1242,7 +1248,7 @@ impl SqsPort for InMemorySqsPort {
                 .lose_claim
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                msg.visible_at = now;
+                msg.visible_at = now + Duration::from_millis(50);
                 return Err(SqsError::internal("claim reply lost"));
             }
             msg.visible_at = now + Duration::from_secs(u64::from(req.visibility_timeout));

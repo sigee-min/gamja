@@ -1,7 +1,7 @@
 use super::{
     AsyncInvocationDelivery, AsyncWorkerConfig, COMPONENT, CodeBundleStore, DeadLetterFailure,
     EffectiveEventInvokeConfig, FailureSource, FunctionMetadataStore, FunctionService,
-    TerminalFailure, TraceFailure, V8FunctionRuntime, build_destination_record,
+    TerminalAttempt, TerminalFailure, TraceFailure, V8FunctionRuntime, build_destination_record,
     dispatch_sqs_destination, resolve_instance_id, route_terminal_failure,
 };
 use contracts::sqs::ExecutionAdmission;
@@ -54,7 +54,6 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
         } else {
             ("RetriesExhausted", TraceFailure::RetriesExhausted)
         };
-        let terminal_ms = now_ms();
         let failure = DeadLetterFailure {
             attempts: envelope.attempt,
             last_error_type: reason.into(),
@@ -85,7 +84,11 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
                     dispatch_sqs_destination(service, env_ref, &target, &dest_arn, record).await
                 }
             });
-        let instance_id = resolve_instance_id(service, envelope, None).await;
+        let instance_id = if envelope.attempt > 0 && delivery.last_attempt_ms.is_some() {
+            resolve_instance_id(service, envelope, None).await
+        } else {
+            None
+        };
         route_terminal_failure(
             service,
             receipt_handle,
@@ -94,8 +97,7 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
             TerminalFailure {
                 trace_failure,
                 failure,
-                started_ms: terminal_ms,
-                duration_ms: 0,
+                attempt: TerminalAttempt::Recover,
             },
             on_failure,
         )

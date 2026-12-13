@@ -161,6 +161,38 @@ async fn async_retry_exhaustion_delivers_on_failure_sqs_destination() {
 
 #[tokio::test]
 async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
+    let fixture = expired_fixture(Some(ALLOWED_DEST_ARN)).await;
+    let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
+    assert_eq!(
+        arn.as_str(),
+        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
+    );
+    assert!(fixture.queue_stub.attempts.lock().is_empty());
+    assert_eq!(record["requestContext"]["requestId"], "expired-req-1");
+    assert_eq!(record["requestContext"]["condition"], "EventAgeExceeded");
+    assert_eq!(record["requestContext"]["approximateInvokeCount"], 0);
+    assert_eq!(record["responsePayload"], Value::Null);
+}
+
+#[tokio::test]
+async fn expiry_before_admission_leaves_default_dlq_attempt_times_unset() {
+    let fixture = expired_fixture(None).await;
+    let response = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({"function":"async-expired"})),
+            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
+        )
+        .await;
+    assert_status(&response, StatusCode::OK);
+    let failure = &json_body(&response)["dead_letters"][0]["failure"];
+    assert_eq!(failure["attempts"], 0);
+    assert_eq!(failure["first_attempt_ms"], 0);
+    assert_eq!(failure["last_attempt_ms"], 0);
+}
+
+async fn expired_fixture(destination: Option<&str>) -> Fixture {
     let fixture = Fixture::start(PassRole::Lambda).await;
     assert_status(
         &fixture
@@ -183,9 +215,9 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
                 Some(json!({
                     "MaximumRetryAttempts": 2,
                     "MaximumEventAgeInSeconds": 60,
-                    "DestinationConfig": {
-                        "OnFailure": { "Destination": ALLOWED_DEST_ARN }
-                    }
+                    "DestinationConfig": destination.map_or_else(|| json!({}), |arn| json!({
+                        "OnFailure": { "Destination": arn }
+                    }))
                 })),
                 &[],
             )
@@ -210,20 +242,10 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
         .await
         .unwrap();
 
-    wait_for(Duration::from_secs(10), || {
-        !fixture.sqs_deliveries.lock().is_empty()
-    })
-    .await;
-    let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
-    assert_eq!(
-        arn.as_str(),
-        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
-    );
-    assert!(fixture.queue_stub.attempts.lock().is_empty());
-    assert_eq!(record["requestContext"]["requestId"], "expired-req-1");
-    assert_eq!(record["requestContext"]["condition"], "EventAgeExceeded");
-    assert_eq!(record["requestContext"]["approximateInvokeCount"], 0);
-    assert_eq!(record["responsePayload"], Value::Null);
+    let history = acknowledged_history(&fixture, "async-expired").await;
+    assert!(history.is_empty());
+    assert_eq!(*fixture.queue_stub.acknowledged.lock(), [None]);
+    fixture
 }
 
 #[tokio::test]
@@ -910,6 +932,26 @@ async fn history_targets_require_their_own_signed_action() {
     }
 }
 
+async fn acknowledged_history(
+    fixture: &Fixture,
+    name: &str,
+) -> Vec<function::history::InvocationSummary> {
+    wait_for(Duration::from_secs(5), || {
+        !fixture.queue_stub.acknowledged.lock().is_empty()
+    })
+    .await;
+    fixture
+        .service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+    fixture
+        .service
+        .list_invocations("root", name.into())
+        .await
+        .unwrap()
+        .invocations
+}
+
 async fn admission_fixture(retries: u32, code: &str) -> Fixture {
     let fixture = Fixture::start(PassRole::Lambda).await;
     assert_status(
@@ -1059,6 +1101,23 @@ async fn unknown_admission_and_lost_ack_exhaust_the_last_slot_without_another_ex
                 .any(|(_, v)| v["requestContext"]["condition"] == "RetriesExhausted")
         })
         .await;
+        let history = acknowledged_history(&fixture, "admission").await;
+        let admission = fixture.queue_stub.acknowledged.lock()[0].unwrap();
+        assert_eq!(admission.ordinal, 1);
+        assert_eq!(admission.first_ms, admission.last_ms);
+        assert_eq!(history.len(), 1);
+        let row = &history[0];
+        assert_eq!(row.request_id, "admission-test");
+        assert_eq!(row.attempts, admission.ordinal);
+        assert_eq!(row.started_ms, admission.last_ms);
+        use function::record::InvocationStatus;
+        if lose_claim {
+            assert_eq!(row.status, InvocationStatus::Failed);
+            assert_eq!(row.error_type.as_deref(), Some("RetriesExhausted"));
+        } else {
+            assert_eq!(row.status, InvocationStatus::Succeeded);
+            assert_eq!(row.error_type, None);
+        }
         let records = fixture.sqs_deliveries.lock();
         assert_eq!(records.len(), if lose_claim { 1 } else { 2 });
         if !lose_claim {

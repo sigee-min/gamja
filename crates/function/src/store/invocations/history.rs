@@ -69,7 +69,7 @@ impl PlatformFunctionMetadataStore {
             .client
             .tables()
             .get_item(&GetItemReq {
-                table_id: self.invocations_table_id,
+                table_id: self.invocations.id,
                 key: key(&pk, invocation_sk(req.started_ms, &req.request_id)),
                 consistent_read: true,
                 projection_expr: None,
@@ -127,7 +127,7 @@ impl PlatformFunctionMetadataStore {
             .filter(|ms| *ms < TIMESTAMP_CEILING)
             .map_or_else(|| ":".to_owned(), |ms| format!("{ms:013}"));
         let mut query = QueryReq {
-            table_id: self.invocations_table_id,
+            table_id: self.invocations.id,
             index_name: None,
             key_condition: KeyCondition {
                 expression: "#pk = :pk AND #sk BETWEEN :lo AND :hi".into(),

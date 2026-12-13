@@ -276,8 +276,7 @@ async fn process_delivery<M, C>(
                 TerminalFailure {
                     trace_failure: TraceFailure::ResourceNotFound,
                     failure,
-                    started_ms,
-                    duration_ms,
+                    attempt: TerminalAttempt::Executed { duration_ms },
                 },
                 Option::<fn() -> std::future::Ready<bool>>::None,
             )
@@ -321,8 +320,12 @@ struct FailureContext<'a> {
 struct TerminalFailure {
     trace_failure: TraceFailure,
     failure: DeadLetterFailure,
-    started_ms: u64,
-    duration_ms: u64,
+    attempt: TerminalAttempt,
+}
+
+enum TerminalAttempt {
+    Executed { duration_ms: u64 },
+    Recover,
 }
 
 async fn resolve_instance_id<M, C>(
@@ -375,39 +378,25 @@ async fn route_terminal_failure<M, C, F, Fut>(
     F: FnOnce() -> Fut,
     Fut: Future<Output = bool>,
 {
+    let started_ms = terminal.failure.last_attempt_ms;
     let error_type = terminal.failure.last_error_type.clone();
-    let attempts = terminal.failure.attempts;
     let routed = service
         .route_failed_event(envelope, terminal.failure, on_failure)
         .await;
-    let status = match routed {
-        FailureRouteOutcome::DeliveredToDefaultDlq => InvocationStatus::DeadLettered,
-        FailureRouteOutcome::DeliveredToOnFailure | FailureRouteOutcome::Dropped => {
-            InvocationStatus::Failed
-        }
-    };
-    service.publish_async_terminal(
-        envelope,
-        terminal.started_ms,
-        routed,
-        terminal.duration_ms,
-        attempts,
-        terminal.trace_failure,
-    );
-    if let Some(instance_id) = function_instance_id {
-        service.record_invocation(RecordInvocationInput {
-            namespace: &envelope.namespace,
-            function_name: &envelope.function_name,
-            function_instance_id: instance_id,
-            request_id: &envelope.request_id,
-            started_ms: terminal.started_ms,
-            duration_ms: terminal.duration_ms,
-            status,
-            attempts,
-            source: InvocationSource::Async,
-            error_type: Some(error_type),
-            payload: envelope.payload.as_bytes(),
-        });
+    if envelope.attempt > 0 {
+        record_terminal_outcome(
+            service,
+            envelope,
+            function_instance_id,
+            TerminalOutcome {
+                attempt: terminal.attempt,
+                routed,
+                trace_failure: terminal.trace_failure,
+                started_ms,
+                error_type,
+            },
+        )
+        .await;
     }
     ack_or_log(
         service.async_queue().as_ref(),
@@ -415,6 +404,81 @@ async fn route_terminal_failure<M, C, F, Fut>(
         &envelope.request_id,
     )
     .await;
+}
+
+struct TerminalOutcome {
+    attempt: TerminalAttempt,
+    routed: FailureRouteOutcome,
+    trace_failure: TraceFailure,
+    started_ms: u64,
+    error_type: String,
+}
+
+async fn record_terminal_outcome<M: FunctionMetadataStore, C: CodeBundleStore>(
+    service: &FunctionService<M, C, V8FunctionRuntime>,
+    envelope: &AsyncInvocationEnvelope,
+    function_instance_id: Option<&str>,
+    outcome: TerminalOutcome,
+) {
+    let TerminalOutcome {
+        attempt,
+        routed,
+        trace_failure,
+        started_ms,
+        error_type,
+    } = outcome;
+    let attempts = envelope.attempt;
+    let duration_ms = match attempt {
+        TerminalAttempt::Executed { duration_ms } => duration_ms,
+        TerminalAttempt::Recover if function_instance_id.is_none() => return,
+        TerminalAttempt::Recover => 0,
+    };
+    let status = match routed {
+        FailureRouteOutcome::DeliveredToDefaultDlq => InvocationStatus::DeadLettered,
+        FailureRouteOutcome::DeliveredToOnFailure | FailureRouteOutcome::Dropped => {
+            InvocationStatus::Failed
+        }
+    };
+    if let Some(instance_id) = function_instance_id {
+        let input = RecordInvocationInput {
+            namespace: &envelope.namespace,
+            function_name: &envelope.function_name,
+            function_instance_id: instance_id,
+            request_id: &envelope.request_id,
+            started_ms,
+            duration_ms,
+            status,
+            attempts,
+            source: InvocationSource::Async,
+            error_type: Some(error_type),
+            payload: envelope.payload.as_bytes(),
+        };
+        match attempt {
+            TerminalAttempt::Executed { .. } => {
+                service.record_invocation(input);
+            }
+            TerminalAttempt::Recover => match service.recover_invocation(input).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(err) => {
+                    model::log::warn(
+                        COMPONENT,
+                        "failed to recover async invocation history",
+                        &[model::log::Field::str("error", err.detail())],
+                    );
+                    return;
+                }
+            },
+        }
+    }
+    service.publish_async_terminal(
+        envelope,
+        started_ms,
+        routed,
+        duration_ms,
+        attempts,
+        trace_failure,
+    );
 }
 
 async fn handle_failure<M, C>(
@@ -512,8 +576,9 @@ async fn handle_failure<M, C>(
         TerminalFailure {
             trace_failure: failure.trace_failure,
             failure: dlq_failure,
-            started_ms: failure.started_ms,
-            duration_ms: failure.duration_ms,
+            attempt: TerminalAttempt::Executed {
+                duration_ms: failure.duration_ms,
+            },
         },
         on_failure,
     )
