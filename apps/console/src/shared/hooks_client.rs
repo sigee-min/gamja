@@ -26,13 +26,13 @@ pub struct HookTestRequest {
     pub summary: Option<String>,
 }
 
-/// Native webhook and dead-letter queue capability: CRUD, test lookup, synthetic test event
+/// Native webhook and dead-letter queue capability: CRUD, saved test delivery, synthetic test event
 /// recording, and DLQ replay.
 pub trait OpsHooksBackend: Send + Sync {
     fn list_hooks(&self) -> Result<Vec<HookConfig>>;
     fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig>;
     fn delete_hook(&self, hook_id: &str) -> Result<()>;
-    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>>;
+    fn test_saved_hook<'a>(&'a self, hook_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord>;
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>>;
     fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord>;
     fn record_synthetic_event(&self, event: CloudEvent);
@@ -58,23 +58,13 @@ impl OpsHooksBackend for ControllerHooksBackend {
         self.controller.delete_hook(hook_id)
     }
 
-    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>> {
-        let Ok(list) = self.controller.list_hooks() else {
-            return Ok(None);
-        };
-        Ok(list
-            .into_iter()
-            .find(|h| h.id == hook_id)
-            .map(|found| HookUpsertRequest {
-                id: found.id,
-                name: found.name,
-                preset: found.preset,
-                url: found.url,
-                secret: None,
-                enabled: found.enabled,
-                dedup_window_secs: 0,
-                filter: found.filter,
-            }))
+    fn test_saved_hook<'a>(&'a self, hook_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+        let ctrl = self.controller.clone();
+        let id = hook_id.to_owned();
+        Box::pin(async move {
+            ProxyTransport::run_blocking("test hook worker failed", move || ctrl.test_hook(&id))
+                .await
+        })
     }
 
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
@@ -111,8 +101,8 @@ impl OpsHooksBackend for UnavailableHooksBackend {
         Err(controller_unavailable())
     }
 
-    fn resolve_hook_upsert(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
-        Err(controller_unavailable())
+    fn test_saved_hook<'a>(&'a self, _hook_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+        Box::pin(async { Err(controller_unavailable()) })
     }
 
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
@@ -128,18 +118,12 @@ impl OpsHooksBackend for UnavailableHooksBackend {
 
 /// Single owner of webhook CRUD, synthetic test delivery, and DLQ replay for both binaries.
 pub struct HooksClient {
-    engine: Arc<HookEngine>,
     backend: Arc<dyn OpsHooksBackend>,
     allow_loopback_hooks: bool,
 }
 
 impl HooksClient {
     pub fn new(controller: Option<ControllerClient>, allow_loopback_hooks: bool) -> Result<Self> {
-        let engine = Arc::new(HookEngine::new(HookDispatcherConfig {
-            max_retries: 0,
-            allow_loopback: allow_loopback_hooks,
-            ..HookDispatcherConfig::default()
-        })?);
         let backend: Arc<dyn OpsHooksBackend> = match controller {
             Some(controller) => Arc::new(ControllerHooksBackend {
                 controller,
@@ -147,16 +131,11 @@ impl HooksClient {
             }),
             None => Arc::new(UnavailableHooksBackend),
         };
-        Ok(Self::with_backend(engine, backend, allow_loopback_hooks))
+        Ok(Self::with_backend(backend, allow_loopback_hooks))
     }
 
-    pub fn with_backend(
-        engine: Arc<HookEngine>,
-        backend: Arc<dyn OpsHooksBackend>,
-        allow_loopback_hooks: bool,
-    ) -> Self {
+    pub fn with_backend(backend: Arc<dyn OpsHooksBackend>, allow_loopback_hooks: bool) -> Self {
         Self {
-            engine,
             backend,
             allow_loopback_hooks,
         }
@@ -168,39 +147,38 @@ impl HooksClient {
 
     pub fn upsert_hook(&self, req: HookUpsertRequest) -> Result<HookConfig> {
         req.validate_with_loopback(self.allow_loopback_hooks)?;
-        let saved = self.backend.upsert_hook(&req)?;
-        let _ = self.engine.upsert_hook(&req);
-        Ok(saved)
+        self.backend.upsert_hook(&req)
     }
 
     pub fn delete_hook(&self, hook_id: &str) -> Result<serde_json::Value> {
         self.backend.delete_hook(hook_id)?;
-        let _ = self.engine.remove_hook(hook_id);
         Ok(serde_json::json!({ "deleted": true, "hook_id": hook_id }))
     }
 
     pub async fn test_hook(&self, req: HookTestRequest) -> Result<serde_json::Value> {
-        let target_id = if let Some(hook) = req.hook {
-            hook.validate_with_loopback(self.allow_loopback_hooks)?;
-            let id = hook.id.clone();
-            self.engine.upsert_hook(&hook)?;
-            id
-        } else if let Some(id) = req.hook_id {
-            if self.engine.get_hook(&id).is_none()
-                && let Some(upsert) = self.backend.resolve_hook_upsert(&id)?
-            {
-                let _ = self.engine.upsert_hook(&upsert);
-            }
-            id
-        } else {
-            return Err(Error::InvalidArgument(
-                "test_hook requires hook_id or hook".into(),
-            ));
+        let Some(hook) = req.hook else {
+            let target_id = req.hook_id.ok_or_else(|| {
+                Error::InvalidArgument("test_hook requires hook_id or hook".into())
+            })?;
+            let record = self.backend.test_saved_hook(&target_id).await?;
+            return Ok(serde_json::json!({
+                "ok": record.status == HookDeliveryStatus::Delivered,
+                "hook_id": target_id,
+                "suppressed_dedup": false,
+                "skipped_filter": false,
+                "skipped_circuit_open": false,
+                "record": record,
+                "dlq_entry": null,
+            }));
         };
-
-        if self.engine.get_hook(&target_id).is_none() {
-            return Err(Error::NotFound);
-        }
+        // Inline tests are isolated even when concurrent requests use the same ID.
+        let engine = HookEngine::new(HookDispatcherConfig {
+            max_retries: 0,
+            allow_loopback: self.allow_loopback_hooks,
+            ..Default::default()
+        })?;
+        engine.upsert_hook(&hook)?;
+        let target_id = hook.id;
         let now = now_ms();
         let evt = CloudEvent::new(
             format!("test-hook-{now}"),
@@ -215,7 +193,7 @@ impl HooksClient {
             }),
         );
         self.backend.record_synthetic_event(evt.clone());
-        let report = self.engine.send_test_event(&target_id, &evt).await?;
+        let report = engine.send_test_event(&target_id, &evt).await?;
         let ok = report
             .record
             .as_ref()
@@ -237,5 +215,141 @@ impl HooksClient {
 
     pub async fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
         self.backend.replay_hook_dlq(entry_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::hooks::{GAMJA_SIGNATURE_HEADER, verify_hmac_sha256};
+    use contracts::{SecretString, events::HookTargetPreset};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    const KEY: &str = "console-signing-key-1234";
+
+    struct SavedHooks(HookEngine);
+
+    impl OpsHooksBackend for SavedHooks {
+        fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
+            let mut resolved = req.clone();
+            if let Some(saved) = self.0.get_hook(&req.id) {
+                assert!(
+                    req.secret.is_none()
+                        || req.secret.as_ref().map(|s| s.expose_secret())
+                            == saved.secret_masked.as_deref()
+                );
+                resolved.secret = Some(SecretString::new(KEY));
+            } else {
+                assert_eq!(req.secret.as_ref().unwrap().expose_secret(), KEY);
+            }
+            Ok(self.0.upsert_hook(&resolved)?)
+        }
+
+        fn test_saved_hook<'a>(&'a self, id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+            Box::pin(async move {
+                let event = CloudEvent::new(
+                    "test",
+                    "controller",
+                    "io.gamja.hook.test",
+                    now_ms(),
+                    id,
+                    EventSeverity::Info,
+                    serde_json::json!({"hook_id": id}),
+                );
+                self.0
+                    .send_test_event(id, &event)
+                    .await?
+                    .record
+                    .ok_or(Error::NotFound)
+            })
+        }
+
+        fn list_hooks(&self) -> Result<Vec<HookConfig>> {
+            unreachable!()
+        }
+        fn delete_hook(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
+            unreachable!()
+        }
+        fn replay_hook_dlq<'a>(&'a self, _: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
+            unreachable!()
+        }
+        fn record_synthetic_event(&self, _: CloudEvent) {}
+    }
+
+    #[tokio::test]
+    async fn saved_hook_edits_deliver_only_to_updated_url_with_preserved_signature() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let engine = HookEngine::new(HookDispatcherConfig {
+            allow_loopback: true,
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let client = HooksClient::with_backend(Arc::new(SavedHooks(engine)), true);
+        for id in ["masked", "omitted"] {
+            let mut hook = HookUpsertRequest {
+                id: id.into(),
+                name: id.into(),
+                preset: HookTargetPreset::Webhook,
+                url: format!("{base}/a"),
+                secret: Some(SecretString::new(KEY)),
+                enabled: true,
+                dedup_window_secs: 0,
+                filter: Default::default(),
+            };
+            let saved = client.upsert_hook(hook.clone()).unwrap();
+            hook.url = format!("{base}/b");
+            hook.secret = (id == "masked").then(|| SecretString::new(saved.secret_masked.unwrap()));
+            client.upsert_hook(hook).unwrap();
+            let capture = async {
+                // Single loopback capture, no production accept loop.
+                #[allow(clippy::disallowed_methods)]
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                let header = |name: &str| {
+                    headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .unwrap()
+                        .1
+                        .trim()
+                };
+                let mut body = vec![0; header("content-length").parse().unwrap()];
+                reader.read_exact(&mut body).await.unwrap();
+                assert!(headers.starts_with("POST /b "));
+                assert!(verify_hmac_sha256(
+                    KEY.as_bytes(),
+                    &body,
+                    header(GAMJA_SIGNATURE_HEADER)
+                ));
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            let request = client.test_hook(HookTestRequest {
+                hook_id: Some(id.into()),
+                ..Default::default()
+            });
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(request, capture)
+            })
+            .await
+            .expect("expected a webhook delivery");
+            assert_eq!(result.unwrap()["ok"], true);
+        }
     }
 }
