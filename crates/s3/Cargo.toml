@@ -34,7 +34,12 @@ ring.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Signed publication exercises both sides of the S3 gateway/Agent RPC boundary.
+gamja-agent = { path = "../../apps/agent" }
+gamja-gw-s3 = { path = "../../apps/gw-s3" }
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
+transport = { path = "../transport" }
+toml.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 contracts = { path = "../contracts", features = ["files", "test-support"] }
 hmac.workspace = true

@@ -21,6 +21,8 @@ use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
 mod legacy_lambda_guard;
 #[path = "integration/lifecycle_workers.rs"]
 mod lifecycle_workers;
+#[path = "integration/outbox_fixture.rs"]
+mod outbox_fixture;
 #[path = "integration/platform_tables.rs"]
 mod platform_tables;
 #[path = "integration/quota_copy_tree.rs"]

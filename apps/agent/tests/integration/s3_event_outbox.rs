@@ -7,6 +7,7 @@
 //! - 50,000-PUT burst to a subscribed bucket delivering all 50,000 events with `0` dropped and
 //!   `0` residual `\x82s3evt/` keys.
 
+use super::outbox_fixture::*;
 use super::{http_get, k4_harness::K4AgentNode, test_pki, wave16a_multishard::k4_agent_cfg};
 use contracts::{
     ObjectService,
@@ -14,16 +15,13 @@ use contracts::{
         CreateAutoRagPolicyReq,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
-    containers::{Create, Directory, Kind as ContainerKind},
+    containers::{Directory, Kind as ContainerKind},
     s3_events::{
         BucketNotificationConfig, FunctionNotificationRule, S3_EVENT_KEY_PREFIX,
         S3_EVENT_RETENTION_MS, S3_EVENT_SUBSCRIBER_FUNCTION, S3EventOwner,
         decode_s3_event_cursor_value, encode_s3_event_cursor_key, with_publication_owner,
     },
-    table::{
-        AttributeValue, PlatformTableClient, PutItemReq, ReturnValues, TableId,
-        platform_specs::s3_notifications_spec,
-    },
+    table::{PlatformTableClient, TableId},
 };
 use gamja_agent::{
     AgentNode,
@@ -35,7 +33,6 @@ use model::{
 };
 use parking_lot::Mutex;
 use std::{
-    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
@@ -44,24 +41,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-#[derive(Default)]
-struct RecordingFunctionInvoker {
-    events: Mutex<Vec<FunctionInvocation>>,
-}
-
-impl RecordingFunctionInvoker {
-    fn snapshot(&self) -> Vec<FunctionInvocation> {
-        self.events.lock().clone()
-    }
-}
-
-impl FunctionEventInvoker for RecordingFunctionInvoker {
-    fn invoke(&self, invocation: FunctionInvocation) -> Result<()> {
-        self.events.lock().push(invocation);
-        Ok(())
-    }
-}
 
 struct FailAfterNInvoker {
     limit: usize,
@@ -137,18 +116,6 @@ impl Clock for AdjustableClock {
     }
 }
 
-fn create_bucket_req(name: &str) -> Create {
-    Create {
-        kind: ContainerKind::Bucket,
-        name: name.to_owned(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    }
-}
-
 fn platform(node: &AgentNode) -> Result<PlatformTableClient> {
     Ok(PlatformTableClient::from_unified(Arc::new(
         test_pki().platform_table(node.rpc_addr())?,
@@ -171,61 +138,13 @@ fn put_function_notification(
     events: &[&str],
 ) -> Result<()> {
     put_function_rule(
+        &platform(node)?,
         node,
         bucket,
         format!("{}:{revision}:1", dataset.0),
         function_arn,
         events,
     )
-}
-
-fn put_function_rule(
-    node: &AgentNode,
-    bucket: &str,
-    generation: String,
-    function_arn: &str,
-    events: &[&str],
-) -> Result<()> {
-    let cfg = BucketNotificationConfig {
-        queue_configurations: Vec::new(),
-        function_configurations: vec![FunctionNotificationRule {
-            id: Some(format!("fn-{bucket}")),
-            function_arn: function_arn.to_owned(),
-            events: events.iter().map(|s| (*s).to_owned()).collect(),
-            prefix: None,
-            suffix: None,
-            bucket_generation: Some(generation),
-        }],
-    };
-    put_notification_json(node, bucket, serde_json::to_string(&cfg).unwrap())?;
-    node.s3_event_dispatcher().unwrap().registry().refresh()
-}
-
-fn put_notification_json(node: &AgentNode, bucket: &str, json: String) -> Result<()> {
-    let platform = platform(node)?;
-    let table_id = platform.ensure_table(&s3_notifications_spec())?;
-    let mut item = BTreeMap::new();
-    item.insert("pk".into(), AttributeValue::S(bucket.to_owned()));
-    item.insert("config_json".into(), AttributeValue::S(json));
-    platform.tables().put_item(&PutItemReq {
-        table_id,
-        item,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    Ok(())
-}
-
-fn count_s3_event_keys_all_shards(node: &AgentNode) -> Result<usize> {
-    let mut total = 0usize;
-    for shard in node.microstore_router().shards().iter() {
-        let snap = shard.read_snapshot().snapshot()?;
-        for entry in snap.scan_prefix_iter(S3_EVENT_KEY_PREFIX, volume::tree::MAX_SCAN) {
-            let _ = entry?;
-            total += 1;
-        }
-    }
-    Ok(total)
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -816,6 +735,7 @@ fn pending_events_cannot_target_recreated_bucket() -> Result<()> {
     let first_dataset = DatasetId(first.dataset);
     let function = "arn:gamja:function:us-east-1:root:function:replacement";
     put_function_rule(
+        &platform(node)?,
         node,
         &first.name,
         format!("{}:{}:1", first.dataset, first.revision),
@@ -957,7 +877,7 @@ fn failed_registry_refresh_keeps_pending_events_and_blocks_untracked_publication
     wait_checkpoints_idle(node, Duration::from_secs(10));
     assert_eq!(count_s3_event_keys_all_shards(node)?, 1);
 
-    put_notification_json(node, &bucket.name, "corrupt".into())?;
+    put_notification_json(&platform(node)?, &bucket.name, "corrupt".into())?;
     assert!(dispatcher.registry().refresh().is_err());
     let invoker = Arc::new(RecordingFunctionInvoker::default());
     dispatcher.set_function_invoker(Some(invoker.clone()));
@@ -975,6 +895,7 @@ fn failed_registry_refresh_keeps_pending_events_and_blocks_untracked_publication
     ));
 
     put_function_rule(
+        &platform(node)?,
         node,
         &bucket.name,
         format!("{}:{}:1", dataset.0, bucket.revision),
@@ -985,7 +906,7 @@ fn failed_registry_refresh_keeps_pending_events_and_blocks_untracked_publication
         invoker.snapshot().len() == 1 && count_s3_event_keys_all_shards(node).ok() == Some(0)
     }));
 
-    put_notification_json(node, &bucket.name, "corrupt on restart".into())?;
+    put_notification_json(&platform(node)?, &bucket.name, "corrupt on restart".into())?;
     drop(dispatcher);
     let err = k4
         .restart()
@@ -1111,7 +1032,7 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
     })
     .collect();
     put_notification_json(
-        node,
+        &platform(node)?,
         &bucket.name,
         serde_json::to_string(&BucketNotificationConfig {
             queue_configurations: Vec::new(),
@@ -1260,229 +1181,5 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
         })
         .collect();
     assert_eq!(delivered, expected);
-    k4.shutdown()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn signed_s3_publications_deliver_configured_function_events() -> Result<()> {
-    use super::k4_harness::{AGENT_ZERO_RESIDUAL_PREFIXES, assert_zero_residual_storage};
-    use contracts::{
-        agent::{AgentAdmin, OnlineGcRequest},
-        slab::SlabPort,
-    };
-    use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
-    use gateway_kit::http::{
-        ClusterTlsReloader,
-        test_support::{SignedCall, h2_send, signed_h2_request},
-    };
-    use http::{Method, StatusCode};
-
-    let k4 = K4AgentNode::start("s3evt-signed-gateway")?;
-    let node = k4.node();
-    let pki = test_pki();
-    let bucket = pki
-        .catalog(node.rpc_addr())?
-        .create(create_bucket_req("signed-events"))?;
-    let password = "Event-Test-Admin-Password-1234!";
-    let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080")?;
-    auth_cfg.network.allow_insecure_loopback = true;
-    auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
-    let authority = auth::Authority::new(platform(node)?, auth_cfg).await?;
-    let owner = authority.authz_store().record_bucket_owner(
-        &bucket.name,
-        "root",
-        &format!("{}:{}", bucket.dataset, bucket.revision),
-    )?;
-    let admin = authority
-        .local_login(
-            Ipv4Addr::LOCALHOST.into(),
-            "admin",
-            password.to_owned().into(),
-        )
-        .await?;
-    let key = authority.create_static_key(
-        &admin.cookie,
-        &admin.csrf_token,
-        auth::static_key::CreateStaticKeyRequest {
-            name: "event-writer".into(),
-            description: "S3 publication delivery".into(),
-            namespace: None,
-            role_arn: None,
-            policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::*"}]}"#.into()),
-            expires_at: None,
-        },
-    ).await?;
-    let function_arn = "arn:gamja:function:us-east-1:root:function:from-s3";
-    put_function_rule(
-        node,
-        &bucket.name,
-        format!(
-            "{}:{}:{}",
-            bucket.dataset, bucket.revision, owner.generation
-        ),
-        function_arn,
-        &[
-            "s3:ObjectCreated:Copy",
-            "s3:ObjectCreated:CompleteMultipartUpload",
-            "s3:ObjectRemoved:Delete",
-        ],
-    )?;
-    let dispatcher = node.s3_event_dispatcher().unwrap();
-    let invoker = Arc::new(RecordingFunctionInvoker::default());
-    dispatcher.set_function_invoker(Some(invoker.clone()));
-
-    let gateway_pki = tempfile::tempdir()?;
-    transport::bootstrap::write_pki_files_atomic(
-        gateway_pki.path(),
-        &pki.ca_pem,
-        &pki.s3_cert,
-        &pki.s3_key,
-    )?;
-    let mut cfg = S3GatewayConfig::default();
-    cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    cfg.base.metrics_bind = None;
-    cfg.base.bootstrap = Some(transport::BootstrapSettings {
-        agent_addr: Some(node.rpc_addr().to_string()),
-        tls_dir: Some(gateway_pki.path().to_path_buf()),
-        ..Default::default()
-    });
-    cfg.access.auth.public_origin = "http://127.0.0.1:9000".into();
-    cfg.access.auth.allow_insecure_loopback = true;
-    let gateway = S3GatewayNode::start(cfg).await?;
-    let addr = gateway.s3_addr();
-    let tls =
-        ClusterTlsReloader::new().install_material(&pki.edge_cert, &pki.edge_key, &pki.ca_pem)?;
-    let call = |method, path: &str, headers: &[(&str, &str)], body: &[u8]| {
-        let req = signed_h2_request(
-            addr.port(),
-            &key.access_key,
-            key.secret_access_key.expose_secret(),
-            &SignedCall {
-                method,
-                path,
-                service: "s3",
-                region: "us-east-1",
-                headers,
-                body,
-            },
-        );
-        h2_send(&tls, addr, req)
-    };
-
-    for object in [
-        "source",
-        "single",
-        "quiet-a",
-        "quiet-b",
-        "verbose-a",
-        "verbose-b",
-    ] {
-        let res = call(
-            Method::PUT,
-            &format!("/signed-events/{object}"),
-            &[],
-            b"data",
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::OK, "{res:?}");
-    }
-    let copy = call(
-        Method::PUT,
-        "/signed-events/copy",
-        &[("x-amz-copy-source", "/signed-events/source")],
-        b"",
-    )
-    .await;
-    assert_eq!(copy.status(), StatusCode::OK, "{copy:?}");
-    let mpu = "/signed-events/multipart";
-    let init = call(Method::POST, &format!("{mpu}?uploads="), &[], b"").await;
-    assert_eq!(init.status(), StatusCode::OK, "{init:?}");
-    let xml = std::str::from_utf8(init.body()).unwrap();
-    let id = xml
-        .split_once("<UploadId>")
-        .unwrap()
-        .1
-        .split_once("</UploadId>")
-        .unwrap()
-        .0;
-    let part = call(
-        Method::PUT,
-        &format!("{mpu}?partNumber=1&uploadId={id}"),
-        &[],
-        b"part-data",
-    )
-    .await;
-    assert_eq!(part.status(), StatusCode::OK, "{part:?}");
-    let tag = part.headers()[http::header::ETAG].to_str().unwrap();
-    let complete = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{tag}</ETag></Part></CompleteMultipartUpload>"
-    );
-    let completed = call(
-        Method::POST,
-        &format!("{mpu}?uploadId={id}"),
-        &[],
-        complete.as_bytes(),
-    )
-    .await;
-    assert_eq!(completed.status(), StatusCode::OK, "{completed:?}");
-
-    let single = call(Method::DELETE, "/signed-events/single", &[], b"").await;
-    assert_eq!(single.status(), StatusCode::NO_CONTENT, "{single:?}");
-    for (quiet, prefix) in [(true, "quiet"), (false, "verbose")] {
-        let xml = format!(
-            "<Delete><Quiet>{quiet}</Quiet><Object><Key>{prefix}-a</Key></Object><Object><Key>{prefix}-b</Key></Object></Delete>"
-        );
-        let deleted = call(Method::POST, "/signed-events?delete=", &[], xml.as_bytes()).await;
-        assert_eq!(deleted.status(), StatusCode::OK, "{deleted:?}");
-        let xml = std::str::from_utf8(deleted.body()).unwrap();
-        assert!(!xml.contains("<Error>"), "{xml}");
-        assert_eq!(xml.matches("<Deleted>").count(), if quiet { 0 } else { 2 });
-    }
-
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            invoker.snapshot().len() >= 7 && count_s3_event_keys_all_shards(node).ok() == Some(0)
-        }),
-        "deliveries: {:?}",
-        invoker.snapshot()
-    );
-    let events: BTreeMap<_, _> = invoker
-        .snapshot()
-        .into_iter()
-        .map(|invocation| {
-            assert_eq!(invocation.source_account.as_deref(), Some("root"));
-            assert_eq!(invocation.function_arn, function_arn);
-            let payload: serde_json::Value =
-                serde_json::from_str(&invocation.payload_json).unwrap();
-            let record = &payload["Records"][0];
-            (
-                record["s3"]["object"]["key"].as_str().unwrap().to_owned(),
-                record["eventName"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    assert_eq!(invoker.snapshot().len(), 7);
-    assert_eq!(dispatcher.metrics().snapshot().rejected_function, 0);
-    assert_eq!(events["copy"], "ObjectCreated:Copy");
-    assert_eq!(events["multipart"], "ObjectCreated:CompleteMultipartUpload");
-    for key in ["single", "quiet-a", "quiet-b", "verbose-a", "verbose-b"] {
-        assert_eq!(events[key], "ObjectRemoved:Delete");
-    }
-    for key in ["source", "copy", "multipart"] {
-        let deleted = call(Method::DELETE, &format!("/signed-events/{key}"), &[], b"").await;
-        assert_eq!(deleted.status(), StatusCode::NO_CONTENT, "{deleted:?}");
-    }
-    assert!(wait_until(Duration::from_secs(10), || {
-        invoker.snapshot().len() == 10 && count_s3_event_keys_all_shards(node).ok() == Some(0)
-    }));
-    gateway.shutdown().await?;
-    pki.catalog(node.rpc_addr())?
-        .delete(ContainerKind::Bucket, &bucket.name, bucket.revision)?;
-    node.retire_pending_datasets(256)?;
-    pki.admin(node.rpc_addr())?
-        .trigger_online_gc(OnlineGcRequest::default())?;
-    node.slab_fabric().seal_active_slab()?;
-    node.slab_fabric().compact()?;
-    assert_zero_residual_storage(node, AGENT_ZERO_RESIDUAL_PREFIXES)?;
     k4.shutdown()
 }

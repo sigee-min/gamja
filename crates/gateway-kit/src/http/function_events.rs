@@ -2,10 +2,10 @@
 
 pub use contracts::s3_events::FunctionS3EventInvocation as FunctionInvocation;
 
+use super::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use contracts::s3_events::FUNCTION_S3_EVENT_INVOKE_PATH;
-use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
 use http::{Method, Request, StatusCode, Uri, header::CONTENT_TYPE};
 use http_body_util::Full;
 use model::{Error, Result};

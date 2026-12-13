@@ -35,13 +35,7 @@ use std::{
     time::Duration,
 };
 
-/// Canonical agent KV prefixes expected to reach `0` after object/branch/dataset retirement + GC.
-pub(crate) const AGENT_ZERO_RESIDUAL_PREFIXES: &[&[u8]] = &[
-    b"\x80pool/blob/v1/m",
-    b"\x80pool/blob/v1/n",
-    b"\x82br/",
-    b"\x82ops/quota/ds_bytes/",
-];
+use super::replicated_pair::k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES;
 
 /// Reusable single-node `K = 4` `AgentNode` fixture supporting process restart on identical data.
 pub(crate) struct K4AgentNode {

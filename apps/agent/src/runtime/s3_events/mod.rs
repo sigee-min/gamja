@@ -8,11 +8,12 @@
 
 mod dispatcher;
 mod registry;
-mod subscribers;
 
 pub use dispatcher::{S3EventDispatcherRuntime, ShardDispatchReport};
+pub use gateway_kit::http::function_events::{
+    FunctionEventInvoker, FunctionInvocation, HttpFunctionEventInvoker,
+};
 pub use registry::{BucketSubscriberConfig, S3EventSubscriberRegistry};
-pub use subscribers::{FunctionEventInvoker, FunctionInvocation, HttpFunctionEventInvoker};
 
 use contracts::s3_events::{S3_EVENT_SUBSCRIBER_AUTO_RAG, S3_EVENT_SUBSCRIBER_FUNCTION};
 use std::sync::atomic::{AtomicU64, Ordering};

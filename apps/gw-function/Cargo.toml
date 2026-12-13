@@ -26,8 +26,7 @@ tokio-util.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-gamja-agent = { path = "../agent" }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support", "function-events"] }
 base64.workspace = true
 parking_lot.workspace = true
 rawzip.workspace = true

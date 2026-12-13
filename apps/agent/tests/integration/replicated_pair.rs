@@ -42,6 +42,8 @@ pub struct TestAgentPki {
     console_cert: Vec<u8>,
     console_key: Vec<u8>,
     table_gateway: (Vec<u8>, Vec<u8>),
+    s3_cert: Vec<u8>,
+    s3_key: Vec<u8>,
     nfs_cert: Vec<u8>,
     nfs_key: Vec<u8>,
     csi_cert: Vec<u8>,
@@ -73,6 +75,17 @@ impl TestAgentPki {
             &self.console_cert,
             &self.console_key,
         )
+    }
+
+    pub fn s3_objects(&self, addr: SocketAddr, scope: &str) -> Result<ObjectClient> {
+        ObjectClient::with_tls(
+            ClientConfig::mtls(addr),
+            1,
+            &self.ca_pem,
+            &self.s3_cert,
+            &self.s3_key,
+        )?
+        .with_scope(scope)
     }
 
     pub fn objects(&self, addr: SocketAddr, epoch: u64, scope: &str) -> Result<ObjectClient> {
@@ -153,6 +166,7 @@ pub fn test_pki() -> &'static TestAgentPki {
         let (console_cert, console_key) =
             sign_leaf(&ca, now, 4, PeerRole::Console, "console-1").unwrap();
         let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
+        let (s3_cert, s3_key) = sign_leaf(&ca, now, 6, PeerRole::GatewayS3, "gw-s3-1").unwrap();
         let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
         let (cli_cert, cli_key) = sign_leaf(&ca, now, 9, PeerRole::CliAdmin, "cli-1").unwrap();
         let tls_dir = dir.path().join("pki");
@@ -168,6 +182,8 @@ pub fn test_pki() -> &'static TestAgentPki {
             console_cert,
             console_key,
             table_gateway: sign_leaf(&ca, now, 8, PeerRole::GatewayTable, "gw-table-1").unwrap(),
+            s3_cert,
+            s3_key,
             nfs_cert,
             nfs_key,
             csi_cert,
@@ -211,17 +227,15 @@ pub fn k4_agent_cfg(
     metrics: bool,
     memory_mib: usize,
 ) -> AgentConfig {
-    let pki = test_pki();
-    let mut cfg: AgentConfig = toml::from_str(&format!(
-        "node_id={node_id:?}\nrack={rack:?}\ndevices=[{:?}]\nrpc_bind={:?}\nheartbeat_interval_ms=1000\nmax_blocking_workers=4\ndrain_timeout_seconds=15\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[limits]\nmemory_bytes={}\n[storage]\nmedia_class=\"nvme\"\nnvme_shards_per_disk=4\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n",
-        data_dir.to_str().unwrap(),
-        rpc_bind.to_string(),
-        pki.tls_dir_str(),
-        memory_mib * 1024 * 1024,
-    ))
-    .unwrap();
-    cfg.network.metrics_bind = metrics.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    cfg
+    k4_storage::agent_config(
+        node_id,
+        rack,
+        data_dir,
+        rpc_bind,
+        metrics,
+        memory_mib,
+        test_pki().tls_dir_str(),
+    )
 }
 
 pub struct ReplSpec<'a> {
@@ -252,8 +266,11 @@ pub fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
     cfg.replication = Some(toml::from_str(&repl_toml).unwrap());
 }
 
-/// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
-pub(crate) const DEFAULT_TEST_SHARD_COUNT: usize = 4;
+#[path = "k4_storage.rs"]
+pub mod k4_storage;
+pub use k4_storage::{
+    DEFAULT_TEST_SHARD_COUNT, assert_zero_residual_kv, assert_zero_residual_storage,
+};
 
 /// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
 pub struct K4ReplicatedAgentPair {
@@ -462,61 +479,6 @@ impl K4ReplicatedAgentPair {
         }
         Ok(())
     }
-}
-
-/// Count live extents across every slab in `SlabFabric::cas_index()`.
-fn slab_live_extent_count(node: &AgentNode) -> u64 {
-    let slab = node.slab_fabric();
-    let cas = slab.cas_index();
-    slab.directory()
-        .list_slab_ids(None, usize::MAX)
-        .into_iter()
-        .filter_map(|id| cas.slab_live_extents(id))
-        .sum()
-}
-
-pub fn assert_zero_residual_kv(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
-    let router = node.microstore_router();
-    assert!(
-        router.shards().len() >= DEFAULT_TEST_SHARD_COUNT,
-        "Law 4 requires shard_count >= {DEFAULT_TEST_SHARD_COUNT}, got {}",
-        router.shards().len()
-    );
-    for shard in router.shards().iter() {
-        let snap = shard.snapshot()?;
-        for &prefix in kv_prefixes {
-            let count = snap
-                .scan_prefix_iter(prefix, volume::tree::MAX_SCAN)
-                .count();
-            assert_eq!(
-                count,
-                0,
-                "shard {} leaked {count} KV keys under prefix {:?}",
-                shard.shard_id,
-                String::from_utf8_lossy(prefix)
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Exact Zero-Residual storage assertion (`Law 4`):
-/// verifies `0` orphaned KV keys under every given prefix across all `K = 4` `MicroStoreShard`s
-/// AND `0` leaked live bytes & extents in `AgentNode::slab_fabric().cas_index()`.
-pub fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
-    assert_zero_residual_kv(node, kv_prefixes)?;
-    let slab = node.slab_fabric();
-    let live_bytes = slab.cas_index().live_bytes();
-    let live_extents = slab_live_extent_count(node);
-    assert_eq!(
-        live_bytes, 0,
-        "AgentNode SlabFabric CasIndex leaked {live_bytes} live bytes"
-    );
-    assert_eq!(
-        live_extents, 0,
-        "AgentNode SlabFabric CasIndex leaked {live_extents} live extents"
-    );
-    Ok(())
 }
 
 pub fn k4_table_spec(name: String) -> TableSpec {

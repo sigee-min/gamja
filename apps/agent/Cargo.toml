@@ -13,7 +13,7 @@ arc-swap.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "sqs", "rdb"] }
 erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["function-events"] }
 metadata = { path = "../../crates/metadata" }
 model = { path = "../../crates/model" }
 objects = { path = "../../crates/objects" }
@@ -28,13 +28,10 @@ table = { path = "../../crates/table" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
-bytes.workspace = true
 flate2.workspace = true
-http.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-http-body-util.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
@@ -43,10 +40,10 @@ zeroize.workspace = true
 [dev-dependencies]
 replication = { path = "../../crates/replication", features = ["test-diagnostics"] }
 allocation-counter.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
 stack-client = { path = "../../crates/stack-client", features = ["conformance"] }
-auth = { path = "../../crates/auth" }
-gamja-gw-s3 = { path = "../gw-s3" }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 tempfile.workspace = true
