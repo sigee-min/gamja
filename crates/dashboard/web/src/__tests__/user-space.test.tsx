@@ -222,6 +222,32 @@ describe('UpdateItem SET patch editor', () => {
     vi.mocked(api.updateUserTableItem).mockResolvedValue({ ok: true });
   });
 
+  it('keeps tagged values exact through the editor and excludes untouched attributes', () => {
+    const item = {
+      pk: { N: '9007199254740993' },
+      sk: { B: 'AP8=' },
+      label: { S: 'old' },
+      exact: { N: '9007199254740993.123456789' },
+      tags: { SS: ['a', 'b'] },
+      numbers: { NS: ['9007199254740993'] },
+      blobs: { BS: ['AQ=='] },
+      nested: { M: { list: { L: [{ BOOL: true }, { NULL: true }, { B: 'AP8=' }] } } },
+      dense: { V: [0.25, 1.5] },
+      sparse: { SV: [[7, 0.5]] },
+      multi: { MV: [[0.25, 0.5]] },
+    };
+    const text = JSON.stringify(extractNonKeyAttributes(item, SAMPLE_TABLE), null, 2);
+    const edited = JSON.parse(text) as Record<string, unknown>;
+    expect(edited).toEqual(extractNonKeyAttributes(item, SAMPLE_TABLE));
+    edited.label = { S: 'new' };
+    expect(buildUpdateItemPatch(edited, item, SAMPLE_TABLE)).toEqual({
+      ok: true,
+      key: { pk: item.pk, sk: item.sk },
+      updates: { label: edited.label },
+      updatedFields: ['label'],
+    });
+  });
+
   it('extracts only non-key attributes and emits only explicit SET changes', () => {
     const item = {
       pk: 'doc#1',
@@ -386,7 +412,7 @@ describe('UpdateItem SET patch editor', () => {
     await user.click(screen.getByRole('button', { name: 'Edit item' }));
 
     const dialog = within(await screen.findByRole('dialog'));
-    expect(dialog.getByRole('heading', { name: 'UpdateItem (SET Patch)' })).toBeInTheDocument();
+    expect(dialog.getByRole('heading', { name: 'UpdateItem' })).toBeInTheDocument();
 
     const pkInput = dialog.getByLabelText('pk');
     const skInput = dialog.getByLabelText('sk');
@@ -395,14 +421,14 @@ describe('UpdateItem SET patch editor', () => {
     expect(skInput).toHaveAttribute('readonly');
     expect(skInput).toHaveValue('v1');
 
-    const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+    const editor = dialog.getByRole('textbox', { name: 'Tagged attribute JSON' });
     expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual({
       body: 'nvme latency',
       status: 'draft',
     });
 
     // 1. Submitting without changes is rejected instead of reporting a false save.
-    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await user.click(dialog.getByRole('button', { name: 'Apply Patch' }));
     expect(dialog.getByRole('alert')).toHaveTextContent(/No attribute changes to save/i);
     expect(editor).toHaveAttribute('aria-invalid', 'true');
     expect(api.updateUserTableItem).not.toHaveBeenCalled();
@@ -410,7 +436,7 @@ describe('UpdateItem SET patch editor', () => {
     // 2. Omitting an existing attribute ("status") is rejected so omission is not mistaken for deletion.
     fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'updated' }) } });
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
-    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await user.click(dialog.getByRole('button', { name: 'Apply Patch' }));
     expect(dialog.getByRole('alert')).toHaveTextContent(/Cannot remove attributes \(status\)/i);
     expect(dialog.getByRole('alert')).toHaveTextContent(/omitting an attribute will not delete it/i);
     expect(api.updateUserTableItem).not.toHaveBeenCalled();
@@ -419,7 +445,7 @@ describe('UpdateItem SET patch editor', () => {
     fireEvent.change(editor, {
       target: { value: JSON.stringify({ pk: 'doc#2', body: 'updated', status: 'draft' }) },
     });
-    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await user.click(dialog.getByRole('button', { name: 'Apply Patch' }));
     expect(dialog.getByRole('alert')).toHaveTextContent(/Key attributes \(pk\) are immutable/i);
     expect(api.updateUserTableItem).not.toHaveBeenCalled();
 
@@ -427,7 +453,7 @@ describe('UpdateItem SET patch editor', () => {
     fireEvent.change(editor, {
       target: { value: JSON.stringify({ pk: 'doc#1', body: 'updated', status: 'draft' }) },
     });
-    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await user.click(dialog.getByRole('button', { name: 'Apply Patch' }));
     expect(dialog.getByRole('alert')).toHaveTextContent(/Key attributes \(pk\) are read-only/i);
     expect(api.updateUserTableItem).not.toHaveBeenCalled();
 
@@ -437,7 +463,7 @@ describe('UpdateItem SET patch editor', () => {
         value: JSON.stringify({ body: 'updated', status: 'draft', priority: 2 }),
       },
     });
-    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await user.click(dialog.getByRole('button', { name: 'Apply Patch' }));
     await waitFor(() => expect(api.updateUserTableItem).toHaveBeenCalledTimes(1));
     expect(api.updateUserTableItem).toHaveBeenCalledWith(
       'docs_rag',
@@ -446,7 +472,7 @@ describe('UpdateItem SET patch editor', () => {
       'csrf-user',
       undefined,
     );
-    expect(await screen.findByText('Applied SET patch (2 updated).')).toBeInTheDocument();
+    expect(await screen.findByText('Applied patch (2 updated).')).toBeInTheDocument();
   });
 
   it('localizes UpdateItem SET patch validation errors in Korean', async () => {
@@ -470,12 +496,12 @@ describe('UpdateItem SET patch editor', () => {
     await user.click(screen.getByRole('button', { name: '항목 편집' }));
 
     const dialog = within(await screen.findByRole('dialog'));
-    expect(dialog.getByRole('heading', { name: 'UpdateItem (SET 패치)' })).toBeInTheDocument();
-    const editor = dialog.getByRole('textbox', { name: '속성 패치 JSON (SET 전용)' });
+    expect(dialog.getByRole('heading', { name: 'UpdateItem' })).toBeInTheDocument();
+    const editor = dialog.getByRole('textbox', { name: '타입 태그가 있는 속성 JSON' });
 
     fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'nvme latency' }) } });
-    await user.click(dialog.getByRole('button', { name: 'SET 패치 적용' }));
-    expect(dialog.getByRole('alert')).toHaveTextContent('UpdateItem에서는 속성(status)을 삭제할 수 없습니다.');
+    await user.click(dialog.getByRole('button', { name: '패치 적용' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent('속성(status)을 생략할 수 없습니다.');
     expect(api.updateUserTableItem).not.toHaveBeenCalled();
   });
 
@@ -510,9 +536,9 @@ describe('UpdateItem SET patch editor', () => {
     expect(dialog.getByLabelText('pk')).toHaveValue('"doc\\n1"');
     expect(dialog.getByLabelText('sk')).toHaveValue('"v\\\\n1"');
 
-    const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+    const editor = dialog.getByRole('textbox', { name: 'Tagged attribute JSON' });
     fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'patched' }) } });
-    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await user.click(dialog.getByRole('button', { name: 'Apply Patch' }));
     await waitFor(() => expect(api.updateUserTableItem).toHaveBeenCalledTimes(1));
     expect(api.updateUserTableItem).toHaveBeenCalledWith(
       'docs_rag',

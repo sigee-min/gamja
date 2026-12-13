@@ -257,7 +257,7 @@ fn routed_gsi_resumes_inside_ties_and_partition_only_batches() -> Result<()> {
             req.limit = 2;
             let first = fenced.query(&req)?;
             assert_eq!(first.items.len(), 2);
-            let cursor = json_codec::QueryCursor::Gsi(&s.gsis[0].key_schema.partition_key);
+            let cursor = json_codec::QueryCursor::Secondary(&s.gsis[0].key_schema.partition_key);
             let frame = encode_rpc_response(&TableRpcResponse::Query(first.clone()))?;
             let TableRpcResponse::Query(page) = decode_rpc_response(&frame)? else {
                 unreachable!()

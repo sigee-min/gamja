@@ -910,11 +910,7 @@ impl MockBranchTableHandler {
                         Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref())
                             .remove(&rk)
                             .unwrap_or_default();
-                    for (i, nm) in req.update.expr_attr_names.values().enumerate() {
-                        if let Some(v) = req.update.expr_attr_values.get(&format!(":u{i}")) {
-                            cur.insert(nm.clone(), v.clone());
-                        }
-                    }
+                    apply_mock_patch(&mut cur, &req.update);
                     let br = ctx.branch_name.unwrap_or_else(|| "main".into());
                     g.branch_overlays
                         .entry((br, req.table_id.0))
@@ -1295,6 +1291,21 @@ fn rk_tk(k: &TableKey) -> String {
     };
     format!("{}|{}", sa(&k.pk), k.sk.as_ref().map_or(String::new(), sa))
 }
+// Follow the Console patch placeholders directly. Iterating map values by
+// ordinal loses the binding when SET and REMOVE appear in one request.
+fn apply_mock_patch(item: &mut Item, patch: &UpdateExpr) {
+    for (placeholder, name) in &patch.expr_attr_names {
+        if placeholder.starts_with("#r") {
+            item.remove(name);
+        } else if let Some(value) = patch
+            .expr_attr_values
+            .get(&placeholder.replacen('#', ":", 1))
+        {
+            item.insert(name.clone(), value.clone());
+        }
+    }
+}
+
 impl TablePort for MockTableService {
     fn put_item(&self, r: &PutItemReq) -> Result<PutItemResp> {
         let mut g = self.state.lock().unwrap();
@@ -1325,16 +1336,7 @@ impl TablePort for MockTableService {
             .get_mut(&r.table_id.0)
             .and_then(|m| m.get_mut(&rk_tk(&r.key)))
             .ok_or(Error::NotFound)?;
-        for (i, nm) in r.update.expr_attr_names.values().enumerate() {
-            if let Some(v) = r
-                .update
-                .expr_attr_values
-                .get(&format!(":u{i}"))
-                .or_else(|| r.update.expr_attr_values.get(&format!(":v{i}")))
-            {
-                e.insert(nm.clone(), v.clone());
-            }
-        }
+        apply_mock_patch(e, &r.update);
         Ok(UpdateItemResp {
             attributes: (!matches!(r.return_values, ReturnValues::None)).then(|| e.clone()),
         })

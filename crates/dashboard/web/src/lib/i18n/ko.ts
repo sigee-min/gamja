@@ -646,28 +646,28 @@ export const ko = {
   'tables.item_json_object': '항목 JSON은 객체여야 합니다.',
   'tables.invalid_json': '잘못된 JSON입니다.',
   'tables.item_saved': '항목을 저장했습니다.',
-  'tables.item_patch_applied': 'SET 패치를 적용했습니다({count}개 속성 업데이트).',
+  'tables.item_patch_applied': '패치를 적용했습니다({count}개 속성 업데이트).',
   'tables.save_failed_status': '저장하지 못했습니다({status}).',
   'tables.save_failed': '저장하지 못했습니다.',
   'tables.item_deleted': '항목을 삭제했습니다.',
   'tables.delete_failed_status': '삭제하지 못했습니다({status}).',
   'tables.delete_failed': '삭제하지 못했습니다.',
-  'tables.put_item_desc': '{table}에 전체 항목을 저장하거나 교체합니다. 모든 키 속성을 포함하세요.',
-  'tables.update_item_title': 'UpdateItem (SET 패치)',
+  'tables.put_item_desc': '{table}에 전체 항목을 저장하거나 교체합니다. 모든 키를 포함하고 DynamoDB 타입 태그를 사용하세요. 숫자는 문자열로 입력하세요.',
+  'tables.update_item_title': 'UpdateItem',
   'tables.update_item_desc':
-    '{table}의 비-키 속성을 SET 작업으로만 패치합니다. 키 필드는 읽기 전용이며, 속성을 생략해도 삭제되지 않습니다.',
+    '{table}의 키가 아닌 속성을 편집합니다. 키 필드는 읽기 전용이며, 속성을 생략해도 삭제되지 않습니다.',
   'tables.update_key_label': '대상 키 (읽기 전용)',
-  'tables.update_patch_json_label': '속성 패치 JSON (SET 전용)',
+  'tables.update_patch_json_label': '타입 태그가 있는 속성 JSON',
   'tables.update_patch_hint':
-    '수정되거나 추가된 비-키 속성만 SET 업데이트로 전송됩니다. 속성 삭제 및 키 변경은 여기서 지원되지 않습니다.',
-  'tables.apply_patch': 'SET 패치 적용',
+    'DynamoDB 타입 태그를 사용하고 숫자는 문자열로 입력하세요. 속성을 삭제하려면 null을, 널 값을 저장하려면 {"NULL": true}를 입력하세요. 변경된 속성만 전송합니다.',
+  'tables.apply_patch': '패치 적용',
   'tables.update_missing_target': '업데이트할 대상 항목이 선택되지 않았습니다.',
   'tables.update_key_change_rejected':
     '키 속성({fields})은 불변이므로 UpdateItem으로 변경할 수 없습니다.',
   'tables.update_key_included_rejected':
-    '키 속성({fields})은 읽기 전용이므로 SET 패치 JSON에 포함할 수 없습니다.',
+    '키 속성({fields})은 읽기 전용이므로 패치 JSON에 포함할 수 없습니다.',
   'tables.update_omitted_rejected':
-    'UpdateItem에서는 속성({fields})을 삭제할 수 없습니다. UpdateItem은 SET 업데이트만 실행하므로 속성을 생략해도 삭제되지 않습니다. 기존 속성을 유지하거나 항목 전체를 교체하려면 PutItem을 사용하세요.',
+    '속성({fields})을 생략할 수 없습니다. 삭제하려면 null을 입력하세요.',
   'tables.update_no_changes':
     '저장할 속성 변경 사항이 없습니다. 기존 속성을 수정하거나 새 비-키 속성을 추가하세요.',
   'tables.item_json_aria': '항목 JSON',

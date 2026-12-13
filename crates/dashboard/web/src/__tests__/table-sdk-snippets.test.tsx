@@ -74,49 +74,49 @@ describe('table SDK examples and PutItem editor schema', () => {
       label: 'string partition key without sort key',
       partition_key: { name: 'tenant', kind: 'S' },
       sort_key: undefined,
-      document: { tenant: 'item#1' },
+      document: { tenant: { S: 'item#1' } },
       boto3Key: '{"tenant": {"S": "item#1"}}',
     },
     {
       label: 'number partition key without sort key',
       partition_key: { name: 'account', kind: 'N' },
       sort_key: null,
-      document: { account: 1 },
+      document: { account: { N: '1' } },
       boto3Key: '{"account": {"N": "1"}}',
     },
     {
       label: 'binary partition key without sort key',
       partition_key: { name: 'digest', kind: 'B' },
       sort_key: undefined,
-      document: { digest: 'AQ==' },
+      document: { digest: { B: 'AQ==' } },
       boto3Key: '{"digest": {"B": b64decode("AQ==")}}',
     },
     {
       label: 'default two-string-key table',
       partition_key: SAMPLE_TABLE.partition_key,
       sort_key: SAMPLE_TABLE.sort_key,
-      document: { pk: 'item#1', sk: 'v1' },
+      document: { pk: { S: 'item#1' }, sk: { S: 'v1' } },
       boto3Key: '{"pk": {"S": "item#1"}, "sk": {"S": "v1"}}',
     },
     {
       label: 'Rust wire String and Number keys',
       partition_key: { name: 'tenant', kind: 'String' },
       sort_key: { name: 'revision', kind: 'Number' },
-      document: { tenant: 'item#1', revision: 1 },
+      document: { tenant: { S: 'item#1' }, revision: { N: '1' } },
       boto3Key: '{"tenant": {"S": "item#1"}, "revision": {"N": "1"}}',
     },
     {
       label: 'Rust wire Binary and String keys',
       partition_key: { name: 'hash', kind: 'Binary' },
       sort_key: { name: 'version', kind: 'String' },
-      document: { hash: 'AQ==', version: 'v1' },
+      document: { hash: { B: 'AQ==' }, version: { S: 'v1' } },
       boto3Key: '{"hash": {"B": b64decode("AQ==")}, "version": {"S": "v1"}}',
     },
     {
       label: 'numeric and binary composite key',
       partition_key: { name: 'account', kind: 'N' },
       sort_key: { name: 'digest', kind: 'B' },
-      document: { account: 1, digest: 'AQ==' },
+      document: { account: { N: '1' }, digest: { B: 'AQ==' } },
       boto3Key: '{"account": {"N": "1"}, "digest": {"B": b64decode("AQ==")}}',
     },
   ])(
@@ -172,7 +172,7 @@ describe('table SDK examples and PutItem editor schema', () => {
     const { rerender } = render(<ItemsPanel table={SAMPLE_TABLE} />, { wrapper: Providers });
     await user.click(screen.getByRole('button', { name: 'PutItem' }));
     expect(screen.getByRole('textbox', { name: 'Item JSON' })).toHaveValue(
-      JSON.stringify({ pk: 'item#1', sk: 'v1' }, null, 2),
+      JSON.stringify({ pk: { S: 'item#1' }, sk: { S: 'v1' } }, null, 2),
     );
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     rerender(
@@ -188,7 +188,7 @@ describe('table SDK examples and PutItem editor schema', () => {
     );
     await user.click(screen.getByRole('button', { name: 'PutItem' }));
     expect(screen.getByRole('textbox', { name: 'Item JSON' })).toHaveValue(
-      JSON.stringify({ id: 1 }, null, 2),
+      JSON.stringify({ id: { N: '1' } }, null, 2),
     );
   });
 

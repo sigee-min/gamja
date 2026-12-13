@@ -1045,9 +1045,9 @@ POST /console/api/user/files/rename | 200 | {{"share":"share-a","path":"notes/v1
 POST /console/api/user/registry/repositories | 403 | {{"repository":"team-a/app"}}
 POST /console/api/user/registry/repositories | 403 | {{"repository":"team-b/app"}}
 POST /console/api/user/tables | 200 | {{"name":"team_a_docs","partition_key":{{"name":"pk","kind":"S"}},"sort_key":{{"name":"sk","kind":"S"}},"vector_indexes":[{{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"cosine","quantization":"f32"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"cosine"}}]}}
-POST /console/api/user/tables/team_a_docs/items/put | 200 | {{"item":{{"pk":"doc-1","sk":"v1","title":"hello","emb":[0.1,0.2,0.3,0.4]}}}}
+POST /console/api/user/tables/team_a_docs/items/put | 200 | {{"item":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}},"title":{{"S":"hello"}},"old":{{"BOOL":true}},"exact":{{"N":"9007199254740993.125"}},"blobs":{{"BS":["AQ=="]}},"emb":{{"V":[0.1,0.2,0.3,0.4]}}}}}}
 POST /console/api/user/tables/team_a_docs/items/query | 200 | {{"mode":"get","pk":"doc-1","sk":"v1"}} | {{"count":1}}
-POST /console/api/user/tables/team_a_docs/items/update | 200 | {{"key":{{"pk":"doc-1","sk":"v1"}},"updates":{{"title":"u"}}}}
+POST /console/api/user/tables/team_a_docs/items/update | 200 | {{"key":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}}}},"set":{{"title":{{"S":"u"}}}},"remove":["old"]}} | {{"attributes":{{"title":{{"S":"u"}},"exact":{{"N":"9007199254740993.125"}},"blobs":{{"BS":["AQ=="]}}}}}}
 POST /console/api/user/tables/team_a_docs/hybrid-search | 200 | {{"dense_index":"emb_idx","dense_vector":[0.1,0.2,0.3,0.4],"top_k":5}}
 POST /console/api/user/tables/team_a_docs/multivec-search | 200 | {{"index_name":"mv_idx","query_vectors":[[0.1,0.2,0.3,0.4]],"top_k":5}}
 GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"{VOL_A_ID}","mount_state":"attached"}}]}}
@@ -1099,7 +1099,7 @@ POST /console/api/user/volumes/{VOL_B_ID}/snapshots/snap-1/restore | 403 | {{}}
     // Live restore while volume is still Attached MUST fail closed with 409 Conflict!
     fx.a.run_cases(&format!(
         r#"
-POST /console/api/user/tables/team_a_docs/items/delete | 200 | {{"key":{{"pk":"doc-1","sk":"v1"}}}}
+POST /console/api/user/tables/team_a_docs/items/delete | 200 | {{"key":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}}}}}}
 POST /console/api/user/tables/team_a_docs/delete | 200 | {{}}
 POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 409 | {{}}
 "#
@@ -1537,7 +1537,7 @@ async fn console_table_branch_and_as_of_routing_isolates_from_main() -> Result<(
     fx.a.run_cases(
         r#"
 POST /console/api/user/tables | 200 | {"name":"team_a_orders","partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"String"}}
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"main-v1"}}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}}
 POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/1","scope":{"kind":"table","target":"team_a_orders"}} | {"status":"active"}
 "#,
     )
@@ -1547,15 +1547,15 @@ POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/1","scope":{"kind
     for (path, body) in [
         (
             "/console/api/user/tables/team_a_orders/items/put",
-            r#"{"item":{"pk":"o1","sk":"v1","status":"mutated-hist"},"as_of_ms":1700000000000}"#,
+            r#"{"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"mutated-hist"}},"as_of_ms":1700000000000}"#,
         ),
         (
             "/console/api/user/tables/team_a_orders/items/update",
-            r#"{"key":{"pk":"o1","sk":"v1"},"updates":{"status":"mutated-hist"},"as_of_ms":1700000000000}"#,
+            r#"{"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"as_of_ms":1700000000000,"set":{"status":{"S":"mutated-hist"}},"remove":[]}"#,
         ),
         (
             "/console/api/user/tables/team_a_orders/items/delete",
-            r#"{"key":{"pk":"o1","sk":"v1"},"as_of_ms":1700000000000}"#,
+            r#"{"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"as_of_ms":1700000000000}"#,
         ),
     ] {
         let resp = fx.a.post(path, body).await;
@@ -1564,7 +1564,7 @@ POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/1","scope":{"kind
     // Verify `main` was completely untouched by the rejected historical writes.
     fx.a.run_cases(
         r#"
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
 "#,
     )
     .await;
@@ -1572,16 +1572,16 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
     // 3. Writes with `branch_name: "tenant-a/1"` route via `__gamja_table_branch` and stay isolated from `main`.
     fx.a.run_cases(
         r#"
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"branch-v2"},"branch_name":"tenant-a/1"}
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o2","sk":"v1","status":"branch-only"},"branch_name":"tenant-a/1"}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v2"}},"branch_name":"tenant-a/1"}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o2"},"sk":{"S":"v1"},"status":{"S":"branch-only"}},"branch_name":"tenant-a/1"}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1"} | {"count":0,"items":[]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","branch_name":"tenant-a/1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v2"}]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"tenant-a/1"} | {"count":1,"items":[{"pk":"o2","sk":"v1","status":"branch-only"}]}
-POST /console/api/user/tables/team_a_orders/items/update | 200 | {"key":{"pk":"o1","sk":"v1"},"updates":{"status":"branch-v3"},"branch_name":"tenant-a/1"} | {"ok":true,"attributes":{"status":"branch-v3"}}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","as_of_ms":1700000000000} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
-POST /console/api/user/tables/team_a_orders/items/delete | 200 | {"key":{"pk":"o2","sk":"v1"},"branch_name":"tenant-a/1"}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","branch_name":"tenant-a/1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v2"}}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"tenant-a/1"} | {"count":1,"items":[{"pk":{"S":"o2"},"sk":{"S":"v1"},"status":{"S":"branch-only"}}]}
+POST /console/api/user/tables/team_a_orders/items/update | 200 | {"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"branch_name":"tenant-a/1","set":{"status":{"S":"branch-v3"}},"remove":[]} | {"ok":true,"attributes":{"status":{"S":"branch-v3"}}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","as_of_ms":1700000000000} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
+POST /console/api/user/tables/team_a_orders/items/delete | 200 | {"key":{"pk":{"S":"o2"},"sk":{"S":"v1"}},"branch_name":"tenant-a/1"}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"tenant-a/1"} | {"count":0,"items":[]}
 "#,
     )
@@ -1604,7 +1604,7 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
     assert_eq!(merge["merged_keys"], 1);
     fx.a.run_cases(
         r#"
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v3"}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v3"}}]}
 "#,
     )
     .await;

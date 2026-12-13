@@ -504,10 +504,23 @@ impl SqsCatalog {
         let dlq_arn = dlq_arn.as_str();
         let tables = self.ensure_tables()?;
         let limit = max_results.unwrap_or(1000).clamp(1, 1000) as usize;
-        let start_key = next_token.map(|pk| TableKey {
-            pk: KeyScalar::String(dlq_arn.to_owned()),
-            sk: Some(KeyScalar::String(pk.to_owned())),
-        });
+        // The physical position embeds the target ARN and both base keys.
+        // Table validates that position against the requested partition and index.
+        let invalid = || SqsError::invalid_param("Invalid NextToken");
+        let start_key = next_token
+            .map(|token| {
+                if token.is_empty()
+                    || token.len() > 2 * contracts::table::item::MAX_INDEX_POSITION_BYTES
+                {
+                    return Err(invalid());
+                }
+                let position = model::hex::decode_vec(token).map_err(|_| invalid())?;
+                Ok(TableKey {
+                    pk: KeyScalar::String(dlq_arn.to_owned()),
+                    sk: Some(KeyScalar::Binary(position)),
+                })
+            })
+            .transpose()?;
         let resp = self
             .table
             .query(&QueryReq {
@@ -529,7 +542,10 @@ impl SqsCatalog {
                 limit,
                 exclusive_start_key: start_key,
             })
-            .map_err(SqsError::from_model_error)?;
+            .map_err(|err| match err {
+                ModelError::InvalidArgument(_) if next_token.is_some() => invalid(),
+                other => SqsError::from_model_error(other),
+            })?;
         let mut urls = Vec::with_capacity(resp.items.len());
         for item in &resp.items {
             if let Ok(rec) = QueueRecord::from_item(item)
@@ -538,10 +554,13 @@ impl SqsCatalog {
                 urls.push(rec.queue_url);
             }
         }
-        let next = resp.last_evaluated_key.and_then(|k| match k.sk {
-            Some(KeyScalar::String(s)) => Some(s),
-            _ => None,
-        });
+        let next = resp
+            .last_evaluated_key
+            .map(|key| match key.sk {
+                Some(KeyScalar::Binary(position)) => Ok(model::hex::encode(&position)),
+                _ => Err(SqsError::internal("incomplete DLQ continuation")),
+            })
+            .transpose()?;
         Ok((urls, next))
     }
 

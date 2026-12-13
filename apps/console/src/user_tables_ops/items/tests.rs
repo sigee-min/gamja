@@ -293,7 +293,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
     let all_pks: Vec<&str> = all
         .items
         .iter()
-        .map(|v| v["pk"].as_str().unwrap())
+        .map(|v| v["pk"]["S"].as_str().unwrap())
         .collect();
     assert_eq!(all_pks, vec!["alpha", &boundary_pk, "mango", "zeta"]);
     assert_eq!(all.count, 4);
@@ -314,7 +314,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         page1
             .items
             .iter()
-            .map(|v| v["pk"].as_str().unwrap())
+            .map(|v| v["pk"]["S"].as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["alpha", &boundary_pk]
     );
@@ -334,7 +334,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         page2
             .items
             .iter()
-            .map(|v| v["pk"].as_str().unwrap())
+            .map(|v| v["pk"]["S"].as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["mango", "zeta"]
     );
@@ -342,4 +342,63 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
 
     srv0.shutdown()?;
     srv1.shutdown()
+}
+
+#[test]
+fn tagged_editor_preserves_all_attribute_types_and_only_patches_requested_fields() -> Result<()> {
+    use contracts::table::{
+        AttributeType, KeyAttribute, KeySchema,
+        json_codec::{decode_item, decode_key},
+    };
+    use serde_json::json;
+    let schema = KeySchema {
+        partition_key: KeyAttribute {
+            name: "pk".into(),
+            kind: AttributeType::Number,
+        },
+        sort_key: Some(KeyAttribute {
+            name: "sk".into(),
+            kind: AttributeType::Binary,
+        }),
+    };
+    let wire = json!({
+        "pk":{"N":"9007199254740993"}, "sk":{"B":"AP8="},
+        "exact":{"N":"9007199254740993.123456789"}, "label":{"S":"old"},
+        "enabled":{"BOOL":true}, "nil":{"NULL":true},
+        "tags":{"SS":["a","b"]}, "numbers":{"NS":["9007199254740993","-0.25"]},
+        "blobs":{"BS":["AQ==","Ag=="]}, "nested":{"M":{"list":{"L":[{"N":"1"},{"B":"AP8="}]}}},
+        "dense":{"V":[0.25,1.5]}, "sparse":{"SV":[[7,0.5]]}, "multi":{"MV":[[0.25,0.5]]}
+    });
+    let item = decode_item(&wire)?;
+    let response = super::query::build_items_response(vec![item.clone()], None)?;
+    let edited: serde_json::Value = serde_json::from_str(&response.items[0].to_string()).unwrap();
+    assert_eq!(decode_item(&edited)?, item);
+    let key = decode_key(&json!({"pk":edited["pk"],"sk":edited["sk"]}), &schema)?;
+    assert_eq!(key, TableKey::from_item(&item, &schema)?);
+    let patch = super::mutation::build_patch(
+        &schema,
+        &json!({"label":{"S":"new"}}),
+        vec!["enabled".into()],
+    )?;
+    assert_eq!(patch.expression, "SET #u0 = :u0 REMOVE #r0");
+    assert_eq!(
+        patch.expr_attr_names,
+        BTreeMap::from([
+            ("#u0".into(), "label".into()),
+            ("#r0".into(), "enabled".into())
+        ])
+    );
+    assert_eq!(patch.expr_attr_values.len(), 1);
+    for bad in [
+        json!({"pk":{"N":"2"}}),
+        json!({"label":{"N":42}}),
+        json!({"label":{"unknown":"x"}}),
+    ] {
+        assert!(super::mutation::build_patch(&schema, &bad, vec![]).is_err());
+    }
+    assert!(super::mutation::build_patch(&schema, &json!({}), vec!["sk".into()]).is_err());
+    assert!(
+        super::mutation::build_patch(&schema, &json!({"x":{"S":"new"}}), vec!["x".into()]).is_err()
+    );
+    Ok(())
 }

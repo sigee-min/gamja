@@ -1274,7 +1274,7 @@ describe('Browser request scopes reject invalid and superseded time-travel selec
       }
       const { rerender } = wrap(dialog({ asOfMs: 1700000000500 }));
       const label =
-        mode === 'delete' ? 'Delete' : mode === 'update' ? 'Apply SET Patch' : 'Save Item';
+        mode === 'delete' ? 'Delete' : mode === 'update' ? 'Apply Patch' : 'Save Item';
       expect(await screen.findByRole('button', { name: label })).toBeEnabled();
 
       rerender(dialog(null));

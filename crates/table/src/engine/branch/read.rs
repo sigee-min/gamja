@@ -7,9 +7,8 @@ use crate::{
         codec::{decode_lsi_value, parse_pk_ord_from_row_key, row_is_expired},
         projection::{enforce_split_range_snapshot, project_gsi_item, resolve_lsi_value},
         scanner::{
-            PageCollector, PreparedQuery, ResolvedIndex, gsi_query_start_after, gsi_sk_bounds,
-            lsi_query_start_after, lsi_sk_bounds, pk_segment, primary_query_start_after,
-            primary_sk_bounds,
+            PageCollector, PreparedQuery, ResolvedIndex, gsi_sk_bounds, lsi_sk_bounds, pk_segment,
+            primary_query_start_after, primary_sk_bounds, secondary_start_after,
         },
     },
     keys,
@@ -212,26 +211,20 @@ fn scan_branch_lsi(
     let lsi_id = keys::deterministic_index_id(&lsi.name);
     let prefix = keys::lsi_pk_prefix(ctx.req.table_id, lsi_id, &ctx.prepared.parsed.pk)?;
     let (range_start, range_end) = lsi_sk_bounds(&prefix, ctx.prepared.parsed.sk.as_ref())?;
-    let start_after = lsi_query_start_after(
-        &prefix,
-        lsi,
-        &ctx.prepared.parsed.pk,
-        ctx.req.exclusive_start_key.as_ref(),
-        ctx.req.scan_index_forward,
-    )?;
+    let start_after = secondary_start_after(ctx.req, ctx.prepared, lsi_id)?;
     ctx.view.scan_merged_range(
         ctx.snap,
         &range_start,
         range_end.as_deref(),
-        start_after.as_deref(),
+        start_after,
         ctx.req.scan_index_forward,
         |k, v| {
             if !page.has_budget() {
                 return Ok(false);
             }
-            let (row_pk, lsi_sk, base_sk) = keys::decode_lsi_key(ctx.req.table_id, lsi_id, k)?;
+            let (row_pk, _, base_sk) = keys::decode_lsi_key(ctx.req.table_id, lsi_id, k)?;
             let base_key = TableKey {
-                pk: row_pk.clone(),
+                pk: row_pk,
                 sk: Some(base_sk),
             };
             let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
@@ -243,13 +236,7 @@ fn scan_branch_lsi(
             else {
                 return Ok(true);
             };
-            page.accept(
-                TableKey {
-                    pk: row_pk,
-                    sk: Some(lsi_sk),
-                },
-                item,
-            )?;
+            page.accept_secondary(base_key.pk, item, |_| Ok(k.to_vec()))?;
             Ok(true)
         },
     )
@@ -274,24 +261,18 @@ fn scan_branch_gsi(
     let gsi_id = keys::deterministic_index_id(&gsi.name);
     let prefix = keys::gsi_pk_prefix(ctx.req.table_id, gsi_id, &ctx.prepared.parsed.pk)?;
     let (range_start, range_end) = gsi_sk_bounds(&prefix, ctx.prepared.parsed.sk.as_ref())?;
-    let start_after = gsi_query_start_after(
-        &prefix,
-        gsi,
-        &ctx.prepared.parsed.pk,
-        ctx.req.exclusive_start_key.as_ref(),
-        ctx.req.scan_index_forward,
-    )?;
+    let start_after = secondary_start_after(ctx.req, ctx.prepared, gsi_id)?;
     ctx.view.scan_merged_range(
         ctx.snap,
         &range_start,
         range_end.as_deref(),
-        start_after.as_deref(),
+        start_after,
         ctx.req.scan_index_forward,
         |k, v| {
             if !page.has_budget() {
                 return Ok(false);
             }
-            let (gsi_pk, gsi_sk, base_key) = keys::decode_gsi_key(ctx.req.table_id, gsi_id, k)?;
+            let (gsi_pk, _, base_key) = keys::decode_gsi_key(ctx.req.table_id, gsi_id, k)?;
             let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
                 return Ok(true);
             };
@@ -302,13 +283,7 @@ fn scan_branch_gsi(
                     project_gsi_item(&full, &ctx.prepared.schema, gsi).into_owned()
                 }
             };
-            page.accept(
-                TableKey {
-                    pk: gsi_pk,
-                    sk: gsi_sk,
-                },
-                item,
-            )?;
+            page.accept_secondary(gsi_pk, item, |_| Ok(k.to_vec()))?;
             Ok(true)
         },
     )
