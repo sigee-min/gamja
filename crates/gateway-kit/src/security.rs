@@ -36,7 +36,9 @@ mod authority;
 pub use auth::http::front_door::FrontDoorTransport;
 #[cfg(feature = "authority")]
 pub use authority::{
-    open_readonly_gateway_authority, spawn_authority_security_sync, sync_authority_security_state,
+    GatewayAuthorizer, open_readonly_gateway_authority,
+    open_readonly_gateway_authority_with_tables, spawn_authority_security_sync,
+    sync_authority_security_state,
 };
 
 /// Default interval between stateless gateway security sync ticks (`1s`).

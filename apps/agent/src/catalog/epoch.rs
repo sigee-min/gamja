@@ -62,6 +62,15 @@ impl Catalog {
         );
     }
 
+    // A follower can have a positive hit for an incarnation fenced by
+    // replicated catalog changes. Refresh on hits through promotion too.
+    pub(super) fn refresh_replica(&self) -> Result<()> {
+        if self.loaded_as_follower.load(Ordering::Acquire) || self.pool.runtime().is_follower() {
+            self.refresh_from_store_if_stale()?;
+        }
+        Ok(())
+    }
+
     pub(in crate::catalog) fn refresh_from_store_if_stale(&self) -> Result<()> {
         if self.stale_control_epoch()?.is_none() {
             return Ok(());

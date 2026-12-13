@@ -1,6 +1,8 @@
 use crate::{Gateway, authentication::authorize};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 mod lifecycle;
+mod ownership;
+pub use ownership::Ownership;
 mod listing;
 mod policy;
 pub(crate) use lifecycle::{create, delete};

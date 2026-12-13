@@ -221,11 +221,20 @@ fn probe_parent_reachable(rpc_addr: &str) -> bool {
 }
 
 pub(super) fn maintenance_loop(
+    publications: crate::StackPublicationService,
     catalog: Arc<Catalog>,
     quota: Arc<crate::runtime::AgentQuotaRuntime>,
     root_files: Option<Arc<pool::Files>>,
     signal: ShutdownSignal,
 ) {
+    let mut cursor = None;
+    let buckets = crate::catalog::bucket::Buckets::recovery(&catalog);
+    let mut recover = || {
+        if !catalog.is_follower() && publications.reconcile(&buckets, &mut cursor).is_err() {
+            model::log::warn("gamja-agent", "bucket reconciliation deferred", &[]);
+        }
+    };
+    recover();
     let mut share_cursors: BTreeMap<u32, Option<u64>> = BTreeMap::new();
     let mut root_cursor: Option<u64> = None;
     let mut idx = 0usize;
@@ -233,6 +242,7 @@ pub(super) fn maintenance_loop(
     let mut next_wait = schedule.initial_phase();
     while signal.wait_interval(next_wait) {
         next_wait = schedule.next_interval();
+        recover();
         if let Ok((true, Some(ds))) = catalog.retire_step_with_finalized() {
             quota.evict_dataset(ds);
         }

@@ -118,3 +118,43 @@ pub trait Directory: Send + Sync {
 pub trait UploadActivity: Send + Sync {
     fn has_pending(&self, dataset: DatasetId) -> Result<bool>;
 }
+
+impl Container {
+    /// Stable S3 ownership identity across deletion and same-name recreation.
+    pub fn bucket_instance_id(&self) -> String {
+        format!("{}:{}", self.dataset, self.revision)
+    }
+}
+
+#[cfg(feature = "table")]
+pub mod ownership {
+    use super::Container;
+    use crate::table::{GetItemReq, GetItemResp, PlatformTableEnsurePort, TransactWriteAction};
+    use model::Result;
+    use std::sync::Arc;
+
+    type OwnerRead = dyn Fn(&GetItemReq) -> Result<GetItemResp> + Send + Sync;
+
+    /// Trusted owner-side reads. A stack publisher supplies settled point reads.
+    pub struct OwnerSource {
+        pub schema: Arc<dyn PlatformTableEnsurePort>,
+        pub read: Arc<OwnerRead>,
+    }
+
+    /// Internal planning only. The caller co-commits the returned conditional
+    /// action with the deployment receipt. No action is accepted over RPC.
+    pub trait BucketOwnership: Send + Sync {
+        fn activate(
+            &self,
+            source: OwnerSource,
+            bucket: &Container,
+            account: &str,
+        ) -> Result<(String, TransactWriteAction)>;
+        fn remove(
+            &self,
+            source: OwnerSource,
+            bucket: &Container,
+            account: &str,
+        ) -> Result<TransactWriteAction>;
+    }
+}

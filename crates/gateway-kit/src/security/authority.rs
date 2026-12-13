@@ -10,7 +10,7 @@ use super::{
 };
 use crate::lifecycle::GatewayProbes;
 use auth::{Authority, ReadonlyAuthorityOpen};
-use contracts::security_shield::QuarantinedPrincipal;
+use contracts::{security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use model::{ExponentialBackoff, JitterSchedule, Result};
 use std::{future::Future, net::SocketAddr, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
@@ -31,20 +31,82 @@ pub fn open_readonly_gateway_authority(
     GatewayProbes,
     impl Future<Output = Result<OpenedAuthority>> + Send,
 )> {
+    let (probes, start) = open_readonly_gateway_authority_with_tables(
+        pool,
+        metrics_bind,
+        security_max_staleness_secs,
+        auth_cfg,
+    )?;
+    Ok((probes, async move {
+        let (authority, _, tracker) = start.await?;
+        Ok((authority, tracker))
+    }))
+}
+
+/// Keep conditional table operations bound to the client used to open the
+/// authorizer. Protocol storage may use an entirely separate backend.
+#[derive(Clone)]
+pub struct GatewayAuthorizer {
+    authorizer: Arc<auth::authz::Authorizer>,
+    tables: PlatformTableClient,
+}
+
+impl GatewayAuthorizer {
+    pub fn tables(&self) -> &PlatformTableClient {
+        &self.tables
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn for_test(authorizer: Arc<auth::authz::Authorizer>, tables: PlatformTableClient) -> Self {
+        Self { authorizer, tables }
+    }
+}
+
+impl std::ops::Deref for GatewayAuthorizer {
+    type Target = auth::authz::Authorizer;
+    fn deref(&self) -> &Self::Target {
+        &self.authorizer
+    }
+}
+
+type BoundAuthority = (Arc<Authority>, GatewayAuthorizer, Arc<SecuritySyncTracker>);
+
+/// Open the shared gateway authority and retain its exact table client.
+pub fn open_readonly_gateway_authority_with_tables(
+    pool: &AgentPool,
+    metrics_bind: Option<SocketAddr>,
+    security_max_staleness_secs: u64,
+    auth_cfg: auth::Config,
+) -> Result<(
+    GatewayProbes,
+    impl Future<Output = Result<BoundAuthority>> + Send,
+)> {
     let probes = GatewayProbes::bind(metrics_bind, pool.clone())?;
-    let start = open_gateway_authority(pool, security_max_staleness_secs, |tables| async move {
-        let mut config = Box::new(auth_cfg);
-        let mut backoff = ExponentialBackoff::from_millis(50, 1_000);
-        loop {
-            match Authority::open_readonly_classified(tables.clone(), config).await? {
-                ReadonlyAuthorityOpen::Ready(authority) => return Ok(authority),
-                ReadonlyAuthorityOpen::NotInitialized(retry_config) => config = retry_config,
+    let start = Box::pin(open_gateway_authority(
+        pool,
+        security_max_staleness_secs,
+        |tables| async move {
+            let mut config = Box::new(auth_cfg);
+            let mut backoff = ExponentialBackoff::from_millis(50, 1_000);
+            loop {
+                match Authority::open_readonly_classified(tables.clone(), config).await? {
+                    ReadonlyAuthorityOpen::Ready(authority) => return Ok((authority, tables)),
+                    ReadonlyAuthorityOpen::NotInitialized(retry_config) => config = retry_config,
+                }
+                let delay =
+                    JitterSchedule::new_default(backoff.next_delay()).next_bounded_interval();
+                tokio::time::sleep(delay).await;
             }
-            let delay = JitterSchedule::new_default(backoff.next_delay()).next_bounded_interval();
-            tokio::time::sleep(delay).await;
-        }
-    });
-    Ok((probes, start))
+        },
+    ));
+    Ok((probes, async move {
+        let ((authority, tables), tracker) = start.await?;
+        let bound = GatewayAuthorizer {
+            authorizer: authority.authorizer().clone(),
+            tables,
+        };
+        Ok((authority, bound, tracker))
+    }))
 }
 
 /// Run one tracked quarantine + revocation-epoch + authz-epoch sync pass against `authority`.

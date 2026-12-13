@@ -379,8 +379,9 @@ mod tests {
         let authorize_context_calls = Arc::new(AtomicUsize::new(0));
         if let Some(json) = policy_json {
             let authz_tables = crate::test_support::mem_tables();
-            let authz_store =
-                Arc::new(auth::authz::AuthzStore::new(authz_tables, Default::default()).unwrap());
+            let authz_store = Arc::new(
+                auth::authz::AuthzStore::new(authz_tables.clone(), Default::default()).unwrap(),
+            );
             authz_store
                 .put_resource_policy(
                     &auth::authz::ActorAuthority::root(),
@@ -478,7 +479,10 @@ mod tests {
                     Ok((access_key == "ak").then(|| self.principal.clone()))
                 }
             }
-            cfg.security.authorizer = Some(Arc::clone(&authorizer));
+            cfg.security.authorizer = Some(gateway_kit::security::GatewayAuthorizer::for_test(
+                authorizer.clone(),
+                authz_tables,
+            ));
             cfg.security.credential_provider = Some(Arc::new(BatchAuthzProvider {
                 authorizer,
                 principal,

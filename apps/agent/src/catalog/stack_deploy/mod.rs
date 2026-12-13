@@ -30,7 +30,7 @@ use std::{
 use transport::ext_rpc::stack::Handler;
 
 type Result<T> = std::result::Result<T, StateError>;
-fn storage(e: impl std::fmt::Display) -> StateError {
+pub(super) fn storage(e: impl std::fmt::Display) -> StateError {
     StateError::Storage(e.to_string())
 }
 fn token() -> Result<String> {

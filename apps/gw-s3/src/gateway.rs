@@ -13,7 +13,8 @@ use crate::{
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
-    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
+    drain_async_gateway, remaining_drain,
+    security::{GatewayAuthorizer, open_readonly_gateway_authority_with_tables},
 };
 use model::Result;
 use std::{
@@ -175,6 +176,7 @@ async fn build_s3_config(
     config: &S3GatewayConfig,
     pipeline: &S3ObjectPipeline,
     authority: Arc<auth::Authority>,
+    authorizer: GatewayAuthorizer,
     sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
     cluster_tls: Option<gateway_kit::http::ClusterTlsSlot>,
 ) -> Result<s3::Config> {
@@ -185,7 +187,7 @@ async fn build_s3_config(
         },
         Arc::clone(&pipeline.catalog),
     );
-    s3_cfg.security.authorizer = Some(Arc::clone(authority.authorizer()));
+    s3_cfg.security.authorizer = Some(authorizer);
     if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms, cluster_tls)? {
         s3_cfg.security.sse_kms = Some(Arc::new(kms) as Arc<dyn s3::SseKmsPort>);
     }
@@ -259,17 +261,18 @@ impl S3GatewayNode {
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
             &pool,
             config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
         )?;
-        let (authority, sync_tracker) = start_authority.await?;
+        let (authority, authorizer, sync_tracker) = start_authority.await?;
         let mut s3_cfg = build_s3_config(
             &config,
             &pipeline,
             authority.clone(),
+            authorizer,
             Arc::clone(&sync_tracker),
             cluster_tls.clone(),
         )
