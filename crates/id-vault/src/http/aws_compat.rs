@@ -235,7 +235,15 @@ fn handle_vault_jwt_login(idp: &OidcIdp, iam: &IamBridge, v: Value) -> Result<Va
     {
         return Err(Error::Unauthorized);
     }
-    let resp = idp.mint_vault_role_token(iam, jwt, role_name, "openid profile email")?;
+    let scope = v
+        .get("scope")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::InvalidArgument("invalid_scope".into()))
+        })
+        .transpose()?;
+    let resp = idp.mint_vault_role_token(iam, jwt, role_name, scope)?;
     Ok(json!({
         "auth": {
             "client_token": resp.access_token,

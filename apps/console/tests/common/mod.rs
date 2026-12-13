@@ -1717,9 +1717,8 @@ pub struct MockOidcMode {
     pub gamja_role: String,
     pub nonce: Option<String>,
 }
-pub async fn start_mock_oidc_idp(
-    mode: Arc<Mutex<MockOidcMode>>,
-) -> (String, tokio::task::JoinHandle<()>) {
+pub async fn start_mock_oidc_idp(mode: MockOidcMode) -> (String, tokio::task::JoinHandle<()>) {
+    let mode = Arc::new(parking_lot::Mutex::new(mode));
     let iss_cell: Arc<std::sync::OnceLock<String>> = Default::default();
     let ic = iss_cell.clone();
     let (addr, h) = spawn_http(true, move |req| {
@@ -1731,13 +1730,13 @@ pub async fn start_mock_oidc_idp(
                 "/jwks" | "/openid/v1/jwks" => json_http(200, format!(r#"{{"keys":[{{"kty":"RSA","kid":"rsa-test-1","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#, rs256::N_B64, rs256::E_B64)),
                 "/authorize" => {
                     let p: BTreeMap<String, String> = url::form_urlencoded::parse(q.as_bytes()).into_owned().collect();
-                    mode.lock().unwrap().nonce = p.get("nonce").cloned();
+                    mode.lock().nonce = p.get("nonce").cloned();
                     let st: String = url::form_urlencoded::byte_serialize(p.get("state").map_or("", String::as_str).as_bytes()).collect();
                     Response::builder().status(302).header("location", format!("{}?code=mock-auth-code&state={st}", p.get("redirect_uri").map_or("", String::as_str))).body(Full::new(Bytes::new())).unwrap()
                 }
                 "/token" => {
                     let _ = req.into_body().collect().await;
-                    let (now, s) = (pki::now_secs(), mode.lock().unwrap());
+                    let (now, s) = (pki::now_secs(), mode.lock());
                     let claims = format!(r#"{{"iss":"{iss}","sub":"{}","aud":"console-client","iat":{},"exp":{},"nonce":"{}","gamja_role":"{}","email":"{}@example.com"}}"#, s.sub, now - 1, now + 600, s.nonce.as_deref().unwrap_or(""), s.gamja_role, s.sub);
                     json_http(200, format!(r#"{{"id_token":"{}"}}"#, rs256::sign_jwt(&claims, "rsa-test-1")))
                 }
@@ -2039,7 +2038,9 @@ static USER_NODES: std::sync::LazyLock<Mutex<BTreeMap<String, SocketAddr>>> =
 
 /// `true` for paths the ingress routes to `gamja-console-user`.
 pub fn is_user_portal_path(path: &str) -> bool {
-    path.starts_with("/console/api/user/") || path.starts_with("/console/user/")
+    path.starts_with("/console/api/user/")
+        || path.starts_with("/console/user/")
+        || path.starts_with("/auth/v1/denials/")
 }
 
 /// Resolve `path` under `origin` to the serving binary: User Portal paths go to the user node,
@@ -2335,6 +2336,7 @@ impl TlsClusterHarness {
                 contracts::ops::ExternalAuthRuntimeConfig::default(),
             )),
             Arc::new(Mutex::new(contracts::security_shield::ShieldStatusReply {
+                policy_revision: 0_u64,
                 policy: Default::default(),
                 active_worm_locks: vec![],
                 quarantined_principals: vec![],
@@ -2436,7 +2438,12 @@ impl TlsClusterHarness {
                         })
                     }
                     "/v1/ctrl/ops/shield/status" => ok(&*shield.lock().unwrap()),
-                    "/v1/ctrl/ops/shield/policy" => { let pol: contracts::security_shield::ShieldPolicy = js(&req.body); shield.lock().unwrap().policy = pol.clone(); ok(&pol) }
+                    "/v1/ctrl/ops/shield/policy" => { let update: contracts::security_shield::ShieldPolicyUpdate = js(&req.body);
+                    let mut status = shield.lock().unwrap();
+                    assert_eq!(status.policy_revision, update.expected_policy_revision);
+                    status.policy_revision += 1;
+                    status.policy = update.policy;
+                    ok(&contracts::security_shield::ShieldPolicyReply { policy: status.policy.clone(), policy_revision: status.policy_revision }) }
                     "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = js(&req.body); let now = 1_700_000_100_000u64; let lock = contracts::security_shield::WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: s.retain_until_ms.unwrap_or(now + s.retain_secs * 1000), sealed_at_ms: s.sealed_at_ms.unwrap_or(now), sealed_by: s.sealed_by.unwrap_or_else(|| "console".into()) }; shield.lock().unwrap().active_worm_locks.push(lock.clone()); ok(&lock) }
                     "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = js(&req.body); shield.lock().unwrap().active_worm_locks.iter().find(|l| l.lock_id == r.lock_id).cloned().map_or_else(nf, |lock| ok(&json!({"restored":true,"target_scope":r.target_scope.unwrap_or_else(|| lock.target.scope.clone()),"target_generation":r.target_generation.unwrap_or(lock.target.base_generation),"lock":lock,"restored_at_ms":1700000200000u64}))) }
                     "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = js(&req.body); let rec = contracts::security_shield::QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: 1_700_000_150_000, quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()) }; let mut g = shield.lock().unwrap(); g.quarantined_principals.retain(|p| p.target.principal_id != rec.target.principal_id); g.quarantined_principals.push(rec.clone()); quarantine_table.transact_write(&contracts::shield::put_quarantine_record_transact(quarantine_tid, &rec, None).unwrap()).unwrap(); ok(&rec) }

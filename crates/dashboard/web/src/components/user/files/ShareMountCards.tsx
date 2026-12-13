@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Copy, KeyRound } from 'lucide-react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
@@ -27,8 +27,8 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
     try {
       const creds = await createDavCredentials(csrfToken);
       setDavCreds(creds);
-    } catch {
-      toast(t('files.dav_failed'), 'error');
+    } catch (err) {
+      toastFailure(toast, t('files.dav_failed'), err);
     }
   }
 

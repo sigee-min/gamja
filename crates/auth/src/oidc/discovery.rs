@@ -30,6 +30,8 @@ pub(crate) struct Discovery {
 
 #[derive(Clone)]
 pub(crate) struct InteractiveDiscovery {
+    pub issuer: String,
+    pub jwks_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
 }
@@ -59,20 +61,12 @@ impl DiscoveryCache {
         self.entries.store(Arc::new(BTreeMap::new()));
     }
 
-    pub(super) fn get(
-        &self,
-        issuer: &str,
-        now: Instant,
-        require_pkce: bool,
-    ) -> Result<Option<Discovery>> {
-        let entries = self.entries.load();
-        if let Some(cached) = entries.get(issuer)
-            && cached.expires > now
-        {
-            validate_discovery_pkce(&cached.value, require_pkce)?;
-            return Ok(Some(cached.value.clone()));
-        }
-        Ok(None)
+    fn get(&self, issuer: &str, now: Instant) -> Option<Discovery> {
+        self.entries
+            .load()
+            .get(issuer)
+            .filter(|cached| cached.expires > now)
+            .map(|cached| cached.value.clone())
     }
 
     pub(super) fn insert_if_epoch(
@@ -112,17 +106,82 @@ impl DiscoveryCache {
     }
 }
 
-fn validate_discovery_pkce(doc: &Discovery, require_pkce: bool) -> Result<()> {
-    if doc
-        .code_challenge_methods_supported
-        .as_ref()
-        .is_some_and(|methods| {
-            methods.len() > 16 || (require_pkce && !methods.iter().any(|method| method == "S256"))
-        })
-    {
-        return Err(upstream("OIDC discovery identity/endpoints invalid"));
+enum DiscoveryFailure {
+    Issuer,
+    Transport(Error),
+    Metadata(&'static str),
+}
+
+impl DiscoveryFailure {
+    fn diagnostic(self) -> &'static str {
+        match self {
+            Self::Issuer => "invalid OIDC issuer URL",
+            Self::Transport(_) => "OIDC discovery unavailable or oversized",
+            Self::Metadata(reason) => reason,
+        }
     }
-    Ok(())
+}
+
+impl From<DiscoveryFailure> for Error {
+    fn from(failure: DiscoveryFailure) -> Self {
+        match failure {
+            DiscoveryFailure::Issuer => Error::Unauthorized,
+            DiscoveryFailure::Transport(error) => error,
+            DiscoveryFailure::Metadata(reason) => upstream(reason),
+        }
+    }
+}
+
+impl IssuerSpec<'_> {
+    fn validate_discovery(
+        &self,
+        doc: &Discovery,
+        allow_http: bool,
+        require_pkce: bool,
+    ) -> std::result::Result<(), DiscoveryFailure> {
+        if doc.issuer != self.issuer {
+            return Err(DiscoveryFailure::Metadata("OIDC discovery issuer mismatch"));
+        }
+        if doc
+            .code_challenge_methods_supported
+            .as_ref()
+            .is_some_and(|methods| {
+                methods.len() > 16
+                    || (require_pkce && !methods.iter().any(|method| method == "S256"))
+            })
+        {
+            return Err(DiscoveryFailure::Metadata(
+                "invalid OIDC discovery PKCE methods",
+            ));
+        }
+        for endpoint in [
+            doc.authorization_endpoint.as_deref(),
+            doc.token_endpoint.as_deref(),
+            Some(doc.jwks_uri.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.endpoint(endpoint, allow_http, false)
+                .map_err(|_| DiscoveryFailure::Metadata("unapproved OIDC discovery endpoint"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Discovery {
+    fn interactive(self) -> std::result::Result<InteractiveDiscovery, DiscoveryFailure> {
+        Ok(InteractiveDiscovery {
+            issuer: self.issuer,
+            jwks_uri: self.jwks_uri,
+            authorization_endpoint: self.authorization_endpoint.ok_or(
+                DiscoveryFailure::Metadata("OIDC discovery missing authorization_endpoint"),
+            )?,
+            token_endpoint: self.token_endpoint.ok_or(DiscoveryFailure::Metadata(
+                "OIDC discovery missing token_endpoint",
+            ))?,
+        })
+    }
 }
 
 impl Client {
@@ -152,46 +211,55 @@ impl Client {
     pub(crate) async fn probe_discovery(
         &self,
         issuer_url: &str,
+        active: Option<&OidcConfig>,
         allow_http: bool,
-    ) -> std::result::Result<Discovery, String> {
-        let trimmed = issuer_url.trim().trim_end_matches('/');
-        contracts::ssrf::validate_external_url(trimmed, allow_http)
-            .map_err(|e| format!("issuer URL rejected: {e}"))?;
-        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid issuer URL".to_owned())?;
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err("issuer URL must not contain query or fragment".to_owned());
-        }
-        let discovery_url = format!("{trimmed}/.well-known/openid-configuration");
-        let req =
-            transport::http_client::HttpRequest::get(&discovery_url).max_response_bytes(32 * 1024);
-        let resp = self
-            .http
-            .send(req)
+    ) -> std::result::Result<InteractiveDiscovery, &'static str> {
+        let spec = IssuerSpec::for_probe(issuer_url, active);
+        let mut doc = self
+            .fetch_fresh_discovery(&spec, allow_http, true)
             .await
-            .map_err(|e| format!("OIDC discovery request failed: {e}"))?;
-        let bytes =
-            bounded_document(resp).map_err(|e| format!("OIDC discovery fetch error: {e}"))?;
-        let doc: Discovery = serde_json::from_slice(&bytes)
-            .map_err(|_| "invalid OIDC discovery JSON document".to_owned())?;
-        if doc.issuer.trim_end_matches('/') != trimmed {
-            return Err(format!(
-                "discovery issuer '{}' does not match '{}'",
-                doc.issuer, trimmed
-            ));
-        }
-        for ep in [
-            doc.authorization_endpoint.as_deref(),
-            doc.token_endpoint.as_deref(),
-            Some(doc.jwks_uri.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if contracts::ssrf::validate_external_url(ep, allow_http).is_err() {
-                return Err("OIDC discovery returned insecure or SSRF endpoint URL".to_owned());
+            .and_then(Discovery::interactive)
+            .map_err(DiscoveryFailure::diagnostic)?;
+        // Endpoint queries may contain credentials. Only runtime needs them.
+        for endpoint in [
+            &mut doc.authorization_endpoint,
+            &mut doc.token_endpoint,
+            &mut doc.jwks_uri,
+        ] {
+            if let Some(query) = endpoint.find('?') {
+                endpoint.truncate(query);
             }
         }
         Ok(doc)
+    }
+
+    async fn fetch_fresh_discovery(
+        &self,
+        spec: &IssuerSpec<'_>,
+        allow_http: bool,
+        require_pkce: bool,
+    ) -> std::result::Result<Discovery, DiscoveryFailure> {
+        super::validate_issuer_url(spec.issuer, allow_http, "invalid OIDC issuer")
+            .map_err(|_| DiscoveryFailure::Issuer)?;
+        contracts::ssrf::validate_external_url(spec.issuer, allow_http)
+            .map_err(|_| DiscoveryFailure::Issuer)?;
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            spec.issuer.trim_end_matches('/')
+        );
+        spec.endpoint(&url, allow_http, false)
+            .map_err(|_| DiscoveryFailure::Issuer)?;
+        let bytes = fetch_bounded_document(
+            &self.http,
+            transport::http_client::HttpRequest::get(url).max_response_bytes(32 * 1024),
+            "OIDC discovery transport unavailable",
+        )
+        .await
+        .map_err(DiscoveryFailure::Transport)?;
+        let value: Discovery = serde_json::from_slice(&bytes)
+            .map_err(|_| DiscoveryFailure::Metadata("invalid OIDC discovery document"))?;
+        spec.validate_discovery(&value, allow_http, require_pkce)?;
+        Ok(value)
     }
 
     pub(super) async fn fetch_discovery(
@@ -200,48 +268,28 @@ impl Client {
         allow_http: bool,
         require_pkce: bool,
     ) -> Result<Discovery> {
-        if let Some(cached) = self
-            .discovery
-            .get(spec.issuer, Instant::now(), require_pkce)?
-        {
-            return Ok(cached);
+        // The cache is shared with workload verification and keyed only by issuer.
+        let cached = |now| -> Result<Option<Discovery>> {
+            let value = self.discovery.get(spec.issuer, now);
+            if let Some(doc) = &value {
+                spec.validate_discovery(doc, allow_http, require_pkce)?;
+            }
+            Ok(value)
+        };
+        if let Some(value) = cached(Instant::now())? {
+            return Ok(value);
         }
         let _refresh = self.discovery_refresh[issuer_slot(spec.issuer)]
             .lock()
             .await;
         let now = Instant::now();
-        if let Some(cached) = self.discovery.get(spec.issuer, now, require_pkce)? {
-            return Ok(cached);
+        if let Some(value) = cached(now)? {
+            return Ok(value);
         }
         let epoch = self.discovery.epoch();
-        let url = format!(
-            "{}/.well-known/openid-configuration",
-            spec.issuer.trim_end_matches('/')
-        );
-        spec.endpoint(&url, allow_http, false)?;
-        let bytes = fetch_bounded_document(
-            &self.http,
-            transport::http_client::HttpRequest::get(url).max_response_bytes(32 * 1024),
-            "OIDC discovery transport unavailable",
-        )
-        .await?;
-        let value: Discovery = serde_json::from_slice(&bytes)
-            .map_err(|_| upstream("invalid OIDC discovery document"))?;
-        if value.issuer != spec.issuer {
-            return Err(upstream("OIDC discovery identity/endpoints invalid"));
-        }
-        validate_discovery_pkce(&value, require_pkce)?;
-        for endpoint in [
-            value.authorization_endpoint.as_deref(),
-            value.token_endpoint.as_deref(),
-            Some(value.jwks_uri.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            spec.endpoint(endpoint, allow_http, false)
-                .map_err(|_| upstream("unapproved OIDC discovery endpoint"))?;
-        }
+        let value = self
+            .fetch_fresh_discovery(spec, allow_http, require_pkce)
+            .await?;
         self.discovery.insert_if_epoch(
             epoch,
             spec.issuer.to_owned(),
@@ -258,19 +306,10 @@ impl Client {
         allow_http: bool,
     ) -> Result<InteractiveDiscovery> {
         let spec = IssuerSpec::from_oidc(config);
-        let doc = self.fetch_discovery(&spec, allow_http, true).await?;
-        let authorization_endpoint = doc
-            .authorization_endpoint
-            .filter(|ep| !ep.trim().is_empty())
-            .ok_or_else(|| upstream("OIDC discovery missing authorization_endpoint"))?;
-        let token_endpoint = doc
-            .token_endpoint
-            .filter(|ep| !ep.trim().is_empty())
-            .ok_or_else(|| upstream("OIDC discovery missing token_endpoint"))?;
-        Ok(InteractiveDiscovery {
-            authorization_endpoint,
-            token_endpoint,
-        })
+        Ok(self
+            .fetch_discovery(&spec, allow_http, true)
+            .await?
+            .interactive()?)
     }
 
     pub(super) async fn key(
@@ -595,14 +634,7 @@ mod tests {
                     let mut reads = 0usize;
                     while reads < 32 || !stop.load(Ordering::Acquire) {
                         let iss = &issuers[reads % issuers.len()];
-                        assert_eq!(
-                            dcache
-                                .get(iss, Instant::now(), false)
-                                .unwrap()
-                                .unwrap()
-                                .issuer,
-                            *iss
-                        );
+                        assert_eq!(dcache.get(iss, Instant::now()).unwrap().issuer, *iss);
                         assert!(
                             kcache
                                 .get(&spec(iss), "kid-1", Algorithm::RS256, Instant::now())
@@ -683,7 +715,7 @@ mod tests {
             "https://user:pass@example.com/idp",
         ] {
             assert!(
-                client.probe_discovery(bad, false).await.is_err(),
+                client.probe_discovery(bad, None, false).await.is_err(),
                 "probe_discovery must reject {bad}"
             );
             assert!(
@@ -725,6 +757,7 @@ mod tests {
                 rebind_client
                     .probe_discovery(
                         &format!("https://idp.rebind.example.com:{}", target.port()),
+                        None,
                         false
                     )
                     .await
@@ -857,6 +890,117 @@ mod tests {
             }
         });
         (format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    async fn probe_and_interactive_runtime_share_discovery_policy() {
+        let origin = Arc::new(std::sync::OnceLock::<String>::new());
+        let server_origin = origin.clone();
+        let (base, server) = spawn_mock_http(move |path| {
+            let tenant = path
+                .strip_suffix("/.well-known/openid-configuration")
+                .unwrap();
+            let issuer = format!("{}{tenant}", server_origin.get().unwrap());
+            let mut doc = serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/start?secret=private"),
+                "token_endpoint": format!("{issuer}/exchange"),
+                "jwks_uri": format!("{issuer}/keys"),
+                "code_challenge_methods_supported": ["S256"]
+            });
+            match tenant {
+                "/no-auth" => doc["authorization_endpoint"] = serde_json::Value::Null,
+                "/no-token" => doc["token_endpoint"] = serde_json::Value::Null,
+                "/blank" => doc["token_endpoint"] = " ".into(),
+                "/issuer" => doc["issuer"] = "https://private.example.org".into(),
+                "/slash" => doc["issuer"] = format!("{issuer}/").into(),
+                "/plain" => doc["code_challenge_methods_supported"] = serde_json::json!(["plain"]),
+                "/limit" => {
+                    doc["code_challenge_methods_supported"] = serde_json::json!(vec!["S256"; 16])
+                }
+                "/overflow" => {
+                    doc["code_challenge_methods_supported"] = serde_json::json!(vec!["S256"; 17])
+                }
+                "/cross" => doc["jwks_uri"] = "https://keys.example.org/public".into(),
+                "/blocked" => doc["token_endpoint"] = "http://169.254.169.254/private".into(),
+                "/bad-json" => return (200, b"private".to_vec()),
+                "/down" => return (503, b"private".to_vec()),
+                _ => {}
+            }
+            (200, doc.to_string().into_bytes())
+        })
+        .await;
+        origin.set(base.clone()).unwrap();
+        let client = Client::new(true).unwrap();
+        for tenant in [
+            "orchid-49",
+            "limit",
+            "no-auth",
+            "no-token",
+            "blank",
+            "issuer",
+            "slash",
+            "plain",
+            "overflow",
+            "blocked",
+            "bad-json",
+            "down",
+        ] {
+            let issuer = format!("{base}/{tenant}");
+            let config = OidcConfig::new(&issuer, "tenant-app");
+            if tenant == "plain" {
+                client
+                    .fetch_discovery(&spec(&issuer), true, false)
+                    .await
+                    .unwrap();
+            }
+            let probe = client.probe_discovery(&issuer, None, true).await;
+            let runtime = client.metadata(&config, true).await;
+            assert_eq!(probe.is_ok(), runtime.is_ok(), "{tenant}");
+            if matches!(tenant, "orchid-49" | "limit") {
+                assert_eq!(
+                    probe.unwrap().authorization_endpoint,
+                    format!("{issuer}/start")
+                );
+                assert_eq!(
+                    runtime.unwrap().authorization_endpoint,
+                    format!("{issuer}/start?secret=private")
+                );
+            } else {
+                let reason = probe.err().unwrap();
+                assert!(!reason.contains("private") && !reason.contains(&base));
+                if tenant == "down" {
+                    assert_eq!(reason, "OIDC discovery unavailable or oversized");
+                }
+            }
+        }
+        let issuer = format!("{base}/cross");
+        let mut config = OidcConfig::new(&issuer, "tenant-app");
+        config
+            .approved_endpoint_origins
+            .push("https://keys.example.org".into());
+        assert!(
+            client
+                .probe_discovery(&issuer, Some(&config), true)
+                .await
+                .is_ok()
+        );
+        assert!(!client.discovery.contains_key(&issuer));
+        assert!(client.metadata(&config, true).await.is_ok());
+        config.issuer = format!("{base}/other");
+        assert!(
+            client
+                .probe_discovery(&issuer, Some(&config), true)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .metadata(&OidcConfig::new(&issuer, "tenant-app"), true)
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -1038,7 +1182,7 @@ mod tests {
         });
 
         let oidc_cfg = OidcConfig::new(&idp_base, "client-1");
-        let probed = client.probe_discovery(&idp_base, true).await.unwrap();
+        let probed = client.probe_discovery(&idp_base, None, true).await.unwrap();
         assert_eq!(probed.issuer, idp_base);
         assert_eq!(probed.jwks_uri, format!("{idp_base}/jwks"));
 

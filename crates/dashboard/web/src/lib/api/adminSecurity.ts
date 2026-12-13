@@ -6,7 +6,8 @@ import type {
   RestoreWormReply,
   RestoreWormRequest,
   ScimRotateTokenResp,
-  ShieldPolicy,
+  ShieldPolicyReply,
+  ShieldPolicyUpdate,
   ShieldStatusReply,
   UnquarantineReply,
 } from '../types';
@@ -55,10 +56,10 @@ export const getShieldStatus = (options?: RequestOptions) =>
   fetchJson<ShieldStatusReply>('/console/api/admin/shield/status', options);
 
 export const updateShieldPolicy = (
-  policy: ShieldPolicy,
+  update: ShieldPolicyUpdate,
   csrf: string,
   options?: RequestOptions,
-) => jsonPost<ShieldPolicy>('/console/api/admin/shield/policy', policy, csrf, options);
+) => jsonPost<ShieldPolicyReply>('/console/api/admin/shield/policy', update, csrf, options);
 
 export const restoreShieldWorm = (
   req: RestoreWormRequest,

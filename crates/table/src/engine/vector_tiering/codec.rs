@@ -128,7 +128,10 @@ impl ColdVectorManifest {
         mut r: ManifestReader<'_>,
         mut emit: impl FnMut(PostingListId, ExtentPtr, Option<u32>) -> Result<()>,
     ) -> Result<u64> {
-        let epoch = r.header(COLD_MANIFEST_MAGIC, COLD_MANIFEST_VERSION)?;
+        let (_, epoch) = r.header(
+            COLD_MANIFEST_MAGIC,
+            COLD_MANIFEST_VERSION..=COLD_MANIFEST_VERSION,
+        )?;
         let mut previous = None;
         for _ in 0..r.count(MAX_COLD_LISTS, "lists")? {
             let id = r.next_id(&mut previous)?;

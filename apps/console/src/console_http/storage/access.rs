@@ -74,6 +74,21 @@ impl ConsoleHttpHandler {
         path: &str,
         actions: &[&str],
     ) -> Result<auth::user::Access> {
+        self.authorized_storage_access(cookie, csrf, space, share, path, actions)
+            .await?
+            .ok_or(Error::Unauthorized)
+    }
+
+    /// Distinguish a verified session denied by policy from a failed session check.
+    pub(super) async fn authorized_storage_access(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+        space: Space,
+        share: &str,
+        path: &str,
+        actions: &[&str],
+    ) -> Result<Option<auth::user::Access>> {
         if actions.is_empty() {
             return Err(Error::InvalidArgument("storage action required".into()));
         }
@@ -138,9 +153,6 @@ impl ConsoleHttpHandler {
                 all_allowed
             }
         };
-        if !allowed {
-            return Err(Error::Unauthorized);
-        }
-        Ok(access)
+        Ok(allowed.then_some(access))
     }
 }

@@ -2,7 +2,7 @@ use super::{
     AdminRouteCtx, AdminRouteMethod, AdminRouterState,
     codec::{parse_json, to_val},
 };
-use contracts::security_shield::ShieldPolicy;
+use contracts::security_shield::ShieldPolicyUpdate;
 use model::{Error, Result};
 use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
 
@@ -19,8 +19,8 @@ impl AdminRouterState {
                 AdminRouteMethod::Post | AdminRouteMethod::Put,
                 "/console/api/admin/shield/policy",
             ) => {
-                let policy: ShieldPolicy = parse_json(ctx.body_bytes)?;
-                to_val(self.shield.update_policy(policy).await?)
+                let update: ShieldPolicyUpdate = parse_json(ctx.body_bytes)?;
+                to_val(self.shield.update_policy(update).await?)
             }
             (AdminRouteMethod::Post, "/console/api/admin/shield/worm/seal") => {
                 let req: SealWormRequest = parse_json(ctx.body_bytes)?;

@@ -40,6 +40,35 @@ enum EpochAdmitOutcome {
 }
 
 impl Store {
+    /// Approval delivery must progress even when all client read views are pinned.
+    /// Admit a WAL session for drain safety and hold the Group across the point
+    /// read so publication and reclamation cannot move the root under us.
+    pub(crate) fn read_projection_cursor<R>(
+        &self,
+        key: &[u8],
+        visit: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let _session =
+            self.begin_overlay_write_wait(crate::transaction::DEFAULT_KV_COMMIT_TIMEOUT)?;
+        // Overlay values are immutable. A miss can safely consult the tree
+        // because a flush publishes its root before clearing the overlay.
+        if let Some(value) = self.inner.delta_overlay.load().get(key) {
+            return value.map(visit).transpose();
+        }
+        let _group = self.inner.lock_group()?;
+        let reader = self.inner.published_reader()?;
+        let _working = self.inner.reserve(
+            crate::tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
+            Class::General,
+        )?;
+        let cached = CachedReader {
+            reader: &reader,
+            cache: &self.inner.cache,
+            budget: &self.inner.budget,
+        };
+        super::get_value_with(&Tree::new(reader.root()), &cached, &self.inner, key, visit)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         if self.is_fenced() {
             return Err(fenced());

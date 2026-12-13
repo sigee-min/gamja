@@ -277,10 +277,6 @@ impl replication::ApprovalApplyPort for Runtime {
         Runtime::project_through(self, order)
     }
 
-    fn project_through_skipping_routed(&self, order: u64, skip_routed_from: u64) -> Result<u64> {
-        Runtime::project_through_skipping_routed(self, order, skip_routed_from)
-    }
-
     fn truncate_after(&self, order: u64) -> Result<()> {
         Runtime::truncate_replicated_after(self, order)
     }

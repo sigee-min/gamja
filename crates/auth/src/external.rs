@@ -238,14 +238,18 @@ impl Authority {
     pub async fn test_oidc_discovery(&self, issuer_url: &str) -> OidcDiscoveryTestResp {
         match self
             .oidc_client
-            .probe_discovery(issuer_url, self.config.network.allow_insecure_loopback)
+            .probe_discovery(
+                issuer_url,
+                self.active_external_auth().oidc.as_ref(),
+                self.config.network.allow_insecure_loopback,
+            )
             .await
         {
             Ok(doc) => OidcDiscoveryTestResp {
                 ok: true,
                 issuer: Some(doc.issuer),
-                authorization_endpoint: doc.authorization_endpoint,
-                token_endpoint: doc.token_endpoint,
+                authorization_endpoint: Some(doc.authorization_endpoint),
+                token_endpoint: Some(doc.token_endpoint),
                 jwks_uri: Some(doc.jwks_uri),
                 error: None,
             },
@@ -255,7 +259,7 @@ impl Authority {
                 authorization_endpoint: None,
                 token_endpoint: None,
                 jwks_uri: None,
-                error: Some(err),
+                error: Some(err.to_owned()),
             },
         }
     }

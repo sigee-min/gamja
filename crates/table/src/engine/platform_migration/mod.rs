@@ -8,7 +8,9 @@
 //! table in memory) and persist slab release intents atomically alongside every KV delete or
 //! rewrite batch so crashes before reclamation leak zero slab extents.
 
+mod admission;
 mod adoption;
+pub(super) use admission::{MigrationPermit, check_migration};
 mod entry;
 mod specs;
 mod sqs_arns;
@@ -71,7 +73,29 @@ impl TableEngine {
                     }
                     state.phase
                 }
-                None => MigrationPhase::Staging,
+                None => {
+                    let mut tx =
+                        write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+                    tx.put(
+                        &run.meta_key,
+                        &MigrationState {
+                            kind: run.kind,
+                            phase: MigrationPhase::Staging,
+                        }
+                        .encode_bytes()?,
+                    )?;
+                    // Release sequences used to start at one on every shard. Seed
+                    // this run once and replicate the watermark with the fence, so
+                    // promotion replays exactly the original release identities.
+                    let seed = blake3::Hasher::new()
+                        .update(&self.store.id())
+                        .update(&existing.incarnation.to_be_bytes())
+                        .finalize();
+                    run.next_rel_seq = model::binary::read_u64_be(&seed.as_bytes()[..8])? >> 1;
+                    tx.put(&run.rel_seq_key, &run.next_rel_seq.to_be_bytes())?;
+                    run.commit(self, tx)?.flush();
+                    MigrationPhase::Staging
+                }
             }
         };
 
@@ -212,7 +236,7 @@ impl TableEngine {
                 wtx.delete(&run.meta_key)?;
                 wtx.delete(&run.rel_seq_key)?;
             }
-            let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
+            let pending = run.commit(self, wtx)?;
             pending.flush();
             if is_final {
                 break;
@@ -256,8 +280,7 @@ impl TableEngine {
                         let mut wtx =
                             write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
                         wtx.put(&run.meta_key, meta_v)?;
-                        let pending =
-                            self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
+                        let pending = run.commit(self, wtx)?;
                         pending.flush();
                     }
                     break;
@@ -306,7 +329,7 @@ impl TableEngine {
                 if is_final && let Some(meta_v) = final_meta_value {
                     wtx.put(&run.meta_key, meta_v)?;
                 }
-                let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
+                let pending = run.commit(self, wtx)?;
                 pending.flush();
 
                 if persisted_intents
@@ -402,7 +425,7 @@ impl TableEngine {
             if !has_more {
                 wtx.put(&run.meta_key, &switching_bytes)?;
             }
-            let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
+            let pending = run.commit(self, wtx)?;
             pending.flush();
 
             if !has_more {
@@ -521,11 +544,12 @@ impl TableEngine {
                 wtx.put(&counters_key, &counters)?;
                 wtx.put(&run.meta_key, &cleanup_bytes)?;
             }
-            let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
+            let pending = run.commit(self, wtx)?;
             pending.flush();
             if !has_more {
                 let commit_gen = self.store.generation()?;
                 self.schema_catalog.record_upserted(target, commit_gen);
+                run.source = std::sync::Arc::new(target.clone());
             }
 
             if persisted_intents

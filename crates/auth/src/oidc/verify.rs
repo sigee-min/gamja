@@ -220,21 +220,51 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let unverified_iss = parse_unverified_issuer(token)?;
-        let workload_issuers = if nonce.is_none() {
-            let store = std::sync::Arc::clone(&self.idp_oidc);
-            tokio::task::spawn_blocking(move || store.cached_or_load())
-                .await
-                .map_err(|_| Error::ResourceExhausted("idp oidc loader worker failed".into()))??
+        let store = std::sync::Arc::clone(&self.idp_oidc);
+        let registry = self
+            .run_state_blocking("idp oidc loader worker failed", move || {
+                store.cached_or_load()
+            })
+            .await?;
+        // Keep a shared generation lease across discovery and key refresh.
+        // A replacement drains old fetches before clearing their results.
+        let revision = registry.revision.as_ref().map(|r| &r.id);
+        let guard = self.jwks_revision.read().await;
+        let _lease = if guard.as_ref() == revision {
+            guard
         } else {
-            std::sync::Arc::new(Vec::new())
+            drop(guard);
+            let mut guard = self.jwks_revision.write().await;
+            if guard.as_ref() != revision {
+                self.check_registry_revision(&registry).await?;
+                self.oidc_client.clear_caches().await;
+                *guard = revision.cloned();
+            }
+            guard.downgrade()
         };
-        let candidates =
-            collect_provider_candidates(&ext, &workload_issuers, &unverified_iss, nonce)?;
+        let workload = if nonce.is_none() {
+            registry.issuers.as_slice()
+        } else {
+            &[]
+        };
+        let candidates = collect_provider_candidates(&ext, workload, &unverified_iss, nonce)?;
         let (header, kid) = decode_and_validate_jwt_header(token)?;
         let claims = self
             .verify_candidate_claims(token, &header, &kid, &candidates, nonce)
             .await?;
+        self.check_registry_revision(&registry).await?;
         self.build_oidc_identity(&ext, claims)
+    }
+
+    async fn check_registry_revision(&self, registry: &super::idp_store::Snapshot) -> Result<()> {
+        let store = std::sync::Arc::clone(&self.idp_oidc);
+        let current = self
+            .run_state_blocking("OIDC revision read failed", move || store.current())
+            .await?;
+        if current != registry.revision {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
     }
 
     async fn verify_candidate_claims(

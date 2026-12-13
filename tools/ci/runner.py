@@ -203,14 +203,18 @@ def write_job_summary(report: dict[str, Any], title: str | None = None) -> None:
             fh.write(text)
 
 
-def run_commands(commands: dict[str, list[str]], limits=None) -> int:
+def run_commands(commands: dict[str, list[str]], limits=None, *, first: str | None = None) -> int:
     runner = JobRunner(limits)
     cpu0, t0 = read_proc_stat(), time.monotonic()
     tasks = [
         (label, (lambda label=label, cmd=cmd: runner.phase(label, cmd)))
         for label, cmd in commands.items()
     ]
-    results = run_parallel(tasks)
+    results = {}
+    for group in ([task for task in tasks if task[0] == first],
+                  [task for task in tasks if task[0] != first]):
+        if group:
+            results.update(run_parallel(group))
     cpu, iowait = cpu_delta(cpu0, read_proc_stat())
     write_job_summary(
         {"job": "parallel", "units": [t[0] for t in tasks], "wall_secs": round(time.monotonic() - t0, 1),

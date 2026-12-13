@@ -1,7 +1,7 @@
 //! RFC 8628 Device Authorization Grant helpers backed by `_gamja.idp.tokens`.
 
 use crate::{
-    idp::{directory::DirectoryService, types::DeviceAuthReply},
+    idp::types::{DeviceAuthReply, OAuthClientRecord},
     tables::{VaultStore, set_ttl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -60,16 +60,10 @@ struct DeviceDecision {
 
 pub(crate) fn start_device_authorization(
     store: &VaultStore,
-    dir: &DirectoryService,
     issuer: &str,
-    tenant: &str,
-    client_id: &str,
-    scope: &str,
+    client: &OAuthClientRecord,
+    scope: Option<&str>,
 ) -> Result<DeviceAuthReply> {
-    let client = dir
-        .get_client(tenant, client_id)?
-        .filter(|c| c.enabled)
-        .ok_or(Error::Unauthorized)?;
     let mut raw = [0u8; 52];
     getrandom::fill(&mut raw).map_err(|_| Error::backend_message("CSPRNG failure"))?;
     let secret = URL_SAFE_NO_PAD.encode(&raw[..20]);
@@ -80,10 +74,10 @@ pub(crate) fn start_device_authorization(
     let mut rec = StoredDeviceCode {
         confirmation_key,
         poll_hash: *blake3::hash(secret.as_bytes()).as_bytes(),
-        tenant: tenant.to_owned(),
-        client_id: client_id.to_owned(),
+        tenant: client.tenant.clone(),
+        client_id: client.client_id.clone(),
         user_code: user_code.clone(),
-        scope: super::oauth::granted_scope(scope, &client.allowed_scopes),
+        scope: client.interactive_scope(scope)?,
         authorized_user_id: None,
         denied: false,
         expires_at_sec: exp,

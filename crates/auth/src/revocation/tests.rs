@@ -487,6 +487,7 @@ fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch
 
 /// Toggleable failing `TablePort` wrapper for deterministic fail-closed tests.
 struct ToggleFailTable {
+    after_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     inner: MemTable,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
@@ -499,6 +500,7 @@ impl ToggleFailTable {
     fn new() -> Self {
         Self {
             inner: MemTable::new(),
+            after_read: parking_lot::Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_table_reads: parking_lot::Mutex::new(None),
             fail_registry_reads: std::sync::atomic::AtomicBool::new(false),
@@ -549,7 +551,12 @@ impl TablePort for ToggleFailTable {
             self.non_consistent_or_gsi_queries
                 .fetch_add(1, Ordering::AcqRel);
         }
-        self.inner.get_item(req)
+        let reply = self.inner.get_item(req)?;
+        let hook = self.after_read.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(reply)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         self.inner.update_item(req)
@@ -792,6 +799,37 @@ async fn live_control_plane_fails_closed_on_store_error() -> Result<()> {
 }
 
 #[tokio::test]
+async fn sync_fences_cold_oidc_loader_after_final_revision_read() -> Result<()> {
+    let idp = MockOidcIdp::start().await;
+    let table = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(table.clone());
+    let auth = build_authority(client.clone(), &idp).await;
+    auth.sync_revocation_epoch()?;
+    auth.idp_oidc.invalidate();
+
+    // Arm the second GetItem after the initial revision read. Its reply
+    // is captured before the peer commits, but returned only after sync.
+    let next = table.clone();
+    let reader = auth.clone();
+    *table.after_read.lock() = Some(Box::new(move || {
+        *next.after_read.lock() = Some(Box::new(move || {
+            crate::oidc::IdpOidcStore::new(client, true)
+                .replace_all(&[], false)
+                .unwrap();
+            assert!(!reader.sync_revocation_epoch().unwrap());
+        }));
+    }));
+    for _ in 0..2 {
+        assert!(matches!(
+            auth.idp_oidc
+                .for_authorization(VerificationFreshness::CachedDataPlane),
+            Err(Error::Conflict(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() -> Result<()> {
     use crate::authz::AuthzRequest;
 
@@ -876,8 +914,8 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
 
     // LiveControlPlane capabilities batch bypasses EffectiveSetCache (never mistaking a
     // cached-mode entry for a live generation) and resolves the authz epoch pair once per batch:
-    // 2 get_item calls for epoch + 3 live role lookups + 1 S3 bucket policy lookup = 6
-    // (instead of 3 * 2 = 6 epoch reads + 4 = 10).
+    // 2 epoch reads + 1 durable workload issuer revision check per batch
+    // + 3 live role lookups + 1 S3 bucket policy lookup = 7.
     store.reset_read_counts();
     let live_caps = auth.authorizer().capabilities_with_freshness(
         &principal,
@@ -887,9 +925,15 @@ async fn cached_data_plane_zero_live_rpcs_and_capabilities_batch_epoch_read() ->
     assert_eq!(live_caps.len(), 3);
     assert_eq!(
         store.get_calls(),
-        6,
-        "LiveControlPlane capabilities_with_freshness must read authz epoch once per batch and bypass EffectiveSetCache"
+        7,
+        "live capabilities must read epochs and issuer revision once per batch and bypass EffectiveSetCache"
     );
+
+    // A peer can commit a pending revision and crash before bumping the epoch.
+    // The next security sync must fence even a previously warm issuer.
+    crate::oidc::IdpOidcStore::new(client, true).replace_all(&[], false)?;
+    assert!(!auth.sync_revocation_epoch()?);
+    assert!(!auth.authorizer().authorize(&principal, &req)?.is_allow());
     Ok(())
 }
 

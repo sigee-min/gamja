@@ -110,6 +110,7 @@ impl MigrationControl {
 }
 
 pub(super) struct MigrationRun {
+    pub(super) source: std::sync::Arc<TableSchema>,
     pub(super) table_id: TableId,
     pub(super) kind: MigrationKind,
     pub(super) ctx: WriteContext,
@@ -128,7 +129,10 @@ impl MigrationRun {
         raw: &[u8],
     ) -> Result<()> {
         let seq = self.next_rel_seq;
-        self.next_rel_seq = self.next_rel_seq.saturating_add(1);
+        self.next_rel_seq = self
+            .next_rel_seq
+            .checked_add(1)
+            .ok_or_else(|| Error::Corruption("migration release sequence exhausted".into()))?;
         let rk = keys::mig_release_key(self.table_id, seq)?;
         wtx.put(&rk, raw)?;
         wtx.put(&self.rel_seq_key, &self.next_rel_seq.to_be_bytes())?;

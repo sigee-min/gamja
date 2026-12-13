@@ -116,7 +116,7 @@ impl PlatformTableEnsurePort for TableEngine {
 
             for spec in &req.tables {
                 let table_name = TableName::parse(&spec.name)?;
-                match TableEngine::get_table_schema_by_name(self, &table_name) {
+                match self.schema_for_ensure(&table_name) {
                     Ok(existing) => {
                         let migrated = self.ensure_platform_table_migrated(&existing, spec)?;
                         ensured.push(EnsuredPlatformTable {
@@ -139,8 +139,7 @@ impl PlatformTableEnsurePort for TableEngine {
                                 });
                             }
                             Err(Error::Conflict(_)) => {
-                                let existing =
-                                    TableEngine::get_table_schema_by_name(self, &table_name)?;
+                                let existing = self.schema_for_ensure(&table_name)?;
                                 let migrated =
                                     self.ensure_platform_table_migrated(&existing, spec)?;
                                 ensured.push(EnsuredPlatformTable {

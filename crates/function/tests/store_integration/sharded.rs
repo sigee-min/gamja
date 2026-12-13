@@ -174,6 +174,7 @@ impl TablePort for ShardedTables {
             tables.extend(
                 self.engine(entry.table_id)
                     .batch_get(&BatchGetReq {
+                        page_bytes: None,
                         tables: vec![entry.clone()],
                     })?
                     .tables,

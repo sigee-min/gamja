@@ -16,10 +16,10 @@ use std::{
 };
 use volume::{
     AppendedPageBudgetExceeded, KvGuard, KvOp, PAGE_BYTES, Store, Transaction,
-    budget::{MAX_WRITE_BYTES, MemoryLease},
+    budget::{MAX_WRITE_BYTES, MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Decision, Payload},
+        approval::{Decision, Payload, ProjectionOrigin},
     },
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
 };
@@ -46,7 +46,7 @@ impl super::Runtime {
 #[derive(Clone, Copy)]
 enum ApplyMode {
     Local,
-    Approved,
+    Approved(Option<ProjectionOrigin>),
 }
 
 fn approved_projection_error(error: Error) -> Error {
@@ -106,6 +106,7 @@ pub(crate) struct ValidatedTableKvBatch {
     payload: Bytes,
     op_count: usize,
     max_pages: usize,
+    transaction_bytes: usize,
 }
 
 impl ValidatedTableKvBatch {
@@ -113,18 +114,25 @@ impl ValidatedTableKvBatch {
         let decoder = tkv1_decoder(store, &payload)?;
         let op_count = decoder.operation_count();
         let mut max_pages = 0usize;
+        let mut transaction_bytes = 0usize;
         decoder.visit(is_allowed_tkv1_kv_key, |op| {
-            let edit = match op {
-                TableKvOp::Put(key, value) => Some((key.len(), Some(value.len()))),
-                TableKvOp::Delete(key) => Some((key.len(), None)),
-                TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(..) => None,
+            let (key, value) = match op {
+                TableKvOp::Put(key, value) => (key.len(), Some(value.len())),
+                TableKvOp::Delete(key) => (key.len(), None),
+                // A transaction guard charges a get, including only the key.
+                TableKvOp::AssertAbsent(key) | TableKvOp::AssertEq(key, _) => {
+                    transaction_bytes = transaction_bytes.saturating_add(key.len());
+                    return;
+                }
             };
-            max_pages = max_pages.saturating_add(max_appended_pages(edit));
+            transaction_bytes = transaction_bytes.saturating_add(key + value.unwrap_or_default());
+            max_pages = max_pages.saturating_add(max_appended_pages([(key, value)]));
         })?;
         Ok(Self {
             payload,
             op_count,
             max_pages,
+            transaction_bytes,
         })
     }
 
@@ -191,6 +199,9 @@ fn apply_cow_kv_ops_to_store(
                 KvGuard::Equal(key, expected) => tx.get(key)?.as_deref() == Some(expected),
             };
             if !ok {
+                if let ApplyMode::Approved(Some(origin)) = mode {
+                    tx.put(&origin.key(), origin.value())?;
+                }
                 return Ok(false);
             }
         }
@@ -205,7 +216,7 @@ fn apply_cow_kv_ops_to_store(
     let timeout = Duration::from_secs(10);
     let res = match mode {
         ApplyMode::Local => store.transaction_wait_with_generation(timeout, operation),
-        ApplyMode::Approved => {
+        ApplyMode::Approved(_) => {
             store.approved_cow_transaction_wait_with_generation(timeout, operation)
         }
     };
@@ -225,7 +236,8 @@ struct ApplyReservation {
 impl ApplyReservation {
     fn new(store: &Store, count: usize) -> Result<Self> {
         // Either vector may receive every operation. The codec caps the declared count.
-        let bytes = count * (size_of::<KvOp<'_>>() + size_of::<KvGuard<'_>>());
+        let bytes =
+            count * (size_of::<KvOp<'_>>() + size_of::<KvGuard<'_>>()) + size_of::<KvOp<'_>>();
         let memory = store.reserve_memory(bytes)?;
         Ok(Self {
             count,
@@ -249,7 +261,12 @@ fn apply_ops_to_store(
     }
     let mut needs_cow = false;
     let mut guards = Vec::with_capacity(count);
-    let mut kv_ops = Vec::with_capacity(count);
+    let origin = match &mode {
+        ApplyMode::Approved(origin) => origin.as_ref(),
+        ApplyMode::Local => None,
+    };
+    let key = origin.map(ProjectionOrigin::key);
+    let mut kv_ops = Vec::with_capacity(count + usize::from(origin.is_some()));
     decoder.visit(is_allowed_tkv1_kv_key, |op| match op {
         TableKvOp::Put(k, v) => {
             needs_cow |= is_cow_gen_key(k);
@@ -262,11 +279,14 @@ fn apply_ops_to_store(
         TableKvOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
         TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
     })?;
-    if count == 0 {
+    let user_edits = kv_ops.len();
+    if let Some((mark, key)) = origin.zip(key.as_ref()) {
+        kv_ops.push(KvOp::Put(key, mark.value()));
+    } else if count == 0 {
         return store.generation().map(Some);
     }
     #[cfg(test)]
-    if matches!(mode, ApplyMode::Approved)
+    if matches!(mode, ApplyMode::Approved(_))
         && page_budget_tests::FORCE_PROJECTION_BUDGET_TRIP.replace(false)
     {
         return Err(Error::backend(AppendedPageBudgetExceeded {
@@ -285,7 +305,10 @@ fn apply_ops_to_store(
             ApplyMode::Local => {
                 store.commit_kv_ops_checked_with_generation(&guards, &kv_ops, timeout)
             }
-            ApplyMode::Approved => {
+            ApplyMode::Approved(Some(_)) => {
+                store.commit_approved_projection(&guards, &kv_ops, timeout)
+            }
+            ApplyMode::Approved(None) => {
                 store.commit_approved_kv_ops_with_generation(&guards, &kv_ops, timeout)
             }
         }?
@@ -293,7 +316,7 @@ fn apply_ops_to_store(
     if applied.is_some()
         && let Some(observer) = observer
     {
-        observer(&kv_ops);
+        observer(&kv_ops[..user_edits]);
     }
     Ok(applied)
 }
@@ -343,11 +366,25 @@ impl TableKvPreparedContext {
                 "TKV1 approval payload length outside bound".into(),
             ));
         }
+        let origin = ProjectionOrigin::from_decision(&decision)?;
+        if let Some(mark) = origin
+            && mark.persisted(store)?
+        {
+            self.applied
+                .set(None)
+                .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
+            return Ok(());
+        }
         let decoder = project_tkv1_decoder(store, &self.payload, op_count)
             .map_err(approved_projection_error)?;
-        let applied =
-            apply_ops_to_store(store, decoder, &self.reservation, None, ApplyMode::Approved)
-                .map_err(approved_projection_error)?;
+        let applied = apply_ops_to_store(
+            store,
+            decoder,
+            &self.reservation,
+            None,
+            ApplyMode::Approved(origin),
+        )
+        .map_err(approved_projection_error)?;
         self.applied
             .set(applied)
             .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
@@ -365,8 +402,19 @@ pub(crate) fn prepare_batch(
         payload: encoded_ops,
         op_count,
         max_pages,
+        transaction_bytes,
     } = batch;
     // Preparation runs before assigning a journal position to this survivor.
+    let cost = WriteCost {
+        operations: op_count,
+        bytes: transaction_bytes,
+    } + ProjectionOrigin::WRITE_COST;
+    if !cost.fits(store.limits().write_limit()) {
+        return Err(Error::ResourceExhausted(
+            "TKV1 batch and projection cursor exceed Store write limits".into(),
+        ));
+    }
+    let max_pages = max_pages.saturating_add(ProjectionOrigin::max_pages());
     if max_pages > REPLICATED_PAGE_LIMIT {
         return Err(Error::backend(AppendedPageBudgetExceeded {
             pages_needed: max_pages,
@@ -435,6 +483,14 @@ pub(crate) fn project(
             "TKV1 approval payload length outside bound".into(),
         ));
     }
+    // The replication gate serializes this check with publication. A
+    // replayed proof may already have reached the Store before the crash.
+    let origin = ProjectionOrigin::from_decision(&decision)?;
+    if let Some(mark) = origin
+        && mark.persisted(store)?
+    {
+        return Ok(());
+    }
     let _memory = store
         .reserve_memory(payload_len + 256)
         .map_err(approved_projection_error)?;
@@ -449,7 +505,7 @@ pub(crate) fn project(
         decoder,
         &reservation,
         observer.as_deref().and_then(Option::as_ref),
-        ApplyMode::Approved,
+        ApplyMode::Approved(origin),
     )
     .map_err(approved_projection_error)
     .map(drop)

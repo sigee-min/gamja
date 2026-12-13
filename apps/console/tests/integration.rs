@@ -3,6 +3,8 @@
     clippy::disallowed_methods,
     clippy::disallowed_types
 )]
+#[path = "integration/access_denials.rs"]
+mod access_denials;
 mod common;
 #[path = "integration/sse_edge.rs"]
 mod sse_edge;
@@ -201,17 +203,21 @@ struct TenantClusterFixture {
     b: Session,
 }
 
+async fn start_tenant_idp() -> (String, tokio::task::JoinHandle<()>) {
+    let mode = MockOidcMode {
+        sub: "tenant-a".into(),
+        gamja_role: "team-a".into(),
+        nonce: None,
+    };
+    start_mock_oidc_idp(mode).await
+}
+
 impl TenantClusterFixture {
     async fn start() -> Result<Self> {
         let (wh_addr, wh_srv) = start_mock_webhook_server(Arc::new(Mutex::new(Vec::new()))).await;
         let hurl = format!("http://{wh_addr}/hook");
         let h = TlsClusterHarness::start("console-pw-w25-123", Some(hurl.clone()), true).await?;
-        let mode = Arc::new(Mutex::new(MockOidcMode {
-            sub: "tenant-a".into(),
-            gamja_role: "team-a".into(),
-            nonce: None,
-        }));
-        let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
+        let (iss, idp_h) = start_tenant_idp().await;
 
         let adm = Session::login_local(&h.origin, "console-pw-w25-123").await;
         let trust = trust_oidc_tags_policy();
@@ -582,7 +588,7 @@ GET /console/api/ops/doctor | 200
 GET /console/api/ops/preflight | 200
 GET /console/api/ops/erasure | 200 | - | {"policy":"auto"}
 GET /console/api/admin/shield/status | 503
-POST /console/api/admin/shield/policy | 503 | {"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}
+POST /console/api/admin/shield/policy | 503 | {"expected_policy_revision":0,"policy":{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}}
 POST /console/api/admin/shield/worm/seal | 503 | {"lock_id":"worm-1","scope":"bucket:docs","snapshot_id":"snap-1","base_generation":1,"retain_secs":3600,"principal_id":"alice","reason":"test"}
 POST /console/api/admin/shield/worm/restore | 503 | {"lock_id":"worm-1","reason":"verify"}
 POST /console/api/admin/shield/quarantine | 503 | {"principal_id":"alice","reason":"burst"}
@@ -666,12 +672,12 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
 #[tokio::test]
 async fn console_external_auth_oidc_saml_scim_and_role_authz() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
-    let mode = Arc::new(Mutex::new(MockOidcMode {
+    let mode = MockOidcMode {
         sub: "viewer-user".into(),
         gamja_role: "viewer".into(),
         nonce: None,
-    }));
-    let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
+    };
+    let (iss, idp_h) = start_mock_oidc_idp(mode).await;
     let h = TlsClusterHarness::start_with_autopilot("console-pw-auth-123", None, false, Some(cap))
         .await?;
     let adm = Session::login_local(&h.origin, "console-pw-auth-123").await;
@@ -1339,7 +1345,7 @@ async fn console_security_shield_policy_worm_and_quarantine_enforcement() -> Res
     fx.adm
         .run_cases(&format!(
             r#"
-POST /console/api/admin/shield/policy | 200 | {pol_raw}
+POST /console/api/admin/shield/policy | 200 | {{"expected_policy_revision":0,"policy":{pol_raw}}}
 POST /console/api/admin/shield/worm/seal | 200 | {{"lock_id":"worm-42","scope":"bucket:bucket-a","snapshot_id":"snap-42","base_generation":42,"retain_secs":3600,"principal_id":"{}","reason":"burst"}}
 POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","target_scope":"bucket:bucket-a","target_generation":42,"reason":"clean"}}
 "#,

@@ -88,6 +88,7 @@ impl TableEngine {
         let prepared = self.prepare_query(req)?;
 
         let snap = self.store.snapshot()?;
+        self.validate_plan(&snap, &prepared.schema)?;
         let view = View::open(&snap, sel)?;
         let mut page =
             PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
@@ -128,6 +129,7 @@ impl TableEngine {
         let prepared = self.prepare_scan(req)?;
 
         let snap = self.store.snapshot()?;
+        self.validate_plan(&snap, &prepared.schema)?;
         let view = View::open(&snap, sel)?;
         let row_pfx = keys::row_prefix(req.table_id)?;
         let row_end = keys::prefix_end(&row_pfx);

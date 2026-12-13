@@ -772,7 +772,7 @@ mod security_tests {
             client_id: "cli-app".to_owned(),
             user_id: "alice".to_owned(),
             redirect_uri: "https://app.example/cb".to_owned(),
-            scope: "openid".to_owned(),
+            scope: Some("openid".to_owned()),
             code_challenge: challenge,
             code_challenge_method: "S256".to_owned(),
             nonce: None,
@@ -812,7 +812,7 @@ mod security_tests {
             let b = Arc::clone(&rt_barrier);
             rt_handles.push(tokio::spawn(async move {
                 b.wait().await;
-                idp.refresh_token(&r, "cli-app")
+                idp.refresh_token(&r, "cli-app", None)
             }));
         }
         let mut rt_ok = 0usize;
@@ -830,7 +830,7 @@ mod security_tests {
         // Replay contention killed the refresh family: successor refresh token MUST be unusable!
         let succ = successor_refresh.expect("winning rotation returned successor refresh token");
         assert!(
-            svc.idp.refresh_token(&succ, "cli-app").is_err(),
+            svc.idp.refresh_token(&succ, "cli-app", None).is_err(),
             "replayed refresh token must leave successor family unusable"
         );
         Ok(())
@@ -978,30 +978,52 @@ mod security_tests {
         // 4. Verified user passes trust policy via `/v1/auth/jwt/login` and gets a Vault-scoped token.
         let verified_tok =
             setup_user_and_client(svc, "acme", "alice", "alice@acme.test", true, "web-app").await?;
-        let ok_login = svc
-            .handle_raw(
+        let narrowed = svc
+            .idp
+            .token_exchange(&verified_tok, "web-app", Some("openid"))?;
+        let login = async |path: &str, body: serde_json::Value| {
+            svc.handle_raw(
                 &Method::POST,
-                "/v1/auth/jwt/login",
+                path,
                 &HeaderMap::new(),
-                Bytes::from(
-                    serde_json::to_vec(&json!({
-                        "jwt": verified_tok,
-                        "role": "PlatformAdmin",
-                        "tenant": "acme"
-                    }))
-                    .expect("j"),
-                ),
+                Bytes::from(body.to_string()),
                 None,
             )
-            .await;
-        assert_eq!(ok_login.status(), StatusCode::OK);
-        let vault_tok = body_json(ok_login).await["auth"]["client_token"]
-            .as_str()
-            .expect("client_token")
-            .to_owned();
-        let verified_claims = svc.idp.verify_vault_bearer_token(&vault_tok)?;
-        assert_eq!(verified_claims.aud, crate::idp::jwks::VAULT_BEARER_AUDIENCE);
-        assert_eq!(verified_claims.vault_role.as_deref(), Some("PlatformAdmin"));
+            .await
+        };
+        let request =
+            json!({"jwt": narrowed.access_token, "role": "PlatformAdmin", "tenant": "acme"});
+        let mut mixed = request.clone();
+        mixed["scope"] = json!("openid email");
+        let denied = login("/v1/auth/jwt/login", mixed).await;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body_json(denied)
+                .await
+                .to_string()
+                .contains("invalid_scope")
+        );
+
+        let mut client = svc
+            .dir
+            .get_client("acme", "web-app")?
+            .expect("registered client");
+        for expected in ["openid", ""] {
+            for path in ["/v1/auth/jwt/login", "/v1/auth/kubernetes/login"] {
+                let response = login(path, request.clone()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = body_json(response).await;
+                let token = body["auth"]["client_token"].as_str().expect("client_token");
+                let claims = svc.idp.verify_vault_bearer_token(token)?;
+                assert_eq!(claims.aud, crate::idp::jwks::VAULT_BEARER_AUDIENCE);
+                assert_eq!(claims.vault_role.as_deref(), Some("PlatformAdmin"));
+                assert_eq!(claims.scope.as_deref(), Some(expected));
+            }
+            if expected == "openid" {
+                client.allowed_scopes.retain(|s| s != "openid");
+                svc.dir.upsert_client(client.clone(), None)?;
+            }
+        }
         Ok(())
     }
 

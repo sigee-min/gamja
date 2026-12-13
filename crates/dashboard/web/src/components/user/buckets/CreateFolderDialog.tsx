@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -53,8 +53,8 @@ export function CreateFolderDialog({
       setFolderName('');
       toast(t('buckets.folder_created', undefined, locale), 'success');
       await onReloadObjects();
-    } catch {
-      toast(t('buckets.folder_create_failed', undefined, locale), 'error');
+    } catch (err) {
+      toastFailure(toast, t('buckets.folder_create_failed', undefined, locale), err);
     } finally {
       setBusy(false);
     }

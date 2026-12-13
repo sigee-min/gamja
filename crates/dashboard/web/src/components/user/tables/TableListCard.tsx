@@ -2,7 +2,7 @@ import * as React from 'react';
 import { ChevronRight, Database, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -76,11 +76,12 @@ export function TableListCard({
       setDeleteTableTarget(null);
       await onRefresh();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('tables.delete_failed_status', { status: err.status }, locale)
           : t('tables.delete_table_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);

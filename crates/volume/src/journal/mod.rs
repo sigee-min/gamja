@@ -364,6 +364,10 @@ impl Shard {
                 "durable checkpoint and shard cut disagree",
             ));
         }
+        // Keep validating both bindings, but only charge a put for a moving cut.
+        if cursor == start {
+            return Ok(());
+        }
         self.identity.put_cursor(tx, cursor)
     }
 

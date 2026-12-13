@@ -132,6 +132,10 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         self.journal.last_term()
     }
 
+    pub fn has_origin(&self, origin: super::ProjectionOrigin) -> Result<bool> {
+        self.journal.has_origin(origin)
+    }
+
     pub fn visible_sequences(&self) -> [u64; 2] {
         self.journal.visible_sequences()
     }

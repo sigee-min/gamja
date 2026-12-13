@@ -33,7 +33,7 @@ impl Authorizer {
         };
 
         for source in &mut trace.sources {
-            let readable = match (viewer, snapshot) {
+            let readable = match (viewer, snapshot.as_ref()) {
                 (None, _) => true,
                 (Some(p), Some(snap)) => {
                     self.can_viewer_read_source(p, source, same_account, snap)?
@@ -63,7 +63,7 @@ impl Authorizer {
         viewer: &Principal,
         source: &PolicySourceTrace,
         same_account: bool,
-        snapshot: EvalSnapshot,
+        snapshot: &EvalSnapshot,
     ) -> Result<bool> {
         let Some((action, resource)) =
             read_permission_for_source(source.source, &source.policy_arn, same_account)

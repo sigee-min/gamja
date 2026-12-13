@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Copy, KeyRound } from 'lucide-react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -47,11 +47,12 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
       setStsCreds(res);
       toast(t('credentials.sts_issued', undefined, locale), 'success');
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('credentials.sts_failed_status', { status: err.status }, locale)
           : t('credentials.sts_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setStsBusy(false);

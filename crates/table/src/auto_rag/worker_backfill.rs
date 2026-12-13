@@ -37,6 +37,36 @@ struct BackfillStageCtx<'a> {
 }
 
 impl AutoRagWorker {
+    /// Resolve the target schema once per page for the same derivation check as indexing.
+    pub fn backfill_can_skip<'a>(
+        &self,
+        policy: &'a AutoRagPolicy,
+        target_table_id: TableId,
+        preserve_existing: bool,
+    ) -> Result<impl Fn(&DocChunkIndexRecord, Option<&str>, &str, &str, u64) -> bool + 'a> {
+        let schema = self.table_target.get_table_schema_by_id(target_table_id)?;
+        let cdc = self.fastcdc;
+        Ok(
+            move |record: &DocChunkIndexRecord,
+                  content_type: Option<&str>,
+                  key: &str,
+                  etag: &str,
+                  size: u64| {
+                let format = super::chunker::ContentFormat::detect(content_type, key);
+                let derivation = contracts::auto_rag::DerivationFingerprint::new(
+                    policy,
+                    &schema,
+                    format as u8,
+                    Some(cdc),
+                );
+                record.permits_reuse(&policy.policy_id, &policy.source_bucket, key, derivation)
+                    && (preserve_existing
+                        || (size <= policy.max_object_bytes
+                            && record.source_etag.as_deref() == Some(etag)))
+            },
+        )
+    }
+
     /// Look up persisted [`DocChunkIndexRecord`]s for a batch of keys using a single snapshot.
     pub fn get_index_records_for_generation(
         &self,
@@ -103,16 +133,22 @@ impl AutoRagWorker {
             let mut pending_ops = 0usize;
 
             for (event, prev) in items {
-                let planned =
-                    match Self::plan_put_event(&indexer, policy, &event, prev.as_ref(), &schema) {
-                        Ok(pair) => pair,
-                        Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
-                        Err(err) => {
-                            self.handle_stage_error(policy, &event, &err, record_dlq_on_error)?;
-                            result.failed = result.failed.saturating_add(1);
-                            continue;
-                        }
-                    };
+                let planned = match self.plan_put_event(
+                    &indexer,
+                    policy,
+                    &event,
+                    prev.as_ref(),
+                    &schema,
+                    generation,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
+                    Err(err) => {
+                        self.handle_stage_error(policy, &event, &err, record_dlq_on_error)?;
+                        result.failed = result.failed.saturating_add(1);
+                        continue;
+                    }
+                };
                 let (ops, outcome) = planned;
                 if ops.is_empty() {
                     result.committed.push(outcome);
@@ -247,19 +283,21 @@ impl AutoRagWorker {
         })
     }
 
-    fn plan_put_event(
+    pub(super) fn plan_put_event(
+        &self,
         indexer: &AutoRagIndexer<'_>,
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
         prev: Option<&DocChunkIndexRecord>,
         schema: &contracts::table::TableSchema,
+        generation: u64,
     ) -> Result<(Vec<BatchWriteOp>, ExecutedOutcome)> {
         event.validate()?;
         if event.kind != AutoRagEventKind::Put
             || (event.payload.is_none() && event.source_chunks.is_none())
         {
             return Err(Error::InvalidArgument(
-                "Auto-RAG backfill Put event requires payload or source_chunks".into(),
+                "Auto-RAG Put event requires payload or source_chunks".into(),
             ));
         }
         let req = IndexObjectRequest {
@@ -274,6 +312,11 @@ impl AutoRagWorker {
             now_ms: event.timestamp_ms.max(now_ms()),
         };
         let (ops, res) = indexer.plan_object_write_ops(req, schema)?;
+        // Preflight and embedding are complete. Revoke the persisted proof before
+        // either a direct write or a packed backfill batch can reach the target.
+        if !ops.is_empty() {
+            self.invalidate_incompatible_record(&res.record, generation)?;
+        }
         Ok((
             ops,
             ExecutedOutcome {
@@ -283,6 +326,41 @@ impl AutoRagWorker {
                 deleted_chunks: 0,
             },
         ))
+    }
+
+    fn invalidate_incompatible_record(
+        &self,
+        next: &DocChunkIndexRecord,
+        generation: u64,
+    ) -> Result<()> {
+        // A page snapshot can predate the embed call. Only the current manifest
+        // at the destination key can authorize (or require fencing) these writes.
+        let id = &next.policy_id;
+        let bucket = &next.bucket;
+        let key = &next.object_key;
+        let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(id)].lock();
+        let Some(mut prior) = self.get_index_record_for_generation(id, generation, bucket, key)?
+        else {
+            return Ok(());
+        };
+        if !prior.committed || prior.permits_reuse(id, bucket, key, next.derivation) {
+            return Ok(());
+        }
+        prior.committed = false;
+        let idx = idx_key_for_generation(id, generation, bucket, key);
+        let doc = doc_key(id, generation, key);
+        let payload = encode_tagged_index(&prior)?;
+        // Keep cleanup keys, but make the ordered ETag projection retry as well.
+        let meta = encode_doc_meta_inline(&AutoRagDocMeta {
+            etag: None,
+            indexed_at_ms: prior.updated_at_ms,
+        })?;
+        self.engine.commit_auto_rag_tx(|tx| {
+            let old = tx.get(&idx)?;
+            let stored = payload.store_tx(tx, old.as_deref())?;
+            tx.put_auto_rag_kv(&idx, stored)?;
+            tx.put_auto_rag_kv(&doc, meta)
+        })
     }
 
     fn handle_stage_error(

@@ -13,7 +13,7 @@ use crate::auto_rag::{
     store::encode_tagged_index,
 };
 use contracts::{
-    auto_rag::DocChunkIndexRecord,
+    auto_rag::{DerivationFingerprint, DocChunkIndexRecord},
     table::{AttributeValue, BatchWriteOp, Item, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
@@ -61,6 +61,22 @@ impl AutoRagIndexer<'_> {
         validate_object_request(&req)?;
         let attrs = resolve_table_attrs(schema, req.policy)?;
 
+        let derivation = DerivationFingerprint::new(
+            req.policy,
+            schema,
+            ContentFormat::detect(req.content_type, req.object_key) as u8,
+            req.exact_source_chunks.is_none().then_some(self.fastcdc),
+        );
+        // Both reuse paths consume only a record proven to describe this derivation.
+        let mut req = req;
+        req.prev_record = req.prev_record.filter(|prev| {
+            prev.permits_reuse(
+                &req.policy.policy_id,
+                req.bucket,
+                req.object_key,
+                derivation,
+            )
+        });
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
             None => diff::split_fastcdc_source_chunks(req.payload, self.fastcdc),
@@ -74,8 +90,13 @@ impl AutoRagIndexer<'_> {
         let pk = object_partition_key(req.bucket, req.object_key);
         let existing_items = query_object_items(self.target, schema, &pk)?;
 
-        let mut planned = plan_chunks(&req, &source_chunks);
-        if diff_res.exact_match
+        let mut planned = plan_chunks(
+            &req,
+            &source_chunks,
+            attrs.vec_attr_dim.as_ref().map(|_| derivation),
+        );
+        if req.prev_record.is_some()
+            && diff_res.exact_match
             && fast_path_matches_target(&req, &attrs, &pk, &planned, &existing_items)
         {
             let chunk_item_keys = req
@@ -85,7 +106,12 @@ impl AutoRagIndexer<'_> {
             return Ok((
                 Vec::new(),
                 IndexedObjectOutcome {
-                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys)?,
+                    record: build_chunk_record(
+                        &req,
+                        derivation,
+                        diff_res.new_hashes,
+                        chunk_item_keys,
+                    )?,
                     indexed_chunks: 0,
                     skipped_unchanged_chunks: existing_items.len() as u64,
                 },
@@ -110,7 +136,7 @@ impl AutoRagIndexer<'_> {
         Ok((
             ops,
             IndexedObjectOutcome {
-                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys)?,
+                record: build_chunk_record(&req, derivation, diff_res.new_hashes, chunk_item_keys)?,
                 indexed_chunks,
                 skipped_unchanged_chunks,
             },
@@ -186,10 +212,13 @@ fn validate_object_request(req: &IndexObjectRequest<'_>) -> Result<()> {
 
 pub(super) fn build_chunk_record(
     req: &IndexObjectRequest<'_>,
+    derivation: DerivationFingerprint,
     source_chunk_hashes: Vec<String>,
     chunk_item_keys: Vec<(String, String)>,
 ) -> Result<DocChunkIndexRecord> {
     let record = DocChunkIndexRecord {
+        derivation,
+        committed: true,
         policy_id: req.policy.policy_id.clone(),
         bucket: req.bucket.to_owned(),
         object_key: req.object_key.to_owned(),
@@ -207,6 +236,7 @@ pub(super) fn build_chunk_record(
 fn plan_chunks<'src>(
     req: &IndexObjectRequest<'_>,
     source_chunks: &'src [SourceChunk<'_>],
+    dense: Option<DerivationFingerprint>,
 ) -> Vec<PlannedChunk<'src>> {
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned = Vec::new();
@@ -223,7 +253,14 @@ fn plan_chunks<'src>(
         );
         for tc in chunks {
             planned.push(PlannedChunk {
-                chunk_hash: Rc::new(diff::blake3_hex(tc.text.as_bytes())),
+                // Bind dense rows to the same derivation even if a direct caller
+                // retries with an in-memory record from before a partial write.
+                chunk_hash: Rc::new(match dense {
+                    Some(proof) => blake3::keyed_hash(proof.as_bytes(), tc.text.as_bytes())
+                        .to_hex()
+                        .to_string(),
+                    None => diff::blake3_hex(tc.text.as_bytes()),
+                }),
                 text: Rc::new(tc.text),
                 source_chunk_hash: src_hash,
                 cached_emb: None,
@@ -333,14 +370,8 @@ fn fast_path_matches_target(
         return false;
     }
     let Some(prev) = req.prev_record else {
-        return planned.is_empty() && existing_items.is_empty();
-    };
-    if prev.policy_id != req.policy.policy_id
-        || prev.bucket != req.bucket
-        || prev.object_key != req.object_key
-    {
         return false;
-    }
+    };
 
     let expected_len = planned.len();
     if prev.chunk_item_keys.len() != expected_len || existing_items.len() != expected_len {
@@ -450,7 +481,8 @@ fn index_existing_items(
             continue;
         };
         let sk = sk.clone();
-        let body_matches_plan = matches_source_identity(&item, req)
+        let body_matches_plan = req.prev_record.is_some()
+            && matches_source_identity(&item, req)
             && matches!(
                 item.get(&attrs.body_attr),
                 Some(AttributeValue::S(body)) if expected_hashes_by_body
@@ -668,7 +700,7 @@ mod tests {
             prev_record: None,
             now_ms: 1_700_000_000_000,
         };
-        let contiguous_planned = plan_chunks(&contiguous_req, &contiguous_src);
+        let contiguous_planned = plan_chunks(&contiguous_req, &contiguous_src, None);
         let contiguous_text: String = contiguous_planned.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(contiguous_text, doc);
 
@@ -692,7 +724,7 @@ mod tests {
             exact_source_chunks: Some(&exact_chunks),
             ..contiguous_req
         };
-        let exact_planned = plan_chunks(&exact_req, &exact_src);
+        let exact_planned = plan_chunks(&exact_req, &exact_src, None);
         let exact_text: String = exact_planned.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(exact_text, contiguous_text);
 
@@ -709,6 +741,7 @@ mod tests {
                 ..contiguous_req
             },
             &emoji_src,
+            None,
         );
         let strip_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let emoji_joined: String = emoji_planned.iter().map(|c| c.text.as_str()).collect();
@@ -735,17 +768,17 @@ mod tests {
         // Empty caller chunks.
         let empty_chunks = [vec![], vec![]];
         let empty_src = diff::from_exact_source_chunks(&empty_chunks);
-        assert!(plan_chunks(&base_req, &empty_src).is_empty());
+        assert!(plan_chunks(&base_req, &empty_src, None).is_empty());
 
         // Single chunk ending mid-codepoint (truncated UTF-8 at EOF).
         let truncated = ["한글".as_bytes()[..5].to_vec()];
         let truncated_src = diff::from_exact_source_chunks(&truncated);
-        assert!(plan_chunks(&base_req, &truncated_src).is_empty());
+        assert!(plan_chunks(&base_req, &truncated_src, None).is_empty());
 
         // Invalid UTF-8 in second chunk must not silently drop only one chunk and index the other.
         let invalid = [b"valid first chunk".to_vec(), vec![0xFF, 0xFE]];
         let invalid_src = diff::from_exact_source_chunks(&invalid);
-        assert!(plan_chunks(&base_req, &invalid_src).is_empty());
+        assert!(plan_chunks(&base_req, &invalid_src, None).is_empty());
         Ok(())
     }
 }

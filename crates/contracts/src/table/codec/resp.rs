@@ -384,7 +384,7 @@ impl<'a> Reader<'a> {
                 attributes: self.read_opt_item_resp()?,
             })),
             RespTag::Query => {
-                let page = self.read_page_resp()?;
+                let page = self.read_page_resp(Self::read_query_cursor)?;
                 Ok(TableRpcResponse::Query(QueryResp {
                     items: page.items,
                     last_evaluated_key: page.last_evaluated_key,
@@ -392,7 +392,7 @@ impl<'a> Reader<'a> {
                 }))
             }
             RespTag::Scan => {
-                let page = self.read_page_resp()?;
+                let page = self.read_page_resp(Self::read_key)?;
                 Ok(TableRpcResponse::Scan(ScanResp {
                     items: page.items,
                     last_evaluated_key: page.last_evaluated_key,
@@ -470,10 +470,10 @@ impl<'a> Reader<'a> {
         self.opt(Self::read_item)
     }
 
-    fn read_page_resp(&mut self) -> Result<DecodedPage> {
+    fn read_page_resp(&mut self, cursor: fn(&mut Self) -> Result<TableKey>) -> Result<DecodedPage> {
         Ok(DecodedPage {
             items: self.vec(MAX_QUERY_LIMIT, Self::read_item)?,
-            last_evaluated_key: self.opt(Self::read_key)?,
+            last_evaluated_key: self.opt(cursor)?,
             scanned_count: self.u32()? as usize,
         })
     }

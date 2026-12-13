@@ -131,6 +131,20 @@ impl<'a> IssuerSpec<'a> {
         }
     }
 
+    // A prospective issuer has no approved cross-origin endpoints. Never
+    // borrow another provider's approvals or populate runtime caches from a probe.
+    fn for_probe(issuer: &'a str, active: Option<&'a OidcConfig>) -> Self {
+        Self {
+            issuer,
+            approved_endpoint_origins: active
+                .filter(|cfg| cfg.issuer == issuer)
+                .map_or(&[], |cfg| cfg.approved_endpoint_origins.as_slice()),
+            jwks_uri_override: None,
+            cache_ttl: Duration::ZERO,
+            refresh_cooldown: Duration::ZERO,
+        }
+    }
+
     pub(super) fn from_workload(config: &'a contracts::ops::WorkloadOidcIssuerConfig) -> Self {
         Self {
             issuer: &config.issuer_url,
