@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, ci-measure/2268-base]
     types: [opened, reopened, synchronize]
   workflow_dispatch:
 
