@@ -260,13 +260,16 @@ impl IdpDirectoryStore {
         let items = slots
             .iter()
             .filter(|s| s.record.revoked)
-            .map(|slot| TransactWriteAction::Delete {
-                table_id,
-                key: TableKey {
-                    pk: KeyScalar::String(PK_SCIM_TOKEN.to_owned()),
-                    sk: Some(KeyScalar::String(slot.key.clone())),
-                },
-                condition: Some(rev_condition(&slot.rev)),
+            .map(|slot| {
+                TransactWriteAction::Delete {
+                    table_id,
+                    key: TableKey {
+                        pk: KeyScalar::String(PK_SCIM_TOKEN.to_owned()),
+                        sk: Some(KeyScalar::String(slot.key.clone())),
+                    },
+                    condition: Some(rev_condition(&slot.rev)),
+                }
+                .into()
             })
             .collect();
         self.tables.tables().transact_write(&TransactWriteReq {

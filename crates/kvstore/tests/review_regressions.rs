@@ -440,10 +440,9 @@ fn push_frame_includes_metadata_condition_and_key_index() {
         item: schema::key_index_item(&ks, key.as_bytes(), 1, None).unwrap(),
         condition: None,
     });
-    let overhead = encode_rpc_request(&TableRpcRequest::TransactWrite(TransactWriteReq {
-        client_request_token: None,
-        items,
-    }))
+    let overhead = encode_rpc_request(&TableRpcRequest::TransactWrite(
+        TransactWriteReq::untokenized(items),
+    ))
     .unwrap()
     .len();
     let payload = MAX_WIRE_FRAME_BYTES - overhead;

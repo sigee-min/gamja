@@ -44,7 +44,7 @@ impl TablePort for Router {
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         let mut partitions = req.items.iter().map(|action| {
-            let TransactWriteAction::Put { item, .. } = action else {
+            let TransactWriteAction::Put { item, .. } = action.as_ref() else {
                 panic!("expected JWKS put")
             };
             Self::string(&item["pk"])

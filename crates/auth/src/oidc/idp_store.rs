@@ -347,7 +347,7 @@ impl IdpOidcStore {
             if obsolete.remove(&sk) == Some(cfg) {
                 continue;
             }
-            actions.push(TransactWriteAction::Put {
+            actions.push(Arc::new(TransactWriteAction::Put {
                 table_id,
                 item: item(
                     PK_WORKLOAD_OIDC,
@@ -355,14 +355,14 @@ impl IdpOidcStore {
                     serde_json::to_string(cfg).map_err(Error::backend)?,
                 ),
                 condition: None,
-            });
+            }));
         }
         for sk in obsolete.keys() {
-            actions.push(TransactWriteAction::Delete {
+            actions.push(Arc::new(TransactWriteAction::Delete {
                 table_id,
                 key: key(PK_WORKLOAD_OIDC, sk),
                 condition: None,
-            });
+            }));
         }
         let next = Revision {
             id: crate::random(24)?,
@@ -399,7 +399,7 @@ impl IdpOidcStore {
         table_id: TableId,
         previous: Option<&Revision>,
         next: &Revision,
-        mut items: Vec<TransactWriteAction>,
+        mut items: Vec<Arc<TransactWriteAction>>,
     ) -> Result<()> {
         let condition = match previous {
             None => ConditionExpr {
@@ -416,7 +416,7 @@ impl IdpOidcStore {
                 )]),
             },
         };
-        items.push(TransactWriteAction::Put {
+        items.push(Arc::new(TransactWriteAction::Put {
             table_id,
             item: item(
                 CONTROL,
@@ -424,7 +424,7 @@ impl IdpOidcStore {
                 serde_json::to_string(next).map_err(Error::backend)?,
             ),
             condition: Some(condition),
-        });
+        }));
         let request = TransactWriteReq {
             client_request_token: None,
             items,

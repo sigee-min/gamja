@@ -151,10 +151,7 @@ impl Db<'_> {
             item.insert("row_etag".into(), V::S(h.etag.clone()));
         }
         items.insert(0, action);
-        let req = TransactWriteReq {
-            client_request_token: None,
-            items,
-        };
+        let req = TransactWriteReq::untokenized(items);
         req.validate().map_err(storage)?;
         Ok(req)
     }

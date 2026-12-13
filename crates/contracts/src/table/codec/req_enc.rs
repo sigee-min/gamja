@@ -454,7 +454,7 @@ impl Writer<'_> {
             self.u8(8);
         }
         self.opt(r.client_request_token.as_deref(), |w, s| w.str(s))?;
-        self.vec(&r.items, Self::write_tx_action)
+        self.vec(&r.items, |w, action| w.write_tx_action(action))
     }
 
     fn write_prepare_transact(&mut self, r: &PrepareTransactReq) -> Result<()> {

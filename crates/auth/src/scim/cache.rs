@@ -419,7 +419,7 @@ mod tests {
             self.inner.batch_write(req)
         }
         fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            if self.reject_epoch.load(Ordering::Acquire) && req.items.iter().any(|action| matches!(action,
+            if self.reject_epoch.load(Ordering::Acquire) && req.items.iter().any(|action| matches!(action.as_ref(),
                 contracts::table::TransactWriteAction::Put { item, .. } if matches!(item.get("full_key"),Some(AttributeValue::S(key)) if key == crate::AUTH_REVOCATION_EPOCH_KEY))) {
                 return Err(model::Error::ResourceExhausted("epoch unavailable".into()));
             }

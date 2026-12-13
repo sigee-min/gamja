@@ -316,7 +316,9 @@ impl<'a> Reader<'a> {
                     .transpose()?;
                 let r = TransactWriteReq {
                     client_request_token: self.opt(|r| r.str(64))?,
-                    items: self.vec(MAX_TRANSACT_WRITE_ITEMS, Self::read_tx_action)?,
+                    items: self.vec(MAX_TRANSACT_WRITE_ITEMS, |r| {
+                        r.read_tx_action().map(Into::into)
+                    })?,
                 };
                 r.validate_with_limit(self.max_item_bytes)?;
                 Ok(match before {
@@ -329,7 +331,7 @@ impl<'a> Reader<'a> {
                     decision_id: self.read_id()?,
                     tx_id: TransactId(self.take()?),
                     partition_id: PartitionId(self.u64()?),
-                    action: self.read_tx_action()?,
+                    action: self.read_tx_action()?.into(),
                 };
                 r.validate_with_limit(self.max_item_bytes)?;
                 Ok(TableRpcRequest::PrepareTransact(r))

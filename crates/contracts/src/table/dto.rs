@@ -11,6 +11,7 @@ use crate::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Maximum keys requested in a single `BatchGetReq` across all tables.
 pub const MAX_BATCH_GET_ITEMS: usize = 100;
@@ -325,10 +326,19 @@ impl TransactWriteAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TransactWriteReq {
     pub client_request_token: Option<String>,
-    pub items: Vec<TransactWriteAction>,
+    /// Prepare jobs and retries share each immutable action with this request.
+    pub items: Vec<Arc<TransactWriteAction>>,
 }
 
 impl TransactWriteReq {
+    /// Move a batch of owned actions into a request without a client token.
+    pub fn untokenized(actions: Vec<TransactWriteAction>) -> Self {
+        Self {
+            client_request_token: None,
+            items: actions.into_iter().map(Arc::new).collect(),
+        }
+    }
+
     /// Check a live binding after its owner has evaluated retention.
     pub fn check_token_digest(stored: &[u8; 32], requested: &[u8; 32]) -> Result<()> {
         if stored != requested {
@@ -371,7 +381,7 @@ pub struct PrepareTransactReq {
     pub decision_id: super::decision::DecisionId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
-    pub action: TransactWriteAction,
+    pub action: Arc<TransactWriteAction>,
 }
 
 impl PrepareTransactReq {

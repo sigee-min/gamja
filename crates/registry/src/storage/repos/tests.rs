@@ -452,7 +452,7 @@ fn registered_part_tracks_its_owner_and_a_prepared_guard_cannot_cross_recreation
             .tables()
             .transact_write(&TransactWriteReq {
                 client_request_token: None,
-                items: vec![prepared],
+                items: vec![prepared.into()],
             }),
         Err(model::Error::Conflict(_))
     ));

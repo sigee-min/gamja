@@ -1610,8 +1610,9 @@ mod tests {
                         table_id: tid,
                         item: bad_item,
                         condition: None,
-                    },
-                    contracts::shield::quarantine_revision_bump_action(tid),
+                    }
+                    .into(),
+                    contracts::shield::quarantine_revision_bump_action(tid).into(),
                 ],
                 client_request_token: None,
             })?;

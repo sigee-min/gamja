@@ -493,10 +493,10 @@ pub(super) fn prune_expired(
             condition: Some(rev_condition(*rev)),
         })
         .collect();
-    match tables.tables().transact_write(&TransactWriteReq {
-        client_request_token: None,
-        items,
-    }) {
+    match tables
+        .tables()
+        .transact_write(&TransactWriteReq::untokenized(items))
+    {
         Ok(_) | Err(Error::Conflict(_)) => Ok(()),
         Err(err) => Err(err),
     }

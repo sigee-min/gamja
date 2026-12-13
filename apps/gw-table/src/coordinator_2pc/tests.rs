@@ -86,7 +86,7 @@ struct Partition2pcState {
     committed: BTreeMap<String, Item>,
     committed_txs: BTreeSet<(TransactId, PartitionId)>,
     tx_tokens: BTreeMap<String, ([u8; 32], u64)>,
-    prepared: BTreeMap<(TransactId, PartitionId), TransactWriteAction>,
+    prepared: BTreeMap<(TransactId, PartitionId), Arc<TransactWriteAction>>,
     row_locks: BTreeMap<String, TransactId>,
     tx_calls: usize,
     prepare_calls: usize,
@@ -380,15 +380,16 @@ fn cluster_3p(
     MapCluster::with_ports(Some(schema), Some(dir), ports)
 }
 
-fn put_action(pk: &str) -> TransactWriteAction {
+fn put_action(pk: &str) -> Arc<TransactWriteAction> {
     TransactWriteAction::Put {
         table_id: TableId(77),
         item: pk_item(pk, None),
         condition: None,
     }
+    .into()
 }
 
-fn put_action_val(pk: &str, val: &str) -> TransactWriteAction {
+fn put_action_val(pk: &str, val: &str) -> Arc<TransactWriteAction> {
     let mut item = pk_item(pk, None);
     item.insert("v".into(), AttributeValue::S(val.into()));
     TransactWriteAction::Put {
@@ -396,9 +397,10 @@ fn put_action_val(pk: &str, val: &str) -> TransactWriteAction {
         item,
         condition: None,
     }
+    .into()
 }
 
-fn condition_check_action(pk: &str) -> TransactWriteAction {
+fn condition_check_action(pk: &str) -> Arc<TransactWriteAction> {
     TransactWriteAction::ConditionCheck {
         table_id: TableId(77),
         key: TableKey {
@@ -411,6 +413,7 @@ fn condition_check_action(pk: &str) -> TransactWriteAction {
             expr_attr_values: BTreeMap::new(),
         },
     }
+    .into()
 }
 
 fn assert_all_partitions_clean(cluster: &MapCluster<Faultable2pcPort>, expect_committed: usize) {

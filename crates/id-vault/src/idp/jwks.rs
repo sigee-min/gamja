@@ -357,10 +357,10 @@ fn publish(
         generation,
     };
     items.insert(0, put(store, ACTIVE, &ptr, expected)?);
-    match store.table.transact_write(&TransactWriteReq {
-        client_request_token: None,
-        items,
-    }) {
+    match store
+        .table
+        .transact_write(&TransactWriteReq::untokenized(items))
+    {
         Ok(_) => {
             // The rotation can wait in the table while the old key still signs.
             // Only a post-commit observation bounds the last possible issuance.

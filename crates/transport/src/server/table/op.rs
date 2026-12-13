@@ -394,7 +394,7 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
             .items
             .iter()
             .map(|a| {
-                let is_write = !matches!(a, TransactWriteAction::ConditionCheck { .. });
+                let is_write = !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. });
                 (a.table_id(), is_write)
             })
             .collect(),

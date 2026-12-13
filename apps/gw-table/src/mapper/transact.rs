@@ -38,7 +38,7 @@ pub(super) fn handle_transact_write(
         } else {
             per_table_counts.insert(tid, (schema, 1, bytes));
         }
-        actions.push(action);
+        actions.push(Arc::new(action));
     }
 
     admit_transact_tables(admission, per_table_counts)?;

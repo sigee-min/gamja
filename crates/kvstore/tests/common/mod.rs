@@ -544,7 +544,7 @@ impl TablePort for InMemoryTablePort {
         // Phase 1: Validate all keys, items, and conditions BEFORE mutating anything.
         let mut prepared = Vec::with_capacity(req.items.len());
         for action in &req.items {
-            match action {
+            match action.as_ref() {
                 TransactWriteAction::Put {
                     item, condition, ..
                 } => {

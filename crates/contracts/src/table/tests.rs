@@ -328,23 +328,27 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
                     table_id: tid,
                     key: key.clone(),
                     condition: cond.clone(),
-                },
+                }
+                .into(),
                 TransactWriteAction::Put {
                     table_id: tid,
                     item: item.clone(),
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Update {
                     table_id: tid,
                     key: key.clone(),
                     update,
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Delete {
                     table_id: tid,
                     key: key.clone(),
                     condition: Some(cond.clone()),
-                },
+                }
+                .into(),
             ],
         }),
         TableRpcRequest::PrepareTransact(PrepareTransactReq {
@@ -355,7 +359,8 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
                 table_id: tid,
                 key: key.clone(),
                 condition: Some(cond),
-            },
+            }
+            .into(),
         }),
         TableRpcRequest::CommitTransact(CommitTransactReq {
             decision_id: crate::table::decision::DecisionId::table(tx_id),
@@ -814,7 +819,8 @@ fn gen_rpc_request(rng: &mut crate::test_support::PropRng) -> TableRpcRequest {
                     table_id: tid,
                     item,
                     condition: None,
-                },
+                }
+                .into(),
             })
         }
         6 => TableRpcRequest::VectorQuery(VectorQueryReq {

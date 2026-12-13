@@ -24,10 +24,7 @@ impl super::RegistryTables {
     // prepare lock. Retry only a rejected prepare, keeping every revision and
     // quota condition intact. An unknown commit outcome must never be replayed.
     pub(super) fn transact_upload(&self, items: Vec<TransactWriteAction>) -> model::Result<()> {
-        let req = TransactWriteReq {
-            client_request_token: None,
-            items,
-        };
+        let req = TransactWriteReq::untokenized(items);
         super::retry_table_contention(|| self.client.tables().transact_write(&req)).map(drop)
     }
 }
@@ -391,10 +388,7 @@ pub(crate) fn cleanup_part_tx(
         .tables
         .client
         .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
+        .transact_write(&TransactWriteReq::untokenized(actions))
         .map_err(map_table_err)?;
     Ok(())
 }
@@ -428,12 +422,14 @@ pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &st
                     table_id: tid,
                     key: upload_key(upload_k),
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Delete {
                     table_id: tid,
                     key: upload_key(expiry_k),
                     condition: None,
-                },
+                }
+                .into(),
             ],
         })
         .map_err(map_table_err)?;

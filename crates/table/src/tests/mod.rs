@@ -586,7 +586,8 @@ fn filtered_vector_delta_sealed_include_item_false_and_2pc_codec() -> Result<()>
             table_id: tid,
             key: tkey("ta", Some(3)),
             condition: None,
-        },
+        }
+        .into(),
         schema_version: 1,
         incarnation: 42,
         max_item_bytes: contracts::table::MAX_ITEM_BYTES,
@@ -701,7 +702,8 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
                     table_id: tid2,
                     item: make_item("acc", 2, 20, "n", "rb", None, None),
                     condition: None
-                },
+                }
+                .into(),
                 TransactWriteAction::ConditionCheck {
                     table_id: tid2,
                     key: k1.clone(),
@@ -709,7 +711,8 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
                         "title = :w",
                         BTreeMap::from([(":w".into(), AttributeValue::S("nope".into()))])
                     )
-                },
+                }
+                .into(),
             ],
         }),
         Err(Error::Conflict(_))
@@ -723,7 +726,8 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
                 table_id: tid2,
                 item: make_item("acc", 2, 20, "n", "ok", None, None),
                 condition: None,
-            },
+            }
+            .into(),
             TransactWriteAction::Update {
                 table_id: tid2,
                 key: k1.clone(),
@@ -736,7 +740,8 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
                     )]),
                 },
                 condition: None,
-            },
+            }
+            .into(),
         ],
     };
     assert_eq!(
@@ -750,11 +755,11 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     for id in [tx1, tx2] {
         decisions.reserve(id, tid2, pid);
     }
-    let del_act = TransactWriteAction::Delete {
+    let del_act = std::sync::Arc::new(TransactWriteAction::Delete {
         table_id: tid2,
         key: k1.clone(),
         condition: None,
-    };
+    });
     assert!(
         src.prepare_transact_item(&PrepareTransactReq {
             decision_id: contracts::table::decision::DecisionId::table(tx1),

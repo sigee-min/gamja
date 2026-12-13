@@ -348,7 +348,8 @@ async fn publish_update_tag_delete_leave_no_versions_or_blobs_on_four_shards() {
                     expr_attr_names: [("#pk".into(), "namespace".into())].into(),
                     expr_attr_values: Default::default(),
                 },
-            },
+            }
+            .into(),
         })
         .unwrap();
     request(

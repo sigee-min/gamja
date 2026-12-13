@@ -199,10 +199,11 @@ impl DavLockSystem for Locks {
                             actions.push(fence_check_action(tid, &scope_key, anc, anc_rev));
                         }
 
-                        match state.tables.tables().transact_write(&TransactWriteReq {
-                            client_request_token: None,
-                            items: actions,
-                        }) {
+                        match state
+                            .tables
+                            .tables()
+                            .transact_write(&TransactWriteReq::untokenized(actions))
+                        {
                             Ok(_) => {
                                 if deep {
                                     // Verify no conflicting descendant committed right before our
@@ -217,11 +218,14 @@ impl DavLockSystem for Locks {
                                         let _ = state.tables.tables().transact_write(
                                             &TransactWriteReq {
                                                 client_request_token: None,
-                                                items: vec![TransactWriteAction::Delete {
-                                                    table_id: tid,
-                                                    key: lock_key(&scope_key, &path, &id),
-                                                    condition: None,
-                                                }],
+                                                items: vec![
+                                                    TransactWriteAction::Delete {
+                                                        table_id: tid,
+                                                        key: lock_key(&scope_key, &path, &id),
+                                                        condition: None,
+                                                    }
+                                                    .into(),
+                                                ],
                                             },
                                         );
                                         return Ok(Err(old
@@ -278,11 +282,14 @@ impl DavLockSystem for Locks {
                         }
                         match state.tables.tables().transact_write(&TransactWriteReq {
                             client_request_token: None,
-                            items: vec![TransactWriteAction::Delete {
-                                table_id: tid,
-                                key: lock_key(&scope_key, &path, &token_id),
-                                condition: Some(rev_condition(old_rev)),
-                            }],
+                            items: vec![
+                                TransactWriteAction::Delete {
+                                    table_id: tid,
+                                    key: lock_key(&scope_key, &path, &token_id),
+                                    condition: Some(rev_condition(old_rev)),
+                                }
+                                .into(),
+                            ],
                         }) {
                             Ok(_) => return Ok(()),
                             Err(Error::Conflict(_)) => continue,
@@ -342,11 +349,14 @@ impl DavLockSystem for Locks {
                         old.expires = now() + timeout;
                         match state.tables.tables().transact_write(&TransactWriteReq {
                             client_request_token: None,
-                            items: vec![TransactWriteAction::Put {
-                                table_id: tid,
-                                item: lock_item(&scope_key, &token_id, &old)?,
-                                condition: Some(rev_condition(old_rev)),
-                            }],
+                            items: vec![
+                                TransactWriteAction::Put {
+                                    table_id: tid,
+                                    item: lock_item(&scope_key, &token_id, &old)?,
+                                    condition: Some(rev_condition(old_rev)),
+                                }
+                                .into(),
+                            ],
                         }) {
                             Ok(_) => return old.dav(),
                             Err(Error::Conflict(_)) => continue,
@@ -499,10 +509,11 @@ impl DavLockSystem for Locks {
                                 condition: Some(rev_condition(rev)),
                             })
                             .collect();
-                        match state.tables.tables().transact_write(&TransactWriteReq {
-                            client_request_token: None,
-                            items: actions,
-                        }) {
+                        match state
+                            .tables
+                            .tables()
+                            .transact_write(&TransactWriteReq::untokenized(actions))
+                        {
                             Ok(_) => retries = 0,
                             Err(Error::Conflict(_)) => {
                                 retries += 1;

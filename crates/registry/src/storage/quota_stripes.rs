@@ -381,10 +381,7 @@ pub(crate) fn reserve_spool_bytes(
             tables
                 .client
                 .tables()
-                .transact_write(&TransactWriteReq {
-                    client_request_token: None,
-                    items,
-                })
+                .transact_write(&TransactWriteReq::untokenized(items))
                 .map(|_| ())
         };
         match res {
@@ -423,10 +420,10 @@ fn rollback_bytes(tables: &RegistryTables, uploads_id: TableId, reserved: &[(usi
                 }
             })
             .collect();
-        let _ = tables.client.tables().transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items,
-        });
+        let _ = tables
+            .client
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(items));
     }
 }
 
@@ -487,10 +484,7 @@ pub(crate) fn release_spool_bytes(tables: &RegistryTables, mut returned: u64) ->
             tables
                 .client
                 .tables()
-                .transact_write(&TransactWriteReq {
-                    client_request_token: None,
-                    items,
-                })
+                .transact_write(&TransactWriteReq::untokenized(items))
                 .map(|_| ())
         };
         match res {

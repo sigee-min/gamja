@@ -211,12 +211,13 @@ impl EmailVerifier {
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,
             items: vec![
-                check_row(self.store.ids.idp_directory, user_pk, &user_raw),
+                check_row(self.store.ids.idp_directory, user_pk, &user_raw).into(),
                 TransactWriteAction::Put {
                     table_id: table,
                     item: candidate,
                     condition: None,
-                },
+                }
+                .into(),
             ],
         })?;
 

@@ -1164,12 +1164,10 @@ impl TablePort for CombinedTableService {
         }
     }
     fn transact_write(&self, r: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let is_plat = r.items.first().is_some_and(|a| match a {
-            TransactWriteAction::Put { table_id, .. }
-            | TransactWriteAction::Update { table_id, .. }
-            | TransactWriteAction::Delete { table_id, .. }
-            | TransactWriteAction::ConditionCheck { table_id, .. } => Self::is_platform(*table_id),
-        });
+        let is_plat = r
+            .items
+            .first()
+            .is_some_and(|a| Self::is_platform(a.table_id()));
         if is_plat {
             self.platform.transact_write(r)
         } else {
@@ -1177,12 +1175,7 @@ impl TablePort for CombinedTableService {
         }
     }
     fn prepare_transact_item(&self, r: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        let tid = match &r.action {
-            TransactWriteAction::Put { table_id, .. }
-            | TransactWriteAction::Update { table_id, .. }
-            | TransactWriteAction::Delete { table_id, .. }
-            | TransactWriteAction::ConditionCheck { table_id, .. } => *table_id,
-        };
+        let tid = r.action.table_id();
         if Self::is_platform(tid) {
             self.platform.prepare_transact_item(r)
         } else {

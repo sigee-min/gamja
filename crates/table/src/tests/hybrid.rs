@@ -180,21 +180,24 @@ fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
         })?;
         e.transact_write(&TransactWriteReq {
             client_request_token: Some("htx-1".into()),
-            items: vec![TransactWriteAction::Put {
-                table_id: tid,
-                item: make_hybrid_item(
-                    "doc",
-                    4,
-                    [0.0, 0.0, 0.0, 1.0],
-                    "distributed storage consensus",
-                    vec![(40, 2.0)],
-                    "sys",
-                    300,
-                    true,
-                    &["consensus"],
-                ),
-                condition: None,
-            }],
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: tid,
+                    item: make_hybrid_item(
+                        "doc",
+                        4,
+                        [0.0, 0.0, 0.0, 1.0],
+                        "distributed storage consensus",
+                        vec![(40, 2.0)],
+                        "sys",
+                        300,
+                        true,
+                        &["consensus"],
+                    ),
+                    condition: None,
+                }
+                .into(),
+            ],
         })?;
         del(&e, tid, tkey("doc", Some(2)))?;
     }
@@ -859,7 +862,8 @@ fn incremental_savepoint_rollback_and_external_version_mismatch_safety() -> Resu
                     &["a"],
                 ),
                 condition: None,
-            },
+            }
+            .into(),
             TransactWriteAction::Put {
                 table_id: tid,
                 item: make_hybrid_item(
@@ -878,7 +882,8 @@ fn incremental_savepoint_rollback_and_external_version_mismatch_safety() -> Resu
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: BTreeMap::new(),
                 }),
-            },
+            }
+            .into(),
         ],
     });
     assert!(matches!(res, Err(Error::Conflict(_))));

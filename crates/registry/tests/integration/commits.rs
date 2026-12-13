@@ -73,26 +73,26 @@ impl TablePort for LostReplies {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let part_add = req.items.iter().any(|a| match a {
+        let part_add = req.items.iter().any(|a| match a.as_ref() {
             TransactWriteAction::Put { item, .. } => {
                 matches!(item.get("record_kind"), Some(AttributeValue::S(k)) if k == "part")
             }
             _ => false,
         });
-        let frozen = req.items.iter().any(|a| match a {
+        let frozen = req.items.iter().any(|a| match a.as_ref() {
             TransactWriteAction::Put { item, .. } => {
                 matches!(item.get("record_kind"), Some(AttributeValue::S(k)) if k == "upload")
                     && matches!(item.get("val"), Some(AttributeValue::B(b)) if serde_json::from_slice::<serde_json::Value>(b).is_ok_and(|v| v["phase"] == "finalizing"))
             }
             _ => false,
         });
-        let part_del = req.items.iter().any(|a| match a {
+        let part_del = req.items.iter().any(|a| match a.as_ref() {
             TransactWriteAction::Delete { key, .. } => {
                 matches!(&key.pk, contracts::table::KeyScalar::String(k) if k == "part")
             }
             _ => false,
         });
-        let gc_del = req.items.iter().any(|a| match a {
+        let gc_del = req.items.iter().any(|a| match a.as_ref() {
             TransactWriteAction::Delete { key, .. } => {
                 matches!(&key.pk, contracts::table::KeyScalar::String(k) if k == "gc")
             }

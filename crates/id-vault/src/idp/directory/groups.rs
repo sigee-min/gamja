@@ -157,13 +157,14 @@ impl DirectoryService {
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,
             items: vec![
-                user,
-                group,
+                user.into(),
+                group.into(),
                 TransactWriteAction::Put {
                     table_id: self.store.ids.idp_directory,
                     item,
                     condition: None,
-                },
+                }
+                .into(),
             ],
         })?;
         Ok(mem)

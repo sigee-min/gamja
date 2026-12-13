@@ -5,8 +5,8 @@ use crate::{
 };
 use contracts::table::{
     AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr, DeleteItemReq,
-    Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort, TtlSpec, UpdateExpr,
-    UpdateItemReq,
+    Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort, TransactWriteAction, TtlSpec,
+    UpdateExpr, UpdateItemReq,
 };
 use std::{
     collections::BTreeMap,
@@ -38,7 +38,8 @@ fn sample_req(token: Option<&str>, count_val: &str, reverse_insert: bool) -> Tra
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: cond_vals,
                 }),
-            },
+            }
+            .into(),
             TransactWriteAction::Delete {
                 table_id: TableId(7),
                 key: TableKey {
@@ -46,7 +47,8 @@ fn sample_req(token: Option<&str>, count_val: &str, reverse_insert: bool) -> Tra
                     sk: None,
                 },
                 condition: None,
-            },
+            }
+            .into(),
         ],
     }
 }
@@ -125,7 +127,8 @@ fn prepared_tx_record_and_lock_holder_codec_contracts() -> Result<()> {
             table_id: TableId(99),
             key: tkey("user-1", None),
             condition: None,
-        },
+        }
+        .into(),
         schema_version: 1,
         incarnation: 42,
         max_item_bytes: contracts::table::MAX_ITEM_BYTES,
@@ -207,7 +210,8 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
                     key: tkey("k1", None),
                     update: set_val_update("committed-v1"),
                     condition: None,
-                },
+                }
+                .into(),
             })?
             .prepared
     );
@@ -221,7 +225,8 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
                     table_id: tid,
                     item: row("k2", "prepared-new"),
                     condition: None,
-                },
+                }
+                .into(),
             })?
             .prepared
     );
@@ -288,13 +293,15 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
                     table_id: tid,
                     item: row("k3", "should-rollback"),
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Update {
                     table_id: tid,
                     key: tkey("k1", None),
                     update: set_val_update("rogue-tx"),
                     condition: None,
-                },
+                }
+                .into(),
             ],
         }),
         TableConflict::ItemLocked,
@@ -336,7 +343,8 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
                 table_id: tid,
                 key: tkey("k1", None),
                 condition: None,
-            },
+            }
+            .into(),
         }),
         TableConflict::ItemLocked,
     );
@@ -419,7 +427,8 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
                 key: tkey(pk, None),
                 update: set_val_update("crashed-tx"),
                 condition: None,
-            },
+            }
+            .into(),
         })?;
     }
 
@@ -462,7 +471,8 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
             key: tkey("r-prep", None),
             update: set_val_update("winner-tx2"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
     decisions.finish(tx_prep_new, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
@@ -481,11 +491,14 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
     // 3. Single-node TransactWriteItems succeeds after recovery.
     engine.transact_write(&TransactWriteReq {
         client_request_token: None,
-        items: vec![TransactWriteAction::Delete {
-            table_id: tid,
-            key: tkey("r-tx", None),
-            condition: None,
-        }],
+        items: vec![
+            TransactWriteAction::Delete {
+                table_id: tid,
+                key: tkey("r-tx", None),
+                condition: None,
+            }
+            .into(),
+        ],
     })?;
     assert!(get(&engine, tid, tkey("r-tx", None), true)?.is_none());
 
@@ -514,7 +527,8 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
                     key: tkey(pk, None),
                     update: set_val_update("crashed-tx"),
                     condition: None,
-                },
+                }
+                .into(),
             }),
             TableConflict::TransactionAborted,
         );
@@ -566,17 +580,17 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
         update: set_val_update("late-commit"),
         condition: None,
     };
-    let act2 = TransactWriteAction::Update {
+    let act2 = Arc::new(TransactWriteAction::Update {
         table_id: tid,
         key: tkey("acct-2", None),
         update: set_val_update("late-reprep"),
         condition: None,
-    };
+    });
     engine.prepare_transact_item(&PrepareTransactReq {
         decision_id: contracts::table::decision::DecisionId::table(tx_commit),
         tx_id: tx_commit,
         partition_id: pid,
-        action: act1,
+        action: act1.into(),
     })?;
     engine.prepare_transact_item(&PrepareTransactReq {
         decision_id: contracts::table::decision::DecisionId::table(tx_reprep),
@@ -675,7 +689,8 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
             key: tkey("k-expired", None),
             update: set_val_update("stale"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
     engine.prepare_transact_item(&PrepareTransactReq {
         decision_id: contracts::table::decision::DecisionId::table(tx_com),
@@ -686,7 +701,8 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
             key: tkey("k-committed", None),
             update: set_val_update("committed"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
     decisions.finish(tx_com, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
@@ -707,7 +723,8 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
             key: tkey("k-active", None),
             update: set_val_update("active-commit"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
 
     // At t=12_000, only tx_exp is expired; sweep reclaims tx_exp and leaves tx_act + tx_com intact.
@@ -783,19 +800,25 @@ fn client_request_token_enforces_ten_minute_window_and_allows_reuse_after_expiry
 
     let req1 = TransactWriteReq {
         client_request_token: Some("tok-10m".into()),
-        items: vec![TransactWriteAction::Put {
-            table_id: tid,
-            item: row("k1", "v1"),
-            condition: None,
-        }],
+        items: vec![
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: row("k1", "v1"),
+                condition: None,
+            }
+            .into(),
+        ],
     };
     let req2_diff = TransactWriteReq {
         client_request_token: Some("tok-10m".into()),
-        items: vec![TransactWriteAction::Put {
-            table_id: tid,
-            item: row("k1", "v2"),
-            condition: None,
-        }],
+        items: vec![
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: row("k1", "v2"),
+                condition: None,
+            }
+            .into(),
+        ],
     };
 
     let first = engine.transact_write(&req1)?;
@@ -861,7 +884,8 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
             key: tkey("k-crashed", None),
             update: set_val_update("never-committed"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
     // 2. Committed 2PC transaction (decided at 100_000, done expires at 700_000).
     engine.prepare_transact_item(&PrepareTransactReq {
@@ -873,7 +897,8 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
             key: tkey("k-committed", None),
             update: set_val_update("done-committed"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
     decisions.finish(tx_committed, contracts::table::decision::Outcome::Commit);
     engine.commit_transact(&CommitTransactReq {
@@ -893,11 +918,14 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
     // 4. Single-node transactional write with token (expires at 700_000).
     engine.transact_write(&TransactWriteReq {
         client_request_token: Some("tok-zero-residual".into()),
-        items: vec![TransactWriteAction::Put {
-            table_id: tid,
-            item: row("k-tok", "v1"),
-            condition: None,
-        }],
+        items: vec![
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: row("k-tok", "v1"),
+                condition: None,
+            }
+            .into(),
+        ],
     })?;
 
     assert_eq!(count_global_prefix(&engine, b"2pc/")?, 1);
@@ -1366,10 +1394,12 @@ mod secondary_keys {
         }
         shards.attach()?;
         let keys = ["nova", "luna", "ursa", "vega"];
-        let sparse = keys.map(|pk| TransactWriteAction::Put {
-            table_id: ID,
-            condition: None,
-            item: Item::from([("pk".into(), AttributeValue::S(pk.into()))]),
+        let sparse = keys.map(|pk| {
+            Arc::new(TransactWriteAction::Put {
+                table_id: ID,
+                condition: None,
+                item: Item::from([("pk".into(), AttributeValue::S(pk.into()))]),
+            })
         });
         for invalid in [
             TransactWriteAction::Put {
@@ -1388,7 +1418,7 @@ mod secondary_keys {
                 items: sparse.to_vec(),
                 client_request_token: None,
             };
-            req.items[3] = invalid;
+            req.items[3] = invalid.into();
             let Err(Error::InvalidArgument(local)) = shards.0[3].engine.transact_write(&req) else {
                 panic!("expected local validation error")
             };
@@ -1467,7 +1497,7 @@ mod secondary_keys {
         }
         shards.attach()?;
         let req = TransactWriteReq {
-            items,
+            items: items.into_iter().map(Into::into).collect(),
             client_request_token: None,
         };
         let Err(Tx2pcError::Canceled { failures, .. }) =
@@ -1541,7 +1571,8 @@ mod secondary_keys {
                     key: tkey("quasar", None),
                     update,
                     condition: None,
-                },
+                }
+                .into(),
             }
         };
         for (i, engine) in cluster.primary_engines.iter().enumerate() {
@@ -1743,7 +1774,8 @@ fn paused_duplicate_cannot_reinstall_after_marker_gc_or_attempt_change() -> Resu
                         expr_attr_names: Default::default(),
                         expr_attr_values: [(":one".into(), AttributeValue::N("1".into()))].into(),
                     },
-                },
+                }
+                .into(),
             };
             engine.prepare_transact_item(&req)?;
             Ok(req)

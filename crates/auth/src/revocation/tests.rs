@@ -387,7 +387,7 @@ impl TablePort for ConflictInjectingTable {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let touches_epoch = req.items.iter().any(|action| match action {
+        let touches_epoch = req.items.iter().any(|action| match action.as_ref() {
             TransactWriteAction::Put { item, .. } => {
                 matches!(item.get("sk"), Some(contracts::table::AttributeValue::S(s)) if s == "revocation_epoch")
             }
@@ -585,7 +585,7 @@ impl TablePort for ToggleFailTable {
             && req
                 .items
                 .iter()
-                .any(|item| matches!(item, TransactWriteAction::Delete { .. }))
+                .any(|item| matches!(item.as_ref(), TransactWriteAction::Delete { .. }))
         {
             return Err(Error::backend_message("injected delete transact failure"));
         }

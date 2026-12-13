@@ -1377,7 +1377,7 @@ mod round2_tests {
             ) -> Result<contracts::table::TransactWriteResp> {
                 let mut cred_ak = None;
                 for action in &req.items {
-                    if let contracts::table::TransactWriteAction::Put { item, .. } = action
+                    if let contracts::table::TransactWriteAction::Put { item, .. } = action.as_ref()
                         && let Some(AttributeValue::S(fk)) = item.get("full_key")
                         && let Some(ak) = fk.strip_prefix("auth/v1/credential/")
                     {

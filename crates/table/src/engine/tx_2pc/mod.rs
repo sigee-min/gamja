@@ -31,7 +31,7 @@ use crate::{
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
-    TableConflict, TableId, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    TableConflict, TableId, TransactId, TransactWriteReq, TransactWriteResp,
     hash_transact_write_req,
 };
 use model::{Error, Result};
@@ -180,11 +180,7 @@ impl TableEngine {
             kind: WriteOpKind::TransactWrite,
         };
 
-        let table_ids: Vec<TableId> = req
-            .items
-            .iter()
-            .map(TransactWriteAction::table_id)
-            .collect();
+        let table_ids: Vec<TableId> = req.items.iter().map(|action| action.table_id()).collect();
         let result = self
             .execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
                 self.limit_table_write_ops(tx)?;

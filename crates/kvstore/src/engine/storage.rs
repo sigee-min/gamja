@@ -185,10 +185,7 @@ impl KvEngine {
                 preflight_item(item).map_err(WriteErr::Fatal)?;
             }
         }
-        let rpc = TableRpcRequest::TransactWrite(TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        });
+        let rpc = TableRpcRequest::TransactWrite(TransactWriteReq::untokenized(actions));
         preflight_rpc(&rpc).map_err(WriteErr::Fatal)?;
         let TableRpcRequest::TransactWrite(req) = &rpc else {
             unreachable!()

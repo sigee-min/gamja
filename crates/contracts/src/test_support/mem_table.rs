@@ -768,7 +768,7 @@ impl TablePort for MemTable {
         let mut st = self.state.lock();
         let snapshot = st.rows.clone();
         for action in &req.items {
-            match action {
+            match action.as_ref() {
                 TransactWriteAction::ConditionCheck {
                     table_id,
                     key,
@@ -851,7 +851,7 @@ impl TablePort for MemTable {
             return Ok(PrepareTransactResp { prepared: true });
         }
         let schema = st.schemas.get(&table_id).cloned().ok_or(Error::NotFound)?;
-        let (enc_key, mutation) = match &req.action {
+        let (enc_key, mutation) = match req.action.as_ref() {
             TransactWriteAction::ConditionCheck { key, condition, .. } => {
                 let enc = encode_table_key(&schema, key)?;
                 let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));

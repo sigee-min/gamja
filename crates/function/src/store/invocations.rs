@@ -366,10 +366,7 @@ impl PlatformFunctionMetadataStore {
                     condition: None,
                 })
                 .collect();
-            let req = TransactWriteReq {
-                client_request_token: None,
-                items,
-            };
+            let req = TransactWriteReq::untokenized(items);
             retry_item_lock(|| self.client.tables().transact_write(&req))?;
             if !page.has_more {
                 return Ok(false);

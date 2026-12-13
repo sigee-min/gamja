@@ -346,11 +346,14 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
     })?;
     engine.transact_write(&TransactWriteReq {
         client_request_token: Some("tok-16b".into()),
-        items: vec![TransactWriteAction::Put {
-            table_id: user_tid,
-            item: mk_large("u4", 4, 0x55, Some(200)),
-            condition: None,
-        }],
+        items: vec![
+            TransactWriteAction::Put {
+                table_id: user_tid,
+                item: mk_large("u4", 4, 0x55, Some(200)),
+                condition: None,
+            }
+            .into(),
+        ],
     })?;
     del(&engine, user_tid, tkey("u1", Some(1)))?;
     del(&engine, user_tid, tkey("u3", Some(3)))?;

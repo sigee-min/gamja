@@ -450,10 +450,7 @@ pub(crate) fn put_manifest_bundle(
         .tables
         .client
         .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
+        .transact_write(&TransactWriteReq::untokenized(actions))
         .map_err(map_table_err)?;
     Ok(())
 }
@@ -515,10 +512,7 @@ pub(crate) fn delete_manifest_tx(
         .tables
         .client
         .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
+        .transact_write(&TransactWriteReq::untokenized(actions))
         .map_err(map_table_err)?;
     Ok((entry, ChunkId::from_bytes(&bytes)))
 }

@@ -22,7 +22,7 @@ test-support = ["object", "files", "table"]
 arc-swap = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 flate2.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 getrandom.workspace = true

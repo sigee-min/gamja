@@ -430,10 +430,7 @@ pub(super) fn transact(
         .s3_tables
         .client
         .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items,
-        })?;
+        .transact_write(&TransactWriteReq::untokenized(items))?;
     Ok(())
 }
 

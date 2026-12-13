@@ -104,10 +104,8 @@ impl AutoRagIndexer<'_> {
                     condition: None,
                 })
                 .collect();
-            self.target.transact_write(&TransactWriteReq {
-                client_request_token: None,
-                items: actions,
-            })?;
+            self.target
+                .transact_write(&TransactWriteReq::untokenized(actions))?;
         } else {
             let ops = all_keys.into_iter().map(BatchWriteOp::Delete).collect();
             apply_batch_ops(self.target, schema.id, ops)?;
