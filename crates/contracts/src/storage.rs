@@ -99,6 +99,14 @@ pub enum KvCommitStatus {
 /// Canonical pure-KV durability, fencing, and Tier-1 quorum replication port across
 /// `Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, and `Catalog`.
 pub trait KvDurabilityPort: Send + Sync {
+    /// Replicated table owners provide a fenced acquisition group. Local stores
+    /// without a replication journal use their ordinary scoped slab guard.
+    fn table_acquisitions(
+        self: std::sync::Arc<Self>,
+    ) -> Result<Option<Box<dyn crate::slab::acquisition::TableAcquisitions>>> {
+        Ok(None)
+    }
+
     /// Maximum encoded batch size when the port enforces a TKV1 transfer cap.
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         None

@@ -259,7 +259,7 @@ pub(crate) const DEFAULT_TEST_SHARD_COUNT: usize = 4;
 pub struct K4ReplicatedAgentPair {
     _dir: Option<tempfile::TempDir>,
     pub(crate) primary_cfg: AgentConfig,
-    follower_cfg: AgentConfig,
+    pub(crate) follower_cfg: AgentConfig,
     pub(crate) primary: Option<AgentNode>,
     pub(crate) follower: Option<AgentNode>,
 }

@@ -51,6 +51,12 @@ impl PoolDurabilityBridge {
 }
 
 impl KvDurabilityPort for PoolDurabilityBridge {
+    fn table_acquisitions(
+        self: Arc<Self>,
+    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
+        Arc::clone(&self.runtime).table_acquisitions()
+    }
+
     fn read_fence(&self, _scope_id: u64, _key_hint: Option<&[u8]>) -> Result<()> {
         if self.runtime.is_follower() {
             return Err(TableConflict::ReplicaIsFollower.into());
@@ -61,7 +67,7 @@ impl KvDurabilityPort for PoolDurabilityBridge {
     }
 
     fn before_write(&self, _scope_id: u64) -> Result<()> {
-        self.runtime.require_writable()?;
+        self.runtime.before_write(_scope_id)?;
         self.writes_admitted_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

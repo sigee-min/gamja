@@ -41,6 +41,15 @@ pub struct WriteContext {
 pub(crate) struct BridgeSlot(Option<Arc<dyn KvDurabilityPort>>);
 
 impl BridgeSlot {
+    pub(crate) fn table_acquisitions(
+        &self,
+    ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {
+        match &self.0 {
+            Some(port) => Arc::clone(port).table_acquisitions(),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) const fn none() -> Self {
         Self(None)
     }

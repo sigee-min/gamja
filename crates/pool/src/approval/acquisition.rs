@@ -16,6 +16,11 @@ use model::{
 use replication::slab::SlabFabric;
 use volume::Store;
 
+mod retirement;
+pub(super) use retirement::{release_key, release_on_ack};
+mod table;
+pub(super) use table::TableRecovery;
+
 const PREFIX: &[u8] = b"\x80repl/slab/acquisition/v1/";
 
 pub(super) fn ledger_key(key: &[u8]) -> bool {
@@ -23,7 +28,7 @@ pub(super) fn ledger_key(key: &[u8]) -> bool {
 }
 
 pub(super) fn projection_key(key: &[u8]) -> bool {
-    ledger_key(key) || table_kv::is_allowed_tkv1_kv_key(key)
+    ledger_key(key) || release_key(key) || table_kv::is_allowed_tkv1_kv_key(key)
 }
 
 fn key(id: Acquisition) -> Vec<u8> {
@@ -93,24 +98,17 @@ impl Receipt {
             _ => return Err(Error::corruption("unknown acquisition phase")),
         };
         r.finish()?;
+        if key(id) != k {
+            return Err(Error::corruption("slab acquisition key mismatch"));
+        }
         Ok(Self(id, state))
     }
 }
 
-fn load(store: &Store, k: &[u8]) -> Result<Option<Receipt>> {
-    let Some(value) = store.snapshot()?.get(k)? else {
-        return Ok(None);
-    };
-    let row = Receipt::decode(k, &value)?;
-    if key(row.0) != k {
-        return Err(Error::corruption("slab acquisition key mismatch"));
-    }
-    Ok(Some(row))
-}
-
 pub(super) fn project(store: &Store, fabric: Option<&SlabFabric>, k: &[u8]) -> Result<()> {
-    let Receipt(id, state) =
-        load(store, k)?.ok_or_else(|| Error::corruption("missing acquisition receipt"))?;
+    let Receipt(id, state) = store
+        .read_projection_value(k, |raw| Receipt::decode(k, raw))?
+        .ok_or_else(|| Error::corruption("missing acquisition receipt"))?;
     let fabric = fabric.ok_or_else(|| Error::corruption("missing approval slab fabric"))?;
     let token = id.token();
     match state {
@@ -161,7 +159,12 @@ impl Runtime {
     pub fn acquisition_state(&self, term: AuthorityTerm, id: Acquisition) -> Result<Option<State>> {
         let fabric = self.fence_acquisition(term, id)?;
         let k = key(id);
-        let Some(Receipt(bound, state)) = load(&self.pool().store, &k)? else {
+        let Some(Receipt(bound, state)) = self
+            .pool()
+            .store
+            .snapshot()?
+            .get_with(&k, |raw| Receipt::decode(&k, raw))?
+        else {
             if fabric.acquisition_marker(&id.token()).is_some() {
                 return Err(Error::corruption("missing ledger for local pin"));
             }

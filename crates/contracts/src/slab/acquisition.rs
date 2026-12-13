@@ -58,3 +58,29 @@ pub enum AcquisitionState {
     Committed(ExtentPtr, ChunkId),
     Abandoned(Option<ExtentPtr>),
 }
+
+/// A shard-owned group of table references. Prepared and acquired receipts
+/// outlive this handle. Dropping it never decides the publication outcome.
+pub trait TableAcquisitions: Send + Sync {
+    fn put(&mut self, raw: &[u8]) -> model::Result<ExtentPtr>;
+    fn pin(&mut self, ptr: ExtentPtr) -> model::Result<()>;
+    fn references(&self) -> &[(Acquisition, ExtentPtr)];
+    fn truncate(&mut self, keep: usize);
+    /// Preserve individual tokens from durable migration records.
+    fn retire(&mut self, items: &[([u8; 32], ExtentPtr)]) -> model::Result<()>;
+    /// Hand off a canonical release intent intact, preserving its batch token,
+    /// operation identity and ordinals in a single approval edit.
+    fn retire_intent(&mut self, key: &[u8], value: &[u8]) -> model::Result<()>;
+    /// Commit all groups (including preflight split pins) with one owner batch.
+    /// None means a failed predicate, Some carries the projection generation.
+    fn publish(
+        &mut self,
+        scope: u64,
+        encoded: &[u8],
+        deadline: Option<model::KvCommitDeadline>,
+        releases: &[ExtentPtr],
+        imports: &mut [Box<dyn TableAcquisitions>],
+    ) -> model::Result<Option<u64>>;
+    fn term(&self) -> crate::replication::AuthorityTerm;
+    fn mark_published(&mut self);
+}

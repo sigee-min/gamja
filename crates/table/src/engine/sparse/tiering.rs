@@ -12,7 +12,7 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::{ExtentPtr, MAX_CHUNK_BYTES, ScopedSlabWrite, SlabPort},
+    slab::{ExtentPtr, MAX_CHUNK_BYTES, SlabPort},
     table::TableId,
 };
 use model::{Error, Result, io};
@@ -196,7 +196,7 @@ impl TableEngine {
             .as_ref()
             .map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let mut buckets = existing_cold.map_or_else(BTreeMap::new, |c| c.buckets);
-        let mut slab_guard = ScopedSlabWrite::new(slab);
+        let mut slab_guard = self.slab_staging();
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
@@ -244,7 +244,7 @@ impl TableEngine {
             smeta.version = smeta.version.saturating_add(1);
             tx.put(&smeta_key, &smeta.encode())?;
             // Transfer ownership to the same commit guard as a spilled manifest.
-            tx.track_staged_extents(&slab_guard.disarm_after_kv_commit());
+            tx.adopt(slab_guard)?;
             Ok(())
         })?;
 

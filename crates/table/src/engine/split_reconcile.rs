@@ -15,7 +15,7 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
+    slab::{ExtentPtr, SlabPort},
     table::{
         SplitPurgeReq, SplitSealReq, SplitSealRole, TableId, TableKey,
         split_fence_token_mismatch_error,
@@ -469,26 +469,14 @@ impl TableEngine {
     }
 }
 
-/// RAII rollback guard for zero-copy partition-split `SlabPort::pin_batch` acquisitions.
-///
-/// Wraps [`ScopedSlabWrite`] so any error prior to handing off pinned extents into
-/// [`crate::engine::write_tx::TableWriteTx`]'s armed `StagedExtents` automatically releases
-/// all acquired CAS refcounts.
-pub(super) struct ScopedSlabPin<'a> {
-    inner: ScopedSlabWrite<'a>,
-}
+/// Keep preflight references protected until their row enters a write batch.
+pub(super) struct ScopedSlabPin(pub(super) super::write_tx::Staging);
 
-impl<'a> ScopedSlabPin<'a> {
-    pub(super) fn pin_batch(slab: &'a dyn SlabPort, ptrs: &[ExtentPtr]) -> Result<Self> {
-        let mut inner = ScopedSlabWrite::with_capacity(slab, ptrs.len());
-        if !ptrs.is_empty() {
-            inner.pin_batch(ptrs)?;
-        }
-        Ok(Self { inner })
-    }
-
-    pub(super) fn transfer_to_tx(self) -> Vec<ExtentPtr> {
-        self.inner.disarm_after_kv_commit()
+impl ScopedSlabPin {
+    pub(super) fn pin_batch(engine: &TableEngine, ptrs: &[ExtentPtr]) -> Result<Self> {
+        let mut staged = engine.slab_staging();
+        staged.pin_batch(ptrs)?;
+        Ok(Self(staged))
     }
 }
 

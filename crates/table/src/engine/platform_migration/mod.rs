@@ -74,8 +74,7 @@ impl TableEngine {
                     state.phase
                 }
                 None => {
-                    let mut tx =
-                        write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+                    let mut tx = self.write_tx_from_snapshot(snap);
                     tx.put(
                         &run.meta_key,
                         &MigrationState {
@@ -216,19 +215,17 @@ impl TableEngine {
                 break;
             }
 
+            let snap = self.store.snapshot()?;
+            let mut wtx = self.write_tx_from_snapshot(snap);
             if !items.is_empty() {
                 for chunk in items.chunks(batch_cap) {
-                    self.cold_runtime
-                        .slab_port()
-                        .release_idempotent_batch(chunk)?;
+                    wtx.drain_intents(chunk)?;
                 }
                 if run.control.should_stop_after_release_before_delete() {
                     return Ok(true);
                 }
             }
 
-            let snap = self.store.snapshot()?;
-            let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
             for k in &keys {
                 wtx.delete(k)?;
             }
@@ -277,8 +274,7 @@ impl TableEngine {
                 if page_keys.is_empty() {
                     if is_last_prefix && let Some(meta_v) = final_meta_value {
                         let snap = self.store.snapshot()?;
-                        let mut wtx =
-                            write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+                        let mut wtx = self.write_tx_from_snapshot(snap);
                         wtx.put(&run.meta_key, meta_v)?;
                         let pending = run.commit(self, wtx)?;
                         pending.flush();
@@ -287,8 +283,7 @@ impl TableEngine {
                 }
 
                 let snap = self.store.snapshot()?;
-                let mut wtx =
-                    write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+                let mut wtx = self.write_tx_from_snapshot(snap);
                 let mut consumed = 0usize;
                 let mut persisted_intents = false;
                 for k in &page_keys {
@@ -410,7 +405,7 @@ impl TableEngine {
             drop(snap);
 
             let snap = self.store.snapshot()?;
-            let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+            let mut wtx = self.write_tx_from_snapshot(snap);
             for (key, item) in &page {
                 let mk = keys::mig_key(run.table_id, key)?;
                 if wtx.get(&mk)?.is_some() {
@@ -513,7 +508,7 @@ impl TableEngine {
             drop(snap);
 
             let snap = self.store.snapshot()?;
-            let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+            let mut wtx = self.write_tx_from_snapshot(snap);
             let mut persisted_intents = false;
             for (key, item) in &page {
                 let rk = keys::row_key(run.table_id, key)?;
