@@ -5,7 +5,10 @@ use contracts::{
     replication::AuthorityTerm,
     slab::{
         ContentId, ExtentPtr, SlabPort,
-        acquisition::{Acquisition, AcquisitionState as State},
+        acquisition::{
+            AcquiredExtent, Acquisition, AcquisitionPort, AcquisitionRelease,
+            AcquisitionState as State,
+        },
     },
     storage::{KvBatchOp as Op, encode_tkv1_ops},
 };
@@ -28,7 +31,10 @@ pub(super) fn ledger_key(key: &[u8]) -> bool {
 }
 
 pub(super) fn projection_key(key: &[u8]) -> bool {
-    ledger_key(key) || release_key(key) || table_kv::is_allowed_tkv1_kv_key(key)
+    ledger_key(key)
+        || release_key(key)
+        || batch::pending_key(key)
+        || table_kv::is_allowed_tkv1_kv_key(key)
 }
 
 fn key(id: Acquisition) -> Vec<u8> {
@@ -56,6 +62,12 @@ impl Receipt {
             }
             State::Committed(ptr, digest) => {
                 w.write_u8(2);
+                w.write_bytes(&digest.0);
+                Some(ptr)
+            }
+            State::Retired(ptr, item, digest) => {
+                w.write_u8(5);
+                w.write_bytes(&item);
                 w.write_bytes(&digest.0);
                 Some(ptr)
             }
@@ -95,6 +107,11 @@ impl Receipt {
             }
             3 => State::Abandoned(Some(read_ptr(&mut r)?)),
             4 => State::Abandoned(None),
+            5 => {
+                let item = r.read_bytes()?;
+                let digest = ChunkId(r.read_bytes()?);
+                State::Retired(read_ptr(&mut r)?, item, digest)
+            }
             _ => return Err(Error::corruption("unknown acquisition phase")),
         };
         r.finish()?;
@@ -112,16 +129,25 @@ pub(super) fn project(store: &Store, fabric: Option<&SlabFabric>, k: &[u8]) -> R
     let fabric = fabric.ok_or_else(|| Error::corruption("missing approval slab fabric"))?;
     let token = id.token();
     match state {
-        State::Prepared | State::Abandoned(None) => {
+        State::Abandoned(None) => fabric.fence_unacquired(token)?,
+        State::Prepared => {
             if fabric.acquisition_marker(&token).is_some() {
                 return Err(Error::corruption("pin without acquisition"));
             }
         }
         State::Acquired(ptr) => fabric.apply_acquisition(token, ptr)?,
+        State::Retired(ptr, item, _) => {
+            fabric.release_acquisition(AcquisitionRelease {
+                extent: AcquiredExtent { id, ptr },
+                item,
+            })?;
+        }
         State::Committed(ptr, _) | State::Abandoned(Some(ptr)) => {
             if fabric.acquisition_marker(&token) != Some(ptr) {
                 return Err(Error::corruption("terminal decision without local pin"));
             }
+            // Pre-publication cancellation has no retirement item. Keep
+            // the original ledger token for replay of existing aborts.
             if matches!(state, State::Abandoned(_)) {
                 fabric.release_idempotent_batch(&[(token, ptr)])?;
             }
@@ -140,12 +166,15 @@ impl Runtime {
             return Err(conflict());
         }
         self.require_writable()?;
-        let quorum = self.quorum().ok_or_else(conflict)?;
-        if term != quorum.term() || quorum.quorum_size() < 2 {
-            return Err(conflict());
-        }
-        self.read_fence()?;
-        if quorum.current_term() != term || quorum.is_stepped_down() {
+        if let Some(quorum) = self.quorum() {
+            if term.0 == 0 || term != quorum.term() || quorum.quorum_size() < 2 {
+                return Err(conflict());
+            }
+            self.read_fence()?;
+            if quorum.current_term() != term || quorum.is_stepped_down() {
+                return Err(conflict());
+            }
+        } else if term.0 != 0 {
             return Err(conflict());
         }
         self.pool()
@@ -158,6 +187,13 @@ impl Runtime {
     /// An absent receipt never authorizes reclaim or publication.
     pub fn acquisition_state(&self, term: AuthorityTerm, id: Acquisition) -> Result<Option<State>> {
         let fabric = self.fence_acquisition(term, id)?;
+        self.projected_state(fabric, id)
+    }
+
+    fn projected_state(&self, fabric: &SlabFabric, id: Acquisition) -> Result<Option<State>> {
+        if id.owner_shard() != self.shard_id() {
+            return Err(conflict());
+        }
         let k = key(id);
         let Some(Receipt(bound, state)) = self
             .pool()
@@ -195,6 +231,10 @@ impl Runtime {
         };
         let mut batch = Vec::with_capacity(ops.len() + 2);
         batch.extend([guard, Op::Put(&k, &after)]);
+        let pending = batch::pending(id);
+        if matches!(to, State::Abandoned(_) | State::Committed(_, _)) {
+            batch.push(Op::Delete(&pending));
+        }
         batch.extend_from_slice(ops);
         let encoded = encode_tkv1_ops(batch, 512)?;
         let batch =
@@ -222,7 +262,18 @@ impl Runtime {
             return Err(conflict());
         }
         let fabric = self.fence_acquisition(term, id)?;
-        let mut state = self.prepare_acquisition(term, id)?;
+        let state = self.prepare_acquisition(term, id)?;
+        self.acquire_prepared(fabric, term, id, state, raw)
+    }
+
+    fn acquire_prepared(
+        &self,
+        fabric: &SlabFabric,
+        term: AuthorityTerm,
+        id: Acquisition,
+        mut state: State,
+        raw: &[u8],
+    ) -> Result<ExtentPtr> {
         if state == State::Prepared {
             state = fabric.stage_acquisition(raw, |ptr| {
                 self.transition(term, id, Some(state), State::Acquired(ptr), &[])
@@ -290,6 +341,8 @@ impl Runtime {
     }
 }
 
+pub(super) mod batch;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +357,7 @@ mod tests {
             State::Committed(ptr, id.owner),
             State::Abandoned(Some(ptr)),
             State::Abandoned(None),
+            State::Retired(ptr, [5; 32], id.owner),
         ] {
             assert_codec_contract(&Receipt(id, state), Receipt::encode, |bytes| {
                 Receipt::decode(&key(id), bytes)

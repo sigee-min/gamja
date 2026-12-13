@@ -47,7 +47,9 @@ impl RdbEngine {
             on_conflict: None,
             returning: Vec::new(),
         };
-        let mut res = self.exec_insert(session, insert, &[]).await?;
+        let mut res = self
+            .exec_write(session, crate::sql::Statement::Insert(insert), &[])
+            .await?;
         res.command_tag = RdbCommandTag::Copy(res.rows_affected);
         Ok(res)
     }

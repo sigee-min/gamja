@@ -1,6 +1,9 @@
 //! `SlabPort` hexagonal storage trait and location/compaction descriptors.
 
-use super::{ExtentPtr, SlabId};
+use super::{
+    ExtentPtr, SlabId,
+    acquisition::{AcquisitionRelease, PinSettlement},
+};
 use bytes::Bytes;
 use model::{Error, Result, cdc::Sketch};
 use serde::{Deserialize, Serialize};
@@ -104,6 +107,11 @@ pub trait SlabPort: Send + Sync {
         ))
     }
 
+    /// Settle one approved obligation against its original local marker.
+    fn release_acquisition(&self, _release: AcquisitionRelease) -> Result<PinSettlement> {
+        Err(Error::conflict("slab adapter has no acquisition ledger"))
+    }
+
     /// Stable namespace of the CAS acquiring a reference, including pins
     /// on slabs allocated elsewhere. Single-owner adapters need no routing.
     fn pin_owner(&self) -> Option<u32> {
@@ -148,6 +156,9 @@ macro_rules! delegate_slab_port {
                 }
                 fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
                     (**self).release_idempotent_batch(items)
+                }
+                fn release_acquisition(&self, release: AcquisitionRelease) -> Result<PinSettlement> {
+                    (**self).release_acquisition(release)
                 }
                 fn pin_owner(&self) -> Option<u32> {
                     (**self).pin_owner()

@@ -6,16 +6,19 @@ use crate::{
     catalog::{DatabaseMeta, IndexMethod, TableMeta},
     exec::RdbEngine,
     storage::{
-        branch_io::{LogicalMutation, prune_unpinned_rdb_history_durable, scan_prefix_all},
+        branch_io::{
+            LogicalMutation, StoreCommitGuard, preflight, prune_unpinned_rdb_history_durable,
+            scan_prefix_all, store_commit_lock,
+        },
         commit_rdb_kv_ops_durable,
         keys::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
             table_all_indexes_prefix, table_row_prefix, table_sequence_prefix,
         },
-        tuple::collect_toast_ptrs_raw,
+        tuple::toast::embedded_ptrs,
     },
 };
-use branch::{keys as bkeys, pin_cache_for_store};
+use branch::pin_cache_for_store;
 use contracts::{
     rdb::{RdbColumnType, RdbError, RdbResult},
     slab::{ExtentPtr, SlabPort},
@@ -28,61 +31,72 @@ const RECLAIM_BATCH_LIMIT: usize = volume::tree::MAX_SCAN;
 
 impl RdbEngine {
     /// Reclaim all storage keys (primary rows, secondary BTree indexes, vector indexes,
-    /// sequences, and unpinned history) + unpinned TOAST extents for `tbl`.
+    /// sequences, and unpinned history) + unpinned TOAST extents for the entire statement.
     pub(super) fn reclaim_table_storage(
         &self,
         db: &DatabaseMeta,
-        tbl: &TableMeta,
+        tables: &[TableMeta],
         drop_sequences: bool,
         reinit_vector_indexes: bool,
     ) -> RdbResult<()> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.store_for_database(root_db_id)?;
-        let indexes = self
-            .catalog
-            .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+        let lock = store_commit_lock(&store);
+        let guard = lock.lock();
+        let snap = store.snapshot()?;
+        let branch = db.branch_id.as_deref();
+        let pinned = preflight_main(&store, &snap, branch)?;
+        for tbl in tables {
+            preflight::rows(&snap, branch, &table_row_prefix(root_db_id, tbl.table_oid))?;
+        }
+        drop(snap);
+        let mut prefixes = Vec::new();
+        for tbl in tables {
+            let indexes = self
+                .catalog
+                .list_indexes_for_table(db.db_id, tbl.table_oid)?;
 
-        for ix in &indexes {
-            if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-                self.vector_indexes.drop_index(
-                    (db.db_id, ix.index_oid),
-                    &store,
-                    self.slab.as_ref(),
-                )?;
-                if reinit_vector_indexes {
-                    let dim = ix
-                        .columns
-                        .first()
-                        .and_then(|c| tbl.column_index(c))
-                        .and_then(|ci| match tbl.columns[ci].col_type {
-                            RdbColumnType::Vector(Some(d)) => Some(d as usize),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    self.vector_indexes.build_index(
-                        ix,
-                        dim,
-                        &[],
-                        None,
+            for ix in &indexes {
+                if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
+                    self.vector_indexes.drop_index(
+                        (db.db_id, ix.index_oid),
                         &store,
                         self.slab.as_ref(),
                     )?;
+                    if reinit_vector_indexes {
+                        let dim = ix
+                            .columns
+                            .first()
+                            .and_then(|c| tbl.column_index(c))
+                            .and_then(|ci| match tbl.columns[ci].col_type {
+                                RdbColumnType::Vector(Some(d)) => Some(d as usize),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        self.vector_indexes.build_index(
+                            ix,
+                            dim,
+                            &[],
+                            None,
+                            &store,
+                            self.slab.as_ref(),
+                        )?;
+                    }
                 }
             }
-        }
 
-        let mut prefixes = vec![
-            table_row_prefix(root_db_id, tbl.table_oid),
-            table_all_indexes_prefix(root_db_id, tbl.table_oid),
-        ];
-        if drop_sequences {
-            prefixes.push(table_sequence_prefix(root_db_id, tbl.table_oid));
+            prefixes.extend([
+                table_row_prefix(root_db_id, tbl.table_oid),
+                table_all_indexes_prefix(root_db_id, tbl.table_oid),
+            ]);
+            if drop_sequences {
+                prefixes.push(table_sequence_prefix(root_db_id, tbl.table_oid));
+            }
         }
-
-        if let Some(branch_name) = db.branch_id.as_deref() {
-            self.tombstone_branch_prefixes(&store, branch_name, &prefixes)?;
+        if let Some(branch_name) = branch {
+            self.tombstone_branch_prefixes(&guard, &store, branch_name, &prefixes)?;
         } else {
-            self.reclaim_main_prefixes(&store, &prefixes)?;
+            self.reclaim_main_prefixes(&guard, pinned, &store, &prefixes)?;
         }
         Ok(())
     }
@@ -96,17 +110,21 @@ impl RdbEngine {
     ) -> RdbResult<()> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.store_for_database(root_db_id)?;
+        let lock = store_commit_lock(&store);
+        let guard = lock.lock();
+        let pinned = preflight_main(&store, &store.snapshot()?, db.branch_id.as_deref())?;
         let pfx = index_prefix(root_db_id, table_oid, index_oid);
         if let Some(branch_name) = db.branch_id.as_deref() {
-            self.tombstone_branch_prefixes(&store, branch_name, &[pfx])
+            self.tombstone_branch_prefixes(&guard, &store, branch_name, &[pfx])
         } else {
-            self.reclaim_main_prefixes(&store, &[pfx])
+            self.reclaim_main_prefixes(&guard, pinned, &store, &[pfx])
         }
     }
 
     /// Reclaim all storage, branches, vector indexes, and catalog metadata for `DROP DATABASE`.
     pub(crate) fn reclaim_database_storage(
         &self,
+        guard: &StoreCommitGuard<'_>,
         cluster: &str,
         db: &DatabaseMeta,
     ) -> RdbResult<()> {
@@ -115,7 +133,15 @@ impl RdbEngine {
         let indexes = self.catalog.list_indexes(db.db_id)?;
         let store = self.store_for_database(root_db_id)?;
 
-        // Drop persisted vector indexes owned by this database first.
+        if guard.store_id() != store.id() {
+            return Err(model::Error::conflict("wrong database store guard").into());
+        }
+        let snap = store.snapshot()?;
+        let pinned = preflight_main(&store, &snap, db.branch_id.as_deref())?;
+        if db.branch_id.is_none() {
+            preflight::rows(&snap, None, &db_row_prefix(root_db_id))?;
+        }
+        drop(snap);
         for ix in &indexes {
             if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
                 self.vector_indexes.drop_index(
@@ -134,7 +160,7 @@ impl RdbEngine {
                 db_index_prefix(root_db_id),
                 db_sequence_prefix(root_db_id),
             ];
-            self.reclaim_main_prefixes(&store, &db_prefixes)?;
+            self.reclaim_main_prefixes(guard, pinned, &store, &db_prefixes)?;
             self.store_router
                 .unpin_shard(&crate::storage::shard_key_for_database(root_db_id))
                 .map_err(RdbError::from_model_error)?;
@@ -155,21 +181,20 @@ impl RdbEngine {
         Ok(())
     }
 
-    fn reclaim_main_prefixes(&self, store: &Arc<Store>, prefixes: &[Vec<u8>]) -> RdbResult<()> {
+    fn reclaim_main_prefixes(
+        &self,
+        guard: &StoreCommitGuard<'_>,
+        pins_active: bool,
+        store: &Arc<Store>,
+        prefixes: &[Vec<u8>],
+    ) -> RdbResult<()> {
         let durability = self
             .store_router
             .durability_for_store(store)
             .map_err(RdbError::from_model_error)?;
-        let pin_cache = pin_cache_for_store(store.id());
-        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        let pins_active = pin_cache
-            .has_any_pins_snap(&snap)
-            .map_err(RdbError::from_model_error)?;
-        drop(snap);
-
         if pins_active {
             // Active COW branch pin exists: preserve pre-images in `\x82branch_hist/` via
-            // `commit_ddl_mutations` and retain TOAST pointers until the branch is dropped!
+            // `commit_ddl_locked` and retain TOAST pointers until the branch is dropped!
             for prefix in prefixes {
                 loop {
                     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
@@ -189,7 +214,8 @@ impl RdbEngine {
                         .collect();
                     drop(page);
                     drop(snap);
-                    let outcome = self.tx_manager.commit_ddl_mutations(
+                    let outcome = self.tx_manager.commit_ddl_locked(
+                        guard,
                         store,
                         durability.as_ref(),
                         None,
@@ -210,13 +236,20 @@ impl RdbEngine {
             delete_main_prefix_and_toast(store, durability.as_ref(), prefix, self.slab.as_ref())?;
         }
         // Also prune any residual unpinned RDB history keys + TOAST extents.
-        let _ = prune_unpinned_rdb_history_durable(store, self.slab.as_ref(), durability.as_ref())
-            .map_err(RdbError::from_model_error)?;
+        let _ = prune_unpinned_rdb_history_durable(
+            guard,
+            store,
+            self.slab.as_ref(),
+            durability.as_ref(),
+            None,
+        )
+        .map_err(RdbError::from_model_error)?;
         Ok(())
     }
 
     fn tombstone_branch_prefixes(
         &self,
+        guard: &StoreCommitGuard<'_>,
         store: &Arc<Store>,
         branch_name: &str,
         prefixes: &[Vec<u8>],
@@ -235,7 +268,8 @@ impl RdbEngine {
                     .iter()
                     .map(|(k, _)| LogicalMutation::Delete(k.clone()))
                     .collect();
-                let outcome = self.tx_manager.commit_ddl_mutations(
+                let outcome = self.tx_manager.commit_ddl_locked(
+                    guard,
                     store,
                     durability.as_ref(),
                     None,
@@ -249,6 +283,19 @@ impl RdbEngine {
         }
         Ok(())
     }
+}
+
+// Root DDL also sweeps the store's residual history when no pins remain.
+fn preflight_main(
+    store: &Store,
+    snap: &volume::Snapshot,
+    branch: Option<&str>,
+) -> model::Result<bool> {
+    let pinned = pin_cache_for_store(store.id()).has_any_pins_snap(snap)?;
+    if branch.is_none() && !pinned {
+        preflight::history(snap, None)?;
+    }
+    Ok(pinned)
 }
 
 fn delete_main_prefix_and_toast(
@@ -272,7 +319,7 @@ fn delete_main_prefix_and_toast(
         let mut freed_toast: Vec<ExtentPtr> = Vec::new();
         for (k, v) in &page.entries {
             if is_rdb_row_key(k) {
-                freed_toast.extend(collect_toast_ptrs_raw(v).map_err(RdbError::from_model_error)?);
+                freed_toast.extend(embedded_ptrs(v).map_err(RdbError::from_model_error)?);
             }
             del_keys.push(k.clone());
         }
@@ -290,54 +337,5 @@ fn delete_main_prefix_and_toast(
         }
     }
 
-    // Also delete any `\x82branch_hist/<prefix>*` and matching `\x82branch_hgen/` entries if unpinned.
-    let mut hist_prefix = Vec::with_capacity(bkeys::HIST.len() + prefix.len());
-    hist_prefix.extend_from_slice(bkeys::HIST);
-    hist_prefix.extend_from_slice(prefix);
-    let hist_page_limit = (store.limits().max_write_operations / 2).clamp(1, RECLAIM_BATCH_LIMIT);
-    let hist_lock = branch::history_maintenance_lock(store);
-    loop {
-        let hist_guard = hist_lock.lock();
-        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        if !snap.may_contain_prefix(&hist_prefix) {
-            break;
-        }
-        let page = snap
-            .scan_prefix(&hist_prefix, None, hist_page_limit)
-            .map_err(RdbError::from_model_error)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let mut del_keys: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len() * 2);
-        let mut freed_toast: Vec<ExtentPtr> = Vec::new();
-        for (hk, hv) in &page.entries {
-            if let Ok((uk, write_gen)) = bkeys::decode_branch_hist_key(hk) {
-                if is_rdb_row_key(uk)
-                    && let Ok(bkeys::OverlayEntry::Live(raw)) = bkeys::decode_overlay_value(hv)
-                {
-                    freed_toast
-                        .extend(collect_toast_ptrs_raw(raw).map_err(RdbError::from_model_error)?);
-                }
-                del_keys.push(
-                    bkeys::branch_hist_gen_key(write_gen, uk)
-                        .map_err(RdbError::from_model_error)?,
-                );
-            }
-            del_keys.push(hk.clone());
-        }
-        drop(page);
-        drop(snap);
-
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        commit_rdb_kv_ops_durable(store, durability, 0, &ops)
-            .map_err(RdbError::from_model_error)?;
-        drop(hist_guard);
-        if !freed_toast.is_empty() {
-            let _ = slab.release_batch(&freed_toast);
-        }
-    }
     Ok(())
 }

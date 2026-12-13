@@ -4,18 +4,23 @@ pub(super) struct Edits<'a> {
     pub(super) guards: Vec<KvGuard<'a>>,
     pub(super) ops: Vec<KvOp<'a>>,
     pub(super) needs_cow: bool,
+    pub(super) first_receipt: Option<usize>,
 }
 pub(super) fn decode_edits(
     decoder: Tkv1Decoder<'_>,
     extra: usize,
     allowed: fn(&[u8]) -> bool,
 ) -> Result<Edits<'_>> {
+    let mut first_receipt = None;
     let count = decoder.operation_count();
     let mut needs_cow = false;
     let mut guards = Vec::with_capacity(count);
     let mut kv_ops = Vec::with_capacity(count + extra);
     decoder.visit(allowed, |op| match op {
         TableKvOp::Put(k, v) => {
+            if acquisition::ledger_key(k) {
+                first_receipt.get_or_insert(kv_ops.len());
+            }
             needs_cow |= is_cow_gen_key(k);
             kv_ops.push(KvOp::Put(k, v));
         }
@@ -30,9 +35,39 @@ pub(super) fn decode_edits(
         guards,
         ops: kv_ops,
         needs_cow,
+        first_receipt,
     })
 }
 
 pub(super) fn approved_key(key: &[u8]) -> bool {
     acquisition::projection_key(key) || dataset::is_command(key)
+}
+
+// A persisted origin can precede the MetaWal side effect. Validate the whole
+// approved payload before projecting the winning ledger rows.
+pub(super) fn replay(
+    store: &Store,
+    pool: Option<&crate::Pool>,
+    decoder: Tkv1Decoder<'_>,
+) -> Result<()> {
+    let edits = decode_edits(decoder, 0, approved_key)?;
+    project_receipts(store, pool, &edits.ops, edits.first_receipt)
+}
+
+pub(super) fn project_receipts(
+    store: &Store,
+    pool: Option<&crate::Pool>,
+    ops: &[KvOp<'_>],
+    first: Option<usize>,
+) -> Result<()> {
+    let Some(start) = first else { return Ok(()) };
+    let fabric = pool.and_then(|p| p.blob.fabric().map(Arc::as_ref));
+    for op in &ops[start..] {
+        if let KvOp::Put(k, _) = op
+            && acquisition::ledger_key(k)
+        {
+            acquisition::project(store, fabric, k)?;
+        }
+    }
+    Ok(())
 }

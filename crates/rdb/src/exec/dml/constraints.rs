@@ -9,7 +9,7 @@ use crate::{
     sql::parse_expr_str,
     storage::{
         keys::{encode_order_key, index_entry_key, sequence_key, table_row_key, table_row_prefix},
-        tuple::{decode_tuple, encode_tuple},
+        tuple::decode_tuple,
     },
 };
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
@@ -376,21 +376,14 @@ impl RdbEngine {
         }
 
         self.delete_index_entries_filtered(dctx, inp.old_pk, inp.old_vals, &unchanged_unique_oids)?;
-        let enc = encode_tuple(
+        self.tx_manager.stage_row(
+            dctx.tx_id,
+            new_row_key,
+            pk_changed.then_some(inp.old_row_key),
             dctx.tbl.schema_version,
             dctx.col_types,
             inp.new_vals,
-            self.slab.as_ref(),
-        )
-        .map_err(RdbError::from_model_error)?;
-        self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-            if pk_changed {
-                tx.stage_delete(inp.old_row_key.to_vec());
-            }
-            tx.stage_put(new_row_key, enc.bytes);
-            tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
-            Ok(())
-        })?;
+        )?;
         self.write_index_entries_filtered(dctx, &new_pk, inp.new_vals, &unchanged_unique_oids)
     }
 

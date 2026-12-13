@@ -107,6 +107,11 @@ pub trait KvDurabilityPort: Send + Sync {
         Ok(None)
     }
 
+    /// Only a shard with the approved acquisition ledger may publish bound references.
+    fn acquisitions(&self) -> Option<&dyn crate::slab::acquisition::AcquisitionPort> {
+        None
+    }
+
     /// Maximum encoded batch size when the port enforces a TKV1 transfer cap.
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         None

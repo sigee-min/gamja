@@ -9,6 +9,7 @@ use super::{
 use bytes::Bytes;
 use contracts::slab::{
     Codec, CompactReport, ExtentPtr, MAX_CHUNK_BYTES, SlabId, SlabLoc, SlabPort,
+    acquisition::{AcquisitionRelease, PinSettlement},
 };
 use model::{
     Error, Result,
@@ -233,6 +234,27 @@ impl SlabPort for SlabFabric {
         Ok(())
     }
 
+    fn release_acquisition(&self, release: AcquisitionRelease) -> Result<PinSettlement> {
+        let ptr = release.extent.ptr;
+        ptr.validate()?;
+        if release.extent.id.content != ptr.content_id {
+            return Err(Error::corruption(
+                "release content disagrees with acquisition",
+            ));
+        }
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| Error::conflict("acquisition requires MetaWal"))?;
+        self.checkpoint_wal_if_needed()?;
+        let items = [(release.extent.id.token(), ptr)];
+        let guard = self.cas.begin_release_idempotent(&items);
+        let outcome = wal.release_checked(&self.cas, &items, Some(release.item))?;
+        drop(guard);
+        self.checkpoint_wal_if_needed()?;
+        Ok(outcome)
+    }
+
     fn pin_owner(&self) -> Option<u32> {
         Some(self.replica_prefix())
     }
@@ -246,6 +268,56 @@ impl SlabPort for SlabFabric {
     }
 }
 
+impl SlabFabric {
+    #[cfg(feature = "test-diagnostics")]
+    pub fn checkpoint_acquisitions_for_test(&self) -> Result<()> {
+        let store = self.config.read().volume_store.clone();
+        self.wal
+            .as_ref()
+            .ok_or_else(|| Error::conflict("missing WAL"))?
+            .force_checkpoint(
+                &self.directory,
+                &self.cas,
+                &self.pending_deletes,
+                store.as_deref(),
+            )
+    }
+
+    /// Hold the current placement through approval without an anonymous pin.
+    /// A foreign pointer must be readable before its first local import.
+    pub fn stage_pin_acquisition<T>(
+        &self,
+        source: ExtentPtr,
+        publish: impl FnOnce(ExtentPtr) -> Result<T>,
+    ) -> Result<T> {
+        source.validate()?;
+        if source.codec == Codec::Zero {
+            return publish(source);
+        }
+        let local = self.cas.lookup_live_ptr(source.content_id);
+        let ptr = local.unwrap_or(source);
+        let mut pins = self.cas.slab_write_pins();
+        pins.pin(ptr.slab_id)?;
+        if ptr.raw_len != source.raw_len || self.cas.lookup_live_ptr(source.content_id) != local {
+            return Err(Error::conflict("pin candidate moved or length changed"));
+        }
+        if local.is_none() {
+            self.get_extent_bypass_cache(&ptr)?;
+        }
+        publish(ptr)
+    }
+
+    /// Only the approved Prepared -> Abandoned(None) transition proves
+    /// no pin was acquired. Persist its negative decision against late pins.
+    pub fn fence_unacquired(&self, token: [u8; 32]) -> Result<()> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| Error::conflict("acquisition requires MetaWal"))?;
+        self.checkpoint_wal_if_needed()?;
+        wal.fence_unacquired(&self.cas, token)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

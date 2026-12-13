@@ -5,7 +5,10 @@
 //! [`SlabPort::release_idempotent_batch`] before deleting the intent keys.
 #![forbid(unsafe_code)]
 
-use super::{Codec, ContentId, ExtentPtr};
+use super::{
+    Codec, ContentId, ExtentPtr,
+    acquisition::{AcquiredExtent, Acquisition, AcquisitionRelease},
+};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian},
@@ -186,6 +189,83 @@ pub fn decode_release_intent_items(key: &[u8], value: &[u8]) -> Result<Vec<([u8;
         let token = release_intent_item_token(&batch_token, &op_id, ordinal, &ptr);
         items.push((token, ptr));
     }
+    Ok(items)
+}
+
+/// Build a sealed acquisition-bound intent. The key is in the same release
+/// namespace but a v1 pointer-only consumer must reject this payload.
+pub fn build_acquisition_intent(
+    domain: &[u8],
+    source: &[u8],
+    op_id: [u8; 16],
+    extents: &[AcquiredExtent],
+) -> Result<([u8; RELEASE_INTENT_KEY_LEN], Vec<u8>)> {
+    if extents.is_empty() || extents.len() > MAX_INTENT_PTRS {
+        return Err(Error::InvalidArgument(
+            "invalid acquisition release count".into(),
+        ));
+    }
+    let mut w = BinaryWriter::with_capacity(20 + extents.len() * 128);
+    w.write_bytes(&op_id);
+    w.write_u32_be(extents.len() as u32);
+    let mut seen = std::collections::HashSet::new();
+    for AcquiredExtent { id, ptr } in extents {
+        if !seen.insert(id.token()) || ptr.content_id != id.content {
+            return Err(Error::InvalidArgument(
+                "duplicate or mismatched acquisition".into(),
+            ));
+        }
+        w.write_bytes(&id.operation);
+        w.write_u32_be(id.ordinal);
+        w.write_bytes(&id.owner.0);
+        w.write_bytes_u16(&ptr.encode()?, MAX_PTR_BYTES, "release extent", Endian::Big)?;
+    }
+    let token = release_intent_batch_token(domain, source, &op_id, w.as_bytes());
+    let key = release_intent_key(&token);
+    let value = model::binary::seal_blake3_frame(&acquisition_header(&token), w.as_bytes());
+    Ok((key, value))
+}
+
+fn acquisition_header(token: &[u8; 32]) -> [u8; 33] {
+    let mut header = [0; 33];
+    header[0] = 2;
+    header[1..].copy_from_slice(token);
+    header
+}
+
+/// Validate the entire batch, including its persisted key, before dispatch.
+pub fn decode_acquisition_intent(key: &[u8], value: &[u8]) -> Result<Vec<AcquisitionRelease>> {
+    let token = decode_release_intent_key(key)?;
+    let body = model::binary::verify_blake3_frame(value, &acquisition_header(&token), 20)?;
+    let mut r = BinaryReader::new(body, "acquisition release");
+    let op = r.read_bytes()?;
+    let count = r.read_u32_be()? as usize;
+    if count == 0 || count > MAX_INTENT_PTRS {
+        return Err(Error::corruption("invalid acquisition release count"));
+    }
+    let mut items = Vec::with_capacity(count.min(256));
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..count {
+        let operation = r.read_bytes()?;
+        let ordinal = r.read_u32_be()?;
+        let owner = model::ChunkId(r.read_bytes()?);
+        let ptr =
+            ExtentPtr::decode(r.read_bytes_u16(MAX_PTR_BYTES, "release extent", Endian::Big)?)?;
+        let id = Acquisition {
+            operation,
+            ordinal,
+            owner,
+            content: ptr.content_id,
+        };
+        if !seen.insert(id.token()) {
+            return Err(Error::corruption("duplicate release acquisition"));
+        }
+        items.push(AcquisitionRelease {
+            extent: AcquiredExtent { id, ptr },
+            item: release_intent_item_token(&token, &op, index as u32, &ptr),
+        });
+    }
+    r.finish()?;
     Ok(items)
 }
 

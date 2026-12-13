@@ -228,6 +228,7 @@ pub struct CommitOutcome {
     /// Previously committed TOAST `ExtentPtr`s that are now unreferenced (not retained by any
     /// active branch pin or parent overlay) and safe to release via `SlabPort::release_batch`.
     pub retired_toast_to_release: Vec<ExtentPtr>,
+    pub(crate) published: std::collections::HashSet<[u8; 32]>,
 }
 
 /// Typed request for an atomic, store-serialized RDB branch/trunk mutation batch.
@@ -275,7 +276,7 @@ pub(crate) fn commit_at(
 
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
         Vec::with_capacity(req.mutations.len() * 2 + req.outbox_records.len() + 3);
-    let mut retired_toast_to_release: Vec<ExtentPtr> = Vec::new();
+    let mut toast = super::toast::ToastBatch::default();
 
     if let Some(bname) = req.branch_name {
         let bid = BranchId::parse(bname)?;
@@ -294,6 +295,15 @@ pub(crate) fn commit_at(
             };
             let okey = bkeys::branch_overlay_key(&bid, key)?;
             let prev_overlay = pre_snap.get_with(&okey, |v| Ok(v.to_vec()))?;
+            let old = match prev_overlay
+                .as_deref()
+                .map(bkeys::decode_overlay_value)
+                .transpose()?
+            {
+                Some(bkeys::OverlayEntry::Live(raw)) => Some(raw),
+                _ => None,
+            };
+            toast.stage(&okey, m, old, has_child)?;
             if has_child {
                 let ohist_key = bkeys::branch_ohist_key(&bid, key, overlay_gen)?;
                 let ohist_val = match prev_overlay {
@@ -301,11 +311,6 @@ pub(crate) fn commit_at(
                     None => bkeys::encode_absent().to_vec(),
                 };
                 owned_ops.push((ohist_key, Some(ohist_val)));
-            } else if is_rdb_row_key(key)
-                && let Some(prev_raw) = prev_overlay.as_deref()
-                && let bkeys::OverlayEntry::Live(old_tuple) = bkeys::decode_overlay_value(prev_raw)?
-            {
-                retired_toast_to_release.extend(collect_toast_ptrs_raw(old_tuple)?);
             }
             match m {
                 LogicalMutation::Put(_, v) => {
@@ -328,6 +333,7 @@ pub(crate) fn commit_at(
                 LogicalMutation::Delete(k) => (k, bkeys::HistoryChangeKind::Delete),
             };
             let prev = pre_snap.get_with(key, |v| Ok(v.to_vec()))?;
+            toast.stage(key, m, prev.as_deref(), pins_active)?;
             if pins_active {
                 let (hist_key, hist_gen_key) = bkeys::branch_hist_pair_keys(key, req.commit_seq)?;
                 let hist_val = match prev {
@@ -336,10 +342,6 @@ pub(crate) fn commit_at(
                 };
                 owned_ops.push((hist_key, Some(hist_val)));
                 owned_ops.push((hist_gen_key, Some(change.encode().to_vec())));
-            } else if is_rdb_row_key(key)
-                && let Some(old) = prev.as_deref()
-            {
-                retired_toast_to_release.extend(collect_toast_ptrs_raw(old)?);
             }
             match m {
                 LogicalMutation::Put(k, v) => owned_ops.push((k.clone(), Some(v.clone()))),
@@ -381,10 +383,7 @@ pub(crate) fn commit_at(
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    crate::storage::commit_rdb_kv_ops_durable(req.store, req.durability, req.scope_id, &kv_ops)?;
-    Ok(CommitOutcome {
-        retired_toast_to_release,
-    })
+    toast.commit(&req, &pre_snap, &kv_ops)
 }
 
 /// Multiset difference `committed_allocs \ live_in_writes`: releases any TOAST extent allocated

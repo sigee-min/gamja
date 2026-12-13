@@ -21,6 +21,15 @@ use model::{
 };
 use volume::Store;
 
+/// Only delivery remains asynchronous once store and reservation guards are released.
+/// Delivery failures leave the durable entries for the periodic drain.
+pub(crate) struct Committed {
+    pub(crate) seq: u64,
+    pub(super) store: std::sync::Arc<Store>,
+    pub(super) durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort>,
+    pub(super) keys: Vec<Vec<u8>>,
+}
+
 /// Reserved shard KV prefix for committed, pending-delivery RDB SQS outbox records.
 pub const RDB_OUTBOX_PREFIX: &[u8] = b"\x83rdb_ob/";
 const RDB_OUTBOX_MAGIC: &[u8; 6] = &Magic::RdbOutboxV1.as_6();

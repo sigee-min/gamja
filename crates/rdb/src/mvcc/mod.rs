@@ -5,6 +5,7 @@
 //! `commit_seq`, and atomic KV-persisted `aws_sqs` outbox delivery.
 
 mod conflicts;
+mod ddl;
 pub mod outbox;
 mod tx_state;
 
@@ -14,6 +15,7 @@ use conflicts::{
     release_unique_reservations_keys, validate_mvcc_conflicts,
 };
 
+pub(crate) use outbox::Committed;
 pub use outbox::{
     DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, list_persisted_outbox,
     outbox_entry_id,
@@ -24,16 +26,12 @@ pub use tx_state::{
 };
 
 use crate::{
-    storage::branch_io::{
-        BranchCommitRequest, CommitOutcome, LogicalMutation, commit_branch_mutations_locked,
-        read_persisted_commit_seq, store_commit_lock, superseded_intra_tx_toast,
-    },
+    storage::branch_io::{read_persisted_commit_seq, store_commit_lock, superseded_intra_tx_toast},
     vector_idx::VectorIndexRegistry,
 };
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId},
     slab::SlabPort,
-    storage::KvDurabilityPort,
 };
 use model::{
     cache::ShardedCache,
@@ -55,6 +53,16 @@ const OBSERVED_STORES_CAP: usize = 1024;
 pub const MAX_ACTIVE_TXS: usize = 4096;
 /// Default idle-in-transaction session timeout (5 minutes).
 pub const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+
+impl Committed {
+    pub(crate) async fn dispatch(self, outbox: Option<&OutboxDelivery>) {
+        if let Some(delivery) = outbox.filter(|_| !self.keys.is_empty()) {
+            let _ = delivery
+                .claim_and_dispatch(&self.store, self.durability.as_ref(), &self.keys)
+                .await;
+        }
+    }
+}
 
 struct TxManagerInner {
     active: BTreeMap<RdbTxId, TxState>,
@@ -129,38 +137,6 @@ impl TxManager {
 
     pub fn current_commit_seq(&self) -> u64 {
         self.commit_seq.load(Ordering::Acquire)
-    }
-
-    /// Atomically allocate the next monotonic DDL `commit_seq` and publish `mutations` to `store`
-    /// under the authoritative per-store commit serialization boundary.
-    pub fn commit_ddl_mutations(
-        &self,
-        store: &Arc<Store>,
-        durability: &dyn KvDurabilityPort,
-        scope_id: Option<u64>,
-        branch_name: Option<&str>,
-        mutations: &[LogicalMutation],
-    ) -> RdbResult<CommitOutcome> {
-        if mutations.is_empty() {
-            return Ok(CommitOutcome::default());
-        }
-        let store_lock = store_commit_lock(store);
-        let store_guard = store_lock.lock();
-        self.ensure_store_seq_recovered(store)?;
-        let seq = self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        commit_branch_mutations_locked(
-            &store_guard,
-            BranchCommitRequest {
-                store,
-                durability,
-                scope_id: scope_id.unwrap_or(seq),
-                branch_name,
-                commit_seq: seq,
-                mutations,
-                outbox_records: &[],
-            },
-        )
-        .map_err(RdbError::from_model_error)
     }
 
     pub fn active_tx_count(&self) -> usize {
@@ -376,7 +352,7 @@ impl TxManager {
     pub fn restore_statement(&self, tx_id: RdbTxId, cp: StatementCheckpoint) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let (released, downgraded) = {
+        let ((released, downgraded), detached) = {
             let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
@@ -385,6 +361,8 @@ impl TxManager {
         };
         release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
         downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
+        drop(guard);
+        drop(detached);
         Ok(())
     }
 
@@ -393,7 +371,7 @@ impl TxManager {
     pub fn rollback_to_savepoint(&self, tx_id: RdbTxId, name: &str) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let (released, downgraded) = {
+        let ((released, downgraded), detached) = {
             let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
@@ -402,6 +380,8 @@ impl TxManager {
         };
         release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
         downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
+        drop(guard);
+        drop(detached);
         Ok(())
     }
 
@@ -420,29 +400,19 @@ impl TxManager {
         outbox: Option<&OutboxDelivery>,
         vector_indexes: &VectorIndexRegistry,
     ) -> RdbResult<u64> {
-        let (new_seq, tx, outbox_kv) = self.commit_local(tx_id, slab, outbox, vector_indexes)?;
-        // Commit fast path: hand the just-committed entries to the single claim-gated delivery
-        // authority. The commit is already durable, so a delivery failure leaves the entries
-        // `pending` for the periodic drain instead of failing `COMMIT`.
-        if let Some(delivery) = outbox
-            && !outbox_kv.is_empty()
-        {
-            let keys: Vec<Vec<u8>> = outbox_kv.into_iter().map(|(key, _)| key).collect();
-            let _ = delivery
-                .claim_and_dispatch(&tx.store, tx.durability.as_ref(), &keys)
-                .await;
-        }
-        Ok(new_seq)
+        let commit = self.commit_durable(tx_id, slab, outbox, vector_indexes)?;
+        let seq = commit.seq;
+        commit.dispatch(outbox).await;
+        Ok(seq)
     }
 
-    /// Synchronous publication boundary shared by SQL and branch merge.
-    pub(crate) fn commit_local(
+    pub(crate) fn commit_durable(
         &self,
         tx_id: RdbTxId,
         slab: &dyn SlabPort,
         outbox: Option<&OutboxDelivery>,
         vector_indexes: &VectorIndexRegistry,
-    ) -> RdbResult<(u64, TxState, conflicts::OutboxKvRecords)> {
+    ) -> RdbResult<Committed> {
         // Peek the target store before acquiring the per-store commit lock so we always follow
         // canonical lock order: `StoreCommitGuard` (Level 1) -> `TxManager::inner` (Level 2)
         // -> `Store` / `KvDurabilityPort` (Level 3).
@@ -533,6 +503,10 @@ impl TxManager {
 
         // KV commit succeeded: disarm the RAII guard and compute exact unreferenced TOAST
         // pointers (intra-tx superseded allocations + unpinned pre-image pointers).
+        for pending in &mut tx.pending {
+            pending.published(&outcome.published);
+        }
+        tx.pending.clear();
         let committed_allocs = tx.allocated_toast.disarm_after_kv_commit();
         let mut to_release = outcome.retired_toast_to_release;
         if !committed_allocs.is_empty() {
@@ -557,7 +531,12 @@ impl TxManager {
             }
         }
 
-        Ok((new_seq, tx, outbox_kv))
+        Ok(Committed {
+            seq: new_seq,
+            store: tx.store,
+            durability: tx.durability,
+            keys: outbox_kv.into_iter().map(|(key, _)| key).collect(),
+        })
     }
 
     /// Roll back `tx_id`, discarding buffered writes & outbox messages, releasing row locks and

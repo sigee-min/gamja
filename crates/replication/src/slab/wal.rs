@@ -199,6 +199,14 @@ impl MetaWal {
             }
             return Ok(vec![ptr]);
         }
+        if let Some((token, _)) = marker
+            && cas
+                .release_tokens
+                .lock()
+                .contains(&release::absent_key(token))
+        {
+            return Err(Error::conflict("abandoned acquisition cannot be pinned"));
+        }
         // A follower importing an already-compressed dedup hit may have
         // neither the extent nor its base in the local CAS. Materialize the
         // base first and transfer its temporary reference to the delta edge
@@ -370,40 +378,6 @@ impl MetaWal {
         cas.release_batch(ptrs)
     }
 
-    /// Atomically applies replay-safe idempotent releases under the canonical lock order
-    /// (`wal.state` -> `cas.release_tokens`), matching `checkpoint_if_needed` so concurrent
-    /// WAL checkpoints and idempotent releases can never deadlock or observe torn state.
-    pub(super) fn apply_idempotent_releases(
-        &self,
-        cas: &CasIndex,
-        items: &[([u8; 32], ExtentPtr)],
-    ) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let mut st = self.state.lock();
-        let mut applied = cas.release_tokens.lock();
-        let mut batch_seen = HashSet::with_capacity(items.len());
-        let mut to_apply: Vec<([u8; 32], ExtentPtr)> = Vec::with_capacity(items.len());
-        for &(token, ptr) in items {
-            if !applied.contains(&token) && batch_seen.insert(token) {
-                to_apply.push((token, ptr));
-            }
-        }
-        if to_apply.is_empty() {
-            return Ok(());
-        }
-        let frame = encode_idempotent_releases_frame(&to_apply)?;
-        // Sync WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
-        self.write_and_sync(&mut st, &frame)?;
-        let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, p)| *p).collect();
-        cas.release_batch(&ptrs)?;
-        for (token, _) in to_apply {
-            applied.insert(token);
-        }
-        Ok(())
-    }
-
     /// Atomically persist compacted replacement stripes, CAS relocations, slab retirement, and
     /// pending physical shard deletion in MetaWal **before** updating in-memory state or issuing
     /// any physical shard delete.
@@ -520,7 +494,7 @@ impl MetaWal {
 
     /// Unconditionally force a checkpoint (used in regression tests to deterministically exercise
     /// store and ring-fallback checkpoint boundaries).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-diagnostics"))]
     pub(super) fn force_checkpoint(
         &self,
         directory: &StripeDir,
@@ -609,3 +583,5 @@ mod reserve;
 mod retire;
 #[cfg(test)]
 mod tests;
+
+mod release;

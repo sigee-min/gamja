@@ -82,6 +82,7 @@ fn meta_wal_frame_satisfies_codec_contract() {
             WalOp::ReleaseIdempotent([0xAB; 32], ptr),
             WalOp::ReleaseToken([0xCD; 32]),
             WalOp::Acquisition([0xEF; 32], ptr),
+            WalOp::Settlement([0xEF; 32], [0xCD; 32]),
             WalOp::PendingDeleteSlab((*loc).clone()),
             WalOp::CompleteDeleteSlab(SlabId(7)),
             WalOp::ReserveSlab((*loc).clone()),

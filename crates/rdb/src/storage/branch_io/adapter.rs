@@ -328,8 +328,10 @@ impl BranchPort for RdbBranchAdapter<'_> {
         }
         let key = bkeys::branch_meta_key(id);
         let lock = store_commit_lock(&store);
+        let writer = lock.lock();
+        let pin = bkeys::branch_pin_key(meta.base_generation, id);
+        let floor;
         {
-            let _writer = lock.lock();
             let _catalog = bkeys::lock_catalog();
             let _overlay = bkeys::lock_overlay(id);
             let snap = store.snapshot()?;
@@ -340,6 +342,9 @@ impl BranchPort for RdbBranchAdapter<'_> {
             if snap.get_with(&intent, decode_catalog_record)?.is_some() {
                 return Err(Error::conflict("branch creation is pending"));
             }
+            preflight::overlay(&snap, &bkeys::branch_overlay_prefix(id), false)?;
+            preflight::overlay(&snap, &bkeys::branch_ohist_branch_prefix(id), true)?;
+            floor = preflight::after_unpin(&snap, &pin)?;
             meta.status = BranchStatus::Deleted;
             self.commit(
                 &store,
@@ -351,10 +356,9 @@ impl BranchPort for RdbBranchAdapter<'_> {
         }
         if let Some(db) = &db {
             self.engine
-                .reclaim_database_storage(cluster, db)
+                .reclaim_database_storage(&writer, cluster, db)
                 .map_err(Error::backend)?;
         }
-        let _writer = lock.lock();
         let port = self.engine.store_router.durability_for_store(&store)?;
         let slab = self.engine.slab.as_ref();
         delete_overlay_prefix_with_toast(
@@ -374,13 +378,13 @@ impl BranchPort for RdbBranchAdapter<'_> {
         self.commit(
             &store,
             &[
-                KvOp::Delete(&bkeys::branch_pin_key(meta.base_generation, id)),
+                KvOp::Delete(&pin),
                 KvOp::Delete(&bkeys::branch_state_key(id)),
             ],
         )?;
         pin_cache_for_store(store.id()).note_pin_deleted();
-        prune_unpinned_rdb_history_durable(&store, slab, port.as_ref())?;
-        drop(_writer);
+        prune_unpinned_rdb_history_durable(&writer, &store, slab, port.as_ref(), floor)?;
+        drop(writer);
         if let Some(db) = db {
             self.engine
                 .catalog
