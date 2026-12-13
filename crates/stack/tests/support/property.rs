@@ -8,6 +8,14 @@ use serde_json::json;
 use stack::engine::*;
 use std::{collections::BTreeSet, sync::Arc};
 
+fn graph_addr(kind: ResourceKind, name: String) -> Result<ResourceAddr, EngineError> {
+    if kind == ResourceKind::RdbRole {
+        ResourceAddr::rdb_role("db", &name).map_err(|e| EngineError::Serialization(e.to_string()))
+    } else {
+        Ok(ResourceAddr::new(kind, name))
+    }
+}
+
 pub async fn converge(factory: impl Fn() -> TestAuthority) -> Result<(), EngineError> {
     run(factory, 1000).await
 }
@@ -62,7 +70,7 @@ pub async fn run_range(
 
         for idx in 0..n_nodes {
             let kind = cluster_template_kinds[(next_u64() as usize) % cluster_template_kinds.len()];
-            let addr = ResourceAddr::new(kind, format!("n{idx}"));
+            let addr = graph_addr(kind, format!("n{idx}"))?;
             let deletion = if (next_u64() & 1) == 0 {
                 DeletionPolicy::Delete
             } else {
@@ -175,7 +183,7 @@ pub async fn run_range(
             for k in 0..extra {
                 let kind =
                     cluster_template_kinds[(next_u64() as usize) % cluster_template_kinds.len()];
-                let addr = ResourceAddr::new(kind, format!("added-{k}"));
+                let addr = graph_addr(kind, format!("added-{k}"))?;
                 let deps = if kept_vec.is_empty() {
                     Vec::new()
                 } else {

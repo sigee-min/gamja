@@ -41,7 +41,8 @@ impl ResourceAddr {
     // Neither logical database names nor role identifiers permit a colon.
     const ROLE_SEPARATOR: char = ':';
 
-    fn rdb_role(database: &str, role: &str) -> model::Result<Self> {
+    /// Build a database-scoped role address using the journal's component rules.
+    pub fn rdb_role(database: &str, role: &str) -> model::Result<Self> {
         let addr = Self::new(
             K::RdbRole,
             format!("{database}{}{role}", Self::ROLE_SEPARATOR),
