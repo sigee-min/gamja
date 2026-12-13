@@ -552,13 +552,15 @@ pub fn stack_member_branch_id(
     index: usize,
 ) -> StackBranchResult<BranchId> {
     let raw = format!("stk/{stack_id}/{}/{index:02}", service.as_str());
-    BranchId::parse(raw).map_err(|e| StackBranchError::Internal(format!("member branch id: {e}")))
+    BranchId::try_from(raw)
+        .map_err(|e| StackBranchError::Internal(format!("member branch id: {e}")))
 }
 
 /// Derives the deterministic per-stack shard snapshot anchor pin ID: `stk/{stack_id}/_anchor`.
 pub fn stack_anchor_branch_id(stack_id: &str) -> StackBranchResult<BranchId> {
     let raw = format!("stk/{stack_id}/_anchor");
-    BranchId::parse(raw).map_err(|e| StackBranchError::Internal(format!("anchor branch id: {e}")))
+    BranchId::try_from(raw)
+        .map_err(|e| StackBranchError::Internal(format!("anchor branch id: {e}")))
 }
 
 #[cfg(test)]

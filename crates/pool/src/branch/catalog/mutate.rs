@@ -203,6 +203,7 @@ impl BranchStore {
                     return Err(err);
                 }
             };
+        let initialize_children = branch::view::initialize_child_index(&snap)?;
         let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let base_generation = match resolved_as_of_gen {
             Some(g) => g,
@@ -243,6 +244,15 @@ impl BranchStore {
                 keys::fork_timestamp_key(&branch_ref),
                 Vec::new(),
             ));
+        }
+        if initialize_children {
+            ops.push(OwnedKvOp::Put(
+                branch::view::CHILD_READY.to_vec(),
+                Vec::new(),
+            ));
+        }
+        if let Some(edge) = branch::view::child_edge(&branch_ref) {
+            ops.push(OwnedKvOp::Put(edge, Vec::new()));
         }
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
         ops.push(scoped_branch_pin(
@@ -295,7 +305,6 @@ impl BranchStore {
         }
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
-        drop(snap_check);
         if matches!(branch_ref.scope, BranchScope::Database(_)) {
             return Err(Error::InvalidArgument(
                 "database branches require the RDB owner".into(),
@@ -307,22 +316,16 @@ impl BranchStore {
             ));
         }
         if branch_ref.status != BranchStatus::Deleted {
-            let active_branches = self.list_branches(None)?;
-            for other in &active_branches {
-                if other.branch_id != req.branch_id
-                    && other.status != BranchStatus::Deleted
-                    && other.parent_branch.as_ref() == Some(&req.branch_id)
-                {
-                    return Err(Error::Conflict(
-                        format!(
-                            "cannot delete branch '{}' while child branch '{}' is retained",
-                            req.branch_id, other.branch_id
-                        )
-                        .into(),
-                    ));
-                }
+            if branch::view::has_live_child(&snap_check, &req.branch_id)? {
+                return Err(Error::Conflict(
+                    format!(
+                        "cannot delete branch '{}' while a child branch is retained",
+                        req.branch_id
+                    )
+                    .into(),
+                ));
             }
-
+            drop(snap_check);
             // Durable fence: mark branch as Deleted in catalog BEFORE deleting any overlay keys.
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
@@ -425,6 +428,31 @@ impl BranchStore {
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
             OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
         ];
+        // Catalog lock excludes forks. Hold the parent stripe through removal
+        // so a concurrent writer cannot repopulate history after the drain.
+        // The child stripe is already held, and the two can alias.
+        let parent = branch_ref.parent_branch.as_ref().filter(|id| !id.is_main());
+        let _parent = parent
+            .filter(|id| {
+                keys::branch_lock_shard(id) != keys::branch_lock_shard(&branch_ref.branch_id)
+            })
+            .map(lock_overlay);
+        if let (Some(parent), Some(edge)) = (parent, branch::view::child_edge(branch_ref)) {
+            let snap = self.store.snapshot()?;
+            if branch::view::child_index_ready(&snap)? {
+                let children = snap.scan_prefix(&branch::view::child_prefix(parent), None, 2)?;
+                if matches!(children.entries.as_slice(), [(only, _)] if only == &edge)
+                    && !matches!(
+                        get_branch_from_snapshot(&snap, parent)?.scope,
+                        BranchScope::Database(_)
+                    )
+                {
+                    drop(snap);
+                    self.delete_prefix_batches(&keys::branch_ohist_branch_prefix(parent))?;
+                }
+            }
+            final_ops.push(OwnedKvOp::Delete(edge));
+        }
         final_ops.extend(scoped_pins.into_iter().map(OwnedKvOp::Delete));
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();

@@ -2,7 +2,9 @@
 //! Main-trunk change scans and bounded history index backfill.
 
 use super::BranchStore;
-use crate::branch::commit::{commit_conditional_branch_ops, lock_catalog};
+use crate::branch::commit::{
+    OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog,
+};
 use branch::{
     BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
     DEFAULT_BACKFILL_BATCH, keys,
@@ -64,11 +66,49 @@ impl BranchStore {
     /// without the ready marker, guaranteeing zero writes on unbranched stores.
     pub fn backfill_history_index_if_needed(&self) -> Result<()> {
         let snap = self.store.snapshot()?;
+        if !branch::view::child_index_ready(&snap)? && snap.may_contain_prefix(keys::META) {
+            self.backfill_child_edges()?;
+        }
         if !branch::needs_history_index_backfill(&snap)? {
             return Ok(());
         }
         drop(snap);
         self.backfill_history_index()?;
+        Ok(())
+    }
+
+    // Serialize with catalog publication. A restart can safely replay any
+    // prefix of these idempotent puts before publishing the ready marker.
+    fn backfill_child_edges(&self) -> Result<()> {
+        let _catalog = lock_catalog();
+        let snap = self.store.snapshot()?;
+        if branch::view::child_index_ready(&snap)? {
+            return Ok(());
+        }
+        let limit = self
+            .backfill_batch_limit(DEFAULT_BACKFILL_BATCH)
+            .min(self.store.limits().max_write_operations)
+            .max(1);
+        let mut ops = Vec::with_capacity(limit);
+        let mut found = false;
+        crate::scan_prefix_paged(&snap, keys::META).visit(|_, raw| {
+            found = true;
+            if let Some(edge) = branch::view::child_edge(&branch::decode_ref(raw)?) {
+                ops.push(OwnedKvOp::Put(edge, Vec::new()));
+                if ops.len() == limit {
+                    commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+                    ops.clear();
+                }
+            }
+            Ok(())
+        })?;
+        if found {
+            ops.push(OwnedKvOp::Put(
+                branch::view::CHILD_READY.to_vec(),
+                Vec::new(),
+            ));
+            commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+        }
         Ok(())
     }
 

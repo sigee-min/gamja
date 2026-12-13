@@ -7,22 +7,17 @@
 
 use super::BranchOverlayView;
 use crate::branch::{
-    catalog::read_internal_state_snap,
     commit::{commit_kv_ops, lock_overlay},
     keys as pool_keys,
 };
 use branch::{
-    codec::{State, encode_branch_rewrite},
     keys,
-    view::{OverlaySnapshot, has_live_child, stored_branch_from_snapshot},
+    view::{OverlaySnapshot, OverlayWrite},
 };
-use contracts::{
-    branch::BranchStatus,
-    storage::{check_tkv1_transfer, tkv1_put_batch_bytes},
-};
+use contracts::storage::{check_tkv1_transfer, tkv1_put_batch_bytes};
 use model::{Error, PreparedReceipt, Result};
 use parking_lot::MutexGuard;
-use std::{collections::HashSet, hash::Hash};
+use std::hash::Hash;
 use volume::{KvOp, Snapshot, budget::WriteCost};
 
 impl BranchOverlayView {
@@ -200,39 +195,18 @@ impl OverlayMutation<'_> {
                 validate_user_key(key.as_ref())?;
             }
         }
-        let branch_id = branch_id.clone();
         let store = view.inner.store();
         let overlay_snap = view.inner.snapshot()?;
         let snap = overlay_snap.store_snapshot();
-        let (mut meta, stored) = stored_branch_from_snapshot(snap, &branch_id)?;
-        if meta.status != BranchStatus::Active {
-            return Err(Error::Conflict(
-                format!("branch '{branch_id}' is not active").into(),
-            ));
-        }
+        let mut write = OverlayWrite::open(snap, branch_id, view.frame_format.current(), || {
+            Error::Conflict(format!("branch '{branch_id}' is not active").into())
+        })?;
         let inspected = inspect(&overlay_snap)?;
-        let state_key = keys::branch_state_key(&branch_id);
-        let mut state = read_internal_state_snap(snap, &branch_id, meta.base_generation)?;
-        let write_gen = contracts::branch_cow::next_history_generation(
-            branch::view::effective_latest_gen(snap)?,
-            state.last_overlay_gen,
-        )?;
-
-        let has_children = has_live_child(snap, &branch_id)?;
-        let meta_key = keys::branch_meta_key(&branch_id);
-        let tombstone = keys::encode_tombstone();
-        // Read the frame format once per batch and use it for both sizing and commit.
-        let frame_format = view.frame_format.current();
-        // The overlay count is a fixed-width field in the encoded catalog entry.
-        let catalog_bytes = meta_key.len()
-            + encode_branch_rewrite(&meta, stored, frame_format)?.len()
-            + state_key.len()
-            + State::ENCODED_BYTES;
         let budget = BatchBudget {
             snap,
-            branch_id: &branch_id,
-            has_children,
-            catalog_bytes,
+            branch_id,
+            has_children: write.retains_history(),
+            catalog_bytes: write.catalog_bytes()?,
             limit: store.limits().write_limit(),
             tkv1_limit: view.bridge.tkv1_transfer_limit(),
         };
@@ -263,57 +237,12 @@ impl OverlayMutation<'_> {
                 }
             }
         };
-        let mut added_keys = 0u64;
-        let mut seen_new_keys = HashSet::new();
-        let mut recorded_hist = HashSet::new();
-        let mut encoded_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(accepted);
-        for (key, value_opt) in ops.take(accepted).chain(deferred) {
-            let user_key = key.as_ref();
-            let okey = keys::branch_overlay_key(&branch_id, user_key)?;
-            let existing = if has_children && recorded_hist.insert(key) {
-                let prev = snap.get_with(&okey, |raw| {
-                    let _ = keys::decode_overlay_value(raw)?;
-                    Ok(raw.to_vec())
-                })?;
-                if prev.is_none() && seen_new_keys.insert(okey.clone()) {
-                    added_keys = added_keys.saturating_add(1);
-                }
-                let hist_val = prev.unwrap_or_else(|| keys::encode_absent().to_vec());
-                encoded_entries.push((
-                    keys::branch_ohist_key(&branch_id, user_key, write_gen)?,
-                    hist_val,
-                ));
-                true
-            } else {
-                false
-            };
-            if !existing
-                && !seen_new_keys.contains(&okey)
-                && snap.get_with(&okey, |_| Ok(()))?.is_none()
-            {
-                seen_new_keys.insert(okey.clone());
-                added_keys = added_keys.saturating_add(1);
-            }
-            let encoded_val = match value_opt {
-                Some(val) => keys::encode_live_value(val)?,
-                None => tombstone.to_vec(),
-            };
-            encoded_entries.push((okey, encoded_val));
+        for (key, value) in ops.take(accepted).chain(deferred) {
+            write.stage(key, value)?;
         }
+        let entries = write.finish()?;
         drop(overlay_snap);
-
-        meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
-        let encoded_meta = encode_branch_rewrite(&meta, stored, frame_format)?;
-        state.last_overlay_gen = write_gen;
-        let encoded_state = state.encode();
-
-        let mut kv_ops = Vec::with_capacity(encoded_entries.len() + 2);
-        for (okey, val) in &encoded_entries {
-            kv_ops.push(KvOp::Put(okey.as_slice(), val.as_slice()));
-        }
-        kv_ops.push(KvOp::Put(meta_key.as_slice(), encoded_meta.as_slice()));
-        kv_ops.push(KvOp::Put(state_key.as_slice(), encoded_state.as_slice()));
-
+        let kv_ops: Vec<_> = entries.iter().map(|(k, v)| KvOp::Put(k, v)).collect();
         commit_kv_ops(store, view.bridge.as_ref(), &kv_ops)?;
         Ok(BatchOutcome {
             accepted,

@@ -376,11 +376,10 @@ pub fn create_branch_meta(
 ) -> BranchId {
     let bid = BranchId::parse(name).expect("valid branch id");
     let parent_branch = parent.map(|p| BranchId::parse(p).expect("valid parent id"));
-    let stamp_marker = store
-        .snapshot()
-        .ok()
-        .and_then(|snap| branch::should_stamp_ready_marker(&snap).ok())
-        .unwrap_or(false);
+    let snap = store.snapshot().expect("branch fixture snapshot");
+    let stamp_marker = branch::should_stamp_ready_marker(&snap).expect("history readiness");
+    let initialize_children = branch::view::initialize_child_index(&snap).expect("child readiness");
+    drop(snap);
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
             let base_generation = base_gen.unwrap_or_else(|| tx.generation());
@@ -403,6 +402,25 @@ pub fn create_branch_meta(
                 &branch_pin_key(base_generation, &bid),
                 &base_generation.to_be_bytes(),
             )?;
+            if initialize_children {
+                tx.put(branch::view::CHILD_READY, &[])?;
+            }
+            if let Some(edge) = branch::view::child_edge(&meta)
+                && let Some(parent) = &meta.parent_branch
+            {
+                let parent_state = tx
+                    .get(&branch::keys::branch_state_key(parent))?
+                    .as_deref()
+                    .map(branch::State::decode)
+                    .transpose()?
+                    .unwrap_or_default();
+                let state = branch::State {
+                    base_target_overlay_gen: parent_state.last_overlay_gen,
+                    ..Default::default()
+                };
+                tx.put(&branch::keys::branch_state_key(&bid), &state.encode())?;
+                tx.put(&edge, &[])?;
+            }
             if stamp_marker {
                 tx.put(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
             }

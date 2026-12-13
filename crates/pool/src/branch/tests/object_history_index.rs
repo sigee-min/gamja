@@ -507,3 +507,51 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn child_index_rebuild_protects_existing_cuts_and_leaf_skips_sibling_metadata() -> model::Result<()>
+{
+    use super::{BranchScope, create_branch};
+    use branch::{
+        keys::{branch_meta_key, branch_ohist_branch_prefix},
+        view::{CHILD_READY, child_edge},
+    };
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("child-index.img"), 32 << 20);
+    let branches = BranchStore::new(
+        store.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let scope = BranchScope::Bucket("data".into());
+    let parent = BranchId::parse("p")?;
+    let leaf = BranchId::parse("p/leaf")?;
+    create_branch(&branches, &parent, None, scope.clone())?;
+    let child = create_branch(&branches, &leaf, Some(&parent), scope)?;
+    let edge = child_edge(&child).unwrap();
+    // Simulate a catalog predating the child index.
+    store.transaction(|tx| {
+        tx.delete(CHILD_READY)?;
+        tx.delete(&edge)
+    })?;
+    let view = branches.open_view(&parent, None)?;
+    view.put(b"before", b"backfill")?;
+    branches.backfill_history_index_if_needed()?;
+    assert!(store.get(&edge)?.is_some());
+    view.put(b"after", b"backfill")?;
+    let child_view = branches.open_view(&leaf, None)?;
+    for key in [b"before".as_slice(), b"after"] {
+        assert_eq!(child_view.get(key)?, None);
+    }
+    let unrelated = branch_meta_key(&BranchId::parse("sibling")?);
+    store.transaction(|tx| tx.put(&unrelated, b"invalid"))?;
+    child_view.put(b"leaf", b"ok")?;
+    assert!(
+        store
+            .snapshot()?
+            .scan_prefix(&branch_ohist_branch_prefix(&leaf), None, 1)?
+            .entries
+            .is_empty()
+    );
+    store.transaction(|tx| tx.delete(&unrelated))?;
+    Ok(())
+}
