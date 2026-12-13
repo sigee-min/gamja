@@ -25,7 +25,7 @@ impl AutoRagIndexer<'_> {
         object_key: &str,
         prev_record: Option<&DocChunkIndexRecord>,
     ) -> Result<u64> {
-        use crate::auto_rag::publication::{Plan, Publication};
+        use crate::auto_rag::publication::{Admission, Plan, Publication};
         let owner = self.target.publication_owner()?;
         let schema = self
             .target
@@ -37,7 +37,7 @@ impl AutoRagIndexer<'_> {
             policy,
             bucket,
             key: object_key,
-            generation: 0,
+            admission: Admission::Standalone,
             repair: false,
         };
         let seen = publication.observe()?;
@@ -74,16 +74,7 @@ impl AutoRagIndexer<'_> {
         }
         let pk = object_partition_key(bucket, object_key);
         let mut ops = Vec::new();
-        for row in query_object_items(self.target, schema, &pk)? {
-            for (attr, expected) in [
-                (chunk_fields::POLICY_ID, policy.policy_id.as_str()),
-                (chunk_fields::BUCKET, bucket),
-                (chunk_fields::OBJECT_KEY, object_key),
-            ] {
-                if !matches!(row.get(attr),Some(AttributeValue::S(value)) if value==expected) {
-                    return Err(Error::conflict("foreign Auto-RAG chunk"));
-                }
-            }
+        for row in query_owned_items(self.target, schema, &pk, policy, bucket, object_key)? {
             ops.push(BatchWriteOp::Delete(TableKey::from_item(
                 &row,
                 &schema.key_schema,
@@ -91,6 +82,31 @@ impl AutoRagIndexer<'_> {
         }
         Ok(ops)
     }
+}
+
+/// Validate every slot before either reuse or stale-slot deletion. The
+/// revision CAS protects against later writers, not a prior foreign owner.
+pub(super) fn query_owned_items(
+    target: &dyn AutoRagTableTarget,
+    schema: &TableSchema,
+    pk: &str,
+    policy: &AutoRagPolicy,
+    bucket: &str,
+    object_key: &str,
+) -> Result<Vec<Item>> {
+    let rows = query_object_items(target, schema, pk)?;
+    for row in &rows {
+        for (attr, expected) in [
+            (chunk_fields::POLICY_ID, policy.policy_id.as_str()),
+            (chunk_fields::BUCKET, bucket),
+            (chunk_fields::OBJECT_KEY, object_key),
+        ] {
+            if !matches!(row.get(attr),Some(AttributeValue::S(value)) if value==expected) {
+                return Err(Error::conflict("foreign Auto-RAG chunk"));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// A queried row with shareable payload buffers and the remaining attributes intact.

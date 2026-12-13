@@ -133,7 +133,7 @@ impl AutoRagWorker {
     ) -> Result<ExecutedOutcome> {
         use super::{
             IndexObjectRequest,
-            publication::{Plan, Publication},
+            publication::{Admission, Plan, Publication},
         };
         let schema = match target_table_id {
             Some(tid) => self.table_target.get_table_schema_by_id(tid)?,
@@ -148,7 +148,7 @@ impl AutoRagWorker {
             policy,
             bucket: &event.bucket,
             key: &event.object_key,
-            generation,
+            admission: Admission::Worker(generation),
             repair,
         };
         let seen = publication.observe()?;

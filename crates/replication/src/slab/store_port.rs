@@ -41,8 +41,13 @@ impl SlabPort for SlabFabric {
             Ok(ptr)
         })
     }
-    fn local_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
-        Ok(self.acquisition_marker(token))
+    fn fence_local_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+        let wal = self
+            .wal
+            .as_ref()
+            .ok_or_else(|| Error::conflict("acquisition requires MetaWal"))?;
+        self.checkpoint_wal_if_needed()?;
+        wal.fence_local_acquisition(&self.cas, token)
     }
 
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
@@ -337,12 +342,10 @@ impl SlabFabric {
     /// Only the approved Prepared -> Abandoned(None) transition proves
     /// no pin was acquired. Persist its negative decision against late pins.
     pub fn fence_unacquired(&self, token: [u8; 32]) -> Result<()> {
-        let wal = self
-            .wal
-            .as_ref()
-            .ok_or_else(|| Error::conflict("acquisition requires MetaWal"))?;
-        self.checkpoint_wal_if_needed()?;
-        wal.fence_unacquired(&self.cas, token)
+        if self.fence_local_acquisition(&token)?.is_some() {
+            return Err(Error::corruption("pin contradicts abandoned prepare"));
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

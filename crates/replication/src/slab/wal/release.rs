@@ -8,26 +8,29 @@ pub(super) fn absent_key(token: [u8; 32]) -> [u8; 32] {
 }
 
 impl MetaWal {
-    pub(in crate::slab) fn fence_unacquired(&self, cas: &CasIndex, token: [u8; 32]) -> Result<()> {
+    pub(in crate::slab) fn fence_local_acquisition(
+        &self,
+        cas: &CasIndex,
+        token: &[u8; 32],
+    ) -> Result<Option<ExtentPtr>> {
         let mut st = self.state.lock();
         self.ensure_not_fenced()?;
-        if cas.acquisitions.lock().contains_key(&token) {
-            return Err(Error::corruption("pin contradicts abandoned prepare"));
+        if let Some(ptr) = cas.acquisitions.lock().get(token).copied() {
+            return Ok(Some(ptr));
         }
-        let token = absent_key(token);
+        let token = absent_key(*token);
         let mut applied = cas.release_tokens.lock();
         if !applied.contains(&token) {
             let mut w = BinaryWriter::with_capacity(96);
             encode_frame_with(&mut w, &mut HashSet::new(), |w, _| {
                 w.write_u32_be(1);
-                w.write_u8(crate::slab::wal_codec::OP_RELEASE_TOKEN);
-                w.write_bytes(&token);
+                crate::slab::wal_codec::encode_release_token(w, &token);
                 Ok(())
             })?;
             self.write_and_sync(&mut st, w.as_bytes())?;
             applied.insert(token);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Atomically applies replay-safe idempotent releases under the canonical lock order

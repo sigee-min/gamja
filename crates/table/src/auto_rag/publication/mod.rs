@@ -71,6 +71,12 @@ fn object_id(bucket: &str, key: &str) -> [u8; 32] {
     digest(object_partition_key(bucket, key).as_bytes())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    Standalone,
+    Worker(u64),
+}
+
 pub(super) struct Publication<'a> {
     pub owner: &'a TableEngine,
     pub target: &'a dyn AutoRagTableTarget,
@@ -78,12 +84,13 @@ pub(super) struct Publication<'a> {
     pub policy: &'a AutoRagPolicy,
     pub bucket: &'a str,
     pub key: &'a str,
-    pub generation: u64,
+    pub admission: Admission,
     pub repair: bool,
 }
 
 pub(super) struct Observation {
-    hidden: Option<contracts::table::TableGeneration>,
+    generation: u64,
+    binding: Option<target::Binding>,
     expected: TargetRevision,
     prior: [u8; 32],
     policy: Option<Vec<u8>>,
@@ -99,6 +106,32 @@ pub(super) struct Plan {
 }
 
 impl Publication<'_> {
+    fn local_binding(&self, snap: &volume::Snapshot) -> Result<target::Binding> {
+        if self.schema.name != self.policy.target_table {
+            return Err(PolicyRevisionSuperseded.into_error());
+        }
+        let meta = snap.get_with(
+            &crate::engine::global_table_generation_key(self.schema.id)?,
+            contracts::table::TableGeneration::decode,
+        )?;
+        if let Some(ref g) = meta {
+            if g.provider_fingerprint != self.policy.provider_fingerprint() {
+                return Err(PolicyRevisionSuperseded.into_error());
+            }
+            if g.activated_at_ms.is_none() {
+                if g.n == 0 {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                return Ok(target::Binding::Hidden(g.clone()));
+            }
+        }
+        let name = contracts::table::TableName::parse(&self.policy.target_table)?;
+        if self.target.get_table_schema_by_name(&name)?.id != self.schema.id {
+            return Err(PolicyRevisionSuperseded.into_error());
+        }
+        Ok(target::Binding::Serving(meta))
+    }
+
     pub fn observe(&self) -> Result<Observation> {
         let expected = self
             .target
@@ -110,19 +143,41 @@ impl Publication<'_> {
             .map(|v| v.to_vec());
         let job = snap.get(&job_key(self.bucket))?.map(|v| v.to_vec());
         let current = load_policy_snap(&snap, &self.policy.policy_id)?;
-        let mut hidden = None;
-        if let Some(job) = job
+        let matching_job = job
             .as_deref()
             .map(decode_bucket_job)
             .transpose()?
-            .filter(|j| j.policy_id == self.policy.policy_id)
-        {
+            .filter(|j| j.policy_id == self.policy.policy_id);
+        let (generation, binding) = match self.admission {
+            Admission::Worker(n) => {
+                if current.is_none() {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                // Local workers without a routing job can verify the requested
+                // generation directly against the same catalog as the indexer.
+                let local = matching_job.is_none()
+                    && self
+                        .target
+                        .publication_owner()
+                        .is_ok_and(|target| Arc::ptr_eq(target.store(), self.owner.store()));
+                let binding = local.then(|| self.local_binding(&snap)).transpose()?;
+                if binding.as_ref().is_some_and(|b| b.generation() != n) {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                (n, binding)
+            }
+            Admission::Standalone => {
+                let bound = self.local_binding(&snap)?;
+                (bound.generation(), Some(bound))
+            }
+        };
+        if let Some(job) = matching_job {
             let serving =
-                job.active_table_id == self.schema.id && job.active_generation == self.generation;
+                job.active_table_id == self.schema.id && job.active_generation == generation;
             let pending = job
                 .pending_generation
                 .as_ref()
-                .is_some_and(|p| p.table_id == self.schema.id && p.generation == self.generation);
+                .is_some_and(|p| p.table_id == self.schema.id && p.generation == generation);
             if !(serving || pending)
                 || current
                     .as_ref()
@@ -135,19 +190,9 @@ impl Publication<'_> {
         {
             // Standalone hidden generations have no bucket job. Only the
             // generation's bound provider may differ from the serving policy.
-            if self.generation == 0
-                || self.schema.name != self.policy.target_table
-                || !self
-                    .target
-                    .publication_owner()
-                    .is_ok_and(|target| Arc::ptr_eq(target.store(), self.owner.store()))
-            {
+            if !matches!(binding, Some(target::Binding::Hidden(_))) {
                 return Err(PolicyRevisionSuperseded.into_error());
             }
-            let binding = snap.get_with(
-                &crate::engine::global_table_generation_key(self.schema.id)?,
-                contracts::table::TableGeneration::decode,
-            )?;
             // The fingerprint covers the provider ID and dimensions. Keep
             // endpoint, credentials and all other policy fields byte-for-byte.
             current.provider_id.clone_from(&self.policy.provider_id);
@@ -155,26 +200,15 @@ impl Publication<'_> {
             {
                 active.dimensions = next.dimensions;
             }
-            if current != *self.policy
-                || binding.as_ref().is_none_or(|g| {
-                    g.n != self.generation
-                        || g.activated_at_ms.is_some()
-                        || g.provider_fingerprint != self.policy.provider_fingerprint()
-                })
-            {
+            if current != *self.policy {
                 return Err(PolicyRevisionSuperseded.into_error());
             }
-            hidden = binding;
         }
-        let idx = idx_key_for_generation(
-            &self.policy.policy_id,
-            self.generation,
-            self.bucket,
-            self.key,
-        );
+        let idx = idx_key_for_generation(&self.policy.policy_id, generation, self.bucket, self.key);
         let prior = digest(snap.get(&idx)?.as_deref().unwrap_or_default());
         Ok(Observation {
-            hidden,
+            generation,
+            binding,
             expected,
             prior,
             policy,
@@ -204,7 +238,7 @@ impl Publication<'_> {
             policy: self.policy.policy_id.clone(),
             bucket: self.bucket.into(),
             key: self.key.into(),
-            generation: self.generation,
+            generation: seen.generation,
             repair: self.repair,
             table: self.schema.id,
             expected: seen.expected,
@@ -272,7 +306,7 @@ impl Publication<'_> {
                 next: intent.next,
                 ops: plan.ops,
                 schema: Some(self.schema),
-                hidden: seen.hidden,
+                binding: seen.binding,
             })
         })();
         if let Err(err) = result
@@ -338,7 +372,7 @@ impl Intent {
                 next: cancel,
                 ops: Vec::new(),
                 schema: None,
-                hidden: None,
+                binding: None,
             })?;
             revision = cancel;
         }

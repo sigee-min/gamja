@@ -10,13 +10,46 @@ use contracts::table::MAX_BATCH_WRITE_ITEMS;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TargetRevision(pub(crate) [u8; 32]);
 
+pub(crate) enum Binding {
+    Serving(Option<contracts::table::TableGeneration>),
+    Hidden(contracts::table::TableGeneration),
+}
+
+impl Binding {
+    pub(super) fn generation(&self) -> u64 {
+        match self {
+            Self::Serving(None) => 0,
+            Self::Serving(Some(g)) | Self::Hidden(g) => g.n,
+        }
+    }
+
+    fn guard(&self, tx: &mut TableWriteTx, schema: &TableSchema) -> Result<()> {
+        let generation = crate::engine::global_table_generation_key(schema.id)?;
+        let expected = match self {
+            Self::Serving(meta) => {
+                let name = crate::engine::global_table_name_key(&schema.name)?;
+                if !tx.value_equals(&name, &schema.id.get().to_be_bytes())? {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                tx.guard_key(&name, None)?;
+                meta.as_ref()
+            }
+            Self::Hidden(g) => Some(g),
+        };
+        if tx.get(&generation)? != expected.map(|g| g.encode()).transpose()? {
+            return Err(PolicyRevisionSuperseded.into_error());
+        }
+        tx.guard_key(&generation, None)
+    }
+}
+
 pub struct TargetChange<'a> {
     pub(crate) table: TableId,
     pub(crate) object: [u8; 32],
     pub(crate) expected: TargetRevision,
     pub(crate) next: TargetRevision,
     pub(crate) ops: Vec<BatchWriteOp>,
-    pub(crate) hidden: Option<contracts::table::TableGeneration>,
+    pub(crate) binding: Option<Binding>,
     pub(crate) schema: Option<&'a TableSchema>,
 }
 
@@ -80,12 +113,8 @@ impl TableEngine {
                 return Err(Error::conflict("Auto-RAG target revision changed"));
             }
             tx.guard_key(&key, None)?;
-            if let Some(binding) = &change.hidden {
-                let generation = crate::engine::global_table_generation_key(table)?;
-                if !tx.value_equals(&generation, &binding.encode()?)? {
-                    return Err(PolicyRevisionSuperseded.into_error());
-                }
-                tx.guard_key(&generation, None)?;
+            if let Some(binding) = &change.binding {
+                binding.guard(tx, change.schema.ok_or(Error::NotFound)?)?;
             }
             tx.journal_publication(pins::Journal::new(self, table, change.next, &key))?;
             self.limit_table_write_ops(tx)?;

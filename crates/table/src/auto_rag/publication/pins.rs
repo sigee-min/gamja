@@ -27,6 +27,14 @@ fn local_token(table: TableId, operation: TargetRevision, ordinal: u32) -> [u8; 
     digest(&[prefix(table, operation).as_slice(), &ordinal.to_be_bytes()].concat())
 }
 
+#[cfg(test)]
+type PinPause = Box<dyn FnOnce([u8; 32], &[u8])>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_LOCAL_PIN: std::cell::Cell<Option<PinPause>> = const { std::cell::Cell::new(None) };
+}
+
 impl Journal {
     pub(super) fn new(
         engine: &TableEngine,
@@ -91,10 +99,12 @@ impl Journal {
         if !applied {
             return Err(Error::conflict("stale Auto-RAG acquisition"));
         }
-        let ptr = self
-            .engine
-            .slab_port()
-            .acquire_local(local_token(self.table, self.operation, ordinal), raw)?;
+        let token = local_token(self.table, self.operation, ordinal);
+        #[cfg(test)]
+        if let Some(pause) = BEFORE_LOCAL_PIN.take() {
+            pause(token, raw);
+        }
+        let ptr = self.engine.slab_port().acquire_local(token, raw)?;
         if ptr.content_id != content {
             return Err(Error::corruption("Auto-RAG acquisition mismatch"));
         }
@@ -160,7 +170,7 @@ impl TableEngine {
                         };
                         let token = local_token(table, operation, ordinal);
                         if !published
-                            && let Some(ptr) = self.slab_port().local_acquisition(&token)?
+                            && let Some(ptr) = self.slab_port().fence_local_acquisition(&token)?
                         {
                             if ptr.content_id != ContentId(*content) {
                                 return Err(Error::corruption(

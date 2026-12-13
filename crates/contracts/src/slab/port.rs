@@ -95,7 +95,9 @@ pub trait SlabPort: Send + Sync {
     fn acquire_local(&self, _token: [u8; 32], _raw: &[u8]) -> Result<ExtentPtr> {
         Err(Error::FeatureNotActive)
     }
-    fn local_acquisition(&self, _token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+    /// Return an existing receipt or durably prevent any later acquisition
+    /// of this token. A missing receipt alone cannot authorize cleanup.
+    fn fence_local_acquisition(&self, _token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
         Err(Error::FeatureNotActive)
     }
 
@@ -200,7 +202,7 @@ macro_rules! delegate_slab_port {
                     (**self).put_idempotent(id,raw,approve)
                 }
                 fn acquire_local(&self,token:[u8;32],raw:&[u8])->Result<ExtentPtr>{(**self).acquire_local(token,raw)}
-                fn local_acquisition(&self,token:&[u8;32])->Result<Option<ExtentPtr>>{(**self).local_acquisition(token)}
+                fn fence_local_acquisition(&self,token:&[u8;32])->Result<Option<ExtentPtr>>{(**self).fence_local_acquisition(token)}
                 fn put(&self, raw: &[u8]) -> Result<ExtentPtr> { (**self).put(raw) }
                 fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
                     (**self).put_batch(chunks)
