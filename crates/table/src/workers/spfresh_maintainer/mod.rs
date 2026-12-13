@@ -61,10 +61,12 @@ impl<'a> SpfreshMaintainer<'a> {
             kind: WriteOpKind::VectorCompact,
         };
         self.engine.bridge.before_write(&ctx)?;
+        self.engine.recover_lire(&ctx)?;
 
         let delta_tracker = self.engine.vec_delta_tracker(table_id, target.vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
 
+        let generation = self.engine.posting_generation(table_id).upgradable_read();
         let snap = self.engine.store.snapshot()?;
         let index_state =
             load_index_state(&snap, self.engine.slab_port().as_ref(), &target, config)?;
@@ -88,6 +90,7 @@ impl<'a> SpfreshMaintainer<'a> {
                 )?;
                 let post_gen = self.engine.store.generation()?;
                 delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+                drop(generation);
                 self.engine.bridge.after_commit(&ctx, post_gen)?;
             } else {
                 delta_tracker
@@ -115,6 +118,7 @@ impl<'a> SpfreshMaintainer<'a> {
             )?;
             let post_gen = self.engine.store.generation()?;
             delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+            drop(generation);
             self.engine.bridge.after_commit(&ctx, post_gen)?;
             return Ok(CompactVectorsResp {
                 compacted_vectors: index_state.old_manifest.vector_count,
@@ -160,11 +164,13 @@ impl<'a> SpfreshMaintainer<'a> {
             removed_cold_ptrs,
             index_state.retained_inventory,
         );
+        let generation = parking_lot::RwLockUpgradableReadGuard::upgrade(generation);
         persist_mutation_batches(self.engine, &target, &ctx, &plan, &mut state)?;
         self.record_perf_metrics(&outcome, &state);
 
         let post_gen = self.engine.store.generation()?;
         delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+        drop(generation);
         self.engine.bridge.after_commit(&ctx, post_gen)?;
         Ok(CompactVectorsResp {
             compacted_vectors: vector_count,

@@ -46,6 +46,9 @@ pub struct PostingList {
     pub rabitq1_codes: Vec<u8>,
     pub std_codes: Vec<u8>,
     pub std_metas: Vec<u8>,
+    /// Present only after decoding a sealed codes frame.
+    pub(crate) raw_chunk_vecs: u32,
+    pub(crate) raw_digests: Vec<model::ChunkId>,
     pub raw_vecs: Vec<u8>,
 }
 
@@ -83,6 +86,8 @@ impl PostingList {
             rabitq1_codes: Vec::new(),
             std_codes: Vec::new(),
             std_metas: Vec::new(),
+            raw_chunk_vecs: 0,
+            raw_digests: Vec::new(),
             raw_vecs: Vec::new(),
         }
     }
@@ -141,6 +146,7 @@ impl PostingList {
             .saturating_add(self.rabitq1_codes.capacity())
             .saturating_add(self.std_codes.capacity())
             .saturating_add(self.std_metas.capacity())
+            .saturating_add(self.raw_digests.capacity() * size_of::<model::ChunkId>())
             .saturating_add(self.raw_vecs.capacity())
     }
 }

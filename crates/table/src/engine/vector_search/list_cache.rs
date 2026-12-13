@@ -14,7 +14,6 @@ pub(super) const LIST_CACHE_SHARDS: usize = 16;
 #[derive(Clone)]
 pub(super) struct CachedPostingEntry {
     pub(super) list: Arc<PostingList>,
-    pub(super) raw_stored: Option<Vec<u8>>,
 }
 
 /// Bounded hot posting-list cache with lock-free read-hit CLOCK (second-chance) eviction.

@@ -166,7 +166,6 @@ impl CachedSpfreshIndex {
         struct PendingListMeta {
             list_id: PostingListId,
             payload: PendingListPayload,
-            raw_stored: Option<Vec<u8>>,
         }
         let mut meta = Vec::with_capacity(missing.len());
         let mut slab_ptrs = Vec::new();
@@ -186,13 +185,7 @@ impl CachedSpfreshIndex {
             else {
                 continue;
             };
-            let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-            let raw_stored = snap.get_with(&raw_key, |v| Ok(v.to_vec()))?;
-            meta.push(PendingListMeta {
-                list_id,
-                payload,
-                raw_stored,
-            });
+            meta.push(PendingListMeta { list_id, payload });
         }
         if meta.is_empty() {
             return Ok(());
@@ -205,21 +198,23 @@ impl CachedSpfreshIndex {
         };
         let mut entries = Vec::with_capacity(meta.len());
         for info in meta {
-            let mut list = match info.payload {
-                PendingListPayload::Inline(raw) => PostingList::decode(&raw)?,
-                PendingListPayload::Slab(idx) => PostingList::decode(&fetched_slab[idx])?,
+            let list = match info.payload {
+                PendingListPayload::Inline(raw) => store_io::decode_hot_codes(&raw, info.list_id)?,
+                PendingListPayload::Slab(idx) => store_io::decode_hot_codes(
+                    fetched_slab
+                        .get(idx)
+                        .ok_or_else(|| model::Error::corruption("missing posting batch result"))?,
+                    info.list_id,
+                )?,
                 PendingListPayload::Multi(raw) => {
                     let bytes = decode_raw_or_slab(slab, &raw)?;
-                    PostingList::decode(&bytes)?
+                    store_io::decode_hot_codes(&bytes, info.list_id)?
                 }
             };
-            list.raw_vecs.clear();
-            list.raw_vecs.shrink_to_fit();
             entries.push((
                 info.list_id,
                 CachedPostingEntry {
                     list: Arc::new(list),
-                    raw_stored: info.raw_stored,
                 },
             ));
         }
@@ -242,8 +237,7 @@ impl CachedSpfreshIndex {
         let loaded =
             store_io::load_posting_list_codes_only(snap, slab, table_id, vidx_id, list_id)?;
         let entry = CachedPostingEntry {
-            list: Arc::new(loaded.list),
-            raw_stored: loaded.raw_stored,
+            list: Arc::new(loaded),
         };
         Ok(self.lists.get_or_insert(list_id, entry))
     }
@@ -269,7 +263,6 @@ fn nlist_hint(pk_index: &HashMap<Vec<u8>, PkPostingIndex>) -> usize {
 
 pub(crate) struct LoadedSearchList {
     pub(crate) list: Arc<PostingList>,
-    pub(crate) raw_stored: Option<Vec<u8>>,
     pub(crate) hot_raw_vecs: Option<bytes::Bytes>,
     pub(crate) is_cold: bool,
     pub(crate) cold_raw_chunks: HashMap<usize, bytes::Bytes>,
@@ -301,7 +294,6 @@ mod tests {
     fn mk_entry(cfg: &SpfreshConfig, lid: PostingListId) -> CachedPostingEntry {
         CachedPostingEntry {
             list: Arc::new(PostingList::new(cfg, lid, 1, vec![0.0; cfg.dim])),
-            raw_stored: None,
         }
     }
     fn mk_idx(max: usize, cold: &[PostingListId]) -> Result<CachedSpfreshIndex> {

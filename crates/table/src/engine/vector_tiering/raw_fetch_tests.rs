@@ -96,6 +96,12 @@ fn fixture(encoding: RawEncoding) -> Fixture {
     let mut config = SpfreshConfig::new(DIM, DistanceMetric::Cosine, QuantizerKind::RaBitQ4);
     config.raw_encoding = encoding;
     for list_id in [1, 2] {
+        let mut list = PostingList::new(&config, list_id, 1, vec![0.0; DIM]);
+        for slot in 0..CHUNKS_PER_LIST * CHUNK_VECS - 1 {
+            list.append_vector(slot as u64 + 1, 1, 0, &raw_vector(list_id, slot))
+                .unwrap();
+        }
+        let list = PostingList::decode(&list.encode_chunked(CHUNK_VECS as u32).unwrap()).unwrap();
         let raw_ptrs = (0..CHUNKS_PER_LIST)
             .map(|chunk| {
                 // The last chunk contains only one vector, exercising its partial boundary.
@@ -126,8 +132,7 @@ fn fixture(encoding: RawEncoding) -> Fixture {
         meta.insert(
             list_id,
             LoadedSearchList {
-                list: Arc::new(PostingList::new(&config, list_id, 1, vec![0.0; DIM])),
-                raw_stored: None,
+                list: Arc::new(list),
                 hot_raw_vecs: None,
                 is_cold: true,
                 cold_raw_chunks: HashMap::new(),
@@ -184,6 +189,10 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
         store.commit_kv_ops(
             &[
                 KvOp::Put(
+                    &keys::vec_raw_extent_key(table_id, vidx_id, hot_id)?,
+                    &hot.raw_vecs,
+                ),
+                KvOp::Put(
                     &keys::spfresh_dir_key(table_id, vidx_id)?,
                     &CentroidDirectory::new(cfg)?.encode()?,
                 ),
@@ -231,14 +240,14 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
             }
         );
 
-        let hot_raw = std::mem::take(&mut hot.raw_vecs);
-        cold.raw_vecs.clear();
+        let hot = PostingList::decode(&hot.encode()?)?;
+        let cold = PostingList::decode(&cold.encode_chunked(CHUNK_VECS as u32)?)?;
+        let snap = store.snapshot()?;
         let mut meta = HashMap::from([
             (
                 hot_id,
                 LoadedSearchList {
                     list: Arc::new(hot),
-                    raw_stored: Some(hot_raw),
                     hot_raw_vecs: None,
                     is_cold: false,
                     cold_raw_chunks: HashMap::new(),
@@ -248,7 +257,6 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
                 cold_id,
                 LoadedSearchList {
                     list: Arc::new(cold),
-                    raw_stored: None,
                     hot_raw_vecs: None,
                     is_cold: true,
                     cold_raw_chunks: HashMap::new(),
@@ -257,7 +265,13 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
         ]);
 
         let mut out = [[-99.0; DIM]; 4];
-        engine.fetch_raw_rerank_vectors(&cached, &mut meta, &targets, out.as_flattened_mut())?;
+        engine.fetch_raw_rerank_vectors(
+            (&snap, table_id, vidx_id),
+            &cached,
+            &mut meta,
+            &targets,
+            out.as_flattened_mut(),
+        )?;
         assert_eq!(out.map(|v| v.map(f32::to_bits)), expected);
         assert_eq!(slab.batches.lock().as_slice(), &[raw_ptrs]);
 
@@ -278,7 +292,13 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
         for target in [(hot_id, 2, 12), (cold_id, 2, 22)] {
             let mut out = [-99.0; DIM];
             assert!(matches!(
-                engine.fetch_raw_rerank_vectors(&cached, &mut meta, &[target], &mut out),
+                engine.fetch_raw_rerank_vectors(
+                    (&snap, table_id, vidx_id),
+                    &cached,
+                    &mut meta,
+                    &[target],
+                    &mut out
+                ),
                 Err(Error::Corruption(_))
             ));
             assert_eq!(out, [-99.0; DIM]);

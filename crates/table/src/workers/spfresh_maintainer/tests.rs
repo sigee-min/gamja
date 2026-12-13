@@ -1291,3 +1291,186 @@ fn cold_bytes_reopen_and_sparse_prune_and_table_delete() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
+    use crate::test_support::{K4TableCluster, assert_zero_residual_storage, vec_req};
+    use contracts::table::VectorSearchPort;
+
+    const ROOT: &str = "SPFRESH_LIRE_RECOVERY_ROOT";
+    const TAG: &str = "lire-append";
+    const DIM: usize = 1024;
+    let tid = TableId(720);
+    let vidx_id = keys::deterministic_index_id("vec-idx");
+    let mut first = vec![0.0; DIM];
+    first[0] = 1.0;
+    let mut second = vec![0.0; DIM];
+    second[1] = 1.0;
+    let query = vec_req(tid, "vec-idx", first.clone(), 2);
+    const DELETE_SHARD: usize = 3;
+    let b = tkey("b", Some(2));
+    let map = keys::spfresh_map_key(tid, vidx_id, &b.encode_composite_key()?)?;
+    let delta = keys::vec_delta_key(tid, vidx_id, &b)?;
+    let check = |engine: &TableEngine, shard: usize| -> Result<()> {
+        let result = engine.vector_query(&query)?;
+        assert!(result.probed_lists > 0);
+        let hits: Vec<_> = result.hits.into_iter().map(|h| (h.key, h.score)).collect();
+        let mut expected = vec![(tkey("a", Some(1)), 0.0)];
+        if shard != DELETE_SHARD {
+            expected.push((b.clone(), 1.0));
+        }
+        assert_eq!(hits, expected);
+        Ok(())
+    };
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            if shard % 2 == 1 {
+                engine.activate_vector_directory_format()?;
+            }
+            check(engine, shard)?;
+            let deleted_id = if shard == DELETE_SHARD {
+                let snap = engine.store().snapshot()?;
+                let entry = crate::engine::codec::SpfreshMapEntry::decode(
+                    &snap.get(&map)?.expect("replayed map"),
+                )?;
+                Some(keys::spfresh_id_key(tid, vidx_id, entry.record_id)?)
+            } else {
+                None
+            };
+            let report = SpfreshMaintainer::new(engine).maintain_once(tid, "vec-idx")?;
+            assert_eq!(
+                report.compacted_vectors,
+                if deleted_id.is_some() { 1 } else { 2 }
+            );
+            for replica in [engine, &cluster.follower_engines[shard]] {
+                check(replica, shard)?;
+                let snap = replica.store().snapshot()?;
+                if let Some(id) = &deleted_id {
+                    assert!(snap.get(&map)?.is_none());
+                    assert!(snap.get(id)?.is_none());
+                }
+                assert!(snap.get(&keys::lire_commit_key(tid)?)?.is_none());
+                for prefix in [
+                    keys::LireKeys::new(tid, vidx_id)?.prefix,
+                    keys::vec_delta_index_prefix(tid, vidx_id)?,
+                    keys::spfresh_dir_release_prefix(tid, vidx_id)?,
+                ] {
+                    assert!(snap.scan_prefix(&prefix, None, 1)?.entries.is_empty());
+                }
+                let retained =
+                    measure_retained_logical_bytes(&snap, cluster.slab.as_ref(), tid, vidx_id)?;
+                assert_eq!((retained.list_keys, retained.raw_keys), (1, 1));
+                assert_eq!(report.segment_bytes, retained.total_bytes());
+            }
+            engine.delete_table(tid)?;
+        }
+        assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+        assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
+        return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
+    }
+
+    let mut cluster = K4TableCluster::new(TAG)?;
+    assert!(cluster.shard_count() >= 4);
+    for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+        engine.create_table(&full_schema(
+            tid,
+            TAG,
+            QuantizationKind::Float32,
+            DIM as u16,
+            1,
+        ))?;
+        put(
+            engine,
+            tid,
+            make_item("a", 1, 1, "c", "t", None, Some(first.clone())),
+        )?;
+        let maint = SpfreshMaintainer::new(engine);
+        maint.maintain_once(tid, "vec-idx")?;
+        put(
+            engine,
+            tid,
+            make_item("b", 2, 2, "c", "t", None, Some(second.clone())),
+        )?;
+        let (target, config) = maint.resolve_index(tid, "vec-idx")?;
+        let snap = engine.store().snapshot()?;
+        let old = super::load_index_state(&snap, cluster.slab.as_ref(), &target, config)?;
+        let batch = super::collect_delta_batch(&snap, &target, &old.old_manifest)?;
+        let (outcome, cold, ptrs) = super::apply_delta_mutations(
+            engine,
+            &snap,
+            &target,
+            &old.dir,
+            old.cold_manifest,
+            &batch,
+        )?;
+        assert_eq!(outcome.updated_lists[0].list_id, old.dir.entries[0].list_id);
+        assert_eq!(outcome.updated_lists[0].len(), 2);
+        let kv = super::build_kv_ops(&snap, &target, &batch, &outcome.moved_records)?;
+        drop(snap);
+        let plan = PersistPlan {
+            manifest_key: &old.manifest_key,
+            outcome: &outcome,
+            kv_ops: &kv.ops,
+            delta_keys_to_clear: &batch.delta_keys_to_clear,
+            vector_count: 2,
+            list_count: 1,
+            next_record_id: batch.next_record_id,
+            max_seen_version: kv.max_seen_version,
+            max_ops: 5,
+            max_bytes: 64 * 1024,
+        };
+        let ctx = WriteContext {
+            table_id: tid,
+            kind: WriteOpKind::VectorCompact,
+        };
+        let mut state = PersistState::new(cold, ptrs, old.retained_inventory);
+        // Inject process loss after the first pair, during mapping writes, and
+        // immediately after committing the directory but before installation.
+        let stop_after = match shard {
+            0 => 1,
+            1 => 2,
+            _ => 2 + kv.ops.len(),
+        };
+        for _ in 0..stop_after {
+            engine.execute_write_tx(tid, &ctx, |tx| {
+                stage_tx_batch(tx, &target, &plan, &mut state)
+            })?;
+        }
+        assert_eq!(state.dir_written, shard >= 2);
+        let snap = engine.store().snapshot()?;
+        assert!(snap.get(&keys::lire_commit_key(tid)?)?.is_some());
+        let live = store_io::load_posting_list(
+            &snap,
+            cluster.slab.as_ref(),
+            tid,
+            vidx_id,
+            old.dir.entries[0].list_id,
+        )?;
+        assert_eq!(live.len(), 1);
+        if shard == DELETE_SHARD {
+            let staged = keys::LireKeys::new(tid, vidx_id)?.staged(&map)?;
+            assert!(snap.get(&staged)?.is_some() && snap.get(&map)?.is_none());
+            drop(snap);
+            // Keep the row visible so a stale posting would still be a hit.
+            put(engine, tid, make_item("b", 2, 2, "c", "t", None, None))?;
+            assert_eq!(
+                engine.store().snapshot()?.get(&delta)?.as_deref(),
+                Some(crate::engine::codec::encode_vec_delta_tombstone().as_slice())
+            );
+        }
+    }
+    let dir = cluster._owned_dir.take().unwrap();
+    drop(cluster);
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!(
+            "{module}::interrupted_hot_append_recovers_after_restart_and_promotion"
+        ))
+        .env(ROOT, dir.path())
+        .status()?;
+    assert!(status.success() && dir.path().join("verified").is_file());
+    Ok(())
+}

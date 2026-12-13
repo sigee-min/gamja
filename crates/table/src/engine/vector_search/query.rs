@@ -37,6 +37,7 @@ pub(crate) struct MainDenseCandidates {
 impl TableEngine {
     pub(crate) fn vector_query_impl(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
         req.validate()?;
+        let _generation = self.read_posting_generation(req.table_id)?;
         let resolved = self.resolve_vector_query_snapshot(req)?;
         let vidx = find_vidx(&resolved.schema, &req.index_name)?;
         let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };

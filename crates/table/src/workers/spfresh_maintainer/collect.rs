@@ -26,6 +26,7 @@ use volume::Snapshot;
 
 struct SnapshotPostingStorage<'a> {
     snap: &'a Snapshot,
+    directory: &'a CentroidDirectory,
     slab: &'a dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
@@ -34,7 +35,7 @@ struct SnapshotPostingStorage<'a> {
 
 impl PostingStorage for SnapshotPostingStorage<'_> {
     fn load_list(&mut self, list_id: PostingListId) -> Result<PostingList> {
-        match store_io::load_posting_list(
+        let list = match store_io::load_posting_list(
             self.snap,
             self.slab,
             self.table_id,
@@ -46,12 +47,19 @@ impl PostingStorage for SnapshotPostingStorage<'_> {
                 if let Some(manifest) = self.cold_manifest
                     && manifest.lists.contains_key(&list_id)
                 {
-                    return load_full_cold_posting_list(self.slab, manifest, list_id);
+                    load_full_cold_posting_list(self.slab, manifest, list_id)
+                } else {
+                    Err(Error::NotFound)
                 }
-                Err(Error::NotFound)
             }
             Err(err) => Err(err),
-        }
+        }?;
+        let entry = self
+            .directory
+            .entry(list_id)
+            .ok_or_else(|| Error::corruption("posting missing from directory"))?;
+        list.check_generation(entry, &self.directory.config)?;
+        Ok(list)
     }
 }
 
@@ -209,6 +217,7 @@ pub(super) fn apply_delta_mutations(
         slab,
         table_id: target.table_id,
         vidx_id: target.vidx_id,
+        directory: dir,
         cold_manifest: cold_manifest.as_ref(),
     };
     let outcome = apply_mutations(dir, &mut storage, &upsert_refs, &batch.deletes)?;

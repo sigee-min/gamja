@@ -77,6 +77,7 @@ pub(super) fn execute_dense_branch_query(
     budget: BranchSearchBudget,
 ) -> Result<VectorQueryResp> {
     req.validate()?;
+    let _generation = engine.read_posting_generation(req.table_id)?;
     let (schema, snap, target_pk) = resolve_dense_snapshot(engine, req)?;
     let vidx = find_vidx(&schema, &req.index_name)?;
     let filter = req

@@ -1,6 +1,6 @@
 //! Agent-side decision authority shared by local resolvers and the internal Table RPC.
 //! Only base-table GetItem, conditional PutItem and a bounded Query are reachable.
-use contracts::table::{decision::*, platform_specs, *};
+use contracts::table::{codec::DecisionEvidence, decision::*, platform_specs, *};
 use model::{Error, Result};
 
 pub(crate) fn unknown(_: Error) -> Error {
@@ -73,31 +73,39 @@ impl DecisionStore<'_> {
         };
         match request {
             DecisionRequest::Unresolved { cursor, limit } => rows.page(*cursor, *limit),
-            DecisionRequest::Lookup(id) => Ok(rows
-                .get(*id)?
-                .map_or(DecisionReply::Absent, DecisionReply::Record)),
+            DecisionRequest::Lookup(id) => {
+                Ok(rows.get(*id)?.map_or(DecisionReply::Absent, |row| {
+                    DecisionReply::Record(row.into_parts().0)
+                }))
+            }
             DecisionRequest::Reserve(r) => {
                 let record = DecisionRecord::reserved(r.clone(), self.clock.now_ms());
                 if r.attempt == 1
                     && r.id.authority == self.directory.decision_authority()?
-                    && rows.put(&record, None)?
+                    && rows.put(record.reservation.id, record.encode()?, None)?
                 {
                     return Ok(DecisionReply::Record(record));
                 }
                 // A replay after promotion must discover the original term before
                 // issuing a bound Reserve. Never replace it with the new term.
-                let existing = rows.required(DecisionId {
-                    authority: None,
-                    ..r.id
-                })?;
+                let (existing, raw) = rows
+                    .required(DecisionId {
+                        authority: None,
+                        ..r.id
+                    })?
+                    .into_parts();
                 // Only the authority clock permits rollover. CAS the complete settled
                 // generation so concurrent coordinators converge on the same successor.
                 let now = self.clock.now_ms();
                 if existing.can_advance(r, now) {
-                    if rows.put(&record, Some(existing.encode()?))? {
+                    if rows.put(record.reservation.id, record.encode()?, Some(raw))? {
                         return Ok(DecisionReply::Record(record));
                     }
-                    return Ok(rows.required(r.id)?.reserve_reply(r, self.clock.now_ms()));
+                    return Ok(rows
+                        .required(r.id)?
+                        .into_parts()
+                        .0
+                        .reserve_reply(r, self.clock.now_ms()));
                 }
                 Ok(existing.reserve_reply(r, now))
             }
@@ -107,7 +115,7 @@ impl DecisionStore<'_> {
                 outcome,
                 ..
             } => {
-                let mut record = rows.required(reservation.id)?;
+                let (mut record, expected) = rows.required(reservation.id)?.into_parts();
                 if &record.reservation != reservation {
                     return Ok(DecisionReply::Rejected);
                 }
@@ -117,13 +125,12 @@ impl DecisionStore<'_> {
                 if record.revision != *revision {
                     return Ok(DecisionReply::Rejected);
                 }
-                let expected = record.encode()?;
                 record.decision = Some(*outcome);
                 record.revision += 1;
-                if rows.put(&record, Some(expected))? {
+                if rows.put(record.reservation.id, record.encode()?, Some(expected))? {
                     return Ok(DecisionReply::Record(record));
                 }
-                let winner = rows.required(reservation.id)?;
+                let winner = rows.required(reservation.id)?.into_parts().0;
                 if winner.reservation != *reservation || winner.decision.is_none() {
                     return Err(Error::corruption("missing decision CAS winner"));
                 }
@@ -136,17 +143,19 @@ impl DecisionStore<'_> {
             } => {
                 // Each lost CAS must correspond to another participant settling.
                 for _ in 0..=reservation.participants.len() {
-                    let mut record = rows.required(reservation.id)?;
+                    let mut evidence = rows.required(reservation.id)?;
+                    let record = evidence.record();
                     if &record.reservation != reservation || record.decision != Some(*outcome) {
                         return Ok(DecisionReply::Rejected);
                     }
-                    let expected = record.encode()?;
-                    if !record.record_ack(*participant, self.clock.now_ms())? {
-                        return Ok(DecisionReply::Record(record));
+                    let expected = evidence.acknowledge(*participant, self.clock.now_ms())?;
+                    let (record, bytes) = evidence.into_parts();
+                    if let Some(old) = expected
+                        && !rows.put(reservation.id, bytes, Some(old))?
+                    {
+                        continue;
                     }
-                    if rows.put(&record, Some(expected))? {
-                        return Ok(DecisionReply::Record(record));
-                    }
+                    return Ok(DecisionReply::Record(record));
                 }
                 Err(Error::corruption("decision acknowledgment contention"))
             }
@@ -174,25 +183,26 @@ fn key(id: DecisionId) -> TableKey {
     }
 }
 
-fn decode(item: Item) -> Result<DecisionRecord> {
-    let Some(AttributeValue::B(raw)) = item.get("evidence") else {
+fn decode(mut item: Item) -> Result<DecisionEvidence> {
+    let Some(AttributeValue::B(raw)) = item.remove("evidence") else {
         return Err(Error::corruption("missing decision evidence"));
     };
-    let record = DecisionRecord::decode(raw)?;
-    let id = record.reservation.id;
-    if item.get("logical_id") != Some(&AttributeValue::B(id.key()))
-        || item.get("bucket") != Some(&AttributeValue::B(vec![id.bucket()]))
+    let evidence = DecisionEvidence::decode(raw)?;
+    let id = evidence.record().reservation.id;
+    if !matches!(item.get("logical_id"), Some(AttributeValue::B(key))
+        if key.strip_prefix(id.scope.as_slice()) == Some(id.transaction.0.as_slice()))
+        || !matches!(item.get("bucket"), Some(AttributeValue::B(bucket)) if bucket.as_slice() == [id.bucket()])
     {
         return Err(Error::corruption("misaddressed decision"));
     }
-    Ok(record)
+    Ok(evidence)
 }
 
 impl Rows<'_> {
-    fn required(&self, id: DecisionId) -> Result<DecisionRecord> {
+    fn required(&self, id: DecisionId) -> Result<DecisionEvidence> {
         self.get(id)?.ok_or(Error::NotFound)
     }
-    fn get(&self, id: DecisionId) -> Result<Option<DecisionRecord>> {
+    fn get(&self, id: DecisionId) -> Result<Option<DecisionEvidence>> {
         let result = self
             .table
             .get_item(&GetItemReq {
@@ -206,15 +216,15 @@ impl Rows<'_> {
             .map(decode)
             .transpose()?;
         if result.as_ref().is_some_and(|r| {
-            r.reservation.id.key() != id.key() || (id.authority.is_some() && r.reservation.id != id)
+            r.record().reservation.id.logical_key() != id.logical_key()
+                || (id.authority.is_some() && r.record().reservation.id != id)
         }) {
             return Err(Error::corruption("wrong decision row"));
         }
         Ok(result)
     }
     // Compare the entire prior value, including identity, revision and undecided state.
-    fn put(&self, record: &DecisionRecord, expected: Option<Vec<u8>>) -> Result<bool> {
-        let id = record.reservation.id;
+    fn put(&self, id: DecisionId, encoded: Vec<u8>, expected: Option<Vec<u8>>) -> Result<bool> {
         let condition = match expected {
             None => ConditionExpr {
                 expression: "attribute_not_exists(logical_id)".into(),
@@ -232,7 +242,7 @@ impl Rows<'_> {
             item: [
                 ("bucket".into(), AttributeValue::B(vec![id.bucket()])),
                 ("logical_id".into(), AttributeValue::B(id.key())),
-                ("evidence".into(), AttributeValue::B(record.encode()?)),
+                ("evidence".into(), AttributeValue::B(encoded)),
             ]
             .into(),
             condition: Some(condition),
@@ -269,9 +279,11 @@ impl Rows<'_> {
         let mut records = Vec::new();
         let mut last = cursor.after;
         for item in page.items {
-            let record = decode(item)?;
+            let record = decode(item)?.into_parts().0;
             let id = record.reservation.id;
-            if id.bucket() != cursor.bucket || last.is_some_and(|prev| prev.key() >= id.key()) {
+            if id.bucket() != cursor.bucket
+                || last.is_some_and(|prev| prev.logical_key() >= id.logical_key())
+            {
                 return Err(Error::corruption("invalid decision page order"));
             }
             last = Some(id);

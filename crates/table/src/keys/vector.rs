@@ -143,3 +143,58 @@ pub fn spfresh_dir_format_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>
         0,
     )
 }
+
+/// One publication can be in flight per table under the posting generation lock.
+pub(crate) fn lire_commit_key(table: TableId) -> Result<Vec<u8>> {
+    super::meta_key(table, b"lire_commit")
+}
+
+/// Compact typed staging keys preserve the full legal composite map key length.
+pub(crate) struct LireKeys {
+    pub prefix: Vec<u8>,
+    live: [Vec<u8>; 4],
+}
+
+impl LireKeys {
+    pub fn new(table: TableId, index: u32) -> Result<Self> {
+        Ok(Self {
+            prefix: indexed_header(table, &[b"/lire/"], index, 0)?,
+            live: [
+                vec_list_extent_index_prefix(table, index)?,
+                vec_raw_extent_index_prefix(table, index)?,
+                spfresh_map_prefix(table, index)?,
+                spfresh_id_prefix(table, index)?,
+            ],
+        })
+    }
+
+    pub fn staged(&self, key: &[u8]) -> Result<Vec<u8>> {
+        for (tag, prefix) in self.live.iter().enumerate() {
+            if let Some(rest) = key.strip_prefix(prefix.as_slice()) {
+                let mut out = self.prefix.clone();
+                out.push(tag as u8);
+                out.extend_from_slice(rest);
+                return Ok(out);
+            }
+        }
+        Err(Error::corruption("unexpected LIRE mutation key"))
+    }
+
+    pub fn destination(&self, key: &[u8]) -> Result<(Vec<u8>, bool)> {
+        let (&tag, rest) = key
+            .strip_prefix(self.prefix.as_slice())
+            .and_then(|k| k.split_first())
+            .ok_or_else(|| Error::corruption("invalid LIRE staging key"))?;
+        match tag {
+            0 | 1 if rest.len() == 4 => (),
+            2 => {
+                decode_composite_table_key(rest)?;
+            }
+            3 if rest.len() == 8 => (),
+            _ => return Err(Error::corruption("unknown LIRE staging key")),
+        }
+        let mut out = self.live[usize::from(tag)].clone();
+        out.extend_from_slice(rest);
+        Ok((out, tag < 2))
+    }
+}

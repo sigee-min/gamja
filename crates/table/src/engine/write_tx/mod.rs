@@ -173,6 +173,25 @@ impl TableWriteTx {
         self.pending_slab_releases.push(ptr);
     }
 
+    /// Redirect a dedicated, incomplete LIRE batch before committing it. The live
+    /// keys still own all old slab references until the staged values are installed.
+    pub(crate) fn defer_lire_batch(&mut self, keys: &crate::keys::LireKeys) -> Result<()> {
+        let entries = std::mem::take(&mut self.staged);
+        self.tx_ops = 0;
+        self.estimated_bytes = 8;
+        self.pending_slab_releases.clear();
+        for (key, value) in entries {
+            // None of the four LIRE value formats permits an empty payload.
+            let bytes = match value {
+                StagedValue::Put { bytes, .. } if !bytes.is_empty() => bytes,
+                StagedValue::Delete => Vec::new(),
+                _ => return Err(Error::corruption("empty LIRE value")),
+            };
+            self.put_owned(keys.staged(&key)?, bytes)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit_slab_actions(&mut self) -> Vec<ExtentPtr> {
         let _ = self.staged_extents.disarm_after_kv_commit();
         #[cfg(test)]

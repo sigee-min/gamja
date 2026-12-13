@@ -408,3 +408,158 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
     assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
     Ok(())
 }
+
+#[test]
+fn companion_conversion_survives_restart_and_promotion() -> Result<()> {
+    use crate::engine::{
+        store_io,
+        vector_tiering::{
+            ColdVectorManifest, load_cold_manifest_snap, load_full_cold_posting_list,
+        },
+    };
+    use vector::spfresh::{POSTING_MAGIC, PostingList, codec::DIRECTORY_ONLY_STAMP};
+    const ROOT: &str = "SPFRESH_POSTING_RECOVERY_ROOT";
+    const TAG: &str = "companion-migration";
+    let tid = TableId(397);
+    let index = keys::deterministic_index_id("vec-idx");
+    let stamp = keys::spfresh_dir_format_key(tid, index)?;
+    let query = vec_req(tid, "vec-idx", vec![1.0; 16], 1);
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.activate_vector_directory_format()?;
+            engine.activate_vector_directory_format()?;
+            let snap = engine.store().snapshot()?;
+            let slab = cluster.slab.as_ref();
+            let dir = load_centroid_directory(&snap, slab, tid, index)?.unwrap();
+            let lid = dir.entries[0].list_id;
+            let restored = if shard % 2 == 0 {
+                let codes = store_io::load_posting_list_codes_only(&snap, slab, tid, index, lid)?;
+                assert_eq!(codes.raw_vecs.capacity(), 0);
+                store_io::load_posting_list(&snap, slab, tid, index, lid)?
+            } else {
+                let cold = load_cold_manifest_snap(&snap, slab, tid, index)?.unwrap();
+                let codes = engine.load_cold_posting_list(tid, index, &cold, lid)?;
+                assert_eq!(codes.raw_vecs.capacity(), 0);
+                load_full_cold_posting_list(slab, &cold, lid)?
+            };
+            assert_eq!(
+                restored.raw_vecs,
+                (1.0 + shard as f32).to_le_bytes().repeat(16)
+            );
+            drop(snap);
+            assert_eq!(engine.vector_query(&query)?.hits.len(), 1);
+            put_v(engine, tid, "other", 2, vec![2.0; 16])?;
+            assert_eq!(
+                SpfreshMaintainer::new(engine)
+                    .maintain_once(tid, "vec-idx")?
+                    .compacted_vectors,
+                2
+            );
+            engine.delete_table(tid)?;
+        }
+        assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+        assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
+        return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
+    }
+    let cluster = K4TableCluster::new(TAG)?;
+    assert!(cluster.shard_count() >= 4);
+    for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+        engine.create_table(&full_schema(
+            tid,
+            "legacy-postings",
+            QuantizationKind::Float32,
+            16,
+            1,
+        ))?;
+        put_v(engine, tid, "pk", 1, vec![1.0 + shard as f32; 16])?;
+        SpfreshMaintainer::new(engine).maintain_once(tid, "vec-idx")?;
+        let slab = cluster.slab.as_ref();
+        let snap = engine.store().snapshot()?;
+        let lid = load_centroid_directory(&snap, slab, tid, index)?
+            .unwrap()
+            .entries[0]
+            .list_id;
+        let full = store_io::load_posting_list(&snap, slab, tid, index, lid)?;
+        drop(snap);
+        let encoded = full.encode()?;
+        let body = verify_blake3_frame(&encoded, &POSTING_MAGIC, 0)?;
+        // v1 embedded exact vectors instead of the width and one chunk digest.
+        let mut legacy = body[..body.len() - 4 - 32].to_vec();
+        legacy[..4].copy_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&full.raw_vecs);
+        let legacy = seal_blake3_frame(&POSTING_MAGIC, &legacy);
+        assert!(PostingList::decode(&legacy).is_err());
+        let (key, value) = if shard % 2 == 0 {
+            (keys::vec_list_extent_key(tid, index, lid)?, legacy)
+        } else {
+            engine.seal_cold_vector_lists(tid, "vec-idx", None)?;
+            let mut cold =
+                load_cold_manifest_snap(&engine.store().snapshot()?, slab, tid, index)?.unwrap();
+            let extent = cold.lists.get_mut(&lid).unwrap();
+            let old = std::mem::replace(&mut extent.posting_ptr, slab.put(&legacy)?);
+            slab.release(&old)?;
+            (ColdVectorManifest::meta_key(tid, index)?, cold.encode()?)
+        };
+        let owner = &cluster.primary_stores[shard];
+        let replica = &cluster.follower_stores[shard];
+        for store in [owner, replica] {
+            store.commit_kv_ops(
+                &[
+                    KvOp::Put(&key, &value),
+                    KvOp::Put(&stamp, &DIRECTORY_ONLY_STAMP),
+                ],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )?;
+        }
+        if shard == 0 {
+            let raw_key = keys::vec_raw_extent_key(tid, index, lid)?;
+            for bad in [KvOp::Delete(&raw_key), KvOp::Put(&raw_key, &[0; 64])] {
+                owner.commit_kv_ops(&[bad], DEFAULT_KV_COMMIT_TIMEOUT)?;
+                assert!(engine.activate_vector_directory_format().is_err());
+                assert_eq!(
+                    owner.snapshot()?.get(&key)?.as_deref(),
+                    Some(value.as_slice())
+                );
+            }
+            owner.commit_kv_ops(
+                &[KvOp::Put(&raw_key, &full.raw_vecs)],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )?;
+        }
+        let (interrupted, _) = RecordingMigration::attach(
+            owner,
+            replica,
+            cluster.slab.clone(),
+            Some(Fault::AppliedUnknown),
+            engine.branch_frame_format.clone(),
+        );
+        assert!(matches!(
+            interrupted.activate_vector_directory_format(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            interrupted.vector_query(&query),
+            Err(Error::Corruption(_))
+        ));
+    }
+    let dir = cluster._owned_dir.unwrap();
+    drop((
+        cluster.primary_engines,
+        cluster.follower_engines,
+        cluster.primary_stores,
+        cluster.follower_stores,
+        cluster.slab,
+    ));
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!(
+            "{module}::companion_conversion_survives_restart_and_promotion"
+        ))
+        .env(ROOT, dir.path())
+        .status()?;
+    assert!(status.success() && dir.path().join("verified").is_file());
+    Ok(())
+}

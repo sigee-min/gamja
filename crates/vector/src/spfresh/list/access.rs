@@ -37,12 +37,83 @@ impl PostingList {
         encoding.decode_slice_to_f32(raw, out)
     }
 
-    /// Serializes this posting list to `GJSPFR01` bytes with a trailing 32-byte BLAKE3 digest.
+    /// Seal codes and a binding to one contiguous hot companion.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        encode_posting_list(self)
+        self.encode_chunked(
+            u32::try_from(self.len().max(1))
+                .map_err(|_| Error::InvalidArgument("posting too large".into()))?,
+        )
     }
 
-    /// Decodes `GJSPFR01` bytes and verifies the trailing 32-byte BLAKE3 digest fail-closed.
+    /// The sealed frame binds each raw chunk digest to this list ID, generation and slot order.
+    pub fn encode_chunked(&self, chunk_vecs: u32) -> Result<Vec<u8>> {
+        encode_posting_list(self, chunk_vecs)
+    }
+
+    pub fn check_generation(
+        &self,
+        entry: &crate::spfresh::DirEntry,
+        config: &crate::spfresh::SpfreshConfig,
+    ) -> Result<()> {
+        if self.list_id != entry.list_id
+            || self.version != entry.version
+            || self.len() != entry.count as usize
+            || self.spec.dim != config.dim
+            || self.spec.raw_encoding != config.raw_encoding
+            || self.spec.metric != config.metric
+            || self.spec.quantizer_kind != config.quantizer_kind
+            || self.spec.rotation_seed != config.rotation_seed
+        {
+            return Err(Error::corruption(
+                "posting generation disagrees with directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_binding(&self, list_id: u32, chunk_vecs: u32, chunks: usize) -> Result<()> {
+        if self.list_id != list_id
+            || self.raw_chunk_vecs != chunk_vecs
+            || self.raw_digests.len() != chunks
+        {
+            return Err(Error::corruption("posting companion layout mismatch"));
+        }
+        Ok(())
+    }
+
+    pub fn verify_raw_chunk(&self, index: usize, raw: &[u8]) -> Result<()> {
+        let digest = self
+            .raw_digests
+            .get(index)
+            .ok_or_else(|| Error::corruption("unexpected posting chunk"))?;
+        let stride = self.spec.raw_encoding.bytes_per_vec(self.spec.dim);
+        let width = self.raw_chunk_vecs as usize;
+        let count = width.min(self.len().saturating_sub(index.saturating_mul(width)));
+        if raw.len() != count * stride || model::ChunkId::from_bytes(raw) != *digest {
+            return Err(Error::corruption(
+                "posting companion digest or length mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn restore_raw(&mut self, raw: Vec<u8>) -> Result<()> {
+        let width = self.raw_chunk_vecs as usize;
+        let stride = self.spec.raw_encoding.bytes_per_vec(self.spec.dim);
+        if width == 0 || raw.len() != self.len() * stride {
+            return Err(Error::corruption("posting companion length mismatch"));
+        }
+        for (i, chunk) in raw
+            .chunks(width.min(self.len().max(1)) * stride)
+            .enumerate()
+        {
+            self.verify_raw_chunk(i, chunk)?;
+        }
+        self.raw_vecs = raw;
+        Ok(())
+    }
+
+    /// Decode only codes and bindings. Maintenance must restore the verified companion.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode_posting_list(bytes)
     }

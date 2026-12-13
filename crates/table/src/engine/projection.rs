@@ -416,8 +416,14 @@ fn project_vec_deltas(
             tx.record_vec_delta_touch(schema.id, vidx_id);
         } else {
             let comp_key = key.encode_composite_key()?;
-            let in_spfresh =
-                tx.contains_key(&keys::spfresh_map_key(schema.id, vidx_id, &comp_key)?)?;
+            let in_spfresh = {
+                let map = keys::spfresh_map_key(schema.id, vidx_id, &comp_key)?;
+                // A split publication can have collected this delta before
+                // staging its map. Keep a tombstone until that plan settles.
+                tx.contains_key(&map)?
+                    || (tx.contains_key(&vd_key)?
+                        && tx.contains_key(&keys::lire_commit_key(schema.id)?)?)
+            };
             if in_spfresh {
                 tx.put(&vd_key, &encode_vec_delta_tombstone())?;
                 tx.record_vec_delta_touch(schema.id, vidx_id);

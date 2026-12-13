@@ -42,3 +42,80 @@ fn check_target(bytes: &[u8], target: NlistTarget) -> Result<()> {
     }
     Ok(())
 }
+
+/// Only the owner activation path may strip a legacy embedded payload. Compare
+/// every byte first, then use the normal decoder to prove exact section sizes.
+pub fn upgrade_posting(
+    bytes: &[u8],
+    entry: &crate::spfresh::DirEntry,
+    config: &crate::spfresh::SpfreshConfig,
+    chunk_vecs: u32,
+    chunks: &[&[u8]],
+) -> Result<Option<Vec<u8>>> {
+    use crate::spfresh::{POSTING_MAGIC, PostingList};
+    let body = verify_blake3_frame(bytes, &POSTING_MAGIC, 4)?;
+    let converted = match read_u32_le(&body[..4])? {
+        super::FORMAT_VERSION => None,
+        LEGACY_VERSION => {
+            let mut codes = body;
+            for chunk in chunks.iter().rev() {
+                codes = codes
+                    .strip_suffix(*chunk)
+                    .ok_or_else(|| Error::corruption("legacy posting companion mismatch"))?;
+            }
+            let tail = codes
+                .get(4..)
+                .ok_or_else(|| Error::corruption("truncated legacy posting"))?;
+            Some(seal_blake3_frame_with(
+                &POSTING_MAGIC,
+                codes.len() + 4 + chunks.len() * 32,
+                |out| {
+                    out.extend_from_slice(&super::FORMAT_VERSION.to_le_bytes());
+                    out.extend_from_slice(tail);
+                    super::lists::write_binding(out, chunk_vecs, chunks.iter().copied());
+                    Ok::<(), Error>(())
+                },
+            )?)
+        }
+        _ => return Err(Error::corruption("unsupported SPFresh posting version")),
+    };
+    let list = PostingList::decode(converted.as_deref().unwrap_or(bytes))?;
+    list.check_binding(entry.list_id, chunk_vecs, chunks.len())?;
+    list.check_generation(entry, config)?;
+    for (i, chunk) in chunks.iter().enumerate() {
+        list.verify_raw_chunk(i, chunk)?;
+    }
+    Ok(converted)
+}
+
+/// RDB v1 stored the only copy of the exact vectors at the end of the frame.
+/// A resumed conversion must validate the already published companion instead.
+pub fn upgrade_contiguous_posting<'a>(
+    bytes: &'a [u8],
+    entry: &crate::spfresh::DirEntry,
+    config: &crate::spfresh::SpfreshConfig,
+    companion: Option<&'a [u8]>,
+) -> Result<Option<(Vec<u8>, &'a [u8])>> {
+    let raw = if let Some(raw) = companion {
+        raw
+    } else {
+        let body = verify_blake3_frame(bytes, &crate::spfresh::POSTING_MAGIC, 4)?;
+        if read_u32_le(&body[..4])? != LEGACY_VERSION {
+            return Err(Error::corruption("missing posting companion"));
+        }
+        let offset = (entry.count as usize)
+            .checked_mul(config.raw_encoding.bytes_per_vec(config.dim))
+            .and_then(|len| body.len().checked_sub(len))
+            .ok_or_else(|| Error::corruption("truncated embedded posting"))?;
+        &body[offset..]
+    };
+    let chunks = [raw];
+    let codes = upgrade_posting(
+        bytes,
+        entry,
+        config,
+        entry.count.max(1),
+        &chunks[..usize::from(!raw.is_empty())],
+    )?;
+    Ok(codes.map(|codes| (codes, raw)))
+}

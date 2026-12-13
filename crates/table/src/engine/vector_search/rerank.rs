@@ -2,7 +2,7 @@ use super::cache::{CachedSpfreshIndex, LoadedSearchList};
 use crate::{
     engine::{
         TableEngine,
-        codec::{RawOrSlab, SpfreshMapEntry, decode_raw_or_slab, decode_spfresh_table_key},
+        codec::{SpfreshMapEntry, decode_spfresh_table_key},
     },
     keys,
 };
@@ -31,39 +31,37 @@ impl TableEngine {
         if let Some(existing) = loaded_meta.get(&list_id) {
             return Ok(Arc::clone(&existing.list));
         }
-        if let Some(cold_manifest) = cached.cold_manifest.as_ref()
-            && cold_manifest.lists.contains_key(&list_id)
-        {
-            let list = self.load_cold_posting_list(table_id, vidx_id, cold_manifest, list_id)?;
-            loaded_meta.insert(
-                list_id,
-                LoadedSearchList {
-                    list: Arc::clone(&list),
-                    raw_stored: None,
-                    hot_raw_vecs: None,
-                    is_cold: true,
-                    cold_raw_chunks: HashMap::new(),
-                },
-            );
-            return Ok(list);
-        }
-        let slab = self.slab_port().as_ref();
-        let entry = cached.get_or_load_hot_entry(snap, slab, table_id, vidx_id, list_id)?;
+        let cold = cached
+            .cold_manifest
+            .as_ref()
+            .filter(|m| m.lists.contains_key(&list_id));
+        let list = if let Some(manifest) = cold {
+            self.load_cold_posting_list(table_id, vidx_id, manifest, list_id)?
+        } else {
+            cached
+                .get_or_load_hot_entry(snap, self.slab_port().as_ref(), table_id, vidx_id, list_id)?
+                .list
+        };
+        let entries = &cached.directory.entries;
+        let index = entries
+            .binary_search_by_key(&list_id, |e| e.list_id)
+            .map_err(|_| Error::corruption("posting missing from directory"))?;
+        list.check_generation(&entries[index], &cached.directory.config)?;
         loaded_meta.insert(
             list_id,
             LoadedSearchList {
-                list: Arc::clone(&entry.list),
-                raw_stored: entry.raw_stored,
+                list: Arc::clone(&list),
                 hot_raw_vecs: None,
-                is_cold: false,
+                is_cold: cold.is_some(),
                 cold_raw_chunks: HashMap::new(),
             },
         );
-        Ok(entry.list)
+        Ok(list)
     }
 
     pub(crate) fn fetch_raw_rerank_vectors(
         &self,
+        source: (&Snapshot, TableId, u32),
         cached: &CachedSpfreshIndex,
         meta: &mut HashMap<PostingListId, LoadedSearchList>,
         targets: &[(PostingListId, usize, VectorRecordId)],
@@ -82,6 +80,9 @@ impl TableEngine {
 
         for (out_idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
             let info = meta.get(&list_id).ok_or(Error::NotFound)?;
+            if info.list.spec.dim != dim || info.list.spec.raw_encoding != raw_encoding {
+                return Err(Error::corruption("posting layout disagrees with directory"));
+            }
             if info.list.record_ids.get(slot) != Some(&record_id) {
                 return Err(Error::corruption("rerank slot record_id mismatch"));
             }
@@ -100,14 +101,10 @@ impl TableEngine {
                 let raw_vecs = match &info.hot_raw_vecs {
                     Some(b) => b,
                     None => {
-                        let raw_stored = info.raw_stored.as_deref().ok_or_else(|| {
-                            Error::corruption("hot posting list missing companion raw payload")
-                        })?;
-                        let bytes = match decode_raw_or_slab(slab, raw_stored)? {
-                            RawOrSlab::Inline(s) => bytes::Bytes::copy_from_slice(s),
-                            RawOrSlab::Slab(b) => b,
-                            RawOrSlab::Owned(v) => bytes::Bytes::from(v),
-                        };
+                        let (snap, table_id, vidx_id) = source;
+                        let bytes = crate::engine::store_io::load_hot_raw(
+                            snap, slab, table_id, vidx_id, &info.list,
+                        )?;
                         info.hot_raw_vecs.insert(bytes)
                     }
                 };

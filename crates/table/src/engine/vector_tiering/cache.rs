@@ -313,8 +313,8 @@ mod tests {
                 7,
                 ColdListExtent {
                     posting_ptr: ptr,
-                    raw_chunk_vecs: 0,
-                    raw_ptrs: Vec::new(),
+                    raw_chunk_vecs: 64,
+                    raw_ptrs: vec![ExtentPtr::zero(list.raw_vecs.len() as u32)],
                 },
             )]),
         };

@@ -3,9 +3,11 @@
 use super::{
     TableEngine, WriteContext, WriteOpKind,
     codec::{
-        VecIndexManifest, decode_raw_or_slab, decode_slab_row_ptrs, encode_raw_or_slab_owned_tx,
+        decode_raw_or_slab, decode_slab_row_ptrs, encode_raw_or_slab_owned_tx,
         stored_raw_or_slab_bytes,
     },
+    vector_tiering::{ColdVectorManifest, load_cold_manifest_snap},
+    write_tx::TableWriteTx,
 };
 use crate::keys;
 use contracts::{
@@ -17,8 +19,11 @@ use contracts::{
 };
 use model::{Error, Result};
 use vector::spfresh::{
-    NlistTarget,
-    codec::{DIRECTORY_FORMAT_STAMP, migration::upgrade_directory},
+    CentroidDirectory, NlistTarget,
+    codec::{
+        DIRECTORY_FORMAT_STAMP, DIRECTORY_ONLY_STAMP,
+        migration::{upgrade_directory, upgrade_posting},
+    },
 };
 
 impl TableEngine {
@@ -27,6 +32,9 @@ impl TableEngine {
     pub fn activate_vector_directory_format(&self) -> Result<()> {
         // A hidden generation can become visible without another owner term.
         self.visit_tables_including_hidden(|schema| {
+            if !schema.vector_indexes.is_empty() {
+                self.recover_lire_owner(schema.id)?;
+            }
             for spec in &schema.vector_indexes {
                 self.activate_vector_directory(
                     schema.id,
@@ -54,7 +62,7 @@ impl TableEngine {
             kind: WriteOpKind::VectorDirectoryMigration,
         };
         self.bridge.before_write(&ctx)?;
-        // At most three commits. Notify even when a later phase fails, preserving
+        // Notify even when a later phase fails, preserving
         // the original migration error and attempting every confirmed generation.
         let mut generations = Vec::with_capacity(3);
         let mut result =
@@ -76,6 +84,7 @@ impl TableEngine {
     ) -> Result<()> {
         let table_id = ctx.table_id;
         let _maint = self.vector_maint_lock.lock();
+        let _generation = self.posting_generation(table_id).write();
         let _guard = self.lock_write_shard(table_id);
         // Another owner operation may have completed or removed the directory during admission.
         let snap = self.store.snapshot()?;
@@ -105,28 +114,8 @@ impl TableEngine {
                 // Stage the replacement without the normal deferred slab release.
                 let stored = encode_raw_or_slab_owned_tx(tx, converted, None)?;
                 tx.put_value_owned(key, stored)?;
-                let old_ptrs = decode_slab_row_ptrs(&raw)?;
-                if !old_ptrs.is_empty()
-                    && let Some((intent_key, value)) = build_release_intent_entry_with_op_id(
-                        b"table-vector-directory",
-                        key,
-                        new_release_intent_op_id()?,
-                        &old_ptrs,
-                    )?
-                {
-                    let mut scoped_key = release_prefix.clone();
-                    scoped_key.extend_from_slice(&intent_key);
-                    tx.put_owned(scoped_key, value)?;
-                }
-                let manifest_key = VecIndexManifest::meta_key(table_id, index_id)?;
-                if let Some(raw) = tx.get(&manifest_key)? {
-                    let mut manifest = VecIndexManifest::decode(&raw)?;
-                    manifest.total_bytes = manifest
-                        .total_bytes
-                        .saturating_sub(old_bytes)
-                        .saturating_add(new_bytes);
-                    tx.put(&manifest_key, &manifest.encode())?;
-                }
+                stage_retirement(tx, &release_prefix, key, &decode_slab_row_ptrs(&raw)?)?;
+                super::store_io::update_vector_total(tx, table_id, index_id, old_bytes, new_bytes)?;
             }
             Ok(())
         })?;
@@ -134,11 +123,107 @@ impl TableEngine {
         pending.flush();
         generations.extend(self.drain_vector_directory_release_locked(ctx, &release_prefix)?);
 
+        self.upgrade_postings(ctx, index_id, key, &release_prefix, generations)?;
         let (_, pending) = self.run_write_tx_locked_deferred(table_id, ctx, |tx| {
             tx.put(stamp_key, &DIRECTORY_FORMAT_STAMP)
         })?;
         generations.extend(pending.generation);
         pending.flush();
+        Ok(())
+    }
+
+    /// One replicated replacement at a time, with its own durable release
+    /// intent. Reopening verifies already converted postings before advancing.
+    fn upgrade_postings(
+        &self,
+        ctx: &WriteContext,
+        index_id: u32,
+        key: &[u8],
+        prefix: &[u8],
+        generations: &mut Vec<u64>,
+    ) -> Result<()> {
+        let table_id = ctx.table_id;
+        let slab = self.slab_port().as_ref();
+        let snap = self.store.snapshot()?;
+        let dir = snap
+            .get_with(key, |v| {
+                CentroidDirectory::decode(&decode_raw_or_slab(slab, v)?)
+            })?
+            .ok_or(Error::NotFound)?;
+        let mut cold = load_cold_manifest_snap(&snap, slab, table_id, index_id)?;
+        drop(snap);
+        let cold_key = ColdVectorManifest::meta_key(table_id, index_id)?;
+        for entry in &dir.entries {
+            let lid = entry.list_id;
+            let list_key = keys::vec_list_extent_key(table_id, index_id, lid)?;
+            let raw_key = keys::vec_raw_extent_key(table_id, index_id, lid)?;
+            let (_, pending) = self.run_write_tx_locked_deferred(table_id, ctx, |tx| {
+                let hot = tx.get(&list_key)?;
+                let raw = tx.get(&raw_key)?;
+                if let Some(manifest) = cold.as_mut()
+                    && let Some(extent) = manifest.lists.get_mut(&lid)
+                {
+                    if hot.is_some() || raw.is_some() {
+                        return Err(Error::corruption("duplicate hot and cold posting"));
+                    }
+                    let bytes = slab.get(&extent.posting_ptr)?;
+                    let chunks = slab.get_batch(&extent.raw_ptrs)?;
+                    if chunks.len() != extent.raw_ptrs.len() {
+                        return Err(Error::corruption("missing cold companion"));
+                    }
+                    let refs: Vec<&[u8]> = chunks.iter().map(AsRef::as_ref).collect();
+                    if let Some(frame) =
+                        upgrade_posting(&bytes, entry, &dir.config, extent.raw_chunk_vecs, &refs)?
+                    {
+                        let old = tx.get(&cold_key)?.ok_or(Error::NotFound)?;
+                        let mut retired = decode_slab_row_ptrs(&old)?;
+                        retired.push(extent.posting_ptr);
+                        extent.posting_ptr = tx.slab_put_chunk(&frame)?;
+                        manifest.manifest_epoch = manifest
+                            .manifest_epoch
+                            .checked_add(1)
+                            .ok_or_else(|| Error::corruption("cold epoch overflow"))?;
+                        let stored = encode_raw_or_slab_owned_tx(tx, manifest.encode()?, None)?;
+                        tx.put_value_owned(&cold_key, stored)?;
+                        stage_retirement(tx, prefix, &cold_key, &retired)?;
+                        super::store_io::update_vector_total(
+                            tx,
+                            table_id,
+                            index_id,
+                            bytes.len() as u64,
+                            frame.len() as u64,
+                        )?;
+                    }
+                } else {
+                    let old = hot.ok_or_else(|| Error::corruption("missing posting frame"))?;
+                    let bytes = decode_raw_or_slab(slab, &old)?;
+                    let companion = raw
+                        .as_deref()
+                        .map(|v| decode_raw_or_slab(slab, v))
+                        .transpose()?;
+                    let chunks: Vec<&[u8]> = companion.iter().map(AsRef::as_ref).collect();
+                    if let Some(frame) =
+                        upgrade_posting(&bytes, entry, &dir.config, entry.count.max(1), &chunks)?
+                    {
+                        super::store_io::update_vector_total(
+                            tx,
+                            table_id,
+                            index_id,
+                            bytes.len() as u64,
+                            frame.len() as u64,
+                        )?;
+                        let stored = encode_raw_or_slab_owned_tx(tx, frame, None)?;
+                        tx.put_value_owned(&list_key, stored)?;
+                        stage_retirement(tx, prefix, &list_key, &decode_slab_row_ptrs(&old)?)?;
+                    }
+                }
+                Ok(())
+            })?;
+            generations.extend(pending.generation);
+            pending.flush();
+            generations.extend(self.drain_vector_directory_release_locked(ctx, prefix)?);
+        }
+        self.invalidate_spfresh_index(table_id, index_id);
         Ok(())
     }
 
@@ -169,10 +254,34 @@ impl TableEngine {
 }
 
 fn valid_stamp(bytes: &[u8]) -> Result<bool> {
+    if bytes == DIRECTORY_ONLY_STAMP {
+        return Ok(false);
+    }
     if bytes != DIRECTORY_FORMAT_STAMP {
         return Err(Error::corruption(
             "unsupported SPFresh directory format stamp",
         ));
     }
     Ok(true)
+}
+
+pub(super) fn stage_retirement(
+    tx: &mut TableWriteTx,
+    prefix: &[u8],
+    key: &[u8],
+    old_ptrs: &[contracts::slab::ExtentPtr],
+) -> Result<()> {
+    if !old_ptrs.is_empty()
+        && let Some((intent_key, value)) = build_release_intent_entry_with_op_id(
+            b"table-vector-directory",
+            key,
+            new_release_intent_op_id()?,
+            old_ptrs,
+        )?
+    {
+        let mut scoped_key = prefix.to_vec();
+        scoped_key.extend_from_slice(&intent_key);
+        tx.put_owned(scoped_key, value)?;
+    }
+    Ok(())
 }

@@ -1,7 +1,8 @@
 use super::super::{
     migration::directory_release_prefix,
     persist::{
-        commit_owned_ops, directory_format_key, encode_manifest, manifest_key, read_manifest,
+        commit_owned_ops, directory_format_key, encode_manifest, manifest_key, posting_key,
+        raw_key, read_manifest,
     },
 };
 use super::*;
@@ -9,7 +10,7 @@ use crate::storage::RdbStoreRouter;
 use contracts::storage::{KvBatchOp, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops};
 use model::binary::{seal_blake3_frame, verify_blake3_frame};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vector::spfresh::{DIRECTORY_MAGIC, NlistTarget, codec::DIRECTORY_FORMAT_STAMP};
+use vector::spfresh::{DIRECTORY_MAGIC, NlistTarget, POSTING_MAGIC, codec::DIRECTORY_FORMAT_STAMP};
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
 
 struct TestRouter(Arc<TestDurability>);
@@ -173,15 +174,28 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
             slab.pin(&legacy_ptr).unwrap();
             manifest.dir_extent_ptr = Some(legacy_ptr);
             let durability = registry.durability_for(&primary).unwrap();
-            commit_owned_ops(
-                &primary,
-                durability.as_ref(),
-                &[
-                    (manifest_key(key), Some(encode_manifest(&manifest).unwrap())),
-                    (stamp_key.clone(), None),
-                ],
-            )
-            .unwrap();
+            let mut ops = vec![
+                (manifest_key(key), Some(encode_manifest(&manifest).unwrap())),
+                (stamp_key.clone(), None),
+            ];
+            // Exercise both legacy embedded postings and resumed conversions
+            // where the pair is durable but the activation stamp is missing.
+            if shard < 2 {
+                let snap = primary.snapshot().unwrap();
+                for entry in &CentroidDirectory::decode(&original).unwrap().entries {
+                    let posting = posting_key(key, entry.list_id);
+                    let raw = raw_key(key, entry.list_id);
+                    let codes = snap.get(&posting).unwrap().unwrap();
+                    let body = verify_blake3_frame(&codes, &POSTING_MAGIC, 0).unwrap();
+                    let binding_len = 4 + 32 * usize::from(entry.count != 0);
+                    let mut legacy = body[..body.len() - binding_len].to_vec();
+                    legacy[..4].copy_from_slice(&1u32.to_le_bytes());
+                    legacy.extend_from_slice(&snap.get(&raw).unwrap().unwrap());
+                    ops.push((posting, Some(seal_blake3_frame(&POSTING_MAGIC, &legacy))));
+                    ops.push((raw, None));
+                }
+            }
+            commit_owned_ops(&primary, durability.as_ref(), &ops).unwrap();
             slab.release(&ptr).unwrap();
             (expected, original, legacy_ptr)
         };

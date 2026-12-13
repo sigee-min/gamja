@@ -4,6 +4,7 @@
 //! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `m` -> manifest (method, metric, dim,
 //!   next_id, generation, and authoritative `SlabFabric` `ExtentPtr` for `CentroidDirectory`)
 //! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `p` + `list_id:u32be` -> encoded `PostingList`
+//! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `v` + `list_id:u32be` -> raw companion
 //! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `k` + `rec_id:u64be` -> `(list_id, version, pk)`
 
 use crate::catalog::IndexMethod;
@@ -104,6 +105,24 @@ pub(super) fn posting_key(key: VectorIndexKey, list_id: PostingListId) -> Vec<u8
     let mut out = posting_prefix(key);
     out.extend_from_slice(&list_id.to_be_bytes());
     out
+}
+
+pub(super) fn raw_key(key: VectorIndexKey, list_id: PostingListId) -> Vec<u8> {
+    let mut out = index_prefix(key);
+    out.push(b'v');
+    out.extend_from_slice(&list_id.to_be_bytes());
+    out
+}
+
+fn stage_posting(
+    ops: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    key: VectorIndexKey,
+    list: &PostingList,
+) -> RdbResult<()> {
+    let codes = list.encode().map_err(RdbError::from_model_error)?;
+    ops.push((posting_key(key, list.list_id), Some(codes)));
+    ops.push((raw_key(key, list.list_id), Some(list.raw_vecs.clone())));
+    Ok(())
 }
 
 pub(super) fn record_prefix(key: VectorIndexKey) -> Vec<u8> {
@@ -326,13 +345,12 @@ pub(super) fn persist_full_index(
     manifest.dir_extent_ptr = Some(new_ptr);
 
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        Vec::with_capacity(old_entries.len() + batch.lists.len() + batch.records.len() + 1);
+        Vec::with_capacity(old_entries.len() + 2 * batch.lists.len() + batch.records.len() + 2);
     for (old_k, _) in old_entries {
         owned_ops.push((old_k, None));
     }
-    for (&list_id, list) in batch.lists {
-        let encoded = list.encode().map_err(RdbError::from_model_error)?;
-        owned_ops.push((posting_key(batch.key, list_id), Some(encoded)));
+    for list in batch.lists.values() {
+        stage_posting(&mut owned_ops, batch.key, list)?;
     }
     for (rec_id, rec) in batch.records {
         let encoded = encode_record(rec)?;
@@ -375,18 +393,17 @@ pub(super) fn persist_delta(
     manifest.dir_extent_ptr = Some(new_ptr);
 
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
-        batch.updated_lists.len()
-            + batch.deleted_list_ids.len()
+        2 * (batch.updated_lists.len() + batch.deleted_list_ids.len())
             + batch.put_records.len()
             + batch.delete_record_ids.len()
             + 1,
     );
     for list in batch.updated_lists {
-        let encoded = list.encode().map_err(RdbError::from_model_error)?;
-        owned_ops.push((posting_key(batch.key, list.list_id), Some(encoded)));
+        stage_posting(&mut owned_ops, batch.key, list)?;
     }
     for &list_id in batch.deleted_list_ids {
         owned_ops.push((posting_key(batch.key, list_id), None));
+        owned_ops.push((raw_key(batch.key, list_id), None));
     }
     for (rec_id, rec) in batch.put_records {
         let encoded = encode_record(rec)?;
@@ -490,8 +507,22 @@ pub(super) fn hydrate_persisted_index(
             u32::from_be_bytes(k[p_prefix.len()..].try_into().map_err(|_| {
                 RdbError::from_model_error(model::Error::corruption("bad list id"))
             })?);
-        let list = PostingList::decode(&v).map_err(RdbError::from_model_error)?;
+        let mut list = PostingList::decode(&v).map_err(RdbError::from_model_error)?;
+        let raw = snap
+            .get(&raw_key(key, lid))?
+            .ok_or_else(|| model::Error::corruption("missing RDB posting companion"))?;
+        list.restore_raw(raw.to_vec())?;
         lists.insert(lid, list);
+    }
+
+    for entry in &directory.entries {
+        let list = lists
+            .get(&entry.list_id)
+            .ok_or_else(|| model::Error::corruption("missing RDB posting"))?;
+        list.check_generation(entry, &directory.config)?;
+    }
+    if lists.len() != directory.entries.len() {
+        return Err(model::Error::corruption("RDB posting count disagrees with directory").into());
     }
 
     let r_prefix = record_prefix(key);
