@@ -61,12 +61,13 @@ impl FaultInjectingPlatformTable {
             return existing.is_none();
         }
         if expr
-            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
+            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp AND policy_init_epoch = :init"
         {
             let Some(ex) = existing else { return false };
             return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
                 && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
-                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp");
+                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp")
+                && ex.get("policy_init_epoch") == cond.expr_attr_values.get(":init");
         }
         if expr == "holder_id = :me AND fence_epoch = :epoch" {
             let Some(ex) = existing else { return false };

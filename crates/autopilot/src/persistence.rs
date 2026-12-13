@@ -1,6 +1,7 @@
 //! Durable `_gamja.autopilot.*` platform-table state persistence, outbox cursor tracking,
 //! and CAS-fenced multi-replica active-passive leader election for Autopilot.
 
+mod acquisition;
 mod policy_fence;
 
 use crate::{
@@ -54,8 +55,15 @@ pub struct PersistedEngineState {
 /// Outcome of attempting to acquire or renew the active Autopilot replica lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseAcquireOutcome {
-    Leader { fence_epoch: u64 },
-    Standby { holder_id: String, fence_epoch: u64 },
+    Leader {
+        fence_epoch: u64,
+    },
+    /// Another replica reserved the lease but has not published the initial policy.
+    PendingPolicy,
+    Standby {
+        holder_id: String,
+        fence_epoch: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +72,8 @@ struct ReplicaLeaseRecord {
     fence_epoch: u64,
     acquired_at_ms: u64,
     expires_at_ms: u64,
+    // Zero only while bootstrap is pending. Reject stale bootstrap writes below this epoch.
+    policy_init_epoch: u64,
 }
 
 /// Hexagonal durability and fencing port consumed by [`crate::AutopilotEngine`].
@@ -98,6 +108,7 @@ pub struct PlatformTableAutopilotStore {
     audit_table: TableId,
     holder_id: String,
     lease_ttl_ms: u64,
+    bootstrap_mode: Tier2ApprovalMode,
     held_epoch: AtomicU64,
     audit_mirror: Mutex<AuditMirrorDiagnostics>,
 }
@@ -146,9 +157,16 @@ impl PlatformTableAutopilotStore {
             audit_table,
             holder_id: holder,
             lease_ttl_ms,
+            bootstrap_mode: Tier2ApprovalMode::default(),
             held_epoch: AtomicU64::new(0),
             audit_mirror: Mutex::default(),
         })
+    }
+
+    /// Choose the initial policy for a fresh installation.
+    pub fn with_bootstrap_mode(mut self, mode: Tier2ApprovalMode) -> Self {
+        self.bootstrap_mode = mode;
+        self
     }
 
     pub fn holder_id(&self) -> &str {
@@ -198,103 +216,6 @@ impl PlatformTableAutopilotStore {
         }
     }
 
-    /// Acquire or renew the active replica lease at `at_ms` using conditional CAS.
-    pub fn try_become_leader(
-        &self,
-        at_ms: u64,
-    ) -> std::result::Result<LeaseAcquireOutcome, String> {
-        let existing = self.read_lease()?;
-
-        if let Some(rec) = &existing
-            && rec.holder_id != self.holder_id
-            && rec.expires_at_ms > at_ms
-        {
-            self.held_epoch.store(0, Ordering::Release);
-            return Ok(LeaseAcquireOutcome::Standby {
-                holder_id: rec.holder_id.clone(),
-                fence_epoch: rec.fence_epoch,
-            });
-        }
-
-        let my_epoch = self.held_epoch();
-        let (next_epoch, acquired_at_ms, condition) = match &existing {
-            None => (
-                1,
-                at_ms,
-                ConditionExpr {
-                    expression: format!("attribute_not_exists({LEASE_PK_ATTR})"),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::new(),
-                },
-            ),
-            Some(rec) => {
-                let same_active = rec.holder_id == self.holder_id
-                    && my_epoch == Some(rec.fence_epoch)
-                    && rec.expires_at_ms > at_ms;
-                let epoch = if same_active {
-                    rec.fence_epoch
-                } else {
-                    rec.fence_epoch
-                        .checked_add(1)
-                        .ok_or("lease epoch exhausted")?
-                };
-                let acq = if same_active {
-                    rec.acquired_at_ms
-                } else {
-                    at_ms
-                };
-                let cond = ConditionExpr {
-                    expression:
-                        "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
-                            .to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([
-                        (
-                            ":prev_holder".to_owned(),
-                            AttributeValue::S(rec.holder_id.clone()),
-                        ),
-                        (
-                            ":prev_epoch".to_owned(),
-                            AttributeValue::N(rec.fence_epoch.to_string()),
-                        ),
-                        (
-                            ":prev_exp".to_owned(),
-                            AttributeValue::N(rec.expires_at_ms.to_string()),
-                        ),
-                    ]),
-                };
-                (epoch, acq, cond)
-            }
-        };
-
-        let next = ReplicaLeaseRecord {
-            holder_id: self.holder_id.clone(),
-            fence_epoch: next_epoch,
-            acquired_at_ms,
-            expires_at_ms: at_ms.saturating_add(self.lease_ttl_ms),
-        };
-        if self.put_lease_cas(&next, condition)? {
-            if my_epoch != Some(next_epoch) {
-                self.held_epoch.store(0, Ordering::Release);
-                self.advance_policy_epoch(next_epoch)?;
-            }
-            self.held_epoch.store(next_epoch, Ordering::Release);
-            return Ok(LeaseAcquireOutcome::Leader {
-                fence_epoch: next_epoch,
-            });
-        }
-
-        // CAS lost to a concurrent replica; report the active winner as Standby.
-        self.held_epoch.store(0, Ordering::Release);
-        match self.read_lease()? {
-            Some(winner) => Ok(LeaseAcquireOutcome::Standby {
-                holder_id: winner.holder_id,
-                fence_epoch: winner.fence_epoch,
-            }),
-            None => Err("autopilot lease CAS raced with delete".to_owned()),
-        }
-    }
-
     /// Atomically verify and renew this replica's leader lease at `at_ms` via CAS.
     pub fn verify_lease_at(&self, at_ms: u64) -> std::result::Result<u64, String> {
         let Some(my_epoch) = self.held_epoch() else {
@@ -318,19 +239,10 @@ impl PlatformTableAutopilotStore {
             ));
         }
         let renewed = ReplicaLeaseRecord {
-            holder_id: rec.holder_id,
-            fence_epoch: rec.fence_epoch,
-            acquired_at_ms: rec.acquired_at_ms,
             expires_at_ms: at_ms.saturating_add(self.lease_ttl_ms),
+            ..rec
         };
-        let cond = ConditionExpr {
-            expression: "holder_id = :me AND fence_epoch = :epoch".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([
-                (":me".to_owned(), AttributeValue::S(self.holder_id.clone())),
-                (":epoch".to_owned(), AttributeValue::N(my_epoch.to_string())),
-            ]),
-        };
+        let cond = self.owned_lease_condition(my_epoch);
         if !self.put_lease_cas(&renewed, cond)? {
             self.held_epoch.store(0, Ordering::Release);
             return Err(format!(
@@ -351,14 +263,7 @@ impl PlatformTableAutopilotStore {
             && rec.fence_epoch == my_epoch
         {
             rec.expires_at_ms = 0;
-            let cond = ConditionExpr {
-                expression: "holder_id = :me AND fence_epoch = :epoch".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([
-                    (":me".to_owned(), AttributeValue::S(self.holder_id.clone())),
-                    (":epoch".to_owned(), AttributeValue::N(my_epoch.to_string())),
-                ]),
-            };
+            let cond = self.owned_lease_condition(my_epoch);
             let _ = self.put_lease_cas(&rec, cond)?;
         }
         self.held_epoch.store(0, Ordering::Release);
@@ -522,7 +427,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
     }
 
     fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String> {
-        self.read_policy()
+        self.read_policy().map_err(|err| err.to_string())
     }
 
     fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
@@ -575,6 +480,10 @@ fn encode_lease_item(rec: &ReplicaLeaseRecord) -> Item {
             AttributeValue::N(rec.fence_epoch.to_string()),
         ),
         (
+            "policy_init_epoch".to_owned(),
+            AttributeValue::N(rec.policy_init_epoch.to_string()),
+        ),
+        (
             "acquired_at_ms".to_owned(),
             AttributeValue::N(rec.acquired_at_ms.to_string()),
         ),
@@ -593,6 +502,7 @@ fn decode_lease_item(item: &Item) -> std::result::Result<ReplicaLeaseRecord, Str
     Ok(ReplicaLeaseRecord {
         holder_id,
         fence_epoch: parse_u64_attr(item, "fence_epoch")?,
+        policy_init_epoch: parse_u64_attr(item, "policy_init_epoch")?,
         acquired_at_ms: parse_u64_attr(item, "acquired_at_ms")?,
         expires_at_ms: parse_u64_attr(item, "expires_at_ms")?,
     })
@@ -635,6 +545,8 @@ mod tests {
         tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
         fail_audit_once: AtomicU64,
+        fail_policy: AtomicU64,
+        before_lease_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         before_policy_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         items: Mutex<BTreeMap<(TableId, String), Item>>,
     }
@@ -646,6 +558,8 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 items: Mutex::new(BTreeMap::new()),
                 fail_audit_once: AtomicU64::default(),
+                fail_policy: AtomicU64::default(),
+                before_lease_put: Mutex::default(),
                 before_policy_put: Mutex::default(),
             })
         }
@@ -678,12 +592,13 @@ mod tests {
                 return existing.is_none();
             }
             if expr
-                == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
+                == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp AND policy_init_epoch = :init"
             {
                 let Some(ex) = existing else { return false };
                 return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
                     && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
-                    && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp");
+                    && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp")
+                    && ex.get("policy_init_epoch") == cond.expr_attr_values.get(":init");
             }
             if expr == "holder_id = :me AND fence_epoch = :epoch" {
                 let Some(ex) = existing else { return false };
@@ -741,7 +656,16 @@ mod tests {
 
     impl TablePort for MockCasPlatformTable {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            if req.item.contains_key(LEASE_PK_ATTR) {
+                let pause = self.before_lease_put.lock().take();
+                if let Some(pause) = pause {
+                    pause();
+                }
+            }
             if req.item.contains_key("mode") {
+                if self.fail_policy.swap(0, Ordering::Relaxed) != 0 {
+                    return Err(Error::backend_message("interrupted policy write"));
+                }
                 let pause = self.before_policy_put.lock().take();
                 if let Some(pause) = pause {
                     pause();
@@ -815,6 +739,138 @@ mod tests {
             audit_checkpoint: log.checkpoint(),
             ..Default::default()
         }
+    }
+
+    fn replica(
+        table: &Arc<MockCasPlatformTable>,
+        id: &str,
+        mode: Tier2ApprovalMode,
+    ) -> PlatformTableAutopilotStore {
+        PlatformTableAutopilotStore::open(table.client(), id, 1000)
+            .unwrap()
+            .with_bootstrap_mode(mode)
+    }
+
+    #[test]
+    fn bootstrap_persists_config_once_and_preserves_operator_selection() {
+        use Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", Advisory);
+        a.try_become_leader(100).unwrap();
+        assert_eq!(a.load_mode().unwrap(), Some(Advisory));
+        let b = replica(&table, "b", AutoApprove);
+        b.try_become_leader(1101).unwrap();
+        assert_eq!(b.load_mode().unwrap(), Some(Advisory));
+        b.save_mode(ManualOnly).unwrap();
+        b.release_lease().unwrap();
+        a.try_become_leader(1200).unwrap();
+        assert_eq!(a.load_mode().unwrap(), Some(ManualOnly));
+    }
+
+    #[test]
+    fn subscriber_keeps_leadership_when_approval_renews_the_same_epoch() {
+        let table = MockCasPlatformTable::new();
+        let leader = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        leader.try_become_leader(100).unwrap();
+        let approval = Arc::clone(&leader);
+        *table.before_lease_put.lock() = Some(Box::new(move || {
+            assert_eq!(approval.verify_lease_at(201).unwrap(), 1);
+        }));
+        assert_eq!(
+            leader.try_become_leader(200).unwrap(),
+            LeaseAcquireOutcome::Leader { fence_epoch: 1 }
+        );
+        assert_eq!(leader.read_lease().unwrap().unwrap().expires_at_ms, 1201);
+        assert_eq!(leader.verify_lease_at(202).unwrap(), 1);
+    }
+
+    #[test]
+    fn standby_waits_for_policy_and_takes_over_while_first_writer_is_paused() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", AutoApprove);
+        let b = Arc::new(replica(&table, "b", ManualOnly));
+        let standby = Arc::clone(&b);
+        *table.before_policy_put.lock() = Some(Box::new(move || {
+            assert_eq!(
+                standby.try_become_leader(1099).unwrap(),
+                LeaseAcquireOutcome::PendingPolicy
+            );
+            assert_eq!(standby.held_epoch(), None);
+            assert!(standby.save_mode(AutoApprove).is_err());
+            assert_eq!(
+                standby.try_become_leader(1101).unwrap(),
+                LeaseAcquireOutcome::Leader { fence_epoch: 2 }
+            );
+        }));
+        assert!(a.try_become_leader(100).is_err());
+        assert_eq!(a.held_epoch(), None);
+        assert_eq!(b.load_mode().unwrap(), Some(ManualOnly));
+        assert_eq!(b.read_lease().unwrap().unwrap().policy_init_epoch, 2);
+    }
+
+    #[test]
+    fn interrupted_bootstrap_can_be_completed_by_successor() {
+        use Tier2ApprovalMode::{Advisory, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", Advisory);
+        table.fail_policy.store(1, Ordering::Relaxed);
+        assert!(a.try_become_leader(100).is_err());
+        assert_eq!(a.held_epoch(), None);
+        assert_eq!(a.read_lease().unwrap().unwrap().policy_init_epoch, 0);
+        let b = replica(&table, "b", ManualOnly);
+        assert_eq!(
+            b.try_become_leader(1101).unwrap(),
+            LeaseAcquireOutcome::Leader { fence_epoch: 2 }
+        );
+        assert_eq!(b.load_mode().unwrap(), Some(ManualOnly));
+        assert_eq!(b.read_lease().unwrap().unwrap().policy_init_epoch, 2);
+    }
+
+    #[test]
+    fn missing_initialized_policy_blocks_auto_approve_on_takeover_and_retry() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", AutoApprove);
+        a.try_become_leader(100).unwrap();
+        a.save_mode(ManualOnly).unwrap();
+        let key = (a.state_table, MODE_STATE_KEY.to_owned());
+        assert!(table.items.lock().remove(&key).is_some());
+        let b = replica(&table, "b", AutoApprove);
+        assert!(matches!(
+            b.try_become_leader(150).unwrap(),
+            LeaseAcquireOutcome::Standby { .. }
+        ));
+        assert!(matches!(b.read_policy(), Err(Error::Corruption(_))));
+        a.release_lease().unwrap();
+        for at in [200, 201] {
+            assert!(matches!(b.try_become_leader(at), Err(Error::Corruption(_))));
+            assert_eq!(b.held_epoch(), None);
+            assert!(b.load_mode().is_err());
+            assert!(!table.items.lock().contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn malformed_policy_cannot_be_reinitialized() {
+        use Tier2ApprovalMode::{AutoApprove, ManualOnly};
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", ManualOnly);
+        a.try_become_leader(100).unwrap();
+        let key = (a.state_table, MODE_STATE_KEY.to_owned());
+        table
+            .items
+            .lock()
+            .get_mut(&key)
+            .unwrap()
+            .insert("mode".into(), AttributeValue::Null);
+        let b = replica(&table, "b", AutoApprove);
+        assert!(matches!(
+            b.try_become_leader(1101),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(b.held_epoch(), None);
+        assert_eq!(table.items.lock()[&key]["mode"], AttributeValue::Null);
     }
 
     #[test]
