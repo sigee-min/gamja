@@ -311,7 +311,7 @@ impl Authority {
         caller: CallerAuth,
         body: HttpExplainBody,
     ) -> Result<Response<Full<Bytes>>> {
-        let target_principal = resolve_target_principal(
+        let target_principal = resolve_explain_principal(
             caller.principal.as_ref(),
             body.role_arn.as_deref(),
             body.principal_arn.as_deref(),
@@ -368,7 +368,7 @@ impl Authority {
                 return Err(Error::Unauthorized);
             }
         }
-        resolve_target_principal(
+        resolve_explain_principal(
             caller.principal.as_ref(),
             role_arn,
             None,
@@ -511,17 +511,6 @@ pub(crate) fn build_session_principal(
 
 /// Build a target [`Principal`] for `Authorizer::explain` from role/assumed-role ARN, tags, and claims.
 pub fn resolve_explain_principal(
-    caller: Option<&Principal>,
-    role_arn: Option<&str>,
-    principal_arn: Option<&str>,
-    session_name: Option<&str>,
-    tags: BTreeMap<String, String>,
-    claims: BTreeMap<String, Vec<String>>,
-) -> Result<Principal> {
-    resolve_target_principal(caller, role_arn, principal_arn, session_name, tags, claims)
-}
-
-fn resolve_target_principal(
     caller: Option<&Principal>,
     role_arn: Option<&str>,
     principal_arn: Option<&str>,
