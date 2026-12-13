@@ -498,3 +498,47 @@ async fn late_cold_opener_cannot_replace_a_newer_runtime() {
     local.shutdown().await;
     peer.shutdown().await;
 }
+
+#[tokio::test]
+async fn cold_open_after_unpin_cannot_restore_a_deleting_route() {
+    let h = Harness::new();
+    let peer = h.open_engine(true);
+    let local = h.open_engine(true);
+    let url = create_q(&peer, "retiring", None).await;
+    send(&peer, &url).await;
+    assert_eq!(h.router.active_pin_count(), 1);
+    // Skip URL resolution and the optimistic cold probe. The next active
+    // snapshot is already under the opener's local installation lock.
+    let (read, resume_open) = h.barrier_table.pause_after_reads(2);
+    let opener = local.clone();
+    let old_url = url.clone();
+    let late = spawn_rt(move || async move {
+        opener
+            .send_message(&SendMessageReq {
+                queue_url: old_url,
+                message_body: "stale".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    read.wait();
+    let (unpin, resume_delete) = h.barrier_table.pause_before_delete();
+    let deleter = peer.clone();
+    let delete = spawn_rt(move || async move {
+        deleter
+            .delete_queue(&DeleteQueueReq { queue_url: url })
+            .await
+    });
+    unpin.wait();
+    assert_eq!(h.router.active_pin_count(), 0);
+    resume_open.wait();
+    let result = late.join().unwrap();
+    resume_delete.wait();
+    delete.join().unwrap().unwrap();
+    assert_eq!(result.unwrap_err().code, SqsErrorCode::NonExistentQueue);
+    assert_eq!(h.router.active_pin_count(), 0);
+    assert_eq!(h.kv_keys(), 0);
+    assert_eq!(h.slab.live_blobs(), 0);
+    local.shutdown().await;
+    peer.shutdown().await;
+}

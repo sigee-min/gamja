@@ -1,16 +1,25 @@
 //! Four-store SQS publication at the boundary between prepare and decision.
 use super::*;
 use crate::runtime::sqs::MicroStoreSqsRouter;
-use contracts::sqs::CreateQueueReq;
+use contracts::{
+    slab::{ContentId, SlabId},
+    sqs::{CreateQueueReq, SendMessageReq, SqsPort},
+};
+use replication::slab::SlabFabric;
 use sqs::{
     SqsConfig, SqsEngine,
-    catalog::{QueueChange, SqsCatalog},
+    catalog::{QueueChange, QueueRecord, SqsCatalog},
+    cell::store::{msg_prefix, queue_hash},
 };
 
 fn engine(t: &MicroStoreTableRouter) -> Arc<SqsEngine> {
+    engine_with_slab(t, t.slab.clone())
+}
+
+fn engine_with_slab(t: &MicroStoreTableRouter, slab: Arc<dyn SlabPort>) -> Arc<SqsEngine> {
     SqsEngine::open_with_router(
         Arc::new(MicroStoreSqsRouter::new(t.router.clone())),
-        t.slab.clone(),
+        slab,
         Arc::new(t.clone()),
         Arc::new(t.clone()),
         SqsConfig {
@@ -67,6 +76,231 @@ fn assert_empty_catalog(t: &MicroStoreTableRouter) -> Result<()> {
         assert!(snap.scan_prefix(&prefix, None, 1)?.entries.is_empty());
     }
     Ok(())
+}
+
+fn message_count(t: &MicroStoreTableRouter, row: &QueueRecord) -> Result<usize> {
+    let prefix = msg_prefix(&queue_hash(&row.storage_key));
+    let shards = t.router.shards();
+    assert_eq!(shards.len(), 4);
+    let mut count = 0;
+    for shard in shards.iter() {
+        let snap = shard.snapshot()?;
+        count += snap.scan_prefix(&prefix, None, 3)?.entries.len();
+    }
+    Ok(count)
+}
+
+struct Spill {
+    content: ContentId,
+    slab: SlabId,
+}
+
+impl Spill {
+    fn check(&self, fabric: &SlabFabric, live: bool) {
+        let cas = fabric.cas_index();
+        assert_eq!(
+            cas.refcount_of(self.content).unwrap_or_default(),
+            u64::from(live)
+        );
+        assert_eq!(
+            cas.slab_live_extents(self.slab).unwrap_or_default(),
+            u64::from(live)
+        );
+        assert_eq!(cas.lookup_live_ptr(self.content).is_some(), live);
+        if !live {
+            assert_eq!(cas.live_bytes(), 0);
+        }
+    }
+}
+
+fn seed(
+    t: &MicroStoreTableRouter,
+    e: &SqsEngine,
+    row: &QueueRecord,
+    fabric: &SlabFabric,
+) -> Result<Spill> {
+    let body = "z".repeat(8192);
+    let content = ContentId::from_bytes(body.as_bytes());
+    // Send is synchronous behind the port future. Poll on the blocking
+    // caller thread so quorum approval can wait for its completion.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for message_body in ["inline".to_owned(), body] {
+        let req = SendMessageReq {
+            queue_url: row.queue_url.clone(),
+            message_body,
+            ..Default::default()
+        };
+        let std::task::Poll::Ready(result) = e.send_message(&req).as_mut().poll(&mut cx) else {
+            panic!("send unexpectedly yielded");
+        };
+        result.unwrap();
+    }
+    assert_eq!(message_count(t, row)?, 2);
+    let slab = fabric.cas_index().lookup_live_ptr(content).unwrap().slab_id;
+    let spill = Spill { content, slab };
+    spill.check(fabric, true);
+    Ok(spill)
+}
+
+struct InterruptedDelete {
+    row: QueueRecord,
+    lease: Lease,
+    delete: Intent,
+    spill: Spill,
+    decision: DecisionId,
+}
+
+fn stop_delete(t: &MicroStoreTableRouter, fabric: Arc<SlabFabric>) -> Result<InterruptedDelete> {
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let lease = acquire(t, "first");
+    let e = engine_with_slab(t, fabric.clone());
+    let user = principal();
+    let s = scope(&user);
+    let id = svc
+        .publish_queue(&e, &s, &lease, &intent(), &create())
+        .unwrap();
+    let row = catalog(t).get_queue_by_pk(PK).unwrap();
+    let spill = seed(t, &e, &row, &fabric)?;
+    let delete = Intent {
+        mutation: Mutation::Delete(id.clone()),
+        operation_id: canonical_json_digest(&"remove").unwrap(),
+        ..intent()
+    };
+    let (d, p) = svc
+        .queue_plan(
+            &e,
+            &s,
+            &delete,
+            &QueueChange::Delete {
+                revision: row.revision,
+            },
+        )
+        .unwrap();
+    // Stop immediately after the durable commit, before any acknowledgement.
+    let pause = Pause {
+        t,
+        participant: &p,
+        fault: Fault::Crash(true),
+    };
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        svc.publish(&s, &lease, &d, &pause)
+    }));
+    let prep = crash.unwrap_err().downcast::<Preparation>().unwrap();
+    assert_eq!(prep.descriptor.incarnation, id);
+    Ok(InterruptedDelete {
+        decision: prep.decision,
+        row,
+        lease,
+        delete,
+        spill,
+    })
+}
+
+fn replay_delete(
+    t: &MicroStoreTableRouter,
+    fabric: Arc<SlabFabric>,
+    state: InterruptedDelete,
+) -> Result<Spill> {
+    let InterruptedDelete {
+        decision,
+        row,
+        lease,
+        delete,
+        spill,
+    } = state;
+    assert_eq!(message_count(t, &row)?, 2);
+    spill.check(&fabric, true);
+    t.recover_decisions(&mut DecisionCursor {
+        bucket: decision.bucket(),
+        after: None,
+    })?;
+    let r = record(MicroStoreTx2pcResolver(t).decision(&DecisionRequest::Lookup(decision))?);
+    assert_eq!(r.decision, Some(Outcome::Commit));
+    assert!(r.settled());
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let e = engine_with_slab(t, fabric.clone());
+    let user = principal();
+    let s = scope(&user);
+    let table = t.get_table_schema_by_name(&TableName::parse(platform_specs::SQS_QUEUES_TABLE)?)?;
+    let tombstone = e
+        .published_queue(table.id, "acme", "orders")
+        .unwrap()
+        .unwrap();
+    assert!(tombstone.deleting);
+    assert_eq!(tombstone.generation, row.generation);
+    assert!(release(t, &lease));
+    let next = acquire(t, "next");
+    let remove = QueueChange::Delete {
+        revision: row.revision,
+    };
+    for _ in 0..2 {
+        let id = svc.publish_queue(&e, &s, &next, &delete, &remove).unwrap();
+        assert_eq!(Mutation::Delete(id), delete.mutation);
+        assert_empty_catalog(t)?;
+        assert_eq!(message_count(t, &row)?, 0);
+        assert!(
+            !t.router
+                .is_key_pinned(&pool::microstore::sqs_queue_route_key(
+                    row.storage_key.as_bytes()
+                ))
+        );
+        spill.check(&fabric, false);
+    }
+    Ok(spill)
+}
+
+#[test]
+fn queue_delete_restart_after_decision() -> Result<()> {
+    let dir = TempDir::new()?;
+    let open = || -> Result<_> {
+        let node = Node::open(dir.path())?;
+        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let fabric = t
+            .router
+            .primary_shard()
+            .pool()
+            .blob()
+            .fabric()
+            .unwrap()
+            .clone();
+        Ok((node, t, fabric))
+    };
+    let state = {
+        let (_node, t, fabric) = open()?;
+        stop_delete(&t, fabric)?
+    };
+    let row = state.row.clone();
+    let spill = {
+        let (_node, t, fabric) = open()?;
+        replay_delete(&t, fabric, state)?
+    };
+    let (_node, t, fabric) = open()?;
+    assert_eq!(message_count(&t, &row)?, 0);
+    spill.check(&fabric, false);
+    assert_empty_catalog(&t)
+}
+
+#[test]
+fn queue_delete_promote_after_decision() -> Result<()> {
+    // Quorum replicates the four KV shards. Remount the payload plane from
+    // its own image on handoff, retaining no in-memory CAS state.
+    let dir = TempDir::new()?;
+    let open = || -> Result<_> {
+        Ok(Arc::new(SlabFabric::open_embedded_image(
+            dir.path().join("payload.img"),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?))
+    };
+    with_promotion(
+        |t| stop_delete(t, open()?),
+        |_, state| Ok(state),
+        |t, state| {
+            let spill = replay_delete(t, open()?, state)?;
+            spill.check(open()?.as_ref(), false);
+            Ok(())
+        },
+    )
 }
 
 struct Pause<'a> {
@@ -316,6 +550,15 @@ fn queue_ordinary_create_attribute_race_and_reused_url() -> Result<()> {
     delete.operation_id = canonical_json_digest(&"remove").unwrap();
     delete.mutation = Mutation::Delete(id.clone());
     let remove = QueueChange::Delete { revision: 3 };
+    let fabric = t
+        .router
+        .primary_shard()
+        .pool()
+        .blob()
+        .fabric()
+        .unwrap()
+        .clone();
+    let spill = seed(&t, &e, &original, &fabric)?;
     // Lose the reply after Table delivery but before cell cleanup.
     let (d, p) = svc.queue_plan(&e, &s, &delete, &remove).unwrap();
     svc.publish(&s, &lease, &d, &p).unwrap();
@@ -324,6 +567,8 @@ fn queue_ordinary_create_attribute_race_and_reused_url() -> Result<()> {
     svc.publish_queue(&e, &s, &lease, &delete, &remove).unwrap();
     assert!(c.get_queue_by_pk_uncached_active(PK).unwrap().is_none());
     assert_empty_catalog(&t)?;
+    assert_eq!(message_count(&t, &original)?, 0);
+    spill.check(&fabric, false);
     let mut other = i.clone();
     other.operation_id = canonical_json_digest(&"other").unwrap();
     let (d, p) = svc.queue_plan(&e, &s, &other, &create()).unwrap();

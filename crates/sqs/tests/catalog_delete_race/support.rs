@@ -232,6 +232,7 @@ impl SqsStoreRouter for InstrumentedSqsRouter {
 /// an active queue record and BEFORE its subsequent conditional `put_item`.
 pub(crate) struct BarrierTablePort {
     inner: Arc<dyn TablePort>,
+    before_delete: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     skip: AtomicUsize,
     get_entered: Mutex<Option<Arc<Barrier>>>,
     get_release: Mutex<Option<Arc<Barrier>>>,
@@ -241,10 +242,17 @@ impl BarrierTablePort {
     fn new(inner: Arc<dyn TablePort>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            before_delete: Mutex::new(None),
             skip: AtomicUsize::new(0),
             get_entered: Mutex::new(None),
             get_release: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn pause_before_delete(&self) -> (Arc<Barrier>, Arc<Barrier>) {
+        let pair = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        *self.before_delete.lock() = Some(pair.clone());
+        pair
     }
 
     pub(crate) fn arm_after_get_pause(&self) -> (Arc<Barrier>, Arc<Barrier>) {
@@ -293,6 +301,11 @@ impl TablePort for BarrierTablePort {
         self.inner.update_item(req)
     }
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        let pause = self.before_delete.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.wait();
+            release.wait();
+        }
         self.inner.delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {

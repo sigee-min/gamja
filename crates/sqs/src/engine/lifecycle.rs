@@ -4,11 +4,22 @@
 use super::{MAX_RESIDENT_QUEUES, SqsEngine};
 use crate::{
     catalog::{QueueRecord, SqsCatalog},
-    cell::{QueueRuntime, store::CellDurableStore},
+    cell::{
+        QueueRuntime,
+        store::{CellDurableStore, queue_hash},
+    },
 };
 use contracts::sqs::{SqsError, SqsResult};
 use parking_lot::Mutex;
 use std::sync::Arc;
+
+// Engines sharing a route owner have independent lifecycle gates. Serialize
+// the last catalog check and pin with retirement across those engines.
+// Only cold paths touch these bounded stripes. Never hold one during purge.
+fn route_gate(key: &str) -> &'static Mutex<()> {
+    static GATES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+    &GATES[usize::from(queue_hash(key)[0])]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueueLifecycle {
@@ -102,10 +113,15 @@ impl SqsEngine {
         {
             return Ok(Arc::clone(rt));
         }
-        let (store, durability) = self
-            .store_router
-            .open_queue_handles(active.storage_key.as_bytes())
-            .map_err(SqsError::from_model_error)?;
+        let (store, durability) = {
+            let _route = route_gate(&active.storage_key).lock();
+            if self.catalog.get_queue_by_pk(&active.pk)?.generation != active.generation {
+                return Err(SqsError::non_existent_queue());
+            }
+            self.store_router
+                .open_queue_handles(active.storage_key.as_bytes())
+                .map_err(SqsError::from_model_error)?
+        };
         let durable = CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
         let rt = Arc::new(QueueRuntime::open(
             &active,
@@ -114,22 +130,14 @@ impl SqsEngine {
             Arc::clone(&self.wheel_wake),
             Arc::clone(&self.clock),
         )?);
-        // Pin acquisition can itself race peer cleanup. Retire only an
-        // already-removed generation, never a still-owned tombstone pin.
+        // A peer can tombstone during runtime recovery. Only cleanup may
+        // unpin, since it can still need this route to find durable cells.
         let current = self
             .catalog
-            .get_queue_by_pk_uncached_raw(&active.pk)
+            .get_queue_by_pk(&active.pk)
             .inspect_err(|_| rt.cancel_all_timers())?;
-        if current
-            .as_ref()
-            .is_none_or(|row| row.generation != active.generation || row.deleting)
-        {
+        if current.generation != active.generation {
             rt.cancel_all_timers();
-            if current.is_none_or(|row| row.generation != active.generation) {
-                self.store_router
-                    .unpin_queue(active.storage_key.as_bytes())
-                    .map_err(SqsError::from_model_error)?;
-            }
             return Err(SqsError::non_existent_queue());
         }
         let mut evicted: Vec<Arc<QueueRuntime>> = Vec::new();
@@ -246,13 +254,16 @@ impl SqsEngine {
                 .map_err(SqsError::from_model_error)?;
             let durable =
                 CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
-            durable.purge_queue_records(&crate::cell::store::queue_hash(&queue.storage_key))?;
+            durable.purge_queue_records(&queue_hash(&queue.storage_key))?;
         }
 
         // 3. Release the durable route pin ONLY after every writer is fenced/drained and purged.
-        self.store_router
-            .unpin_queue(queue.storage_key.as_bytes())
-            .map_err(SqsError::from_model_error)?;
+        {
+            let _route = route_gate(&queue.storage_key).lock();
+            self.store_router
+                .unpin_queue(queue.storage_key.as_bytes())
+                .map_err(SqsError::from_model_error)?;
+        }
 
         // 4. Remove the durable catalog tombstone last so retries remain possible on error.
         self.catalog.delete_queue_tombstone(&queue)?;
