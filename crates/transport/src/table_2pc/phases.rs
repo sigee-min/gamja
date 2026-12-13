@@ -77,11 +77,7 @@ fn reserve(
                 .map_err(Tx2pcError::Request)?;
             Ok((r, false))
         }
-        DecisionReply::Expired(r)
-            if r.reservation == expected && r.settled() && r.decision == Some(Outcome::Commit) =>
-        {
-            Ok((r, true))
-        }
+        DecisionReply::Expired(r) if r.reservation == expected && r.settled() => Ok((r, true)),
         _ => Err(uncertain()),
     }
 }

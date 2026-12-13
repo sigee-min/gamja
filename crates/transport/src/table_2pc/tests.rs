@@ -39,7 +39,6 @@ struct MockState {
     commit_calls: usize,
     abort_calls: usize,
     prepared: Vec<(DecisionId, TransactId)>,
-    aborted: BTreeSet<(TransactId, PartitionId)>,
     held_locks: BTreeSet<(TransactId, PartitionId)>,
 }
 
@@ -99,9 +98,6 @@ impl TablePort for MockParticipant {
         let mut st = self.state.lock();
         st.prepare_calls += 1;
         st.prepared.push((req.decision_id, req.tx_id));
-        if st.aborted.contains(&(req.tx_id, req.partition_id)) {
-            return Err(contracts::table::TableConflict::TransactionAborted.into());
-        }
         match self.prepare_behavior {
             PrepareBehavior::Ok => {
                 st.held_locks.insert((req.tx_id, req.partition_id));
@@ -125,9 +121,6 @@ impl TablePort for MockParticipant {
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
         let mut state = self.state.lock();
-        if state.aborted.contains(&(req.tx_id, req.partition_id)) {
-            return Err(contracts::table::TableConflict::TransactionAborted.into());
-        }
         state.commit_calls += 1;
         state.held_locks.remove(&(req.tx_id, req.partition_id));
         Ok(())
@@ -138,7 +131,6 @@ impl TablePort for MockParticipant {
         st.abort_calls += 1;
         match self.abort_behavior {
             AbortBehavior::Ok => {
-                st.aborted.insert((req.tx_id, req.partition_id));
                 st.held_locks.remove(&(req.tx_id, req.partition_id));
                 Ok(())
             }
@@ -356,7 +348,7 @@ fn lost_decision_reply_defers_all_delivery_and_replay_skips_prepare() {
 }
 
 #[test]
-fn refresh_fences_old_actions_and_replays_only_the_settled_generation() {
+fn automatic_refresh_preserves_identity_and_advances_each_action() {
     for tokenized in [true, false] {
         let peers: Vec<_> = (0..4)
             .map(|_| MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok))
@@ -369,13 +361,13 @@ fn refresh_fences_old_actions_and_replays_only_the_settled_generation() {
             .collect();
         let mut resolver = StaticResolver::new(routes.clone());
         resolver.ports[3] = (PartitionId(5), moved.clone());
-        resolver.refreshed = Some(routes.clone());
+        resolver.refreshed = Some(routes);
         let mut req = three_item_req("split");
         req.items.push(put_action("d"));
         if !tokenized {
             req.client_request_token = None;
         }
-        let response = Table2pcCoordinator::execute(&resolver, &req).unwrap();
+        Table2pcCoordinator::execute(&resolver, &req).unwrap();
         assert_eq!(resolver.refresh_count(), 1);
         assert_eq!(*resolver.attempts.lock(), [1, 2]);
         assert_eq!(moved.snapshot(), (1, 0, 1, 0));
@@ -388,28 +380,11 @@ fn refresh_fences_old_actions_and_replays_only_the_settled_generation() {
         assert_eq!(record.reservation.attempt, 2);
         assert_eq!(record.decision, Some(Outcome::Commit));
         assert!(record.settled());
-        if tokenized {
-            let mut restarted = StaticResolver::new(routes);
-            restarted.decisions = resolver.decisions.clone();
-            assert_eq!(
-                Table2pcCoordinator::execute(&restarted, &req).unwrap(),
-                response
-            );
-        }
         for (i, peer) in peers.iter().enumerate() {
             let prepared = peer.state.lock().prepared.clone();
             assert_eq!(prepared.last(), Some(&(id, id.action(2, i))));
             if i < 3 {
                 assert_eq!(prepared[0], (id, id.action(1, i)));
-                assert!(
-                    peer.commit_transact(&CommitTransactReq {
-                        decision_id: id,
-                        table_id: TableId(42),
-                        partition_id: PartitionId(i as u64 + 1),
-                        tx_id: id.action(1, i),
-                    })
-                    .is_err()
-                );
                 assert_eq!(peer.snapshot(), (2, 1, 1, 0));
             } else {
                 assert_eq!(peer.snapshot(), (1, 1, 0, 0));
@@ -470,31 +445,36 @@ fn competing_gateways_bind_one_payload_across_single_and_distributed_routes() {
 }
 
 #[test]
-fn changed_digest_can_advance_only_after_settled_commit_retention() {
+fn changed_digest_can_advance_only_after_terminal_retention() {
     let id = DecisionId::table(TransactId::from_client_token("window"));
     let reservation = |attempt, digest| Reservation {
         id,
         attempt,
         digest: [digest; 32],
         groups: vec![],
-        participants: vec![Participant {
-            table: TableId(42),
-            partition: PartitionId(1),
-            action: id.action(attempt, 0),
-        }],
+        participants: (0..2)
+            .map(|i| Participant {
+                table: TableId(42),
+                partition: PartitionId(i as u64 + 1),
+                action: id.action(attempt, i),
+            })
+            .collect(),
     };
+    let same = reservation(2, 1);
     let changed = reservation(2, 2);
-    let mut row = DecisionRecord::reserved(reservation(1, 1), 0);
-    assert!(!row.can_advance(&changed, u64::MAX));
     for outcome in [Outcome::Abort, Outcome::Commit] {
-        row.decision = Some(outcome);
-        row.acknowledged.clear();
+        let mut row = DecisionRecord::reserved(reservation(1, 1), 0);
         assert!(!row.can_advance(&changed, u64::MAX));
-        row.record_ack(row.reservation.participants[0], 12).unwrap();
+        row.decision = Some(outcome);
+        let first = row.reservation.participants[0];
+        let last = row.reservation.participants[1];
+        assert!(row.record_ack(first, 1).unwrap());
+        assert!(!row.can_advance(&same, u64::MAX));
+        assert!(!row.can_advance(&changed, u64::MAX));
+        assert!(row.record_ack(last, 12).unwrap());
+        assert_eq!(row.can_advance(&same, 12), outcome == Outcome::Abort);
+        assert!(!row.record_ack(last, 13).unwrap());
         assert!(!row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS - 1));
-        assert_eq!(
-            row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS),
-            outcome == Outcome::Commit
-        );
+        assert!(row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS));
     }
 }

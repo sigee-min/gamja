@@ -4,6 +4,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+use transport::table_2pc::{ResolvedTxAction, Table2pcCoordinator, Tx2pcCancelKind, Tx2pcError};
+
 #[derive(Default)]
 struct Clock(AtomicU64);
 impl model::time::Clock for Clock {
@@ -120,6 +122,197 @@ fn replay_window_and_action_generations_survive_restart() -> Result<()> {
         check(&tables, &req, Some(expected))?;
     }
     Ok(())
+}
+
+#[test]
+fn conditional_abort_releases_changed_digest_at_exact_deadline_after_restart() -> Result<()> {
+    let dir = TempDir::new()?;
+    let clock = Arc::new(Clock(AtomicU64::new(37)));
+    let lookup =
+        DecisionRequest::Lookup(DecisionId::table(TransactId::from_client_token("correct")));
+    let (corrected, aborted) = {
+        let node = Node::open(dir.path())?;
+        let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        tables.decision_clock = clock.clone();
+        let corrected = counters(&tables, Some("correct"))?;
+        let mut failed = corrected.clone();
+        let TransactWriteAction::Update { condition, .. } = &mut failed.items[3] else {
+            unreachable!()
+        };
+        *condition = Some(ConditionExpr {
+            expression: "attribute_exists(pk)".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: Default::default(),
+        });
+        let resolver = MicroStoreTx2pcResolver(&tables);
+        let failure = Table2pcCoordinator::execute(&resolver, &failed).unwrap_err();
+        let Tx2pcError::Canceled { failures, .. } = failure else {
+            panic!("expected conditional failure, got {failure:?}");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].index, 3);
+        assert_eq!(failures[0].kind, Tx2pcCancelKind::ConditionalCheckFailed);
+        let aborted = record(resolver.decision(&lookup)?);
+        assert_eq!(aborted.decision, Some(Outcome::Abort));
+        assert!(aborted.settled());
+        assert_eq!(aborted.deadline_ms, 37 + TX_TOKEN_TTL_MS);
+        check(&tables, &corrected, None)?;
+        (corrected, aborted)
+    };
+    for now in [aborted.deadline_ms - 1, aborted.deadline_ms] {
+        let node = Node::open(dir.path())?;
+        let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        clock.0.store(now, Ordering::SeqCst);
+        tables.decision_clock = clock.clone();
+        let resolver = MicroStoreTx2pcResolver(&tables);
+        assert_eq!(record(resolver.decision(&lookup)?), aborted);
+        if now < aborted.deadline_ms {
+            assert_eq!(
+                TableConflict::of(&tables.transact_write(&corrected).unwrap_err()),
+                Some(TableConflict::ClientRequestTokenReused)
+            );
+            assert_eq!(record(resolver.decision(&lookup)?), aborted);
+            check(&tables, &corrected, None)?;
+        } else {
+            tables.transact_write(&corrected)?;
+            let committed = record(resolver.decision(&lookup)?);
+            assert_eq!(committed.decision, Some(Outcome::Commit));
+            assert!(committed.settled());
+            assert_eq!(committed.reservation.attempt, 2);
+            assert_eq!(
+                committed.reservation.digest,
+                hash_transact_write_req(&corrected)?
+            );
+            check(&tables, &corrected, Some("1"))?;
+        }
+    }
+    Ok(())
+}
+
+// Stop at the directory refresh boundary so the successor has to rediscover
+// the durable abort. All prepares, deliveries and decisions use real stores.
+struct StaleDirectory<'a> {
+    local: MicroStoreTx2pcResolver<'a>,
+    moved: TableId,
+    refreshed: AtomicBool,
+}
+
+impl DecisionPort for StaleDirectory<'_> {
+    fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+        self.local.decision(request)
+    }
+}
+
+impl Tx2pcResolver for StaleDirectory<'_> {
+    fn resolve_actions(
+        &self,
+        req: &TransactWriteReq,
+    ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+        if self.refreshed.load(Ordering::SeqCst) {
+            return Err(Tx2pcError::PartitionMoved(vec![self.moved]));
+        }
+        let mut routes = self.local.resolve_actions(req)?;
+        let stale = routes
+            .iter_mut()
+            .find(|r| r.table_id == self.moved)
+            .unwrap();
+        stale.partition_id = PartitionId(stale.partition_id.0 + 1);
+        Ok(routes)
+    }
+
+    fn refresh_directory(&self, table: TableId) {
+        assert_eq!(table, self.moved);
+        self.refreshed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn moved_abort_survives_restart_and_gateway_replay_fences_old_siblings() -> Result<()> {
+    let dir = TempDir::new()?;
+    let id = DecisionId::table(TransactId::from_client_token("moved"));
+    let lookup = DecisionRequest::Lookup(id);
+    let (req, aborted) = {
+        let node = Node::open(dir.path())?;
+        let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let req = counters(&tables, Some("moved"))?;
+        let moved = req.items[3].table_id();
+        tables.seal_split_range(&SplitSealReq::unconditional(moved, vec![0xff], None))?;
+        let stale = StaleDirectory {
+            local: MicroStoreTx2pcResolver(&tables),
+            moved,
+            refreshed: AtomicBool::new(false),
+        };
+        assert!(matches!(
+            Table2pcCoordinator::execute(&stale, &req),
+            Err(Tx2pcError::PartitionMoved(_))
+        ));
+        assert!(stale.refreshed.load(Ordering::SeqCst));
+        let aborted = record(stale.decision(&lookup)?);
+        assert_eq!(aborted.decision, Some(Outcome::Abort));
+        assert_eq!(aborted.reservation.attempt, 1);
+        assert!(aborted.settled());
+        (req, aborted)
+    };
+    let (response, committed) = {
+        let node = Node::open(dir.path())?;
+        let tables = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+        let moved = req.items[3].table_id();
+        tables.seal_split_range(&SplitSealReq::unconditional(moved, vec![], None))?;
+        check(&tables, &req, None)?;
+        let (pool, _server, _) = gateway_pool(tables.clone())?;
+        let gateway = pool.pooled_table();
+        assert_eq!(record(gateway.decision(&lookup)?), aborted);
+        let response = gateway.transact_write(&req)?;
+        let committed = record(gateway.decision(&lookup)?);
+        assert!(committed.settled());
+        assert_eq!(committed.decision, Some(Outcome::Commit));
+        assert_eq!(committed.reservation.attempt, 2);
+        for (index, old) in aborted.reservation.participants.iter().enumerate() {
+            let new = committed
+                .reservation
+                .participants
+                .iter()
+                .find(|p| p.table == old.table)
+                .unwrap();
+            assert_eq!(old.partition != new.partition, old.table == moved);
+            assert_ne!(old.action, new.action);
+            assert!(
+                tables
+                    .commit_transact(&commit_req(&aborted.reservation, index))
+                    .is_err()
+            );
+            assert!(
+                tables
+                    .abort_transact(&AbortTransactReq {
+                        decision_id: id,
+                        table_id: old.table,
+                        tx_id: old.action,
+                        partition_id: old.partition,
+                    })
+                    .is_err()
+            );
+        }
+        check(&tables, &req, Some("1"))?;
+        (response, committed)
+    };
+    let node = Node::open(dir.path())?;
+    let tables = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let (pool, _server, _) = gateway_pool(tables.clone())?;
+    let other = pool.pooled_table();
+    assert_eq!(other.transact_write(&req)?, response);
+    let mut changed = req.clone();
+    let TransactWriteAction::Update { update, .. } = &mut changed.items[0] else {
+        unreachable!()
+    };
+    update
+        .expr_attr_values
+        .insert(":one".into(), AttributeValue::N("2".into()));
+    assert_eq!(
+        TableConflict::of(&other.transact_write(&changed).unwrap_err()),
+        Some(TableConflict::ClientRequestTokenReused)
+    );
+    assert_eq!(record(other.decision(&lookup)?), committed);
+    check(&tables, &req, Some("1"))
 }
 
 struct PauseOnce {

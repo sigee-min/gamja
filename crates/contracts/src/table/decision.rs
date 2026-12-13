@@ -161,7 +161,7 @@ pub enum Outcome {
 pub struct DecisionRecord {
     pub reservation: Reservation,
     /// Authority time. Reservation deadline while undecided, replay deadline
-    /// after final commit acknowledgment. Ignored during delivery and on abort.
+    /// after the last commit or abort acknowledgment. Ignored during delivery.
     pub deadline_ms: u64,
     pub revision: u64,
     pub decision: Option<Outcome>,
@@ -179,17 +179,18 @@ impl DecisionRecord {
         }
     }
 
-    fn commit_expired(&self, now_ms: u64) -> bool {
-        self.decision == Some(Outcome::Commit) && self.settled() && now_ms >= self.deadline_ms
+    fn retention_expired(&self, now_ms: u64) -> bool {
+        self.settled() && now_ms >= self.deadline_ms
     }
 
-    /// Only a settled commit past its replay deadline releases the digest binding.
+    /// Confirmed rollback permits immediate retry of the same payload. Both
+    /// outcomes release the digest binding only after terminal retention.
     pub fn can_advance(&self, next: &Reservation, now_ms: u64) -> bool {
         self.reservation.id == next.id
             && self.reservation.attempt.checked_add(1) == Some(next.attempt)
             && self.settled()
             && ((self.decision == Some(Outcome::Abort) && self.reservation.digest == next.digest)
-                || self.commit_expired(now_ms))
+                || self.retention_expired(now_ms))
             && next.participants.iter().all(|p| {
                 self.reservation
                     .participants
@@ -201,7 +202,7 @@ impl DecisionRecord {
     pub fn reserve_reply(self, requested: &Reservation, now_ms: u64) -> DecisionReply {
         if self.reservation != *requested {
             DecisionReply::Rejected
-        } else if self.commit_expired(now_ms) {
+        } else if self.retention_expired(now_ms) {
             DecisionReply::Expired(self)
         } else {
             DecisionReply::Record(self)
@@ -227,7 +228,7 @@ impl DecisionRecord {
         };
         self.acknowledged.insert(index, participant);
         self.revision += 1;
-        if self.settled() && self.decision == Some(Outcome::Commit) {
+        if self.settled() {
             self.deadline_ms = now_ms.saturating_add(TX_TOKEN_TTL_MS);
         }
         Ok(true)
@@ -339,7 +340,7 @@ impl DecisionRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionReply {
     Record(DecisionRecord),
-    /// Exact Reserve replay after commit retention. Advancing still requires CAS.
+    /// Exact Reserve replay after terminal retention. Advancing still requires CAS.
     Expired(DecisionRecord),
     Absent,
     /// Definite identity, vote, outcome or revision mismatch.
