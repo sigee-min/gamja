@@ -107,6 +107,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         Ok(schedule.closed && schedule.active == 0)
     }
 
+    /// First cause retained by this owner, independent of caller-facing errors.
+    pub fn journal_failure(&self) -> Option<&crate::journal::JournalFailure> {
+        self.journal.lanes[0].sync.first_failure.get()
+    }
+
     pub fn require_healthy(&self) -> Result<()> {
         self.journal.healthy()
     }

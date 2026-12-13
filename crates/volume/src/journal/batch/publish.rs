@@ -46,7 +46,7 @@ impl Shard {
         let segment = match self.io.segments.append_file(first_offset) {
             Ok(segment) => segment,
             Err(error) => {
-                self.sync.fenced.store(true, Ordering::Release);
+                self.fence_with("payload", &error);
                 return Err(error);
             }
         };
@@ -210,7 +210,7 @@ impl Shard {
         });
 
         if let Err(io_err) = submit_result {
-            self.sync.fenced.store(true, Ordering::Release);
+            self.fence_io("fused_publish", &io_err);
             let pre_proof = batch_res.as_ref().is_none_or(|res| {
                 res.check_exact(0, group_padded).is_err() || res.result(1).is_err()
             });
@@ -277,7 +277,7 @@ impl Shard {
                 Ok(())
             })();
             if let Err(error) = stage_result {
-                self.sync.fenced.store(true, Ordering::Release);
+                self.fence_with("payload", &error);
                 return Err(error);
             }
             pos = end_pos;
@@ -289,7 +289,7 @@ impl Shard {
 
         let (records, running_cut) = self.build_batch_records(items, plan)?;
         if let Err(e) = self.write_approval_batch(&records) {
-            self.sync.fenced.store(true, Ordering::Release);
+            self.fence_io("proof", &e);
             return Err(Error::OutcomeUnknown(
                 format!("shard publication may have reached storage: {e}").into(),
             ));

@@ -106,7 +106,7 @@ impl Runtime {
             Ok(QuorumMode::Standalone) => Ok(BatchQuorum::Standalone),
             Err(error) => {
                 if must_fence(&error, WritePhase::Admission) {
-                    publication.fence();
+                    publication.fence_admission(&error);
                 }
                 Err(error)
             }

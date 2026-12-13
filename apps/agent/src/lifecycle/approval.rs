@@ -6,10 +6,7 @@ use pool::{
     approval::{Owner, Runtime},
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -78,9 +75,45 @@ impl CheckpointSignal {
     }
 }
 
+#[derive(Default)]
+struct WorkerFailure(OnceLock<Error>);
+
+impl WorkerFailure {
+    fn record(&self, runtime: &Runtime, operation: &'static str, error: Error) {
+        use model::log::Field;
+
+        // Publish the failed state only after the first diagnostic. A peer
+        // observing a generic fence can still recover its original cause.
+        self.0.get_or_init(|| {
+            let (operation, error) = match runtime.journal_failure() {
+                Some(cause) => (cause.operation, cause.error.duplicate()),
+                None => (operation, error),
+            };
+            let worker = thread::current();
+            let io_kind = match &error {
+                Error::Io(e) => Some(e.kind()),
+                _ => None,
+            };
+            // Never format the error itself, even borrowed messages may contain private data.
+            model::log::error(
+                "gamja-agent",
+                "shared approval worker failed",
+                &[
+                    Field::u64("shard_id", runtime.shard_id().into()),
+                    Field::str("worker", worker.name().unwrap_or("approval")),
+                    Field::str("operation", operation),
+                    Field::str("kind", error.kind().code()),
+                    Field::debug("io_kind", &io_kind),
+                ],
+            );
+            error
+        });
+    }
+}
+
 pub struct ApprovalWorkers {
     workers: Mutex<Vec<RuntimeWorkers>>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<WorkerFailure>,
 }
 
 struct RuntimeWorkers {
@@ -92,7 +125,7 @@ struct RuntimeWorkers {
 }
 
 struct PanicGuard<'a> {
-    failed: &'a AtomicBool,
+    failed: &'a WorkerFailure,
     runtime: &'a Runtime,
     checkpoint_signal: &'a CheckpointSignal,
     armed: bool,
@@ -100,7 +133,7 @@ struct PanicGuard<'a> {
 
 impl<'a> PanicGuard<'a> {
     fn new(
-        failed: &'a AtomicBool,
+        failed: &'a WorkerFailure,
         runtime: &'a Runtime,
         checkpoint_signal: &'a CheckpointSignal,
     ) -> Self {
@@ -120,7 +153,11 @@ impl<'a> PanicGuard<'a> {
 impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.failed.store(true, Ordering::Release);
+            self.failed.record(
+                self.runtime,
+                "panic",
+                Error::outcome_unknown("approval worker panicked"),
+            );
             self.checkpoint_signal.signal_failed();
             self.runtime.notify_checkpoint();
         }
@@ -129,7 +166,7 @@ impl Drop for PanicGuard<'_> {
 
 impl ApprovalWorkers {
     pub fn start(owners: &[(&Owner, usize)]) -> Result<Self> {
-        let failed = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(WorkerFailure::default());
         let set = Self {
             workers: Mutex::new(Vec::new()),
             failed,
@@ -143,6 +180,7 @@ impl ApprovalWorkers {
     pub fn attach_owner(&self, owner: &Owner, requested_dispatch: usize) -> Result<()> {
         let index = self.workers.lock().len();
         let runtime = owner.runtime();
+        runtime.require_healthy()?;
         let dispatch_count = requested_dispatch.clamp(1, 2);
         let memory = runtime.reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
         let checkpoint_signal = Arc::new(CheckpointSignal::new());
@@ -187,7 +225,7 @@ impl ApprovalWorkers {
     }
 
     pub fn has_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.failed.0.get().is_some()
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
@@ -208,7 +246,11 @@ impl ApprovalWorkers {
         for mut worker in workers {
             for handle in worker.dispatch.drain(..) {
                 if handle.join().is_err() {
-                    self.failed.store(true, Ordering::Release);
+                    self.failed.record(
+                        &worker.runtime,
+                        "dispatch_join",
+                        Error::outcome_unknown("dispatch worker panicked"),
+                    );
                     capture(
                         &mut failure,
                         Err(Error::ResourceExhausted(
@@ -222,7 +264,11 @@ impl ApprovalWorkers {
             if let Some(handle) = worker.checkpoint.take()
                 && handle.join().is_err()
             {
-                self.failed.store(true, Ordering::Release);
+                self.failed.record(
+                    &worker.runtime,
+                    "checkpoint_join",
+                    Error::outcome_unknown("checkpoint worker panicked"),
+                );
                 capture(
                     &mut failure,
                     Err(Error::ResourceExhausted(
@@ -254,7 +300,7 @@ impl Drop for ApprovalWorkers {
 fn dispatch_loop(
     runtime: Arc<Runtime>,
     checkpoint_signal: Arc<CheckpointSignal>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<WorkerFailure>,
 ) {
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
     loop {
@@ -270,15 +316,15 @@ fn dispatch_loop(
                         runtime.notify_checkpoint();
                     }
                 }
-                Err(_) => {
-                    failed.store(true, Ordering::Release);
+                Err(error) => {
+                    failed.record(&runtime, "dispatch_idle", error);
                     checkpoint_signal.signal_failed();
                     runtime.notify_checkpoint();
                     break;
                 }
             },
-            Err(_) => {
-                failed.store(true, Ordering::Release);
+            Err(error) => {
+                failed.record(&runtime, "dispatch", error);
                 checkpoint_signal.signal_failed();
                 runtime.notify_checkpoint();
                 break;
@@ -343,24 +389,22 @@ impl CheckpointDriver for Runtime {
 fn checkpoint_loop(
     runtime: Arc<Runtime>,
     checkpoint_signal: Arc<CheckpointSignal>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<WorkerFailure>,
 ) {
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
-    run_checkpoint_loop(
-        &*runtime,
-        &checkpoint_signal,
-        &failed,
-        PUBLICATION_RETRY_INTERVAL,
-    );
+    if let Err(error) =
+        run_checkpoint_loop(&*runtime, &checkpoint_signal, PUBLICATION_RETRY_INTERVAL)
+    {
+        failed.record(&runtime, "checkpoint", error);
+    }
     guard.disarm();
 }
 
 fn run_checkpoint_loop(
     driver: &impl CheckpointDriver,
     checkpoint_signal: &CheckpointSignal,
-    failed: &AtomicBool,
     publication_retry_interval: Duration,
-) {
+) -> Result<()> {
     let batch = driver.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
     let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;
@@ -369,21 +413,12 @@ fn run_checkpoint_loop(
     let mut next_publication_retry = Instant::now();
     loop {
         let stopping = checkpoint_signal.is_stopped();
-        let pending = match driver.pending_total() {
-            Ok(total) => total,
-            Err(_) => {
-                failed.store(true, Ordering::Release);
-                break;
-            }
-        };
+        let pending = driver.pending_total()?;
         if pending > 0 {
             if !stopping {
                 let now = Instant::now();
                 if now >= next_publication_retry {
-                    if driver.require_healthy().is_err() {
-                        failed.store(true, Ordering::Release);
-                        break;
-                    }
+                    driver.require_healthy()?;
                     driver.retry_deferred_publications(now);
                     next_publication_retry = Instant::now() + publication_retry_interval;
                 }
@@ -424,9 +459,9 @@ fn run_checkpoint_loop(
                     checkpoint_signal.wait_backoff(resource_backoff.next_delay(), false);
                     continue;
                 }
-                Err(_) => {
-                    if !(stopping && driver.require_healthy().is_ok()) {
-                        failed.store(true, Ordering::Release);
+                Err(error) => {
+                    if !stopping || driver.require_healthy().is_err() {
+                        return Err(error);
                     }
                     break;
                 }
@@ -438,14 +473,12 @@ fn run_checkpoint_loop(
         if stopping {
             break;
         }
-        if driver.require_healthy().is_err() {
-            failed.store(true, Ordering::Release);
-            break;
-        }
+        driver.require_healthy()?;
         driver.retry_deferred_publications(Instant::now());
         next_publication_retry = Instant::now() + publication_retry_interval;
         driver.wait_checkpoint(CHECKPOINT_WAIT);
     }
+    Ok(())
 }
 
 /// Drive the owner's bounded live outbox retry so deferred publication notifications and
@@ -486,7 +519,10 @@ fn retry_deferred_publications(runtime: &Runtime, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
 
     #[test]
     fn checkpoint_retries_only_backpressure() {
@@ -639,12 +675,9 @@ mod tests {
             CheckpointBehavior::Backpressure,
         ] {
             let signal = Arc::new(CheckpointSignal::new());
-            let failed = AtomicBool::new(false);
             let driver = BusyCheckpointDriver::new(signal.clone(), behavior, 1);
 
-            run_checkpoint_loop(&driver, &signal, &failed, Duration::from_millis(5));
-
-            assert!(!failed.load(Ordering::Acquire));
+            run_checkpoint_loop(&driver, &signal, Duration::from_millis(5)).unwrap();
             assert!(driver.recovered.load(Ordering::Acquire));
             assert!(driver.retry_attempts.load(Ordering::Acquire) >= 2);
             assert!(driver.checkpoints.load(Ordering::Acquire) >= 2);
@@ -654,14 +687,120 @@ mod tests {
     #[test]
     fn checkpoint_loop_fails_closed_when_unhealthy_under_continuous_checkpoints() {
         let signal = Arc::new(CheckpointSignal::new());
-        let failed = AtomicBool::new(false);
         let driver = BusyCheckpointDriver::new(signal.clone(), CheckpointBehavior::Progress, 0);
         driver.healthy.store(false, Ordering::Release);
 
-        run_checkpoint_loop(&driver, &signal, &failed, Duration::from_millis(5));
-
-        assert!(failed.load(Ordering::Acquire));
+        assert!(matches!(
+            run_checkpoint_loop(&driver, &signal, Duration::from_millis(5)),
+            Err(Error::OutcomeUnknown(_))
+        ));
         assert_eq!(driver.retry_attempts.load(Ordering::Acquire), 0);
         assert_eq!(driver.checkpoints.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn journal_fence_requires_reopen_before_worker_restart() -> Result<()> {
+        use contracts::replication::encode_shard_route;
+        use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+        use volume::journal::approval::ReplicatedRecord;
+
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            MicroStoreRouter::open_with_image_capacity(
+                MicroStoreConfig::default(),
+                vec![DiskSpec {
+                    disk_id: "approval".into(),
+                    control_path: dir.path().join("disk"),
+                    devices: vec![],
+                    media_class: placement::MediaClass::Nvme,
+                    shards_override: Some(4),
+                }],
+                16 << 20,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            )
+        };
+        let start = |router: &MicroStoreRouter| {
+            let shards = router.shards();
+            assert_eq!(shards.len(), 4);
+            ApprovalWorkers::start(
+                &shards
+                    .iter()
+                    .map(|s| (s.owner.as_ref(), 2))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        {
+            let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+            let router = open()?;
+            let mut workers = start(&router)?;
+            let shards = router.shards();
+            let runtime = shards[0].owner.runtime();
+            // Advance one proof before failing the routed projection. A partial
+            // projection must fence even though the hook returned a conflict.
+            runtime.set_shard_project_hook(Arc::new(|_| {
+                Err(Error::conflict(String::from(
+                    "secret-token object-key private-payload",
+                )))
+            }));
+            assert_eq!(runtime.append_leadership_barrier(1)?, 1);
+            let mutation =
+                encode_shard_route(3, model::binary::Magic::VolumeApprovalBarrier.as_bytes());
+            runtime.append_replicated_batch(&[ReplicatedRecord {
+                order: 2,
+                epoch: 1,
+                term: 1,
+                origin_incarnation: [7; 16],
+                origin_sequence: 1,
+                mutation: &mutation,
+                payload: &[],
+            }])?;
+            assert!(matches!(
+                runtime.project_through(2),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert!(matches!(
+                runtime.require_writable(),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert!(matches!(workers.shutdown(), Err(Error::OutcomeUnknown(_))));
+            assert!(workers.has_failed());
+            let logs = capture.snapshot();
+            let mut diagnostics = logs.lines().filter(|line| {
+                line.contains("shared approval worker failed") && line.contains("project_log")
+            });
+            let diagnostic = diagnostics.next().expect("missing original failure");
+            assert!(diagnostic.contains("gamja-apv-"));
+            assert!(diagnostic.contains("shard_id"));
+            assert!(diagnostic.contains("conflict"));
+            for private in ["secret-token", "object-key", "private-payload"] {
+                assert!(!logs.contains(private));
+            }
+            assert!(diagnostics.next().is_none(), "duplicate failure diagnostic");
+            let failure = workers.failed.0.get().unwrap();
+            assert!(
+                matches!(failure, Error::Conflict(message) if message == "secret-token object-key private-payload")
+            );
+            assert_eq!(runtime.journal_failure().unwrap().operation, "project_log");
+            shards[3].owner.runtime().require_healthy()?;
+            assert!(matches!(start(&router), Err(Error::OutcomeUnknown(_))));
+        }
+        let router = Arc::new(open()?);
+        router.install_shard_replication_router();
+        let shards = router.shards();
+        let runtime = shards[0].owner.runtime();
+        runtime.set_follower_mode();
+        let mut workers = start(&router)?;
+        assert!(runtime.journal_failure().is_none());
+        assert_eq!(runtime.last_order(), 2);
+        assert_eq!(runtime.projected_order(), 0);
+        assert_eq!(runtime.project_through(2)?, 2);
+        assert_eq!(shards[3].owner.runtime().projected_order(), 1);
+        assert!(matches!(
+            runtime.require_writable(),
+            Err(Error::Conflict(_))
+        ));
+        workers.shutdown()?;
+        assert!(!workers.has_failed());
+        Ok(())
     }
 }

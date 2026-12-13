@@ -59,7 +59,7 @@ impl Shard {
             return Ok(());
         };
         self.complete_removal(removal, kept)
-            .inspect_err(|_| self.fence())
+            .inspect_err(|error| self.fence_with("trim", error))
     }
 
     /// Simulate a crash right after the removal marker became durable.
@@ -132,7 +132,7 @@ impl Shard {
                 }
                 tx.put(&removal_key, &removal_value)
             })
-            .inspect_err(|_| self.fence())?;
+            .inspect_err(|error| self.fence_with("trim", error))?;
         Ok(Some((removal, kept)))
     }
 

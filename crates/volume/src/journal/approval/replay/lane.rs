@@ -153,7 +153,7 @@ impl ApprovalJournal {
             .publish_batch(&mut payloads, |_| self.healthy())
             .inspect_err(|error| {
                 if must_fence(error, WritePhase::Staged) {
-                    self.fence();
+                    self.fence_with("replica_append", error);
                 }
             })
     }
@@ -287,7 +287,7 @@ impl Lane<'_> {
             })
             .inspect_err(|error| {
                 if must_fence(error, WritePhase::Staged) {
-                    self.journal.fence();
+                    self.journal.fence_with("publish", error);
                 }
             })?;
         for (idx, record) in published.iter().enumerate() {
@@ -302,7 +302,7 @@ impl Lane<'_> {
                 record,
             )
             .map_err(|error| {
-                self.journal.fence();
+                self.journal.fence_with("project", &error);
                 Error::OutcomeUnknown(
                     format!("approval is durable but needs projection replay: {error}").into(),
                 )
@@ -432,7 +432,7 @@ impl Lane<'_> {
             })
             .inspect_err(|error| {
                 if must_fence(error, WritePhase::Staged) {
-                    self.journal.fence();
+                    self.journal.fence_with("replica_publish", error);
                 }
             })?;
 
@@ -443,7 +443,7 @@ impl Lane<'_> {
 
         // Replicate to Tier 1 quorum BEFORE projecting into read views or advancing `visible[lane]`.
         if let Err(error) = after_local_durable(self.index, &published) {
-            self.journal.fence();
+            self.journal.fence_with("quorum", &error);
             return Err(match error {
                 Error::OutcomeUnknown(message) => Error::OutcomeUnknown(message),
                 other => Error::OutcomeUnknown(
@@ -468,7 +468,7 @@ impl Lane<'_> {
                 Ok(())
             });
         if let Err(error) = committed_tail {
-            self.journal.fence();
+            self.journal.fence_with("project_tail", &error);
             return Err(Error::OutcomeUnknown(
                 format!("approval is committed but its log tail needs projection replay: {error}")
                     .into(),
@@ -487,7 +487,7 @@ impl Lane<'_> {
                 record,
             )
             .map_err(|error| {
-                self.journal.fence();
+                self.journal.fence_with("replica_project", &error);
                 Error::OutcomeUnknown(
                     format!("approval is durable but needs projection replay: {error}").into(),
                 )

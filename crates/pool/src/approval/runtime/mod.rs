@@ -268,6 +268,11 @@ impl Runtime {
         &self.bound.pool
     }
 
+    /// Internal diagnostic for the supervisor. Cleared only by reopening.
+    pub fn journal_failure(&self) -> Option<&volume::journal::JournalFailure> {
+        self.bound.shared.executor.journal_failure()
+    }
+
     pub fn require_healthy(&self) -> Result<()> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::OutcomeUnknown(

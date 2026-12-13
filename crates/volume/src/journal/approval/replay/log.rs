@@ -149,7 +149,7 @@ impl ApprovalJournal {
             if projected == before {
                 return Err(error);
             }
-            self.fence();
+            self.fence_with("project_log", &error);
             return Err(Error::OutcomeUnknown(
                 format!("committed approval needs projection replay: {error}").into(),
             ));
@@ -328,7 +328,7 @@ impl ApprovalJournal {
             self.lanes[lane]
                 .trim_after(first_removed - 1)
                 .map_err(|error| {
-                    self.fence();
+                    self.fence_with("truncate", &error);
                     Error::OutcomeUnknown(
                         format!("approval truncation interrupted: {error}").into(),
                     )

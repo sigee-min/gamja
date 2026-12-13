@@ -29,7 +29,7 @@ use model::lock_order::{OrderedMutex, OrderedMutexGuard};
 use std::{
     ops::Deref,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -87,6 +87,13 @@ struct ShardSync {
     writer: Mutex<()>,
     state: OrderedMutex<SHARD_STATE_LOCK_LEVEL, State>,
     fenced: AtomicBool,
+    first_failure: Arc<OnceLock<JournalFailure>>,
+}
+
+/// Internal diagnostic only. Never copy this cause to a client response.
+pub struct JournalFailure {
+    pub operation: &'static str,
+    pub error: Error,
 }
 
 struct ShardBarriers {
@@ -207,6 +214,22 @@ impl Shard {
     /// Stop serving this owner after its projection worker has failed.
     pub fn fence(&self) {
         self.sync.fenced.store(true, Ordering::Release);
+    }
+
+    fn fence_io(&self, operation: &'static str, error: &std::io::Error) {
+        self.sync.first_failure.get_or_init(|| JournalFailure {
+            operation,
+            error: Error::Io(std::io::Error::new(error.kind(), error.to_string())),
+        });
+        self.fence();
+    }
+
+    fn fence_with(&self, operation: &'static str, error: &Error) {
+        self.sync.first_failure.get_or_init(|| JournalFailure {
+            operation,
+            error: error.duplicate(),
+        });
+        self.fence();
     }
 
     pub fn barrier_counts(&self) -> BarrierCounts {
