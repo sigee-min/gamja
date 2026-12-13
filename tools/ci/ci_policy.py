@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 import affected
+from targets import METRICS_PACKAGE
 import pathlib
 import re
 
@@ -34,8 +35,8 @@ PR_JOBS: dict[str, str | None] = {
 REQUIRED_GATES = ("lint", "test-and-deploy")
 
 # Fixed (non-package) units. `deploy`: deploy render, Helm and script smoke. `metrics`: CI
-# metrics hotpath, ci_metrics tests, collect/compare and the sticky comment. Both consume the
-# MSA binaries the `build` job staged into the archive (CI_BINS_DIR).
+# metrics hotpath, ci_metrics tests and collection. On main both use staged MSA binaries.
+# PR deploy runs only the selected renderers.
 DEPLOY_UNIT = "deploy"
 METRICS_UNIT = "metrics"
 FIXED_UNITS = (DEPLOY_UNIT, METRICS_UNIT)
@@ -128,7 +129,6 @@ REPORT_RETENTION_DAYS = 30
 #   `-E "default() & (<packages>)"` under profile.durability (`all() - profile.fast`), each over
 #   a disjoint package set (or the disjoint `count:k/N` shards of one package) whose union is
 #   the workspace. Hence the union of all test jobs equals the unsharded run.
-METRICS_PACKAGE = "bench"
 METRICS_BINARY = "ci_metrics"
 METRICS_TEST_FILTER = f"package({METRICS_PACKAGE}) & binary({METRICS_BINARY})"
 

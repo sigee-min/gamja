@@ -65,7 +65,7 @@ def cases(data):
             yield f"{binary} {name}", case
 
 
-def validate_inventory(discovered, selected):
+def validate_inventory(discovered, selected, *, fast_only=False):
     heavy = heavy_cases()
     expected = set()
     for key, case in cases(discovered):
@@ -78,7 +78,7 @@ def validate_inventory(discovered, selected):
             expected.add(key)
     for binary, (full, small, index) in WITNESSES.items():
         suite = discovered["rust-suites"].get(binary)
-        if suite and suite["status"] == "listed":
+        if (not fast_only or index == 0) and suite and suite["status"] == "listed":
             if full not in suite["testcases"] or full not in heavy or f"{binary} {small}" not in selected[index]:
                 raise ValueError(f"missing full scale or PR witness in {binary}")
     seen = set()

@@ -34,6 +34,7 @@ import lint
 import runner
 import tiers
 import timing
+import targets
 import workflow_checks
 import web
 import components
@@ -63,7 +64,7 @@ def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
 
 
 class DeploySelectionTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("helm"), "native Helm available in deploy and mise")
+    @unittest.skipUnless(os.getenv("GITHUB_EVENT_NAME") != "pull_request" and shutil.which("helm"), "native Helm available in deploy and mise")
     def test_native_release_chart_parity(self):
         import layout
         import deploy_release
@@ -237,6 +238,7 @@ def _workspace_with_member(name: str) -> dict:
         {
             "name": name,
             "id": name,
+            "targets": [{"kind": ["lib"], "name": name, "test": True}],
             "dependencies": [],
             "manifest_path": str(
                 ci_policy.REPO_ROOT / "extensions" / name / "Cargo.toml"
@@ -661,8 +663,8 @@ class WorkflowTests(unittest.TestCase):
     def test_dashboard_artifacts_precede_smoke_independently_of_web_and_build(self) -> None:
         metadata = _metadata()
         for paths, expected in (
-            (["crates/kvstore/src/engine/hash.rs"], (True, False, False, True)),
-            (["tools/ci/smoke_edge.sh"], (True, False, False, True)),
+            (["crates/kvstore/src/engine/hash.rs"], (False, False, False, False)),
+            (["tools/ci/smoke_edge.sh"], (False, False, False, False)),
             (["README.md"], (False, False, False, False)),
             (["crates/dashboard/web/package-lock.json"], (False, False, True, True)),
             ([], (True, True, True, True)),
@@ -709,7 +711,7 @@ class WorkflowTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("asset")
             self.assertEqual(probe(True), "ready=true")
-            scope = affected.ci_scope(["tools/ci/smoke_edge.sh"], _metadata())
+            scope = affected.ci_scope(["crates/dashboard/web/package-lock.json"], _metadata())
             plan = planning.create_plan(scope)
             with mock.patch.dict(os.environ, GITHUB_JOB="build"), mock.patch.object(web.JobRunner, "phase", return_value=0), \
                     mock.patch.object(web, "UI_DIST_DIRS", [pathlib.Path(tmp, d) for d in ci_policy.UI_DIST_DIRS]):
@@ -737,20 +739,21 @@ class WorkflowTests(unittest.TestCase):
 
         for paths, main, has_web, has_build in (
             ([backend], False, False, True),
-            (["tools/ci/sticky_comment.cjs"], False, True, False),
+            (["tools/ci/sticky_comment.cjs"], False, False, False),
             (["apps/website/app/components/docs/InstallTabs.tsx"], False, False, True),
-            (["tools/ci/sticky_comment.cjs", "tools/ci/smoke_edge.sh", backend], False, True, True),
+            (["tools/ci/sticky_comment.cjs", "tools/ci/smoke_edge.sh", backend], False, False, True),
             ([web], False, True, True),
             ([backend, web], False, True, True),
             (["README.md"], False, False, False),
-            (["unknown/path"], False, True, True),
+            (["unknown/path"], False, False, True),
             ([], True, True, True),
             ([affected.CONSOLE_AUDIT_SCRIPT], False, True, False),
             ([website], False, False, False),
             (["crates/dashboard/web/vite.config.ts"], False, True, True),
             (["crates/dashboard/ui/favicon.svg"], False, True, True),
         ):
-            with self.subTest(paths=paths, main=main):
+            with self.subTest(paths=paths, main=main), mock.patch.dict(
+                    os.environ, GITHUB_EVENT_NAME="push" if main else "pull_request"):
                 scope = affected.ci_scope(paths, metadata, full=main)
                 outputs = dict(line.split("=", 1) for line in planning.format_ci_scope(scope))
                 self.assertEqual(outputs["web"], str(has_web).lower())
@@ -979,7 +982,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("apt-get", self._errors(with_apt))
         for job in ci_policy.COMPILE_JOBS:
             install = (
-                ("        if: needs.plan.outputs.lint == 'true'\n" if job == "lint" else "        if: needs.plan.outputs.compile == 'true'\n") +
+                ("        if: needs.plan.outputs.lint_compile == 'true'\n" if job == "lint" else "        if: needs.plan.outputs.compile == 'true'\n") +
                 f"        run: {ci_policy.MOLD_INSTALL_STEP}"
             )
             self.assertIn(install, CI_YML)
@@ -1061,15 +1064,10 @@ class WorkflowTests(unittest.TestCase):
                                         "filters", "audit", "deny", "clippy", "console"})
         self.assertIn("required plan fan-out", self._errors(CI_YML.replace("run: python3 tools/ci/lint.py", "run: true")))
 
-    def test_workflow_restores_metrics_baseline_before_run_job(self) -> None:
+    def test_setup_follows_selected_targets(self) -> None:
         self.assertEqual(workflow_checks.validate_workflow_ssot(CI_YML), [])
-        restore = CI_YML.index("      - name: Restore main CI metrics baseline")
-        run = CI_YML.index("      - name: Run test (${{ matrix.job }}) units from the archive")
-        compare = CI_YML.index("      - id: compare-ci-metrics")
-        late = CI_YML[:restore] + CI_YML[run:compare] + CI_YML[restore:run] + CI_YML[compare:]
-        self.assertIn("restore the main metrics baseline before run-job", self._errors(late))
-        missing = CI_YML.replace('--metrics-baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"', "")
-        self.assertIn("receive the restored metrics baseline path", self._errors(missing))
+        self.assertNotIn("--metrics-baseline", CI_YML)
+        self.assertIn("Bubblewrap requires", self._errors(CI_YML.replace("has_sandbox", "has_tests")))
 
     def test_staged_binary_packages_have_integration_tests(self) -> None:
         metadata = _metadata()
@@ -1487,10 +1485,10 @@ class TierTests(unittest.TestCase):
         with mock.patch.dict(affected.BINARY_PACKAGES, orchard="orchard"), mock.patch.object(
                 affected, "REQUIRED_BINARIES", ("orchard",)):
             scope = affected.ci_scope(["apps/orchard/src/main.rs"], metadata)
-            self.assertEqual(scope["deploy_binaries"], ["orchard"])
-            self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+            self.assertEqual(scope["deploy_binaries"], [])
+            self.assertEqual(scope["fixed_units"], [])
             self.assertEqual(set(sum(planning.create_plan(scope)["assignments"], [])),
-                             {"orchard", "deploy", "metrics"})
+                             {"orchard"})
 
     def test_measured_caps_and_scheduled_costs(self):
         sample = timing.load_timings()
@@ -1539,7 +1537,8 @@ class TierTests(unittest.TestCase):
             self.assertEqual(planning.create_plan(scope)["expected"]["build"], bool(count))
         for path in ("Cargo.toml", "unknown/path"):
             scope = affected.ci_scope([path], metadata)
-            self.assertTrue(scope["full"])
+            self.assertFalse(scope["full"])
+            self.assertTrue(scope["fallback"])
             self.assertTrue(planning.create_plan(scope)["expected"]["build"])
 
     @mock.patch.dict(os.environ, CI_BASE_SHA="a" * 40, CI_HEAD_SHA="b" * 40, GITHUB_SHA="c" * 40,
@@ -1658,7 +1657,7 @@ class ExecutionTests(unittest.TestCase):
         ):
             with self.subTest(dag=dag, pipeline_tests=pipeline_tests, exit_code=exit_code):
                 scope = dict(dag=dag, pipeline_tests=pipeline_tests, affected_tests=False,
-                             workflow=False, full=False, clippy_packages=[], console=False, smoke=False)
+                             workflow=False, full=False, fallback="", lint_compile=pipeline_tests, clippy_packages=[], console=False, smoke=False)
                 plan = {"scope": scope, "phase_seconds": ci_policy.PHASE_SECONDS}
 
                 def execute(label, *args, **kwargs):
@@ -1839,6 +1838,8 @@ class ExecutionTests(unittest.TestCase):
         if not fixed_only:
             units = ["pool", "big:1/2", *units]
         scope["test_packages"] = [] if fixed_only else ["pool", "big"]
+        scope["build_only"] = sorted(set(scope["build_packages"]) - set(scope["test_packages"]))
+        scope["targets"] = dict.fromkeys(scope["test_packages"], ["lib"])
         sample = timing.scoped_timings(timing.load_timings(), scope)
         plan = dict(job=1, scope=scope, **costs.placement([units, ["big:2/2"] if not fixed_only else []], sample))
         plan.update(planning.expected(scope, plan))
@@ -1870,7 +1871,7 @@ class ExecutionTests(unittest.TestCase):
             plan_file.write_text(json.dumps(plan), encoding="utf-8")
             args = argparse.Namespace(
                 job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
-                report_out=str(report_out), metrics_baseline="/baseline.json",
+                report_out=str(report_out),
             )
             rc = execution.cmd_run_job(args)
             report = json.loads(report_out.read_text(encoding="utf-8"))
@@ -1899,7 +1900,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(names[-1], "metrics: collect")
 
     @mock.patch.dict(os.environ, CI_BASE_SHA="a" * 40, CI_HEAD_SHA="b" * 40, GITHUB_SHA="c" * 40,
-                     GITHUB_EVENT_NAME="pull_request")
+                     GITHUB_EVENT_NAME="push")
     def test_missing_second_metric_fails_required_gate(self):
         rc, calls, _, report = self._run_job_with_fake_phases("omit metric")
         inventory = next(cmd for name, cmd, _ in calls if name == "inventory metrics")
@@ -1915,7 +1916,7 @@ class ExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "test ended with failure"):
             planning.verify_results(jobs)
 
-    def test_run_job_without_hotpath_passes_binary_lists_and_baseline(self) -> None:
+    def test_run_job_without_hotpath_passes_binary_lists(self) -> None:
         rc, calls, _, report = self._run_job_with_fake_phases(hotpath=False)
         self.assertEqual(rc, 0, report)
         phases = {name: cmd for name, cmd, _ in calls}
@@ -1926,7 +1927,7 @@ class ExecutionTests(unittest.TestCase):
         collect = phases["metrics: collect"]
         self.assertNotIn("--hotpath", collect)
         self.assertEqual(collect[collect.index("--binaries") + 1], "gamja-gw-sqs")
-        self.assertEqual(collect[collect.index("--baseline") + 1], "/baseline.json")
+        self.assertNotIn("--baseline", collect)
 
     def test_fixed_only_run_never_extracts_or_runs_rust(self) -> None:
         rc, calls, _, report = self._run_job_with_fake_phases(hotpath=False, fixed_only=True)
@@ -1947,12 +1948,14 @@ class ExecutionTests(unittest.TestCase):
         calls: list[tuple[str, list[str]]] = []
         lock = threading.Lock()
         scope = plan["scope"]
-        built = _built_for(plan, hotpath=scope["metrics_hotpath"])
+        built = {
+            bid: bid.split("::")[-1] for bid in targets.binary_ids(scope["targets"])
+        }
         for pkg in set(scope["build_packages"]) - set(scope["test_packages"]):
             built[pkg] = pkg
         shards = {}
         graph_binaries = sorted(set(ci_policy.staged_binaries(scope)) | {
-            b for pkg in scope["test_packages"] for b in affected.SPAWN_BINARIES.get(pkg, ())
+            b for pkg in scope["test_packages"] if scope["full"] for b in affected.SPAWN_BINARIES.get(pkg, ())
         })
 
         def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None, *, forbid_compile=False):  # noqa: ANN001
@@ -1971,9 +1974,11 @@ class ExecutionTests(unittest.TestCase):
                 deps.mkdir(parents=True, exist_ok=True)
                 rust = {}
                 for binary_id, name in built.items():
-                    (deps / binary_id.replace("::", "-")).write_bytes(b"t" * 10)
+                    if not scope["full"] and binary_id.split("::")[0] not in cmd:
+                        continue
+                    (deps / binary_id.replace("::", "-").replace("/", "-")).write_bytes(b"t" * 10)
                     rust[binary_id] = {"binary-name": name, "package-id": binary_id.split("::")[0] + "-id",
-                                       "binary-path": str(deps / binary_id.replace("::", "-"))}
+                                       "binary-path": str(deps / binary_id.replace("::", "-").replace("/", "-"))}
                 meta = {"non-test-binaries": {"staged": [
                     {"path": f"{ci_policy.CI_CARGO_PROFILE}/{b}"} for b in graph_binaries
                 ]}}
@@ -1998,7 +2003,6 @@ class ExecutionTests(unittest.TestCase):
         args = argparse.Namespace(workspace=str(root),
                                   report_out=str(report_out), plan=json.dumps(plan))
         with mock.patch.object(runner.JobRunner, "phase", fake_phase), \
-                mock.patch.object(archive_build, "built_binaries", return_value=built), \
                 mock.patch.object(archive_build, "archived_binaries", side_effect=shards.__getitem__), \
                 mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}):
             rc = archive_build.cmd_build_archive(args)
@@ -2072,7 +2076,7 @@ class ExecutionTests(unittest.TestCase):
 
         plan = _full_plan()
         package = next(u for u in plan["assignments"][0] if u not in ci_policy.FIXED_UNITS and ":" not in u)
-        binary = f"{package}::integration"
+        binary = package
         error = f"test binary `{binary}` ({package}) archived in jobs [1, 2], plan runs it in [1]"
         with redirect_stderr(io.StringIO()) as stderr:
             rc, _, report, _, _ = self._build_archive(plan, duplicate=binary)
@@ -2082,60 +2086,123 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn(f"ARCHIVE PARTITION PROOF FAILED: {error}", stderr.getvalue())
 
     def test_build_archive_only_plans_in_scope_units(self) -> None:
-        scope = affected.ci_scope(["crates/model/src/lib.rs"], _metadata())
-        scope.update(packages=["model"], test_packages=["model"], build_packages=["model"], fixed_units=[], smoke=False, deploy_checks=[], deploy_binaries=[], metrics_binaries=[], metrics_hotpath=False)
-        rc, calls, report, _, _ = self._build_archive(planning.create_plan(scope))
+        scope = affected.ci_scope(["crates/volume/src/journal/approval/mod.rs"], _metadata())
+        plan = planning.create_plan(scope)
+        rc, calls, report, root, files = self._build_archive(plan)
         self.assertEqual(rc, 0, report)
-        self.assertEqual(sorted(u for a in report["shard_assignments"] for u in a), ["model"])
-        self.assertEqual(len(calls), 2)  # one compile and one active shard
+        self.assertEqual(report["archive_partition_errors"], [])
+        self.assertFalse((root / ci_policy.CI_BINS_DIR).exists())
+        self.assertFalse(any("dist-" in file for file in files))
         for _, cmd in calls:
             self.assertNotIn("--workspace", cmd)
-            self.assertEqual(cmd[cmd.index("-p") + 1], "model")
-        scope.update(packages=[], test_packages=[], build_packages=[])
-        rc, calls, report, _, _ = self._build_archive(planning.create_plan(scope))
-        self.assertEqual(rc, 0, report)
-        self.assertEqual(calls, [])
-        self.assertEqual(report["shard_assignments"], [[]] * ci_policy.TEST_JOBS)
-
-    def test_msa_scope_compiles_spawn_inputs_without_running_their_tests(self) -> None:
-        scope = affected.ci_scope(["apps/agent/src/main.rs"], _metadata())
-        self.assertFalse(scope["full"])
-        self.assertGreater(len(scope["build_packages"]), len(scope["packages"]))
-        rc, calls, report, _, _ = self._build_archive(planning.create_plan(scope))
-        self.assertEqual(rc, 0, report)
-        self.assertEqual(
-            {artifacts.unit_archive_key(unit) for a in report["shard_assignments"] for unit in a},
-            set(scope["test_packages"]) | set(scope["fixed_units"]),
-        )
-        for _, cmd in calls:
-            actual = sorted(cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p")
-            self.assertEqual(actual, scope["build_packages"])
-
-    def test_leaf_build_stages_only_selected_binary_and_no_hotpath_tests(self) -> None:
-        scope = affected.ci_scope(["apps/gw-sqs/src/main.rs"], _metadata())
-        rc, calls, report, root, _ = self._build_archive(planning.create_plan(scope))
-        self.assertEqual(rc, 0, report)
-        expected_build = ["gamja-gw-sqs", affected.WORKSPACE_HACK_PACKAGE]
-        self.assertEqual(report["build_packages"], expected_build)
-        self.assertEqual(sorted(p.name for p in (root / ci_policy.CI_BINS_DIR).iterdir()), ["gamja-gw-sqs"])
-        self.assertEqual(sorted(p.name for p in (root / ci_policy.CI_TARGET_DIR).iterdir()), ["deps", "gamja-gw-sqs"])
-        for _, cmd in calls:
-            self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p"], expected_build)
+            self.assertNotIn("--bin", cmd)
+            self.assertNotIn("bench", cmd)
+            self.assertIn("--lib", cmd)
+            self.assertEqual("--test" in cmd, "volume" in cmd)
             if "-E" in cmd:
-                self.assertNotIn(f"(({ci_policy.METRICS_TEST_FILTER}))", cmd[cmd.index("-E") + 1])
+                self.assertNotIn("package(=bench)", cmd[cmd.index("-E") + 1])
+        self.assertEqual(sum("--list-type" in cmd for _, cmd in calls), 2)
+        empty = affected.ci_scope(["README.md"], _metadata())
+        rc, calls, report, _, files = self._build_archive(planning.create_plan(empty))
+        self.assertEqual((rc, calls, files), (0, [], []), report)
 
-    def test_smoke_only_stages_ui_and_runs_once_with_plan_bound_evidence(self):
+    def test_pr_archive_execution_requires_fast_discovery_and_junit(self):
+        scope = affected.ci_scope(["crates/volume/src/journal/approval/mod.rs"], _metadata())
+        plan = planning.create_plan(scope)
+        rc, _, report, root, _ = self._build_archive(plan)
+        self.assertEqual(rc, 0, report)
+        job = next(i for i, units in enumerate(plan["assignments"], 1) if "volume" in units)
+        overlay = root / ci_policy.shard_stage_dir(job)
+        args = argparse.Namespace(job=job, workspace=overlay, temp_dir=root / "tmp", report_out=root / "report")
+        output = root / "output"
+        calls = []
+
+        def phase(name, cmd, env, cwd=None, stdout_path=None):
+            calls.append(cmd)
+            if cmd[0] == "tar":
+                self.assertTrue(pathlib.Path(cmd[cmd.index("-xf") + 1]).is_file())
+                meta = overlay / "target/nextest"
+                meta.mkdir(exist_ok=True)
+                for file in ("cargo-metadata", "binaries-metadata"):
+                    (meta / (file + ".json")).write_text("{}")
+                return 0
+            self.assertEqual(cmd[:2], ["cargo-nextest", "nextest"])
+            self.assertEqual(cmd[cmd.index("--profile") + 1], "fast")
+            self.assertNotIn("ci_metrics", " ".join(cmd))
+            self.assertTrue(pathlib.Path(cmd[cmd.index("--binaries-metadata") + 1]).is_file())
+            expr = cmd[cmd.index("-E") + 1]
+            self.assertIn("default()", expr)
+            self.assertIn("restart", expr)
+            pkgs = re.findall(r"package\(=([^)]+)\)", expr)
+            ids = targets.binary_ids({pkg: scope["targets"][pkg] for pkg in pkgs})
+            if stdout_path:
+                if omit == "inventory" and name.startswith("inventory"):
+                    ids.clear()
+                case = {"ignored": False, "filter-match": {"status": "matches"}}
+                suites = {key: {"status": "listed", "testcases": {"fast_case": case}} for key in ids}
+                pathlib.Path(stdout_path).write_text(json.dumps({"rust-suites": suites}))
+            elif omit != "junit":
+                self.assertEqual(env["GAMJA_TEST_FAST_SYNC"], "1")
+                path = overlay / "target/nextest/fast/junit.xml"
+                path.parent.mkdir(exist_ok=True)
+                rows = "".join(f'<testcase classname="{key}" name="fast_case" time="0.1"/>' for key in ids)
+                path.write_text(f"<testsuite>{rows}</testsuite>")
+            return 0
+
+        for omit in ("inventory", "junit", None):
+            with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST=planning.digest(plan)), \
+                    mock.patch.object(runner.JobRunner, "phase", side_effect=phase):
+                self.assertEqual(execution.cmd_run_job(args), int(bool(omit)))
+                self.assertEqual(output.exists(), not omit)
+        self.assertTrue(any("run" in cmd for cmd in calls))
+
+    def test_sandbox_setup_needs_success_on_the_owner(self):
+        scope = affected.ci_scope(["crates/function/tests/runtime_v8.rs"], _metadata())
+        plan = planning.create_plan(scope)
+        self.assertEqual(plan["active_jobs"], [1])
+        args = argparse.Namespace(job=1)
+        for outcome in ("", "skipped", "cancelled", "failure"):
+            with mock.patch.dict(os.environ, GITHUB_JOB="test", CI_SANDBOX_OUTCOME=outcome), \
+                    mock.patch.object(execution, "load_shard_plan", return_value=plan), \
+                    self.assertRaisesRegex(SystemExit, "sandbox setup evidence"):
+                execution._run_job(args, pathlib.Path("."), [])
+
+    def test_global_pr_omits_main_only_targets_before_build(self):
+        main = affected.ci_scope([], _metadata(), full=True)
+        pr = affected.ci_scope(["Cargo.lock"], _metadata())
+        self.assertLess(targets.binary_ids(pr["targets"]), targets.binary_ids(main["targets"]))
+        self.assertTrue({"bench::ci_metrics", "gamja::integration", "function::runtime_v8",
+                         "gamja-gw-function::e2e_function"} <=
+                        targets.binary_ids(main["targets"]) - targets.binary_ids(pr["targets"]))
+        rc, calls, report, _, files = self._build_archive(planning.create_plan(pr))
+        self.assertEqual(rc, 0, report)
+        self.assertFalse(any("dist-" in f for f in files))
+        for _, cmd in calls:
+            for excluded in ("--workspace", "bench", "gamja-ci-metrics", "gamja-console",
+                             "runtime_v8", "e2e_function", "durable_failure_consistency"):
+                self.assertNotIn(excluded, cmd)
+
+    def test_msa_scope_skips_spawn_inputs_and_fixed_binaries(self):
+        for path in ("apps/agent/src/main.rs", "apps/gw-sqs/src/main.rs"):
+            scope = affected.ci_scope([path], _metadata())
+            self.assertEqual(scope["build_only"], ["workspace-hack"])
+            self.assertEqual(scope["fixed_units"], [])
+            rc, calls, report, root, _ = self._build_archive(planning.create_plan(scope))
+            self.assertEqual(rc, 0, report)
+            self.assertFalse((root / ci_policy.CI_BINS_DIR).exists())
+            for _, cmd in calls:
+                self.assertNotIn("gamja-console", cmd)
+                self.assertNotIn("gamja", cmd)
+
+    def test_render_only_plan_needs_no_archive_or_ui(self):
         scope = affected.ci_scope(["apps/website/app/components/docs/InstallTabs.tsx"], _metadata())
         plan = planning.create_plan(scope)
         self.assertEqual(plan["assignments"], [["deploy"], []])
-        self.assertFalse(scope["lint"] or scope["deploy_checks"] or scope["build_packages"])
-        timings = timing.load_timings()
-        self.assertEqual(timing.scoped_timings(timings, scope)["fixed_units"], {"deploy": timings["smoke_secs"]})
         rc, calls, report, root, files = self._build_archive(plan)
         self.assertEqual((rc, calls), (0, []), report)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].endswith(ci_policy.PLAN_FILE))
         overlay = root / ci_policy.shard_stage_dir(1)
-        for rel in ci_policy.UI_DIST_DIRS:
-            self.assertTrue((overlay / rel / "index.html").is_file())
         args = argparse.Namespace(job=1, workspace=overlay, temp_dir=root / "tmp", report_out=root / "report")
         output = root / "output"
         with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST="stale"):
@@ -2145,23 +2212,11 @@ class ExecutionTests(unittest.TestCase):
             with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), CI_PLAN_DIGEST=planning.digest(plan)), \
                     mock.patch.object(runner, "_run_prefixed", return_value=result) as phase:
                 self.assertEqual(execution.cmd_run_job(args), result)
-                phase.assert_called_once()
-                self.assertEqual(phase.call_args.args[:2], ("smoke", ["bash", "tools/ci/smoke_edge.sh"]))
-                self.assertEqual(phase.call_args.kwargs["budget"], ci_policy.PHASE_SECONDS["smoke"])
                 if result:
                     self.assertFalse(output.exists())
                 else:
-                    self.assertEqual(output.read_text().splitlines(), ["shard_1=" + planning.digest(plan), "smoke=1"])
-
-    def test_fixed_only_build_ships_a_plan_without_cargo_or_archive(self) -> None:
-        scope = affected.ci_scope(["tools/ci/metrics.py"], _metadata())
-        rc, calls, report, root, files = self._build_archive(planning.create_plan(scope))
-        self.assertEqual(rc, 0, report)
-        self.assertEqual(calls, [])
-        self.assertEqual(report["build_packages"], [])
-        self.assertEqual(len(files), 1)
-        self.assertTrue(files[0].endswith(ci_policy.PLAN_FILE))
-        self.assertEqual(json.loads((root / files[0]).read_text())["scope"], scope)
+                    self.assertEqual(phase.call_args.args[1], ["python3", "tools/ci/deploy.py", "docker", "--binaries", ""])
+                    self.assertEqual(output.read_text().splitlines(), ["shard_1=" + planning.digest(plan)])
 
     def test_build_archive_reports_all_missing_staged_binaries(self) -> None:
         missing = ["gamja-gw-s3", "gamja-csi"]

@@ -16,6 +16,7 @@ import affected
 import compiler
 import layout
 import tiers
+import targets
 from ci_policy import CI_CARGO_PROFILE, MOLD_SHA256, TIMINGS_PATH
 from costs import placement, plan_test_jobs, verify_partitions
 from timing import (
@@ -27,17 +28,18 @@ from timing import (
 
 def expected(scope, plan):
     active = [i for i, units in enumerate(plan["assignments"], 1) if units]
+    budgets = tiers.budgets(tiers.CONFIG.read_text())
     return {
         "active_jobs": active,
         "expected": {"plan": True, "lint": True, "build": bool(active), "test": bool(active)},
         "quality": {"format": scope["full"] or bool(scope["clippy_packages"]),
                     "checks": scope["lint"], "web": scope["web"]},
-        "tier": "standard",
+        "tier": "standard" if scope["full"] else "fast",
         "phase_seconds": PHASE_SECONDS.copy(),
-        "budgets": tiers.budgets(tiers.CONFIG.read_text()),
+        "budgets": budgets if scope["full"] else {"fast": budgets["fast"]},
         "cache_inputs": {"profile": CI_CARGO_PROFILE, "mold": MOLD_SHA256, "compiler": compiler.SHA256,
                          "rustflags": os.getenv("RUSTFLAGS", ""), "incremental": os.getenv("CARGO_INCREMENTAL", "")},
-        "version": 2,
+        "version": 3,
     }
 
 
@@ -110,16 +112,52 @@ def _validate(plan, timings, tier):
 
 
 def _validate_scope(scope):
-    for key in ("test_packages", "clippy_packages", "build_packages", "fixed_units", "changed_paths",
+    for key in ("edited", "consumers", "runtime_tests", "sandbox_inputs", "standard_packages", "build_only", "test_packages",
+                "clippy_packages", "build_packages", "fixed_units", "changed_paths",
                 "deploy_binaries", "metrics_binaries", "packages", "excluded", "excluded_checks"):
         values = scope[key]
         if (not isinstance(values, list) or not all(isinstance(v, str) and v for v in values)
                 or len(set(values)) != len(values)):
             raise SystemExit(f"Invalid scope list: {key}")
-    for key in ("lint", "web", "full", "smoke", "lint_ui", "build_ui", "dag", "console",
+    for key in ("lint", "lint_compile", "web", "full", "smoke", "lint_ui", "build_ui", "dag", "console",
                 "pipeline_tests", "affected_tests", "workflow", "metrics_hotpath"):
         if type(scope[key]) is not bool:
             raise SystemExit(f"Invalid scope flag: {key}")
+    if scope["lint_compile"] != bool(scope["clippy_packages"] or scope["console"] or scope["pipeline_tests"]):
+        raise SystemExit("Invalid lint compiler setup")
+    if not scope["dag"] or not scope["lint"]:
+        raise SystemExit("Missing DAG validation")
+    packages = set(scope["test_packages"])
+    if set(scope["build_only"]) != set(scope["build_packages"]) - packages:
+        raise SystemExit("Invalid prerequisites")
+    if not isinstance(scope["targets"], dict) or set(scope["targets"]) != packages:
+        raise SystemExit("Invalid target inventory")
+    if not scope["full"]:
+        if (scope["smoke"] or scope["metrics_hotpath"] or scope["metrics_binaries"]
+                or scope["deploy_binaries"] or set(scope["fixed_units"]) - {DEPLOY_UNIT}
+                or targets.METRICS_PACKAGE in packages or set(scope["build_only"]) - {affected.WORKSPACE_HACK_PACKAGE}):
+            raise SystemExit("Main-only work in PR scope")
+        indirect = set(scope["consumers"]) - set(scope["edited"]) - set(scope["runtime_tests"])
+        for pkg, keys in scope["targets"].items():
+            if not scope["fallback"] and pkg in indirect:
+                allowed = targets.consumer_targets(pkg)
+                if pkg in scope["sandbox_inputs"] and pkg in targets.SANDBOX:
+                    allowed.add(targets.SANDBOX[pkg])
+                if set(keys) - allowed:
+                    raise SystemExit("Unapproved reverse consumer target")
+            if (not keys or not isinstance(keys, list) or keys != sorted(set(keys))
+                    or any(not re.fullmatch(r"lib|(?:bin|test):[\w-]+", key) for key in keys)
+                    or set(keys) & targets.MAIN_ONLY.get(pkg, set())):
+                raise SystemExit("Invalid PR target")
+        if not scope["fallback"] and set(scope["clippy_packages"]) - set(scope["edited"]) - {affected.WORKSPACE_HACK_PACKAGE}:
+            raise SystemExit("Unrelated PR lint")
+        if set(scope["standard_packages"]) - packages:
+            raise SystemExit("Unscheduled owner")
+        if scope["fallback"] and set(scope["excluded"]) - (
+                targets.UI_PACKAGES | affected.FIXED_CONSUMERS | {targets.METRICS_PACKAGE}):
+            raise SystemExit("Incomplete global fast tier")
+        if scope["build_ui"] != bool(packages & targets.UI_PACKAGES):
+            raise SystemExit("Inconsistent UI assets")
     if scope["deploy_checks"] not in ([], ["helm"], ["docker"], ["docker", "helm"]):
         raise SystemExit("Invalid deploy checks")
     if bool(scope["deploy_checks"] or scope["smoke"]) != (DEPLOY_UNIT in scope["fixed_units"]):
@@ -148,7 +186,7 @@ def job_outputs(plan):
         f"build={str(plan['expected']['build']).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
         *(f"{key}={str(scope[key]).lower()}" for key in (
-            "web", "lint_ui", "build_ui", "full", "pipeline_tests",
+            "web", "lint_ui", "build_ui", "full", "pipeline_tests", "lint_compile",
         )),
     ]
 
@@ -198,7 +236,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print(json.dumps(plan, indent=2))
         return 0
     units = plan["assignments"][args.job - 1]
+    scope = plan["scope"]
+    has_sandbox = targets.needs_sandbox(scope, units)
     out = {
+        "has_sandbox": str(has_sandbox).lower(),
         "has_deploy": str(DEPLOY_UNIT in units and bool(plan["scope"]["deploy_checks"])).lower(),
         "has_smoke": str(DEPLOY_UNIT in units and plan["scope"]["smoke"]).lower(),
         "has_tests": str(any(u not in (DEPLOY_UNIT, METRICS_UNIT) for u in units)
@@ -262,6 +303,8 @@ def verify_results(jobs):
 def verify_publication(plan):
     scope = plan["scope"]
     verify_revision(scope, required=True)
+    if os.getenv("GITHUB_EVENT_NAME") == "pull_request" and scope["full"]:
+        raise SystemExit("PR requires fast coverage")
     if os.getenv("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch") and not scope["full"]:
         raise SystemExit("Non-PR events require full coverage")
     build = bool(plan["active_jobs"])
@@ -271,13 +314,11 @@ def verify_publication(plan):
                               and scope["dag"] and scope["console"] and scope["pipeline_tests"]
                               and scope["affected_tests"] and scope["workflow"] and scope["metrics_hotpath"]
                               and scope["deploy_checks"] == ["docker", "helm"]
-                              and METRICS_UNIT in scope["fixed_units"]):
+                              and METRICS_UNIT in scope["fixed_units"] and not scope["excluded"]
+                              and scope["deploy_binaries"] == scope["metrics_binaries"] == sorted(affected.REQUIRED_BINARIES)):
         raise SystemExit("Incomplete full plan")
-    if not (build or scope["web"] or scope["lint"]):
-        if not scope.get("empty_reason") or not scope["changed_paths"] or any(
-            affected.input_owner(path) != affected.InputOwner() for path in scope["changed_paths"]
-        ):
-            raise SystemExit("Unverified empty scope")
+    if not build and not (scope["empty_reason"] and scope["changed_paths"]):
+        raise SystemExit("Unverified empty scope")
 
 
 def _verify_shards(jobs, plan):

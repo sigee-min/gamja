@@ -16,10 +16,13 @@ from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import affected  # noqa: E402
 import layout
-import costs
 import execution
 import planning
-import timing
+import targets
+import lint
+import argparse
+import io
+from contextlib import redirect_stdout
 
 class LayoutTests(unittest.TestCase):
     def test_tracked_inventory_and_release_inputs(self):
@@ -62,6 +65,10 @@ def _metadata() -> dict:
             "name": name,
             "version": "0.1.0",
             "source": None,
+            "targets": [{"kind": ["lib"], "name": name, "test": True},
+                        *({"kind": ["test"], "name": key, "test": True,
+                           "src_path": f"{ROOT}/{path}/tests/{key}.rs"}
+                          for key in ("only", "other", "architecture"))],
             "manifest_path": f"{ROOT}/{path}/Cargo.toml",
             "dependencies": [{"name": dep, "kind": "dev"} for dep in deps],
         }
@@ -74,134 +81,75 @@ class CiScopeTest(unittest.TestCase):
     def scope(self, *files: str) -> dict:
         return affected.ci_scope(sorted(files), _metadata())
 
-    def test_leaf_crate_selects_only_itself(self) -> None:
-        scope = self.scope("apps/leaf/src/main.rs")
-        self.assertEqual(scope["packages"], ["leaf"])
-        self.assertEqual(scope["build_packages"], ["leaf"])
-        self.assertEqual(scope["fixed_units"], [])
-        self.assertFalse(scope["console"])
-        self.assertIn("clippy_scope=-p leaf", planning.format_ci_scope(scope))
-
-    def test_core_crate_selects_its_reverse_dependency_closure(self) -> None:
+    def test_one_hop_and_union_of_original_roots(self):
         scope = self.scope("crates/core/src/lib.rs")
-        self.assertEqual(scope["packages"], ["core", "leaf", "mid"])
-        self.assertFalse(scope["full"])
+        self.assertEqual(scope["edited"], ["core"])
+        self.assertEqual(scope["consumers"], ["mid"])
+        self.assertEqual(scope["clippy_packages"], ["core"])
+        self.assertEqual(scope["targets"]["mid"], ["lib"])
+        self.assertEqual(set(scope["targets"]), {"core", "mid"})
+        both = self.scope("crates/core/src/lib.rs", "crates/mid/src/lib.rs")
+        self.assertEqual(both["consumers"], ["leaf"])
+        self.assertIn("test:other", both["targets"]["mid"])
+        self.assertEqual(both["targets"]["leaf"], ["lib"])
+        self.assertEqual(set(both["targets"]), {"core", "mid", "leaf"})
 
-    def test_msa_binary_spawn_edges_select_consumers_and_compile_inputs(self) -> None:
-        scope = self.scope("apps/agent/src/main.rs")
-        self.assertEqual(scope["packages"], ["gamja-agent"])
-        self.assertEqual(scope["test_packages"], ["gamja", "gamja-agent"])
-        self.assertIn("clippy_scope=-p gamja-agent", planning.format_ci_scope(scope))
-        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-        self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console", "gamja-id"])
-        self.assertIn("metrics=true", planning.format_ci_scope(scope))
-        # A bench change runs the metrics unit, but does not invent a Rust/E2E edge.
-        metrics = self.scope("apps/bench/src/main.rs")
-        self.assertEqual(metrics["packages"], ["bench"])
-        self.assertEqual(metrics["fixed_units"], ["metrics"])
-        self.assertTrue(metrics["metrics_hotpath"])
-        self.assertEqual(metrics["metrics_binaries"], [])
+    def test_validation_rejects_consumer_integration_and_main_only_work(self):
+        scope = self.scope("crates/core/src/lib.rs")
+        for change in ({"targets": scope["targets"] | {"mid": ["test:only"]}},
+                       {"clippy_packages": ["mid"]}, {"metrics_hotpath": True}, {"dag": False}):
+            with self.assertRaises(SystemExit):
+                planning.create_plan(scope | change)
 
-    def test_msa_spawn_edges_follow_transitive_cargo_reverse_closure(self) -> None:
-        metadata = _metadata()
-        next(p for p in metadata["packages"] if p["name"] == "gamja-agent")["dependencies"] = [{"name": "mid"}]
-        scope = affected.ci_scope(["crates/core/src/lib.rs"], metadata)
-        self.assertEqual(scope["packages"], ["core", "gamja-agent", "leaf", "mid"])
-        self.assertEqual(scope["test_packages"], ["core", "gamja", "gamja-agent", "leaf", "mid"])
-        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+    def test_renamed_test_entry_point(self):
+        old, new = _metadata(), _metadata()
+        crate = next(p for p in new["packages"] if p["name"] == "core")
+        target = next(t for t in crate["targets"] if t["name"] == "only")
+        target.update(name="renamed", src_path=target["src_path"].replace("only.rs", "renamed.rs"))
+        scope = affected.ci_scope(["crates/core/tests/only.rs", "crates/core/tests/renamed.rs"],
+                                  new, base_metadata=old)
+        self.assertEqual(scope["targets"], {"core": ["test:renamed"]})
+        self.assertEqual(scope["consumers"], [])
 
-    def test_workspace_wide_inputs_select_the_full_workspace(self) -> None:
-        for path in (*affected.WORKSPACE_TRIGGER_FILES, ".cargo/config-extra", "rust-toolchain.extra"):
-            scope = self.scope("apps/leaf/src/main.rs", path)
-            self.assertTrue(scope["full"], path)
-            self.assertEqual(scope["packages"], sorted(GRAPH), path)
-            self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], path)
-            self.assertIn("clippy_scope=--workspace", planning.format_ci_scope(scope))
-        main = affected.ci_scope([], _metadata(), full=True)
-        self.assertEqual(main["packages"], sorted(GRAPH))
-        self.assertEqual(main["build_packages"], sorted(GRAPH))
-        self.assertEqual(main["clippy_packages"], sorted(GRAPH))
-        self.assertEqual(main["fixed_units"], ["deploy", "metrics"])
-        for gate in ("full", "lint", "console", "web", "smoke"):
-            self.assertTrue(main[gate], gate)
-        self.assertEqual(self.scope("crates/tool/Cargo.toml")["packages"], ["tool"])
+    def test_fixture_and_mixed(self):
+        for path in ("tests/only.rs", "tests/only/fixture.json"):
+            scope = self.scope("crates/core/" + path)
+            self.assertEqual(scope["targets"], {"core": ["test:only"]})
+            self.assertEqual(scope["consumers"], [])
+            self.assertEqual(targets.cargo_groups(scope)[0][1], ["-p", "core", "--test", "only"])
+        self.assertEqual(self.scope("crates/core/src/tests.rs")["targets"], {"core": ["lib"]})
+        with self.assertRaisesRegex(ValueError, "unmapped test input"):
+            self.scope("crates/core/tests/unmapped/fixture.json")
+        mixed = self.scope("crates/core/src/lib.rs", "crates/mid/tests/only.rs")
+        self.assertEqual(mixed["targets"]["mid"], ["lib", "test:only"])
+        self.assertNotIn("leaf", mixed["targets"])
 
-    def test_fixed_unit_own_inputs_select_only_their_consumers(self) -> None:
-        for path, expected, expected_pkgs in (
-            ("tools/ci/deploy.py", ["deploy", "metrics"], ["contracts"]),
-            ("tools/ci/deploy_edge.py", ["deploy"], ["contracts"]),
-            ("tools/ci/metrics.py", ["metrics"], []),
-            ("tools/ci/test_metrics.py", ["metrics"], []),
+    def test_empty_and_uncertain(self):
+        for path in ("README.md", "docs/guide.md", "apps/website/app/page.tsx"):
+            scope = self.scope(path)
+            plan = planning.create_plan(scope)
+            self.assertEqual(plan["active_jobs"], [])
+            self.assertFalse(plan["expected"]["build"] or plan["expected"]["test"])
+            self.assertEqual(lint.commands(scope)["dag"], ["bash", "tools/ci/dag.sh"])
+        for paths in ([], ["Cargo.toml"], ["unknown/new"], [".github/workflows/ci.yml"]):
+            scope = self.scope(*paths)
+            self.assertTrue(scope["fallback"])
+            self.assertFalse(scope["full"] or scope["web"] or scope["fixed_units"])
+            self.assertEqual(set(scope["targets"]), GRAPH.keys() - targets.UI_PACKAGES - {"bench"})
+            self.assertEqual(planning.create_plan(scope)["tier"], "fast")
+
+    def test_declared_runtime_and_package_owners(self):
+        for path, owners in (
+            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
+            ("tools/deploy/docker/compose.yaml", ["contracts"]),
+            ("apps/csi/drivers/block/Makefile", ["gamja-csi"]),
+            ("crates/dashboard/web/src/App.tsx", ["dashboard"]),
         ):
             scope = self.scope(path)
-            self.assertFalse(scope["full"], path)
-            self.assertEqual(scope["packages"], expected_pkgs, path)
-            self.assertEqual(scope["test_packages"], expected_pkgs, path)
-            self.assertEqual(scope["fixed_units"], expected, path)
-            binaries = affected.REQUIRED_BINARIES if "deploy" in expected else ()
-            owners = {affected.BINARY_PACKAGES[b] for b in binaries}
-            self.assertEqual(scope["build_packages"], sorted(set(expected_pkgs) | (owners & GRAPH.keys())), path)
-            self.assertEqual(scope["deploy_binaries"], sorted(binaries), path)
-            self.assertEqual(scope["metrics_binaries"], [], path)
-            self.assertFalse(scope["metrics_hotpath"], path)
-            outputs = planning.format_ci_scope(scope)
-            self.assertIn("build=true", outputs, path)
-
-    def test_unknown_path_selects_full_scope(self) -> None:
-        self.assertTrue(self.scope("mystery/new_input.json")["full"])
-        # Deleted or moved crates no longer in metadata must fail safe.
-        self.assertTrue(self.scope("crates/removed/src/lib.rs")["full"])
-
-    def test_deploy_inputs_preserve_contract_checks_without_reverse_closure(self) -> None:
-        cases = [
-            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
-            ("tools/deploy/helm/charts/agent/values.yaml", ["contracts"], ["deploy"]),
-            ("tools/deploy/docker/compose.yaml", ["contracts"], ["deploy"]),
-            ("tools/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
-            ("tools/ci/seccomp_profile.py", [], ["deploy"]),
-        ]
-        for path, expected_pkgs, expected_units in cases:
-            scope = self.scope(path)
-            self.assertFalse(scope["full"], path)
-            self.assertEqual(scope["packages"], expected_pkgs, path)
-            self.assertEqual(scope["clippy_packages"], [], path)
-            self.assertEqual(scope["fixed_units"], expected_units, path)
-            self.assertEqual(scope["test_packages"], expected_pkgs, path)
-            owners = set(affected.BINARY_PACKAGES.values()) & GRAPH.keys()
-            self.assertEqual(scope["build_packages"], sorted(set(expected_pkgs) | owners), path)
-            self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES), path)
-            self.assertEqual(scope["metrics_binaries"], [], path)
-            smoke = not path.startswith("tools/deploy/helm/")
-            self.assertEqual(scope["smoke"], smoke, path)
-            self.assertEqual(scope["lint"], path == "tools/ci/deploy.py", path)
-            self.assertFalse(scope["console"], path)
-            self.assertFalse(scope["web"], path)
-            outputs = planning.format_ci_scope(scope)
-            metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
-            for output in (f"lint={str(scope['lint']).lower()}", "clippy_scope=", "build=true", metrics_flag):
-                self.assertIn(output, outputs, path)
-
-    def test_helm_and_rust_change_keep_metrics_scoped_to_rust(self) -> None:
-        scope = self.scope("tools/deploy/helm/templates/ingress.yaml", "apps/gw-sqs/src/main.rs")
-        self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES))
-        self.assertEqual(scope["metrics_binaries"], ["gamja-gw-sqs"])
-        self.assertEqual(scope["clippy_packages"], ["gamja-gw-sqs"])
-        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-
-    def test_smoke_script_preserves_contracts_without_deploy_binaries(self) -> None:
-        scope = self.scope("tools/ci/smoke_edge.sh")
-        self.assertFalse(scope["full"])
-        self.assertEqual(scope["packages"], ["contracts"])
-        self.assertEqual(scope["build_packages"], ["contracts"])
-        self.assertEqual(scope["clippy_packages"], [])
-        self.assertEqual(scope["fixed_units"], ["deploy"])
-        self.assertTrue(scope["smoke"])
-        self.assertTrue(scope["lint"])
-        self.assertFalse(scope["console"])
-        self.assertFalse(scope["web"])
-        outputs = planning.format_ci_scope(scope)
-        for output in ("lint=true", "clippy_scope=", "build=true", "metrics=false"):
-            self.assertIn(output, outputs)
+            self.assertEqual(scope["test_packages"], owners)
+            self.assertFalse(scope["deploy_binaries"] or scope["metrics_binaries"])
+            self.assertEqual(scope["consumers"], [])
+            planning.create_plan(scope)
 
     def test_missing_runtime_test_owner_fails_closed(self) -> None:
         for missing_pkg, path in (
@@ -214,7 +162,7 @@ class CiScopeTest(unittest.TestCase):
             metadata["packages"] = [p for p in metadata["packages"] if p["name"] != missing_pkg]
             metadata["workspace_members"] = [p["id"] for p in metadata["packages"]]
             scope = affected.ci_scope([path], metadata)
-            self.assertTrue(scope["full"], (missing_pkg, path))
+            self.assertEqual(scope["fallback"], "unresolved consumer")
 
     def test_local_non_ci_deploy_and_smoke_select_runtime_tests_without_reverse_closure(self) -> None:
         for path, expected in (
@@ -229,123 +177,6 @@ class CiScopeTest(unittest.TestCase):
             self.assertFalse(fallback, path)
             self.assertEqual(direct, expected, path)
             self.assertEqual(affected_pkgs, expected, path)
-
-    def test_owner_table_deploy_and_smoke_scopes_validate_against_real_workspace_plan(self) -> None:
-        metadata = affected.load_workspace_metadata()
-        workspace_pkgs = affected.workspace_names(metadata)
-        for path, owner in affected.NON_RUST_PACKAGE_INPUTS.items():
-            for pkg in (*owner.packages, *owner.runtime_tests):
-                self.assertIn(pkg, workspace_pkgs, path)
-        timings = timing.load_timings()
-        for path, expected_pkgs, expected_fixed in (
-            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
-            ("tools/deploy/docker/compose.yaml", ["contracts"], ["deploy"]),
-            ("tools/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
-            ("tools/ci/seccomp_profile.py", [], ["deploy"]),
-            ("tools/ci/smoke_edge.sh", ["contracts"], ["deploy"]),
-        ):
-            scope = affected.ci_scope([path], metadata)
-            self.assertFalse(scope["full"], path)
-            self.assertEqual(scope["packages"], expected_pkgs, path)
-            self.assertEqual(scope["fixed_units"], expected_fixed, path)
-            self.assertEqual(scope["clippy_packages"], [], path)
-            if scope["deploy_checks"]:
-                expected_build = set(expected_pkgs) | set(affected.BINARY_PACKAGES.values())
-                expected_build.add(affected.WORKSPACE_HACK_PACKAGE)
-                self.assertEqual(scope["build_packages"], sorted(expected_build), path)
-            scoped = timing.scoped_timings(timings, scope)
-            plan = costs.plan_test_jobs(scoped)
-            errs = costs.verify_partitions(
-                plan, set(scope["packages"]), scoped, max_spread=1.0, fixed_units=set(scope["fixed_units"]),
-            )
-            self.assertEqual(errs, [], (path, errs))
-
-    def test_declared_standalone_inputs_are_inactive(self) -> None:
-        for path in ("apps/website/app/page.tsx", "apps/website/package-lock.json",
-                     "docs/examples/rag/python/demo.py", "docs/examples/rag/ts/package.json"):
-            scope = self.scope(path)
-            self.assertFalse(scope["full"], path)
-            self.assertEqual(scope["packages"], [], path)
-            self.assertEqual(scope["build_packages"], [], path)
-            self.assertEqual(scope["fixed_units"], [], path)
-            self.assertTrue(scope["empty_reason"], path)
-        self.assertTrue(self.scope("apps/website-other/app/page.tsx")["full"])
-        self.assertTrue(self.scope("examples-other/rag/demo.py")["full"])
-
-    def test_driver_inputs_select_csi_and_its_spawn_consumers(self) -> None:
-        scope = self.scope("apps/csi/drivers/block/map.c")
-        self.assertFalse(scope["full"])
-        self.assertEqual(scope["packages"], ["gamja-csi"])
-        self.assertEqual(scope["clippy_packages"], ["gamja-csi"])
-        self.assertEqual(scope["test_packages"], ["gamja-csi"])
-        self.assertEqual(scope["deploy_binaries"], ["gamja-csi"])
-        self.assertEqual(scope["metrics_binaries"], ["gamja-csi"])
-        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-
-    def test_docs_only_has_empty_scope(self) -> None:
-        scope = self.scope("README.md", "docs/README.md", "tools/ci/README.md")
-        self.assertFalse(scope["full"])
-        self.assertEqual(scope["packages"], [])
-        self.assertEqual(scope["build_packages"], [])
-        self.assertEqual(scope["fixed_units"], [])
-        outputs = planning.format_ci_scope(scope)
-        for line in ("clippy_scope=", "lint=false", "build=false", "web=false", "metrics=false"):
-            self.assertIn(line, outputs)
-
-    def test_console_audit_script_change_runs_the_audit(self) -> None:
-        scope = self.scope(affected.CONSOLE_AUDIT_SCRIPT)
-        self.assertEqual(scope["packages"], [])
-        self.assertTrue(scope["console"])
-        self.assertTrue(scope["lint"])
-        self.assertIn("lint=true", planning.format_ci_scope(scope))
-        mapped = self.scope("docs/openapi/gamja-console.yaml")
-        self.assertIn("gamja-console", mapped["packages"])
-
-    def test_console_web_only_diff_narrows_to_web_and_dashboard_tests(self) -> None:
-        scope = self.scope("crates/dashboard/web/src/views/user/BucketsView.tsx")
-        self.assertFalse(scope["full"])
-        self.assertEqual(scope["packages"], ["dashboard"])
-        self.assertEqual(scope["clippy_packages"], [])
-        self.assertEqual(scope["build_packages"], ["dashboard"])
-        self.assertEqual(scope["fixed_units"], [])
-        self.assertFalse(scope["lint"])
-        self.assertFalse(scope["console"])
-        self.assertTrue(scope["web"])
-        self.assertFalse(scope["smoke"])
-        outputs = planning.format_ci_scope(scope)
-        for line in (
-            "clippy_scope=",
-            "lint=false",
-            "build=true",
-            "metrics=false",
-            "web=true",
-        ):
-            self.assertIn(line, outputs)
-
-    def test_console_web_plus_dashboard_rust_diff_keeps_full_closure(self) -> None:
-        for rust_path in (
-            "crates/dashboard/src/lib.rs",
-            "crates/dashboard/build.rs",
-            "crates/dashboard/ui/favicon.svg",
-        ):
-            scope = self.scope("crates/dashboard/web/src/App.tsx", rust_path)
-            self.assertFalse(scope["full"], rust_path)
-            self.assertEqual(scope["packages"], ["dashboard", "gamja-console"], rust_path)
-            self.assertEqual(scope["test_packages"], ["dashboard", "gamja", "gamja-console"], rust_path)
-            self.assertEqual(scope["clippy_packages"], ["dashboard", "gamja-console"], rust_path)
-            self.assertEqual(
-                scope["build_packages"],
-                ["dashboard", "gamja", "gamja-agent", "gamja-console", "gamja-id"],
-                rust_path,
-            )
-            self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], rust_path)
-            self.assertTrue(scope["lint"], rust_path)
-            self.assertTrue(scope["console"], rust_path)
-            self.assertTrue(scope["web"], rust_path)
-            outputs = planning.format_ci_scope(scope)
-            self.assertIn("clippy_scope=-p dashboard -p gamja-console", outputs, rust_path)
-            self.assertIn("lint=true", outputs, rust_path)
-            self.assertIn("metrics=true", outputs, rust_path)
 
     def test_local_non_ci_web_only_diff_preserves_dashboard_selection(self) -> None:
         changed = ["crates/dashboard/web/src/views/user/BucketsView.tsx"]
@@ -363,121 +194,85 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(direct_only, ["dashboard"])
         self.assertEqual(affected_only, ["dashboard"])
 
-    def test_workspace_hack_unifies_narrowed_scopes_without_adding_test_units(self) -> None:
-        metadata = _metadata()
-        metadata["packages"].append(
-            {
-                "id": "workspace-hack 0.1.0",
-                "name": "workspace-hack",
-                "manifest_path": f"{ROOT}/crates/workspace-hack/Cargo.toml",
-                "dependencies": [],
-            }
-        )
-        metadata["workspace_members"].append("workspace-hack 0.1.0")
-
-        web_only = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], metadata)
-        self.assertFalse(web_only["full"])
-        self.assertEqual(web_only["packages"], ["dashboard"])
-        self.assertEqual(web_only["build_packages"], ["dashboard", "workspace-hack"])
-        self.assertEqual(web_only["clippy_packages"], [])
-
-        leaf = affected.ci_scope(["apps/leaf/src/main.rs"], metadata)
-        self.assertFalse(leaf["full"])
-        self.assertEqual(leaf["packages"], ["leaf"])
-        self.assertEqual(leaf["build_packages"], ["leaf", "workspace-hack"])
-        self.assertEqual(leaf["clippy_packages"], ["leaf", "workspace-hack"])
-        self.assertIn("clippy_scope=-p leaf -p workspace-hack", planning.format_ci_scope(leaf))
-
-        full = affected.ci_scope([], metadata, full=True)
-        self.assertTrue(full["full"])
-        self.assertNotIn("workspace-hack", full["packages"])
-        self.assertIn("workspace-hack", full["build_packages"])
-        self.assertIn("clippy_scope=--workspace", planning.format_ci_scope(full))
-
-        docs = affected.ci_scope(["README.md"], metadata)
-        self.assertEqual(docs["build_packages"], [])
-        self.assertEqual(docs["clippy_packages"], [])
-
-        for trigger in (
-            "crates/workspace-hack/Cargo.toml",
-            "crates/workspace-hack/build.rs",
-            "crates/workspace-hack/src/lib.rs",
-            "crates/workspace-hack/src/new_module.rs",
-            "tools/ci/workspace_hack.py",
-        ):
-            triggered = affected.ci_scope([trigger], metadata)
-            self.assertTrue(triggered["full"], trigger)
-            self.assertEqual(triggered["packages"], sorted(GRAPH), trigger)
-            self.assertEqual(triggered["test_packages"], sorted(GRAPH), trigger)
-            self.assertIn("workspace-hack", triggered["build_packages"], trigger)
-            for output in ("clippy_scope=--workspace", "lint=true", "build=true"):
-                self.assertIn(output, planning.format_ci_scope(triggered), trigger)
-
-
 class RealWorkspaceScopeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.metadata = affected.load_workspace_metadata()
 
-    def cargo_closure(self, package: str) -> set[str]:
-        # Independent fixed-point proof using the actual Cargo dependency declarations.
-        result = {package}
-        while True:
-            expanded = result | {
-                pkg["name"] for pkg in self.metadata["packages"]
-                if any(dep["name"] in result for dep in pkg["dependencies"])
-            }
-            if expanded == result:
-                return result
-            result = expanded
+    def test_volume_replay(self):
+        paths = [f"crates/volume/src/journal/approval/{name}.rs" for name in ("executor", "mod")]
+        scope = affected.ci_scope(paths, self.metadata)
+        plan = planning.create_plan(scope)
+        direct = {p["name"] for p in self.metadata["packages"]
+                  if any(d["name"] == "volume" for d in p["dependencies"])}
+        self.assertEqual(set(scope["consumers"]), direct - {"volume"})
+        self.assertEqual(scope["targets"]["volume"], ["lib", "test:integration"])
+        self.assertEqual({k for k, v in scope["targets"].items() if v == ["lib"]},
+                         direct - targets.UI_PACKAGES - {"bench", "volume"})
+        self.assertEqual(scope["build_only"], ["workspace-hack"])
+        self.assertEqual(scope["clippy_packages"], ["volume", "workspace-hack"])
+        self.assertEqual(set(plan["budgets"]), {"fast"})
+        self.assertFalse(any(scope[k] for k in ("web", "build_ui", "lint_ui", "console", "smoke",
+                                                "fixed_units", "deploy_checks", "metrics_hotpath")))
+        for packages, flags in targets.cargo_groups(scope):
+            if "volume" not in packages:
+                self.assertEqual(flags[-1], "--lib")
+                self.assertNotIn("--test", flags)
+                self.assertNotIn("--bin", flags)
+            else:
+                self.assertEqual(packages, ["volume"])
 
-    def assert_exact_closure_and_build(self, path: str, package: str) -> dict:
-        scope = affected.ci_scope([path], self.metadata)
-        closure = self.cargo_closure(package)
-        expected_clippy = closure | {affected.WORKSPACE_HACK_PACKAGE}
-        self.assertFalse(scope["full"])
-        self.assertEqual(set(scope["packages"]), closure)
-        self.assertEqual(set(scope["clippy_packages"]), expected_clippy)
-        binaries = sorted(b for b, owner in affected.BINARY_PACKAGES.items() if owner in closure)
-        self.assertEqual(scope["deploy_binaries"], binaries)
-        self.assertEqual(scope["metrics_binaries"], binaries)
-        self.assertEqual(scope["metrics_hotpath"], "bench" in closure)
-        selected = set(scope["test_packages"])
-        extra = {
-            affected.BINARY_PACKAGES[binary]
-            for consumer in selected for binary in affected.SPAWN_BINARIES.get(consumer, ())
-        }
-        self.assertEqual(set(scope["build_packages"]), selected | extra | {affected.WORKSPACE_HACK_PACKAGE})
-        self.assertIn(
-            "clippy_scope=" + " ".join(f"-p {name}" for name in sorted(expected_clippy)),
-            planning.format_ci_scope(scope),
-        )
-        return scope
+    def test_tool_owners_and_shard_outputs(self):
+        for path, tools in (
+            ("apps/console/src/lib.rs", ["web"]),
+            ("crates/dashboard/web/src/App.tsx", ["web"]),
+            ("docs/openapi/gamja-console.yaml", ["web"]),
+            ("tools/deploy/controller/Chart.yaml", ["helm"]),
+            ("tools/deploy/helm/values.yaml", ["helm"]),
+            ("tools/deploy/docker/compose.yaml", ["docker"]),
+            ("tools/ci/deploy_compose.py", ["docker"]),
+            ("tools/ci/deploy_helm.py", ["helm"]),
+            ("tools/deploy/components.json", ["docker", "helm"]),
+            ("crates/function/src/lib.rs", ["sandbox"]),
+            ("apps/gw-function/src/main.rs", ["sandbox"]),
+            ("crates/function/tests/aws_contract.rs", []),
+            ("tools/ci/setup-function-sandbox.sh", ["sandbox"]),
+            ("crates/volume/src/lib.rs", []),
+            ("Cargo.lock", []),
+        ):
+            with self.subTest(path=path):
+                scope = affected.ci_scope([path], self.metadata)
+                plan = planning.create_plan(scope)
+                selected = scope["deploy_checks"] + (["web"] if scope["web"] else [])
+                for job in plan["active_jobs"]:
+                    out = io.StringIO()
+                    args = argparse.Namespace(job=job, nightly=False, plan_file="plan", github_output=False)
+                    with patch.object(planning, "load_shard_plan", return_value=plan), redirect_stdout(out):
+                        planning.cmd_plan(args)
+                    flags = json.loads(out.getvalue())
+                    units = plan["assignments"][job - 1]
+                    self.assertEqual(flags["has_helm"] == "true", "deploy" in units and "helm" in tools)
+                    if flags["has_sandbox"] == "true":
+                        self.assertTrue(set(units) & targets.SANDBOX.keys())
+                        if "sandbox" not in selected:
+                            selected.append("sandbox")
+                self.assertEqual(selected, tools)
+                self.assertEqual(scope["build_ui"], "web" in tools)
 
-    def test_leaf_sqs_gateway_neither_spawns_cli_nor_builds_bench(self) -> None:
-        scope = self.assert_exact_closure_and_build("apps/gw-sqs/src/main.rs", "gamja-gw-sqs")
-        for key in ("packages", "test_packages", "deploy_binaries", "metrics_binaries"):
-            self.assertEqual(scope[key], ["gamja-gw-sqs"], key)
-        self.assertEqual(scope["build_packages"], ["gamja-gw-sqs", affected.WORKSPACE_HACK_PACKAGE])
-        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-        self.assertFalse(scope["metrics_hotpath"])
+    def test_global_plus_non_sandbox_fixture_keeps_sandbox_off(self):
+        scope = affected.ci_scope(["Cargo.lock", "crates/function/tests/aws_contract.rs"], self.metadata)
+        self.assertFalse(targets.needs_sandbox(scope, scope["test_packages"]))
 
-    def test_sqs_engine_reaches_agent_and_bench_then_spawns_cli_tests_only(self) -> None:
-        scope = self.assert_exact_closure_and_build("crates/sqs/src/lib.rs", "sqs")
-        self.assertTrue({"sqs", "gamja-agent", "bench"} <= set(scope["packages"]))
-        self.assertNotIn("gamja", scope["packages"])
-        self.assertNotIn("gamja-gw-sqs", scope["build_packages"])
-        self.assertEqual(set(scope["test_packages"]), set(scope["packages"]) | {"gamja"})
-        self.assertTrue(scope["metrics_hotpath"])
-
-    def test_s3_reaches_cli_tests_and_exact_spawn_inputs(self) -> None:
-        scope = self.assert_exact_closure_and_build("crates/s3/src/lib.rs", "s3")
-        self.assertIn("gamja", scope["test_packages"])
-        self.assertTrue(set(affected.spawn_build_packages({"gamja"})) <= set(scope["build_packages"]))
-        self.assertNotIn("gamja", scope["clippy_packages"])
-
-    def test_contracts_reaches_every_real_reverse_dependent(self) -> None:
-        self.assert_exact_closure_and_build("crates/contracts/src/lib.rs", "contracts")
+    def test_fixture_mappings(self):
+        for path, expected in (
+            ("apps/gw-s3/tests/suite/edge.rs", ["lib"]),
+            ("crates/stack/tests/fixtures/shop.toml", ["test:spec"]),
+            ("crates/function/tests/support/esm_tables.rs", ["test:esm_hardening", "test:esm_integration"]),
+            ("crates/contracts/tests/architecture/ssot_guards.rs", ["test:architecture"]),
+        ):
+            scope = affected.ci_scope([path], self.metadata)
+            self.assertEqual(list(scope["targets"].values()), [expected])
+            self.assertEqual(scope["consumers"], [])
 
     def test_main_keeps_full_scope(self) -> None:
         scope = affected.ci_scope([], self.metadata, full=True)
@@ -939,7 +734,7 @@ class PlanGoldenTest(unittest.TestCase):
         inventory = set(GRAPH) | {"deploy", "metrics"}
         cases = [
             (["apps/leaf/src/main.rs"], {"leaf"}),
-            (["crates/core/src/lib.rs"], {"core", "mid", "leaf", "tool"}),
+            (["crates/core/src/lib.rs"], {"core", "mid", "tool"}),
             (["crates/tool/src/new_module.rs"], {"tool", "leaf"}),
             (["crates/core/tests/only.rs"], {"core"}),
             (["docs/howto.md"], set()),
@@ -959,9 +754,9 @@ class PlanGoldenTest(unittest.TestCase):
                 self.assertEqual(plan["web"], any("/web/" in p for p in paths))
                 self.assertEqual(plan["deploy_checks"], [paths[0].split("/")[2]] if "deploy" in expected else [])
         removed = affected.ci_scope(["crates/tool/src/lib.rs"], meta, base_metadata=before)
-        self.assertEqual(removed["test_packages"], ["bench", "leaf", "tool"])
-        self.assertEqual(removed["fixed_units"], ["metrics"])
-        self.assertEqual(removed["excluded"], sorted(inventory - {"bench", "leaf", "tool", "metrics"}))
+        self.assertEqual(removed["test_packages"], ["leaf", "tool"])
+        self.assertEqual(removed["fixed_units"], [])
+        self.assertEqual(removed["excluded"], sorted(inventory - {"leaf", "tool"}))
 
     def test_two_revision_diff_and_failures(self):
         a, b = "a" * 40, "b" * 40
@@ -978,13 +773,13 @@ class PlanGoldenTest(unittest.TestCase):
             self.assertEqual(diff.call_args.args[0][-3:], [a, b, "--"])
             self.assertIn("--no-renames", diff.call_args.args[0])
             graph.side_effect = ValueError("unresolved dependency")
-            self.assertTrue(affected.committed_scope(a, b)["full"])
+            self.assertRaises(SystemExit, affected.committed_scope, a, b)
             for data in (b"", b"README.md", b"\xff\0"):
                 diff.return_value = data
-                self.assertTrue(affected.committed_scope(a, b)["full"])
+                self.assertRaises(SystemExit, affected.committed_scope, a, b)
             diff.side_effect = subprocess.CalledProcessError(1, "git")
-            self.assertTrue(affected.committed_scope(a, b)["full"])
-            self.assertTrue(affected.committed_scope("", b)["full"])
+            self.assertRaises(SystemExit, affected.committed_scope, a, b)
+            self.assertRaises(SystemExit, affected.committed_scope, "", b)
             self.assertTrue(affected.committed_scope(a, b, full=True)["full"])
 
     def test_resolved_graph(self):
@@ -1002,14 +797,14 @@ class PlanGoldenTest(unittest.TestCase):
     def test_spawn_smoke_and_metrics_consumers(self):
         meta = _metadata()
         scope = affected.ci_scope(["crates/sqs/src/lib.rs"], meta)
-        self.assertTrue(scope["smoke"])
+        self.assertFalse(scope["smoke"])
         self.assertEqual(scope["test_packages"], ["gamja-gw-sqs", "sqs"])
-        tests = affected.ci_scope(["apps/gw-sqs/tests/new.rs"], meta)
+        tests = affected.ci_scope(["apps/gw-sqs/tests/only.rs"], meta)
         self.assertFalse(tests["smoke"])
         self.assertEqual(tests["deploy_binaries"], [])
         metrics = affected.ci_scope(["apps/bench/tests/ci_metrics.rs"], meta)
-        self.assertTrue(metrics["metrics_hotpath"])
-        self.assertEqual(metrics["fixed_units"], ["metrics"])
+        self.assertFalse(metrics["metrics_hotpath"])
+        self.assertEqual(metrics["fixed_units"], [])
 
     def test_nightly_and_global(self):
         nightly = (affected.ROOT / ".github/workflows/nightly.yml").read_text()
@@ -1019,8 +814,8 @@ class PlanGoldenTest(unittest.TestCase):
         for path in ("Cargo.lock", ".github/workflows/new.yml", ".config/mise.toml", "tools/ci/dag.sh",
                      "tools/chaos/scenarios.json", ".config/nextest.durability.filter"):
             plan = affected.ci_scope([path], _metadata())
-            self.assertTrue(plan["full"], path)
-            self.assertEqual(plan["excluded"], [])
+            self.assertFalse(plan["full"], path)
+            self.assertIn("metrics", plan["excluded"])
             self.assertTrue(plan["fallback"])
 
     def test_missing_nextest_list_is_not_an_empty_profile(self):

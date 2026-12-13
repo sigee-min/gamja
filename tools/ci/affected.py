@@ -18,6 +18,7 @@ import re
 import tarfile
 import tempfile
 
+from targets import CONSOLE_PACKAGE, SANDBOX, UI_PACKAGES, fast_targets, inventory
 from components import MANIFEST, REQUIRED_BINARIES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,8 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # non-empty CI compile/clippy scope so narrowed `-p` builds resolve identical third-party
 # features to full `main` `--workspace` builds; never scheduled as a test package.
 WORKSPACE_HACK_PACKAGE = "workspace-hack"
-# Workspace-wide inputs: a change to any of them selects every workspace crate (local loops and
-# the CI scope alike), because each one can change how every crate compiles or lints.
+# Workspace-wide inputs cover the full PR fast tier and the entire local workspace.
 WORKSPACE_TRIGGER_FILES = frozenset({
     "Cargo.toml", "Cargo.lock", ".config/mise.toml", ".config/deny.toml", "rustfmt.toml", ".rustfmt.toml",
     ".config/nextest.toml",
@@ -45,9 +45,8 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     )),
     "tools/ci/compiler.py",
     "tools/ci/compiler_cache.cjs",
-    "tools/ci/web.py",
     "tools/ci/nightly.py",
-    "tools/ci/tiers.py",
+    "tools/ci/tiers.py", "tools/ci/targets.py", "tools/ci/test_affected.py", "tools/ci/test_pipeline.py",
     "tools/ci/workspace_hack.py",
     "tools/ci/workspace_hack_host.py",
     "tools/ci/timings.json",
@@ -59,9 +58,7 @@ WORKSPACE_TRIGGER_PREFIXES = (
     # Every file in the synthetic crate can affect the shared compile graph.
     "crates/workspace-hack/",
 )
-# The feature-isolated console audit (#717) runs when `gamja-console` is in the affected closure
-# or the audit script itself changed (#976).
-CONSOLE_PACKAGE = "gamja-console"
+# The feature-isolated audit is owned by direct Console inputs.
 CONSOLE_AUDIT_SCRIPT = "tools/ci/console_binary_audit.sh"
 # Test-only process edges, in the direction consumer -> executable names.
 # The guard in test_affected.py proves this table against the actual test sources.
@@ -93,29 +90,37 @@ NON_RUST_PACKAGE_INPUTS = {
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     # crates/id-vault/src/tests_verify_email.rs::emailed_confirmation_flow_passes_public_ingress_routing_boundary
     "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("contracts", "id-vault")),
-    "tools/deploy/helm/": InputOwner(units=("helm",), runtime_tests=("contracts",)),
-    "tools/deploy/docker/": InputOwner(units=("docker", "smoke"), runtime_tests=("contracts",)),
-    "tools/deploy/": InputOwner(units=("deploy", "smoke"), runtime_tests=("contracts",)),
+    **{c["helmChart"] + "/": InputOwner(units=("helm",), runtime_tests=("contracts",))
+       for c in MANIFEST["components"]},
+    **dict.fromkeys(("tools/ci/deploy_helm.py", "tools/ci/install-helm.sh", "tools/ci/package-helm.sh"),
+                    InputOwner(units=("helm", "pipeline_tests"), runtime_tests=("contracts",))),
+    **dict.fromkeys(("tools/ci/deploy_compose.py", ".dockerignore"),
+                    InputOwner(units=("docker", "pipeline_tests"), runtime_tests=("contracts",))),
+    "tools/ci/web.py": InputOwner(units=("web", "pipeline_tests"), runtime_tests=("dashboard",)),
+    "tools/ci/setup-function-sandbox.sh": InputOwner(units=("sandbox",)),
+    "tools/deploy/seccomp/": InputOwner(units=("deploy",), runtime_tests=("contracts",)),
+    "tools/deploy/docker/": InputOwner(units=("docker",), runtime_tests=("contracts",)),
+    "tools/deploy/observability/": InputOwner(runtime_tests=("contracts",)),
     # Both deploy scripts feed crates/contracts/tests/architecture/ssot_guards.rs::
     # edge_deployment_env_keys_are_registered_in_model.
-    # components.py owns the manifest and CLI selection parser used by metrics.
+    # The deployment manifest and its shared parser feed both renderers.
     **dict.fromkeys(("tools/ci/deploy.py", "tools/ci/components.py", "tools/deploy/components.json"), InputOwner(
-        units=("deploy", "metrics", "smoke", "workflow", "affected_tests"), runtime_tests=("contracts",),
+        units=("deploy", "workflow", "affected_tests"), runtime_tests=("contracts",),
     )),
     "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",)),
-    **dict.fromkeys(("tools/ci/deploy_helm.py", "tools/ci/deploy_compose.py", "tools/ci/deploy_release.py", "tools/ci/release.py"),
+    **dict.fromkeys(("tools/ci/deploy_release.py", "tools/ci/release.py"),
                     InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",))),
     **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py"),
-                    InputOwner(units=("metrics",))),
+                    InputOwner(units=("pipeline_tests",))),
     "tools/ci/evidence.py": InputOwner(units=("pipeline_tests",)),
-    "tools/ci/sticky_comment.cjs": InputOwner(units=("web",)),
-    "tools/ci/test_sticky_comment.mjs": InputOwner(units=("web",)),
-    "tools/ci/test_metrics.py": InputOwner(units=("metrics",)),
-    "tools/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
+    "tools/ci/sticky_comment.cjs": InputOwner(units=("pipeline_tests",)),
+    "tools/ci/test_sticky_comment.mjs": InputOwner(units=("pipeline_tests",)),
+    "tools/ci/test_metrics.py": InputOwner(units=("pipeline_tests",)),
+    "tools/ci/seccomp_profile.py": InputOwner(units=("deploy",)),
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
-    "tools/ci/smoke_edge.sh": InputOwner(units=("smoke", "workflow", "affected_tests"), runtime_tests=("contracts",)),
+    "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests"), runtime_tests=("contracts",)),
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web", "workflow")),
-    "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("smoke",)),
+    "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("docker",)),
     "apps/website/content/docs/tables-vector-rag.mdx": InputOwner(
         runtime_tests=("contracts", "gamja", "gamja-gw-table", "table"),
     ),
@@ -129,21 +134,6 @@ NON_RUST_PACKAGE_INPUTS = {
         "CHANGELOG.md", "tools/ci/README.md", "tools/ci/AUDIT.md", ".github/pull_request_template.md",
     ), InputOwner()),
 }
-
-
-def smoke_packages() -> set[str]:
-    """Use the exact Cargo owners built by the Compose harness, without sourcing it."""
-    script = (ROOT / "tools/ci/smoke_edge.sh").read_text(encoding="utf-8")
-    match = re.search(r"^COMPONENTS=\(([^)]+)\)$", script, re.MULTILINE)
-    if not match:
-        raise ValueError("missing smoke components")
-    packages = set()
-    for entry in match[1].split():
-        _, package, binary, _, _ = entry.split(":")
-        if BINARY_PACKAGES.get(binary) != package:
-            raise ValueError("unresolved smoke binary")
-        packages.add(package)
-    return packages
 
 
 def input_owner(path: str) -> InputOwner | None:
@@ -264,7 +254,7 @@ def resolve_edges(metadata: dict) -> None:
 def select(paths, graphs, *, local=False, changed_only=False):
     reverse = {}
     roots = []
-    tests = set()
+    tests = {}
     runtime = set()
     reasons = {}
     unknown = set()
@@ -294,8 +284,10 @@ def select(paths, graphs, *, local=False, changed_only=False):
                 continue
             matched = True
             name = folders[folder]
-            if not local and path[len(folder):].startswith("tests/"):
-                tests.add(name)
+            relative = path[len(folder):]
+            if not local and (relative.startswith(("tests/", "fixtures/"))
+                              or re.search(r"/(?:fixtures|tests|[^/]+_tests)/|/(?:tests?|tests_[^/]+|[^/]+_tests)\.rs$", relative)):
+                tests.setdefault(name, set()).add(relative)
             else:
                 reasons[name] = path
         if not matched and owner is None:
@@ -309,7 +301,8 @@ def select(paths, graphs, *, local=False, changed_only=False):
             for dependent in sorted(reverse.get(current, ())):
                 if dependent not in reasons:
                     reasons[dependent] = f"depends on {current}"
-                    queue.append(dependent)
+                    if local:
+                        queue.append(dependent)
     return direct, reasons, tests, runtime, unknown
 
 
@@ -321,99 +314,112 @@ def compute_affected(changed_files, metadata, *, changed_only):
     return full, sorted((direct | tests) & names), sorted(selected), sorted(names)
 
 
+def test_entries(pkg):
+    root = Path(pkg["manifest_path"]).parent
+    return {Path(t["src_path"]).relative_to(root).as_posix() for t in pkg["targets"] if "test" in t["kind"]}
+
+
 def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallback=""):
     paths = sorted(set(changed_files))
     graphs = [metadata] if base_metadata is None else [base_metadata, metadata]
     direct, reasons, tests, runtime, unknown = select(paths, graphs)
     names = workspace_names(metadata)
+    if base_metadata is not None and tests:
+        # --no-renames reports both names. A removed integration entry point
+        # has no head target, so it must not select unrelated sibling tests.
+        old = {p["name"]: p for p in workspace_packages(base_metadata)}
+        for pkg in workspace_packages(metadata):
+            name = pkg["name"]
+            if name in tests and name in old:
+                removed = test_entries(old[name]) - test_entries(pkg)
+                tests[name] -= removed
     triggers = sorted(filter(is_workspace_trigger, paths))
     if triggers:
         fallback = "global input: " + triggers[0]
     elif unknown:
         fallback = "unknown owner: " + min(unknown)
-    elif runtime - names or (tests | direct) - names - workspace_names(graphs[0]):
+    elif runtime - names or (set(tests) | direct) - names - workspace_names(graphs[0]):
         fallback = "unresolved consumer"
     elif not paths and not fallback and not full:
         fallback = "empty diff"
     owners = [owner for path in paths if (owner := input_owner(path)) is not None]
     units = {unit for owner in owners for unit in owner.units}
-    has_consumer = runtime or units or (tests | reasons.keys()) & names
-    inert = len(owners) == len(paths) and all(owner == InputOwner() for owner in owners)
-    if not (full or fallback or has_consumer or inert):
+    testable = names - {WORKSPACE_HACK_PACKAGE}
+    edited = (direct | set(tests)) & testable
+    consumers = (reasons.keys() - direct) & testable
+    if not full and paths and not (edited or consumers or owners or fallback):
         fallback = "no surviving owner"
-    full = full or bool(fallback)
-    testable_all = names - {WORKSPACE_HACK_PACKAGE}
-    rust_packages = testable_all if full else set(reasons) & testable_all
-    packages = rust_packages | ((runtime | tests) & testable_all)
-    test_packages = packages | (spawn_test_packages(rust_packages) & testable_all)
-    rust_binaries = sorted(binary for binary in REQUIRED_BINARIES
-                           if full or BINARY_PACKAGES[binary] in rust_packages)
-    deploy = units & {"helm", "docker"}
-    if "deploy" in units:
-        deploy.update(("helm", "docker"))
-    deploy_binaries = REQUIRED_BINARIES if deploy else rust_binaries
-    if rust_binaries:
-        deploy.update(("helm", "docker"))
-    hotpath = full or "bench" in test_packages
-    fixed = units & FIXED_CONSUMERS
-    smoke = full or "smoke" in units or bool(rust_packages & smoke_packages())
-    if deploy or smoke:
-        fixed.add("deploy")
-    if hotpath or rust_binaries:
-        fixed.add("metrics")
-    build = test_packages | spawn_build_packages(test_packages) | {BINARY_PACKAGES[b] for b in deploy_binaries}
-    if build and WORKSPACE_HACK_PACKAGE in names:
-        build.add(WORKSPACE_HACK_PACKAGE)
-    clippy_packages = rust_packages | (tests & testable_all)
-    if clippy_packages and not full and WORKSPACE_HACK_PACKAGE in names:
-        clippy_packages.add(WORKSPACE_HACK_PACKAGE)
-    console = full or CONSOLE_PACKAGE in rust_packages or "console" in units
-    # check-workflow reads Cargo metadata and the scripts declared above.
-    # The pipeline suite exercises those validator inputs and the deploy CLI.
-    dag = full or any(p.endswith("/Cargo.toml") for p in paths)
-    workflow = dag or "workflow" in units
-    pipeline_tests = workflow or "pipeline_tests" in units
-    affected_tests = dag or "affected_tests" in units or bool(tests & SPAWN_BINARIES.keys())
-    lint = bool(clippy_packages) or console or pipeline_tests or affected_tests
-    web = full or "dashboard" in rust_packages or "web" in units
-    build_ui = web or console or bool(build & {"dashboard", CONSOLE_PACKAGE})
-    selected = test_packages | fixed
-    signals = {
-        "lint": lint, "web": web, "console": console, "smoke": smoke,
-        "workflow": workflow, "pipeline_tests": pipeline_tests, "affected_tests": affected_tests,
-    }
-    explanations = {name: reasons.get(name, "test input" if name in tests else "runtime consumer")
-                    for name in sorted(selected)}
-    for name, active in signals.items():
-        if active:
-            explanations[name] = "declared input or affected package"
-    for name in sorted((build & names) - selected):
-        explanations[name] = "build prerequisite"
+    broad = bool(fallback) or full
+    ui = UI_PACKAGES & (edited | runtime)
+    sandbox = set(SANDBOX) if "sandbox" in units else direct & SANDBOX.keys()
+    if "sandbox" in units and sandbox - names:
+        raise ValueError("missing Function sandbox owner")
+    members = workspace_packages(metadata)
     if full:
-        explanations = dict.fromkeys(explanations, "full run")
+        targets = {p["name"]: sorted(inventory(p)) for p in members if p["name"] in testable}
+    else:
+        targets = fast_targets([p for p in members if p["name"] in testable], direct, consumers,
+                               tests, runtime, broad, sandbox, ui)
+    packages = set(targets)
+    deploy = units & {"helm", "docker"}
+    if full or "deploy" in units:
+        deploy.update(("helm", "docker"))
+    fixed = set(FIXED_CONSUMERS) if full else ({"deploy"} if deploy else set())
+    # Native configuration checks, CLI sibling processes and the image smoke
+    # harness need the full MSA (including UI assets). PR deploy is render-only.
+    binaries = sorted(REQUIRED_BINARIES) if full else []
+    build = set(packages)
+    clippy = testable if full else (packages.copy() if broad else edited & packages)
+    if WORKSPACE_HACK_PACKAGE in names:
+        if build:
+            build.add(WORKSPACE_HACK_PACKAGE)
+        if clippy and not full:
+            clippy.add(WORKSPACE_HACK_PACKAGE)
+    console = full or CONSOLE_PACKAGE in edited or "console" in units
+    web = full or bool(edited & {CONSOLE_PACKAGE, "dashboard"}) or "web" in units
+    workflow = broad or "workflow" in units or any(p.endswith("/Cargo.toml") for p in paths)
+    signals = {
+        "lint": True, "web": web, "console": console, "smoke": full,
+        "workflow": workflow, "pipeline_tests": workflow or "pipeline_tests" in units,
+        "affected_tests": workflow or "affected_tests" in units or bool(tests.keys() & SPAWN_BINARIES.keys()),
+    }
+    selected = packages | fixed
+    explanations = {p: ("full workspace" if full else fallback or reasons.get(
+        p, "test input" if p in tests else "declared input")) for p in sorted(selected)}
+    explanations.update({key: "declared input or invariant" for key, enabled in signals.items() if enabled})
+    explanations.update(dict.fromkeys(build - packages, "build prerequisite"))
+    standard = packages if broad else packages & direct
     return {
         "base_sha": os.getenv("CI_BASE_SHA", ""),
         "head_sha": os.getenv("CI_HEAD_SHA", ""),
         "revision": os.getenv("GITHUB_SHA", ""),
         "changed_paths": paths,
         "fallback": fallback or ("full run" if full else ""),
-        "empty_reason": "explicitly inert inputs" if not (selected or web or lint) else "",
+        "empty_reason": "no fast test targets" if not selected else "",
         "reasons": explanations,
         "excluded_checks": sorted(name for name, active in signals.items() if not active),
-        "excluded": sorted((testable_all | FIXED_CONSUMERS) - selected),
+        "excluded": sorted((testable | FIXED_CONSUMERS) - selected),
         "deploy_checks": sorted(deploy),
-        "dag": dag,
-        "lint_ui": lint and build_ui,
-        "build_ui": build_ui or smoke,
+        "dag": True,
+        "lint_compile": bool(clippy or console or signals["pipeline_tests"]),
+        "lint_ui": full or bool(ui & clippy) or console,
+        "build_ui": full or bool(packages & UI_PACKAGES),
         "full": full,
+        "edited": sorted(edited),
+        "consumers": sorted(consumers),
+        "runtime_tests": sorted(runtime),
+        "sandbox_inputs": sorted(sandbox),
+        "standard_packages": sorted(standard),
+        "targets": targets,
         "packages": sorted(packages),
-        "test_packages": sorted(test_packages),
-        "clippy_packages": sorted(clippy_packages),
-        "build_packages": sorted(build & names),
+        "test_packages": sorted(packages),
+        "clippy_packages": sorted(clippy),
+        "build_packages": sorted(build),
+        "build_only": sorted(build - packages),
         "fixed_units": sorted(fixed),
-        "deploy_binaries": sorted(deploy_binaries),
-        "metrics_binaries": sorted(rust_binaries),
-        "metrics_hotpath": hotpath,
+        "deploy_binaries": binaries,
+        "metrics_binaries": binaries,
+        "metrics_hotpath": full,
         **signals,
     }
 
@@ -445,9 +451,9 @@ def plan_diff(base, head, *, full):
                 if workspace_names(after) != workspace_names(metadata):
                     raise ValueError("checkout inventory mismatch")
                 return ci_scope(paths, after, base_metadata=before)
-        return ci_scope(paths, metadata, full=True)
+        return ci_scope(paths, metadata, full=full)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as exc:
-        return ci_scope(paths, metadata, full=True, fallback=f"diff or graph unavailable: {type(exc).__name__}")
+        raise SystemExit(f"Cannot determine PR scope: {exc}") from exc
 
 
 def run_passthrough(args: list[str], *, env: dict[str, str] | None = None) -> int:

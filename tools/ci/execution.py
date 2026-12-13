@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 import tiers
+import targets
 import time
 from timing import parse_junit_stats
 from ci_policy import (
@@ -26,6 +27,7 @@ from ci_policy import (
     PROFILES,
     metrics_filter_expr,
     profile_expr,
+    package_filter_expr,
     unit_package,
     unit_partition,
 )
@@ -122,6 +124,10 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     plan = load_shard_plan(workspace / PLAN_FILE, args.job)
     scope = plan["scope"]
     units = plan["assignments"][args.job - 1]
+    if os.getenv("GITHUB_JOB") == "test":
+        expected = "success" if targets.needs_sandbox(scope, units) else "skipped"
+        if os.getenv("CI_SANDBOX_OUTCOME") != expected:
+            raise SystemExit("Missing or inconsistent sandbox setup evidence")
     if not units:
         raise SystemExit(f"test ({args.job}): unexpected empty shard")
     if set(units).intersection(FIXED_UNITS) and "GAMJA_TEST_FAST_SYNC" in os.environ:
@@ -145,24 +151,50 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     cpu_start, wall_start = read_proc_stat(), time.monotonic()
     failed: list[str] = []
 
-    archive = workspace / ARCHIVE_FILE
-    if scope["build_packages"] and runner.phase("archive extract", ["tar", "--zstd", "-xf", str(archive), "-C", str(workspace)], env=base_env) != 0:
-        failed.append("archive extract")
+    profiles = PROFILES if scope["full"] else ("fast",)
+    invocations = []
+    metadata_args = {}
+    for index, (members, _) in enumerate(targets.cargo_groups(scope)):
+        owned = targets.shard_units(scope, units, members)
+        if not owned or not scope["build_packages"]:
+            continue
+        archive = targets.archive_path(workspace / ARCHIVE_FILE, index)
+        if runner.phase("archive extract", ["tar", "--zstd", "-xf", str(archive), "-C", str(workspace)], env=base_env):
+            failed.append("archive extract")
+            break
+        args_for_group = reuse
+        if not scope["full"]:
+            # Disjoint groups have distinct nextest build metadata. Save it
+            # before extracting the next group at the same compile-time paths.
+            args_for_group = list(reuse)
+            for flag in ("--cargo-metadata", "--binaries-metadata"):
+                slot = reuse.index(flag) + 1
+                source = pathlib.Path(reuse[slot])
+                args_for_group[slot] = str(source.rename(source.with_name(f"{index}-{source.name}")))
+        metadata_args.update(dict.fromkeys(members, args_for_group))
+        whole = sorted(set(packages) & set(owned))
+        if whole:
+            invocations.append((f"packages-{index}" if index else "packages", whole, None))
+        for shard in sorted(set(shards) & set(owned)):
+            invocations.append((shard, [str(unit_package(shard))], unit_partition(shard)))
 
-    # One nextest invocation for the whole packages, one per partition shard.
-    invocations: list[tuple[str, list[str], str | None]] = []
-    if packages:
-        invocations.append(("packages", [str(unit_package(p)) for p in packages], None))
-    for shard in shards:
-        invocations.append((shard, [str(unit_package(shard))], unit_partition(shard)))
+    def expression(profile, pkgs):
+        if scope["full"]:
+            return profile_expr("fast" if profile == "default" else profile, pkgs)
+        # Mixed Rust harnesses also contain restart and fault scenarios
+        # outside the real-sync profile. Main discovers and runs both sets.
+        return (f"(default() & ({package_filter_expr(pkgs)})) - "
+                "test(/restart|failover|crash|(^|[_:])fault|inject|durability|chaos|kill_9|sigkill/)")
 
     def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
         extra = ["--run-ignored", "all"] if profile == "default" else []
-        expr = profile_expr("fast" if profile == "default" else profile, pkgs)
+        expr = expression(profile, pkgs)
+        if not scope["full"]:
+            profile = "fast"
         part = ["--partition", partition] if partition else []
         return runner.phase(
             label,
-            ["cargo-nextest", "nextest", "list", "--config-file", cfg, "--profile", profile, *reuse,
+            ["cargo-nextest", "nextest", "list", "--config-file", cfg, "--profile", profile, *metadata_args[pkgs[0]],
              "--message-format", "json", "-E", expr, *extra, *part],
             env=base_env,
             cwd=str(workspace),
@@ -175,7 +207,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
         for name, pkgs, partition in invocations:
             tag = _unit_tag(name)
             selected = []
-            for profile in PROFILES:
+            for profile in profiles:
                 out = temp / f"nextest-list-{profile}-{tag}.json"
                 if nextest_list(profile, f"list {profile} {name}", pkgs, partition, out) != 0:
                     return 1
@@ -207,30 +239,37 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
             inventory = temp / f"inventory-{tag}.json"
             if nextest_list("default", f"inventory {name}", pkgs, None, inventory):
                 return 1
-            tiers.validate_inventory(json.loads(inventory.read_text()), selected)
+            data = json.loads(inventory.read_text())
+            if not scope["full"]:
+                expected = targets.binary_ids({p: scope["targets"][p] for p in pkgs})
+                if any(data["rust-suites"].get(key, {}).get("status") != "listed" for key in expected):
+                    raise ValueError("missing PR discovery evidence")
+            tiers.validate_inventory(data, selected, **({} if scope["full"] else {"fast_only": True}))
         report["listed_tests"] = listing
         report["partition_proofs"] = proofs
         rc_all = 0
         for name, pkgs, partition in invocations:
             tag = _unit_tag(name)
-            for profile, sync in (("fast", "1"), ("durability", "0")):
+            for profile in profiles:
+                sync = "1" if profile == "fast" else "0"
                 if not listing[f"{profile} {name}"]:
                     continue
                 tmpdir = temp / f"gamja-{profile}"
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 tmpdir.mkdir(parents=True)
                 part = ["--partition", partition] if partition else []
+                junit = workspace / "target" / "nextest" / profile / "junit.xml"
+                junit.unlink(missing_ok=True)
                 rc = runner.phase(
                     f"nextest {profile} {name}",
-                    ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *reuse,
+                    ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *metadata_args[pkgs[0]],
                      "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=fail",
-                     "-E", profile_expr(profile, pkgs), *part],
+                     "-E", expression(profile, pkgs), *part],
                     env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
                     cwd=str(workspace),
                 )
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 # Keep a copy per invocation: the next run of this profile overwrites the JUnit.
-                junit = workspace / "target" / "nextest" / profile / "junit.xml"
                 if junit.is_file():
                     shutil.copy2(junit, temp / f"junit-{profile}-{tag}.xml")
                     if tiers.executed(junit, budgets[profile]) != listed_test_ids(temp / f"nextest-list-{profile}-{tag}.json"):
@@ -283,8 +322,6 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
             "--cargo-lock", "Cargo.lock", "--commit", os.environ.get("GITHUB_SHA", "local"),
             "--out", str(temp / "metrics-current.json"),
         ]
-        if args.metrics_baseline:
-            collect_args += ["--baseline", args.metrics_baseline]
         if rc == 0 and scope["metrics_hotpath"]:
             hotpath = temp / "hotpath-metrics.json"
             collect_args += ["--hotpath", str(hotpath)]
@@ -334,7 +371,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
 
     work_cpu, work_iowait = cpu_delta(cpu_start, read_proc_stat())
     tests_by_package: dict[str, dict[str, float]] = {}
-    for profile in PROFILES:
+    for profile in profiles:
         sums: dict[str, float] = {}
         for path in sorted(temp.glob(f"junit-{profile}-*.xml")):
             for pkg, (secs, _) in parse_junit_stats(path).items():
