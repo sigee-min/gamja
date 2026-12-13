@@ -18,10 +18,7 @@ use crate::{
         ast::{DeleteStmt, InsertStmt, OnConflictAction, UpdateStmt},
         parse_expr_str,
     },
-    storage::{
-        keys::{table_row_key, table_row_prefix},
-        tuple::encode_tuple,
-    },
+    storage::keys::{table_row_key, table_row_prefix},
 };
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
@@ -53,18 +50,7 @@ impl RdbEngine {
         pk_bytes: &[u8],
         values: &[RdbValue],
     ) -> RdbResult<()> {
-        let enc = encode_tuple(
-            dctx.tbl.schema_version,
-            dctx.col_types,
-            values,
-            self.slab.as_ref(),
-        )
-        .map_err(RdbError::from_model_error)?;
-        self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-            tx.stage_put(row_key.to_vec(), enc.bytes);
-            tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
-            Ok(())
-        })?;
+        self.tx_manager.stage_row(dctx.tx_id,row_key.to_vec(),None,dctx.tbl.schema_version,dctx.col_types,values)?;
         self.write_index_entries_in_tx(dctx, pk_bytes, values)?;
         Ok(())
     }

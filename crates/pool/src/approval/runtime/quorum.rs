@@ -229,6 +229,10 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         }
     }
 
+    fn acquisitions(&self) -> Option<&dyn contracts::slab::acquisition::AcquisitionPort> {
+        Some(self)
+    }
+
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         Some(
             crate::approval::table_kv::tkv1_limits_for_store(&self.bound.pool.store)

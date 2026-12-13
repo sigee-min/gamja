@@ -57,6 +57,49 @@ pub enum AcquisitionState {
     Acquired(ExtentPtr),
     Committed(ExtentPtr, ChunkId),
     Abandoned(Option<ExtentPtr>),
+    Retired(ExtentPtr, [u8; 32], ChunkId),
+}
+
+/// A specific occurrence, including the original pointer before any relocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AcquiredExtent {
+    pub id: Acquisition,
+    pub ptr: ExtentPtr,
+}
+
+/// Item identity belongs to the retirement operation. The acquisition survives
+/// history moves and must be consumed at most once across all such operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AcquisitionRelease {
+    pub extent: AcquiredExtent,
+    pub item: [u8; 32],
+}
+
+/// Local settlement of a replicated release. Missing evidence is an error
+/// and must leave the durable obligation pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinSettlement {
+    Released,
+    AlreadyReleased,
+    ProvenAbsent,
+}
+
+/// Shard-local endpoint of the approved ledger. The epoch is captured before
+/// staging, and checked again at approval even if the shard changes roles.
+pub trait AcquisitionPort: Send + Sync {
+    fn authority(&self) -> model::Result<(u32, u64)>;
+    fn acquire(&self, epoch: u64, id: Acquisition, raw: &[u8]) -> model::Result<ExtentPtr>;
+    /// Reserve an independent occurrence of an existing extent. Only the
+    /// approved acquisition may increment the local reference count.
+    fn pin(&self, epoch: u64, id: Acquisition, source: ExtentPtr) -> model::Result<ExtentPtr>;
+    fn cancel(&self, epoch: u64, id: Acquisition) -> model::Result<()>;
+    fn commit_references(
+        &self,
+        epoch: u64,
+        publish: &[AcquiredExtent],
+        retire: &[AcquisitionRelease],
+        ops: &[crate::storage::KvBatchOp<'_>],
+    ) -> model::Result<()>;
 }
 
 /// A shard-owned group of table references. Prepared and acquired receipts

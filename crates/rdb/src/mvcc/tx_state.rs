@@ -1,7 +1,7 @@
 //! Per-transaction buffered state: KV write buffer, SSI read sets, RAII TOAST staging,
 //! transactional `pgvector` ops, `SAVEPOINT` stack, and statement-level atomicity checkpoints.
 
-use crate::vector_idx::VectorIndexKey;
+use crate::{storage::tuple, vector_idx::VectorIndexKey};
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbOutboxMessage, RdbResult, RdbTxId},
     slab::{SlabPort, StagedExtents},
@@ -87,6 +87,7 @@ struct SavepointFrame {
     pending_session_timeout_ms: Option<u64>,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     allocated_toast_len: usize,
+    pending_len: usize,
     outbox: Vec<RdbOutboxMessage>,
     staged_vector_ops_len: usize,
     unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
@@ -99,6 +100,7 @@ struct SavepointFrame {
 pub struct StatementCheckpoint {
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     allocated_toast_len: usize,
+    pending_len: usize,
     outbox_len: usize,
     staged_vector_ops_len: usize,
     unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
@@ -132,6 +134,7 @@ pub struct TxState {
     pub read_prefixes: BTreeSet<Vec<u8>>,
     /// RAII guard owning newly allocated TOAST pointers (released automatically on drop).
     pub allocated_toast: StagedExtents,
+    pub(super) pending: Vec<crate::storage::tuple::toast::Pending>,
     /// Staged `aws_sqs.send_message(...)` outbox entries (persisted atomically on commit, dropped on rollback).
     pub outbox: Vec<RdbOutboxMessage>,
     /// Staged `pgvector` index mutations (applied atomically on commit, discarded on rollback).
@@ -141,6 +144,12 @@ pub struct TxState {
     /// Named savepoint stack.
     savepoints: Vec<SavepointFrame>,
 }
+
+// Drop detached preparations only after the manager releases its map lock.
+type RollbackCleanup = (
+    (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>),
+    Vec<tuple::toast::Pending>,
+);
 
 impl TxState {
     pub(super) fn new(tx_id: RdbTxId, start_seq: u64, now_ms: u64, params: BeginTxParams) -> Self {
@@ -162,6 +171,7 @@ impl TxState {
             read_keys: BTreeSet::new(),
             read_prefixes: BTreeSet::new(),
             allocated_toast: StagedExtents::new(params.slab),
+            pending: Vec::new(),
             outbox: Vec::new(),
             staged_vector_ops: Vec::new(),
             unique_reservations: BTreeMap::new(),
@@ -204,6 +214,7 @@ impl TxState {
         StatementCheckpoint {
             writes: self.writes.clone(),
             allocated_toast_len: self.allocated_toast.len(),
+            pending_len: self.pending.len(),
             outbox_len: self.outbox.len(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
@@ -212,19 +223,17 @@ impl TxState {
 
     /// Restore a statement-level checkpoint on mid-statement error, immediately releasing
     /// any TOAST extents allocated by the failed statement, discarding its staged vector ops,
-    /// and returning `(removed_keys, downgraded_to_shared_keys)` for reservation cleanup.
-    pub(super) fn restore_statement(
-        &mut self,
-        cp: StatementCheckpoint,
-    ) -> (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>) {
+    /// and returning reservation changes and detached preparations for cleanup.
+    pub(super) fn restore_statement(&mut self, cp: StatementCheckpoint) -> RollbackCleanup {
         self.allocated_toast
             .truncate_and_release(cp.allocated_toast_len);
+        let detached = self.pending.split_off(cp.pending_len);
         self.writes = cp.writes;
         self.outbox.truncate(cp.outbox_len);
         self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
         let diff = diff_reservations(&self.unique_reservations, &cp.unique_reservations);
         self.unique_reservations = cp.unique_reservations;
-        diff
+        (diff, detached)
     }
 
     pub fn create_savepoint(&mut self, name: &str) {
@@ -235,6 +244,7 @@ impl TxState {
             pending_session_timeout_ms: self.pending_session_timeout_ms,
             writes: self.writes.clone(),
             allocated_toast_len: self.allocated_toast.len(),
+            pending_len: self.pending.len(),
             outbox: self.outbox.clone(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
@@ -256,11 +266,8 @@ impl TxState {
 
     /// Roll back to `name`, truncating and immediately releasing any TOAST extents allocated
     /// after that savepoint via [`StagedExtents::truncate_and_release`], discarding staged
-    /// `pgvector` mutations, and returning `(removed_keys, downgraded_to_shared_keys)`.
-    pub(super) fn rollback_to_savepoint(
-        &mut self,
-        name: &str,
-    ) -> RdbResult<(Vec<UniqueReservationKey>, Vec<UniqueReservationKey>)> {
+    /// `pgvector` mutations, and returning reservation changes and detached preparations.
+    pub(super) fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<RollbackCleanup> {
         let target = name.to_ascii_lowercase();
         let pos = self
             .savepoints
@@ -272,6 +279,7 @@ impl TxState {
         let frame = self.savepoints[pos].clone();
         self.allocated_toast
             .truncate_and_release(frame.allocated_toast_len);
+        let detached = self.pending.split_off(frame.pending_len);
         self.read_only = frame.read_only;
         self.statement_timeout_ms = frame.statement_timeout_ms;
         self.pending_session_timeout_ms = frame.pending_session_timeout_ms;
@@ -281,7 +289,7 @@ impl TxState {
         let diff = diff_reservations(&self.unique_reservations, &frame.unique_reservations);
         self.unique_reservations = frame.unique_reservations;
         self.savepoints.truncate(pos + 1);
-        Ok(diff)
+        Ok((diff, detached))
     }
 }
 
@@ -301,4 +309,84 @@ fn diff_reservations(
         }
     }
     (removed, downgraded)
+}
+
+impl super::TxManager {
+    /// Encode outside the transaction map lock. A disappearing transaction
+    /// leaves the staged acquisitions armed for cancellation.
+    pub fn stage_row(
+        &self,
+        tx_id: RdbTxId,
+        key: Vec<u8>,
+        old_key: Option<&[u8]>,
+        schema_version: u64,
+        types: &[contracts::rdb::RdbColumnType],
+        values: &[contracts::rdb::RdbValue],
+    ) -> RdbResult<()> {
+        self.stage_encoded(tx_id, key, old_key, |slab, durability, owner| {
+            tuple::encode_row(
+                schema_version,
+                types,
+                values,
+                slab,
+                Some((durability, owner)),
+            )
+        })
+    }
+
+    /// Stage an independent copy of an encoded row with fresh TOAST pins.
+    pub fn stage_row_copy(&self, tx_id: RdbTxId, key: Vec<u8>, source: &[u8]) -> RdbResult<()> {
+        self.stage_encoded(tx_id, key, None, |_, durability, owner| {
+            tuple::toast::copy_row(source, durability, owner)
+        })
+    }
+
+    fn stage_encoded(
+        &self,
+        tx_id: RdbTxId,
+        key: Vec<u8>,
+        old_key: Option<&[u8]>,
+        encode: impl FnOnce(
+            &dyn SlabPort,
+            Arc<dyn KvDurabilityPort>,
+            &[u8],
+        )
+            -> model::Result<(tuple::EncodedTuple, Option<tuple::toast::Pending>)>,
+    ) -> RdbResult<()> {
+        if !crate::storage::keys::is_rdb_row_key(&key) {
+            return Err(RdbError::from_model_error(model::Error::InvalidArgument(
+                "invalid TOAST row key".into(),
+            )));
+        }
+        let (slab, durability, branch) = self.with_tx_mut(tx_id, |tx| {
+            Ok((
+                Arc::clone(tx.allocated_toast.slab()),
+                Arc::clone(&tx.durability),
+                tx.branch.clone(),
+            ))
+        })?;
+        let owner = match branch {
+            Some(name) => branch::keys::branch_overlay_key(
+                &contracts::branch::BranchId::parse(&name).map_err(RdbError::from_model_error)?,
+                &key,
+            )
+            .map_err(RdbError::from_model_error)?,
+            None => key.clone(),
+        };
+        let (enc, pending) =
+            encode(slab.as_ref(), durability, &owner).map_err(RdbError::from_model_error)?;
+        let mut local = StagedExtents::from_extents(slab, enc.allocated_toast_ptrs);
+        self.with_tx_mut(tx_id, |tx| {
+            if let Some(old) = old_key {
+                tx.stage_delete(old.to_vec());
+            }
+            tx.stage_put(key, enc.bytes);
+            tx.allocated_toast
+                .track_batch(&local.disarm_after_kv_commit());
+            if let Some(guard) = pending {
+                tx.pending.push(guard);
+            }
+            Ok(())
+        })
+    }
 }

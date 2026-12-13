@@ -376,7 +376,7 @@ impl TxManager {
     pub fn restore_statement(&self, tx_id: RdbTxId, cp: StatementCheckpoint) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let (released, downgraded) = {
+        let ((released, downgraded), detached) = {
             let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
@@ -385,6 +385,8 @@ impl TxManager {
         };
         release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
         downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
+        drop(guard);
+        drop(detached);
         Ok(())
     }
 
@@ -393,7 +395,7 @@ impl TxManager {
     pub fn rollback_to_savepoint(&self, tx_id: RdbTxId, name: &str) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let (released, downgraded) = {
+        let ((released, downgraded), detached) = {
             let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
@@ -402,6 +404,8 @@ impl TxManager {
         };
         release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
         downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
+        drop(guard);
+        drop(detached);
         Ok(())
     }
 
@@ -533,6 +537,10 @@ impl TxManager {
 
         // KV commit succeeded: disarm the RAII guard and compute exact unreferenced TOAST
         // pointers (intra-tx superseded allocations + unpinned pre-image pointers).
+        for pending in &mut tx.pending {
+            pending.published(&outcome.published);
+        }
+        tx.pending.clear();
         let committed_allocs = tx.allocated_toast.disarm_after_kv_commit();
         let mut to_release = outcome.retired_toast_to_release;
         if !committed_allocs.is_empty() {

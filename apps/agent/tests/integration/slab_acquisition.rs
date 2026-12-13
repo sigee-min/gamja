@@ -3,7 +3,10 @@ use contracts::{
     replication::AuthorityTerm,
     slab::{
         ContentId, SlabPort,
-        acquisition::{Acquisition, AcquisitionState as State},
+        acquisition::{
+            AcquiredExtent, Acquisition, AcquisitionPort, AcquisitionRelease,
+            AcquisitionState as State, PinSettlement,
+        },
     },
     storage::{KvBatchOp as Op, encode_tkv1_ops},
 };
@@ -149,6 +152,27 @@ fn replicated_slab_acquisition_crash_boundaries() -> Result<()> {
     let runtime = pair.primary().slab_acquisition_runtime(pending)?;
     let term = runtime.quorum().unwrap().term();
     runtime.abandon_acquisition(term, pending)?;
+    assert_eq!(
+        runtime.acquisition_state(term, prepared)?,
+        Some(State::Abandoned(None))
+    );
+    for node in [pair.primary(), pair.follower()] {
+        assert_eq!(
+            node.slab_fabric().release_acquisition(AcquisitionRelease {
+                extent: AcquiredExtent {
+                    id: prepared,
+                    ptr: seed
+                },
+                item: [16; 32]
+            })?,
+            PinSettlement::ProvenAbsent
+        );
+        assert!(
+            node.slab_fabric()
+                .apply_acquisition(prepared.token(), seed)
+                .is_err()
+        );
+    }
     counts(&pair, cid, 2, 1);
     assert_eq!(
         pair.primary()
@@ -208,6 +232,12 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
     let raw = b"one stripe, four independent references";
     let key = b"\x82rdb/crash";
     let id = |ordinal| Acquisition::new(Acquisition::operation_id(1, [9; 28]), ordinal, key, raw);
+    let copy = b"\x82rdb/crash-copy";
+    let copy_id = Acquisition::new(id(0).operation, 4, copy, raw);
+    let retirement = |ptr| AcquisitionRelease {
+        extent: AcquiredExtent { id: copy_id, ptr },
+        item: [61; 32],
+    };
     if let Some(root) = std::env::var_os(CHILD) {
         let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "crash", 85, 1, false)?;
         let lane = pair.primary().slab_acquisition_runtime(id(0))?;
@@ -218,6 +248,19 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
         lane.abandon_acquisition(term, id(1))?;
         lane.prepare_acquisition(term, id(2))?;
         lane.acquire_slab(term, id(3), raw)?;
+        let epoch = lane.authority()?.1;
+        // An unpublished row and an independent, retired copy share the
+        // same bytes. Lose both replies and all in-memory cleanup guards.
+        lane.acquire(epoch, id(5), raw)?;
+        assert_eq!(lane.pin(epoch, copy_id, ptr)?, ptr);
+        let release = retirement(ptr);
+        lane.commit_references(
+            epoch,
+            &[release.extent],
+            &[],
+            &[Op::Put(copy, &ptr.encode()?)],
+        )?;
+        lane.commit_references(epoch, &[], &[release], &[Op::Delete(copy)])?;
         // No shutdown, destructors, or result handoff to the owner.
         std::process::exit(LOST_REPLY);
     }
@@ -239,6 +282,25 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
     let Some(State::Committed(ptr, _)) = lane.acquisition_state(term, id(0))? else {
         panic!("lost owner commit");
     };
+    let epoch = lane.authority()?.1;
+    lane.commit_references(epoch, &[], &[retirement(ptr)], &[Op::Delete(copy)])?;
+    assert!(lane.pin(epoch, copy_id, ptr).is_err());
+    assert_eq!(
+        lane.acquisition_state(term, id(5))?,
+        Some(State::Abandoned(Some(ptr)))
+    );
+    lane.read_fence()?;
+    for node in [pair.primary(), pair.follower()] {
+        assert!(
+            node.slab_acquisition_runtime(copy_id)?
+                .pool()
+                .raw_store()
+                .snapshot()?
+                .get(copy)?
+                .is_none()
+        );
+        node.slab_fabric().apply_acquisition(copy_id.token(), ptr)?;
+    }
     let bytes = ptr.encode()?;
     assert_eq!(
         pair.primary()
@@ -275,6 +337,340 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
         node.slab_fabric().release(&ptr)?;
     }
     counts(&pair, ptr.content_id, 0, 0);
+    pair.shutdown()
+}
+
+#[test]
+fn foreign_pointer_local_projection_depends_on_marker_only() -> Result<()> {
+    // Isolate the local WAL projection from approval fan-out. A and B
+    // have the same observable pointer and counts in both histories.
+    for owner_b in [true, false] {
+        let mut pair = K4ReplicatedAgentPair::start("toast-foreign", 89)?;
+        let raw = vec![0x47; 8192];
+        let id = Acquisition::new(Acquisition::operation_id(2, [31; 28]), 0, b"row", &raw);
+        let a = pair.primary().slab_fabric();
+        let b = pair.follower().slab_fabric();
+        let ptr = if owner_b {
+            a.put(&raw)?
+        } else {
+            a.stage_acquisition(&raw, |p| {
+                a.apply_acquisition(id.token(), p)?;
+                Ok(p)
+            })?
+        };
+        assert_eq!(b.pin(&ptr)?, ptr);
+        if owner_b {
+            b.stage_acquisition(&raw, |p| {
+                assert_eq!(p, ptr);
+                b.apply_acquisition(id.token(), p)
+            })?;
+        } else {
+            assert_eq!(b.pin(&ptr)?, ptr);
+        }
+        counts(&pair, id.content, 1, 2);
+        a.checkpoint_acquisitions_for_test()?;
+        b.checkpoint_acquisitions_for_test()?;
+        pair.restart(false)?;
+        let (owner, other) = if owner_b {
+            (pair.follower(), pair.primary())
+        } else {
+            (pair.primary(), pair.follower())
+        };
+        let release = AcquisitionRelease {
+            extent: AcquiredExtent { id, ptr },
+            item: [27; 32],
+        };
+        assert!(other.slab_fabric().release_acquisition(release).is_err());
+        counts(&pair, id.content, 1, 2);
+        assert_eq!(
+            owner.slab_fabric().release_acquisition(release)?,
+            PinSettlement::Released
+        );
+        pair.restart(false)?;
+        let owner = if owner_b {
+            pair.follower()
+        } else {
+            pair.primary()
+        };
+        assert_eq!(
+            owner.slab_fabric().release_acquisition(release)?,
+            PinSettlement::AlreadyReleased
+        );
+        owner.slab_fabric().apply_acquisition(id.token(), ptr)?;
+        counts(
+            &pair,
+            id.content,
+            u64::from(owner_b),
+            if owner_b { 1 } else { 2 },
+        );
+        assert_eq!(pair.follower().slab_fabric().get(&ptr)?.as_ref(), &raw);
+        if owner_b {
+            assert_eq!(pair.primary().slab_fabric().get(&ptr)?.as_ref(), &raw);
+            pair.primary().slab_fabric().release(&ptr)?;
+        } else {
+            pair.follower().slab_fabric().release(&ptr)?;
+        }
+        pair.follower().slab_fabric().release(&ptr)?;
+        counts(&pair, id.content, 0, 0);
+        pair.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> {
+    use contracts::rdb::{RdbColumnType, RdbValue};
+    use rdb::{
+        mvcc::{BeginTxParams, TxManager},
+        storage::{branch_io, keys::table_row_key, tuple},
+        vector_idx::VectorIndexRegistry,
+    };
+    let mut pair = K4ReplicatedAgentPair::start("toast-history", 90)?;
+    let key = table_row_key(9, 5, b"k");
+    let raw = vec![23; 8192];
+    let cid = ContentId::from_bytes(&raw);
+    let route = Acquisition::new(Acquisition::operation_id(2, [3; 28]), 0, &key, &raw);
+    let types = [RdbColumnType::Bytea, RdbColumnType::Bytea];
+    let values = [RdbValue::Bytea(raw.clone()), RdbValue::Bytea(raw.clone())];
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    let store = lane.pool().raw_store();
+    let slab = pair.primary().slab_fabric();
+    let tx = TxManager::new();
+    let begin = || {
+        tx.begin(BeginTxParams {
+            database: "db".into(),
+            branch: None,
+            isolation: Default::default(),
+            read_only: false,
+            store: store.clone(),
+            slab: slab.clone(),
+            durability: lane.clone(),
+        })
+        .unwrap()
+    };
+    // Without an outbox this is a synchronous storage commit. Drive it on
+    // the blocking worker, outside the Tokio reactor used by the agents.
+    let commit = |id| {
+        let registry = VectorIndexRegistry::new();
+        let mut fut = std::pin::pin!(tx.commit(id, slab.as_ref(), None, &registry));
+        let std::task::Poll::Ready(result) = fut
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        else {
+            panic!("unexpected outbox work")
+        };
+        result.unwrap()
+    };
+    // A pre-ledger tuple stays readable but cannot authorize deletion.
+    let legacy_key = table_row_key(9, 5, b"legacy");
+    let legacy = tuple::encode_tuple(1, &types, &values, slab.as_ref())?;
+    assert!(tuple::collect_toast_acquisitions(&legacy.bytes).is_err());
+    lane.commit_table_kv_batch(
+        0,
+        encode_tkv1_ops([Op::Put(&legacy_key, &legacy.bytes)], 256)?.into(),
+    )?;
+    let err = tx
+        .commit_ddl_mutations(
+            &store,
+            lane.as_ref(),
+            None,
+            None,
+            &[branch_io::LogicalMutation::Delete(legacy_key.clone())],
+        )
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("legacy TOAST"));
+    assert_eq!(
+        store.snapshot()?.get(&legacy_key)?.unwrap().as_ref(),
+        legacy.bytes.as_slice()
+    );
+    counts(&pair, cid, 2, 0);
+    // The fixture still owns the allocation evidence.
+    lane.commit_table_kv_batch(0, encode_tkv1_ops([Op::Delete(&legacy_key)], 256)?.into())?;
+    slab.release_batch(&legacy.allocated_toast_ptrs)?;
+    let id = begin();
+    tx.stage_row(id, key.clone(), None, 1, &types, &values)
+        .unwrap();
+    tx.with_tx_mut(id, |tx| {
+        tx.create_savepoint("first");
+        Ok(())
+    })
+    .unwrap();
+    tx.stage_row(id, key.clone(), None, 1, &types, &values)
+        .unwrap();
+    tx.rollback_to_savepoint(id, "first").unwrap();
+    let seq = commit(id);
+    lane.read_fence()?;
+    counts(&pair, cid, 2, 2);
+    let row = store.snapshot()?.get(&key)?.unwrap();
+    let refs = tuple::collect_toast_acquisitions(&row)?;
+    assert_eq!(refs.len(), 2);
+    assert_ne!(refs[0].id.token(), refs[1].id.token());
+    assert_eq!(refs[0].ptr, refs[1].ptr);
+    let copy_key = table_row_key(9, 5, b"copy");
+    let id = begin();
+    tx.stage_row_copy(id, copy_key.clone(), &row).unwrap();
+    commit(id);
+    lane.read_fence()?;
+    let copy = store.snapshot()?.get(&copy_key)?.unwrap();
+    let pins = tuple::collect_toast_acquisitions(&copy)?;
+    assert_eq!(pins.len(), refs.len());
+    for (pin, source) in pins.iter().zip(&refs) {
+        assert_ne!(pin.id.token(), source.id.token());
+        assert_eq!(pin.ptr, source.ptr);
+    }
+    assert_eq!(tuple::decode_tuple(&copy, &types, slab.as_ref())?, values);
+    counts(&pair, cid, 4, 4);
+    let id = begin();
+    tx.with_tx_mut(id, |tx| {
+        tx.stage_delete(copy_key.clone());
+        Ok(())
+    })
+    .unwrap();
+    commit(id);
+    lane.read_fence()?;
+    counts(&pair, cid, 2, 2);
+    branch_io::pin_time_travel_point(&store, "keep", seq)?;
+    let id = begin();
+    tx.with_tx_mut(id, |tx| {
+        tx.stage_delete(key.clone());
+        Ok(())
+    })
+    .unwrap();
+    let moved = commit(id);
+    lane.read_fence()?;
+    counts(&pair, cid, 2, 2);
+    let pending = lane.acquire(lane.authority()?.1, route, &raw)?;
+    assert_eq!(pending, refs[0].ptr);
+    lane.read_fence()?;
+    counts(&pair, cid, 3, 3);
+    let (hk, gk) = contracts::branch_cow::branch_hist_pair_keys(&key, moved)?;
+    drop(store);
+    drop(lane);
+    pair.restart(true)?;
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    let store = lane.pool().raw_store();
+    let history = store.snapshot()?.get(&hk)?.unwrap();
+    let original = branch_io::read_key(
+        &store,
+        &store.snapshot()?,
+        None,
+        Some(contracts::branch::AsOfPoint::Generation(seq)),
+        &key,
+    )?
+    .unwrap();
+    let bytes = original.as_slice();
+    assert_eq!(tuple::collect_toast_acquisitions(bytes)?, refs);
+    assert_eq!(
+        tuple::decode_tuple(bytes, &types, pair.primary().slab_fabric())?,
+        values
+    );
+    use contracts::slab::release_intent::{
+        build_acquisition_intent, decode_acquisition_intent, decode_release_intent_items,
+    };
+    let (intent, value) = build_acquisition_intent(b"history", &hk, [9; 16], &refs)?;
+    let releases = decode_acquisition_intent(&intent, &value)?;
+    assert!(decode_release_intent_items(&intent, &value).is_err());
+    assert_ne!(releases[0].item, releases[0].extent.id.token());
+    model::binary::contract::assert_codec_contract(
+        &releases,
+        |items| {
+            Ok(build_acquisition_intent(
+                b"history",
+                &hk,
+                [9; 16],
+                &items.iter().map(|r| r.extent).collect::<Vec<_>>(),
+            )?
+            .1)
+        },
+        |bytes| decode_acquisition_intent(&intent, bytes),
+    );
+    let ops = [
+        Op::AssertEq(&hk, &history),
+        Op::Delete(&hk),
+        Op::Delete(&gk),
+    ];
+    let mut unknown = releases.clone();
+    unknown[1].extent.id.ordinal = 99;
+    let term = lane.authority()?.1;
+    lane.read_fence()?;
+    assert_eq!(
+        lane.acquisition_state(AuthorityTerm(term), route)?,
+        Some(State::Abandoned(Some(pending)))
+    );
+    assert!(lane.acquire(term, route, &raw).is_err());
+    assert!(lane.commit_references(term, &[], &unknown, &ops).is_err());
+    assert!(store.snapshot()?.get(&hk)?.is_some());
+    counts(&pair, cid, 2, 2);
+    lane.commit_references(term, &[], &releases, &ops)?;
+    lane.read_fence()?;
+    drop(store);
+    drop(lane);
+    pair.restart(true)?;
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    lane.commit_references(lane.authority()?.1, &[], &releases, &ops)?;
+    counts(&pair, cid, 0, 0);
+    for node in [pair.primary(), pair.follower()] {
+        let lane = node.slab_acquisition_runtime(route)?;
+        let snap = lane.pool().raw_store().snapshot()?;
+        for k in [&key, &copy_key, &hk, &gk] {
+            assert!(snap.get(k)?.is_none());
+        }
+    }
+    drop(lane);
+    pair.shutdown()
+}
+
+#[test]
+fn acquisition_follows_relocated_cas_after_checkpoint() -> Result<()> {
+    let mut pair = K4ReplicatedAgentPair::start("toast-relocate", 91)?;
+    let slab = pair.primary().slab_fabric();
+    let raw = vec![0x4b; 8192];
+    let garbage: Vec<u8> = (0..16384u32).flat_map(u32::to_be_bytes).collect();
+    let gear = model::cdc::GearTable::DEFAULT;
+    let ptrs = slab.put_batch(&[(&raw, gear.sketch(&raw)), (&garbage, gear.sketch(&garbage))])?;
+    let ptr = ptrs[0];
+    assert_eq!(ptr.slab_id, ptrs[1].slab_id);
+    let id = Acquisition::new(
+        Acquisition::operation_id(2, [63; 28]),
+        0,
+        b"relocated",
+        &raw,
+    );
+    slab.stage_pin_acquisition(ptr, |p| slab.apply_acquisition(id.token(), p))?;
+    slab.release(&ptrs[1])?;
+    slab.seal_active_slab()?;
+    assert_eq!(slab.compact()?.relocated_extents, 1);
+    let moved = slab.cas_index().lookup_live_ptr(id.content).unwrap();
+    assert_ne!(moved.slab_id, ptr.slab_id);
+    slab.checkpoint_acquisitions_for_test()?;
+    pair.restart(true)?;
+    let slab = pair.follower().slab_fabric();
+    counts(&pair, id.content, 0, 2);
+    let release = AcquisitionRelease {
+        extent: AcquiredExtent { id, ptr },
+        item: [28; 32],
+    };
+    assert_eq!(slab.release_acquisition(release)?, PinSettlement::Released);
+    slab.checkpoint_acquisitions_for_test()?;
+    pair.restart(true)?;
+    let slab = pair.primary().slab_fabric();
+    assert_eq!(
+        slab.release_acquisition(release)?,
+        PinSettlement::AlreadyReleased
+    );
+    assert!(
+        slab.release_acquisition(AcquisitionRelease {
+            item: [29; 32],
+            ..release
+        })
+        .is_err()
+    );
+    slab.apply_acquisition(id.token(), ptr)?;
+    counts(&pair, id.content, 1, 0);
+    assert_eq!(slab.get_extent_bypass_cache(&ptr)?.as_ref(), raw);
+    slab.release(&moved)?;
+    counts(&pair, id.content, 0, 0);
+    counts(&pair, ptrs[1].content_id, 0, 0);
     pair.shutdown()
 }
 

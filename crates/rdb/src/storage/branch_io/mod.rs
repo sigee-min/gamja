@@ -9,6 +9,7 @@ mod upgrade;
 pub use adapter::RdbBranchAdapter;
 mod commit_lock;
 mod ops;
+mod toast;
 
 pub use commit_lock::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
 pub use ops::{
@@ -20,7 +21,7 @@ pub(crate) use ops::{commit_at, superseded_intra_tx_toast};
 
 use super::{
     keys::{RDB_NS_PREFIX, is_rdb_row_key},
-    tuple::collect_toast_ptrs_raw,
+    tuple::toast::embedded_ptrs,
 };
 use crate::storage::commit_rdb_kv_ops_durable;
 use branch::{codec::State, keys as bkeys, pin_cache_for_store};
@@ -182,15 +183,15 @@ fn delete_overlay_prefix_with_toast(
         let mut toast_ptrs: Vec<ExtentPtr> = Vec::new();
         for (k, v) in &page.entries {
             let user_key = if is_ohist {
-                bkeys::decode_branch_ohist_key(k).ok().map(|(_, uk, _)| uk)
+                bkeys::decode_branch_ohist_key(k)?.1
             } else {
-                bkeys::decode_branch_overlay_key(k).ok().map(|(_, uk)| uk)
+                bkeys::decode_branch_overlay_key(k)?.1
             };
-            if user_key.is_some_and(is_rdb_row_key)
-                && let Ok(bkeys::OverlayHistoryEntry::Live(raw)) =
-                    bkeys::decode_overlay_history_value(v)
+            if is_rdb_row_key(user_key)
+                && let bkeys::OverlayHistoryEntry::Live(raw) =
+                    bkeys::decode_overlay_history_value(v)?
             {
-                toast_ptrs.extend(collect_toast_ptrs_raw(raw)?);
+                toast_ptrs.extend(embedded_ptrs(raw)?);
             }
             keys_to_del.push(k.clone());
         }
@@ -337,7 +338,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
                 if is_rdb_row_key(user_key)
                     && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
                 {
-                    freed_toast.extend(collect_toast_ptrs_raw(raw)?);
+                    freed_toast.extend(embedded_ptrs(raw)?);
                 }
                 del_keys.push(hk.clone());
                 del_keys.push(bkeys::branch_hist_gen_key(write_gen, user_key)?);

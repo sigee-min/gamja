@@ -132,7 +132,10 @@ impl Runtime {
         for stage in prepared.stages[..prepared.survivor_count].iter().flatten() {
             if let PreparedStage::TableKv(kv) = stage
                 && let Some(expected) = kv.term
-                && !matches!(&active_quorum,BatchQuorum::Primary{term,..} if *term==expected)
+                && !match &active_quorum {
+                    BatchQuorum::Primary { term, .. } => *term == expected && expected.0 != 0,
+                    BatchQuorum::Standalone => expected.0 == 0,
+                }
             {
                 fail_survivors(prepared, &Error::Conflict("stale acquisition term".into()));
                 return;

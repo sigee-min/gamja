@@ -2,13 +2,14 @@
 //! `SlabFabric` TOAST offloading (`ExtentPtr`), `ScopedSlabWrite` RAII rollback safety,
 //! and a self-describing header TOAST table for O(1) schema-independent GC & DDL reclamation.
 
+pub(crate) mod toast;
 use contracts::{
     rdb::{RdbColumnType, RdbValue},
     slab::{ExtentPtr, MAX_CHUNK_BYTES, ScopedSlabWrite, SlabPort},
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{BinaryReader, BinaryWriter, Endian, Magic, seal_versioned_frame},
 };
 
 /// 6-byte magic header prefixing every encoded RDB row tuple (`GJRDT1`).
@@ -42,12 +43,31 @@ pub fn encode_tuple(
     values: &[RdbValue],
     slab: &dyn SlabPort,
 ) -> Result<EncodedTuple> {
+    encode_row(schema_version, col_types, values, slab, None).map(|(e, _)| e)
+}
+
+pub(crate) fn encode_row(
+    schema_version: u64,
+    col_types: &[RdbColumnType],
+    values: &[RdbValue],
+    slab: &dyn SlabPort,
+    context: Option<(
+        std::sync::Arc<dyn contracts::storage::KvDurabilityPort>,
+        &[u8],
+    )>,
+) -> Result<(EncodedTuple, Option<toast::Pending>)> {
     if col_types.len() != values.len() {
         return Err(Error::InvalidArgument(
             "tuple value count does not match table schema column count".into(),
         ));
     }
-    let mut guard = ScopedSlabWrite::new(slab);
+    let mut guard = toast::Writer {
+        local: ScopedSlabWrite::new(slab),
+        pending: None,
+        ptrs: Vec::new(),
+        context,
+        slab,
+    };
     let mut fields_writer = BinaryWriter::with_capacity(64 + values.len() * 16);
     for (col_ty, val) in col_types.iter().zip(values.iter()) {
         if val.is_null() {
@@ -56,7 +76,7 @@ pub fn encode_tuple(
         write_typed_field(&mut fields_writer, col_ty, val, &mut guard)?;
     }
     let field_bytes = fields_writer.into_bytes();
-    let toast_ptrs = guard.extents();
+    let toast_ptrs = &guard.ptrs;
     if toast_ptrs.len() > MAX_ROW_TOAST_PTRS {
         return Err(Error::InvalidArgument(
             "row exceeds maximum TOAST chunk pointer count".into(),
@@ -65,17 +85,22 @@ pub fn encode_tuple(
 
     let bytes = seal_versioned_frame(
         RDB_TUPLE_MAGIC,
-        RDB_TUPLE_VERSION,
+        if guard.incarnation().is_some() {
+            toast::BOUND
+        } else if !toast_ptrs.is_empty() && guard.context.is_some() {
+            toast::EMBEDDED
+        } else {
+            RDB_TUPLE_VERSION
+        },
         Endian::Big,
         32 + field_bytes.len() + toast_ptrs.len() * 64,
         |w| {
             w.write_u64_be(schema_version);
             w.write_u16_be(values.len() as u16);
-            w.write_u16_be(toast_ptrs.len() as u16);
-            for ptr in toast_ptrs {
-                let encoded = ptr.encode()?;
-                w.write_bytes_u16(&encoded, 256, "rdb_toast_ptr", Endian::Big)?;
+            if let Some(inc) = guard.incarnation() {
+                inc.encode(w);
             }
+            write_toast_table(w, toast_ptrs)?;
             // Positional NULL bitmap (1 bit per column, LSB-first).
             let bitmap_len = values.len().div_ceil(8);
             let mut bitmap = vec![0u8; bitmap_len];
@@ -90,11 +115,14 @@ pub fn encode_tuple(
         },
     )?;
 
-    let allocated_toast_ptrs = guard.disarm_after_kv_commit();
-    Ok(EncodedTuple {
-        bytes,
-        allocated_toast_ptrs,
-    })
+    let allocated_toast_ptrs = guard.local.disarm_after_kv_commit();
+    Ok((
+        EncodedTuple {
+            bytes,
+            allocated_toast_ptrs,
+        },
+        guard.pending,
+    ))
 }
 
 /// Decode a positional `GJRDT1` tuple, rehydrating any `SlabFabric` TOAST pointers via `slab`.
@@ -103,13 +131,7 @@ pub fn decode_tuple(
     col_types: &[RdbColumnType],
     slab: &dyn SlabPort,
 ) -> Result<Vec<RdbValue>> {
-    let mut r = open_sealed_frame(
-        bytes,
-        RDB_TUPLE_MAGIC,
-        RDB_TUPLE_VERSION,
-        Endian::Big,
-        "rdb_tuple",
-    )?;
+    let (mut r, version) = toast::open(bytes)?;
     let _schema_version = r.read_u64_be()?;
     let stored_cols = r.read_u16_be()? as usize;
     if stored_cols > col_types.len() {
@@ -117,6 +139,7 @@ pub fn decode_tuple(
             "rdb tuple column count exceeds table schema",
         ));
     }
+    toast::read(&mut r, version)?;
     let toast_table = read_toast_table(&mut r)?;
     let bitmap_len = stored_cols.div_ceil(8);
     let bitmap = r.read_slice(bitmap_len)?.to_vec();
@@ -137,24 +160,42 @@ pub fn decode_tuple(
     Ok(out)
 }
 
+/// Recover the original ledger identities from either a live row or the
+/// unwrapped history value. No inference from slab location or CAS counts.
+pub fn collect_toast_acquisitions(
+    bytes: &[u8],
+) -> Result<Vec<contracts::slab::acquisition::AcquiredExtent>> {
+    let refs = toast::references(bytes)?;
+    if refs.incarnation.is_none() && !refs.ptrs.is_empty() {
+        return Err(Error::conflict(
+            "embedded TOAST has no replicated acquisition",
+        ));
+    }
+    Ok(refs.bound().collect())
+}
+
 /// Extract all `SlabFabric` TOAST [`ExtentPtr`]s from an encoded `GJRDT1` tuple without
 /// requiring table schema metadata or reading any slab payload (O(toast_count)).
 pub fn collect_toast_ptrs_raw(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
-    let mut r = open_sealed_frame(
-        bytes,
-        RDB_TUPLE_MAGIC,
-        RDB_TUPLE_VERSION,
-        Endian::Big,
-        "rdb_tuple",
-    )?;
+    let (mut r, version) = toast::open(bytes)?;
     let _schema_version = r.read_u64_be()?;
     let _stored_cols = r.read_u16_be()?;
+    toast::read(&mut r, version)?;
     read_toast_table(&mut r)
 }
 
 /// Extract all `SlabFabric` TOAST [`ExtentPtr`]s referenced by an encoded `GJRDT1` tuple.
 pub fn collect_toast_ptrs(bytes: &[u8], _col_types: &[RdbColumnType]) -> Result<Vec<ExtentPtr>> {
     collect_toast_ptrs_raw(bytes)
+}
+
+fn write_toast_table(w: &mut BinaryWriter, toast_ptrs: &[ExtentPtr]) -> Result<()> {
+    w.write_u16_be(toast_ptrs.len() as u16);
+    for ptr in toast_ptrs {
+        let encoded = ptr.encode()?;
+        w.write_bytes_u16(&encoded, 256, "rdb_toast_ptr", Endian::Big)?;
+    }
+    Ok(())
 }
 
 fn read_toast_table(r: &mut BinaryReader<'_>) -> Result<Vec<ExtentPtr>> {
@@ -175,17 +216,17 @@ fn read_toast_table(r: &mut BinaryReader<'_>) -> Result<Vec<ExtentPtr>> {
 fn write_maybe_toasted(
     w: &mut BinaryWriter,
     raw: &[u8],
-    guard: &mut ScopedSlabWrite<'_>,
+    guard: &mut toast::Writer<'_>,
 ) -> Result<()> {
     if raw.len() < TOAST_THRESHOLD_BYTES {
         w.write_u8(FIELD_INLINE);
         return w.write_bytes_u32(raw, MAX_TUPLE_BYTES, "rdb_inline_col", Endian::Big);
     }
     let chunk_cap = MAX_CHUNK_BYTES as usize;
-    let start_idx = guard.len();
+    let start_idx = guard.ptrs.len();
     let mut count = 0usize;
     for chunk in raw.chunks(chunk_cap) {
-        let _ = guard.put(chunk)?;
+        guard.put(chunk)?;
         count += 1;
     }
     if start_idx + count > MAX_ROW_TOAST_PTRS {
@@ -245,7 +286,7 @@ fn write_typed_field(
     w: &mut BinaryWriter,
     ty: &RdbColumnType,
     val: &RdbValue,
-    guard: &mut ScopedSlabWrite<'_>,
+    guard: &mut toast::Writer<'_>,
 ) -> Result<()> {
     match (ty, val) {
         (RdbColumnType::Bool, RdbValue::Bool(b)) => w.write_u8(u8::from(*b)),

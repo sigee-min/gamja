@@ -285,11 +285,18 @@ pub(super) fn encode_ptr_op(w: &mut BinaryWriter, tag: u8, ptr: &ExtentPtr) -> R
     encode_len_ptr(w, ptr)
 }
 
-pub(super) fn encode_idempotent_releases_frame(items: &[([u8; 32], ExtentPtr)]) -> Result<Vec<u8>> {
+pub(super) fn encode_idempotent_releases_frame(
+    items: &[([u8; 32], ExtentPtr)],
+    item: Option<[u8; 32]>,
+) -> Result<Vec<u8>> {
     let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 4 + items.len() * 100 + 32);
     let mut dummy_seen = HashSet::new();
     encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
-        w.write_u32_be(checked_op_count(items.len())?);
+        w.write_u32_be(checked_op_count(items.len() + usize::from(item.is_some()))?);
+        if let Some(item) = item {
+            w.write_u8(OP_RELEASE_TOKEN);
+            w.write_bytes(&item);
+        }
         for (token, ptr) in items {
             w.write_u8(OP_RELEASE_IDEMPOTENT);
             w.write_bytes(token);

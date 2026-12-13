@@ -12,7 +12,7 @@ use crate::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
             table_all_indexes_prefix, table_row_prefix, table_sequence_prefix,
         },
-        tuple::collect_toast_ptrs_raw,
+        tuple::toast::embedded_ptrs,
     },
 };
 use branch::{keys as bkeys, pin_cache_for_store};
@@ -272,7 +272,7 @@ fn delete_main_prefix_and_toast(
         let mut freed_toast: Vec<ExtentPtr> = Vec::new();
         for (k, v) in &page.entries {
             if is_rdb_row_key(k) {
-                freed_toast.extend(collect_toast_ptrs_raw(v).map_err(RdbError::from_model_error)?);
+                freed_toast.extend(embedded_ptrs(v).map_err(RdbError::from_model_error)?);
             }
             del_keys.push(k.clone());
         }
@@ -311,18 +311,17 @@ fn delete_main_prefix_and_toast(
         let mut del_keys: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len() * 2);
         let mut freed_toast: Vec<ExtentPtr> = Vec::new();
         for (hk, hv) in &page.entries {
-            if let Ok((uk, write_gen)) = bkeys::decode_branch_hist_key(hk) {
-                if is_rdb_row_key(uk)
-                    && let Ok(bkeys::OverlayEntry::Live(raw)) = bkeys::decode_overlay_value(hv)
-                {
-                    freed_toast
-                        .extend(collect_toast_ptrs_raw(raw).map_err(RdbError::from_model_error)?);
-                }
-                del_keys.push(
-                    bkeys::branch_hist_gen_key(write_gen, uk)
-                        .map_err(RdbError::from_model_error)?,
-                );
+            let (uk, write_gen) =
+                bkeys::decode_branch_hist_key(hk).map_err(RdbError::from_model_error)?;
+            if is_rdb_row_key(uk)
+                && let bkeys::OverlayEntry::Live(raw) =
+                    bkeys::decode_overlay_value(hv).map_err(RdbError::from_model_error)?
+            {
+                freed_toast.extend(embedded_ptrs(raw).map_err(RdbError::from_model_error)?);
             }
+            del_keys.push(
+                bkeys::branch_hist_gen_key(write_gen, uk).map_err(RdbError::from_model_error)?,
+            );
             del_keys.push(hk.clone());
         }
         drop(page);

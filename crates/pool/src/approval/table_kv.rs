@@ -284,6 +284,7 @@ fn apply_ops_to_store(
         guards,
         ops: mut kv_ops,
         needs_cow,
+        first_receipt,
     } = decode_edits(decoder, usize::from(origin.is_some()), allowed)?;
     if let [KvOp::Put(k, v)] = kv_ops.as_slice()
         && guards.is_empty()
@@ -346,13 +347,7 @@ fn apply_ops_to_store(
     };
     // A crash may have persisted the KV guard transition but not its
     // MetaWal side effect. Replay the winning row even on a CAS miss.
-    for op in &kv_ops {
-        if let KvOp::Put(key, _) = op
-            && acquisition::ledger_key(key)
-        {
-            acquisition::project(store, fabric, key)?;
-        }
-    }
+    edits::project_receipts(store, slabs.pool, &kv_ops[..user_edits], first_receipt)?;
     if applied.is_some()
         && let Some(observer) = observer
     {
@@ -417,6 +412,11 @@ impl TableKvPreparedContext {
         if let Some(mark) = origin
             && mark.persisted(store)?
         {
+            edits::replay(
+                store,
+                pool,
+                project_tkv1_decoder(store, &self.payload, op_count)?,
+            )?;
             self.applied
                 .set(None)
                 .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
@@ -554,11 +554,6 @@ pub(crate) fn project(
     // The replication gate serializes this check with publication. A
     // replayed proof may already have reached the Store before the crash.
     let origin = ProjectionOrigin::from_decision(&decision)?;
-    if let Some(mark) = origin
-        && mark.persisted(store)?
-    {
-        return Ok(());
-    }
     let _memory = store
         .reserve_memory(payload_len + 256)
         .map_err(approved_projection_error)?;
@@ -567,6 +562,11 @@ pub(crate) fn project(
     let decoder = project_tkv1_decoder(store, &raw, op_count).map_err(approved_projection_error)?;
     let reservation = ApplyReservation::new(store, decoder.operation_count())
         .map_err(approved_projection_error)?;
+    if let Some(mark) = origin
+        && mark.persisted(store)?
+    {
+        return edits::replay(store, pool, decoder);
+    }
     let observer = observer.map(ProjectObserverSlot::read);
     project_ops(
         store,
