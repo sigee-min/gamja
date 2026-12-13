@@ -59,8 +59,12 @@ use transport::TableTelemetryMetrics;
 use volume::Store;
 
 /// Scheduling and batching parameters for agent-hosted table background workers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TableRuntimeConfig {
+    pub platform_authority: Option<(
+        transport::ControllerClient,
+        contracts::replication::ReplicaId,
+    )>,
     pub partition_id: PartitionId,
     pub group_id: ReplicaGroupId,
     pub ttl_reap_interval: Duration,
@@ -80,6 +84,7 @@ pub struct TableRuntimeConfig {
 impl Default for TableRuntimeConfig {
     fn default() -> Self {
         Self {
+            platform_authority: None,
             partition_id: PartitionId(1),
             group_id: ReplicaGroupId([1; 16]),
             ttl_reap_interval: Duration::from_secs(5),

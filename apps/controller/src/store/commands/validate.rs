@@ -189,6 +189,7 @@ impl ControllerCommand {
                 Ok(())
             }
             Self::DeleteTable { .. } => Ok(()),
+            Self::CreatePlatformTable { record, .. } => record.validate().map_err(map_invalid_arg),
             Self::ReservePlatformTableIds { records, .. } => {
                 validate_platform_table_id_batch(records).map_err(map_invalid_arg)
             }

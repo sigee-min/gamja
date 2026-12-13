@@ -254,6 +254,7 @@ register_controller_commands! {
         AbortTableSplit => ("abort_table_split", none),
         CompleteTableSplit => ("complete_table_split", none),
         FlipPartitionDirectory => ("flip_partition_directory", optional),
+        CreatePlatformTable => ("create_platform_table", optional),
         ReservePlatformTableIds => ("reserve_platform_table_ids", optional),
         CreateGenerationTable(boxed) => ("create_generation_table", optional),
         SwapTableGeneration => ("swap_table_generation", optional),

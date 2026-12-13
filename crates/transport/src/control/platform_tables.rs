@@ -32,6 +32,13 @@ impl EnsurePlatformTableRequest {
     }
 }
 
+/// Agent provisioning requests a committed initial range as well as an identity.
+/// No group, partition, replica, or locality hint is accepted.
+#[derive(Serialize)]
+struct CreatePlatformTableRequest<'a> {
+    create: &'a EnsurePlatformTableSpec,
+}
+
 /// Request for [`ControllerClient::adopt_platform_tables`]: platform tables already present on
 /// disk, reported with the ids they hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +101,20 @@ impl ControllerClient {
     }
 }
 
+fn checked_id(spec: &EnsurePlatformTableSpec, reply: EnsuredPlatformTable) -> Result<TableId> {
+    reply.table_id.validate()?;
+    if reply.name != spec.name || reply.service != spec.service {
+        return Err(Error::Corruption(
+            format!(
+                "controller bound '{}' for ensure of '{}'",
+                reply.name, spec.name
+            )
+            .into(),
+        ));
+    }
+    Ok(reply.table_id)
+}
+
 /// Cluster mode: the controller catalog is the agent's only `TableId` authority. The local catalog
 /// view is ignored, and user tables are created through `/v1/ctrl/tables/create`, never minted
 /// by an agent.
@@ -105,16 +126,21 @@ impl TableIdAuthorityPort for ControllerClient {
     ) -> Result<TableId> {
         let reply =
             self.ensure_platform_table(&EnsurePlatformTableRequest { spec: spec.clone() })?;
-        if reply.name != spec.name || reply.service != spec.service {
-            return Err(Error::Corruption(
-                format!(
-                    "controller bound '{}' for ensure of '{}'",
-                    reply.name, spec.name
-                )
-                .into(),
-            ));
-        }
-        Ok(reply.table_id)
+        checked_id(spec, reply)
+    }
+
+    fn provision_platform_table(
+        &self,
+        spec: &EnsurePlatformTableSpec,
+        _local: &dyn LocalTableIds,
+    ) -> Result<TableId> {
+        spec.validate()?;
+        let reply: EnsuredPlatformTable = self.query_json(
+            ENSURE_PLATFORM_TABLE_PATH,
+            &CreatePlatformTableRequest { create: spec },
+            None,
+        )?;
+        checked_id(spec, reply)
     }
 
     fn adopt_platform_tables(&self, tables: &[TableSchema]) -> Result<()> {

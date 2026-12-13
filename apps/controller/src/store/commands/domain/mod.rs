@@ -270,6 +270,13 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
+    /// Place a newly allocated, empty platform table against committed topology.
+    CreatePlatformTable {
+        record: Box<PlatformTableIdRecord>,
+        expected_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
     /// Bind platform-managed table names to catalog-allocated or adopted `TableId`s (#889).
     /// All-or-nothing: idempotent for identical bindings; any `TableIdConflict` rejects the batch.
     ReservePlatformTableIds {

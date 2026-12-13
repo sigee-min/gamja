@@ -202,37 +202,38 @@ fn standalone_requires_an_unbound_singleton() {
     assert!(healthy(&g).is_err());
 }
 
+fn apply(store: &ControllerStore, cmd: ControllerCommand) -> Result<()> {
+    let batch = store.stage_leader_batch(AuthorityTerm(1), &cmd)?;
+    store
+        .apply_committed_up_to(batch.last_order())?
+        .pop()
+        .unwrap()
+        .1
+        .into_result()?;
+    Ok(())
+}
+fn register(store: &ControllerStore, g: &ReplicaGroupRecord) -> Result<()> {
+    apply(
+        store,
+        ControllerCommand::UpsertReplicaGroup {
+            record: Box::new(g.clone()),
+        },
+    )?;
+    for &id in &g.members {
+        apply(
+            store,
+            ControllerCommand::UpsertAgent {
+                record: Box::new(agent(g, id)),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn raft_rejects_stale_copy_and_flip_and_preserves_promoted_group() -> Result<()> {
     use contracts::table::{AttributeType, KeyAttribute, KeySchema, TableSpec};
 
-    fn apply(store: &ControllerStore, cmd: ControllerCommand) -> Result<()> {
-        let batch = store.stage_leader_batch(AuthorityTerm(1), &cmd)?;
-        store
-            .apply_committed_up_to(batch.last_order())?
-            .pop()
-            .unwrap()
-            .1
-            .into_result()?;
-        Ok(())
-    }
-    fn register(store: &ControllerStore, g: &ReplicaGroupRecord) -> Result<()> {
-        apply(
-            store,
-            ControllerCommand::UpsertReplicaGroup {
-                record: Box::new(g.clone()),
-            },
-        )?;
-        for &id in &g.members {
-            apply(
-                store,
-                ControllerCommand::UpsertAgent {
-                    record: Box::new(agent(g, id)),
-                },
-            )?;
-        }
-        Ok(())
-    }
     let root = tempfile::tempdir()?;
     let open = || ControllerStore::open(root.path(), ReplicaGroupId([99; 16]), ReplicaId([99; 16]));
     let store = open()?;
@@ -344,5 +345,219 @@ fn raft_rejects_stale_copy_and_flip_and_preserves_promoted_group() -> Result<()>
         store.get_table_split_op(table_id).unwrap().phase,
         TableSplitPhase::Purging
     );
+    Ok(())
+}
+
+#[test]
+fn platform_ownership_requires_committed_ranges_and_live_terms() -> Result<()> {
+    use contracts::table::PlatformTableIdRecord;
+    let root = tempfile::tempdir()?;
+    let gid = ReplicaGroupId([99; 16]);
+    let open = || ControllerStore::open(root.path(), gid, ReplicaId([99; 16]));
+    let store = open()?;
+    store.persist_term_and_vote(1, Some(ReplicaId([99; 16])))?;
+    let record = |name: &str, id: u64| -> PlatformTableIdRecord {
+        serde_json::from_value(serde_json::json!({
+            "version":"1","name":name,"table_id":id,"service":"sqs",
+            "key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}
+        }))
+        .unwrap()
+    };
+    let create = |revision| ControllerCommand::CreatePlatformTable {
+        expected_revision: revision,
+        record: Box::new(record("_gamja.sqs.queues", 1)),
+        audit: None,
+    };
+    let id = TableId(1);
+    assert!(apply(&store, create(store.raft_meta().revision)).is_err());
+    assert!(store.table_id_holder(id).is_none());
+    let source = group(1);
+    register(&store, &source)?;
+    assert!(apply(&store, create(0)).is_err());
+    apply(&store, create(store.raft_meta().revision))?;
+    assert!(store.get_table_by_id(id)?.is_none());
+    assert!(store.get_table_by_name("_gamja.sqs.queues")?.is_none());
+    let initial = store.platform_directory(id)?.directory;
+    assert_eq!(initial, directory(&source));
+    let legacy = record("_gamja.sqs.messages", 2);
+    for _ in 0..2 {
+        apply(
+            &store,
+            ControllerCommand::ReservePlatformTableIds {
+                records: vec![legacy.clone()],
+                audit: None,
+            },
+        )?;
+        assert!(matches!(
+            store.platform_directory(TableId(2)),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+    let target = group(4);
+    let op_id = store.allocate_split_op_id();
+    let mut op = TableSplitOp {
+        op_id,
+        owner_token: op_id,
+        table_id: id,
+        expected_epoch: 1,
+        expected_schema_version: 0,
+        source_partition: initial.partitions[0].clone(),
+        source_group: source.clone(),
+        split_key: b"m".to_vec(),
+        new_partition_id: store.allocate_partition_id(),
+        target_group: target.clone(),
+        phase: TableSplitPhase::Preparing,
+        started_at_ms: 1,
+    };
+    assert!(
+        apply(
+            &store,
+            ControllerCommand::BeginTableSplit {
+                op: Box::new(op.clone())
+            }
+        )
+        .is_err()
+    );
+    register(&store, &target)?;
+    // New provisioning uses the same committed initial group policy even with
+    // two live groups. Splitting the first table cannot change that assignment.
+    let other = TableId(3);
+    apply(
+        &store,
+        ControllerCommand::CreatePlatformTable {
+            expected_revision: store.raft_meta().revision,
+            record: Box::new(record("_gamja.sqs.attrs", other.get())),
+            audit: None,
+        },
+    )?;
+    let unaffected = store.platform_directory(other)?.directory;
+    assert_eq!(unaffected.partitions[0].group_id, source.group_id);
+    op.new_partition_id = store.allocate_partition_id();
+    let begin = || ControllerCommand::BeginTableSplit {
+        op: Box::new(op.clone()),
+    };
+    let expected = build_split_directory(&initial, 0, &op)?.0;
+    let flip = |d, token| ControllerCommand::FlipPartitionDirectory {
+        table_id: id,
+        expected_epoch: 1,
+        op_id: token,
+        directory: Box::new(d),
+        replica_groups: vec![source.clone(), target.clone()].into_boxed_slice(),
+        audit: None,
+    };
+    let token = std::num::NonZeroU64::new(op_id);
+    assert!(apply(&store, flip(expected.clone(), None)).is_err());
+    apply(&store, begin())?;
+    assert!(apply(&store, flip(expected.clone(), token)).is_err());
+    apply(
+        &store,
+        ControllerCommand::SealTableSplit {
+            table_id: id,
+            op_id,
+            groups: Box::new([source.clone(), target.clone()]),
+        },
+    )?;
+    for key in *b"az" {
+        let mut malformed = expected.clone();
+        malformed.partitions[1].start_key = vec![key];
+        assert!(malformed.validate().is_err());
+        assert!(apply(&store, flip(malformed, token)).is_err());
+    }
+    let mut stale = expected.clone();
+    stale.partitions[0].epoch = 1;
+    assert!(apply(&store, flip(stale, token)).is_err());
+    assert_eq!(store.platform_directory(id)?.directory, initial);
+    // The second table's target loses its membership before sealing.
+    // Restoring it cannot resurrect an aborted assignment.
+    let abort_id = store.allocate_split_op_id();
+    let aborted = TableSplitOp {
+        op_id: abort_id,
+        owner_token: abort_id,
+        table_id: other,
+        source_partition: unaffected.partitions[0].clone(),
+        new_partition_id: store.allocate_partition_id(),
+        ..op.clone()
+    };
+    apply(
+        &store,
+        ControllerCommand::BeginTableSplit {
+            op: Box::new(aborted.clone()),
+        },
+    )?;
+    let mut replaced = target.clone();
+    replaced.members[2] = ReplicaId([9; 16]);
+    apply(
+        &store,
+        ControllerCommand::UpsertReplicaGroup {
+            record: Box::new(replaced),
+        },
+    )?;
+    apply(
+        &store,
+        ControllerCommand::AbortTableSplit {
+            table_id: other,
+            op_id: abort_id,
+        },
+    )?;
+    register(&store, &target)?;
+    assert!(
+        apply(
+            &store,
+            ControllerCommand::FlipPartitionDirectory {
+                table_id: other,
+                expected_epoch: 1,
+                op_id: std::num::NonZeroU64::new(abort_id),
+                directory: Box::new(build_split_directory(&unaffected, 0, &aborted)?.0),
+                replica_groups: vec![source.clone(), target.clone()].into_boxed_slice(),
+                audit: None
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(store.platform_directory(other)?.directory, unaffected);
+    apply(&store, flip(expected.clone(), token))?;
+    assert!(apply(&store, flip(expected.clone(), token)).is_err());
+    let mut promoted = target.clone();
+    promoted.term = AuthorityTerm(8);
+    promoted.leader_replica = promoted.members[1];
+    register(&store, &promoted)?;
+    drop(store);
+    let store = open()?;
+    let replay = tempfile::tempdir()?;
+    let follower = ControllerStore::open(replay.path(), gid, ReplicaId([98; 16]))?;
+    for mut batch in store.fetch_batches_after(0, 256, 4 * 1024 * 1024)? {
+        batch.leader_commit = batch.last_order();
+        follower.handle_replicate_batch(&batch)?;
+    }
+    follower.apply_committed_up_to(store.raft_meta().applied_order)?;
+    follower.persist_term_and_vote(2, Some(ReplicaId([98; 16])))?;
+    // The replayed follower now proposes in term two. Replicate its first
+    // idempotent command back to the previous leader before serving lookups.
+    let mut takeover = follower.stage_leader_batch(
+        AuthorityTerm(2),
+        &ControllerCommand::ReservePlatformTableIds {
+            records: vec![record("_gamja.sqs.queues", id.get())],
+            audit: None,
+        },
+    )?;
+    takeover.leader_commit = takeover.last_order();
+    store.handle_replicate_batch(&takeover)?;
+    for node in [&store, &follower] {
+        node.apply_committed_up_to(takeover.last_order())?;
+        assert_eq!(node.raft_meta().applied_order, takeover.last_order());
+        let view = node.platform_directory(id)?;
+        assert_eq!(view.directory, expected);
+        assert_eq!(view.groups[1], promoted);
+        assert_eq!(view.directory.locate(b"l")?.group_id, source.group_id);
+        assert_eq!(view.directory.locate(b"m")?.group_id, target.group_id);
+        assert_eq!(node.platform_directory(other)?.directory, unaffected);
+        assert!(node.get_partition_directory(TableId(2))?.is_none());
+        assert_eq!(
+            node.get_platform_table_id(legacy.name())
+                .unwrap()
+                .table_id(),
+            TableId(2)
+        );
+    }
     Ok(())
 }

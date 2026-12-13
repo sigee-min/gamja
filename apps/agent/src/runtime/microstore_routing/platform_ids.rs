@@ -133,6 +133,7 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
                 if let Some(found) = local.get(&spec.name) {
                     // Adoption already bound the post-migration target, so the in-place
                     // migration (and any retry of an interrupted one) keeps the bound id.
+                    self.fence_table(found.id, None)?;
                     let eng = self.engine_for_table(found.id)?;
                     let migrated = eng.ensure_platform_table_migrated(found, spec)?;
                     self.name_index.insert(migrated.name.clone(), migrated.id);
@@ -148,9 +149,12 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
                 // local create re-ensures the same id on restart (never reused, never orphaned).
                 let table_id = self
                     .table_ids
-                    .platform_table_id(spec, self)
+                    .provision_platform_table(spec, self)
                     .map_err(|err| note_conflict(err, &spec.name))?;
                 let schema = spec.to_table_schema(table_id, model::time::now_ms())?;
+                if self.config.enrolled {
+                    self.confirm_owner(&schema, None, false)?;
+                }
                 let shard = self.router.pin_key_healthy(&table_id.0.to_be_bytes())?;
                 self.resolve_shard_engine(&shard)?.create_table(&schema)?;
                 self.name_index.insert(schema.name.clone(), schema.id);

@@ -101,7 +101,18 @@ pub(super) fn apply_begin_table_split(
     }
 
     ensure_no_pending_schema_publication(tx, op.table_id)?;
-    ensure_schema_version_for_split(tx, op.table_id, op.expected_schema_version, "begin")?;
+    if super::platform::bound(tx, op.table_id)? {
+        if op.expected_schema_version != 0
+            || !binding::eligible(&op.target_group)
+            || !binding::eligible(&op.source_group)
+        {
+            return Err(
+                ApplyRejection::conflict("platform split requires replicated groups").into(),
+            );
+        }
+    } else {
+        ensure_schema_version_for_split(tx, op.table_id, op.expected_schema_version, "begin")?;
+    }
 
     let key = op.table_id.get().to_be_bytes();
     let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
@@ -353,6 +364,18 @@ pub(super) fn apply_flip_partition_directory(
     let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
     let active = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, dir_key.as_slice())?;
     drop(split_tbl);
+    let platform = super::platform::bound(tx, table_id)?;
+    if platform
+        && (expected_epoch == u64::MAX
+            || !active.as_ref().is_some_and(|op| {
+                op.phase == TableSplitPhase::Sealing && op.expected_schema_version == 0
+            }))
+    {
+        return Err(ApplyRejection::conflict(
+            "platform range reassignment requires a sealed split",
+        )
+        .into());
+    }
     let updated_split_op = if let Some(mut op) = active {
         if op_id != Some(op.op_id) {
             return Err(ApplyRejection::conflict(format!(
@@ -389,7 +412,11 @@ pub(super) fn apply_flip_partition_directory(
                 ApplyRejection::conflict("split directory does not match operation").into(),
             );
         }
-        ensure_schema_version_for_split(tx, table_id, op.expected_schema_version, "flip")?;
+        if !platform {
+            ensure_schema_version_for_split(tx, table_id, op.expected_schema_version, "flip")?;
+        } else {
+            super::platform::verify_cover(tx, &directory)?;
+        }
         op.phase = TableSplitPhase::Purging;
 
         Some(op)

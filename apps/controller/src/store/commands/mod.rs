@@ -231,6 +231,7 @@ mod tests {
             r#"{"cmd":"seal_table_split","table_id":1,"op_id":1,"groups":[{"group_id":"01010101010101010101010101010101","leader_replica":"01010101010101010101010101010101","term":1,"members":["01010101010101010101010101010101"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false}]}"#.into(),
             r#"{"cmd":"abort_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"complete_table_split","table_id":1,"op_id":1}"#.into(),
+            r#"{"cmd":"create_platform_table","expected_revision":1,"record":{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}}"#.into(),
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
             format!(
                 r#"{{"cmd":"create_generation_table","schema":{schema},"generation":{{"n":1,"provider_fingerprint":"fp-1"}},"directory":{dir}}}"#

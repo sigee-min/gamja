@@ -77,7 +77,7 @@ pub(crate) fn overlaps_other(
             .any(|id| source.members.contains(id) || target.members.contains(id))
 }
 
-fn live(
+pub(crate) fn live(
     group: &ReplicaGroupRecord,
     mut agent: impl FnMut(ReplicaId) -> Result<Arc<AgentRecord>>,
     mut status: impl FnMut(&AgentRecord) -> Result<AgentStatus>,

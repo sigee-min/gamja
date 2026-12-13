@@ -25,7 +25,33 @@ impl super::PoolState {
 }
 
 impl AgentPool {
+    /// Contact an existing primary for authorization and directory metadata.
+    /// This endpoint never confers ownership of a requested range.
+    pub(crate) fn platform_metadata_endpoint(&self) -> Result<AgentEndpoint> {
+        let state = self.inner.state.load();
+        if !state.group_topology_active {
+            return super::select_primary(&state.endpoints).cloned();
+        }
+        state
+            .group_leaders
+            .keys()
+            .find_map(|id| state.ready_leader(*id))
+            .cloned()
+            .ok_or_else(|| model::Error::resource_exhausted("platform metadata unavailable"))
+    }
+
     /// Resolve only an explicitly mapped, ready leader.
+    pub(crate) fn platform_endpoint(&self, group: ReplicaGroupId) -> Result<AgentEndpoint> {
+        let state = self.inner.state.load();
+        if !state.group_topology_active && state.endpoints.len() == 1 {
+            return super::select_primary(&state.endpoints).cloned();
+        }
+        state
+            .ready_leader(group)
+            .cloned()
+            .ok_or_else(|| model::Error::resource_exhausted("platform group leader unavailable"))
+    }
+
     pub fn try_group_endpoint(&self, group_id: ReplicaGroupId) -> Option<AgentEndpoint> {
         self.inner.state.load().ready_leader(group_id).cloned()
     }

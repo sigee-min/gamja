@@ -328,12 +328,27 @@ pub(super) fn handle_table_directory(
     peer_role: PeerRole,
     req: TableDirectoryRequest,
 ) -> ControllerHttpResponse {
-    // Routing directories are revisioned and tolerate lease-window staleness.
-    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Lease) {
+    if let Err(err) = consensus.require_read(crate::consensus::ReadConsistency::Linearizable) {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {
         return error_response(err);
+    }
+    // Only the existing internal catalog roles may resolve bound IDs. Never expose
+    // platform names through the user selector or any describe/list path.
+    if let Some(id) = req.table_id
+        && let Some(name) = consensus.store().table_id_holder(id)
+        && is_platform_table_name(&name)
+    {
+        if !super::platform_ids::PLATFORM_TABLE_ID_ROLES.contains(&peer_role)
+            || req.table_name.is_some()
+        {
+            return error_response(Error::Unauthorized);
+        }
+        return match consensus.store().platform_directory(id) {
+            Ok(view) => ok_json(&view),
+            Err(err) => error_response(err),
+        };
     }
     let schema = match resolve_table_schema(consensus, req.table_id, req.table_name.as_deref()) {
         Ok(s) => s,

@@ -86,6 +86,9 @@ impl PooledTableClient {
     ) -> Result<Arc<TableClient>> {
         match dir.partitions.first() {
             Some(part) => self.client_for_range(part),
+            None if self.is_platform() => Err(model::Error::resource_exhausted(
+                "platform partition unavailable",
+            )),
             None => self.primary_client(),
         }
     }
@@ -97,6 +100,9 @@ impl PooledTableClient {
     ) -> Result<Arc<TableClient>> {
         match dir.partitions.iter().find(|p| p.id == pid) {
             Some(part) => self.client_for_range(part),
+            None if self.is_platform() => Err(model::Error::resource_exhausted(
+                "platform partition unavailable",
+            )),
             None => self.primary_client(),
         }
     }

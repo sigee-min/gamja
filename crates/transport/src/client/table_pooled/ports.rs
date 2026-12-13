@@ -101,10 +101,11 @@ impl Tx2pcResolver for PooledTableClient {
 impl TablePort for PooledTableClient {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         req.validate_with_limit(self.max_item_bytes())?;
-        if let Ok(pk_bytes) = self.partition_key_for_item(req.table_id, &req.item) {
-            return self.execute_for_key(req.table_id, &pk_bytes, |c| c.put_item(req));
+        match self.partition_key_for_item(req.table_id, &req.item) {
+            Ok(pk_bytes) => self.execute_for_key(req.table_id, &pk_bytes, |c| c.put_item(req)),
+            Err(e) if self.is_platform() => Err(e),
+            Err(_) => self.execute_primary_with_retry(req.table_id, |c| c.put_item(req)),
         }
-        self.execute_primary_with_retry(req.table_id, |c| c.put_item(req))
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -146,7 +147,8 @@ impl TablePort for PooledTableClient {
         match Table2pcCoordinator::execute_with_limit(self, req, limit) {
             Ok(resp) => Ok(resp),
             Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
-                if msg.contains("partition directory service is not mounted") =>
+                if !self.is_platform()
+                    && msg.contains("partition directory service is not mounted") =>
             {
                 self.primary_client()?.transact_write(req)
             }
@@ -167,11 +169,6 @@ impl TablePort for PooledTableClient {
                 routes[0].port.transact_write_before(req, before_ms)
             }
             Ok(_) => Err(model::Error::FeatureNotActive),
-            Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
-                if msg.contains("partition directory service is not mounted") =>
-            {
-                self.primary_client()?.transact_write_before(req, before_ms)
-            }
             Err(e) => Err(e.into_model_error()),
         }
     }

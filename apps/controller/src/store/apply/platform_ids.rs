@@ -32,6 +32,13 @@ pub(super) struct TableIdOwners<'h, 'a, 'b> {
 impl TableIdOwners<'_, '_, '_> {
     /// Name of the committed table (user table or platform binding) holding `id`, if any.
     pub(super) fn holder(&self, id: TableId) -> Result<Option<String>, Error> {
+        if let Some(held) = PLATFORM_TABLE_IDS_TABLE
+            .scan(self.platform)?
+            .into_iter()
+            .find(|record| record.table_id() == id)
+        {
+            return Ok(Some(held.name().to_owned()));
+        }
         if self
             .directories
             .get(id.get().to_be_bytes().as_slice())?
@@ -44,11 +51,7 @@ impl TableIdOwners<'_, '_, '_> {
                 .map_or_else(|| format!("user table {id}"), |schema| schema.name);
             return Ok(Some(name));
         }
-        Ok(PLATFORM_TABLE_IDS_TABLE
-            .scan(self.platform)?
-            .into_iter()
-            .find(|record| record.table_id() == id)
-            .map(|record| record.name().to_owned()))
+        Ok(None)
     }
 }
 

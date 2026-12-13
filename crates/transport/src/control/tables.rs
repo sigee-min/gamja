@@ -10,6 +10,15 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Internal agent view. The ordinary directory decoder reads only the flattened cover.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlatformDirectoryReply {
+    #[serde(flatten)]
+    pub directory: PartitionDirectorySnapshot,
+    pub binding: contracts::table::PlatformTableIdRecord,
+    pub groups: Vec<contracts::controller::ReplicaGroupRecord>,
+}
+
 const MAX_LIST_TABLES_LIMIT: usize = 256;
 
 const fn default_initial_partitions() -> usize {
@@ -366,6 +375,41 @@ impl ControllerClient {
     pub fn delete_table(&self, request: &DeleteTableRequest) -> Result<DeleteTableReply> {
         request.validate()?;
         self.post_json("/v1/ctrl/tables/delete", request, None)
+    }
+
+    pub fn platform_directory(&self, id: TableId) -> Result<PlatformDirectoryReply> {
+        id.validate()?;
+        let reply: PlatformDirectoryReply = self.query_json(
+            "/v1/ctrl/tables/directory",
+            &TableDirectoryRequest::by_id(id),
+            None,
+        )?;
+        reply.binding.validate()?;
+        reply.directory.validate()?;
+        if reply.directory.table_id != id || reply.binding.table_id() != id {
+            return Err(Error::corruption("platform directory binding mismatch"));
+        }
+        let mut groups = std::collections::BTreeSet::new();
+        for group in &reply.groups {
+            group.validate()?;
+            if group.members.len() < 2
+                || group.erasure.is_some()
+                || group.sub_quorum_fail_closed
+                || !groups.insert(group.group_id)
+            {
+                return Err(Error::resource_exhausted("platform placement unavailable"));
+            }
+        }
+        if reply
+            .directory
+            .partitions
+            .iter()
+            .any(|p| p.epoch > reply.directory.epoch || !groups.remove(&p.group_id))
+            || !groups.is_empty()
+        {
+            return Err(Error::resource_exhausted("platform placement unavailable"));
+        }
+        Ok(reply)
     }
 
     pub fn table_directory(
