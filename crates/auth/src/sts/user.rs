@@ -9,7 +9,7 @@ use crate::{
 use contracts::{
     authz::{Arn, PolicyKind, compile_policy, validate_sts_session_name},
     iam_actions::{
-        dynamodb as ddb_actions, gamjavector as vec_actions, rds_data, s3 as s3_actions,
+        dynamodb as ddb_actions, gamjavector as vec_actions, lambda, rds_data, s3 as s3_actions,
         secretsmanager,
     },
 };
@@ -45,6 +45,19 @@ static POLICY_RDS_DATA_JSON: LazyLock<String> = LazyLock::new(|| {
         "Effect":"Allow","Action":[rds_data::ALL,secretsmanager::GET_SECRET_VALUE,secretsmanager::LIST_SECRETS],"Resource":"*"
     }]}).to_string()
 });
+static POLICY_FUNCTION_CONSOLE_JSON: LazyLock<String> = LazyLock::new(|| {
+    serde_json::json!({"Version":"2012-10-17","Statement":[{
+        "Effect":"Allow","Action":[
+            lambda::LIST_FUNCTIONS, lambda::GET_FUNCTION,
+            lambda::LIST_INVOCATIONS, lambda::GET_INVOCATION,
+            lambda::CREATE_EVENT_SOURCE_MAPPING, lambda::GET_EVENT_SOURCE_MAPPING,
+            lambda::UPDATE_EVENT_SOURCE_MAPPING, lambda::DELETE_EVENT_SOURCE_MAPPING,
+            lambda::LIST_EVENT_SOURCE_MAPPINGS,
+            lambda::LIST_DEAD_LETTERS, lambda::REDRIVE_DEAD_LETTERS
+        ],"Resource":"*"
+    }]})
+    .to_string()
+});
 const POLICY_DENY_ALL_JSON: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
 
@@ -56,6 +69,8 @@ pub enum UserStsScope {
     DynamoDb,
     /// Internal Console RDB requests only. Never accepted by the public parser.
     RdsData,
+    /// Internal, role-bound Console requests only.
+    FunctionConsole,
 }
 
 impl UserStsScope {
@@ -77,6 +92,7 @@ impl UserStsScope {
             Self::S3 => "s3",
             Self::DynamoDb => "dynamodb",
             Self::RdsData => "rds-data",
+            Self::FunctionConsole => "function-console",
         }
     }
 
@@ -89,6 +105,7 @@ impl UserStsScope {
         match self {
             Self::All => POLICY_ALL_JSON.as_str(),
             Self::S3 => POLICY_S3_JSON.as_str(),
+            Self::FunctionConsole => POLICY_FUNCTION_CONSOLE_JSON.as_str(),
             Self::RdsData => POLICY_RDS_DATA_JSON.as_str(),
             Self::DynamoDb => POLICY_DYNAMODB_JSON.as_str(),
         }
@@ -116,10 +133,45 @@ impl Authority {
     /// Issue AWS-standard `ASIA...` temporary STS credentials for an authenticated Console user.
     ///
     /// Persists a standard `Issued` record (`auth/v1/credential/<access_key>`) with a
-    /// `PolicyScope::MultiService` scoped policy (public scopes or internal RDB) and canonical
+    /// `PolicyScope::MultiService` scoped policy (public or internal scopes) and canonical
     /// `sts-secret` / `sts-token` derivation so credentials validate in `signing_session()`,
     /// respect `revoke()` and live `QuarantineSet`, and enforce RBAC/mapping intersection.
     pub async fn issue_user_sts(&self, req: IssueUserStsRequest<'_>) -> Result<UserStsCredentials> {
+        self.issue_user_sts_inner(
+            req,
+            matches!(
+                req.scope,
+                UserStsScope::RdsData | UserStsScope::FunctionConsole
+            ),
+        )
+        .await
+    }
+
+    /// Use the existing S3 scope for Console bucket notifications, with the same
+    /// mandatory role intersection as the Function session.
+    pub async fn issue_function_notifications_sts(
+        &self,
+        cookie: &str,
+        csrf: &str,
+    ) -> Result<UserStsCredentials> {
+        self.issue_user_sts_inner(
+            IssueUserStsRequest {
+                cookie,
+                csrf,
+                duration_seconds: USER_STS_MIN_DURATION_SECS,
+                scope: UserStsScope::S3,
+                role_session_name: None,
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn issue_user_sts_inner(
+        &self,
+        req: IssueUserStsRequest<'_>,
+        require_role: bool,
+    ) -> Result<UserStsCredentials> {
         let _permit = self.enter()?;
 
         let max_ttl = self
@@ -131,6 +183,8 @@ impl Authority {
         if !(USER_STS_MIN_DURATION_SECS..=USER_STS_MAX_DURATION_SECS)
             .contains(&req.duration_seconds)
             || req.duration_seconds > max_ttl
+            || (req.scope == UserStsScope::FunctionConsole
+                && req.duration_seconds != USER_STS_MIN_DURATION_SECS)
         {
             return Err(Error::InvalidArgument(
                 "invalid STS duration or role session name".into(),
@@ -168,8 +222,8 @@ impl Authority {
                 let canonical_role_arn = access.role.clone().ok_or(Error::Unauthorized)?;
                 (canonical_role_arn, None, Some(scope_policy_json.to_owned()))
             }
-            // RDB can only narrow an existing role. Never mint an inline grant.
-            _ if req.scope == UserStsScope::RdsData => return Err(Error::Unauthorized),
+            // Internal Console scopes can only narrow an existing role. Never mint an inline grant.
+            _ if require_role => return Err(Error::Unauthorized),
             Principal::External { role_arn, .. } if role_arn == "oidc:registry" => (
                 req.scope.role_arn(),
                 Some(POLICY_DENY_ALL_JSON.to_owned()),
@@ -554,6 +608,141 @@ mod tests {
             "arn:aws:iam::123456789012:role/any"
         )?);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn function_console_only_narrows_canonical_roles() -> Result<()> {
+        let mut cfg = Config::new("https://auth.example.test")?;
+        cfg.providers.oidc = Some(crate::OidcConfig::new(
+            "https://idp.example.test",
+            "console",
+        ));
+        cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        let auth = Authority::new(mem_tables(), cfg).await?;
+        let actor = ActorAuthority::root();
+        auth.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        let scope = UserStsScope::FunctionConsole;
+        assert!(UserStsScope::parse(scope.as_str()).is_err());
+        let local = auth.create_session(Principal::LocalAdmin).await?;
+        assert!(matches!(
+            auth.issue_user_sts(IssueUserStsRequest {
+                cookie: &local.cookie,
+                csrf: &local.csrf_token,
+                duration_seconds: 900,
+                scope,
+                role_session_name: None
+            })
+            .await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            auth.issue_function_notifications_sts(&local.cookie, &local.csrf_token)
+                .await,
+            Err(Error::Unauthorized)
+        ));
+        for (name, action) in [("full", "*"), ("limited", lambda::LIST_FUNCTIONS)] {
+            let role = format!("arn:gamja:iam::root:role/{name}");
+            auth.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: name.into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]}).to_string()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+
+            let bob = auth
+                .create_session(Principal::External {
+                    identity: Box::new(Identity {
+                        provider: IdentityProvider::Oidc,
+                        issuer: "https://idp.example.test".into(),
+                        subject: name.into(),
+                        ..Identity::default()
+                    }),
+                    role_arn: role,
+                })
+                .await?;
+            let req = IssueUserStsRequest {
+                cookie: &bob.cookie,
+                csrf: &bob.csrf_token,
+                duration_seconds: 900,
+                scope,
+                role_session_name: None,
+            };
+            assert!(
+                auth.issue_user_sts(IssueUserStsRequest {
+                    duration_seconds: 901,
+                    ..req
+                })
+                .await
+                .is_err()
+            );
+            let issued = auth.issue_user_sts(req).await?;
+            let session = auth
+                .signing_session(&issued.credentials.access_key_id)
+                .await?
+                .unwrap();
+            let resource = "arn:gamja:lambda:us-east-1:root:function:test";
+            assert!(session.inline_policy_json().is_none());
+            assert_eq!(session.session_policy_json(), Some(scope.policy_json()));
+            let notifications = auth
+                .issue_function_notifications_sts(&bob.cookie, &bob.csrf_token)
+                .await?;
+            let s3 = auth
+                .signing_session(&notifications.credentials.access_key_id)
+                .await?
+                .unwrap();
+            assert_eq!(
+                s3.allows(s3_actions::GET_BUCKET_NOTIFICATION, "arn:aws:s3:::test")?,
+                name == "full"
+            );
+            assert!(!s3.allows(lambda::LIST_FUNCTIONS, "*")?);
+            assert!(session.allows(lambda::LIST_FUNCTIONS, "*")?);
+            for allowed in [
+                lambda::GET_FUNCTION,
+                lambda::LIST_INVOCATIONS,
+                lambda::GET_INVOCATION,
+                lambda::CREATE_EVENT_SOURCE_MAPPING,
+                lambda::GET_EVENT_SOURCE_MAPPING,
+                lambda::UPDATE_EVENT_SOURCE_MAPPING,
+                lambda::DELETE_EVENT_SOURCE_MAPPING,
+                lambda::LIST_EVENT_SOURCE_MAPPINGS,
+                lambda::LIST_DEAD_LETTERS,
+                lambda::REDRIVE_DEAD_LETTERS,
+            ] {
+                assert_eq!(
+                    session.allows(allowed, resource)?,
+                    name == "full",
+                    "{allowed}"
+                );
+            }
+            for denied in [
+                lambda::INVOKE_FUNCTION,
+                lambda::UPDATE_FUNCTION_CODE,
+                contracts::iam_actions::iam::PASS_ROLE,
+                s3_actions::GET_OBJECT,
+                ddb_actions::GET_ITEM,
+            ] {
+                assert!(!session.allows(denied, resource)?, "{denied}");
+            }
+        }
         Ok(())
     }
 

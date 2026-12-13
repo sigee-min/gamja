@@ -184,6 +184,7 @@ auth:
 # `gamja-console-user` (User Portal) and `console-admin` runs `gamja-console-admin` (Admin Console,
 # IAM/STS administration). Both serve :8080 HTTP + :9090 probes/metrics.
 console:
+  functionEndpoint: "" # HTTPS Edge origin for server-side Lambda calls. Empty disables the client.
   enabled: true
   replicaCount: 1
   loopbackOnly: false # Local console through Pod port-forward; omits Service port.

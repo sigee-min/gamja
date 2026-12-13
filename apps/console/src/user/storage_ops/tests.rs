@@ -251,6 +251,7 @@ fn user_ops(
             webdav: None,
             nfs: None,
             rdb: None,
+            function: None,
         },
     })
     .unwrap()

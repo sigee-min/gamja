@@ -73,6 +73,7 @@ pub(super) enum UserDomain {
     StackBranches,
     Projections,
     AutoRag,
+    Functions,
     Rdb,
 }
 
@@ -117,6 +118,11 @@ pub(super) const DOMAIN_ROUTES: &[DomainRouteSpec] = &[
         base_path: "/console/api/user/autorag",
         prefix: "/console/api/user/autorag/",
         domain: UserDomain::AutoRag,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/functions",
+        prefix: "/console/api/user/functions/",
+        domain: UserDomain::Functions,
     },
     DomainRouteSpec {
         base_path: "/console/api/user/rdb",

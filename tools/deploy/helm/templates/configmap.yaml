@@ -78,6 +78,9 @@ data:
     registry_endpoint = {{ .Values.registry.publicOrigin | quote }}
     {{- end }}
     drain_timeout_seconds = {{ int .Values.console.drainTimeoutSeconds }}
+    {{- with .Values.console.functionEndpoint }}
+    function_endpoint = {{ . | quote }}
+    {{- end }}
     function_region = {{ .Values.function.region | quote }}
 
     [auth]

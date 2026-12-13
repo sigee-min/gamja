@@ -17,6 +17,7 @@ pub struct ConsoleEndpointsConfig {
     pub nfs_public_port: u16,
     pub registry_endpoint: Option<String>,
     pub rdb_endpoint: Option<String>,
+    pub function_endpoint: Option<String>,
     pub rdb_region: Option<String>,
     pub autopilot_url: Option<String>,
 }
@@ -31,6 +32,7 @@ impl Default for ConsoleEndpointsConfig {
             nfs_public_port: default_nfs_port(),
             registry_endpoint: None,
             rdb_endpoint: None,
+            function_endpoint: None,
             rdb_region: None,
             autopilot_url: None,
         }

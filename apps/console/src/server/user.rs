@@ -55,6 +55,7 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
             config.nfs_public_host, config.nfs_public_port
         )),
         rdb: config.rdb_endpoint.clone(),
+        function: config.function_endpoint.clone(),
     };
     let hooks = Arc::new(HooksClient::new(
         core.controller.clone(),

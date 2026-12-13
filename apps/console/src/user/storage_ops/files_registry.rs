@@ -350,6 +350,7 @@ mod tests {
                 webdav: None,
                 nfs: None,
                 rdb: None,
+                function: None,
             },
         })
         .unwrap();

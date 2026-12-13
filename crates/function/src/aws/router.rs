@@ -31,7 +31,7 @@ use contracts::{authz::Arn, iam_actions::lambda as action};
 use http::{HeaderMap, Method};
 use model::encoding::percent_decode_utf8;
 
-pub(super) const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
+pub const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
 pub(super) const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";
 pub(super) const TAGS_PREFIX: &str = "/2017-03-31/tags";
 

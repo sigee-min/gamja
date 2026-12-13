@@ -255,6 +255,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "functionEndpoint": { "type": "string", "pattern": "^$|^https://[^/?#@ ]+/?$" },
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1, "maximum": 16 },
         "loopbackOnly": { "type": "boolean" },
