@@ -40,12 +40,16 @@ pub struct RepoRecord {
     pub image_tag_mutability: ImageTagMutability,
 }
 
-// A bare operation ID has no proof of non-force intent. Keep it fenced.
-// Each if-empty attempt gets a fresh revision even if a client reuses its ID.
+// A bare operation ID has no proof of deletion mode. Keep it fenced.
+// Each attempt gets a fresh revision even if a client reuses its ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum DeleteOperation {
-    Force(String),
+    Legacy(String),
+    Force {
+        force: String,
+        client_operation: Option<String>,
+    },
     IfEmpty {
         if_empty: String,
         client_operation: Option<String>,
@@ -291,31 +295,7 @@ fn has_any_repo_rows(state: &State, table_id: Option<TableId>, repo: &str) -> Re
     Ok(!resp.items.is_empty())
 }
 
-fn delete_keys_batched(state: &State, table_id: TableId, keys: Vec<TableKey>) -> Result<()> {
-    for chunk in keys.chunks(DELETE_BATCH_LIMIT) {
-        let items = chunk
-            .iter()
-            .cloned()
-            .map(|key| TransactWriteAction::Delete {
-                table_id,
-                key,
-                condition: None,
-            })
-            .collect();
-        state
-            .tables
-            .client
-            .tables()
-            .transact_write(&TransactWriteReq {
-                client_request_token: None,
-                items,
-            })
-            .map_err(map_table_err)?;
-    }
-    Ok(())
-}
-
-fn delete_all_repo_tags(state: &State, repo: &str) -> Result<()> {
+fn delete_all_repo_tags(state: &State, repo: &str, marker_rev: ChunkId) -> Result<()> {
     let Some(tid) = state.tables.tags_opt().map_err(map_table_err)? else {
         return Ok(());
     };
@@ -340,23 +320,39 @@ fn delete_all_repo_tags(state: &State, repo: &str) -> Result<()> {
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
                 scan_index_forward: true,
-                limit: 100,
+                limit: DELETE_BATCH_LIMIT,
                 exclusive_start_key: None,
             })
             .map_err(map_table_err)?;
         if resp.items.is_empty() {
             break;
         }
-        let mut keys = Vec::with_capacity(resp.items.len());
-        for item in &resp.items {
-            if let Some(AttributeValue::S(sk)) = item.get("tag") {
-                keys.push(TableKey {
+        // Another gateway can finish this attempt and recreate the same tag
+        // between the query and the write. Check the fence in every batch.
+        let mut items = Vec::with_capacity(resp.items.len() + 1);
+        items.push(marker_check(state, repo, marker_rev)?);
+        for item in resp.items {
+            let Some(AttributeValue::S(sk)) = item.get("tag") else {
+                return Err(lifecycle::invalid());
+            };
+            items.push(TransactWriteAction::Delete {
+                table_id: tid,
+                key: TableKey {
                     pk: KeyScalar::String(repo.to_owned()),
                     sk: Some(KeyScalar::String(sk.clone())),
-                });
-            }
+                },
+                condition: None,
+            });
         }
-        delete_keys_batched(state, tid, keys)?;
+        state
+            .tables
+            .client
+            .tables()
+            .transact_write(&TransactWriteReq {
+                client_request_token: None,
+                items,
+            })
+            .map_err(map_table_err)?;
     }
     Ok(())
 }
@@ -373,10 +369,19 @@ fn delete_all_repo_manifests(state: &State, repo: &RepoRecord, marker_rev: Chunk
     }
 }
 
-fn delete_repo_gc_markers(state: &State, repo: &str) -> Result<()> {
+fn delete_repo_gc_markers(state: &State, repo: &str, marker_rev: ChunkId) -> Result<()> {
     let mut after = None;
     loop {
         let page = super::list_manifest_gc::<Orphan>(state, 100, after.as_deref())?;
+        // Validate after fetching the page. Only those observed task revisions
+        // and their private object keys may be reclaimed after this point.
+        if page.iter().any(|(_, task, _)| task.repo == repo) {
+            let item = lifecycle::read_marker(state, repo)?.ok_or_else(lifecycle::invalid)?;
+            if !matches!(item.get("rev"), Some(AttributeValue::B(bytes)) if bytes == &marker_rev.0)
+            {
+                return Err(lifecycle::invalid());
+            }
+        }
         let full = page.len() == 100;
         for (key, task, rev) in page {
             if task.repo == repo {

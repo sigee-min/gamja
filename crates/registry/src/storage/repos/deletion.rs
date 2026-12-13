@@ -22,26 +22,50 @@ pub(crate) fn delete_repo(
     {
         return Err(mismatch().into());
     }
-    if let Some(pending) = &record.delete_operation {
-        // Only a matching non-destructive retry can join an existing fence.
-        // In particular never replay a force sweep by name.
-        if !force
-            && let DeleteOperation::IfEmpty {
-                client_operation, ..
-            } = pending
-            && operation == client_operation.as_deref()
-        {
-            return finish_if_empty(state, record, rev);
-        }
-        return Err(mismatch().into());
+    let (record, rev) = match &record.delete_operation {
+        None => fence(state, record, rev, force, operation)?,
+        Some(DeleteOperation::Force {
+            client_operation, ..
+        }) if force && operation == client_operation.as_deref() => (record, rev),
+        Some(DeleteOperation::IfEmpty {
+            client_operation, ..
+        }) if !force && operation == client_operation.as_deref() => (record, rev),
+        _ => return Err(mismatch().into()),
+    };
+    finish_delete(state, record, rev)
+}
+
+pub(super) fn finish_delete(
+    state: &State,
+    mut record: RepoRecord,
+    rev: ChunkId,
+) -> std::result::Result<RepoRecord, RepoError> {
+    // The marker revision binds incarnation, mode, server attempt and client
+    // operation. Every destructive catalog transaction must compare it.
+    let (is_force, attempt, client) = match &record.delete_operation {
+        Some(DeleteOperation::Force {
+            force,
+            client_operation,
+        }) => (true, force, client_operation),
+        Some(DeleteOperation::IfEmpty {
+            if_empty,
+            client_operation,
+        }) => (false, if_empty, client_operation),
+        _ => return Err(lifecycle::invalid().into()),
+    };
+    if !wire::valid_id(attempt)
+        || client.as_deref().is_some_and(|id| !wire::valid_id(id))
+        || rev != ChunkId::from_bytes(&encoded(&record)?)
+    {
+        return Err(lifecycle::invalid().into());
     }
-    let (record, rev) = fence(state, record, rev, force, operation)?;
-    if !force {
-        return finish_if_empty(state, record, rev);
+    if is_force {
+        delete_all_repo_tags(state, &record.name, rev)?;
+        delete_all_repo_manifests(state, &record, rev)?;
+        delete_repo_gc_markers(state, &record.name, rev)?;
+    } else {
+        restore_if_occupied(state, &mut record, rev)?;
     }
-    delete_all_repo_tags(state, repo)?;
-    delete_all_repo_manifests(state, &record, rev)?;
-    delete_repo_gc_markers(state, repo)?;
     remove_marker(state, record, rev)
 }
 
@@ -53,10 +77,10 @@ pub(super) fn fence(
     operation: Option<&str>,
 ) -> Result<(RepoRecord, ChunkId)> {
     record.delete_operation = Some(if force {
-        DeleteOperation::Force(match operation {
-            Some(id) => id.to_owned(),
-            None => wire::id()?,
-        })
+        DeleteOperation::Force {
+            force: wire::id()?,
+            client_operation: operation.map(str::to_owned),
+        }
     } else {
         DeleteOperation::IfEmpty {
             if_empty: wire::id()?,
@@ -80,29 +104,11 @@ pub(super) fn fence(
     Ok((record, rev))
 }
 
-// The marker revision hashes the entire validated identity, including the
-// incarnation, mode and unique attempt. Both terminal writes compare it, so
-// another gateway winning recovery cannot redirect this work to a new repo.
-pub(super) fn finish_if_empty(
+fn restore_if_occupied(
     state: &State,
-    mut record: RepoRecord,
+    record: &mut RepoRecord,
     rev: ChunkId,
-) -> std::result::Result<RepoRecord, RepoError> {
-    let Some(DeleteOperation::IfEmpty {
-        if_empty,
-        client_operation,
-    }) = &record.delete_operation
-    else {
-        return Err(lifecycle::invalid().into());
-    };
-    if !wire::valid_id(if_empty)
-        || client_operation
-            .as_deref()
-            .is_some_and(|id| !wire::valid_id(id))
-        || rev != ChunkId::from_bytes(&encoded(&record)?)
-    {
-        return Err(lifecycle::invalid().into());
-    }
+) -> std::result::Result<(), RepoError> {
     let repo = &record.name;
     // An inconclusive read leaves the fence intact for the next pass.
     let tags = state.tables.tags_opt().map_err(map_table_err)?;
@@ -115,7 +121,7 @@ pub(super) fn finish_if_empty(
             .tables()
             .put_item(&PutItemReq {
                 table_id: state.tables.repos().map_err(map_table_err)?,
-                item: repo_record_item(&record)?,
+                item: repo_record_item(record)?,
                 condition: Some(rev_cond(rev)),
                 return_values: ReturnValues::None,
             })
@@ -126,7 +132,7 @@ pub(super) fn finish_if_empty(
     if let Some(hook) = state.tables.before_delete.lock().take() {
         hook();
     }
-    remove_marker(state, record, rev)
+    Ok(())
 }
 
 fn remove_marker(
@@ -170,11 +176,11 @@ pub(crate) fn recover_deletes(state: &State, limit: usize) -> Result<()> {
         };
         if matches!(
             record.delete_operation,
-            Some(DeleteOperation::IfEmpty { .. })
+            Some(DeleteOperation::IfEmpty { .. } | DeleteOperation::Force { .. })
         ) && let Some(_guard) = state.try_lock_repository(&record.name)
         {
             // Failed writes leave the exact fence for the next pass.
-            let _ = finish_if_empty(state, record, rev);
+            let _ = finish_delete(state, record, rev);
         }
     }
     Ok(())
