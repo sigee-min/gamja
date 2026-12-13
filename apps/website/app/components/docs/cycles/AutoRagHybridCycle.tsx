@@ -1,45 +1,57 @@
 "use client";
 
-import { useState } from "react";
-import { CycleFrame, type CycleSteps } from "./CycleFrame";
+import { CycleFrame } from "./CycleFrame";
 
-const CYCLE_3_STEPS: CycleSteps = [
+const steps = [
   {
-    title: "1. Incremental Ingest",
+    title: "Incremental Ingest",
     summary: "0 ms S3 outbox + FastCDC diff",
-    headline: "Step 1/4 · S3 PutObject emits non-blocking event; FastCDC skips unchanged chunks",
+    id: "index",
+    barWidth: 242,
+    barText: "1,000 candidates",
+    headline: "S3 PutObject emits non-blocking event; FastCDC skips unchanged chunks",
   },
   {
-    title: "2. 1-Bit Screen",
+    title: "1-Bit Screen",
     summary: "87.56% pruned locally per shard",
-    headline: "Step 2/4 · Shards run 1-bit Hamming screening locally (87.56% pruned)",
+    id: "screen",
+    barWidth: 48,
+    barText: "124 kept (1-bit)",
+    headline: "Shards run 1-bit Hamming screening locally (87.56% pruned)",
   },
   {
-    title: "3. 4-Bit + BM25",
+    title: "4-Bit + BM25",
     summary: "Top-K IDs cross wire (-61.85%)",
-    headline: "Step 3/4 · 4-bit RaBitQ + BM25 RRF returns only Top-K IDs (-61.85% wire bytes)",
+    id: "rank",
+    barWidth: 24,
+    barText: "Top-K IDs",
+    headline: "4-bit RaBitQ + BM25 RRF returns only Top-K IDs (-61.85% wire bytes)",
   },
   {
-    title: "4. Exact Rerank",
+    title: "Exact Rerank",
     summary: "100% recall in 25.0 us p99",
-    headline: "Step 4/4 · Error-bound early-stopping rerank + selective BatchGet (Recall@10 = 1.0)",
+    id: "rerank",
+    barWidth: 24,
+    barText: "Top-K IDs",
+    headline: "Error-bound early-stopping rerank + selective BatchGet (Recall@10 = 1.0)",
   },
-];
+] as const;
 
 /** Cycle 3 diagram: Auto-RAG incremental indexing and hybrid vector cascade retrieval. */
 export function AutoRagHybridCycle() {
-  const [step, setStep] = useState(0);
-  const barWidths = [242, 48, 24, 24];
-  const barTexts = ["1,000 candidates", "124 kept (1-bit)", "Top-K IDs", "Top-K IDs"];
-
   return (
     <CycleFrame
       title="Cycle 3 · Auto-RAG Incremental Indexing & Hybrid Cascade Retrieval"
-      steps={CYCLE_3_STEPS}
-      step={step}
-      onStepChange={setStep}
+      steps={steps}
+      renderDiagram={renderDiagram}
       diagramLabel="Auto-RAG incremental indexing and multi-shard hybrid vector cascade retrieval cycle"
-    >
+    />
+  );
+}
+
+function renderDiagram(step: (typeof steps)[number]) {
+  return (
+    <>
       <rect
         x="14"
         y="46"
@@ -47,17 +59,25 @@ export function AutoRagHybridCycle() {
         height="98"
         rx="12"
         fill="#17191e"
-        stroke={step === 0 ? "#2997ff" : "rgba(255,255,255,0.2)"}
-        strokeWidth={step === 0 ? 1.8 : 1.3}
+        stroke={step.id === "index" ? "#2997ff" : "rgba(255,255,255,0.2)"}
+        strokeWidth={step.id === "index" ? 1.8 : 1.3}
       />
-      <text x="100" y="78" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="13" fontWeight="600" textAnchor="middle">
-        {step === 0 ? "Auto-RAG Diff" : "Table Gateway"}
+      <text
+        x="100"
+        y="78"
+        fill="#ffffff"
+        fontFamily="system-ui, sans-serif"
+        fontSize="13"
+        fontWeight="600"
+        textAnchor="middle"
+      >
+        {step.id === "index" ? "Auto-RAG Diff" : "Table Gateway"}
       </text>
       <text x="100" y="100" fill="#64d2ff" fontFamily="ui-monospace, monospace" fontSize="10.5" textAnchor="middle">
-        {step === 0 ? "FastCDC + BLAKE3" : "BM25 + RaBitQ4"}
+        {step.id === "index" ? "FastCDC + BLAKE3" : "BM25 + RaBitQ4"}
       </text>
       <text x="100" y="120" fill="#86868b" fontFamily="ui-monospace, monospace" fontSize="10" textAnchor="middle">
-        {step === 0 ? "0 ms S3 Put stall" : "include_item=false"}
+        {step.id === "index" ? "0 ms S3 Put stall" : "include_item=false"}
       </text>
 
       <g stroke="rgba(255,255,255,0.22)" strokeWidth="1.4">
@@ -77,29 +97,36 @@ export function AutoRagHybridCycle() {
               height="46"
               rx="10"
               fill="#17191e"
-              stroke={step === 1 || step === 2 ? "#2997ff" : "rgba(255,255,255,0.16)"}
-              strokeWidth={step === 1 || step === 2 ? 1.6 : 1.2}
+              stroke={step.id === "screen" || step.id === "rank" ? "#2997ff" : "rgba(255,255,255,0.16)"}
+              strokeWidth={step.id === "screen" || step.id === "rank" ? 1.6 : 1.2}
             />
-            <text x="274" y={y + 28} fill="#ffffff" fontFamily="ui-monospace, monospace" fontSize="11.5" fontWeight="600">
+            <text
+              x="274"
+              y={y + 28}
+              fill="#ffffff"
+              fontFamily="ui-monospace, monospace"
+              fontSize="11.5"
+              fontWeight="600"
+            >
               Shard {idx + 1}
             </text>
             <rect
               x="352"
               y={y + 11}
-              width={barWidths[step]}
+              width={step.barWidth}
               height="24"
               rx="6"
               fill="#2997ff"
-              opacity={step >= 1 ? 0.55 : 0.28}
+              opacity={step.id !== "index" ? 0.55 : 0.28}
             />
             <text x="364" y={y + 27} fill="#e5e5ea" fontFamily="ui-monospace, monospace" fontSize="11">
-              {barTexts[step]}
+              {step.barText}
             </text>
           </g>
         );
       })}
 
-      <g stroke="#30d158" strokeWidth="1.6" opacity={step >= 2 ? 0.95 : 0.2}>
+      <g stroke="#30d158" strokeWidth="1.6" opacity={step.id === "rank" || step.id === "rerank" ? 0.95 : 0.2}>
         <line x1="612" y1="38" x2="684" y2="95" />
         <line x1="612" y1="95" x2="684" y2="95" />
         <line x1="612" y1="152" x2="684" y2="95" />
@@ -112,18 +139,37 @@ export function AutoRagHybridCycle() {
         height="98"
         rx="12"
         fill="#17191e"
-        stroke={step === 3 ? "#30d158" : "rgba(255,255,255,0.16)"}
-        strokeWidth={step === 3 ? 1.8 : 1.2}
+        stroke={step.id === "rerank" ? "#30d158" : "rgba(255,255,255,0.16)"}
+        strokeWidth={step.id === "rerank" ? 1.8 : 1.2}
       />
-      <text x="775" y="78" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="13.5" fontWeight="600" textAnchor="middle">
+      <text
+        x="775"
+        y="78"
+        fill="#ffffff"
+        fontFamily="system-ui, sans-serif"
+        fontSize="13.5"
+        fontWeight="600"
+        textAnchor="middle"
+      >
         Exact Top-K
       </text>
-      <text x="775" y="100" fill={step === 3 ? "#30d158" : "#86868b"} fontFamily="ui-monospace, monospace" fontSize="11" textAnchor="middle">
-        {step === 3 ? "25.0 us · 100% recall" : step === 2 ? "Selective BatchGet" : "Waiting for shards"}
+      <text
+        x="775"
+        y="100"
+        fill={step.id === "rerank" ? "#30d158" : "#86868b"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="11"
+        textAnchor="middle"
+      >
+        {step.id === "rerank"
+          ? "25.0 us · 100% recall"
+          : step.id === "rank"
+            ? "Selective BatchGet"
+            : "Waiting for shards"}
       </text>
       <text x="775" y="120" fill="#86868b" fontFamily="ui-monospace, monospace" fontSize="10" textAnchor="middle">
-        {step === 3 ? "7.08% reranks skipped" : "-61.85% wire payload"}
+        {step.id === "rerank" ? "7.08% reranks skipped" : "-61.85% wire payload"}
       </text>
-    </CycleFrame>
+    </>
   );
 }
