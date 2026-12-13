@@ -362,7 +362,21 @@ impl TableEngine {
                         removed =
                             removed.saturating_add(codec::stored_raw_or_slab_bytes(raw)? as u64);
                     }
-                    ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
+                    // The prepared primary skips Pool replay. Drain its own
+                    // pins before deleting an intent, retaining the same token
+                    // across a failed drop commit or an overlapping worker.
+                    if let Some(intent) = contracts::table::kv_retirement::release_suffix(key) {
+                        let slab = self.slab_port().as_ref();
+                        let items = contracts::table::kv_retirement::local_release_items(
+                            slab, intent, raw,
+                        )?;
+                        if !items.is_empty() {
+                            self.bridge.before_write(ctx)?;
+                            slab.release_idempotent_batch(&items)?;
+                        }
+                    } else {
+                        ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
+                    }
                     tx.delete(key)?;
                 }
                 cursor.get_or_insert_with(Vec::new).clone_from(key);

@@ -16,10 +16,12 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::release_intent::{RELEASE_INTENT_PREFIX, decode_release_intent_items},
+    slab::release_intent::RELEASE_INTENT_PREFIX,
     table::{
         KeyScalar, TableId, TableSchema,
-        kv_retirement::{ATTR_VERSION, META_SK, Retirement, SUBROW_PREFIXES, number},
+        kv_retirement::{
+            ATTR_VERSION, META_SK, Retirement, SUBROW_PREFIXES, local_release_items, number,
+        },
     },
 };
 use model::{Error, Result};
@@ -73,14 +75,16 @@ impl TableEngine {
                 if !intent.starts_with(RELEASE_INTENT_PREFIX) {
                     break;
                 }
-                let refs = decode_release_intent_items(intent, raw)?;
+                let refs = local_release_items(self.slab_port().as_ref(), intent, raw)?;
                 if !items.is_empty() && items.len() + refs.len() > limit {
                     break;
                 }
                 items.extend(refs);
                 released += 1;
             }
-            self.slab_port().release_owned_batch(&items)?;
+            if !items.is_empty() {
+                self.slab_port().release_idempotent_batch(&items)?;
+            }
         }
         loop {
             let result = self.execute_write_tx(id, &ctx, |tx| {

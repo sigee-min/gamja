@@ -5,7 +5,7 @@ use crate::{
         TableEngine, WriteContext,
         cdc_gate::CdcEmission,
         codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
-        projection::{ItemTransition, apply_item_transition, load_split_state_tx},
+        projection::{ItemTransition, load_split_state_tx, remove_split_row},
         split_codec::{
             DecodedSplitSnapshot, SplitSnapshotRow, row_pk_bounds, split_purge_ranges,
             validate_split_range,
@@ -286,6 +286,11 @@ pub(super) struct SplitWriteBudget {
     max_bytes: usize,
 }
 
+#[cfg(test)]
+pub(crate) fn purge_page_rows(limits: &volume::Limits) -> usize {
+    SplitWriteBudget::new(limits).max_rows
+}
+
 impl SplitWriteBudget {
     pub(super) fn reached(&self, tx: &crate::engine::write_tx::TableWriteTx) -> bool {
         tx.staged_len() >= self.max_ops || tx.estimated_tkv1_bytes() >= self.max_bytes
@@ -325,7 +330,7 @@ impl TableEngine {
             if old.item.is_none() {
                 continue;
             };
-            apply_item_transition(
+            remove_split_row(
                 tx,
                 ItemTransition {
                     schema: &schema,

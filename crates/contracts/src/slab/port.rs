@@ -104,10 +104,10 @@ pub trait SlabPort: Send + Sync {
         ))
     }
 
-    /// Apply a replicated release only to references allocated by this
-    /// fabric. A single-owner adapter owns its full reference namespace.
-    fn release_owned_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        self.release_idempotent_batch(items)
+    /// Stable namespace of the CAS acquiring a reference, including pins
+    /// on slabs allocated elsewhere. Single-owner adapters need no routing.
+    fn pin_owner(&self) -> Option<u32> {
+        None
     }
 
     /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
@@ -149,8 +149,8 @@ macro_rules! delegate_slab_port {
                 fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
                     (**self).release_idempotent_batch(items)
                 }
-                fn release_owned_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-                    (**self).release_owned_batch(items)
+                fn pin_owner(&self) -> Option<u32> {
+                    (**self).pin_owner()
                 }
                 fn compact(&self) -> Result<CompactReport> { (**self).compact() }
                 fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> { (**self).locate(slab_id) }

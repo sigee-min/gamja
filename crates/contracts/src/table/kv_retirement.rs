@@ -1,6 +1,11 @@
 //! Shared KVStore root, generation and retirement schema. The partition key
 //! already contains namespace, cluster, database and the full binary key.
 use super::{AttributeValue, Item};
+use crate::slab::{
+    ExtentPtr, SlabPort,
+    release_intent::{RELEASE_INTENT_KEY_LEN, RELEASE_INTENT_PREFIX, decode_release_intent_items},
+};
+
 use model::{Error, Result};
 
 pub const ATTR_PK: &str = "pk";
@@ -80,14 +85,43 @@ impl Retirement {
 /// Table-local queue key tag, following the table id.
 pub const QUEUE_TAG: &[u8] = b"/kv_retire/";
 
-/// Recognize only a release acknowledgement in this dedicated keyspace.
-/// The partition scalar is self-terminating. The suffix has fixed length.
+/// The partition scalar ends in two zero bytes. Keep the canonical v1
+/// intent intact and append the pin owner outside its token and payload.
 pub fn release_suffix(key: &[u8]) -> Option<&[u8]> {
-    use crate::slab::release_intent::{RELEASE_INTENT_KEY_LEN, RELEASE_INTENT_PREFIX};
     let body = key
         .strip_prefix(super::TABLE_KEY_PREFIX)?
         .get(8..)?
         .strip_prefix(QUEUE_TAG)?;
-    let (pk, intent) = body.split_at_checked(body.len().checked_sub(RELEASE_INTENT_KEY_LEN)?)?;
-    (pk.ends_with(&[0, 0]) && intent.starts_with(RELEASE_INTENT_PREFIX)).then_some(intent)
+    for len in [RELEASE_INTENT_KEY_LEN + 4, RELEASE_INTENT_KEY_LEN] {
+        if let Some((pk, suffix)) = body.len().checked_sub(len).map(|i| body.split_at(i))
+            && pk.ends_with(&[0, 0])
+            && suffix.starts_with(RELEASE_INTENT_PREFIX)
+        {
+            return Some(suffix);
+        }
+    }
+    None
+}
+
+/// A replicated acknowledgement must never consume another replica's
+/// independent reference to the same content. Rows predating pin tracking
+/// have only the original per-extent allocation namespace.
+pub fn local_release_items(
+    slab: &dyn SlabPort,
+    suffix: &[u8],
+    raw: &[u8],
+) -> Result<Vec<([u8; 32], ExtentPtr)>> {
+    let (intent, owner) = suffix
+        .split_at_checked(RELEASE_INTENT_KEY_LEN)
+        .ok_or_else(|| Error::corruption("truncated KVStore release key"))?;
+    let owner = if owner.is_empty() {
+        None
+    } else {
+        Some(model::binary::read_u32_be(owner)?)
+    };
+    let mut items = decode_release_intent_items(intent, raw)?;
+    if let Some(local) = slab.pin_owner() {
+        items.retain(|(_, ptr)| owner.unwrap_or((ptr.slab_id.0 >> 32) as u32) == local);
+    }
+    Ok(items)
 }

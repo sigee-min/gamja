@@ -6,6 +6,7 @@ use crate::{
     workers::TtlReaper,
 };
 use contracts::{
+    slab::SlabPort,
     storage::KvDurabilityPort,
     table::{
         AttributeValue as A, EnsurePlatformTablesRequest, Item, PlatformTableEnsurePort,
@@ -236,5 +237,186 @@ fn busy_first_partition_cannot_starve_later_releases_and_wraps_after_last() -> R
     }
     assert_eq!(engine.drain_kv_retirement_once(id, 1)?, 0);
     assert_eq!(pending(&cluster.follower_engines[shard], &early)?, 0);
+    Ok(())
+}
+
+fn put_string(engine: &TableEngine) -> Result<TableId> {
+    let id = engine
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![kvstore_data_spec()],
+        })?
+        .tables[0]
+        .table_id;
+    let mut mark = row(WATERMARK_SK);
+    mark.insert(HIGH.into(), A::N("1".into()));
+    put(engine, id, mark)?;
+    let mut value = root(NAME, META_SK, 1);
+    value.insert(ATTR_TYPE.into(), A::S("S".into()));
+    value.insert("val".into(), A::B(vec![7; 8192]));
+    put(engine, id, value)?;
+    Ok(id)
+}
+
+fn assert_empty(engine: &TableEngine, prefix: &[u8]) -> Result<()> {
+    assert!(
+        engine
+            .store()
+            .snapshot()?
+            .scan_prefix(prefix, None, 1)?
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn split_purge_removes_watermark_before_slab_root_on_next_page() -> Result<()> {
+    let cluster = K4TableCluster::new("kv-split-purge")?;
+    let engine = &cluster.primary_engines[0];
+    let id = put_string(engine)?;
+    let pk = KeyScalar::String(NAME.into());
+    // Fill the first purge page up to and including M.
+    let page_rows = crate::engine::split_reconcile::purge_page_rows(engine.store().limits());
+    for i in 1..page_rows {
+        put(engine, id, row(&format!("H:0000000000000001:{i:02x}")))?;
+    }
+    let mut req = contracts::table::SplitPurgeReq {
+        table_id: id,
+        keep_start_pk: vec![0xff],
+        keep_end_pk: None,
+        after_row_key: None,
+        op_id: 0,
+    };
+    let page = engine.purge_fenced_out_split_range(&req)?;
+    assert_eq!(page.purged, page_rows as u64);
+    assert_eq!(
+        page.next_cursor,
+        Some(keys::row_key(id, &slot(&pk, WATERMARK_SK))?)
+    );
+    assert!(get(engine, id, slot(&pk, WATERMARK_SK), false)?.is_none());
+    assert!(get(engine, id, slot(&pk, META_SK), false)?.is_some());
+    req.after_row_key = page.next_cursor;
+    let page = engine.purge_fenced_out_split_range(&req)?;
+    assert!(page.complete);
+    assert_eq!(page.purged, 1);
+    assert_eq!(engine.drain_kv_retirement_once(id, 1)?, 1);
+    assert_eq!(engine.drain_kv_retirement_once(id, 1)?, 0);
+    for replica in [engine, &cluster.follower_engines[0]] {
+        assert_empty(replica, &keys::row_prefix(id)?)?;
+        assert_empty(replica, &keys::kv_retirement_prefix(id)?)?;
+        assert_empty(replica, &keys::kv_pin_key(id, &slot(&pk, META_SK))?)?;
+    }
+    assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+    assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
+    Ok(())
+}
+
+fn fault_engine(cluster: &K4TableCluster, slab: Arc<dyn SlabPort>) -> (TableEngine, Arc<Fault>) {
+    let fault = Arc::new(Fault {
+        inner: ReplicatedTableKvBridge::primary(
+            cluster.primary_stores[1].clone(),
+            cluster.follower_stores[1].clone(),
+        ),
+        demote: AtomicBool::new(false),
+        lose: AtomicBool::new(false),
+    });
+    let engine = TableEngine::with_bridge(
+        cluster.primary_stores[1].clone(),
+        fault.clone(),
+        slab,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    (engine, fault)
+}
+
+fn delete_and_share(engine: &TableEngine, id: TableId) -> Result<contracts::slab::ExtentPtr> {
+    del(engine, id, slot(&KeyScalar::String(NAME.into()), META_SK))?;
+    let page = engine
+        .store()
+        .snapshot()?
+        .scan_prefix(&keys::kv_retirement_prefix(id)?, None, 2)?;
+    assert_eq!(page.entries.len(), 1);
+    let (key, value) = &page.entries[0];
+    assert_eq!(value[0], 1);
+    let suffix = release_suffix(key).unwrap();
+    let items = local_release_items(engine.slab_port().as_ref(), suffix, value)?;
+    assert_eq!(items.len(), 1);
+    engine.slab_port().pin(&items[0].1)
+}
+
+#[test]
+fn foreign_split_pin_releases_once_on_importer_across_ack_replay() -> Result<()> {
+    use contracts::replication::ReplicaId;
+    use placement::replication::ReplicaTarget;
+    use replication::slab::{SlabConfig, SlabFabric};
+    let cluster = K4TableCluster::new("kv-foreign-pin")?;
+    let source = &cluster.primary_engines[0];
+    let id = put_string(source)?;
+    cluster.slab.seal_active_slab()?;
+    let snapshot = source.export_range_snapshot(id, &[], None)?;
+    let targets = (1..=3)
+        .map(|i| {
+            let mut target = ReplicaTarget::local(ReplicaId([i; 16]), &[i; 16], 10 << 30);
+            target.node = format!("node-{i}");
+            target
+        })
+        .collect();
+    let mut config = SlabConfig::new(targets);
+    config.primary_hint = Some(ReplicaId([2; 16]));
+    let slab = Arc::new(SlabFabric::new(config, cluster.slab.transport().clone())?);
+    let (target, fault) = fault_engine(&cluster, slab.clone());
+    target.import_range_snapshot(&snapshot)?;
+    let ptr = delete_and_share(&target, id)?;
+    assert_eq!(
+        ptr.slab_id.0 >> 32,
+        u64::from(cluster.slab.replica_prefix())
+    );
+    assert_ne!(slab.replica_prefix(), cluster.slab.replica_prefix());
+    let pending =
+        target
+            .store()
+            .snapshot()?
+            .scan_prefix(&keys::kv_retirement_prefix(id)?, None, 1)?;
+    let (key, value) = &pending.entries[0];
+    assert!(
+        local_release_items(cluster.slab.as_ref(), release_suffix(key).unwrap(), value)?.is_empty()
+    );
+    assert_eq!(slab_live_extent_count(&slab), 2);
+    fault.demote.store(true, Ordering::SeqCst);
+    assert!(target.drain_kv_retirement_once(id, 1).is_err());
+    assert_eq!(slab_live_extent_count(&slab), 1);
+    assert_eq!(target.drain_kv_retirement_once(id, 1)?, 1);
+    assert_eq!(slab_live_extent_count(&slab), 1);
+    assert_eq!(slab_live_extent_count(&cluster.slab), 1);
+    slab.release(&ptr)?;
+    assert_eq!(slab.cas_index().live_bytes(), 0);
+    assert_eq!(slab_live_extent_count(&slab), 0);
+    for replica in [&target, &cluster.follower_engines[1]] {
+        assert_empty(replica, &keys::kv_retirement_prefix(id)?)?;
+    }
+    target.delete_table(id)?;
+    source.delete_table(id)?;
+    assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn drop_replays_pending_release_after_failed_commit() -> Result<()> {
+    let cluster = K4TableCluster::new("kv-drop-release")?;
+    let (engine, fault) = fault_engine(&cluster, cluster.slab.clone());
+    let id = put_string(&engine)?;
+    let ptr = delete_and_share(&engine, id)?;
+    assert_eq!(slab_live_extent_count(&cluster.slab), 2);
+    fault.demote.store(true, Ordering::SeqCst);
+    assert!(engine.delete_table(id).is_err());
+    assert_eq!(slab_live_extent_count(&cluster.slab), 1);
+    engine.delete_table(id)?;
+    for replica in [&engine, &cluster.follower_engines[1]] {
+        assert_empty(replica, &keys::table_prefix(id)?)?;
+    }
+    assert_eq!(slab_live_extent_count(&cluster.slab), 1);
+    cluster.slab.release(&ptr)?;
+    assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+    assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
     Ok(())
 }

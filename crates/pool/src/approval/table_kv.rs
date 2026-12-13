@@ -309,9 +309,7 @@ fn release_replayed_intents(
     ops: &[KvOp<'_>],
     guards: &[KvGuard<'_>],
 ) -> Result<()> {
-    use contracts::{
-        slab::release_intent::decode_release_intent_items, table::kv_retirement::release_suffix,
-    };
+    use contracts::table::kv_retirement::{local_release_items, release_suffix};
     let mut items = Vec::new();
     for op in ops {
         if let KvOp::Delete(key) = op
@@ -322,14 +320,14 @@ fn release_replayed_intents(
             }
             if let Some(batch) = store
                 .snapshot()?
-                .get_with(key, |raw| decode_release_intent_items(intent, raw))?
+                .get_with(key, |raw| local_release_items(slab, intent, raw))?
             {
                 items.extend(batch);
             }
         }
     }
     if !items.is_empty() {
-        slab.release_owned_batch(&items)?;
+        slab.release_idempotent_batch(&items)?;
     }
     Ok(())
 }

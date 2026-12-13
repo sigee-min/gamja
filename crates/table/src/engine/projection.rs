@@ -85,6 +85,28 @@ impl<'a> SecondaryProjections<'a> {
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
 /// `vec_delta`, table counters, and demand-gated `/cdc/` outbox inside `tx`.
 pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
+    project_transition(tx, transition, TransitionKind::Logical)
+}
+
+enum TransitionKind {
+    Logical,
+    SplitRemoval,
+}
+
+/// Split cleanup may already have purged the watermark on an earlier page.
+/// Keep physical projections and extent releases independent of root retirement.
+pub(super) fn remove_split_row(
+    tx: &mut TableWriteTx,
+    transition: ItemTransition<'_>,
+) -> Result<()> {
+    project_transition(tx, transition, TransitionKind::SplitRemoval)
+}
+
+fn project_transition(
+    tx: &mut TableWriteTx,
+    transition: ItemTransition<'_>,
+    kind: TransitionKind,
+) -> Result<()> {
     let schema = transition.schema;
     let key = transition.key;
     let old_item = transition.old.item.as_ref();
@@ -94,7 +116,10 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
     let r_key = keys::row_key(table_id, key)?;
     let retirement = super::kv_retirement::owns(schema);
     if retirement {
-        super::kv_retirement::project(tx, &transition, &r_key)?;
+        super::kv_retirement::release_preimage(tx, &transition, &r_key)?;
+        if matches!(kind, TransitionKind::Logical) {
+            super::kv_retirement::project(tx, &transition)?;
+        }
     }
     let max_item_bytes = schema.max_item_bytes();
     let new_logical_bytes = if let Some(item) = new_item {
@@ -110,6 +135,9 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
             None => encode_row_for_write_tx_with_limit(tx, item, None, max_item_bytes)?,
         };
         let logical = stored_row_logical_bytes(&encoded)?;
+        if retirement {
+            super::kv_retirement::record_pin(tx, &transition, &encoded)?;
+        }
         tx.put_owned(r_key, encoded)?;
         logical
     } else {

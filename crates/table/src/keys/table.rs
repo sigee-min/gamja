@@ -15,6 +15,11 @@ pub(crate) fn is_row_key(key: &[u8]) -> bool {
             .is_some_and(|suffix| suffix.starts_with(ROW_TAG))
 }
 
+/// Replica owning the physical KVStore row's CAS pins.
+pub(crate) fn kv_pin_key(id: TableId, key: &TableKey) -> Result<Vec<u8>> {
+    table_pk_sk_key(id, b"/pin/", key)
+}
+
 const LSI_TAG: &[u8] = b"/lsi/";
 const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";

@@ -80,18 +80,57 @@ fn enqueue(tx: &mut TableWriteTx, id: TableId, pk: &KeyScalar, task: Retirement)
     tx.put(&key, SUBROW_PREFIXES[0].as_bytes())
 }
 
-pub(super) fn project(tx: &mut TableWriteTx, t: &ItemTransition<'_>, row_key: &[u8]) -> Result<()> {
+pub(super) fn release_preimage(
+    tx: &mut TableWriteTx,
+    t: &ItemTransition<'_>,
+    row_key: &[u8],
+) -> Result<()> {
     let id = t.schema.id;
     let pk = &t.key.pk;
-    if !t.old.releases.is_empty()
-        && let Some((intent, value)) =
-            build_release_intent_entry(b"kvstore", row_key, &t.old.releases)?
+    if t.old.releases.is_empty() {
+        return Ok(());
+    }
+    let pin = keys::kv_pin_key(id, t.key)?;
+    let owner = tx.get(&pin)?;
+    if owner.is_some() {
+        tx.delete(&pin)?;
+    }
+    if let Some((intent, value)) = build_release_intent_entry(b"kvstore", row_key, &t.old.releases)?
     {
         // The canonical intent starts with 0x80. Tag barriers separately
         // so all earlier deletions are released before closing a barrier.
-        let key = keys::kv_work_key(id, pk, &intent)?;
-        tx.put_owned(key, value)?;
+        let mut suffix = intent.to_vec();
+        if let Some(owner) = owner {
+            let [0, namespace @ ..] = owner.as_slice() else {
+                return Err(Error::corruption("invalid KVStore pin owner"));
+            };
+            model::binary::read_u32_be(namespace)?;
+            suffix.extend_from_slice(namespace);
+        }
+        tx.put_owned(keys::kv_work_key(id, pk, &suffix)?, value)?;
     }
+    Ok(())
+}
+
+pub(super) fn record_pin(
+    tx: &mut TableWriteTx,
+    t: &ItemTransition<'_>,
+    encoded: &[u8],
+) -> Result<()> {
+    if let Some(owner) = tx.slab_port().pin_owner()
+        && !super::codec::decode_slab_row_ptrs(encoded)?.is_empty()
+    {
+        // A metadata tag keeps the owner distinct from slab row tags during drop.
+        let mut value = [0; 5];
+        value[1..].copy_from_slice(&owner.to_be_bytes());
+        tx.put(&keys::kv_pin_key(t.schema.id, t.key)?, &value)?;
+    }
+    Ok(())
+}
+
+pub(super) fn project(tx: &mut TableWriteTx, t: &ItemTransition<'_>) -> Result<()> {
+    let id = t.schema.id;
+    let pk = &t.key.pk;
     let Some(KeyScalar::String(sk)) = &t.key.sk else {
         return Ok(());
     };
