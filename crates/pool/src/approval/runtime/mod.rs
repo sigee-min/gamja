@@ -7,6 +7,8 @@ mod handles;
 mod quorum;
 mod quota;
 #[cfg(test)]
+mod s3_migration_tests;
+#[cfg(test)]
 mod tests;
 mod types;
 
@@ -60,6 +62,19 @@ pub type ShardProjectHook = Arc<dyn Fn(u32) -> Result<Arc<Runtime>> + Send + Syn
 /// Observes the committed KV operations of a replicated table mutation after they become visible.
 pub type TableKvProjectObserver = Arc<dyn Fn(&[volume::KvOp<'_>]) + Send + Sync>;
 
+/// Callback installed on Shard 0's [`Runtime`] to forward `SupersedeDescriptor` commands to secondary shards.
+pub type ShardSupersedeHook = Arc<
+    dyn Fn(
+            u32,
+            &[contracts::replication::SupersedeDescriptor],
+        ) -> Result<Vec<contracts::replication::SupersedeOutcome>>
+        + Send
+        + Sync,
+>;
+
+/// Callback installed on Shard 0's [`Runtime`] to forward v2 descriptor format stamps to secondary shards.
+pub type ShardStampHook = Arc<dyn Fn(u32) -> Result<u32> + Send + Sync>;
+
 const QUORUM_LOCK_LEVEL: u8 = 5;
 const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 
@@ -70,6 +85,8 @@ pub struct Runtime {
     shard_id: AtomicU32,
     pub(in crate::approval) recovered_acquisitions: parking_lot::Mutex<Option<u64>>,
     shard_router: parking_lot::RwLock<Option<ShardProjectHook>>,
+    shard_supersede_router: parking_lot::RwLock<Option<ShardSupersedeHook>>,
+    shard_stamp_router: parking_lot::RwLock<Option<ShardStampHook>>,
     routed_apply_lock: parking_lot::Mutex<()>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     checkpoint_wakeup: Condvar,
@@ -94,6 +111,8 @@ impl Runtime {
             shard_id: AtomicU32::new(0),
             recovered_acquisitions: parking_lot::Mutex::new(None),
             shard_router: parking_lot::RwLock::new(None),
+            shard_supersede_router: parking_lot::RwLock::new(None),
+            shard_stamp_router: parking_lot::RwLock::new(None),
             routed_apply_lock: parking_lot::Mutex::new(()),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
@@ -118,6 +137,19 @@ impl Runtime {
 
     pub fn set_shard_project_hook(&self, hook: ShardProjectHook) {
         *self.shard_router.write() = Some(hook);
+    }
+
+    pub fn set_shard_supersede_hooks(&self, supersede: ShardSupersedeHook, stamp: ShardStampHook) {
+        *self.shard_supersede_router.write() = Some(supersede);
+        *self.shard_stamp_router.write() = Some(stamp);
+    }
+
+    pub(super) fn shard_supersede_hook(&self) -> Option<ShardSupersedeHook> {
+        self.shard_supersede_router.read().clone()
+    }
+
+    pub(super) fn shard_stamp_hook(&self) -> Option<ShardStampHook> {
+        self.shard_stamp_router.read().clone()
     }
 
     pub(super) fn shard_project_hook(&self) -> Option<ShardProjectHook> {

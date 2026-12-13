@@ -31,6 +31,8 @@ mod quota_enforcement;
 mod rdb_rpc;
 #[path = "integration/runtime_features.rs"]
 mod runtime_features;
+#[path = "integration/s3_event_outbox.rs"]
+mod s3_event_outbox;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
 #[path = "integration/shield_sync.rs"]

@@ -1,6 +1,7 @@
 //! Trusted embedded-owner publication. No cross-service transaction or durability shortcut.
 use crate::{MetadataStore, format::*};
 use contracts::branch_cow::HistoryChangeKind;
+use contracts::s3_events::{S3EventPublicationSource, S3EventSeqGuard};
 use model::*;
 
 pub enum NativeCommit {
@@ -20,6 +21,7 @@ impl MetadataStore {
     pub fn checkpoint_object_cost(
         &self,
         object: &ObjectInfo,
+        source: Option<&S3EventPublicationSource>,
     ) -> Result<(volume::budget::WriteCost, volume::budget::WriteCost)> {
         let ObjectReference::Blob(receipt) = &object.reference else {
             return Err(Error::corruption(
@@ -38,10 +40,23 @@ impl MetadataStore {
             operations: 6,
             bytes: 3 * (obj_reg_key + op_reg_key) + 4 * reg_val,
         };
+        let extra_s3_evt = if let Some(source) = source {
+            volume::budget::WriteCost {
+                operations: 1,
+                bytes: 128
+                    + object.key.len()
+                    + source.bucket.len()
+                    + source.principal.len()
+                    + 256
+                    + contracts::s3_events::codec::MAX_CONTENT_TYPE_BYTES,
+            }
+        } else {
+            volume::budget::WriteCost::default()
+        };
         let row_cost = volume::budget::WriteCost {
             operations: 6,
             bytes: 3 * (obj_key_len + op_key_len) + 2 * value,
-        };
+        } + extra_s3_evt;
         Ok((reg_cost, row_cost))
     }
 
@@ -208,6 +223,12 @@ impl MetadataStore {
             let delta =
                 contracts::ops::signed_usage_delta(object.receipt.logical_bytes, post_prev_size);
             self.stage_dataset_bytes_delta(&tx, request.dataset_id, delta)?;
+            let _s3_event_guard = self.stage_s3_created_event_in(
+                &tx,
+                object,
+                &request.application_metadata,
+                contracts::s3_events::ObjectCreatedKind::CompleteMultipartUpload,
+            )?;
             tx.commit()?;
         }
         Ok(result)
@@ -241,6 +262,7 @@ impl MetadataStore {
         let (previous, prev_size, preimage) = target.previous_state(&tx, &encoded, capture_cow)?;
         let receipt = prepare(&tx)?;
         let dataset = target.dataset;
+        let metadata_bytes = target.metadata;
         let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
         if let NativeCommit::Published(ref object) = result {
             if let Some(pre) = preimage {
@@ -248,6 +270,14 @@ impl MetadataStore {
             }
             let delta = contracts::ops::signed_usage_delta(object.receipt.logical_bytes, prev_size);
             self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+            let kind = if source.is_some() {
+                contracts::s3_events::ObjectCreatedKind::Copy
+            } else {
+                contracts::s3_events::publication_kind()
+                    .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put)
+            };
+            let _s3_event_guard =
+                self.stage_s3_created_event_in(&tx, object, metadata_bytes, kind)?;
             tx.commit()?;
         }
         Ok(result)
@@ -258,6 +288,8 @@ impl MetadataStore {
         &self,
         raw: volume::Transaction<'store>,
         object: &ObjectInfo,
+        source: Option<&S3EventPublicationSource>,
+        event_guards: &mut Vec<S3EventSeqGuard>,
         prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
     ) -> Result<volume::Transaction<'store>> {
         let tx = self.database.adopt_native_write(raw)?;
@@ -327,6 +359,15 @@ impl MetadataStore {
         }
         if let Some(preimage) = preimage {
             self.stage_cow_preimages(&tx, &[preimage])?;
+        }
+        if let Some(source) = source {
+            event_guards.push(self.stage_s3_creation(
+                &tx,
+                receipt,
+                &object.key,
+                &object.application_metadata,
+                source,
+            )?);
         }
         let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
         if delta != 0 {

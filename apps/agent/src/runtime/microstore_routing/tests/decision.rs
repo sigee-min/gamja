@@ -142,7 +142,7 @@ fn with_promotion<T, U>(
             client: p,
         }],
     )?;
-    follower.router.replace_quorum_all(&next);
+    follower.router.replace_quorum_all(&next)?;
     let after = tables(&follower);
     promoted(&after, state)?;
     next.shutdown();

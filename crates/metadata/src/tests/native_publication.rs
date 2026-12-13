@@ -445,9 +445,13 @@ fn checkpoint_settles_only_matching_committed_operation_after_an_overwrite() -> 
     assert_eq!((first.generation, second.generation), (1, 2));
 
     let checkpoint = |object: &ObjectInfo| {
-        store.stage_native_object(raw_store.begin_write()?, object, |_| {
-            panic!("replay must not prepare or publish Blob data")
-        })
+        store.stage_native_object(
+            raw_store.begin_write()?,
+            object,
+            None,
+            &mut Vec::new(),
+            |_| panic!("replay must not prepare or publish Blob data"),
+        )
     };
     checkpoint(&first)?.commit()?;
     let head = store.head(dataset, "item")?;

@@ -3,8 +3,12 @@ use super::{
     service::GatewayService,
 };
 use crate::{FunctionGatewayConfig, auth_sigv4, s3_code::S3CodeClient};
-use auth::sigv4::SigV4Request;
+use auth::{
+    authz::{ServiceInvocationClaims, VerifiedServiceInvocation, mint_service_principal},
+    sigv4::SigV4Request,
+};
 use bytes::Bytes;
+use contracts::s3_events::{FUNCTION_S3_EVENT_INVOKE_PATH, FunctionS3EventInvocation};
 use function::{
     FunctionError,
     aws::{
@@ -117,7 +121,20 @@ impl FunctionGatewayApp {
                 Ok(permit) => permit,
                 Err(rej) => return plane_rejection_response(rej, &id),
             };
-            if !self.verifier.has_service_invocation_headers(&parts.headers) {
+            let verified_peer = gateway_kit::http::verified_peer(&parts.extensions);
+            let s3_event = parts.uri.path() == FUNCTION_S3_EVENT_INVOKE_PATH;
+            if s3_event {
+                if parts.method != Method::POST || parts.uri.query().is_some() {
+                    return LambdaHttpResponse::empty(http::StatusCode::NOT_FOUND);
+                }
+                if transport::authorize_function_s3_event(verified_peer).is_err() {
+                    return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+                }
+            } else if verified_peer
+                .is_some_and(|peer| peer.role == contracts::controller::PeerRole::Agent)
+            {
+                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+            } else if !self.verifier.has_service_invocation_headers(&parts.headers) {
                 match timeout_at(
                     deadline,
                     self.verifier.has_active_credential(&parts.headers),
@@ -186,8 +203,13 @@ impl FunctionGatewayApp {
             // Keep tracking invocations and writes if the connection drops or the response times out.
             let task = tokio::spawn(with_request_id_span(req_id, async move {
                 let mut body_permit = body_permit;
-                self.dispatch(preauth, req, req_id, transport, &mut body_permit)
-                    .await
+                if s3_event {
+                    self.dispatch_s3_event(preauth, req, req_id, transport)
+                        .await
+                } else {
+                    self.dispatch(preauth, req, req_id, transport, &mut body_permit)
+                        .await
+                }
             }));
             match timeout_at(deadline, task).await {
                 Ok(Ok(response)) => response,
@@ -327,6 +349,86 @@ impl FunctionGatewayApp {
                 return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
             }
         };
+        self.dispatch_verified_service(preauth, matched, req_id, transport, verified)
+            .await
+    }
+
+    async fn dispatch_s3_event(
+        &self,
+        preauth: PreAuthPermit,
+        matched: MatchedRequest,
+        req_id: contracts::RequestId,
+        transport: gateway_kit::security::FrontDoorTransport,
+    ) -> LambdaHttpResponse {
+        let req = matched.request();
+        let invocation: FunctionS3EventInvocation = match serde_json::from_slice(&req.body) {
+            Ok(invocation) => invocation,
+            Err(_) => {
+                return LambdaHttpResponse::error(
+                    &FunctionError::invalid("invalid S3 event invocation"),
+                    &req.request_id,
+                );
+            }
+        };
+        if contracts::validation::validate_bucket_name(&invocation.bucket).is_err() {
+            return LambdaHttpResponse::error(
+                &FunctionError::invalid("invalid S3 source bucket"),
+                &req.request_id,
+            );
+        }
+        let Some(source_account) = invocation.source_account.clone() else {
+            return LambdaHttpResponse::error(
+                &FunctionError::AccessDenied("OwnerUnverified".into()),
+                &req.request_id,
+            );
+        };
+        let service_principal = "s3.amazonaws.com";
+        let principal = match mint_service_principal(service_principal, &source_account) {
+            Ok(principal) => principal,
+            Err(_) => {
+                return LambdaHttpResponse::error(
+                    &FunctionError::AccessDenied("OwnerUnverified".into()),
+                    &req.request_id,
+                );
+            }
+        };
+        let verified = VerifiedServiceInvocation {
+            principal,
+            claims: ServiceInvocationClaims {
+                service_principal: service_principal.to_owned(),
+                source_arn: invocation.source_bucket_arn(),
+                source_account,
+            },
+        };
+        let target = model::encoding::uri_encode(invocation.function_arn.as_bytes());
+        let mut req = LambdaHttpRequest {
+            request_id: req.request_id.clone(),
+            method: Method::POST,
+            path: format!("/2015-03-31/functions/{target}/invocations"),
+            query: String::new(),
+            headers: http::HeaderMap::new(),
+            body: Bytes::from(invocation.payload_json),
+        };
+        req.headers.insert(
+            X_AMZ_INVOCATION_TYPE,
+            http::HeaderValue::from_static("Event"),
+        );
+        let req = MatchedRequest::new(req);
+        if let Err(error) = req.body_limit(self.service.policy(), Some(req.request().body.len() as u64)) {
+            return LambdaHttpResponse::error(&error, &req_id.to_string());
+        }
+        self.dispatch_verified_service(preauth, req, req_id, transport, verified)
+            .await
+    }
+
+    async fn dispatch_verified_service(
+        &self,
+        preauth: PreAuthPermit,
+        matched: MatchedRequest,
+        req_id: contracts::RequestId,
+        transport: gateway_kit::security::FrontDoorTransport,
+        verified: VerifiedServiceInvocation,
+    ) -> LambdaHttpResponse {
         let source_ns = verified.claims.source_account.clone();
         let classified = match matched.classify(self.service.region(), &source_ns) {
             Ok(c) => c,
@@ -383,7 +485,7 @@ fn deadline_error() -> FunctionError {
     FunctionError::Service("Lambda gateway request timed out".into())
 }
 
-/// Serve `:8087` HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayS3` event push).
+/// Serve the Function API and its peer mTLS S3 event route.
 pub async fn serve_http(
     listener: TcpListener,
     tls: Option<ClusterTlsSlot>,
@@ -399,6 +501,7 @@ pub async fn serve_http(
         HttpServerConfig::api(max_connections, header_timeout, drain_timeout).with_allowed_roles([
             contracts::controller::PeerRole::Edge,
             contracts::controller::PeerRole::GatewayS3,
+            contracts::controller::PeerRole::Agent,
         ]),
         stopping,
         move |request, peer| {

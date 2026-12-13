@@ -9,7 +9,7 @@ use crate::{
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
     table_store::AuthRecordMutation,
 };
-use contracts::containers::BucketInstance;
+use contracts::{containers::BucketInstance, s3_events::S3EventOwner};
 use model::{Error, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -124,7 +124,7 @@ impl Registry {
 pub(crate) struct Admission {
     pub(crate) grant: Arc<Grant>,
     // Only a new registration carries its initial read. Hits never read.
-    pub(crate) initial: Option<Option<ResourcePolicyRecord>>,
+    pub(crate) initial: Option<(Option<ResourcePolicyRecord>, S3EventOwner)>,
 }
 
 fn update_owner(owner: &BucketOwnerRecord, raw: &Vec<u8>) -> Result<AuthRecordMutation> {
@@ -214,11 +214,11 @@ impl AuthzStore {
         if !registered {
             return Ok(None);
         }
-        let initial = self.resource_policy_for(bucket, Some(instance))?;
+        let initial = self.publication_snapshot(bucket, Some(instance))?;
         let grant = Arc::new(Grant {
             holder,
             instance,
-            revision: initial.as_ref().map_or(0, |row| row.revision),
+            revision: initial.0.as_ref().map_or(0, |row| row.revision),
         });
         slot.draining = false;
         slot.grant = Some(grant.clone());

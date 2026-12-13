@@ -217,6 +217,40 @@ impl AuthzStore {
         Ok(Some(row))
     }
 
+    /// One fenced read of the admitted instance. Never combine a partial
+    /// response with another read, even if only the owner was deferred.
+    pub(in crate::authz) fn publication_snapshot(
+        &self,
+        bucket: &str,
+        instance: Option<BucketInstance>,
+    ) -> Result<(Option<ResourcePolicyRecord>, contracts::s3_events::S3EventOwner)> {
+        use contracts::s3_events::S3EventOwner;
+        validate_bucket_name(bucket)?;
+        let key = resource_s3_key(bucket);
+        let owner_key = bucket_owner_s3_key(bucket);
+        let rows = self.resources.load_snapshot_pair(&key, &owner_key)?;
+        let policy = rows.get(&key).map(|raw| super::decode_json(raw)).transpose()?;
+        if let Some(row) = &policy {
+            verify_binding(bucket, row, instance)?;
+        }
+        let Some(raw) = rows.get(&owner_key) else {
+            return Ok((policy, S3EventOwner::Unverified));
+        };
+        let owner: BucketOwnerRecord = super::decode_json(raw)?;
+        if owner.state != BucketOwnerState::Active || instance.is_none() {
+            return Ok((policy, S3EventOwner::Unverified));
+        }
+        let active = owner.active_instance(bucket)?;
+        if Some(active) != instance {
+            return Err(Error::Unauthorized);
+        }
+        validate_namespace(&owner.owner_namespace)?;
+        Ok((policy, S3EventOwner::Verified {
+            namespace: owner.owner_namespace,
+            bucket_generation: format!("{}:{}", active.id(), active.owner_generation),
+        }))
+    }
+
     pub fn put_resource_policy(
         &self,
         actor: &ActorAuthority,

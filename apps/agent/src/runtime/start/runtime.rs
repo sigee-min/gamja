@@ -31,6 +31,7 @@ struct AgentMetricsSource {
     rpc: Arc<RpcMetrics>,
     table: Arc<super::super::microstore_routing::MicroStoreTableRouter>,
     live_events_ring: Arc<LiveEventRing>,
+    s3_events: Arc<crate::runtime::s3_events::S3EventDispatcherMetrics>,
 }
 
 impl MetricsSource for AgentMetricsSource {
@@ -72,6 +73,7 @@ impl MetricsSource for AgentMetricsSource {
              {EVENTS_RING_DROPPED_TOTAL_METRIC} {dropped}\n"
         );
         metrics.push_str(&pool::approval::Runtime::table_kv_projection_openmetrics());
+        metrics.push_str(&self.s3_events.render_openmetrics());
         Some(metrics)
     }
 }
@@ -136,6 +138,8 @@ pub(super) fn start_rpc_and_metrics(
         data.table_router.attach_decision_cluster(repl)?;
         repl.attach_peer_pool(Arc::clone(&storage.peer_pool))?;
         repl.startup_follower_catchup()?;
+    } else {
+        storage.microstore_router.migrate_s3_descriptors_all()?;
     }
 
     if let Some(handle) = &storage.bootstrap_handle
@@ -168,6 +172,9 @@ pub(super) fn start_rpc_and_metrics(
     let server = start_multiplex_tls(server_cfg, services, cert, key, ca)?;
     data.table_router
         .attach_auto_rag_runtime(server.runtime_handle().clone());
+    repl_shield
+        .s3_event_dispatcher
+        .attach_tokio_handle(server.runtime_handle().clone());
     let rpc_addr = server.address();
     let rpc_metrics: Arc<RpcMetrics> = server.rpc_metrics();
     rpc_agent_admin.attach_rpc_metrics(rpc_metrics.clone());
@@ -186,6 +193,7 @@ pub(super) fn start_rpc_and_metrics(
             rpc: rpc_metrics.clone(),
             table: data.table_router.clone(),
             live_events_ring: Arc::clone(&data.live_events_ring),
+            s3_events: Arc::clone(repl_shield.s3_event_dispatcher.metrics()),
         });
         let handle = start_metrics_server(metrics_bind, source)?;
         let bound = handle.address();
@@ -293,6 +301,9 @@ pub(super) fn spawn_background_workers(
         .unwrap_or_default();
     data.table_router
         .spawn_retirement_worker(&workers, signal)?;
+
+    // Supervised per-shard durable S3 object-event outbox dispatchers (`\x82s3evt/`).
+    repl_shield.s3_event_dispatcher.spawn_workers(&workers)?;
 
     // Supervised RDB maintenance worker: reaps idle-in-transaction sessions (releasing row locks
     // and TOAST extents) and drains committed undelivered SQS outbox records on startup + periodically.

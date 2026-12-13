@@ -7,6 +7,7 @@ use super::super::{
         MicroStoreObjectRouter, MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
+    s3_events::{HttpFunctionEventInvoker, S3EventDispatcherRuntime, S3EventSubscriberRegistry},
     shield::AgentShieldRuntime,
     telemetry::AgentTelemetryEngine,
 };
@@ -30,7 +31,7 @@ use contracts::{
     routing::ShardId,
     table::TablePort,
 };
-use model::{Error, Result};
+use model::Result;
 use parking_lot::Mutex;
 use std::{
     sync::{Arc, atomic::AtomicU32},
@@ -64,12 +65,15 @@ pub(super) struct DataServices {
     pub(super) live_events_ring: Arc<contracts::events::LiveEventRing>,
     branch_router: Arc<MicroStoreBranchRouter>,
     pub(super) stack_branch: Arc<StackBranchService>,
+    pub(super) autorag_rpc: Arc<AgentAutoRagRpc>,
+    pub(super) s3_event_registry: Arc<S3EventSubscriberRegistry>,
 }
 
 pub(super) struct ReplicationAndShield {
     pub(super) replication: Option<Arc<ReplicationCluster>>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) admin: Arc<AgentAdminService>,
+    pub(super) s3_event_dispatcher: Arc<S3EventDispatcherRuntime>,
 }
 
 pub(super) fn init_data_services(
@@ -92,6 +96,38 @@ pub(super) fn init_data_services(
         storage.root_files.clone(),
         uploads.clone(),
     )?;
+
+    let platform_tables =
+        contracts::table::PlatformTableClient::from_unified(Arc::clone(&table_router));
+    let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
+    let controller_enabled = storage
+        .bootstrap_handle
+        .as_ref()
+        .and_then(|handle| handle.controller())
+        .is_some();
+    let s3_event_registry = Arc::new(S3EventSubscriberRegistry::new(
+        catalog.clone(),
+        platform_tables.clone(),
+        Arc::clone(&autorag_rpc),
+        controller_enabled,
+    ));
+    s3_event_registry.refresh()?;
+    router.attach_s3_event_subscribers(s3_event_registry.lookup_view())?;
+    let reg_on_notif = Arc::downgrade(&s3_event_registry);
+    table_router.attach_s3_notifications_hook(Arc::new(move || {
+        if let Some(reg) = reg_on_notif.upgrade() {
+            let _ = reg.refresh();
+        }
+    }));
+    let reg_on_policy = Arc::downgrade(&s3_event_registry);
+    autorag_rpc.attach_policy_change_hook(Arc::new(move || {
+        if let Some(reg) = reg_on_policy.upgrade() {
+            let _ = reg.refresh();
+        }
+    }));
+    // Release deferred approval checkpoints only after every shard's MetadataStore has the
+    // hydrated subscriber registry attached, so replayed journal entries emit outbox events.
+    storage.approval_workers.enable_checkpoints();
 
     let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone())?);
 
@@ -213,6 +249,8 @@ pub(super) fn init_data_services(
             live_events_ring,
             branch_router,
             stack_branch,
+            autorag_rpc,
+            s3_event_registry,
         },
         services,
     ))
@@ -260,29 +298,6 @@ struct OpenedTableServices {
     services: TableServices,
 }
 
-fn load_auto_rag_providers()
--> Result<std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig>> {
-    let Some(path) = std::env::var_os(model::env::AGENT_AUTO_RAG_PROVIDERS_FILE) else {
-        return Ok(std::collections::BTreeMap::new());
-    };
-    let raw = model::fs::read_bounded(
-        std::path::Path::new(&path),
-        contracts::validation::MAX_CONFIG_BYTES,
-    )?;
-    let providers: std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig> =
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::InvalidArgument("invalid agent Auto-RAG providers file".into()))?;
-    for (id, endpoint) in &providers {
-        contracts::validation::validate_identifier(
-            id,
-            contracts::auto_rag::MAX_AUTO_RAG_PROVIDER_ID_BYTES,
-            "invalid Auto-RAG provider ID in agent configuration",
-        )?;
-        endpoint.validate()?;
-    }
-    Ok(providers)
-}
-
 fn open_table_services(
     config: &AgentConfig,
     storage: &StoragePlane,
@@ -299,7 +314,7 @@ fn open_table_services(
             .replication
             .as_ref()
             .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
-        auto_rag_providers: Arc::new(load_auto_rag_providers()?),
+        auto_rag_providers: Arc::new(super::providers::load_auto_rag_providers()?),
         enrolled: storage.bootstrap_handle.is_some(),
         ..TableRuntimeConfig::default()
     };
@@ -514,7 +529,7 @@ pub(super) fn init_replication_and_shield(
 
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
-    let auto_rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    let auto_rag_rpc = Arc::clone(&data.autorag_rpc);
     let branch_rpc = Arc::new(AgentBranchRpc::new(
         Arc::clone(&data.branch_router),
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
@@ -530,6 +545,25 @@ pub(super) fn init_replication_and_shield(
             .auto_rag()
             .attach_branch_reader(Arc::downgrade(&branch_reader));
     }
+    let http_invoker = config
+        .network
+        .s3_function_endpoint
+        .as_deref()
+        .map(|endpoint| {
+            HttpFunctionEventInvoker::new(endpoint, storage.cluster_tls.clone()).map(Arc::new)
+        })
+        .transpose()?;
+    let s3_event_dispatcher = Arc::new(S3EventDispatcherRuntime::new(
+        Arc::clone(&storage.microstore_router),
+        Arc::clone(&data.s3_event_registry),
+        Arc::clone(&auto_rag_rpc),
+        http_invoker,
+        storage
+            .bootstrap_handle
+            .as_ref()
+            .and_then(|handle| handle.controller())
+            .cloned(),
+    ));
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
     let admin = Arc::new(AgentAdminService {
@@ -577,6 +611,7 @@ pub(super) fn init_replication_and_shield(
             replication,
             shield,
             admin,
+            s3_event_dispatcher,
         },
         services,
     ))
