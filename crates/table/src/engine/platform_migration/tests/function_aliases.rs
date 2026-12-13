@@ -381,7 +381,11 @@ fn migration_fences_staged_writes_and_prepared_pages_across_takeover() -> Result
     };
     for (i, driver) in cluster.primary_engines.iter().enumerate() {
         seed_legacy_aliases(driver);
-        let peer = TableEngine::new(driver.store.clone(), driver.slab_port().clone());
+        let peer = TableEngine::new(
+            driver.store.clone(),
+            driver.slab_port().clone(),
+            driver.branch_frame_format.clone(),
+        );
         let plan = peer.prepare_query(&query)?;
         let scan_plan = peer.prepare_scan(&scan)?;
         let stage = || -> Result<_> {
