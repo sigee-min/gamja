@@ -4,7 +4,7 @@
 //! in `gamja-gw-function`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::support::{FUNCTIONS, Fixture, PassRole, ROLE, assert_status};
+use super::support::{FUNCTIONS, FixedClock, Fixture, PassRole, ROLE, assert_status};
 use auth::{Authority, Config};
 use contracts::table::PlatformTableClient;
 use gamja_gw_function::FunctionGatewayConfig;
@@ -15,14 +15,6 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
 };
-
-struct FixedClock(u64);
-
-impl model::time::Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        self.0
-    }
-}
 
 fn config_with_plane(wire: PlaneIsolationLimitsWire) -> FunctionGatewayConfig {
     let mut cfg = FunctionGatewayConfig::default();

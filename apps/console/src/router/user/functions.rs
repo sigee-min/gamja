@@ -6,13 +6,14 @@ use crate::{
         UserRouterState,
         codec::{parse_json, parse_optional_json, to_val},
     },
+    shared::auth_gate::{authorize_action, ensure_security_fresh},
     user_ops::{ApiResult, UserApiError},
 };
 use auth::{
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
     sts::{TemporaryCredentials, UserStsScope},
 };
-use contracts::headers::amz;
+use contracts::{authz::Arn, headers::amz, iam_actions::lambda};
 use function::{
     aws::{
         dlq_router::GAMJA_FUNCTION_TARGET_PREFIX,
@@ -167,6 +168,20 @@ impl FunctionClient<'_> {
                     body,
                 )?)
                 .await
+            }
+            "dead-letters/permission" => {
+                // Resolve the same tenant as the trace stream even without ListFunctions.
+                ensure_security_fresh(&self.router.cfg.security_sync)?;
+                let authority = &self.router.authority;
+                let auth = self.ctx.auth;
+                let (_, namespace) =
+                    super::events_stream::resolve_caller_scope(authority, auth).await?;
+                let filter: ListDeadLettersRequest = parse_json(body)?;
+                let name = filter.function.as_deref().unwrap_or("*");
+                let resource = Arn::function(self.region, &namespace, name, None).to_gamja_arn();
+                let action = lambda::REDRIVE_DEAD_LETTERS;
+                let allowed = authorize_action(authority, auth, action, &resource).await?;
+                Ok(json!({"resource": resource, "action": action, "allowed": allowed}))
             }
             "dead-letters/list" => {
                 self.json::<ListDeadLettersResponse>(GatewayRequest::target::<

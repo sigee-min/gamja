@@ -17,6 +17,8 @@ mod id_vault;
 mod plane_isolation;
 #[path = "e2e_function/s3_code.rs"]
 mod s3_code;
+#[path = "e2e_function/schedule.rs"]
+mod schedule;
 #[path = "e2e_function/support.rs"]
 mod support;
 
@@ -27,6 +29,15 @@ use function::aws::wire::{
 use http::{Method, StatusCode};
 use serde_json::json;
 use support::{FUNCTIONS, Fixture, PassRole, ROLE, UNTRUSTED_ROLE, assert_status, json_body, zip};
+
+fn sandbox_worker() -> function::runtime::SandboxWorkerSpec {
+    function::runtime::SandboxWorkerSpec {
+        program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-function")),
+        args: vec!["_sandbox-worker".into()],
+        denied_read_paths: Vec::new(),
+        extra_env: Vec::new(),
+    }
+}
 
 const SIMPLE: &str = "exports.handler = () => true;";
 const OK: StatusCode = StatusCode::OK;

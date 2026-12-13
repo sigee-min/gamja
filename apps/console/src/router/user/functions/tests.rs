@@ -1,21 +1,19 @@
 use super::*;
 use crate::{
-    console_http::{ConsoleHttpHandler, MockIdp, oidc_trust, upsert_role},
-    router::{RouterConfig, UserRouterParams, start_user_router},
+    console_http::{MockIdp, oidc_trust, upsert_role},
+    function_fixture::start_function_console,
     shared::tests::test_tables,
     test_mtls,
-    user_ops::fixture_user_ops,
 };
 use auth::{Authority, sigv4::SigV4Request, sts::IssueUserStsRequest};
 use bytes::Bytes;
 use contracts::iam_actions::{lambda, s3};
 use function::aws::{LambdaHttpRequest, LambdaHttpResponse, classify_request};
-use gateway_kit::security::SecuritySyncTracker;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use std::{cell::OnceCell, convert::Infallible, sync::Arc, time::Duration};
+use std::{cell::OnceCell, convert::Infallible, time::Duration};
 use streaming::net::accept_resilient;
 use tokio::net::TcpListener;
 use transport::{
@@ -330,10 +328,7 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
             tls.pool_cfg(),
         )
         .unwrap();
-        let mut ops = fixture_user_ops(auth.clone(), pool).unwrap();
-        ops.endpoints.function = Some(format!("https://{}", lambda.local_addr().unwrap()));
-        ops.endpoints.s3 = Some(format!("https://{}", s3.local_addr().unwrap()));
-        ops.function_http = HttpClient::new(HttpClientConfig {
+        let http = HttpClient::new(HttpClientConfig {
             tls: TlsMode::Custom(
                 pki::tls::client(&tls.ca, &tls.cli_cert, &tls.cli_key)
                     .unwrap()
@@ -343,31 +338,42 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
             ..Default::default()
         })
         .unwrap();
-        let server = start_user_router(UserRouterParams {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            authority: auth.clone(),
-            console_http: Arc::new(ConsoleHttpHandler {
-                authority: auth.clone(),
-                containers: None,
-                user_catalog: None,
-                user_objects: None,
-                user_files: None,
-                user_usage: None,
-                uploads: None,
-                user_registry: None,
-            }),
-            user_ops: Arc::new(ops),
-            cfg: RouterConfig {
-                public_origin: public_origin.clone(),
-                security_sync: Arc::new(SecuritySyncTracker::new(model::time::now_ms(), 120_000)),
-            },
-            function_region: REGION.into(),
-            drain_timeout: Duration::from_secs(1),
-            tls: None,
-        })
+        let server = start_function_console(
+            auth.clone(),
+            pool,
+            public_origin.clone(),
+            REGION,
+            format!("https://{}", lambda.local_addr().unwrap()),
+            Some(format!("https://{}", s3.local_addr().unwrap())),
+            http,
+        )
         .await
         .unwrap();
         let browser = HttpClient::new(Default::default()).unwrap();
+        for (input, target) in [(json!({}), "*"), (json!({"function":"demo"}), "demo")] {
+            let request = HttpRequest::post(format!(
+                "http://{}/console/api/user/functions/dead-letters/permission",
+                server.local_addr()
+            ))
+            .header("origin", &public_origin)
+            .unwrap()
+            .header("cookie", &format!("gamja_session={}", session.cookie))
+            .unwrap()
+            .header("x-csrf-token", &session.csrf_token)
+            .unwrap()
+            .json(&input)
+            .unwrap();
+            let response = browser.send(request).await.unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.json::<Value>().unwrap(),
+                json!({
+                    "resource": format!("arn:gamja:function:{REGION}:root:function:{target}"),
+                    "action": lambda::REDRIVE_DEAD_LETTERS,
+                    "allowed": allowed
+                })
+            );
+        }
         for case in cases() {
             let gateway = Gateway {
                 auth: &auth,
@@ -402,6 +408,20 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
                     _ = async { loop { drop(accept_resilient(listener).await); } } => unreachable!(),
                 };
                 assert_eq!(failed.status, 502, "{}", case.route);
+            }
+            if case.action == lambda::CREATE_EVENT_SOURCE_MAPPING {
+                // A valid local admin session has no external role to narrow for Function STS.
+                let local = request
+                    .clone()
+                    .header("cookie", &format!("gamja_session={}", admin.cookie))
+                    .unwrap()
+                    .header("x-csrf-token", &admin.csrf_token)
+                    .unwrap();
+                let denied = gateway
+                    .exchange(&browser, local, &acceptor, &lambda, &s3)
+                    .await;
+                assert_eq!(denied.status, 401);
+                assert!(gateway.credentials.get().is_none());
             }
             let mut missing_csrf = request.clone();
             missing_csrf.headers.remove("x-csrf-token");
