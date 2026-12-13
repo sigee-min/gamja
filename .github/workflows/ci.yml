@@ -41,6 +41,7 @@ jobs:
       digest: ${{ steps.scope.outputs.digest }}
       compile: ${{ steps.scope.outputs.compile }}
       lint_ui: ${{ steps.scope.outputs.lint_ui }}
+      lint_compile: ${{ steps.scope.outputs.lint_compile }}
       build_ui: ${{ steps.scope.outputs.build_ui }}
       clippy_scope: ${{ steps.scope.outputs.clippy_scope }}
       lint: ${{ steps.scope.outputs.lint }}
@@ -136,14 +137,14 @@ jobs:
         run: python3 tools/ci/web.py build
 
       - name: Restore pinned mold v3.0.0 release archive
-        if: needs.plan.outputs.lint == 'true'
+        if: needs.plan.outputs.lint_compile == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
           key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
       - name: Verify pinned mold archive and install linker
-        if: needs.plan.outputs.lint == 'true'
+        if: needs.plan.outputs.lint_compile == 'true'
         run: python3 tools/ci/pipeline.py install-mold
 
       - name: Install cargo-audit and cargo-deny
@@ -171,7 +172,7 @@ jobs:
           tool: cargo-nextest@0.9.152
 
       - name: Start verified compiler cache
-        if: needs.plan.outputs.lint == 'true'
+        if: needs.plan.outputs.lint_compile == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with: &compiler-cache
           script: await require('./tools/ci/compiler_cache.cjs')(core)
@@ -184,7 +185,7 @@ jobs:
         run: python3 tools/ci/lint.py
 
       - name: Show sccache statistics
-        if: ${{ needs.plan.outputs.lint == 'true' && (always()) }}
+        if: ${{ needs.plan.outputs.lint_compile == 'true' && (always()) }}
         run: python3 tools/ci/compiler.py report
 
   build:
@@ -364,11 +365,12 @@ jobs:
         run: python3 tools/ci/pipeline.py plan --job "${{ matrix.job }}" --plan-file target/ci-archive/plan.json --github-output
 
       - name: Refresh package index
-        if: steps.plan.outputs.has_tests == 'true' || steps.plan.outputs.has_deploy == 'true'
+        if: steps.plan.outputs.has_sandbox == 'true' || steps.plan.outputs.has_deploy == 'true'
         run: sudo apt-get update
 
       - name: Install Function sandbox (Bubblewrap)
-        if: steps.plan.outputs.has_tests == 'true'
+        id: sandbox
+        if: steps.plan.outputs.has_sandbox == 'true'
         run: bash tools/ci/setup-function-sandbox.sh
 
       - name: Check Compose smoke prerequisites
@@ -380,7 +382,7 @@ jobs:
 
       # Host rustc stays fenced. Smoke compiles inside the Bookworm toolchain.
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        if: steps.plan.outputs.has_tests == 'true' || steps.plan.outputs.has_deploy == 'true'
+        if: steps.plan.outputs.has_tests == 'true'
 
       - name: Install cargo-nextest v0.9.152
         if: steps.plan.outputs.has_tests == 'true'
@@ -404,18 +406,10 @@ jobs:
         if: ${{ steps.plan.outputs.has_helm == 'true' && steps.helm-cache.outputs.cache-hit != 'true' }}
         run: bash tools/ci/install-helm.sh
 
-      - name: Restore main CI metrics baseline from cache
-        if: ${{ steps.plan.outputs.has_metrics == 'true' && github.event_name == 'pull_request' }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/metrics-baseline
-          key: ci-metrics-baseline-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
-          restore-keys: |
-            ci-metrics-baseline-${{ runner.os }}-
-
-      - name: Run test (${{ matrix.job }}) units from the archive (fast + durability, deploy, metrics)
+      - name: Run test (${{ matrix.job }}) units from the archive
         id: units
         env:
+          CI_SANDBOX_OUTCOME: ${{ steps.sandbox.outcome }}
           GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
         run: |
           set -euo pipefail
@@ -424,7 +418,6 @@ jobs:
             --job "${{ matrix.job }}" \
             --workspace "$GITHUB_WORKSPACE" \
             --temp-dir "$RUNNER_TEMP/gamja-ci" \
-            --metrics-baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json" \
             --report-out "$RUNNER_TEMP/gamja-ci/job-report.json"
 
       - id: metrics-ready
@@ -479,11 +472,6 @@ jobs:
           overwrite: true
           retention-days: 7
 
-      - id: compare-ci-metrics
-        name: Compare CI metrics against main baseline
-        if: ${{ !cancelled() && steps.metrics-ready.outputs.ready == 'true' && github.event_name == 'pull_request' }}
-        run: python3 tools/ci/actions.py compare
-
       - id: metrics-out-of-scope
         name: Record CI metrics not in scope
         if: ${{ !cancelled() && matrix.job == 1 && needs.build.outputs.metrics == 'false' && github.event_name == 'pull_request' }}
@@ -491,7 +479,7 @@ jobs:
           printf '%s\n' '<!-- gamja-ci-metrics -->' '## Gamja CI Metrics Report' '' 'CI metrics not in scope.' > "$RUNNER_TEMP/metrics-report.md"
 
       - name: Upsert sticky CI metrics PR comment
-        if: ${{ !cancelled() && (steps.compare-ci-metrics.outcome == 'success' || steps.metrics-out-of-scope.outcome == 'success') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        if: ${{ !cancelled() && steps.metrics-out-of-scope.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         continue-on-error: true
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:

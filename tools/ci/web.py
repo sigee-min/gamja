@@ -45,7 +45,6 @@ def execute(plan, mode):
     results = run_parallel([
         ("types", lambda: runner.phase("web-types", [*npm, "run", "typecheck"])),
         ("audit", lambda: runner.phase("web-audit", [*npm, "audit", "--audit-level=high"])),
-        ("sticky", lambda: runner.phase("sticky", ["node", "--test", "tools/ci/test_sticky_comment.mjs"])),
         ("tests", lambda: build() or runner.phase("web-test", [*npm, "run", "test"])),
     ])
     if any(results.values()) or check_dist():

@@ -110,7 +110,8 @@ def scoped_timings(timings: dict[str, Any], scope: dict[str, Any]) -> dict[str, 
         costs[DEPLOY_UNIT] = render + timings["smoke_secs"]
     return {
         **timings,
-        "units": {p: timings["units"][p] for p in packages},
+        "units": {p: timings["units"][p] if scope["full"] else
+                  dict(timings["units"][p], durability=0, durability_max=0) for p in packages},
         "fixed_units": costs,
         "metrics_hotpath": scope["metrics_hotpath"],
         "staged": bool(staged_binaries(scope)),
