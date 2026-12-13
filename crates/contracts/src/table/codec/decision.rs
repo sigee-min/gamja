@@ -14,8 +14,7 @@ impl DecisionRecord {
 
 impl Writer<'_> {
     pub(super) fn write_id(&mut self, id: &DecisionId) -> Result<()> {
-        self.buf.extend_from_slice(&id.scope);
-        self.buf.extend_from_slice(&id.transaction.0);
+        id.encode_into(self.buf);
         Ok(())
     }
     fn write_cursor(&mut self, cursor: &DecisionCursor) -> Result<()> {
@@ -33,7 +32,11 @@ impl Writer<'_> {
         self.write_id(&r.id)?;
         self.buf.extend_from_slice(&r.digest);
         self.u64(r.attempt);
-        self.vec(&r.participants, Self::write_participant)
+        self.vec(&r.participants, Self::write_participant)?;
+        self.vec(&r.groups, |w, g| {
+            w.buf.extend_from_slice(&g.0);
+            Ok(())
+        })
     }
     fn write_outcome(&mut self, o: &Outcome) -> Result<()> {
         self.bool(*o == Outcome::Commit);
@@ -109,10 +112,8 @@ impl Writer<'_> {
 
 impl Reader<'_> {
     pub(super) fn read_id(&mut self) -> Result<DecisionId> {
-        Ok(DecisionId {
-            scope: self.take()?,
-            transaction: TransactId(self.take()?),
-        })
+        let bytes = self.take::<{ DecisionId::ENCODED_LEN }>()?;
+        DecisionId::decode_from(&mut model::binary::ByteCursor::new(&bytes))
     }
     fn read_cursor(&mut self) -> Result<DecisionCursor> {
         Ok(DecisionCursor {
@@ -136,6 +137,9 @@ impl Reader<'_> {
             digest: self.take()?,
             attempt: self.u64()?,
             participants: self.read_participants()?,
+            groups: self.vec(MAX_TRANSACT_WRITE_ITEMS, |r| {
+                Ok(crate::replication::ReplicaGroupId(r.take()?))
+            })?,
         };
         r.validate()
             .map_err(|_| Error::corruption("invalid reservation"))?;

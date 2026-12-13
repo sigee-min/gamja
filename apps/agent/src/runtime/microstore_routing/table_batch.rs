@@ -6,14 +6,18 @@
 #![forbid(unsafe_code)]
 
 use super::table::MicroStoreTableRouter;
+use crate::lifecycle::ReplicationCluster;
 use crate::table_runtime::TableRuntime;
+use contracts::replication::ReplicaGroupId;
 use contracts::table::decision::*;
 use contracts::table::*;
 use model::{Error, Result};
+use std::sync::{OnceLock, Weak};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use transport::TableClient;
 use transport::table_2pc::{
     ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
 };
@@ -90,6 +94,7 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
             }
             let port: Arc<dyn TablePort> = self.0.table_port_for_runtime(eng);
             out.push(ResolvedTxAction {
+                group: None,
                 index,
                 table_id,
                 partition_id: self.0.config.partition_id,
@@ -187,6 +192,57 @@ impl MicroStoreTableRouter {
     }
 }
 
+type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
+
+#[derive(Default)]
+pub(super) struct DecisionRoutes {
+    replication: OnceLock<Weak<ReplicationCluster>>,
+    peer: OnceLock<Box<DecisionPeer>>,
+}
+
+impl DecisionRoutes {
+    pub(super) fn local(&self, group: ReplicaGroupId) -> Result<Option<DecisionAuthority>> {
+        self.replication
+            .get()
+            .map(|weak| {
+                let cluster = weak
+                    .upgrade()
+                    .ok_or_else(|| Error::outcome_unknown("replication stopped"))?;
+                Ok(DecisionAuthority {
+                    group,
+                    term: cluster.primary_term()?,
+                })
+            })
+            .transpose()
+    }
+
+    fn remote(&self, group: ReplicaGroupId) -> Result<TableClient> {
+        self.peer
+            .get()
+            .ok_or_else(|| Error::outcome_unknown("missing 2PC peer directory"))?(group)
+    }
+}
+
+impl MicroStoreTableRouter {
+    pub(crate) fn attach_decision_cluster(&self, cluster: &Arc<ReplicationCluster>) -> Result<()> {
+        self.decision_routes
+            .replication
+            .set(Arc::downgrade(cluster))
+            .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
+    }
+
+    /// Resolve the current leader on every contact, including post-restart redelivery.
+    pub fn attach_decision_peers(
+        &self,
+        peer: impl Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.decision_routes
+            .peer
+            .set(Box::new(peer))
+            .map_err(|_| Error::invalid_input("peer", "duplicate decision directory"))
+    }
+}
+
 // Engines live in the router cache. Keep only a weak edge back to that cache
 // so dropping the last router releases the stores and their worker handles.
 struct ParticipantAuthority {
@@ -195,7 +251,27 @@ struct ParticipantAuthority {
 }
 
 impl DecisionPort for ParticipantAuthority {
+    fn participant_group(&self) -> Option<ReplicaGroupId> {
+        Some(self.template.config.group_id)
+    }
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+        let target = request.id().and_then(|id| id.authority);
+        let local = self.template.decision_authority()?;
+        match (target, local) {
+            (Some(bound), Some(here)) if bound.group != here.group => {
+                return self
+                    .template
+                    .decision_routes
+                    .remote(bound.group)?
+                    .decision(request);
+            }
+            (Some(_), Some(_)) | (None, None) => (),
+            _ => {
+                return Err(Error::outcome_unknown(
+                    "missing or unexpected 2PC authority",
+                ));
+            }
+        }
         let mut router = self.template.clone();
         router.engines = self
             .engines
@@ -215,7 +291,7 @@ impl MicroStoreTableRouter {
 
     /// Continue even across empty buckets and revisit failed deliveries on the
     /// next pass. A reservation can expire before any participant prepares.
-    pub(super) fn recover_decisions(&self, cursor: &mut DecisionCursor) -> Result<usize> {
+    pub fn recover_decisions(&self, cursor: &mut DecisionCursor) -> Result<usize> {
         let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
         match self.get_table_schema_by_name(&name) {
             Err(Error::NotFound) => return Ok(0),
@@ -253,19 +329,30 @@ impl MicroStoreTableRouter {
                 r = winner;
             }
             let Some(outcome) = r.decision else { continue };
-            for p in &r.reservation.participants {
+            for (index, p) in r.reservation.participants.iter().enumerate() {
                 if r.acknowledged.binary_search(p).is_ok() {
                     continue;
                 }
                 let decision_id = r.reservation.id;
+                let remote;
+                let port: &dyn TablePort = match r.reservation.groups.get(index) {
+                    Some(&group) if group != self.config.group_id => {
+                        let Ok(client) = self.decision_routes.remote(group) else {
+                            continue;
+                        };
+                        remote = client;
+                        &remote
+                    }
+                    _ => self,
+                };
                 let result = match outcome {
-                    Outcome::Commit => self.commit_transact(&CommitTransactReq {
+                    Outcome::Commit => port.commit_transact(&CommitTransactReq {
                         decision_id,
                         table_id: p.table,
                         tx_id: p.action,
                         partition_id: p.partition,
                     }),
-                    Outcome::Abort => self.abort_transact(&AbortTransactReq {
+                    Outcome::Abort => port.abort_transact(&AbortTransactReq {
                         decision_id,
                         table_id: p.table,
                         tx_id: p.action,

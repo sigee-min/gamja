@@ -56,12 +56,20 @@ fn reserve(
         let DecisionReply::Record(current) = send(DecisionRequest::Lookup(requested.id))? else {
             return Err(uncertain());
         };
-        if current.reservation.id != requested.id || current.reservation.digest != requested.digest
+        if current.reservation.id.key() != requested.id.key()
+            || (requested.id.authority.is_some() && current.reservation.id != requested.id)
+            || current.reservation.digest != requested.digest
         {
             return Err(uncertain());
         }
         expected = current.reservation;
         reply = send(DecisionRequest::Reserve(expected.clone()))?;
+    }
+    // Only an unbound initial Reserve may learn the primary's durable identity.
+    if expected.id.authority.is_none()
+        && let DecisionReply::Record(r) | DecisionReply::Expired(r) = &reply
+    {
+        expected.id.authority = r.reservation.id.authority;
     }
     match reply {
         DecisionReply::Record(r) if r.reservation == expected => Ok((r, false)),
@@ -81,20 +89,32 @@ pub(super) fn coordinate(
     req: &TransactWriteReq,
     resolved: &[ResolvedTxAction],
 ) -> Result<(), Tx2pcError> {
-    let id = DecisionId::table(base);
+    let mut id = DecisionId::table(base);
     let mut attempt = 1;
     let mut advanced = false;
     let (jobs, mut record) = loop {
-        let jobs = entries(id, attempt, resolved);
-        let mut participants: Vec<_> = jobs.iter().map(|j| j.participant).collect();
-        participants.sort_unstable();
-        let reservation = Reservation {
+        let mut jobs = entries(id, attempt, resolved);
+        let mut routes: Vec<_> = jobs
+            .iter()
+            .zip(resolved)
+            .map(|(j, r)| (j.participant, r.group))
+            .collect();
+        routes.sort_unstable();
+        let participants = routes.iter().map(|r| r.0).collect();
+        let groups = routes.into_iter().filter_map(|r| r.1).collect();
+        let mut reservation = Reservation {
+            groups,
             id,
             digest,
             attempt,
             participants,
         };
         let (existing, expired) = reserve(authority, &reservation)?;
+        id = existing.reservation.id;
+        reservation.id = id;
+        for job in &mut jobs {
+            job.decision_id = id;
+        }
         if existing.settled() {
             if existing.decision == Some(Outcome::Commit) && !expired {
                 return Ok(());

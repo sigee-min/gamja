@@ -24,6 +24,7 @@ const TABLE_NAME_CACHE_CAP: usize = 4096;
 #[derive(Clone)]
 pub struct MicroStoreTableRouter {
     pub(super) router: Arc<MicroStoreRouter>,
+    pub(super) decision_routes: Arc<super::table_batch::DecisionRoutes>,
     pub(super) decision_clock: Arc<dyn model::time::Clock>,
     pub(super) config: TableRuntimeConfig,
     pub(super) slab: Arc<dyn SlabPort>,
@@ -51,6 +52,7 @@ impl MicroStoreTableRouter {
     ) -> Self {
         Self {
             router,
+            decision_routes: Arc::default(),
             decision_clock: Arc::new(model::time::SystemClock),
             config,
             slab,
@@ -433,6 +435,10 @@ impl StreamConsumerPort for MicroStoreTableRouter {
 }
 
 impl PartitionDirectoryPort for MicroStoreTableRouter {
+    fn decision_authority(&self) -> Result<Option<decision::DecisionAuthority>> {
+        self.decision_routes.local(self.config.group_id)
+    }
+
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.engine_for_table(table_id)?.get_table_schema(table_id)
     }

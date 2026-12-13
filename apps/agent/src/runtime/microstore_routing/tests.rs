@@ -690,6 +690,7 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
     let pid = PartitionId(7);
     let authority = super::table_batch::MicroStoreTx2pcResolver(&router);
     let reservation = Reservation {
+        groups: vec![],
         id: DecisionId::table(tx_id),
         digest: [5; 32],
         attempt: 1,

@@ -187,6 +187,7 @@ impl Tx2pcResolver for StaticResolver {
             .iter()
             .enumerate()
             .map(|(index, (pid, port))| ResolvedTxAction {
+                group: None,
                 index,
                 table_id: TableId(42),
                 partition_id: *pid,

@@ -26,9 +26,23 @@ use std::{collections::BTreeSet, sync::Arc};
 
 impl DecisionPort for PooledTableClient {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
-        self.primary_client()
-            .map_err(crate::table_2pc::decision::unknown)?
-            .decision(request)
+        let group = request.id().and_then(|id| id.authority).map(|a| a.group);
+        let send = || {
+            let target = self.pool.decision_endpoint(group)?;
+            self.client_at(target.address)?.decision(request)
+        };
+        match send() {
+            Err(_)
+                if group.is_some()
+                    && self
+                        .refresh_topology()
+                        .map_err(crate::table_2pc::decision::unknown)? =>
+            {
+                send()
+            }
+            result => result,
+        }
+        .map_err(crate::table_2pc::decision::unknown)
     }
 }
 
@@ -69,6 +83,7 @@ impl Tx2pcResolver for PooledTableClient {
                 (table_id.get(), range.id.get())
             };
             out.push(ResolvedTxAction {
+                group: Some(range.group_id),
                 index,
                 table_id,
                 partition_id: range.id,

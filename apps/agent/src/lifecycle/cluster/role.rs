@@ -200,6 +200,18 @@ impl ReplicationCluster {
         }
     }
 
+    pub(crate) fn primary_term(&self) -> Result<AuthorityTerm> {
+        let lanes = self.require_active_primary()?;
+        let mut terms = lanes.values().map(|c| c.term());
+        let term = terms
+            .next()
+            .ok_or_else(|| Error::outcome_unknown("missing primary lane"))?;
+        if terms.any(|other| other != term) {
+            return Err(Error::outcome_unknown("inconsistent primary terms"));
+        }
+        Ok(term)
+    }
+
     pub(in crate::lifecycle) fn require_active_primary(
         &self,
     ) -> Result<BTreeMap<u32, Arc<QuorumCoordinator>>> {

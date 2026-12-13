@@ -25,6 +25,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 /// Resolved participant routing metadata for one item in a `TransactWriteReq`.
 pub struct ResolvedTxAction {
+    pub group: Option<contracts::replication::ReplicaGroupId>,
     pub index: usize,
     pub table_id: TableId,
     pub partition_id: PartitionId,

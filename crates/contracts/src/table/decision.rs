@@ -1,5 +1,6 @@
 //! Internal transaction authority. Logical keys never include a route, term or retry attempt.
 use super::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId};
+use crate::replication::{AuthorityTerm, ReplicaGroupId};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,15 @@ pub const RESERVATION_TTL_MS: u64 = 300_000;
 pub const MAX_DECISION_PAGE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionAuthority {
+    pub group: ReplicaGroupId,
+    pub term: AuthorityTerm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionId {
+    /// Assigned by the reserving primary. Never part of the logical token key.
+    pub authority: Option<DecisionAuthority>,
     pub scope: [u8; 32],
     pub transaction: TransactId,
 }
@@ -20,6 +29,7 @@ impl DecisionId {
     /// The table namespace is shared by local and gateway coordinators.
     pub fn table(transaction: TransactId) -> Self {
         Self {
+            authority: None,
             scope: model::ChunkId::from_bytes(b"gamja/table/2pc/v1").0,
             transaction,
         }
@@ -37,6 +47,39 @@ impl DecisionId {
             )
         };
         root.derive_sub_tx_id(index)
+    }
+
+    /// Shared durable identity for participant locks, GC evidence and Table RPC.
+    pub fn encode_into(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.scope);
+        out.extend_from_slice(&self.transaction.0);
+        if let Some(a) = self.authority {
+            out.extend_from_slice(&a.group.0);
+            out.extend_from_slice(&a.term.get().to_be_bytes());
+        } else {
+            out.extend_from_slice(&[0; 24]);
+        }
+    }
+
+    pub const ENCODED_LEN: usize = 32 + 16 + 24;
+
+    pub fn decode_from(cur: &mut model::binary::ByteCursor<'_>) -> Result<Self> {
+        let scope = cur.read_bytes()?;
+        let transaction = TransactId(cur.read_bytes()?);
+        let group = ReplicaGroupId(cur.read_bytes()?);
+        let term = AuthorityTerm(cur.read_u64_be()?);
+        let authority = if group.0 == [0; 16] && term == AuthorityTerm::ZERO {
+            None
+        } else {
+            group.validate()?;
+            term.validate()?;
+            Some(DecisionAuthority { group, term })
+        };
+        Ok(Self {
+            scope,
+            transaction,
+            authority,
+        })
     }
 
     pub fn key(self) -> Vec<u8> {
@@ -62,11 +105,22 @@ pub struct Reservation {
     pub attempt: u64,
     /// Strictly increasing. Duplicate or noncanonical identities are invalid.
     pub participants: Vec<Participant>,
+    /// In canonical participant order. Empty for local shard transactions.
+    pub groups: Vec<ReplicaGroupId>,
 }
 
 impl Reservation {
     pub fn validate(&self) -> Result<()> {
         self.id.transaction.validate()?;
+        if !self.groups.is_empty() && self.groups.len() != self.participants.len() {
+            return Err(Error::invalid_input(
+                "groups",
+                "missing 2PC participant group",
+            ));
+        }
+        for group in &self.groups {
+            group.validate()?;
+        }
         if self.attempt == 0
             || !(1..=MAX_TRANSACT_WRITE_ITEMS).contains(&self.participants.len())
             || !self.participants.windows(2).all(|p| p[0] < p[1])
@@ -238,6 +292,16 @@ pub enum DecisionRequest {
 }
 
 impl DecisionRequest {
+    pub fn id(&self) -> Option<DecisionId> {
+        match self {
+            Self::Lookup(id) => Some(*id),
+            Self::Reserve(r)
+            | Self::Decide { reservation: r, .. }
+            | Self::Ack { reservation: r, .. } => Some(r.id),
+            Self::Unresolved { .. } => None,
+        }
+    }
+
     /// Reject malformed requests identically before sending and at the authority.
     pub fn is_valid(&self) -> bool {
         use DecisionRequest::*;
@@ -287,6 +351,10 @@ pub enum DecisionReply {
 
 /// An ambiguous result must retain all participant fences until an authoritative lookup.
 pub trait DecisionPort: Send + Sync {
+    fn participant_group(&self) -> Option<ReplicaGroupId> {
+        None
+    }
+
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply>;
 }
 
@@ -369,6 +437,7 @@ impl TestDecisions {
             id: DecisionId::table(transaction),
             digest: [9; 32],
             attempt: 1,
+            groups: vec![],
             participants,
         };
         assert!(matches!(

@@ -137,7 +137,7 @@ pub(super) fn write_done_marker_tx(
     let gc_key = gc_done_key(expires_at_ms, tx_id, partition_id)?;
     tx.put(&done_key, &encode_done_marker(committed, decided_at_ms))?;
     let mut evidence = table_id.get().to_be_bytes().to_vec();
-    evidence.extend_from_slice(&decision_id.key());
+    decision_id.encode_into(&mut evidence);
     tx.put(&gc_key, &evidence)
 }
 
@@ -219,10 +219,7 @@ fn decode_gc_entry(prefix: &[u8], gc_key: &[u8], val: &[u8]) -> Result<GcEntry> 
                     table_id,
                 })
             } else {
-                let decision_id = DecisionId {
-                    scope: value.read_bytes()?,
-                    transaction: TransactId(value.read_bytes()?),
-                };
+                let decision_id = DecisionId::decode_from(&mut value)?;
                 value.finish()?;
                 Ok(GcEntry::Done {
                     decision_id,

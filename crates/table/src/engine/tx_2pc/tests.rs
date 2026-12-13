@@ -1078,6 +1078,7 @@ mod secondary_keys {
                 .map(|(index, shard)| {
                     let pid = index as u64 + 1;
                     ResolvedTxAction {
+                        group: None,
                         index,
                         table_id: ID,
                         partition_id: PartitionId(pid),
@@ -1451,6 +1452,7 @@ fn paused_duplicate_cannot_reinstall_after_marker_gc_or_attempt_change() -> Resu
         let prepare = |attempt| -> Result<_> {
             let action = id.action(attempt, 0);
             let reservation = Reservation {
+                groups: vec![],
                 id,
                 digest: [7; 32],
                 attempt,

@@ -126,7 +126,9 @@ fn reservation(name: &str) -> Reservation {
     let digest = model::ChunkId::from_bytes(name.as_bytes()).0;
     let transaction = TransactId::from_token_and_digest(name, digest);
     Reservation {
+        groups: vec![],
         id: DecisionId {
+            authority: None,
             scope: model::ChunkId::from_bytes(b"tenant-ochre").0,
             transaction,
         },

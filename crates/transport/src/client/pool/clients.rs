@@ -16,6 +16,24 @@ use model::{DatasetId, Result};
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
 impl AgentPool {
+    /// Pin the pool to a single `GAMJA_AGENT` endpoint (no controller discovery required).
+    pub fn direct(endpoint: AgentEndpoint, config: super::AgentPoolConfig) -> Result<Self> {
+        Self::new(vec![endpoint], config)
+    }
+
+    /// Stable across leader changes and unavailable groups. Never elect a
+    /// different decision store just because the current leader is down.
+    pub(crate) fn decision_endpoint(&self, group: Option<ReplicaGroupId>) -> Result<AgentEndpoint> {
+        let state = self.inner.state.load();
+        if !state.group_topology_active && state.endpoints.len() == 1 {
+            return super::select_primary(&state.endpoints).cloned();
+        }
+        let home = group
+            .or(state.decision_group)
+            .ok_or_else(|| model::Error::outcome_unknown("no decision group"))?;
+        self.require_group_endpoint(home)
+    }
+
     pub fn object_client(
         &self,
         epoch: Option<NonZeroU64>,

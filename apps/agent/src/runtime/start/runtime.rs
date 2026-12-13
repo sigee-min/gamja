@@ -133,8 +133,28 @@ pub(super) fn start_rpc_and_metrics(
     }));
 
     if let Some(repl) = &repl_shield.replication {
+        data.table_router.attach_decision_cluster(repl)?;
         repl.attach_peer_pool(Arc::clone(&storage.peer_pool))?;
         repl.startup_follower_catchup()?;
+    }
+
+    if let Some(handle) = &storage.bootstrap_handle
+        && let Some(ctrl) = handle.controller().cloned()
+    {
+        let map = handle.cluster_map().clone();
+        let peers = storage.peer_pool.clone();
+        data.table_router.attach_decision_peers(move |group| {
+            let lookup = || map.read(|state| state.group_leader(group).map(|ep| ep.address));
+            let addr = match lookup() {
+                Some(addr) => addr,
+                None => {
+                    map.sync(&ctrl, 0)?;
+                    lookup()
+                        .ok_or_else(|| Error::outcome_unknown("no live decision group leader"))?
+                }
+            };
+            peers.table_client(addr, Duration::from_secs(5))
+        })?;
     }
 
     let rpc_agent_admin = Arc::new(TableTelemetryAgentAdmin::new(

@@ -215,6 +215,21 @@ impl ClusterMapState {
         }
     }
 
+    /// Point lookup on the published map. Exclude unavailable leaders before
+    /// constructing a peer client and avoid materializing all agent endpoints.
+    pub fn group_leader(&self, group: ReplicaGroupId) -> Option<AgentEndpoint> {
+        let record = self.replica_groups.get(&group)?;
+        if record.sub_quorum_fail_closed
+            || self.unavailable_replicas.contains(&record.leader_replica)
+        {
+            return None;
+        }
+        let leader = self.agents.get(&record.leader_replica)?;
+        agents_to_endpoints_with_groups([leader], [record])
+            .pop()
+            .filter(|ep| ep.ready)
+    }
+
     /// Deterministic [`AgentEndpoint`]s derived locally from the cluster map.
     pub fn endpoints(&self) -> Vec<AgentEndpoint> {
         agents_to_endpoints_with_groups(self.agents.values(), self.replica_groups.values())

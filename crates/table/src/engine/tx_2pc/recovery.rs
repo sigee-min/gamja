@@ -61,7 +61,20 @@ impl TableEngine {
         match port.decision(&DecisionRequest::Lookup(id))? {
             DecisionReply::Record(r)
                 if r.reservation.id == id
-                    && r.reservation.participants.binary_search(&p).is_ok() =>
+                    && r.reservation
+                        .participants
+                        .binary_search(&p)
+                        .is_ok_and(|index| {
+                            // Local shard coordinators omit routes. Their actions
+                            // belong exclusively to the reserving group.
+                            let group = r
+                                .reservation
+                                .groups
+                                .get(index)
+                                .copied()
+                                .or_else(|| id.authority.map(|owner| owner.group));
+                            group.is_none() || group == port.participant_group()
+                        }) =>
             {
                 Ok(r)
             }

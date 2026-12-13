@@ -110,6 +110,7 @@ struct PoolState {
     generation: u64,
     endpoints: Vec<AgentEndpoint>,
     group_leaders: BTreeMap<ReplicaGroupId, ReplicaId>,
+    decision_group: Option<ReplicaGroupId>,
     group_topology_active: bool,
     config: AgentPoolConfig,
 }
@@ -133,11 +134,6 @@ pub struct AgentPool {
 }
 
 impl AgentPool {
-    /// Pin the pool to a single `GAMJA_AGENT` endpoint (no controller discovery required).
-    pub fn direct(endpoint: AgentEndpoint, config: AgentPoolConfig) -> Result<Self> {
-        Self::new(vec![endpoint], config)
-    }
-
     /// Initialize the pool from a seed list of agent endpoints.
     pub fn new(endpoints: Vec<AgentEndpoint>, config: AgentPoolConfig) -> Result<Self> {
         validate_endpoints(&endpoints)?;
@@ -148,6 +144,7 @@ impl AgentPool {
                     generation: 1,
                     endpoints,
                     group_leaders: BTreeMap::new(),
+                    decision_group: None,
                     group_topology_active: false,
                     config,
                 }),
@@ -225,7 +222,9 @@ impl AgentPool {
                     .filter(|g| !g.sub_quorum_fail_closed)
                     .map(|g| (g.group_id, g.leader_replica))
                     .collect();
-                if next.group_leaders != next_leaders {
+                let home = groups.iter().map(|g| g.group_id).min();
+                if next.group_leaders != next_leaders || next.decision_group != home {
+                    next.decision_group = home;
                     next.group_leaders = next_leaders;
                     changed = true;
                 }

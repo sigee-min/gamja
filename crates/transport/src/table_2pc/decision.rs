@@ -19,6 +19,28 @@ impl DecisionPort for DecisionStore<'_> {
         if !request.is_valid() {
             return Ok(DecisionReply::Rejected);
         }
+        let local = self.directory.decision_authority().map_err(unknown)?;
+        if let Some(bound) = request.id().and_then(|id| id.authority)
+            && !local.is_some_and(|a| a.group == bound.group && a.term >= bound.term)
+        {
+            return Err(Error::outcome_unknown(
+                "wrong decision primary or stale term",
+            ));
+        }
+        if let DecisionRequest::Reserve(r) = request {
+            if local.is_none() && r.groups.windows(2).any(|w| w[0] != w[1]) {
+                return Err(Error::outcome_unknown(
+                    "cross-group reservation requires a primary",
+                ));
+            }
+            if r.id.authority.is_none() {
+                let mut bound = r.clone();
+                bound.id.authority = local;
+                return self
+                    .execute(&DecisionRequest::Reserve(bound))
+                    .map_err(unknown);
+            }
+        }
         self.execute(request).map_err(unknown)
     }
 }
@@ -56,10 +78,18 @@ impl DecisionStore<'_> {
                 .map_or(DecisionReply::Absent, DecisionReply::Record)),
             DecisionRequest::Reserve(r) => {
                 let record = DecisionRecord::reserved(r.clone(), self.clock.now_ms());
-                if r.attempt == 1 && rows.put(&record, None)? {
+                if r.attempt == 1
+                    && r.id.authority == self.directory.decision_authority()?
+                    && rows.put(&record, None)?
+                {
                     return Ok(DecisionReply::Record(record));
                 }
-                let existing = rows.required(r.id)?;
+                // A replay after promotion must discover the original term before
+                // issuing a bound Reserve. Never replace it with the new term.
+                let existing = rows.required(DecisionId {
+                    authority: None,
+                    ..r.id
+                })?;
                 // Only the authority clock permits rollover. CAS the complete settled
                 // generation so concurrent coordinators converge on the same successor.
                 let now = self.clock.now_ms();
@@ -175,7 +205,9 @@ impl Rows<'_> {
             .item
             .map(decode)
             .transpose()?;
-        if result.as_ref().is_some_and(|r| r.reservation.id != id) {
+        if result.as_ref().is_some_and(|r| {
+            r.reservation.id.key() != id.key() || (id.authority.is_some() && r.reservation.id != id)
+        }) {
             return Err(Error::corruption("wrong decision row"));
         }
         Ok(result)

@@ -75,8 +75,8 @@ enum FrameKind {
     EnsurePlatformReply = 9,
     TableSchemaV2 = 10,
     TableSchemaV3 = 11,
-    // Tag 12 lacked the durable authority deadline. Reject it on read.
-    Decision = 13,
+    // Earlier tags lacked the authority deadline or durable replica routes.
+    Decision = 14,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

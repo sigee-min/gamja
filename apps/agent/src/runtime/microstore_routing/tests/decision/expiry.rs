@@ -163,6 +163,7 @@ fn restart_before_first_prepare_expires_or_loses_to_live_commit() -> Result<()> 
                 .collect();
             participants.sort_unstable();
             let r = Reservation {
+                groups: vec![],
                 id,
                 digest,
                 attempt: 1,
