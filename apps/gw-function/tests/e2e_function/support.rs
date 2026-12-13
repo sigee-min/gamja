@@ -914,16 +914,12 @@ async fn mock_s3(
                         &["s3"],
                     )
                     .await;
-                let Ok((key, _)) = signature else {
+                let Ok((_, session)) = signature else {
                     return full_response(
                         StatusCode::UNAUTHORIZED,
                         Bytes::from_static(b"InvalidSignature"),
                     );
                 };
-                let token = parts
-                    .headers
-                    .get(amz::SECURITY_TOKEN)
-                    .and_then(|v| v.to_str().ok());
                 let raw_path = parts.uri.path().trim_start_matches('/');
                 let Some((bucket, raw_key)) = raw_path.split_once('/') else {
                     return full_response(
@@ -937,11 +933,33 @@ async fn mock_s3(
                     .collect::<Vec<_>>()
                     .join("/");
                 let resource = format!("arn:aws:s3:::{bucket}/{decoded_key}");
-                let allowed = authority
-                    .authorize(&key, token, "s3:GetObject", &resource)
-                    .await
-                    .unwrap();
-                if !allowed {
+                // Model S3 admission independently of the Function preflight. A
+                // bound policy cannot be evaluated from the bucket name alone.
+                let allowed = (|| -> model::Result<bool> {
+                    let action = contracts::iam_actions::s3::GET_OBJECT;
+                    session.check_quarantine(action)?;
+                    let principal = session
+                        .authz_principal()
+                        .ok_or(model::Error::Unauthorized)?;
+                    let mut req = auth::authz::AuthzRequest::new(action, &resource);
+                    req.bucket_instance = authority
+                        .authz_store()
+                        .get_bucket_owner(bucket)?
+                        .map(|owner| owner.active_instance(bucket))
+                        .transpose()?;
+                    req.email_verified = session.email_verified();
+                    if let Some(inline) = session.inline_policy_json() {
+                        req = req.with_inline_policy(inline);
+                    }
+                    if let Some(policy) = session.session_policy_json() {
+                        req = req.with_session_policy(policy);
+                    }
+                    Ok(authority
+                        .authorizer()
+                        .authorize(principal, &req)?
+                        .is_allow())
+                })();
+                if !matches!(allowed, Ok(true)) {
                     return full_response(
                         StatusCode::FORBIDDEN,
                         Bytes::from_static(b"AccessDenied"),
