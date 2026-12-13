@@ -409,6 +409,34 @@ mod tests {
         items.iter().map(OsString::from).collect()
     }
 
+    // Keep the engine fixture identical to the requests emitted by both published commands.
+    #[test]
+    fn website_rag_create_requests() -> Result<()> {
+        let guide = include_str!("../../../website/content/docs/tables-vector-rag.mdx")
+            .replace("\\\n", " ");
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../website/tests/rag-guide.json")).unwrap();
+        let expected: [CreateAutoRagPolicyReq; 2] =
+            serde_json::from_value(fixture["policies"].clone()).unwrap();
+        let mut commands = guide
+            .lines()
+            .filter_map(|line| line.strip_prefix("gamja rag "));
+        for request in expected {
+            let args: Vec<_> = commands
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(OsString::from)
+                .collect();
+            let cmd = parse_args(&args, OutputFormat::Table)?.unwrap();
+            let RagAction::Create(actual) = cmd.action else {
+                panic!("expected a create command");
+            };
+            assert_eq!(*actual, request);
+        }
+        Ok(())
+    }
+
     #[test]
     fn parses_rag_bucket_subcommands() -> Result<()> {
         let cmd = parse_args(

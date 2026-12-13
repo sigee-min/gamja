@@ -115,6 +115,11 @@ NON_RUST_PACKAGE_INPUTS = {
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     "tools/ci/smoke_edge.sh": InputOwner(units=("smoke", "workflow", "affected_tests"), runtime_tests=("contracts",)),
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web", "workflow")),
+    "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("smoke",)),
+    "apps/website/content/docs/tables-vector-rag.mdx": InputOwner(
+        runtime_tests=("contracts", "gamja", "gamja-gw-table", "table"),
+    ),
+    "apps/website/tests/rag-guide.json": InputOwner(runtime_tests=("gamja", "gamja-gw-table", "table")),
     "apps/website/content/docs/": InputOwner(runtime_tests=("contracts",)),
     "apps/website/": InputOwner(),
     "apps/csi/drivers/": InputOwner(packages=("gamja-csi",)),
