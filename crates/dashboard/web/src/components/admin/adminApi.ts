@@ -20,11 +20,17 @@ import type {
   TenantQuota,
 } from './types';
 
-function normalizeExternalAuth(ext: ExternalAuthConfig): NormalizedExternalAuthState {
+function externalAuthSnapshot(ext: ExternalAuthConfig) {
   const nullableString = (value: unknown) => value === null || typeof value === 'string';
+  const strings = (value: unknown) =>
+    Array.isArray(value) && value.every(entry => typeof entry === 'string');
   if (!Number.isSafeInteger(ext?.revision) || ext.revision < 0 ||
-      !Number.isSafeInteger(ext.updated_at_ms) ||
+      !Number.isSafeInteger(ext.updated_at_ms) || ext.updated_at_ms < 0 ||
       !Array.isArray(ext.workload_oidc_issuers) ||
+      !ext.workload_oidc_issuers.every(issuer =>
+        typeof issuer?.name === 'string' && typeof issuer.issuer_url === 'string' &&
+        typeof issuer.enabled === 'boolean' && strings(issuer.audiences) &&
+        strings(issuer.allowed_algorithms) && nullableString(issuer.jwks_uri_override ?? null)) ||
       typeof ext.oidc?.enabled !== 'boolean' || typeof ext.saml?.enabled !== 'boolean' ||
       typeof ext.scim?.enabled !== 'boolean' ||
       !['custom', 'google', 'okta', 'entra', 'keycloak'].includes(ext.oidc.preset) ||
@@ -34,9 +40,17 @@ function normalizeExternalAuth(ext: ExternalAuthConfig): NormalizedExternalAuthS
         ext.saml.idp_metadata_xml, ext.saml.sp_entity_id].every(nullableString)) {
     throw new Error('Incomplete external authentication configuration');
   }
-  return {
+  const settings: NormalizedExternalAuthState = {
     revision: ext.revision,
-    oidc: ext.oidc,
+    oidc: {
+      enabled: ext.oidc.enabled,
+      preset: ext.oidc.preset,
+      issuer_url: ext.oidc.issuer_url,
+      client_id: ext.oidc.client_id,
+      client_secret_masked: ext.oidc.client_secret_masked,
+      admin_claim: ext.oidc.admin_claim,
+      admin_value: ext.oidc.admin_value,
+    },
     saml: {
       enabled: ext.saml.enabled,
       idp_metadata_url: ext.saml.idp_metadata_url ?? '',
@@ -44,13 +58,18 @@ function normalizeExternalAuth(ext: ExternalAuthConfig): NormalizedExternalAuthS
       sp_entity_id: ext.saml.sp_entity_id ?? '',
       acs_url: ext.saml.acs_url!,
     },
-    scim: { ...ext.scim, scim_endpoint: ext.scim.scim_endpoint! },
+    scim: {
+      enabled: ext.scim.enabled,
+      token_masked: ext.scim.token_masked,
+      scim_endpoint: ext.scim.scim_endpoint!,
+    },
     updated_at_ms: ext.updated_at_ms,
   };
+  return { settings, issuers: ext.workload_oidc_issuers };
 }
 
-export async function loadExternalAuthState() {
-  return normalizeExternalAuth(await getAdminExternalAuth());
+export async function loadExternalAuthState(options: RequestOptions) {
+  return externalAuthSnapshot(await getAdminExternalAuth(options));
 }
 
 export async function saveExternalAuthState(
@@ -58,8 +77,10 @@ export async function saveExternalAuthState(
   state: NormalizedExternalAuthState,
   oidcSecretOverride: string,
   csrfToken: string,
-): Promise<NormalizedExternalAuthState> {
-  if (state.revision === null) throw new Error('Missing external authentication revision');
+) {
+  if (!Number.isSafeInteger(state.revision) || state.revision < 0) {
+    throw new Error('Missing external authentication revision');
+  }
   let change: ExternalAuthSection;
   switch (section) {
     case 'oidc':
@@ -88,7 +109,11 @@ export async function saveExternalAuthState(
     { settings: { expected_revision: state.revision, change } },
     csrfToken,
   );
-  return normalizeExternalAuth(updated);
+  const snapshot = externalAuthSnapshot(updated);
+  if (snapshot.settings.revision <= state.revision) {
+    throw new Error('Stale external authentication revision');
+  }
+  return snapshot;
 }
 
 export function testOidcDiscovery(

@@ -430,16 +430,9 @@ impl OidcIdp {
         let claims = self.verify_access_token(subject_token)?;
         // Audience must be an enabled registered OAuth client in the same tenant.
         let client = self.scope_client(&claims.tenant, audience)?;
-        let user = self
-            .dir
-            .get_user(&claims.tenant, &claims.sub)?
-            .ok_or(Error::Unauthorized)?;
-        if user.status != UserStatus::Active {
-            return Err(Error::Unauthorized);
-        }
         let mut resp = self.mint_user_tokens(&MintUserReq {
             tenant: &claims.tenant,
-            user_id: &user.user_id,
+            user_id: &claims.sub,
             client_id: audience,
             scope: &client.granted_scope(
                 scope,
@@ -481,7 +474,10 @@ impl OidcIdp {
             .dir
             .get_user(req.tenant, req.user_id)?
             .ok_or(Error::Unauthorized)?;
-        if user.status != UserStatus::Active {
+        if user.tenant != req.tenant
+            || user.user_id != req.user_id
+            || user.status != UserStatus::Active
+        {
             return Err(Error::Unauthorized);
         }
         let tenant_rec = self.dir.get_or_default_tenant(req.tenant)?;

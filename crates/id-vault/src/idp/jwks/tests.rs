@@ -1,0 +1,99 @@
+use super::*;
+use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+use std::sync::Arc;
+
+mod routed;
+
+fn assert_keys(
+    store: &VaultStore,
+    keys: &KeyHierarchy,
+    winner: &Signer,
+    count: usize,
+) -> Result<()> {
+    assert!(ensure_signing_key(store, keys)? == *winner);
+    let ptr = pointer(store)?.unwrap().0;
+    assert_eq!(ptr.kid, winner.0);
+    assert_eq!(ptr.generation, count as u64);
+    let mut seen = 0;
+    visit_keys(store, |_, key| {
+        seen += 1;
+        assert_eq!(key.retired_at_ms.is_none(), key.kid == ptr.kid);
+        Ok(())
+    })?;
+    assert_eq!(seen, count);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopting_a_legacy_signer_cannot_satisfy_a_concurrent_rotation() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
+    h.svc.keys.try_bootstrap_auto_unseal()?;
+    let store = &h.svc.store;
+    let keys = &h.svc.keys;
+    let (key, der) = generate(keys)?;
+    let mut legacy = serde_json::to_value(&key).unwrap();
+    legacy["active"] = true.into();
+    store.put_json(
+        store.ids.idp_tokens,
+        PK_JWKS_PREFIX,
+        &key.kid,
+        &legacy,
+        |_| {},
+    )?;
+    let ensure = snapshot(store)?;
+    let rotation = snapshot(store)?;
+    assert!(ensure.pointer.is_none() && rotation.pointer.is_none());
+    let adopted = publish(store, keys, ensure, false)?;
+    assert!(adopted == (key.kid, der));
+    assert!(matches!(
+        publish(store, keys, rotation, true),
+        Err(Error::Conflict(_))
+    ));
+    assert_keys(store, keys, &adopted, 1)?;
+    let next = rotate_signing_key(store, keys)?;
+    assert_ne!(next.0, adopted.0);
+    assert_keys(store, keys, &next, 2)
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_ambiguity_and_preserves_verification_keys_across_pages() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
+    h.svc.keys.try_bootstrap_auto_unseal()?;
+    let store = h.svc.store.clone();
+    let keys = h.svc.keys.clone();
+    let (key, der) = generate(&keys)?;
+    let legacy = |kid: &str, active: bool| -> Result<()> {
+        let mut value = serde_json::to_value(&key).unwrap();
+        value["kid"] = kid.into();
+        value["active"] = active.into();
+        value.as_object_mut().unwrap().remove("retired_at_ms");
+        store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, kid, &value, |_| {})
+    };
+    let prior = contracts::table::MAX_QUERY_LIMIT;
+    for i in 0..prior {
+        legacy(&format!("before-{i}"), i == 0)?;
+    }
+    legacy(&key.kid, true)?;
+    assert!(matches!(
+        ensure_signing_key(&store, &keys),
+        Err(Error::Corruption(_))
+    ));
+    assert!(rotate_signing_key(&store, &keys).is_err());
+    assert!(pointer(&store)?.is_none());
+    legacy("before-0", false)?;
+    assert_eq!(ensure_signing_key(&store, &keys)?, (key.kid.clone(), der));
+    let next = rotate_signing_key(&store, &keys)?;
+    assert_ne!(next.0, key.kid);
+    let doc = jwks_document(&store, &keys)?;
+    let public = doc["keys"].as_array().unwrap();
+    assert_eq!(public.len(), prior + 2);
+    for kid in [&key.kid, &next.0] {
+        assert!(public.iter().any(|jwk| jwk["kid"] == *kid));
+    }
+    store.delete_item(store.ids.idp_tokens, PK_JWKS_PREFIX, &next.0)?;
+    assert!(matches!(
+        ensure_signing_key(&store, &keys),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}

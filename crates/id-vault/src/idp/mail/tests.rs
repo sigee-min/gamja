@@ -192,3 +192,172 @@ async fn eof_never_completes_a_reply() {
         );
     }
 }
+
+fn message(body: &str) -> super::MailMessage {
+    super::MailMessage {
+        from: "sender@example.org".into(),
+        to: "recipient@example.org".into(),
+        subject: "Verification".into(),
+        text_body: body.into(),
+    }
+}
+
+#[tokio::test]
+async fn data_preserves_logical_lines_and_escapes_every_leading_dot() {
+    for (body, expected) in [
+        (
+            "Verification code: 123\nMagic link: link\nExpires in 15 minutes.",
+            "Verification code: 123\r\nMagic link: link\r\nExpires in 15 minutes.\r\n",
+        ),
+        (".first\n.\n..last", "..first\r\n..\r\n...last\r\n"),
+        (".first\r\n.\r\n..last", "..first\r\n..\r\n...last\r\n"),
+        ("é.x\r.\n\r\n", "é.x\r\n..\r\n\r\n\r\n"),
+        ("\n\n", "\r\n\r\n\r\n"),
+        ("", "\r\n"),
+    ] {
+        let mut wire = Vec::new();
+        super::data::write_data(&mut wire, &message(body))
+            .await
+            .unwrap();
+        let wire = String::from_utf8(wire).unwrap();
+        let (_, data) = wire.split_once("\r\n\r\n").unwrap();
+        assert_eq!(data, format!("{expected}.\r\n"), "{body:?}");
+    }
+}
+
+#[tokio::test]
+async fn data_propagates_buffered_write_failure() {
+    let (mut writer, reader) = tokio::io::duplex(1);
+    drop(reader);
+    let error = super::data::write_data(&mut writer, &message("."))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+use super::SmtpTlsSender;
+use gateway_kit::http::{PeerRole, test_support::ClusterTestPki};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
+
+fn sender(implicit_tls: bool) -> SmtpTlsSender {
+    SmtpTlsSender {
+        host: "localhost".into(),
+        port: if implicit_tls { 465 } else { 587 },
+        implicit_tls,
+        username: Some("user".into()),
+        password: Some("pass".to_owned().into()),
+        allow_loopback: true,
+    }
+}
+
+async fn expect_line<S: AsyncRead + Unpin>(reader: &mut BufReader<S>, expected: &str) {
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line, format!("{expected}\r\n"));
+}
+
+async fn before_tls(stream: DuplexStream, implicit: bool) -> DuplexStream {
+    if implicit {
+        return stream;
+    }
+    let mut peer = BufReader::new(stream);
+    peer.get_mut().write_all(b"220 welcome\r\n").await.unwrap();
+    expect_line(&mut peer, "EHLO localhost").await;
+    peer.get_mut().write_all(b"250 STARTTLS\r\n").await.unwrap();
+    expect_line(&mut peer, "STARTTLS").await;
+    peer.get_mut().write_all(b"220 upgrade\r\n").await.unwrap();
+    peer.into_inner()
+}
+
+async fn until_data<S: AsyncRead + AsyncWrite + Unpin>(peer: &mut BufReader<S>, implicit: bool) {
+    if implicit {
+        peer.get_mut().write_all(b"220 welcome\r\n").await.unwrap();
+    }
+    for (command, reply) in [
+        ("EHLO localhost", "250 AUTH PLAIN"),
+        ("AUTH PLAIN AHVzZXIAcGFzcw==", "235 OK"),
+        ("MAIL FROM:<sender@example.org>", "250 OK"),
+        ("RCPT TO:<recipient@example.org>", "250 OK"),
+        ("DATA", "354 continue"),
+    ] {
+        expect_line(peer, command).await;
+        peer.get_mut()
+            .write_all(format!("{reply}\r\n").as_bytes())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_greeting_and_encrypted_commands_in_both_modes() {
+    let slot = ClusterTestPki::new().slot(PeerRole::IdVault, "smtp");
+    let tls = slot.load();
+    for implicit in [true, false] {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = async {
+            let stream = before_tls(server, implicit).await;
+            let mut peer = BufReader::new(tls.acceptor.accept(stream).await.unwrap());
+            until_data(&mut peer, implicit).await;
+            loop {
+                let mut line = String::new();
+                assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+                if line == ".\r\n" {
+                    break;
+                }
+            }
+            peer.get_mut().write_all(b"250 accepted\r\n").await.unwrap();
+            expect_line(&mut peer, "QUIT").await;
+        };
+        let sender = sender(implicit);
+        let msg = message("test");
+        let (result, ()) = tokio::join!(
+            sender.deliver(async { Ok(client) }, &tls.connector, &msg),
+            peer
+        );
+        result.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivery_deadline_covers_connection_handshake_and_blocked_data_in_both_modes() {
+    use tokio::{io::AsyncReadExt, time::Instant};
+    let slot = ClusterTestPki::new().slot(PeerRole::IdVault, "smtp");
+    let tls = slot.load();
+    let msg = message(&"x".repeat(256 * 1024));
+    for implicit in [true, false] {
+        for block_data in [false, true] {
+            let sender = sender(implicit);
+            let (client, server) = tokio::io::duplex(4096);
+            let start = Instant::now();
+            let connect = async {
+                tokio::time::sleep(super::SMTP_TIMEOUT / 2).await;
+                Ok(client)
+            };
+            let mut stalled = false;
+            let peer = async {
+                let mut stream = before_tls(server, implicit).await;
+                if block_data {
+                    let mut peer = BufReader::new(tls.acceptor.accept(stream).await.unwrap());
+                    until_data(&mut peer, implicit).await;
+                    assert_eq!(peer.read_u8().await.unwrap(), b'F');
+                    stalled = true;
+                    std::future::pending::<()>().await;
+                } else {
+                    // The peer receives ClientHello but never answers it.
+                    assert_eq!(stream.read_u8().await.unwrap(), 0x16);
+                    stalled = true;
+                    std::future::pending::<()>().await;
+                }
+            };
+            let result = tokio::select! {
+                result = sender.deliver(connect, &tls.connector, &msg) => result,
+                () = peer => unreachable!(),
+            };
+            assert!(stalled);
+            assert!(
+                matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+            );
+            assert_eq!(start.elapsed(), super::SMTP_TIMEOUT);
+        }
+    }
+}

@@ -11,7 +11,7 @@ interface ScimProvisioningFormProps {
   rotateBusy: boolean;
   copiedKey: string | null;
   saving: boolean;
-  refreshError: Error | null;
+  editable: boolean;
   onChange: (updater: (prev: NormalizedExternalAuthState['scim']) => NormalizedExternalAuthState['scim']) => void;
   onCopy: (key: string, value: string) => void;
   onRotate: () => void;
@@ -24,7 +24,7 @@ export function ScimProvisioningForm({
   rotateBusy,
   copiedKey,
   saving,
-  refreshError,
+  editable,
   onChange,
   onCopy,
   onRotate,
@@ -35,7 +35,7 @@ export function ScimProvisioningForm({
       <div className="flex items-center justify-between gap-3 rounded-lg border border-line bg-canvas px-3 py-2">
         <span className="text-xs font-medium text-ink">{t('security.provider_enabled')}</span>
         <Switch
-          disabled={!!refreshError || rotateBusy}
+          disabled={!editable}
           checked={scim.enabled}
           onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
           aria-label={t('security.enable_scim')}
@@ -76,7 +76,7 @@ export function ScimProvisioningForm({
               size="sm"
               onClick={onRotate}
               icon={KeyRound}
-              disabled={!!refreshError || saving}
+              disabled={!editable}
               loading={rotateBusy}
             >
               {t('security.rotate_token')}
@@ -103,13 +103,12 @@ export function ScimProvisioningForm({
         </div>
       )}
 
-      {refreshError && <p role="alert">{refreshError.message}</p>}
       <div className="flex justify-end">
         <Button
           variant="primary"
           size="sm"
           onClick={onSave}
-          disabled={!!refreshError || rotateBusy}
+          disabled={!editable}
           loading={saving}
         >
           {t('common.save')}
