@@ -728,9 +728,15 @@ mod tests {
     fn upload_collection_copy_and_relocate_use_bounded_blocking_pool() {
         let storage = Arc::new(MockStorage::new());
         let state = test_state(storage.clone());
+        // On a current-thread runtime only blocking workers start new threads.
+        let pool_threads = Arc::new(Mutex::new(HashSet::new()));
+        let workers = pool_threads.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(2)
+            .on_thread_start(move || {
+                workers.lock().insert(std::thread::current().id());
+            })
             .build()
             .unwrap();
         rt.block_on(async {
@@ -755,6 +761,13 @@ mod tests {
                 let mut f = open(&fs, format!("new-{i}.txt"), opts).await.unwrap();
                 f.write_bytes(Bytes::from_static(b"hello")).await.unwrap();
                 f.flush().await.unwrap();
+                // The upload sends its result before its blocking closure drops the permit.
+                // Wait for cleanup before the next nonblocking transfer admission.
+                let _all_permits = state
+                    .transfers
+                    .acquire_many(crate::State::TRANSFER_LANE_CAPACITY)
+                    .await
+                    .unwrap();
             }
 
             // Collection copy via spawn_blocking.
@@ -810,8 +823,11 @@ mod tests {
             }
         });
         assert_eq!(state.transfers.available_permits(), 2);
+        let observed = storage.worker_threads.lock();
+        assert!(!observed.is_empty());
+        assert!(observed.is_subset(&pool_threads.lock()));
         assert!(
-            storage.worker_threads.lock().len() <= 2,
+            observed.len() <= 2,
             "all webdav blocking transfers must reuse Tokio's 2-thread bounded pool"
         );
     }
