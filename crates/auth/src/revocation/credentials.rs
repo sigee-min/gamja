@@ -184,11 +184,20 @@ impl Authority {
         access_key_id: &str,
     ) -> Result<()> {
         let _request = self.enter()?;
-        let key = sts_key(access_key_id)?;
-        let owned = |issued: &Issued| {
+        self.revoke_owned_sts_credential(access_key_id, |issued| {
             issued.identity.provider == IdentityProvider::Local
                 && issued.identity.issuer == service_principal
-        };
+        })
+        .await
+    }
+
+    // The caller holds the authority request permit through counted deletion.
+    pub(crate) async fn revoke_owned_sts_credential(
+        &self,
+        access_key_id: &str,
+        owned: impl Fn(&Issued) -> bool,
+    ) -> Result<()> {
+        let key = sts_key(access_key_id)?;
 
         enum RevokeCommit {
             Missing,
@@ -199,7 +208,7 @@ impl Authority {
         let commit = cas_mutate_authority(
             self,
             DEFAULT_CAS_RETRIES,
-            "service STS credential revocation CAS contention",
+            "owned STS credential revocation CAS contention",
             || async {
                 let Some((mut issued, raw)) = self.json::<Issued>(key.clone()).await? else {
                     return Ok(CasStep::Done(RevokeCommit::Missing));

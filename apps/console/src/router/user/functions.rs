@@ -10,7 +10,7 @@ use crate::{
 };
 use auth::{
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-    sts::{IssueUserStsRequest, TemporaryCredentials, UserStsScope},
+    sts::{TemporaryCredentials, UserStsScope},
 };
 use contracts::headers::amz;
 use function::{
@@ -255,42 +255,40 @@ impl FunctionClient<'_> {
             return Err(gateway_failure());
         }
         let http = &self.router.user_ops.function_http;
-        let issued = if s3 {
-            self.router
-                .authority
-                .issue_function_notifications_sts(&auth.cookie, &auth.csrf_token)
-                .await?
+        let scope = if s3 {
+            UserStsScope::S3
         } else {
-            self.router
-                .authority
-                .issue_user_sts(IssueUserStsRequest {
-                    cookie: &auth.cookie,
-                    csrf: &auth.csrf_token,
-                    duration_seconds: 900,
-                    scope: UserStsScope::FunctionConsole,
-                    role_session_name: None,
-                })
-                .await?
+            UserStsScope::FunctionConsole
         };
-        let service = if s3 { "s3" } else { "lambda" };
-        let request = req.sign(&parsed.authority, self.region, service, &issued.credentials)?;
-        let response = http.send(request).await.map_err(|_| gateway_failure())?;
-        // Never pass through reflected session material, even from an erroneous proxy.
-        let credentials = &issued.credentials;
-        for secret in [&credentials.access_key_id, &credentials.session_token] {
-            if response
-                .headers
-                .values()
-                .any(|v| v.to_str().is_ok_and(|v| v.contains(secret)))
-                || std::str::from_utf8(&response.body).is_ok_and(|body| body.contains(secret))
-            {
-                return Err(gateway_failure());
+        let lease = self
+            .router
+            .authority
+            .lease_function_sts(&auth.cookie, &auth.csrf_token, scope)
+            .await?;
+        let result = async {
+            let credentials = lease.credentials();
+            let service = if s3 { "s3" } else { "lambda" };
+            let request = req.sign(&parsed.authority, self.region, service, credentials)?;
+            let response = http.send(request).await.map_err(|_| gateway_failure())?;
+            // Never pass through reflected session material, even from an erroneous proxy.
+            for secret in [&credentials.access_key_id, &credentials.session_token] {
+                if response
+                    .headers
+                    .values()
+                    .any(|v| v.to_str().is_ok_and(|v| v.contains(secret)))
+                    || std::str::from_utf8(&response.body).is_ok_and(|body| body.contains(secret))
+                {
+                    return Err(gateway_failure());
+                }
             }
+            if !response.status.is_success() {
+                return Err(gateway_error(&response));
+            }
+            Ok(response)
         }
-        if !response.status.is_success() {
-            return Err(gateway_error(&response));
-        }
-        Ok(response)
+        .await;
+        lease.finish().await?;
+        result
     }
 }
 

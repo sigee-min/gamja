@@ -6,7 +6,7 @@ use crate::{
     test_mtls,
     user_ops::fixture_user_ops,
 };
-use auth::{Authority, sigv4::SigV4Request};
+use auth::{Authority, sigv4::SigV4Request, sts::IssueUserStsRequest};
 use bytes::Bytes;
 use contracts::iam_actions::{lambda, s3};
 use function::aws::{LambdaHttpRequest, LambdaHttpResponse, classify_request};
@@ -296,7 +296,10 @@ impl Gateway<'_> {
 async fn cookie_routes_sign_once_and_return_gateway_results() {
     for (name, allowed) in [("operator", true), ("restricted", false)] {
         let idp = MockIdp::start("alice", &["users"], "console").await;
-        let config = idp.config("console");
+        let mut config = idp.config("console");
+        config.limits.max_credentials = 2;
+        let password = zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned());
+        config.providers.bootstrap_admin_password = Some(password.clone());
         let public_origin = config.network.public_origin.origin().ascii_serialization();
         let trust = oidc_trust(&config.providers.oidc.as_ref().unwrap().issuer, "users");
         let auth = Authority::new(test_tables(), config).await.unwrap();
@@ -305,6 +308,19 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
         let role = upsert_role(&auth, name, &trust, &policy.to_string());
         auth.sync_authz_epoch().unwrap();
         let session = idp.login(&auth).await;
+        let admin = auth
+            .local_login(std::net::Ipv4Addr::LOCALHOST.into(), "admin", password)
+            .await
+            .unwrap();
+        let unrelated = || IssueUserStsRequest {
+            cookie: &admin.cookie,
+            csrf: &admin.csrf_token,
+            duration_seconds: 900,
+            scope: UserStsScope::S3,
+            role_session_name: None,
+        };
+        // Leave exactly one free slot and keep a different principal's key live.
+        let other = auth.issue_user_sts(unrelated()).await.unwrap().credentials;
         let lambda = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let s3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls = test_mtls::get();
@@ -373,6 +389,20 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
             .json(&case.input)
             .unwrap()
             .timeout(Duration::from_secs(3));
+            // Close the gateway connection before TLS completes on both services.
+            // Repeated 502s require the previous call to have returned its slot.
+            let listener = if case.action == s3::GET_BUCKET_NOTIFICATION {
+                &s3
+            } else {
+                &lambda
+            };
+            for _ in 0..2 {
+                let failed = tokio::select! {
+                    response = browser.send(request.clone()) => response.unwrap(),
+                    _ = async { loop { drop(accept_resilient(listener).await); } } => unreachable!(),
+                };
+                assert_eq!(failed.status, 502, "{}", case.route);
+            }
             let mut missing_csrf = request.clone();
             missing_csrf.headers.remove("x-csrf-token");
             let rejected = gateway
@@ -386,6 +416,7 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
             let (key, credential) = gateway.credentials.get().unwrap_or_else(|| {
                 panic!("{} did not reach gateway: {}", case.route, response.status)
             });
+            assert!(auth.signing_session(key).await.unwrap().is_none());
             for secret in [
                 key.as_str(),
                 credential.session_token.as_deref().unwrap(),
@@ -424,7 +455,54 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
                 );
             }
         }
+        let survivor = auth
+            .signing_session(&other.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(survivor.credential.principal, other.principal);
+        auth.issue_user_sts(unrelated()).await.unwrap();
         drop(browser);
         server.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn dropped_function_lease_reclaims_only_its_own_key() {
+    let idp = MockIdp::start("alice", &["users"], "console").await;
+    let tables = test_tables();
+    let config = idp.config("console");
+    let trust = oidc_trust(&config.providers.oidc.as_ref().unwrap().issuer, "users");
+    let auth = Authority::new(tables.clone(), config).await.unwrap();
+    let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]});
+    upsert_role(&auth, "operator", &trust, &policy.to_string());
+    auth.sync_authz_epoch().unwrap();
+    let session = idp.login(&auth).await;
+    let issue = || {
+        auth.lease_function_sts(
+            &session.cookie,
+            &session.csrf_token,
+            UserStsScope::FunctionConsole,
+        )
+    };
+    let first = issue().await.unwrap();
+    let second = issue().await.unwrap();
+    let first_key = first.credentials().access_key_id.clone();
+    let second_key = second.credentials().access_key_id.clone();
+    assert_ne!(first_key, second_key);
+    first.finish().await.unwrap();
+    assert!(auth.signing_session(&first_key).await.unwrap().is_none());
+    assert!(auth.signing_session(&second_key).await.unwrap().is_some());
+
+    drop(second);
+    // Quiesce waits for the permit held by the detached cleanup task.
+    auth.quiesce(Duration::from_secs(3)).await.unwrap();
+    let reopened = Authority::new(tables, idp.config("console")).await.unwrap();
+    assert!(
+        reopened
+            .signing_session(&second_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

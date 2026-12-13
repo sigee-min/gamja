@@ -14,7 +14,8 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use tokio::{sync::oneshot, task::JoinHandle};
 
 const USER_STS_MIN_DURATION_SECS: u64 = 900;
 const USER_STS_MAX_DURATION_SECS: u64 = 3_600;
@@ -129,7 +130,87 @@ pub struct UserStsCredentials {
     pub arn: String,
 }
 
+/// A single gateway call. Dropping the sender wakes the same cleanup task
+/// whether the caller awaits completion or cancels the request.
+pub struct FunctionStsLease {
+    credentials: Arc<TemporaryCredentials>,
+    release: oneshot::Sender<()>,
+    cleanup: JoinHandle<Result<()>>,
+}
+
+impl FunctionStsLease {
+    pub fn credentials(&self) -> &TemporaryCredentials {
+        &self.credentials
+    }
+
+    pub async fn finish(self) -> Result<()> {
+        drop(self.release);
+        self.cleanup.await.map_err(|_| lease_failure())?
+    }
+}
+
+fn lease_failure() -> Error {
+    Error::OutcomeUnknown("Function STS lease task stopped".into())
+}
+
 impl Authority {
+    /// Admission bounds the number of tasks, including detached cleanup. The
+    /// task owns issuance too, so cancellation during persistence cannot lose
+    /// the access key before the release path receives it.
+    pub async fn lease_function_sts(
+        self: &Arc<Self>,
+        cookie: &str,
+        csrf: &str,
+        scope: UserStsScope,
+    ) -> Result<FunctionStsLease> {
+        if !matches!(scope, UserStsScope::FunctionConsole | UserStsScope::S3) {
+            return Err(Error::InvalidArgument("invalid Function STS scope".into()));
+        }
+        let permit = self.enter()?;
+        let authority = self.clone();
+        let (cookie, csrf) = (cookie.to_owned(), csrf.to_owned());
+        let (ready, credentials) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let cleanup = tokio::spawn(async move {
+            let _permit = permit;
+            let issued = authority
+                .issue_user_sts_inner(
+                    IssueUserStsRequest {
+                        cookie: &cookie,
+                        csrf: &csrf,
+                        duration_seconds: USER_STS_MIN_DURATION_SECS,
+                        scope,
+                        role_session_name: None,
+                    },
+                    true,
+                )
+                .await?;
+            let credential = Arc::new(issued.credentials);
+            if ready.send(credential.clone()).is_ok() {
+                let _ = released.await;
+            }
+            authority
+                .revoke_owned_sts_credential(&credential.access_key_id, |row| {
+                    row.principal_id.as_deref() == Some(credential.principal.as_str())
+                        && row.expires == credential.expiration
+                        && row.session_policy_json.as_deref() == Some(scope.policy_json())
+                        && row.inline_policy_json.is_none()
+                })
+                .await
+        });
+        match credentials.await {
+            Ok(credentials) => Ok(FunctionStsLease {
+                credentials,
+                release,
+                cleanup,
+            }),
+            Err(_) => {
+                cleanup.await.map_err(|_| lease_failure())??;
+                Err(lease_failure())
+            }
+        }
+    }
+
     /// Issue AWS-standard `ASIA...` temporary STS credentials for an authenticated Console user.
     ///
     /// Persists a standard `Issued` record (`auth/v1/credential/<access_key>`) with a
@@ -137,6 +218,7 @@ impl Authority {
     /// `sts-secret` / `sts-token` derivation so credentials validate in `signing_session()`,
     /// respect `revoke()` and live `QuarantineSet`, and enforce RBAC/mapping intersection.
     pub async fn issue_user_sts(&self, req: IssueUserStsRequest<'_>) -> Result<UserStsCredentials> {
+        let _permit = self.enter()?;
         self.issue_user_sts_inner(
             req,
             matches!(
@@ -154,6 +236,7 @@ impl Authority {
         cookie: &str,
         csrf: &str,
     ) -> Result<UserStsCredentials> {
+        let _permit = self.enter()?;
         self.issue_user_sts_inner(
             IssueUserStsRequest {
                 cookie,
@@ -172,8 +255,6 @@ impl Authority {
         req: IssueUserStsRequest<'_>,
         require_role: bool,
     ) -> Result<UserStsCredentials> {
-        let _permit = self.enter()?;
-
         let max_ttl = self
             .config
             .limits
