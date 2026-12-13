@@ -513,21 +513,21 @@ provision_portals() {
 
 # Wait for the new role and key to propagate using the first signed request.
 create_smoke_bucket() {
-  local s3_endpoint="$1" bucket="$2"
+  local s3_endpoint="$1" bucket="$2" step="$3"
   local attempt ok=0 last_code=000
   for attempt in 1 2 3 4 5 6; do
     last_code="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
-      -o "${WORK}/up-s3-create-bucket.body" -w '%{http_code}' --max-time 20 \
+      -o "${WORK}/${step}.body" -w '%{http_code}' --max-time 20 \
       --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
       -X PUT "${s3_endpoint}/${bucket}")" || last_code=000
     if [[ "${last_code}" =~ ^20[04]$ ]]; then
-      log "up-s3-create-bucket: HTTP ${last_code} (attempt ${attempt})"
+      log "${step}: HTTP ${last_code} (attempt ${attempt})"
       ok=1
       break
     fi
     sleep 2
   done
-  [[ ${ok} -eq 1 ]] || fail "up-s3-create-bucket returned ${last_code} against ${s3_endpoint}: $(head -c 300 "${WORK}/up-s3-create-bucket.body" 2>/dev/null)"
+  [[ ${ok} -eq 1 ]] || fail "${step} returned ${last_code} against ${s3_endpoint}: $(head -c 300 "${WORK}/${step}.body" 2>/dev/null)"
 }
 
 assert_guide_shield() {
@@ -618,12 +618,15 @@ assert_guide_registry() {
 }
 
 assert_website_guides() {
+  # The all-profile route checks are complete. Release their persistent RPC
+  # connections so signed writes can reach the single, connection-limited agent
+  # with just the profiles used by the guides (NFS, Registry and Table).
+  compose stop gamja-gw-webdav gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-id
   local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
   local admin_csrf user_csrf ak sk as_of
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
     '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'
-  assert_guide_shield
-  create_smoke_bucket "${DATA_ORIGIN}" datasets
+  create_smoke_bucket "${DATA_ORIGIN}" datasets guide-create-bucket
   local s3=(--user "${ak}:${sk}" --aws-sigv4 aws:amz:us-east-1:s3)
   route guide-upload 200 '' "${s3[@]}" -X PUT --data-binary training "${DATA_ORIGIN}/datasets/train/sample"
   assert_guide_projection train-s3 '{"kind":"s3_bucket","bucket":"datasets","prefix":"train/"}' /proj/train-s3
@@ -637,6 +640,9 @@ assert_website_guides() {
   route guide-main 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' "${object}"
   route guide-history 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' -H "x-gamja-as-of: ${as_of}" "${object}"
   grep -Eiq "^x-gamja-as-of: ${as_of}[[:space:]]*$" "${WORK}/guide-history.headers" || fail "missing as-of selector"
+
+  # Keep the cluster-wide policy change independent of the data examples.
+  assert_guide_shield
 }
 
 assert_gamja_up_lifecycle() {
@@ -699,7 +705,7 @@ assert_gamja_up_lifecycle() {
   local admin_jar="${WORK}/up-admin.cookies" user_jar="${WORK}/up-user.cookies"
   local admin_csrf user_csrf ak sk
   provision_portals "${admin_origin}" "${s3_endpoint}" "${pw}" '["s3:*"]'
-  create_smoke_bucket "${s3_endpoint}" up-smoke-bkt
+  create_smoke_bucket "${s3_endpoint}" up-smoke-bkt up-s3-create-bucket
   route up-s3-put-object 200 '' --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
     -X PUT --data-binary 'gamja-up-e2e-ok' "${s3_endpoint}/up-smoke-bkt/hello.txt"
   route up-s3-get-object 200 '' --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
@@ -775,10 +781,10 @@ main() {
   assert_kvstore_tls_route
   assert_routes
   assert_admin_login_and_mutation
-  assert_website_guides
   assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected
+  assert_website_guides
   assert_gamja_up_lifecycle
   log "PASS: verified public TLS hostname, pgwire TLS, kvstore RESP/TLS & control API, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected; gamja up/down lifecycle"
 }
