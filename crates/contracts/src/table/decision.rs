@@ -35,6 +35,16 @@ impl DecisionId {
         }
     }
 
+    /// An owner outside the table engine can retain a prepared reference.
+    /// Allocate a fresh identity per publication, even for a retry after abort.
+    pub fn publication(transaction: TransactId) -> Self {
+        Self {
+            authority: None,
+            scope: model::ChunkId::from_bytes(b"gamja/stack/publication/v1").0,
+            transaction,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         self.transaction.validate()?;
         if let Some(a) = self.authority {
@@ -126,6 +136,14 @@ pub struct Reservation {
     pub groups: Vec<ReplicaGroupId>,
 }
 
+fn guarded_domain() -> [u8; 32] {
+    model::ChunkId::from_bytes(b"gamja/table/guarded/v1").0
+}
+
+pub fn guarded_transaction(token: &str) -> TransactId {
+    TransactId::from_token_and_digest(token, guarded_domain())
+}
+
 /// Guarded tokens address a single row even when the caller changes the
 /// payload or bound. The complete binding is compared inside that row.
 pub fn guarded_identity(
@@ -135,8 +153,8 @@ pub fn guarded_identity(
     let token = req.client_request_token.as_deref().ok_or_else(|| {
         Error::invalid_input("client_request_token", "commit deadline requires a token")
     })?;
-    let domain = model::ChunkId::from_bytes(b"gamja/table/guarded/v1").0;
-    let transaction = TransactId::from_token_and_digest(token, domain);
+    let domain = guarded_domain();
+    let transaction = guarded_transaction(token);
     let digest = model::ChunkId::from_bytes(
         &[
             domain.as_slice(),
@@ -256,6 +274,7 @@ impl DecisionRecord {
     /// ordinary transactions release the digest binding after terminal retention.
     pub fn can_advance(&self, next: &Reservation, now_ms: u64) -> bool {
         self.reservation.id == next.id
+            && self.reservation.id.scope != DecisionId::publication(next.id.transaction).scope
             && self.reservation.commit_before_ms == next.commit_before_ms
             && self.reservation.attempt.checked_add(1) == Some(next.attempt)
             && self.settled()

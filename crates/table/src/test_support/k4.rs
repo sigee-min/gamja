@@ -1,6 +1,9 @@
 //! Shared by table and downstream tests without linking replication into table.
 use super::TableEngine;
-use contracts::branch::BranchFrameFormatSource;
+use contracts::{
+    branch::BranchFrameFormatSource,
+    storage::{KvCommitStatus, KvDurabilityPort},
+};
 use model::Result;
 use std::{path::Path, sync::Arc, time::Duration};
 use volume::{
@@ -85,7 +88,8 @@ fn open_test_slab_fabric(
 
 /// Shard-scoped Primary/Follower `KvDurabilityPort` for multi-shard failover parity tests.
 pub struct ReplicatedTableKvBridge {
-    is_primary: std::sync::atomic::AtomicBool,
+    is_primary: bool,
+    order: parking_lot::Mutex<()>,
     primary_store: Arc<Store>,
     follower_store: Arc<Store>,
 }
@@ -93,7 +97,8 @@ pub struct ReplicatedTableKvBridge {
 impl ReplicatedTableKvBridge {
     pub fn primary(primary_store: Arc<Store>, follower_store: Arc<Store>) -> Arc<Self> {
         Arc::new(Self {
-            is_primary: std::sync::atomic::AtomicBool::new(true),
+            is_primary: true,
+            order: parking_lot::Mutex::new(()),
             primary_store,
             follower_store,
         })
@@ -101,13 +106,14 @@ impl ReplicatedTableKvBridge {
 
     pub fn follower(primary_store: Arc<Store>, follower_store: Arc<Store>) -> Arc<Self> {
         Arc::new(Self {
-            is_primary: std::sync::atomic::AtomicBool::new(false),
+            is_primary: false,
+            order: parking_lot::Mutex::new(()),
             primary_store,
             follower_store,
         })
     }
 
-    fn apply_encoded(store: &Store, encoded_ops: &[u8]) -> Result<Option<u64>> {
+    fn decode(encoded_ops: &[u8]) -> Result<(Vec<volume::KvGuard<'_>>, Vec<volume::KvOp<'_>>)> {
         let decoded = contracts::storage::decode_tkv1_ops(
             encoded_ops,
             &contracts::storage::Tkv1Limits::default(),
@@ -115,7 +121,7 @@ impl ReplicatedTableKvBridge {
         )?;
         let mut guards = Vec::new();
         let mut ops = Vec::with_capacity(decoded.len());
-        for op in &decoded {
+        for op in decoded {
             match op {
                 contracts::storage::KvBatchOp::Put(k, v) => ops.push(volume::KvOp::Put(k, v)),
                 contracts::storage::KvBatchOp::Delete(k) => ops.push(volume::KvOp::Delete(k)),
@@ -127,13 +133,13 @@ impl ReplicatedTableKvBridge {
                 }
             }
         }
-        store.commit_kv_ops_checked_with_generation(&guards, &ops, Duration::from_secs(5))
+        Ok((guards, ops))
     }
 }
 
-impl contracts::storage::KvDurabilityPort for ReplicatedTableKvBridge {
+impl KvDurabilityPort for ReplicatedTableKvBridge {
     fn before_write(&self, _scope_id: u64) -> Result<()> {
-        if !self.is_primary.load(std::sync::atomic::Ordering::Acquire) {
+        if !self.is_primary {
             return Err(model::Error::Conflict(
                 "follower shard is write-fenced".into(),
             ));
@@ -148,19 +154,70 @@ impl contracts::storage::KvDurabilityPort for ReplicatedTableKvBridge {
 
     fn commit_kv_ops_with_generation(
         &self,
-        _scope_id: u64,
+        scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<Option<u64>> {
-        if !self.is_primary.load(std::sync::atomic::Ordering::Acquire) {
+        self.before_write(scope_id)?;
+        let (guards, ops) = Self::decode(encoded_ops)?;
+        let _order = self.order.lock();
+        let timeout = Duration::from_secs(5);
+        let generation = self
+            .primary_store
+            .commit_kv_ops_checked_with_generation(&guards, &ops, timeout)?;
+        if generation.is_some()
+            && !self
+                .follower_store
+                .commit_kv_ops_checked(&guards, &ops, timeout)?
+        {
             return Err(model::Error::Conflict(
-                "follower shard is write-fenced".into(),
+                "follower precondition failed".into(),
             ));
         }
-        let generation = Self::apply_encoded(&self.primary_store, encoded_ops)?;
-        Self::apply_encoded(&self.follower_store, encoded_ops)?;
         generation
             .map(Some)
             .ok_or_else(|| model::Error::Conflict("failed replicated KV precondition".into()))
+    }
+    fn commit_conditional_before(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+        deadline: model::KvCommitDeadline,
+    ) -> Result<KvCommitStatus> {
+        self.before_write(scope_id)?;
+        let (mut guards, mut ops) = Self::decode(encoded_ops)?;
+        let receipt = volume::transaction::DeadlineReceipt::new(scope_id, deadline, &guards, &ops);
+        // Keep both writes in shard order. Only the primary samples the clock.
+        let _order = self.order.lock();
+        let timeout = Duration::from_secs(5);
+        let applied = self
+            .primary_store
+            .commit_kv_ops_before(scope_id, deadline, &guards, &ops, timeout)?;
+        let decision = self
+            .primary_store
+            .get(receipt.key())?
+            .ok_or_else(|| model::Error::corruption("missing primary deadline receipt"))?;
+        // Replicate the exact decision even on rejection. A replay must never
+        // reapply mutations over a newer value after promotion.
+        if !applied {
+            guards.clear();
+            ops.clear();
+        }
+        guards.push(volume::KvGuard::Absent(receipt.key()));
+        ops.push(volume::KvOp::Put(receipt.key(), &decision));
+        if !self
+            .follower_store
+            .commit_kv_ops_checked(&guards, &ops, timeout)?
+            && self.follower_store.get(receipt.key())?.as_deref() != Some(decision.as_slice())
+        {
+            return Err(model::Error::Conflict(
+                "follower deadline receipt mismatch".into(),
+            ));
+        }
+        Ok(if applied {
+            KvCommitStatus::Committed
+        } else {
+            KvCommitStatus::ConditionFailed
+        })
     }
 }
 
@@ -271,4 +328,80 @@ pub fn slab_live_extent_count(slab: &replication::slab::SlabFabric) -> u64 {
         .into_iter()
         .filter_map(|id| cas.slab_live_extents(id))
         .sum()
+}
+
+#[test]
+fn guarded_batch_replays_primary_decision_after_promotion() -> Result<()> {
+    use contracts::storage::{KvBatchOp, encode_tkv1_ops};
+    use model::{KvCommitDeadline, OperationId};
+    let mut cluster = K4TableCluster::new("deadline")?;
+    let key = b"guarded";
+    let batch = encode_tkv1_ops(
+        [KvBatchOp::AssertAbsent(key), KvBatchOp::Put(key, b"first")],
+        0,
+    )?;
+    let replace = encode_tkv1_ops([KvBatchOp::Put(key, b"newer")], 0)?;
+    let expired = KvCommitDeadline {
+        operation: OperationId(1),
+        before_ms: 1,
+    };
+    let valid = KvCommitDeadline {
+        operation: OperationId(2),
+        before_ms: u64::MAX,
+    };
+    for promoted in [false, true] {
+        if promoted {
+            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            cluster.restart();
+        }
+        for shard in 0..cluster.shard_count() {
+            let p = &cluster.primary_stores[shard];
+            let f = &cluster.follower_stores[shard];
+            let primary = ReplicatedTableKvBridge::primary(p.clone(), f.clone());
+            let follower = ReplicatedTableKvBridge::follower(p.clone(), f.clone());
+            assert!(
+                follower
+                    .commit_conditional_before(1, &batch, valid)
+                    .is_err()
+            );
+            if promoted {
+                let changed = KvCommitDeadline {
+                    before_ms: u64::MAX,
+                    ..expired
+                };
+                assert!(
+                    primary
+                        .commit_conditional_before(1, &batch, changed)
+                        .is_err()
+                );
+            }
+            assert_eq!(
+                primary.commit_conditional_before(1, &batch, expired)?,
+                KvCommitStatus::ConditionFailed
+            );
+            if !promoted {
+                assert!(p.get(key)?.is_none() && f.get(key)?.is_none());
+            }
+            assert_eq!(
+                primary.commit_conditional_before(1, &batch, valid)?,
+                KvCommitStatus::Committed
+            );
+            if !promoted {
+                for store in [p, f] {
+                    assert_eq!(store.get(key)?.as_deref(), Some(b"first".as_slice()));
+                }
+                assert!(primary.commit_kv_ops(1, &replace)?);
+            }
+            for store in [p, f] {
+                assert_eq!(store.get(key)?.as_deref(), Some(b"newer".as_slice()));
+            }
+            assert!(
+                primary
+                    .commit_conditional_before(1, &replace, valid)
+                    .is_err()
+            );
+        }
+    }
+    assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+    Ok(())
 }
