@@ -83,13 +83,14 @@ fn fence_and_reuse_reject_old_admission_intent_and_registration() {
     let id = &value.binding.id;
     let upload_key = format!("upload/{id}");
     let (_, rev) = upload::get(&state, repo, id, "u").unwrap();
+    let nonce = wire::id().unwrap();
     let intent = Intent {
         claimed: false,
         binding: value.binding.clone(),
-        key: format!("upload-data/{id}/private"),
+        key: format!("upload-data/{id}/{nonce}"),
         bytes: 3,
     };
-    let ik = format!("intent/{:020}/{id}/nonce", value.expires);
+    let ik = format!("intent/{:020}/{id}/{nonce}", value.expires);
     let ir = storage::put_intent(&state, &ik, &intent, value.expires).unwrap();
     let mut next = value.clone();
     next.parts = 1;
@@ -274,13 +275,14 @@ fn interrupted_staging_retains_private_ownership_and_blocks_legacy_rows() {
     let repo = "marigold/bay";
     let value = upload::create(&state, repo, "writer").unwrap();
     let id = &value.binding.id;
+    let nonce = wire::id().unwrap();
     let intent = Intent {
         claimed: false,
         binding: value.binding.clone(),
-        key: format!("upload-data/{id}/interrupted"),
+        key: format!("upload-data/{id}/{nonce}"),
         bytes: 0,
     };
-    let key = format!("intent/{:020}/{id}/interrupted", value.expires);
+    let key = format!("intent/{:020}/{id}/{nonce}", value.expires);
     let rev = storage::put_intent(&state, &key, &intent, value.expires).unwrap();
     let mut restart = test_state();
     restart.tables = state.tables.clone();
@@ -374,13 +376,14 @@ fn registered_part_tracks_its_owner_and_a_prepared_guard_cannot_cross_recreation
     record.image_tag_mutability = ImageTagMutability::Immutable;
     put(&state, repo_record_item(&record).unwrap());
     let (_, rev) = upload::get(&state, name, &id, "api").unwrap();
+    let nonce = wire::id().unwrap();
     let intent = Intent {
         claimed: false,
-        key: format!("upload-data/{id}/segment"),
+        key: format!("upload-data/{id}/{nonce}"),
         bytes: 9,
         binding: upload.binding.clone(),
     };
-    let key = format!("intent/{:020}/{id}/segment", upload.expires);
+    let key = format!("intent/{:020}/{id}/{nonce}", upload.expires);
     let ir = storage::put_intent(&state, &key, &intent, upload.expires).unwrap();
     let mut part = upload::Part {
         binding: upload.binding.clone(),
