@@ -78,6 +78,10 @@ impl Staging {
 }
 
 impl TableWriteTx {
+    pub(in crate::engine) fn has_replicated_acquisitions(&self) -> bool {
+        !self.staged_extents.groups.is_empty()
+    }
+
     /// Hand off durable cleanup intents to the same replicated batch that
     /// removes them. Standalone owners drain with their existing tokens.
     pub(in crate::engine) fn drain_intents(

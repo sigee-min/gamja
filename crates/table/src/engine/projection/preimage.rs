@@ -23,7 +23,7 @@ pub(crate) struct RowPreimage {
 
 impl RowPreimage {
     // Keep ownership with the transaction's savepoint and commit machinery.
-    pub(super) fn schedule_releases(&self, tx: &mut TableWriteTx) {
+    pub(in crate::engine) fn schedule_releases(&self, tx: &mut TableWriteTx) {
         for &ptr in &self.releases {
             tx.schedule_slab_release(ptr);
         }
