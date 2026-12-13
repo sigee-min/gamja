@@ -91,9 +91,6 @@ impl ConsoleAuthService {
         self.require_baseline(&current.config)?;
         let candidate = request.clone().merge(current, model::time::now_ms())?;
         self.sync.state_from_runtime(&candidate).await?;
-        // Issuers have their own revision. Read them before the settings CAS so a
-        // pending replacement cannot report a conflict after settings have committed.
-        let issuers = self.sync.authority.list_workload_oidc_issuers().await?;
         self.sync.backend.upsert_config(request).await?;
 
         // Re-read Controller's authoritative runtime snapshot and apply BOTH settings and
@@ -103,7 +100,7 @@ impl ConsoleAuthService {
         let runtime = self.sync.backend.get_runtime_config().await?;
         let mut saved = runtime.masked();
         self.sync.apply_runtime_snapshot(runtime).await?;
-        saved.workload_oidc_issuers = issuers;
+        saved.workload_oidc_issuers = self.sync.authority.list_workload_oidc_issuers().await?;
         self.apply_endpoints(&mut saved);
         Ok(saved)
     }
