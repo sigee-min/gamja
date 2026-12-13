@@ -246,26 +246,12 @@ fn namespace(svc: &IdVaultService, name: &str) -> Result<()> {
 
 type JournalCalls = Arc<parking_lot::Mutex<Vec<usize>>>;
 
-async fn with_registry(
-    ns: &str,
-    run: impl AsyncFnOnce(Arc<IdVaultService>, String, Key, JournalCalls) -> Result<()>,
-) -> Result<()> {
-    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([45; 32]))).await?;
-    h.svc.bootstrap_auto_unseal()?;
-    namespace(&h.svc, ns)?;
-    let spec = stack_registry_spec();
-    let id = h.platform_tables.ensure_table(&spec)?;
-    let cluster = K4TableCluster::new("stack-http")?;
-    assert!(cluster.shard_count() >= 4);
-    for engine in &cluster.primary_engines {
-        engine.create_table(&spec.to_table_schema(id, model::time::now_ms())?)?;
-    }
-    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let ext = Extension(Arc::new(Routed {
-        cluster,
-        id,
-        calls: calls.clone(),
-    }));
+fn start_agent(
+    cluster: K4TableCluster,
+    id: contracts::table::TableId,
+    calls: JournalCalls,
+) -> Result<(transport::ServerHandle, AgentPool)> {
+    let ext = Extension(Arc::new(Routed { cluster, id, calls }));
     let services = MultiplexServices::builder().with_extension(&ext)?.build();
     let pki = ClusterTestPki::new();
     let (cert, key) = pki.leaf(PeerRole::Agent, "agent");
@@ -287,6 +273,25 @@ async fn with_registry(
     let vault = pool(PeerRole::IdVault)?;
     assert!(transport::ext_rpc::stack::call::<Registry>(&vault, &acquire(false)).is_err());
     assert!(delegated_call::<Registry>(&pool(PeerRole::CliAdmin)?, &acquire(false)).is_err());
+    Ok((server, vault))
+}
+
+async fn with_registry(
+    ns: &str,
+    run: impl AsyncFnOnce(Arc<IdVaultService>, String, Key, JournalCalls) -> Result<()>,
+) -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([45; 32]))).await?;
+    h.svc.bootstrap_auto_unseal()?;
+    namespace(&h.svc, ns)?;
+    let spec = stack_registry_spec();
+    let id = h.platform_tables.ensure_table(&spec)?;
+    let cluster = K4TableCluster::new("stack-http")?;
+    assert!(cluster.shard_count() >= 4);
+    for engine in &cluster.primary_engines {
+        engine.create_table(&spec.to_table_schema(id, model::time::now_ms())?)?;
+    }
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (server, vault) = start_agent(cluster, id, calls.clone())?;
     let svc = h.svc.clone().with_stack_pool(vault);
     let full = Key::new(
         &svc,
@@ -318,6 +323,181 @@ async fn with_registry(
     http.await.unwrap()?;
     server.shutdown()?;
     result
+}
+
+const RECOVERY_ROOT: &str = "STACK_HTTP_RECOVERY_ROOT";
+
+async fn recovery_fixture(
+    root: Option<&std::path::Path>,
+    promote: bool,
+) -> Result<(
+    Arc<IdVaultService>,
+    transport::ServerHandle,
+    Option<tempfile::TempDir>,
+)> {
+    let mut cluster = K4TableCluster::open_at("stack-http", root, promote)?;
+    assert_eq!(cluster.shard_count(), 4);
+    let dir = cluster._owned_dir.take();
+    // Keep the vault (including replay tokens and tenant keys) on a separate
+    // replicated shard from the registry header. Rebuild both on each open.
+    let vault_shard = (cluster.shard_for_pk(TENANT) + 1) % cluster.shard_count();
+    let h = crate::tests::test_vault_on_engine(
+        None,
+        Arc::new(cluster.primary_engines[vault_shard].clone()),
+        Arc::new(StaticAutoUnseal::from_bytes([45; 32])),
+        None,
+        |_| {},
+    )
+    .await?;
+    h.svc.bootstrap_auto_unseal()?;
+    let spec = stack_registry_spec();
+    let id = h.platform_tables.ensure_table(&spec)?;
+    if root.is_none() {
+        namespace(&h.svc, TENANT)?;
+        let schema = h.engine.get_table_schema(id)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            if shard != vault_shard {
+                engine.create_table(&schema)?;
+            }
+        }
+    }
+    let (server, pool) = start_agent(cluster, id, JournalCalls::default())?;
+    let svc = h.svc.clone().with_stack_pool(pool);
+    Ok((svc, server, dir))
+}
+
+// Only signed POSTs cross the process boundary. Keep the signing secret in the parent.
+#[derive(Serialize, serde::Deserialize)]
+struct SignedPost {
+    headers: Vec<(String, Vec<u8>)>,
+    body: Vec<u8>,
+}
+
+impl SignedPost {
+    fn capture(req: &http::Request<Bytes>) -> Self {
+        Self {
+            headers: req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                .collect(),
+            body: req.body().to_vec(),
+        }
+    }
+
+    fn request(self) -> http::Request<Bytes> {
+        let mut req = http::Request::post(STACK_PATH);
+        for (k, v) in self.headers {
+            req = req.header(k, v);
+        }
+        req.body(self.body.into()).unwrap()
+    }
+}
+
+async fn check_recovery(svc: &IdVaultService) -> Result<()> {
+    let [replay, stale, live]: [SignedPost; 3] = serde_json::from_reader(std::io::stdin()).unwrap();
+    send(svc, replay.request(), StatusCode::FORBIDDEN).await;
+    let body = send(svc, stale.request(), StatusCode::CONFLICT).await;
+    assert!(matches!(
+        stack_rpc::decode::<Reply<Registry>>(&body)?,
+        Err(StackError::LeaseLost { .. })
+    ));
+    // A successful renewal at the same signing time also rules out skew and IAM denial.
+    let body = send(svc, live.request(), StatusCode::OK).await;
+    assert!(matches!(
+        stack_rpc::decode::<Reply<Registry>>(&body)?,
+        Ok(Response::Lease(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_registry_restart_and_follower_promotion() -> Result<()> {
+    use std::process::{Command, Stdio};
+    let root = std::env::var_os(RECOVERY_ROOT).map(std::path::PathBuf::from);
+    let promote = std::env::var_os("STACK_HTTP_PROMOTE").is_some();
+    let (svc, server, dir) = recovery_fixture(root.as_deref(), promote).await?;
+    if let Some(root) = root {
+        check_recovery(&svc).await?;
+        server.shutdown()?;
+        let phase = if promote { "promoted" } else { "restarted" };
+        return model::fs::atomic_write(&root.join(phase), b"ok", Some(0o600));
+    }
+    let service = ServiceId::Stack.sigv4_name();
+    let key = Key::new(
+        &svc,
+        TENANT,
+        "all",
+        serde_json::json!([allow(actions::ALL, "*")]),
+    )
+    .await?;
+    let signed_at = now_secs();
+    let sign = |req| key.signed(&req, service, signed_at);
+    let acquire_signed = async |request| {
+        let body = send(&svc, request, StatusCode::OK).await;
+        let Ok(Response::Lease(lease)) = stack_rpc::decode::<Reply<Registry>>(&body).unwrap()
+        else {
+            panic!("expected a lease")
+        };
+        lease
+    };
+    let stale = acquire_signed(sign(acquire(false))).await;
+    send(
+        &svc,
+        sign(Request {
+            target: target("secure"),
+            op: Operation::ReleaseLease {
+                lease: stale.clone(),
+            },
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    // Reuse the holder name to prove the token itself is fenced.
+    let signed = sign(acquire(true));
+    let live = acquire_signed(signed.clone()).await;
+    drop(svc);
+    server.shutdown()?;
+
+    let dir = dir.unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    for phase in ["restarted", "promoted"] {
+        let mut command = Command::new(std::env::current_exe()?);
+        if phase == "promoted" {
+            command.env("STACK_HTTP_PROMOTE", "1");
+        }
+        let mut child = command
+            .arg("--exact")
+            .arg(format!(
+                "{module}::signed_registry_restart_and_follower_promotion"
+            ))
+            .env(RECOVERY_ROOT, dir.path())
+            .stdin(Stdio::piped())
+            .spawn()?;
+        // Vary the renewal body across phases so replay protection cannot mask the fence.
+        let renew = |lease: &stack_rpc::Lease| {
+            SignedPost::capture(&sign(Request {
+                target: target("secure"),
+                op: Operation::RenewLease {
+                    lease: lease.clone(),
+                    ttl_ms: MAX_LEASE_TTL_MS - u64::from(phase == "promoted"),
+                },
+            }))
+        };
+        serde_json::to_writer(
+            child.stdin.take().unwrap(),
+            &[SignedPost::capture(&signed), renew(&stale), renew(&live)],
+        )
+        .unwrap();
+        assert!(child.wait()?.success(), "failed phase {phase}");
+        assert!(
+            model::time::now_ms() < stale.expires_at_ms,
+            "stale lease expired during recovery"
+        );
+        assert!(now_secs().abs_diff(signed_at) <= 300);
+        assert!(dir.path().join(phase).is_file(), "child test did not run");
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
