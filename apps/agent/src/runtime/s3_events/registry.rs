@@ -130,6 +130,16 @@ impl S3EventSubscriberRegistry {
         })
     }
 
+    /// Share one weak callback across notification and Auto-RAG policy updates.
+    pub(in crate::runtime) fn refresh_hook(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let registry = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(registry) = registry.upgrade() {
+                let _ = registry.refresh();
+            }
+        })
+    }
+
     /// Refresh the cached subscriber snapshot from `Catalog`, `_gamja.s3.notifications` (via
     /// O(1) `TablePort::get_item` per live bucket), and enabled Auto-RAG policies.
     pub fn refresh(&self) -> Result<()> {

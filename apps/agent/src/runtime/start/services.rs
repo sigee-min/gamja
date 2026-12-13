@@ -113,18 +113,9 @@ pub(super) fn init_data_services(
     ));
     s3_event_registry.refresh()?;
     router.attach_s3_event_subscribers(s3_event_registry.lookup_view())?;
-    let reg_on_notif = Arc::downgrade(&s3_event_registry);
-    table_router.attach_s3_notifications_hook(Arc::new(move || {
-        if let Some(reg) = reg_on_notif.upgrade() {
-            let _ = reg.refresh();
-        }
-    }));
-    let reg_on_policy = Arc::downgrade(&s3_event_registry);
-    autorag_rpc.attach_policy_change_hook(Arc::new(move || {
-        if let Some(reg) = reg_on_policy.upgrade() {
-            let _ = reg.refresh();
-        }
-    }));
+    let refresh = s3_event_registry.refresh_hook();
+    table_router.attach_s3_notifications_hook(Arc::clone(&refresh));
+    autorag_rpc.attach_policy_change_hook(refresh);
     // Release deferred approval checkpoints only after every shard's MetadataStore has the
     // hydrated subscriber registry attached, so replayed journal entries emit outbox events.
     storage.approval_workers.enable_checkpoints();

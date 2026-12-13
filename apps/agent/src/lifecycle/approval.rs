@@ -68,11 +68,12 @@ impl CheckpointSignal {
         self.wakeup.notify_all();
     }
 
-    fn wait_until_ready(&self) {
+    fn wait_until_ready(&self) -> bool {
         let mut state = self.state.lock();
         while !state.ready && !state.stopped && !state.failed {
             self.wakeup.wait(&mut state);
         }
+        state.ready && !state.failed
     }
 
     fn is_stopped(&self) -> bool {
@@ -472,7 +473,10 @@ fn run_checkpoint_loop(
     checkpoint_signal: &CheckpointSignal,
     publication_retry_interval: Duration,
 ) -> Result<()> {
-    checkpoint_signal.wait_until_ready();
+    // If startup aborted, leave the journal intact for replay with a hydrated registry.
+    if !checkpoint_signal.wait_until_ready() {
+        return Ok(());
+    }
     let batch = driver.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
     let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;
