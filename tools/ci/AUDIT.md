@@ -15,7 +15,7 @@ Compared with fc8e15c94 on main, which has four workflows, 790 lines in CI and 2
 
 | File | Reachable from | Commands, options and environment |
 | --- | --- | --- |
-| actions.py | CI and Nightly, ci.yml, nightly.yml, test_pipeline.py, workflow_checks.py | ACTIVE, CI_PLAN, GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_STEP_SUMMARY, GITHUB_WORKSPACE, RUNNER_TEMP |
+| actions.py | CI and Nightly, ci.yml, nightly.yml, test_pipeline.py, workflow_checks.py | GITHUB_OUTPUT, GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_STEP_SUMMARY, GITHUB_WORKSPACE, RUNNER_TEMP |
 | affected.py | archive_build.py, build_checks.py, ci_policy.py, ci_workspace.py, planning.py, run.sh, test_affected.py, test_pipeline.py, timing.py | --base, --changed-only, --json, CI_BASE_SHA, CI_HEAD_SHA, GITHUB_SHA, mode |
 | archive_build.py | build_checks.py, pipeline.py, test_pipeline.py | GITHUB_OUTPUT |
 | artifacts.py | archive_build.py, costs.py, test_pipeline.py | Internal or positional |
@@ -35,23 +35,23 @@ Compared with fc8e15c94 on main, which has four workflows, 790 lines in CI and 2
 | deploy_helm.py | affected.py, deploy.py, test_pipeline.py | GAMJA_AUTOPILOT_URL |
 | deploy_release.py | affected.py, deploy_compose.py, test_pipeline.py | COMPONENTS_JSON, OWNER, SEMVER |
 | evidence.py | affected.py, offline reports, test_pipeline.py | attempts, cohort, source |
-| execution.py | pipeline.py, test_affected.py, test_pipeline.py | GITHUB_SHA |
+| execution.py | pipeline.py, test_affected.py, test_pipeline.py | GITHUB_OUTPUT, GITHUB_SHA |
 | install-helm.sh | ci.yml, release.yml | GITHUB_PATH, HOME, RUNNER_TEMP |
 | layout.py | check.py, planning.py, test_affected.py, test_pipeline.py | Internal or positional |
-| lint.py | build_checks.py, ci.yml, test_pipeline.py, workflow_checks.py | CI_PLAN, GAMJA_SMOKE_CARGO_HOME |
+| lint.py | build_checks.py, ci.yml, test_pipeline.py, workflow_checks.py | CI_PLAN, CI_PLAN_DIGEST |
 | measurements.py | affected.py, metrics.py, metrics_report.py, test_metrics.py | Internal or positional |
 | metrics.py | actions.py, affected.py, execution.py, test_affected.py, test_metrics.py, test_pipeline.py | --alloc-warn-pct, --baseline, --bin-dir, --binaries, --binary-warn-pct, --cargo-lock, --commit, --current, --fail-on-regression, --hotpath, --markdown-out, --out, --rss-warn-pct, collect, compare |
 | metrics_report.py | affected.py, metrics.py, test_metrics.py | Internal or positional |
 | nightly.py | affected.py, build_checks.py, nightly.yml, test_affected.py, test_pipeline.py | RUNNER_TEMP |
 | package-helm.sh | check.py, deploy_release.py, layout.py, release.yml, test_pipeline.py | BASH_SOURCE, OUT_DIR, OWNER, REPO_ROOT, SEMVER, TMPDIR |
 | pipeline.py | actions.py, affected.py, build_checks.py, ci.yml, ci_policy.py, console_binary_audit.sh, costs.py, lint.py, nightly.yml, test_affected.py, test_pipeline.py, workflow_checks.py | --base, --build-reports, --doc, --github-output, --job, --log, --metrics-baseline, --nightly, --plan, --plan-file, --repo-root, --report-out, --reports, --temp-dir, --timings, --workspace, GITHUB_PATH, RUNNER_TEMP, build-archive, check-workflow, ci-profile, ci-scope, install-mold, measure, plan, run-job, seed-timings |
-| planning.py | actions.py, archive_build.py, ci.yml, execution.py, lint.py, nightly.py, pipeline.py, test_affected.py, test_pipeline.py, web.py, workflow_checks.py | CARGO_INCREMENTAL, CI_BASE_SHA, CI_HEAD_SHA, GITHUB_EVENT_NAME, GITHUB_OUTPUT, RESULTS, RUSTFLAGS |
+| planning.py | archive_build.py, ci.yml, execution.py, lint.py, nightly.py, pipeline.py, test_affected.py, test_pipeline.py, web.py, workflow_checks.py | CARGO_INCREMENTAL, CI_BASE_SHA, CI_HEAD_SHA, CI_PLAN_DIGEST, GITHUB_EVENT_NAME, GITHUB_OUTPUT, RESULTS, RUSTFLAGS |
 | release.py | affected.py, deploy_release.py, release.yml, test_pipeline.py | ARCH, COMPONENT, COMPONENTS_JSON, DIGEST, EVENT_NAME, GITHUB_OUTPUT, INPUT_TAG, IS_LATEST, OWNER, REF_NAME, REF_TYPE, REPO_OWNER, RUNNER_TEMP, SEMVER, VERSION_TAG |
 | run.sh | affected.py, deploy_release.py, execution.py, lint.py, mise.toml, test_pipeline.py | --check, BASH_SOURCE, REPO_ROOT |
 | runner.py | archive_build.py, build_checks.py, execution.py, lint.py, test_pipeline.py, web.py | GITHUB_STEP_SUMMARY |
 | seccomp_profile.py | affected.py, deploy_compose.py, execution.py, test_affected.py | --check, --upstream |
 | setup-function-sandbox.sh | ci.yml, nightly.yml | Internal or positional |
-| smoke_edge.sh | affected.py, build_checks.py, lint.py, test_affected.py, test_pipeline.py, workflow_checks.py | ADMIN_HOST, ADMIN_HTTPS_PORT, ADMIN_ORIGIN, BASH_SOURCE, CARGO_HOME_DIR, COMPONENTS, DOCKER_DIR, ENROLL, GAMJA_SMOKE_ADMIN_HTTPS_PORT, GAMJA_SMOKE_CARGO_HOME, GAMJA_SMOKE_HTTPS_PORT, GAMJA_SMOKE_KEEP, GAMJA_SMOKE_KVSTORE_PORT, GAMJA_SMOKE_PGWIRE_PORT, GAMJA_SMOKE_SKIP_BUILD, GAMJA_SMOKE_TARGET_DIR, GAMJA_UP_BIN, HOME, HTTPS_PORT, KVSTORE_PORT, PGWIRE_PORT, PROJECT, PUBLIC_HOST, RESOLVE, ROOT, TARGET_DIR, TMPDIR, WORK |
+| smoke_edge.sh | affected.py, build_checks.py, execution.py, test_affected.py, test_pipeline.py, workflow_checks.py | ADMIN_HOST, ADMIN_HTTPS_PORT, ADMIN_ORIGIN, BASH_SOURCE, CARGO_HOME_DIR, COMPONENTS, DOCKER_DIR, ENROLL, GAMJA_SMOKE_ADMIN_HTTPS_PORT, GAMJA_SMOKE_CARGO_HOME, GAMJA_SMOKE_HTTPS_PORT, GAMJA_SMOKE_KEEP, GAMJA_SMOKE_KVSTORE_PORT, GAMJA_SMOKE_PGWIRE_PORT, GAMJA_SMOKE_SKIP_BUILD, GAMJA_SMOKE_TARGET_DIR, GAMJA_UP_BIN, HOME, HTTPS_PORT, KVSTORE_PORT, PGWIRE_PORT, PROJECT, PUBLIC_HOST, RESOLVE, ROOT, TARGET_DIR, TMPDIR, WORK |
 | sticky_comment.cjs | affected.py, ci.yml, github-script, test_pipeline.py, test_sticky_comment.mjs, workflow_checks.py | RUNNER_TEMP |
 | sync_nextest_filters.sh | ci_policy.py, dag.sh, lint.py | --check, --write, BASH_SOURCE, MODE, REPO_ROOT |
 | test_affected.py | affected.py, lint.py (computed), test_pipeline.py | Internal or positional |
@@ -71,7 +71,7 @@ Compared with fc8e15c94 on main, which has four workflows, 790 lines in CI and 2
 
 | Module | Retained functions |
 | --- | --- |
-| actions.py | disk, main_head, metrics, packed, publish |
+| actions.py | disk, main_head, metrics, publish |
 | affected.py | ci_scope, collect_changed_files, committed_scope, compute_affected, detect_base_ref, git_ref_exists, input_owner, is_workspace_trigger, load_workspace_metadata, main, plan_diff, resolve_edges, revision_metadata, run_capture, run_passthrough, select, smoke_packages, spawn_build_packages, spawn_test_packages, workspace_names, workspace_packages |
 | archive_build.py | archive_shard, archived_binaries, built_binaries, cmd_build_archive, stage_binaries |
 | artifacts.py | _shard_extras, archive_content_keys, archive_filterset, archive_owners, archive_partition_errors, archive_tool_config, binary_archive_key, content_key_sizes, path_bytes, shard_archive_spec, shard_content_bytes, unit_archive_key |
@@ -97,7 +97,7 @@ Compared with fc8e15c94 on main, which has four workflows, 790 lines in CI and 2
 | metrics_report.py | _render_comparison_report, _render_no_baseline_report, _short_sha, _sum_scenarios, compare_metrics, format_bytes, format_inline_delta, format_mib, format_pct, format_signed_bytes, format_signed_int, format_signed_mib, format_status |
 | nightly.py | run |
 | pipeline.py | build_parser, cmd_install_mold, main |
-| planning.py | cmd_plan, create_plan, emit, expected, format_ci_scope, job_outputs, load_shard_plan, scheduled, validate, verify_results, verify_revision |
+| planning.py | _validate, _validate_scope, _verify_shards, cmd_plan, create_plan, digest, emit, expected, format_ci_scope, job_outputs, load_shard_plan, scheduled, validate, verify_publication, verify_results, verify_revision |
 | release.py | digest, main, manifest_commands, prepare |
 | run.sh | build_docker, build_msa_bins, dispatch_build, dispatch_check, dispatch_test, docker_image_tag, ensure_console_web_dist, msa_manifest_query, resolve_pkg, usage, validate_target |
 | runner.py | __init__, _run_prefixed, cpu_delta, phase, read_proc_stat, run_commands, run_parallel, runner_cpus, rustc_guard_env, terminate, wrap, write_job_summary |
@@ -117,7 +117,7 @@ The CI workflow unit test resolves YAML anchors, compares the expanded assignmen
 
 | Workflow | Step IDs, declared environment and output references |
 | --- | --- |
-| ci.yml | ACTIVE, CARGO_INCREMENTAL, CARGO_TERM_COLOR, CI_BASE_SHA, CI_CACHE_WRITE, CI_HEAD_SHA, CI_PLAN, GAMJA_SMOKE_CARGO_HOME, GH_TOKEN, RESULTS, RUSTC_WRAPPER, RUSTFLAGS, active_jobs, build, build-archive, cache-hit, cache-primary-key, clippy_scope, compare-ci-metrics, current, full, has_deploy, has_helm, has_metrics, helm-cache, lint, local-build, local-test, main-head, metrics, metrics-out-of-scope, metrics-ready, mold-cache, packed, pipeline_tests, plan, ready, scope, stage-metrics-baseline, ui, ui-cache, web |
+| ci.yml | CARGO_INCREMENTAL, CARGO_TERM_COLOR, CI_BASE_SHA, CI_CACHE_WRITE, CI_HEAD_SHA, CI_PLAN, CI_PLAN_DIGEST, GAMJA_SMOKE_CARGO_HOME, GH_TOKEN, RESULTS, RUSTC_WRAPPER, RUSTFLAGS, active_jobs, build, build-archive, cache-hit, cache-primary-key, checks, clippy_scope, compare-ci-metrics, compile, current, digest, format, full, has_deploy, has_helm, has_metrics, has_smoke, has_tests, helm-cache, lint, main-head, metrics, metrics-out-of-scope, metrics-ready, mold-cache, pipeline_tests, plan, ready, scope, shard_1, shard_2, smoke, stage-metrics-baseline, ui, ui-cache, units, web |
 | nightly.yml | CARGO_INCREMENTAL, CARGO_TERM_COLOR, CI_BASE_SHA, CI_HEAD_SHA, RUSTFLAGS |
 | release.yml | ARCH, COMPONENT, COMPONENTS_JSON, DIGEST, EVENT_NAME, HELM_REGISTRY_TOKEN, INPUT_TAG, IS_LATEST, OWNER, REF_NAME, REF_TYPE, REPO_OWNER, SEMVER, VERSION_TAG, build, components, digest, is_latest, owner, resolve, semver, version_tag |
 | security.yml | checkout, install-cargo-audit, setup-node |

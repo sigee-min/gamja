@@ -356,7 +356,8 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         deploy.update(("helm", "docker"))
     hotpath = full or "bench" in test_packages
     fixed = units & FIXED_CONSUMERS
-    if deploy:
+    smoke = full or "smoke" in units or bool(rust_packages & smoke_packages())
+    if deploy or smoke:
         fixed.add("deploy")
     if hotpath or rust_binaries:
         fixed.add("metrics")
@@ -367,14 +368,13 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     if clippy_packages and not full and WORKSPACE_HACK_PACKAGE in names:
         clippy_packages.add(WORKSPACE_HACK_PACKAGE)
     console = full or CONSOLE_PACKAGE in rust_packages or "console" in units
-    smoke = full or "smoke" in units or bool(rust_packages & smoke_packages())
     # check-workflow reads Cargo metadata and the scripts declared above.
     # The pipeline suite exercises those validator inputs and the deploy CLI.
     dag = full or any(p.endswith("/Cargo.toml") for p in paths)
     workflow = dag or "workflow" in units
     pipeline_tests = workflow or "pipeline_tests" in units
     affected_tests = dag or "affected_tests" in units or bool(tests & SPAWN_BINARIES.keys())
-    lint = bool(clippy_packages) or console or smoke or pipeline_tests or affected_tests
+    lint = bool(clippy_packages) or console or pipeline_tests or affected_tests
     web = full or "dashboard" in rust_packages or "web" in units
     build_ui = web or console or bool(build & {"dashboard", CONSOLE_PACKAGE})
     selected = test_packages | fixed
@@ -403,8 +403,8 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "excluded": sorted((testable_all | FIXED_CONSUMERS) - selected),
         "deploy_checks": sorted(deploy),
         "dag": dag,
-        "lint_ui": lint and (smoke or build_ui),
-        "build_ui": build_ui,
+        "lint_ui": lint and build_ui,
+        "build_ui": build_ui or smoke,
         "full": full,
         "packages": sorted(packages),
         "test_packages": sorted(test_packages),

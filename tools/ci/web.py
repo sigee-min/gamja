@@ -48,7 +48,7 @@ def execute(plan, mode):
         ("sticky", lambda: runner.phase("sticky", ["node", "--test", "tools/ci/test_sticky_comment.mjs"])),
         ("tests", lambda: build() or runner.phase("web-test", [*npm, "run", "test"])),
     ])
-    if any(results.values()):
+    if any(results.values()) or check_dist():
         return 1
     return runner.phase("dist", ["bash", "tools/ci/console_binary_audit.sh", "--dist", "crates/dashboard/ui"])
 
