@@ -96,6 +96,25 @@ impl PublicClient {
         service: ServiceId,
         request: Request<Bytes>,
     ) -> Result<HttpResponse, PublicApiError> {
+        self.send(service, request, false).await
+    }
+
+    /// Registry replies include typed StackError frames on non-success statuses.
+    pub async fn stack_call(&self, body: Bytes) -> Result<HttpResponse, PublicApiError> {
+        let nonce = contracts::request_id::Ulid::try_new().map_err(|_| PublicApiError::Signing)?;
+        let request = Request::post(format!("{}/{nonce}", contracts::public_api::STACK_PATH))
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .map_err(|_| PublicApiError::InvalidRequest("invalid stack request"))?;
+        self.send(ServiceId::Stack, request, true).await
+    }
+
+    async fn send(
+        &self,
+        service: ServiceId,
+        request: Request<Bytes>,
+        preserve_status: bool,
+    ) -> Result<HttpResponse, PublicApiError> {
         let path = request
             .uri()
             .path_and_query()
@@ -171,7 +190,9 @@ impl PublicClient {
             let mut outgoing = HttpRequest::new(parts.method, &url).body(body);
             outgoing.headers = parts.headers;
             let error = match self.client.send(outgoing).await {
-                Ok(response) if response.status.is_success() => return Ok(response),
+                Ok(response) if preserve_status || response.status.is_success() => {
+                    return Ok(response);
+                }
                 Ok(response) => PublicApiError::from_response(service, &response),
                 Err(error) => PublicApiError::from_transport(&error),
             };

@@ -1041,3 +1041,31 @@ fn only_selected_console_gets_stream_deadline() {
         assert!(!is_sse_request(service, "GET", &format!("{path}/extra")));
     }
 }
+
+#[test]
+fn stack_requires_matching_signed_data_route() {
+    let cfg = RouterConfig::unified_default();
+    let scope = sigv4_header(ServiceId::Stack.sigv4_name());
+    let other = sigv4_header("kms");
+    let mut request = req("POST", contracts::public_api::STACK_PATH);
+    let denied = |role, request: &RequestMeta<'_>| {
+        assert!(matches!(
+            route(role, &cfg, request),
+            RouteTarget::Deny { .. }
+        ))
+    };
+    denied(EdgeRole::Data, &request);
+    request.authorization = Some(&other);
+    denied(EdgeRole::Data, &request);
+    request.authorization = Some(&scope);
+    denied(EdgeRole::Control, &request);
+    assert_eq!(
+        route(EdgeRole::Data, &cfg, &request),
+        RouteTarget::Proxy(UpstreamService::IdVault)
+    );
+    request.amz_target = Some("TrentService.Encrypt");
+    denied(EdgeRole::Data, &request);
+    request.amz_target = None;
+    request.path = "/stack/v1/unregistered";
+    denied(EdgeRole::Data, &request);
+}

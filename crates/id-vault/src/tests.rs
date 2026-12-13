@@ -209,7 +209,7 @@ impl contracts::slab::SlabPort for TestMemSlab {
 }
 
 pub(crate) struct TestVaultHandle {
-    _dir: TempDir,
+    _dir: Option<TempDir>,
     pub(crate) engine: Arc<TableEngine>,
     pub(crate) svc: Arc<IdVaultService>,
     pub(crate) mail: Arc<InMemoryMailSender>,
@@ -249,6 +249,16 @@ async fn open_test_vault_tuned(
         TestMemSlab::shared(),
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
+    test_vault_on_engine(Some(dir), engine, unseal, password_guard_cfg, tune_auth).await
+}
+
+pub(crate) async fn test_vault_on_engine(
+    dir: Option<TempDir>,
+    engine: Arc<TableEngine>,
+    unseal: Arc<dyn UnsealProvider>,
+    password_guard_cfg: Option<crate::idp::password_guard::PasswordGuardConfig>,
+    tune_auth: impl FnOnce(&mut AuthConfig),
+) -> Result<TestVaultHandle> {
     let ensure = Arc::new(LocalTableEnsure {
         engine: Arc::clone(&engine),
     });

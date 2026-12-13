@@ -88,7 +88,7 @@ pub(super) fn service_upstream(service: ServiceId) -> Option<UpstreamService> {
         ServiceId::DynamoDb | ServiceId::GamjaVector => UpstreamService::GwTable,
         ServiceId::Kms | ServiceId::SecretsManager | ServiceId::Sts => UpstreamService::IdVault,
         // Native id-vault paths impose their own scope/path pairing.
-        ServiceId::Pki | ServiceId::Ssh => return None,
+        ServiceId::Pki | ServiceId::Ssh | ServiceId::Stack => return None,
     })
 }
 
@@ -261,6 +261,7 @@ pub(super) fn is_control_only_path(path: &str) -> bool {
 
 pub(super) fn is_data_only_path(method: &str, path: &str) -> bool {
     is_id_vault_data_path(method, path)
+        || path_is_or_under(path, contracts::public_api::STACK_PATH)
         || path == STS_PATH
         || path_is_or_under(path, "/v2")
         || path_is_or_under(path, "/dav")

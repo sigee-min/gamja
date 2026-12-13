@@ -15,12 +15,24 @@ pub enum ServiceId {
     Sts,
     Pki,
     Ssh,
+    Stack,
+}
+
+pub const STACK_PATH: &str = "/stack/v1";
+
+/// A fresh signed path component distinguishes identical calls in the same second.
+pub fn is_stack_path(path: &str) -> bool {
+    path == STACK_PATH
+        || path
+            .strip_prefix(STACK_PATH)
+            .and_then(|s| s.strip_prefix('/'))
+            .is_some_and(|s| crate::request_id::Ulid::parse_strict(s).is_ok())
 }
 
 pub const STS_PATH: &str = "/sts";
 
 impl ServiceId {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::S3,
         Self::Ecr,
         Self::Sqs,
@@ -33,6 +45,7 @@ impl ServiceId {
         Self::Sts,
         Self::Pki,
         Self::Ssh,
+        Self::Stack,
     ];
 
     pub const fn sigv4_name(self) -> &'static str {
@@ -49,6 +62,7 @@ impl ServiceId {
             Self::Sts => "sts",
             Self::Pki => "pki",
             Self::Ssh => "ssh",
+            Self::Stack => "stack",
         }
     }
 

@@ -1,6 +1,8 @@
 //! AWS STS Query XML, Secrets Manager (`secretsmanager.*`), KMS (`TrentService.*`),
 //! Vault/ESO (`/v1/secret/data/*`, `/v1/auth/{kubernetes,jwt}/login`), and PKI/SSH routes.
 
+mod registry;
+
 use super::{
     amz_json_resp, bearer_or_vault_token, json_error_response, json_resp, parse_form_urlencoded,
     parse_json, status_for_error,
@@ -42,6 +44,13 @@ pub async fn handle_aws_and_vault_route(
         body,
         remote,
     };
+    if path == contracts::public_api::STACK_PATH
+        || path
+            .strip_prefix(contracts::public_api::STACK_PATH)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return registry::handle(svc, ctx).await;
+    }
     // Even read-shaped domain operations commit an audit record. Await the
     // mutation worker before returning any secret, signature or credential.
     // 1. AWS JSON 1.1 Targets (`X-Amz-Target: secretsmanager.*` | `TrentService.*`)

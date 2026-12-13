@@ -64,6 +64,21 @@ impl Service {
         Ok(*self.id.get_or_init(|| id))
     }
 }
+#[cfg(feature = "stack-test-support")]
+pub struct TestRegistry(pub Arc<dyn TablePort>, pub TableId);
+#[cfg(feature = "stack-test-support")]
+impl Handler for TestRegistry {
+    type Api = Registry;
+    fn handle(&self, req: Call<Registry>) -> Reply<Registry> {
+        Db {
+            table: self.0.as_ref(),
+            id: self.1,
+            t: &req.target,
+        }
+        .execute(req.op, &SystemClock)
+    }
+}
+
 impl Handler for Service {
     type Api = Registry;
     fn handle(&self, req: Call<Registry>) -> Reply<Registry> {

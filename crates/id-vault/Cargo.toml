@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+stack = { path = "../stack" }
 auth = { path = "../auth" }
 contracts = { path = "../contracts", features = ["object", "table", "control"] }
 gateway-kit = { path = "../gateway-kit", features = ["authority", "http-mtls"] }
@@ -40,6 +41,9 @@ xmltree.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+stack-client = { path = "../stack-client", features = ["conformance"] }
+gamja-agent = { path = "../../apps/agent", features = ["stack-test-support"] }
+flate2.workspace = true
 placement = { path = "../placement" }
 replication = { path = "../replication" }
 tokio = { workspace = true, features = ["test-util"] }

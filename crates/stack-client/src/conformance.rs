@@ -110,32 +110,41 @@ impl BatchStore for StackRegistryClient {
 
 /// The observer drains successful Journal call lengths from the fixture.
 pub async fn packing(s: &impl BatchStore, mut drain: impl FnMut() -> Vec<usize>) -> Result<()> {
-    for (n, lengths) in [
-        (24, vec![24]),
-        (25, vec![24, 1]),
-        (48, vec![24, 24]),
-        (49, vec![24, 24, 1]),
-    ] {
-        let t = StackTarget::new(format!("packing-{n}"), "shop", "main");
-        let l = s
-            .acquire_lease(&t, "batch", Duration::from_secs(30))
-            .await?;
-        s.submit(
-            &t,
-            &l,
-            (0..n).map(|i| publish(i, format!("old{i}"))).collect(),
-        )
-        .await?;
-        drain();
-        s.submit(&t, &l, (0..n).map(replace).collect()).await?;
-        assert_eq!(drain(), lengths);
-        let r = s.load(&t).await?;
-        assert_eq!(r.retiring().len(), n);
-        assert_eq!(r.inventory().len(), n);
-        s.submit(&t, &l, (0..120).map(|_| publish(0, "new0")).collect())
-            .await?;
-        assert_eq!(drain(), vec![120]);
-        s.release_lease(&t, &l).await?;
+    for n in [24, 25, 48, 49] {
+        packing_case(s, &mut drain, n).await?;
     }
+    Ok(())
+}
+
+/// Each case owns its account and therefore may require a different signer.
+pub async fn packing_case(
+    s: &impl BatchStore,
+    mut drain: impl FnMut() -> Vec<usize>,
+    n: usize,
+) -> Result<()> {
+    let lengths = (0..n)
+        .step_by(24)
+        .map(|start| (n - start).min(24))
+        .collect::<Vec<_>>();
+    let t = StackTarget::new(format!("packing-{n}"), "shop", "main");
+    let l = s
+        .acquire_lease(&t, "batch", Duration::from_secs(30))
+        .await?;
+    s.submit(
+        &t,
+        &l,
+        (0..n).map(|i| publish(i, format!("old{i}"))).collect(),
+    )
+    .await?;
+    drain();
+    s.submit(&t, &l, (0..n).map(replace).collect()).await?;
+    assert_eq!(drain(), lengths);
+    let r = s.load(&t).await?;
+    assert_eq!(r.retiring().len(), n);
+    assert_eq!(r.inventory().len(), n);
+    s.submit(&t, &l, (0..120).map(|_| publish(0, "new0")).collect())
+        .await?;
+    assert_eq!(drain(), vec![120]);
+    s.release_lease(&t, &l).await?;
     Ok(())
 }
