@@ -1,6 +1,9 @@
 use super::{
-    encoded, extract_val, gc::gc_key, manifest_sk, map_table_err, referrer_prefix, referrer_sk,
-    repos::repo_marker_item_preserving, rev_cond, tag_sk,
+    encoded, extract_val,
+    gc::gc_key,
+    manifest_sk, map_table_err, referrer_prefix, referrer_sk,
+    repos::{RepoRecord, guard},
+    rev_cond, tag_sk,
 };
 use crate::{
     manifest::{Record, Tag},
@@ -8,9 +11,9 @@ use crate::{
     wire::Result,
 };
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, DeleteItemReq, GetItemReq, KeyCondition,
-    KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey,
-    TransactWriteAction, TransactWriteReq,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq,
+    KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, QueryReq, ReturnValues,
+    TableKey, TransactWriteAction, TransactWriteReq,
 };
 use model::ChunkId;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -361,16 +364,20 @@ pub(crate) fn list_referrers(
     Ok((out, more))
 }
 
+pub(crate) enum Publication<'a> {
+    Staged(&'a str, ChunkId),
+    Existing(ChunkId),
+}
+
 pub(crate) fn put_manifest_bundle(
     state: &State,
-    repo: &str,
+    marker: &RepoRecord,
     tag_name: Option<&str>,
     record: &Record,
-    orphan_key: &str,
+    publication: Publication<'_>,
 ) -> Result<()> {
+    let repo = marker.name.as_str();
     let manifests_id = state.tables.manifests().map_err(map_table_err)?;
-    let repos_id = state.tables.repos().map_err(map_table_err)?;
-    let gc_id = state.tables.gc().map_err(map_table_err)?;
     let rec_bytes = encoded(record)?;
     let rec_rev = ChunkId::from_bytes(&rec_bytes);
     let m_sk = manifest_sk(&record.digest);
@@ -385,23 +392,27 @@ pub(crate) fn put_manifest_bundle(
         ("val".to_owned(), AttributeValue::B(rec_bytes.clone())),
         ("rev".to_owned(), AttributeValue::B(rec_rev.0.to_vec())),
     ]);
-    let mut actions = vec![
-        TransactWriteAction::Put {
-            table_id: manifests_id,
-            item: m_item,
-            condition: None,
-        },
-        TransactWriteAction::Put {
-            table_id: repos_id,
-            item: repo_marker_item_preserving(state, repo)?,
-            condition: None,
-        },
-        TransactWriteAction::Delete {
-            table_id: gc_id,
-            key: gc_key(orphan_key),
-            condition: None,
-        },
-    ];
+    let mut actions = vec![guard(state, repo, &marker.incarnation)?];
+    let condition = match publication {
+        Publication::Existing(rev) => rev_cond(rev),
+        Publication::Staged(key, rev) => {
+            actions.push(TransactWriteAction::Delete {
+                table_id: state.tables.gc().map_err(map_table_err)?,
+                key: gc_key(key),
+                condition: Some(rev_cond(rev)),
+            });
+            ConditionExpr {
+                expression: "attribute_not_exists(repo)".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::new(),
+            }
+        }
+    };
+    actions.push(TransactWriteAction::Put {
+        table_id: manifests_id,
+        item: m_item,
+        condition: Some(condition),
+    });
     if let Some(tag_ref) = tag_name {
         let tags_id = state.tables.tags().map_err(map_table_err)?;
         let tag = Tag {
@@ -409,19 +420,7 @@ pub(crate) fn put_manifest_bundle(
             incarnation: record.incarnation.clone(),
             name: tag_ref.to_owned(),
         };
-        let tbytes = encoded(&tag)?;
-        let trev = ChunkId::from_bytes(&tbytes);
-        let t_item = BTreeMap::from([
-            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
-            ("tag".to_owned(), AttributeValue::S(tag_sk(tag_ref))),
-            ("digest".to_owned(), AttributeValue::S(tag.digest)),
-            (
-                "repo_tag".to_owned(),
-                AttributeValue::S(format!("{repo}\0{tag_ref}")),
-            ),
-            ("val".to_owned(), AttributeValue::B(tbytes)),
-            ("rev".to_owned(), AttributeValue::B(trev.0.to_vec())),
-        ]);
+        let t_item = super::tag_index::tag_item(marker, &tag)?;
         actions.push(TransactWriteAction::Put {
             table_id: tags_id,
             item: t_item,
@@ -482,18 +481,30 @@ pub(crate) fn delete_tag_if_rev(
 
 pub(crate) fn delete_manifest_tx(
     state: &State,
-    repo: &str,
-    digest: &str,
+    (repo, marker_rev): (&RepoRecord, ChunkId),
+    record: &Record,
     rev: ChunkId,
-    subject: Option<&str>,
-) -> Result<()> {
+) -> Result<(String, ChunkId)> {
+    let digest = &record.digest;
+    let entry = format!(
+        "manifest-gc/{:020}/{}/{}/{}",
+        0, repo.incarnation, digest, record.incarnation
+    );
+    let task = crate::manifest::Orphan::deletion(&repo.name, record);
+    let bytes = encoded(&task)?;
+    let check = super::repos::marker_check(state, &repo.name, marker_rev)?;
+    let repo = repo.name.as_str();
     let manifests_id = state.tables.manifests().map_err(map_table_err)?;
-    let mut actions = vec![TransactWriteAction::Delete {
-        table_id: manifests_id,
-        key: manifest_key(repo, &manifest_sk(digest)),
-        condition: Some(rev_cond(rev)),
-    }];
-    if let Some(sub) = subject {
+    let mut actions = vec![
+        check,
+        super::gc::enqueue(state, &entry, &bytes)?,
+        TransactWriteAction::Delete {
+            table_id: manifests_id,
+            key: manifest_key(repo, &manifest_sk(digest)),
+            condition: Some(rev_cond(rev)),
+        },
+    ];
+    if let Some(sub) = &record.subject {
         actions.push(TransactWriteAction::Delete {
             table_id: manifests_id,
             key: manifest_key(repo, &referrer_sk(sub, digest)),
@@ -509,5 +520,21 @@ pub(crate) fn delete_manifest_tx(
             items: actions,
         })
         .map_err(map_table_err)?;
-    Ok(())
+    Ok((entry, ChunkId::from_bytes(&bytes)))
+}
+
+#[cfg(test)]
+pub(crate) fn seed_manifest(
+    state: &State,
+    repo: &str,
+    tag: Option<&str>,
+    rec: &Record,
+) -> Result<()> {
+    let marker = super::ensure_repo(state, repo)?;
+    if let Some((_, rev)) = load_manifest(state, repo, &rec.digest)? {
+        return put_manifest_bundle(state, &marker, tag, rec, Publication::Existing(rev));
+    }
+    let key = format!("manifest-gc/{:020}/{}", 0, rec.incarnation);
+    let rev = super::put_manifest_gc(state, &key, b"fixture", None)?;
+    put_manifest_bundle(state, &marker, tag, rec, Publication::Staged(&key, rev))
 }

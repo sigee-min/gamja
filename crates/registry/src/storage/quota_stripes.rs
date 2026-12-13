@@ -171,10 +171,7 @@ pub(super) fn transact_with_upload_slot_inc(
         let mut items = Vec::with_capacity(extra.len() + 1);
         items.push(upload_inc_action(uploads_id, start, fast_cap));
         items.extend(extra.iter().cloned());
-        match tables.client.tables().transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items,
-        }) {
+        match tables.transact_upload(items) {
             Ok(_) => return Ok(()),
             Err(model::Error::Conflict(_)) => {}
             Err(err) => return Err(err),
@@ -204,10 +201,7 @@ pub(super) fn transact_with_upload_slot_inc(
         let mut items = Vec::with_capacity(extra.len() + 1);
         items.push(upload_inc_action(uploads_id, target, cap));
         items.extend(extra.iter().cloned());
-        match tables.client.tables().transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items,
-        }) {
+        match tables.transact_upload(items) {
             Ok(_) => return Ok(()),
             Err(model::Error::Conflict(_)) => continue,
             Err(err) => return Err(err),
@@ -243,10 +237,7 @@ pub(super) fn transact_with_upload_slot_dec(
         let mut items = Vec::with_capacity(extra.len() + 1);
         items.extend(extra.iter().cloned());
         items.push(upload_dec_action(uploads_id, target));
-        match tables.client.tables().transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items,
-        }) {
+        match tables.transact_upload(items) {
             Ok(_) => return Ok(()),
             Err(model::Error::Conflict(_)) => continue,
             Err(err) => return Err(err),

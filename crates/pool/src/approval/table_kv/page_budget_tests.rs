@@ -3,11 +3,18 @@ use crate::{
     approval::{Completion, Footprint, Resource, Runtime, runtime::Action},
     test_support::{create_image, grp_id, rep_id},
 };
-use contracts::replication::AuthorityTerm;
+use contracts::{
+    controller::{VoteReply, VoteRequest},
+    replication::{
+        AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+        ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch,
+    },
+};
 use replication::{
     ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
     QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog,
 };
+use std::sync::{atomic::AtomicBool, mpsc};
 use std::{cell::Cell, path::Path};
 use volume::{Limits, block_container::RingLane, journal::approval::Access};
 
@@ -47,6 +54,57 @@ fn submit_validated(
     )
 }
 
+const PEER_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum Gate {
+    FirstAppend(AtomicBool),
+    ReadFence(Arc<AtomicBool>),
+}
+
+struct GatedPeer {
+    inner: Arc<ReplicaApplier>,
+    gate: Gate,
+    entered: mpsc::Sender<mpsc::Sender<()>>,
+}
+
+impl GatedPeer {
+    fn pause(&self, target: u64) {
+        let (release, blocked) = mpsc::channel();
+        self.entered.send(release).unwrap();
+        blocked.recv_timeout(PEER_TIMEOUT).unwrap_or_else(|error| {
+            panic!(
+                "replica {:?} held {}, waiting for release to {target}: {error}",
+                self.inner.replica_id(),
+                self.inner.last_log().order
+            )
+        });
+    }
+}
+
+impl QuorumReplica for GatedPeer {
+    fn replica_id(&self) -> ReplicaId {
+        self.inner.replica_id()
+    }
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        if matches!(&self.gate, Gate::FirstAppend(armed) if armed.swap(false, Ordering::AcqRel)) {
+            self.pause(batch.entries.last().unwrap().order);
+        }
+        self.inner.replicate_batch(batch)
+    }
+    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+        if matches!(&self.gate, Gate::ReadFence(armed) if armed.load(Ordering::Acquire)) {
+            self.pause(request.read_order);
+        }
+        self.inner.read_fence(request)
+    }
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        self.inner.request_vote(request)
+    }
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        self.inner.fetch_log(request)
+    }
+}
+
 fn attach(
     dir: &Path,
     replicas: &[Arc<Runtime>],
@@ -61,7 +119,7 @@ fn attach_with(
     replicas: &[Arc<Runtime>],
     primary: usize,
     term: AuthorityTerm,
-    wrap: impl Fn(Arc<ReplicaApplier>) -> Arc<dyn contracts::replication::QuorumReplica>,
+    wrap: impl Fn(Arc<ReplicaApplier>) -> Arc<dyn QuorumReplica>,
 ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
     let group = grp_id(123);
     let mut appliers = Vec::new();
@@ -195,7 +253,17 @@ impl RoutedCluster {
         primary: usize,
         term: AuthorityTerm,
     ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
-        let (coord, peers) = attach(dir, &self.roots, primary, term)?;
+        self.attach_with(dir, primary, term, |peer| peer)
+    }
+
+    fn attach_with(
+        &self,
+        dir: &Path,
+        primary: usize,
+        term: AuthorityTerm,
+        wrap: impl Fn(Arc<ReplicaApplier>) -> Arc<dyn QuorumReplica>,
+    ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
+        let (coord, peers) = attach_with(dir, &self.roots, primary, term, wrap)?;
         for (idx, router) in self.routers.iter().enumerate() {
             if idx == primary {
                 for shard in router.shards().iter().filter(|shard| shard.shard_id != 0) {
@@ -209,10 +277,76 @@ impl RoutedCluster {
     }
 }
 
+fn assert_over_budget(job: Completion) {
+    let Err(error) = job.blocking_wait() else {
+        panic!("an over-budget entry was approved");
+    };
+    let budget = AppendedPageBudgetExceeded::from_error(&error).expect("typed rejection");
+    assert_eq!(budget.limit, REPLICATED_PAGE_LIMIT);
+    assert!(budget.pages_needed > budget.limit);
+}
+
+fn release_lagging_peer(
+    follower: &ReplicaApplier,
+    entered: mpsc::Receiver<mpsc::Sender<()>>,
+    target: u64,
+) {
+    let release = entered.recv_timeout(PEER_TIMEOUT).unwrap_or_else(|error| {
+        panic!(
+            "replica {:?} held {}, expected append through {target}: {error}",
+            follower.replica_id(),
+            follower.last_log().order
+        )
+    });
+    let held = follower.last_log().order;
+    assert!(held < target);
+    // Reproduce the old fixture's premature commit while the append is blocked.
+    let error = follower
+        .replicated_log()
+        .commit_through(target)
+        .unwrap_err();
+    let Error::Corruption(message) = error else {
+        panic!("expected the held-log guard, got {error}");
+    };
+    assert_eq!(
+        message,
+        format!("commit through order {target} exceeds the held log end {held}")
+    );
+    release.send(()).unwrap();
+}
+
+fn wait_for_prefix(follower: &ReplicaApplier, target: u64) {
+    let start = std::time::Instant::now();
+    loop {
+        let held = follower.last_log().order;
+        if held >= target {
+            return;
+        }
+        assert!(
+            start.elapsed() < PEER_TIMEOUT,
+            "replica {:?} still holds order {held}, expected {target}",
+            follower.replica_id()
+        );
+        std::thread::yield_now();
+    }
+}
+
 fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
     let (rejected_frame, rejected_keys) = over_budget_frame();
     let cluster = RoutedCluster::open(dir)?;
-    let (coord, followers) = cluster.attach(dir, 0, AuthorityTerm(1))?;
+    // Stall the future primary. The other follower can still form a majority.
+    let (entered, blocked) = mpsc::channel();
+    let (coord, followers) = cluster.attach_with(dir, 0, AuthorityTerm(1), |inner| {
+        if inner.replica_id() == rep_id(2) {
+            Arc::new(GatedPeer {
+                inner,
+                gate: Gate::FirstAppend(AtomicBool::new(true)),
+                entered: entered.clone(),
+            })
+        } else {
+            inner
+        }
+    })?;
     let start_order = cluster.roots[0].last_order();
     let primary = &cluster.writers[0];
     let left = submit(primary, 1, encode(&[TableKvOp::Put(LEFT, b"ok")]))?;
@@ -227,33 +361,46 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
     left.blocking_wait()?;
     right.blocking_wait()?;
     if let Some(rejected) = rejected {
-        let Err(error) = rejected.blocking_wait() else {
-            panic!("an over-budget entry was approved");
-        };
-        let budget = AppendedPageBudgetExceeded::from_error(&error).expect("typed rejection");
-        assert_eq!(budget.limit, REPLICATED_PAGE_LIMIT);
-        assert!(budget.pages_needed > budget.limit);
+        assert_over_budget(rejected);
     }
 
     let committed_order = coord.committed_order();
     assert_eq!(cluster.roots[0].last_order(), start_order + 2);
+    assert_eq!(committed_order, start_order + 2);
+    release_lagging_peer(&followers[0], blocked, committed_order);
     for follower in &followers {
-        follower.replicated_log().commit_through(committed_order)?;
+        wait_for_prefix(follower, committed_order);
     }
-    for (root, writer) in cluster.roots.iter().zip(&cluster.writers) {
+    // Deliver the commit fence through the normal primary handoff.
+    cluster.routers[0]
+        .demote_all_to_follower()
+        .expect("primary")
+        .shutdown();
+    for follower in &followers {
+        assert_eq!(follower.last_log().order, committed_order);
+        assert_eq!(
+            follower.replicated_log().committed_floor()?,
+            committed_order,
+            "replica {:?} held {} but missed the commit fence",
+            follower.replica_id(),
+            follower.last_log().order
+        );
+    }
+    let assert_log = |root: &Runtime| -> Result<()> {
+        assert_eq!(root.projected_order(), committed_order);
         assert_eq!(
             root.read_replicated_log(start_order, None, 8, 32 << 10, true)?
                 .entries
                 .len(),
             2
         );
+        Ok(())
+    };
+    for (root, writer) in cluster.roots.iter().zip(&cluster.writers) {
+        assert_log(root)?;
         assert_replica_contents(writer, &rejected_keys)?;
     }
 
-    cluster.routers[0]
-        .demote_all_to_follower()
-        .expect("primary")
-        .shutdown();
     followers[0].promote_to_term(AuthorityTerm(2), committed_order)?;
     drop((coord, followers));
     let (coord, followers) = cluster.attach(dir, 1, AuthorityTerm(2))?;
@@ -261,7 +408,7 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
     if reject {
         let job = submit(&cluster.writers[1], 2, rejected_frame)?;
         assert_eq!(cluster.writers[1].dispatch_batch(Duration::ZERO)?, 1);
-        assert!(job.blocking_wait().is_err());
+        assert_over_budget(job);
     }
     assert_eq!(cluster.roots[1].last_order(), promoted_order);
     cluster.routers[1]
@@ -283,7 +430,9 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
             || {},
         );
         reopened.routers[index].project_secondary_tails()?;
+        assert_eq!(root.last_order(), committed_order);
         root.project_through(committed_order)?;
+        assert_log(root)?;
         assert_eq!(observed.load(Ordering::Relaxed), 0);
         assert_replica_contents(writer, &rejected_keys)?;
         additional_applications[index] = writer.last_order() - before_replay[index];
@@ -713,7 +862,8 @@ mod exclusive_deadline {
             let unbridged = |deadline| -> Result<bool> {
                 let status = NoopKvDurabilityPort.commit_conditional_before(1, &batch, deadline)?;
                 assert_eq!(status, KvCommitStatus::Unbridged);
-                let (guards, ops, _) = decode_edits(tkv1_decoder(&store, &batch)?, 0)?;
+                let Edits { guards, ops, .. } =
+                    decode_edits(tkv1_decoder(&store, &batch)?, 0, is_allowed_tkv1_kv_key)?;
                 store.commit_kv_ops_before(1, deadline, &guards, &ops, Duration::from_secs(10))
             };
             for (id, now) in [(1, 100), (2, 101), (3, 0)] {
@@ -825,44 +975,6 @@ mod exclusive_deadline {
         handle.join().unwrap()
     }
 
-    use contracts::{
-        controller::{VoteReply, VoteRequest},
-        replication::{
-            FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-            ReplicaId, ReplicateReply, ReplicatedBatch,
-        },
-    };
-    use std::sync::{atomic::AtomicBool, mpsc};
-
-    struct GatedPeer {
-        inner: Arc<ReplicaApplier>,
-        armed: Arc<AtomicBool>,
-        entered: mpsc::Sender<mpsc::Sender<()>>,
-    }
-
-    impl QuorumReplica for GatedPeer {
-        fn replica_id(&self) -> ReplicaId {
-            self.inner.replica_id()
-        }
-        fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
-            self.inner.replicate_batch(batch)
-        }
-        fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
-            if self.armed.load(Ordering::Acquire) {
-                let (release, blocked) = mpsc::channel();
-                self.entered.send(release).unwrap();
-                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
-            }
-            self.inner.read_fence(request)
-        }
-        fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
-            self.inner.request_vote(request)
-        }
-        fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
-            self.inner.fetch_log(request)
-        }
-    }
-
     #[test]
     fn expired_quorum_entry_preserves_ordinary_neighbor() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -873,7 +985,7 @@ mod exclusive_deadline {
             attach_with(dir.path(), &cluster.roots, 0, AuthorityTerm(1), |inner| {
                 Arc::new(GatedPeer {
                     inner,
-                    armed: armed.clone(),
+                    gate: Gate::ReadFence(armed.clone()),
                     entered: entered.clone(),
                 })
             })?;

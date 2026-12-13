@@ -7,9 +7,9 @@ use super::{
     cas::CasIndex,
     wal_codec::{
         OP_CHECKPOINT_STRIPE, OP_RELEASE, OP_RELOCATED, OP_RETIRE_SLAB, OP_STRIPE,
-        WAL_HEADER_BYTES, checked_op_count, encode_commit_live, encode_frame_with,
-        encode_idempotent_releases_frame, encode_len_ptr, encode_pending_delete_slab, encode_pin,
-        encode_ptr_op, encode_stripe_record,
+        WAL_HEADER_BYTES, checked_op_count, encode_acquisition, encode_commit_live,
+        encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr,
+        encode_pending_delete_slab, encode_pin, encode_ptr_op, encode_stripe_record,
     },
     wal_replay::{
         AllocationFence, build_ring_snapshot, persist_store_checkpoint, replay_ring_and_checkpoint,
@@ -176,11 +176,34 @@ impl MetaWal {
         ptrs: &[ExtentPtr],
         multi_target: bool,
     ) -> Result<Vec<ExtentPtr>> {
+        self.pin_frame(cas, ptrs, multi_target, None)
+    }
+
+    pub(super) fn pin_frame(
+        &self,
+        cas: &CasIndex,
+        ptrs: &[ExtentPtr],
+        multi_target: bool,
+        marker: Option<([u8; 32], ExtentPtr)>,
+    ) -> Result<Vec<ExtentPtr>> {
         if ptrs.is_empty() {
             return Ok(Vec::new());
         }
         let mut st = self.state.lock();
         self.ensure_not_fenced()?;
+        if let Some((token, ptr)) = marker
+            && let Some(previous) = cas.acquisitions.lock().get(&token)
+        {
+            if *previous != ptr {
+                return Err(Error::corruption("conflicting slab acquisition"));
+            }
+            return Ok(vec![ptr]);
+        }
+        // A follower importing an already-compressed dedup hit may have
+        // neither the extent nor its base in the local CAS. Materialize the
+        // base first and transfer its temporary reference to the delta edge
+        // in this same frame. No peer refcounts are copied.
+        let mut imported_base = None;
         let mut out = Vec::with_capacity(ptrs.len());
         let mut wal_commits: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
@@ -199,6 +222,15 @@ impl MetaWal {
                         if !multi_target {
                             return Err(Error::NotFound);
                         }
+                        if marker.is_some()
+                            && let Some(base) = ptr.delta_base
+                            && cas.lookup_live_ptr(base.content_id).is_none()
+                        {
+                            let base = cas.insert_live(base.into_ptr(), None, 1)?;
+                            imported_base = Some(base);
+                            wal_commits.push((base, 1));
+                            rollback.push(base);
+                        }
                         (cas.insert_live(*ptr, None, 1)?, true)
                     }
                 };
@@ -215,7 +247,10 @@ impl MetaWal {
                 }
                 out.push(pinned);
             }
-            let total = wal_commits.len() + wal_pins.len();
+            let total = wal_commits.len()
+                + wal_pins.len()
+                + usize::from(marker.is_some())
+                + usize::from(imported_base.is_some());
             if total > 0 {
                 let mut w = BinaryWriter::with_capacity(
                     WAL_HEADER_BYTES + 4 + wal_commits.len() * 88 + wal_pins.len() * 41 + 32,
@@ -229,9 +264,18 @@ impl MetaWal {
                     for &(cid, count) in &wal_pins {
                         encode_pin(w, cid, count);
                     }
+                    if let Some(base) = imported_base {
+                        encode_ptr_op(w, OP_RELEASE, &base)?;
+                    }
+                    if let Some((token, ptr)) = marker {
+                        encode_acquisition(w, &token, &ptr)?;
+                    }
                     Ok(())
                 })?;
                 self.write_and_sync(&mut st, w.as_bytes())?;
+                if let Some((token, ptr)) = marker {
+                    cas.acquisitions.lock().insert(token, ptr);
+                }
                 for (ptr, _) in &wal_commits {
                     st.allocation_fence.observe(ptr.slab_id);
                 }
@@ -244,6 +288,9 @@ impl MetaWal {
                 let _ = cas.release_batch(&rollback);
             }
             return Err(err);
+        }
+        if let Some(base) = imported_base {
+            cas.release(&base)?;
         }
         Ok(out)
     }

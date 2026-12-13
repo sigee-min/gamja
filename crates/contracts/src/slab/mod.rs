@@ -11,6 +11,7 @@ use model::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, io::Write};
 
+pub mod acquisition;
 pub mod guard;
 mod port;
 pub mod release_intent;

@@ -1,6 +1,8 @@
 //! In-memory hook registry, circuit breakers, and bounded deduplication cache.
 
-use super::config::{HookDispatchReport, HookDispatcherConfig};
+use super::config::HookDispatchReport;
+#[cfg(test)]
+use super::config::HookDispatcherConfig;
 use crate::circuit::CircuitBreaker;
 use contracts::{
     SecretString,
@@ -15,6 +17,7 @@ use std::{
 
 #[derive(Clone)]
 pub(super) struct RegisteredHook {
+    pub(super) incarnation: u64,
     pub(super) config: HookConfig,
     pub(super) secret: Option<SecretString>,
     pub(super) circuit: CircuitBreaker,
@@ -30,7 +33,7 @@ impl fmt::Debug for RegisteredHook {
     }
 }
 
-type DedupKey = (String, String, String);
+type DedupKey = (String, String, String, u64);
 
 // Field order determines eviction priority, with the key breaking exact ties.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +45,7 @@ struct DedupEntry {
 #[derive(Default)]
 pub(super) struct EngineState {
     pub(super) hooks: BTreeMap<String, RegisteredHook>,
+    pub(super) pending: super::pending::Reservations,
     dedup: BTreeMap<Arc<DedupKey>, DedupEntry>,
     by_expiry: BTreeSet<(DedupEntry, Arc<DedupKey>)>,
     #[cfg(test)]
@@ -80,6 +84,36 @@ impl EngineState {
         }
     }
 
+    pub(super) fn forget_hook(&mut self, id: &str) {
+        self.dedup.retain(|key, _| key.0 != id);
+        self.by_expiry.retain(|(_, key)| key.0 != id);
+    }
+
+    fn key(&self, hook_id: &str, event: &CloudEvent) -> DedupKey {
+        (
+            hook_id.to_owned(),
+            event.event_type.clone(),
+            event.subject.clone(),
+            self.hooks.get(hook_id).map_or(0, |h| h.incarnation),
+        )
+    }
+
+    pub(super) fn suppressed(
+        &mut self,
+        hook_id: &str,
+        event: &CloudEvent,
+        window: u64,
+        now: u64,
+    ) -> bool {
+        if window == 0 {
+            return false;
+        }
+        self.prune_expired(now);
+        self.dedup
+            .get(&self.key(hook_id, event))
+            .is_some_and(|entry| now.saturating_sub(entry.seen_ms) < window.saturating_mul(1000))
+    }
+
     /// Returns `true` when the event is suppressed as a duplicate within `dedup_window_secs`.
     pub(super) fn check_and_record_dedup(
         &mut self,
@@ -92,17 +126,12 @@ impl EngineState {
         if max_entries == 0 || dedup_window_secs == 0 {
             return false;
         }
-        self.prune_expired(now_ms);
-        let key = (
-            hook_id.to_owned(),
-            event.event_type.clone(),
-            event.subject.clone(),
-        );
+        if self.suppressed(hook_id, event, dedup_window_secs, now_ms) {
+            return true;
+        }
+        let key = self.key(hook_id, event);
         let window_ms = dedup_window_secs.saturating_mul(1000);
         let key = if let Some((stored, &entry)) = self.dedup.get_key_value(&key) {
-            if now_ms.saturating_sub(entry.seen_ms) < window_ms {
-                return true;
-            }
             // A shorter hook window can replace a still-live entry.
             self.by_expiry.remove(&(entry, Arc::clone(stored)));
             Arc::clone(stored)
@@ -123,7 +152,7 @@ impl EngineState {
 
     pub(super) fn record_delivery_outcome(
         &mut self,
-        _config: &HookDispatcherConfig,
+        incarnation: u64,
         hook_id: &str,
         event: &CloudEvent,
         id_suffix: &str,
@@ -136,7 +165,11 @@ impl EngineState {
             last_http_status,
             last_error,
         } = outcome;
-        if let Some(hook) = self.hooks.get_mut(hook_id) {
+        if let Some(hook) = self
+            .hooks
+            .get_mut(hook_id)
+            .filter(|h| h.incarnation == incarnation)
+        {
             if delivered {
                 hook.circuit.record_success();
             } else {
@@ -199,6 +232,7 @@ mod tests {
     fn registered_hook_debug_redacts_secret() {
         let secret_val = "whsec_super_sensitive_hmac_key_12345";
         let hook = RegisteredHook {
+            incarnation: 0,
             config: HookConfig {
                 id: "hook-1".into(),
                 name: "alerts".into(),
@@ -269,7 +303,7 @@ mod tests {
         let engine = HookEngine::new(HookDispatcherConfig::default()).unwrap();
         let event = event();
         {
-            let mut state = engine.lock_state().unwrap();
+            let mut state = engine.lock_state();
             for i in 0..CAP {
                 state.check_and_record_dedup(&format!("hook-{i}"), &event, 60, 0, CAP);
             }
@@ -300,15 +334,15 @@ mod tests {
             let reports = engine.dispatch_event_at(&miss, 1000).await.unwrap();
             assert_eq!(reports.len(), count);
             assert!(reports.iter().all(|r| r.skipped_filter));
-            assert_eq!(engine.lock_state().unwrap().expiry_visits, 0);
+            assert_eq!(engine.lock_state().expiry_visits, 0);
             let reports = engine.dispatch_event_at(&event, 1000).await.unwrap();
             assert_eq!(reports.len(), count);
             assert!(reports.iter().all(|r| r.suppressed_dedup));
-            let mut state = engine.lock_state().unwrap();
+            let mut state = engine.lock_state();
             assert_eq!(state.expiry_visits, count);
             state.expiry_visits = 0;
         }
-        let mut state = engine.lock_state().unwrap();
+        let mut state = engine.lock_state();
         for i in 0..1000 {
             state.check_and_record_dedup(&format!("new-{i}"), &event, 60, 2000, CAP);
         }

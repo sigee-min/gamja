@@ -44,11 +44,27 @@ pub(crate) enum DirectOp<'a> {
 pub(crate) struct BatchResults {
     codes: [i32; MAX_BATCH_OPS],
     len: usize,
+    pub(super) wait_error: Option<io::Error>,
 }
 
 impl BatchResults {
     pub(super) const fn new(codes: [i32; MAX_BATCH_OPS], len: usize) -> Self {
-        Self { codes, len }
+        Self {
+            codes,
+            len,
+            wait_error: None,
+        }
+    }
+
+    // The CQEs remain authoritative for which writes completed, even when
+    // io_uring_enter failed. Keep that syscall error separate from each errno.
+    pub(crate) fn wait_failure(&self) -> Option<String> {
+        self.wait_error.as_ref().map(|error| {
+            format!(
+                "io_uring_enter failed: {error}, cqes={:?}",
+                &self.codes[..self.len]
+            )
+        })
     }
 
     pub(crate) fn len(&self) -> usize {

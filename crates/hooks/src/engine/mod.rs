@@ -6,7 +6,9 @@
 mod config;
 mod delivery;
 mod filter;
+mod pending;
 mod state;
+pub use pending::DeliveryProgress;
 #[cfg(test)]
 mod tests;
 
@@ -22,16 +24,17 @@ use contracts::{
     events::{CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest},
 };
 use model::time::now_ms;
+use parking_lot::Mutex;
 use state::{EngineState, RegisteredHook};
-#[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 use transport::http_client::{
     HostResolver, HttpClient, HttpClientConfig, SsrfSafeResolver, TlsMode,
 };
 
+const MAX_CONCURRENT_FANOUT: usize = 16;
 static NEXT_ENGINE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Stateless Hook & Alert delivery worker supporting presets, HMAC signing, dedup, and circuit breaking.
@@ -42,7 +45,6 @@ static NEXT_ENGINE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 pub struct HookEngine {
     pub(super) config: HookDispatcherConfig,
     pub(super) http: HttpClient,
-    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
     state: Arc<Mutex<EngineState>>,
     pub(super) seq: Arc<AtomicU64>,
     pub(super) instance_tag: u64,
@@ -85,7 +87,6 @@ impl HookEngine {
         Ok(Self {
             config,
             http,
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
             state: Arc::new(Mutex::new(EngineState::default())),
             seq: Arc::new(AtomicU64::new(1)),
             instance_tag,
@@ -97,16 +98,26 @@ impl HookEngine {
         self.seq.fetch_max(min_next_seq.max(1), Ordering::AcqRel);
     }
 
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>> {
-        self.state
-            .lock()
-            .map_err(|_| HookError::Internal("hook engine lock poisoned".into()))
+    fn lock_state(&self) -> parking_lot::MutexGuard<'_, EngineState> {
+        self.state.lock()
     }
 
     /// Register or replace a hook target configuration (preserving circuit breaker and existing HMAC secret when omitted/redacted/empty).
     pub fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
-        let mut state = self.lock_state()?;
-        let existing = state.hooks.get(&req.id);
+        self.upsert_registration(req, 0)
+    }
+
+    /// Bind delivery state to the durable registration rather than its reusable name.
+    pub fn upsert_registration(
+        &self,
+        req: &HookUpsertRequest,
+        incarnation: u64,
+    ) -> Result<HookConfig> {
+        let mut state = self.lock_state();
+        let existing = state
+            .hooks
+            .get(&req.id)
+            .filter(|h| h.incarnation == incarnation);
         let mut normalized = req.clone();
         if let Some(prev) = existing
             && is_preserved_secret_input(req.secret.as_ref(), prev.config.secret_masked.as_deref())
@@ -124,6 +135,7 @@ impl HookEngine {
         state.hooks.insert(
             normalized.id.clone(),
             RegisteredHook {
+                incarnation,
                 config: masked.clone(),
                 secret,
                 circuit,
@@ -133,33 +145,38 @@ impl HookEngine {
     }
 
     pub fn remove_hook(&self, hook_id: &str) -> Result<bool> {
-        let mut state = self.lock_state()?;
+        let mut state = self.lock_state();
+        state.forget_hook(hook_id);
         Ok(state.hooks.remove(hook_id).is_some())
     }
 
     pub fn get_hook(&self, hook_id: &str) -> Option<HookConfig> {
         self.state
             .lock()
-            .ok()
-            .and_then(|s| s.hooks.get(hook_id).map(|h| h.config.clone()))
+            .hooks
+            .get(hook_id)
+            .map(|h| h.config.clone())
     }
 
     pub fn list_hooks(&self) -> Vec<HookConfig> {
         self.state
             .lock()
-            .map(|s| s.hooks.values().map(|h| h.config.clone()).collect())
-            .unwrap_or_default()
+            .hooks
+            .values()
+            .map(|h| h.config.clone())
+            .collect()
     }
 
     pub fn circuit_state(&self, hook_id: &str) -> Option<CircuitState> {
         self.state
             .lock()
-            .ok()
-            .and_then(|s| s.hooks.get(hook_id).map(|h| h.circuit.state()))
+            .hooks
+            .get(hook_id)
+            .map(|h| h.circuit.state())
     }
 
     pub fn dedup_cache_len(&self) -> usize {
-        self.state.lock().map(|s| s.dedup_cache_len()).unwrap_or(0)
+        self.state.lock().dedup_cache_len()
     }
 
     /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`, `tenant_scope`).
@@ -183,23 +200,33 @@ impl HookEngine {
         event: &CloudEvent,
         now_ms: u64,
     ) -> Result<Vec<HookDispatchReport>> {
+        self.dispatch_with_progress(event, now_ms, ()).await
+    }
+
+    /// Drain every admitted target, even if one sibling fails to commit.
+    pub async fn dispatch_with_progress<P: DeliveryProgress>(
+        &self,
+        event: &CloudEvent,
+        now_ms: u64,
+        progress: P,
+    ) -> Result<Vec<HookDispatchReport>> {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         // Snapshot registry order only. The delivery gate checks the current
         // filter, dedup state and circuit when a slot becomes available.
         let hook_ids: Vec<_> = self
-            .lock_state()?
+            .lock_state()
             .hooks
             .iter()
             .filter(|(_, hook)| hook.config.enabled)
-            .map(|(id, _)| id.clone())
+            .map(|(id, hook)| (id.clone(), hook.incarnation))
             .collect();
         if hook_ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        const MAX_CONCURRENT_FANOUT: usize = 16;
+        let mut failure = None;
         let mut ordered = vec![None; hook_ids.len()];
         let mut pending = hook_ids.into_iter().enumerate();
         let mut join_set = tokio::task::JoinSet::new();
@@ -207,12 +234,13 @@ impl HookEngine {
 
         loop {
             let available = MAX_CONCURRENT_FANOUT - join_set.len();
-            for (idx, hook_id) in pending.by_ref().take(available) {
+            for (idx, (hook_id, incarnation)) in pending.by_ref().take(available) {
+                let progress = progress.clone();
                 let engine = self.clone();
                 let event = Arc::clone(&shared_event);
                 join_set.spawn(async move {
                     engine
-                        .dispatch_to_hook(&hook_id, &event, now_ms, true)
+                        .dispatch_reserved(&hook_id, incarnation, &event, now_ms, progress)
                         .await
                         .map(|report| (idx, report))
                 });
@@ -220,11 +248,19 @@ impl HookEngine {
             let Some(res) = join_set.join_next().await else {
                 break;
             };
-            let (idx, report) =
-                res.map_err(|e| HookError::Internal(format!("hook fanout task failed: {e}")))??;
-            ordered[idx] = Some(report);
+            match res.unwrap_or_else(|e| {
+                Err(HookError::Internal(format!("hook fanout task failed: {e}")))
+            }) {
+                Ok((idx, report)) => ordered[idx] = Some(report),
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
         }
 
+        if let Some(err) = failure {
+            return Err(err);
+        }
         Ok(ordered.into_iter().flatten().collect())
     }
 
@@ -237,7 +273,7 @@ impl HookEngine {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        self.dispatch_to_hook(hook_id, event, now_ms(), false).await
+        self.dispatch_to_hook(hook_id, event, now_ms(), None).await
     }
 
     /// Replay a persisted [`HookDlqEntry`] supplied by the external DLQ authority using current time.
@@ -259,7 +295,7 @@ impl HookEngine {
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let mut report = self
-            .dispatch_to_hook(&entry.hook_id, &entry.event, now_ms, false)
+            .dispatch_to_hook(&entry.hook_id, &entry.event, now_ms, None)
             .await?;
         if report.skipped_circuit_open {
             return Err(HookError::CircuitOpen(format!(

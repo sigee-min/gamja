@@ -325,14 +325,32 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct CountingTables {
         inner: MemTable,
+        pub(crate) fail_write_after: Mutex<Option<usize>>,
         pub(crate) get_calls: Mutex<Vec<String>>,
-        query_calls: Mutex<usize>,
+        pub(crate) query_calls: Mutex<usize>,
         pub(crate) batch_calls: Mutex<Vec<usize>>,
         pub(crate) batch_keys: Mutex<Vec<TableKey>>,
         batch_fault: Mutex<BatchGetFault>,
     }
 
     impl CountingTables {
+        fn check_write(&self) -> Result<()> {
+            let mut remaining = self.fail_write_after.lock();
+            match *remaining {
+                Some(0) => {
+                    *remaining = None;
+                    Err(Error::ResourceExhausted(
+                        "injected table write failure".into(),
+                    ))
+                }
+                Some(n) => {
+                    *remaining = Some(n - 1);
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        }
+
         pub(crate) fn client(self: &Arc<Self>) -> PlatformTableClient {
             PlatformTableClient::from_unified(Arc::clone(self))
         }
@@ -349,6 +367,7 @@ pub(crate) mod tests {
 
     impl TablePort for CountingTables {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.check_write()?;
             self.inner.put_item(req)
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -359,6 +378,7 @@ pub(crate) mod tests {
             self.inner.update_item(req)
         }
         fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.check_write()?;
             self.inner.delete_item(req)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {

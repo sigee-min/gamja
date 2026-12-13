@@ -238,21 +238,38 @@ pub(super) fn wait_and_reap<D: RingWaitDriver, P: FailStopPolicy>(
             Err(error) => {
                 // First drain any already-completed CQEs; all SQEs may already be done.
                 state.drain(driver, &mut guard);
-                if state.remaining() == 0 {
-                    break;
+                let before_cancel = state.reaped_mask;
+                let cancel = (state.remaining() != 0).then(|| {
+                    let result = driver.cancel_inflight();
+                    state.drain(driver, &mut guard);
+                    result
+                });
+                if state.remaining() != 0 {
+                    // Never release borrowed buffers while requests are outstanding.
+                    guard.fail_stop_permanent(&error);
+                    return Err(error);
                 }
 
-                // Attempt synchronous cancellation of remaining in-flight SQEs, then drain.
-                let _ = driver.cancel_inflight();
-                state.drain(driver, &mut guard);
-                if state.remaining() == 0 {
-                    break;
-                }
-
-                // Unreaped SQEs may still reference caller-borrowed buffers or FDs.
-                // Never unwind or return while in-flight requests remain: invoke fail-stop.
-                guard.fail_stop_permanent(&error);
-                return Err(error);
+                // All buffers are safe now. Log only syscall metadata and indexed
+                // results, even if all completions raced the failed wait and succeeded.
+                use model::log::Field;
+                model::log::error(
+                    "volume",
+                    "io_uring_enter failed",
+                    &[
+                        Field::debug("wait_errno", &error.raw_os_error()),
+                        Field::debug("wait_kind", &error.kind()),
+                        Field::u64("reaped_mask_before_cancel", before_cancel),
+                        Field::debug(
+                            "sync_cancel",
+                            &cancel.map(|r| r.map_err(|e| e.raw_os_error())),
+                        ),
+                        Field::debug("cqes", &&state.codes[..count]),
+                    ],
+                );
+                let mut results = state.into_results();
+                results.wait_error = Some(error);
+                return Ok(results);
             }
         }
     }

@@ -8,9 +8,12 @@ pub(super) struct Input {
 }
 fn upload_reply(gateway: &Gateway, value: &crate::upload::Upload, status: u16) -> Reply {
     let mut response = wire::empty(status);
-    let path = format!("/v2/{}/blobs/uploads/{}", value.repo, value.id);
+    let path = format!(
+        "/v2/{}/blobs/uploads/{}",
+        value.binding.repo, value.binding.id
+    );
     wire::header(&mut response, "location", &gateway.location(&path));
-    wire::header(&mut response, "docker-upload-uuid", &value.id);
+    wire::header(&mut response, "docker-upload-uuid", &value.binding.id);
     wire::header(
         &mut response,
         "range",
@@ -57,7 +60,7 @@ pub(super) async fn handle(
         let value = gateway
             .work(move |state| crate::upload::create(&state, &destination, &owner))
             .await?;
-        let id = value.id;
+        let id = value.binding.id;
         return append_or_finish(
             gateway,
             repo,
@@ -141,19 +144,11 @@ async fn append_or_finish(
     let plan = preflight::Plan::new(&gateway.state.config, &headers, &fields, &body, closing)?;
     let check = plan.clone();
     let lookup = (repo.clone(), id.clone(), owner.clone());
-    let (limit, expires, durable_bytes, sha256_state) = gateway
+    let (limit, durable_bytes, upload) = gateway
         .work(move |state| check.check(&state, &lookup.0, &lookup.1, &lookup.2))
         .await?;
-    let mut staged = spool::StagedBody::receive(
-        gateway,
-        &id,
-        expires,
-        body,
-        limit,
-        durable_bytes,
-        sha256_state,
-    )
-    .await?;
+    let mut staged =
+        spool::StagedBody::receive(gateway, &upload, body, limit, durable_bytes).await?;
     let value = gateway
         .work(move |state| {
             let _guard = state.lock_upload(&id);
@@ -194,7 +189,7 @@ async fn append_or_finish(
         wire::header(
             &mut response,
             "location",
-            &gateway.location(&format!("/v2/{}/blobs/{digest}", value.repo)),
+            &gateway.location(&format!("/v2/{}/blobs/{digest}", value.binding.repo)),
         );
         wire::header(&mut response, "docker-content-digest", digest);
         Ok(response)

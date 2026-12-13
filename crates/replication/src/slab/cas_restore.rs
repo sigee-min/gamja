@@ -167,8 +167,7 @@ impl CasIndex {
     }
 
     /// Return current live refcount for `content_id` (primarily for diagnostics and tests).
-    #[cfg(test)]
-    pub(crate) fn refcount_of(&self, content_id: ContentId) -> Option<u64> {
+    pub fn refcount_of(&self, content_id: ContentId) -> Option<u64> {
         self.entries[entry_shard(content_id)]
             .read()
             .get(&content_id)

@@ -5,7 +5,13 @@ mod clone;
 mod compose;
 fn digest_failure(state: &State, value: &mut Upload, rev: ChunkId) -> Result<Error> {
     value.phase = "active".into();
-    let _ = storage::put_upload_kv_rev(state, &key(&value.id), rev, value, Some(value.expires));
+    let _ = storage::put_upload_kv_rev(
+        state,
+        &key(&value.binding.id),
+        rev,
+        value,
+        Some(value.expires),
+    );
     Ok(Error::new(
         400,
         "DIGEST_INVALID",
@@ -39,6 +45,7 @@ pub(crate) fn finish(
         rev = storage::put_upload_kv_rev(state, &key(id), rev, &value, Some(value.expires))?;
     }
     let _repo = state.lock_repository(repo);
+    value.binding.active(state)?;
     let object = if value.parts == 0 {
         if value.bytes != 0 {
             return Err(Error::new(

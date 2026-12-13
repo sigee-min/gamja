@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+pub(super) type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
 impl SlabFabric {
     pub(super) fn commit_packed_stripe(
         &self,
@@ -53,6 +54,17 @@ impl SlabFabric {
         (resolved, committed_ptrs): (&mut [Option<ExtentPtr>], &mut Vec<(ExtentPtr, u64)>),
         slab_pins: &mut SlabWritePinGuard<'_>,
     ) -> Result<()> {
+        let ready = self.append_staged_stripes(packed_stripes, epoch, max_slab_bytes, slab_pins)?;
+        self.publish_ready(ready, pinned_hits, epoch, resolved, committed_ptrs)
+    }
+
+    pub(super) fn append_staged_stripes(
+        &self,
+        packed_stripes: Vec<PackedStripe>,
+        epoch: u64,
+        max_slab_bytes: Option<u64>,
+        slab_pins: &mut SlabWritePinGuard<'_>,
+    ) -> Result<Vec<ReadyStripe>> {
         let total_payload: u64 = packed_stripes
             .iter()
             .map(|p| u64::from(p.header.payload_bytes))
@@ -80,7 +92,6 @@ impl SlabFabric {
             }
         }
 
-        type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
         self.reserve_slab_layouts(direct_batch.iter().map(|(_, plan)| plan))?;
         let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
         let mut ready: Vec<ReadyStripe> = Vec::with_capacity(
@@ -110,6 +121,17 @@ impl SlabFabric {
             }
         }
 
+        Ok(ready)
+    }
+
+    fn publish_ready(
+        &self,
+        ready: Vec<ReadyStripe>,
+        pinned_hits: &[(ContentId, u64)],
+        epoch: u64,
+        resolved: &mut [Option<ExtentPtr>],
+        committed_ptrs: &mut Vec<(ExtentPtr, u64)>,
+    ) -> Result<()> {
         let ready_slabs: Vec<(SlabId, Arc<SlabLoc>)> = {
             let mut seen = HashSet::with_capacity(ready.len());
             ready

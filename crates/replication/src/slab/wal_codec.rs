@@ -30,6 +30,7 @@ pub(super) const OP_STRIPE: u8 = 1;
 pub(super) const OP_CHECKPOINT_STRIPE: u8 = 2;
 const OP_COMMIT_LIVE: u8 = 3;
 const OP_COMMIT_LIVE_REFS: u8 = 4;
+const OP_ACQUISITION: u8 = 19;
 const OP_PIN: u8 = 5;
 const OP_PIN_N: u8 = 6;
 pub(super) const OP_RELEASE: u8 = 7;
@@ -58,6 +59,7 @@ pub(super) enum WalOp {
     RegisterSlabTotal(SlabId, u64),
     ReleaseIdempotent([u8; 32], ExtentPtr),
     ReleaseToken([u8; 32]),
+    Acquisition([u8; 32], ExtentPtr),
     PendingDeleteSlab(SlabLoc),
     CompleteDeleteSlab(SlabId),
     CheckpointBegin,
@@ -171,6 +173,7 @@ fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -
             w.write_bytes(token);
             encode_len_ptr(w, ptr)
         }
+        WalOp::Acquisition(token, ptr) => encode_acquisition(w, token, ptr),
         WalOp::ReleaseToken(token) => {
             w.write_u8(OP_RELEASE_TOKEN);
             w.write_bytes(token);
@@ -256,6 +259,16 @@ fn decode_slab_loc(r: &mut BinaryReader<'_>) -> Result<SlabLoc> {
         primary_replica,
         shards,
     })
+}
+
+pub(super) fn encode_acquisition(
+    w: &mut BinaryWriter,
+    token: &[u8; 32],
+    ptr: &ExtentPtr,
+) -> Result<()> {
+    w.write_u8(OP_ACQUISITION);
+    w.write_bytes(token);
+    encode_len_ptr(w, ptr)
 }
 
 pub(super) fn encode_len_ptr(w: &mut BinaryWriter, ptr: &ExtentPtr) -> Result<()> {
@@ -522,6 +535,9 @@ pub(super) fn decode_wal_ops(
                 let token = r.read_bytes::<32>()?;
                 let ptr = read_ptr(&mut r, "wal_ptr")?;
                 WalOp::ReleaseIdempotent(token, ptr)
+            }
+            OP_ACQUISITION => {
+                WalOp::Acquisition(r.read_bytes::<32>()?, read_ptr(&mut r, "acquisition")?)
             }
             OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
             OP_PENDING_DELETE_SLAB => WalOp::PendingDeleteSlab(decode_slab_loc(&mut r)?),

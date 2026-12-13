@@ -1,13 +1,8 @@
-use super::{
-    decode, encoded, extract_val,
-    gc::delete_manifest_gc,
-    map_table_err, rev_from_item,
-    uploads::{clear_gc_marker, for_each_upload_prefix},
-};
+use super::{decode, encoded, map_table_err, rev_cond, rev_from_item};
 use crate::{
-    manifest::{Orphan, Record},
+    manifest::Orphan,
     server::State,
-    upload::Upload,
+    wire,
     wire::{Error, Result},
 };
 use contracts::table::{
@@ -33,23 +28,58 @@ pub enum ImageTagMutability {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
     pub name: String,
+    pub incarnation: String,
+    pub dataset: u64,
+    #[serde(default)]
+    tag_index: TagIndex,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_operation: Option<DeleteOperation>,
     #[serde(default)]
     pub created_at_secs: u64,
     #[serde(default)]
     pub image_tag_mutability: ImageTagMutability,
 }
 
+// A bare operation ID has no proof of deletion mode. Keep it fenced.
+// Each attempt gets a fresh revision even if a client reuses its ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DeleteOperation {
+    Legacy(String),
+    Force {
+        force: String,
+        client_operation: Option<String>,
+    },
+    IfEmpty {
+        if_empty: String,
+        client_operation: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum TagIndex {
+    #[default]
+    Start,
+    After(String),
+    Ready,
+}
+
 impl RepoRecord {
-    pub fn new(
+    fn new(
+        state: &State,
         name: impl Into<String>,
         created_at_secs: u64,
         mutability: ImageTagMutability,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
+            incarnation: wire::id()?,
+            dataset: state.config.dataset.0,
+            tag_index: TagIndex::Ready,
+            delete_operation: None,
             name: name.into(),
             created_at_secs,
             image_tag_mutability: mutability,
-        }
+        })
     }
 }
 
@@ -88,90 +118,12 @@ fn repo_record_item(record: &RepoRecord) -> Result<Item> {
     ]))
 }
 
-fn decode_repo_item(item: &Item) -> Result<(RepoRecord, ChunkId)> {
-    let Some(AttributeValue::S(name)) = item.get("repo") else {
-        return Err(Error::new(500, "UNKNOWN", "registry repo row missing name"));
-    };
-    let Some(AttributeValue::B(raw)) = item.get("val") else {
-        return Err(Error::new(
-            500,
-            "UNKNOWN",
-            "registry repo row missing payload",
-        ));
-    };
-    let rev = rev_from_item(item, raw);
-    if raw.first() == Some(&b'{') {
-        let (mut record, _) = decode::<RepoRecord>(raw)?;
-        if record.name.is_empty() {
-            record.name = name.clone();
-        }
-        return Ok((record, rev));
-    }
-    Ok((
-        RepoRecord::new(name.clone(), 0, ImageTagMutability::Mutable),
-        rev,
-    ))
-}
-
-pub(super) fn repo_marker_item_preserving(state: &State, repo: &str) -> Result<Item> {
-    if let Some((existing, _)) = load_repo(state, repo)? {
-        return repo_record_item(&existing);
-    }
-    repo_record_item(&RepoRecord::new(
-        repo,
-        super::now(),
-        ImageTagMutability::Mutable,
-    ))
-}
-
-pub(crate) fn load_repo(state: &State, repo: &str) -> Result<Option<(RepoRecord, ChunkId)>> {
-    let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
-        return Ok(None);
-    };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: repo_key(repo),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(map_table_err)?;
-    resp.item.as_ref().map(decode_repo_item).transpose()
-}
-
-pub(crate) fn repo_exists(state: &State, repo: &str) -> Result<bool> {
-    Ok(load_repo(state, repo)?.is_some())
-}
-
-pub(crate) fn mark_repo(state: &State, repo: &str) -> Result<()> {
-    if repo_exists(state, repo)? {
-        return Ok(());
-    }
-    let tid = state.tables.repos().map_err(map_table_err)?;
-    let item = repo_record_item(&RepoRecord::new(
-        repo,
-        super::now(),
-        ImageTagMutability::Mutable,
-    ))?;
-    let res = state.tables.client.tables().put_item(&PutItemReq {
-        table_id: tid,
-        item,
-        condition: Some(ConditionExpr {
-            expression: "attribute_not_exists(catalog)".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        }),
-        return_values: ReturnValues::None,
-    });
-    match res {
-        Ok(_) | Err(model::Error::Conflict(_)) => Ok(()),
-        Err(err) => Err(map_table_err(err)),
-    }
-}
+mod lifecycle;
+pub(super) use lifecycle::guard;
+use lifecycle::resolve;
+pub(crate) use lifecycle::{
+    active_repo, ensure_repo, indexed_repo, load_repo, mark_repo, repo_exists,
+};
 
 pub(crate) fn create_repo(
     state: &State,
@@ -179,7 +131,7 @@ pub(crate) fn create_repo(
     mutability: ImageTagMutability,
 ) -> std::result::Result<RepoRecord, RepoError> {
     let tid = state.tables.repos().map_err(map_table_err)?;
-    let record = RepoRecord::new(repo, super::now(), mutability);
+    let record = RepoRecord::new(state, repo, super::now(), mutability)?;
     let item = repo_record_item(&record)?;
     match state.tables.client.tables().put_item(&PutItemReq {
         table_id: tid,
@@ -219,6 +171,42 @@ pub(crate) fn list_repo_records(
     if limit == 0 {
         return Ok((Vec::new(), false));
     }
+    let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
+        return Ok((Vec::new(), false));
+    };
+    let mut req = catalog_query(
+        tid,
+        prefix,
+        after,
+        limit.saturating_add(1).min(MAX_QUERY_LIMIT),
+    );
+    let mut out = Vec::new();
+    loop {
+        let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
+            .map_err(map_table_err)?;
+        for item in resp.items {
+            let Some((record, _)) = resolve(state, item)? else {
+                continue;
+            };
+            if !record.name.starts_with(prefix) {
+                return Ok((out, false));
+            }
+            if record.delete_operation.is_some() {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, true));
+            }
+            out.push(record);
+        }
+        if resp.last_evaluated_key.is_none() || !out.is_empty() {
+            return Ok((out, resp.last_evaluated_key.is_some()));
+        }
+        req.exclusive_start_key = resp.last_evaluated_key;
+    }
+}
+
+fn catalog_query(tid: TableId, prefix: &str, after: Option<&str>, limit: usize) -> QueryReq {
     let (expr, vals) = match after {
         Some(a) => (
             "catalog = :c AND repo > :a".to_owned(),
@@ -248,46 +236,22 @@ pub(crate) fn list_repo_records(
             )]),
         ),
     };
-    let Some(tid) = state.tables.repos_opt().map_err(map_table_err)? else {
-        return Ok((Vec::new(), false));
-    };
-    let req_limit = limit.saturating_add(1).min(MAX_QUERY_LIMIT);
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
+    QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: expr,
             expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit: req_limit,
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
-    let mut out = Vec::with_capacity(resp.items.len().min(limit));
-    let mut more = resp.last_evaluated_key.is_some();
-    for item in resp.items {
-        let (record, _) = decode_repo_item(&item)?;
-        if !prefix.is_empty() && !record.name.starts_with(prefix) {
-            more = false;
-            break;
-        }
-        if out.len() == limit {
-            more = true;
-            break;
-        }
-        out.push(record);
+            expr_attr_values: vals,
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: true,
+        scan_index_forward: true,
+        limit,
+        exclusive_start_key: None,
     }
-    Ok((out, more))
 }
 
 pub(crate) fn list_repos(
@@ -331,31 +295,7 @@ fn has_any_repo_rows(state: &State, table_id: Option<TableId>, repo: &str) -> Re
     Ok(!resp.items.is_empty())
 }
 
-fn delete_keys_batched(state: &State, table_id: TableId, keys: Vec<TableKey>) -> Result<()> {
-    for chunk in keys.chunks(DELETE_BATCH_LIMIT) {
-        let items = chunk
-            .iter()
-            .cloned()
-            .map(|key| TransactWriteAction::Delete {
-                table_id,
-                key,
-                condition: None,
-            })
-            .collect();
-        state
-            .tables
-            .client
-            .tables()
-            .transact_write(&TransactWriteReq {
-                client_request_token: None,
-                items,
-            })
-            .map_err(map_table_err)?;
-    }
-    Ok(())
-}
-
-fn delete_all_repo_tags(state: &State, repo: &str) -> Result<()> {
+fn delete_all_repo_tags(state: &State, repo: &str, marker_rev: ChunkId) -> Result<()> {
     let Some(tid) = state.tables.tags_opt().map_err(map_table_err)? else {
         return Ok(());
     };
@@ -380,203 +320,97 @@ fn delete_all_repo_tags(state: &State, repo: &str) -> Result<()> {
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
                 scan_index_forward: true,
-                limit: 100,
+                limit: DELETE_BATCH_LIMIT,
                 exclusive_start_key: None,
             })
             .map_err(map_table_err)?;
         if resp.items.is_empty() {
             break;
         }
-        let mut keys = Vec::with_capacity(resp.items.len());
-        for item in &resp.items {
-            if let Some(AttributeValue::S(sk)) = item.get("tag") {
-                keys.push(TableKey {
+        // Another gateway can finish this attempt and recreate the same tag
+        // between the query and the write. Check the fence in every batch.
+        let mut items = Vec::with_capacity(resp.items.len() + 1);
+        items.push(marker_check(state, repo, marker_rev)?);
+        for item in resp.items {
+            let Some(AttributeValue::S(sk)) = item.get("tag") else {
+                return Err(lifecycle::invalid());
+            };
+            items.push(TransactWriteAction::Delete {
+                table_id: tid,
+                key: TableKey {
                     pk: KeyScalar::String(repo.to_owned()),
                     sk: Some(KeyScalar::String(sk.clone())),
-                });
-            }
-        }
-        delete_keys_batched(state, tid, keys)?;
-    }
-    Ok(())
-}
-
-fn delete_all_repo_manifests(state: &State, repo: &str) -> Result<()> {
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok(());
-    };
-    loop {
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "repo = :r".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":r".to_owned(),
-                        AttributeValue::S(repo.to_owned()),
-                    )]),
                 },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: 100,
-                exclusive_start_key: None,
-            })
-            .map_err(map_table_err)?;
-        if resp.items.is_empty() {
-            break;
-        }
-        let mut keys = Vec::with_capacity(resp.items.len());
-        for item in &resp.items {
-            let Some(AttributeValue::S(sk)) = item.get("digest") else {
-                continue;
-            };
-            if sk.starts_with("m/")
-                && let Ok((record, _)) = extract_val::<Record>(item)
-            {
-                match state.objects.delete_object(
-                    state.config.dataset,
-                    &record.key,
-                    model::ObjectCondition::Any,
-                ) {
-                    Ok(()) | Err(model::Error::NotFound) => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            keys.push(TableKey {
-                pk: KeyScalar::String(repo.to_owned()),
-                sk: Some(KeyScalar::String(sk.clone())),
+                condition: None,
             });
         }
-        delete_keys_batched(state, tid, keys)?;
-    }
-    Ok(())
-}
-
-fn delete_repo_gc_markers(state: &State, repo: &str) -> Result<()> {
-    let Some(tid) = state.tables.gc_opt().map_err(map_table_err)? else {
-        return Ok(());
-    };
-    let mut cursor = None;
-    loop {
-        let resp = state
+        state
             .tables
             .client
             .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "gc_kind = :k AND begins_with(task_key, :p)".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([
-                        (
-                            ":k".to_owned(),
-                            AttributeValue::S(super::gc::GC_KIND_MANIFEST.to_owned()),
-                        ),
-                        (
-                            ":p".to_owned(),
-                            AttributeValue::S("manifest-gc/".to_owned()),
-                        ),
-                    ]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: 100,
-                exclusive_start_key: cursor,
+            .transact_write(&TransactWriteReq {
+                client_request_token: None,
+                items,
             })
             .map_err(map_table_err)?;
-        for item in &resp.items {
-            let Some(AttributeValue::S(key)) = item.get("task_key") else {
-                continue;
-            };
-            let (orphan, rev) = extract_val::<Orphan>(item)?;
-            if orphan.repo == repo {
-                match state.objects.delete_object(
-                    state.config.dataset,
-                    &orphan.key,
-                    model::ObjectCondition::Any,
-                ) {
-                    Ok(()) | Err(model::Error::NotFound) => {}
-                    Err(err) => return Err(err.into()),
-                }
-                delete_manifest_gc(state, key, rev)?;
-            }
-        }
-        if resp.last_evaluated_key.is_none() {
-            break;
-        }
-        cursor = resp.last_evaluated_key;
     }
     Ok(())
 }
 
-fn delete_repo_upload_markers(state: &State, repo: &str) -> Result<()> {
-    for_each_upload_prefix(state, "upload/", |upload_key, item| {
-        let (upload, _) = extract_val::<Upload>(item)?;
-        if upload.repo != repo {
+fn delete_all_repo_manifests(state: &State, repo: &RepoRecord, marker_rev: ChunkId) -> Result<()> {
+    loop {
+        let (records, more) = super::list_manifests(state, &repo.name, None, 32)?;
+        for (record, rev) in records {
+            crate::manifest::retire(state, (repo, marker_rev), &record, rev)?;
+        }
+        if !more {
             return Ok(());
         }
-        let part_prefix = format!("part/{}/", upload.id);
-        for_each_upload_prefix(state, &part_prefix, |part_key, _| {
-            clear_gc_marker(state, &part_key)
-        })?;
-        clear_gc_marker(state, &format!("gc/{}", upload.id))?;
-        clear_gc_marker(
-            state,
-            &format!("expiry/{:020}/{}", upload.expires, upload.id),
-        )?;
-        clear_gc_marker(state, &upload_key)?;
-        Ok(())
+    }
+}
+
+fn delete_repo_gc_markers(state: &State, repo: &str, marker_rev: ChunkId) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = super::list_manifest_gc::<Orphan>(state, 100, after.as_deref())?;
+        // Validate after fetching the page. Only those observed task revisions
+        // and their private object keys may be reclaimed after this point.
+        if page.iter().any(|(_, task, _)| task.repo == repo) {
+            let item = lifecycle::read_marker(state, repo)?.ok_or_else(lifecycle::invalid)?;
+            if !matches!(item.get("rev"), Some(AttributeValue::B(bytes)) if bytes == &marker_rev.0)
+            {
+                return Err(lifecycle::invalid());
+            }
+        }
+        let full = page.len() == 100;
+        for (key, task, rev) in page {
+            if task.repo == repo {
+                if task.claimed {
+                    crate::manifest::reclaim(state, &key, task, rev)?;
+                } else if !task.owns_staging_key() {
+                    // A delayed PUT still needs its marker. A mismatched key
+                    // grants no authority to delete the referenced object.
+                    super::delete_manifest_gc(state, &key, rev)?;
+                }
+            }
+            after = Some(key);
+        }
+        if !full {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) fn marker_check(state: &State, repo: &str, rev: ChunkId) -> Result<TransactWriteAction> {
+    Ok(TransactWriteAction::ConditionCheck {
+        table_id: state.tables.repos().map_err(map_table_err)?,
+        key: repo_key(repo),
+        condition: rev_cond(rev),
     })
 }
 
-/// Delete a repository catalog entry and, when `force == true`, deterministically remove all
-/// tags, manifests, referrers, manifest objects, GC markers, and upload markers for `repo`.
-pub(crate) fn delete_repo(
-    state: &State,
-    repo: &str,
-    force: bool,
-) -> std::result::Result<RepoRecord, RepoError> {
-    let _guard = state.lock_repository(repo);
-    let Some((record, _)) = load_repo(state, repo)? else {
-        return Err(RepoError::NotFound);
-    };
-    if !force {
-        let tags_tid = state.tables.tags_opt().map_err(map_table_err)?;
-        let manifests_tid = state.tables.manifests_opt().map_err(map_table_err)?;
-        if has_any_repo_rows(state, tags_tid, repo)?
-            || has_any_repo_rows(state, manifests_tid, repo)?
-        {
-            return Err(RepoError::NotEmpty);
-        }
-    } else {
-        delete_all_repo_tags(state, repo)?;
-        delete_all_repo_manifests(state, repo)?;
-        delete_repo_gc_markers(state, repo)?;
-        delete_repo_upload_markers(state, repo)?;
-    }
-    let tid = state.tables.repos().map_err(map_table_err)?;
-    state
-        .tables
-        .client
-        .tables()
-        .delete_item(&DeleteItemReq {
-            table_id: tid,
-            key: repo_key(repo),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .map_err(map_table_err)?;
-    Ok(record)
-}
+mod deletion;
+pub(crate) use deletion::{delete_repo, recover_deletes};
+
+#[cfg(test)]
+mod tests;
