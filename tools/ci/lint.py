@@ -58,7 +58,8 @@ def main():
             source = Path.home() / ".cargo" / folder
             if source.is_dir():
                 shutil.copytree(source, home / folder)
-    return run_commands(selected, plan["phase_seconds"])
+    # Keep the Cargo fixtures out of contention with the other lint commands.
+    return run_commands(selected, plan["phase_seconds"], first="pipeline-tests")
 
 
 if __name__ == "__main__":

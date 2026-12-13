@@ -376,22 +376,8 @@ pub fn sign_v4(
         service,
     } = credentials;
     let date = amz_date.get(..8).unwrap_or(amz_date);
-    let mut normalized: Vec<(String, String)> = headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), normalize_header_value(v)))
-        .collect();
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut canonical_headers = String::new();
-    let mut signed_names = Vec::with_capacity(normalized.len());
-    for (k, v) in &normalized {
-        canonical_headers.push_str(k);
-        canonical_headers.push(':');
-        canonical_headers.push_str(v);
-        canonical_headers.push('\n');
-        signed_names.push(k.as_str());
-    }
-    let signed_headers = signed_names.join(";");
+    let (canonical_headers, signed_headers) =
+        canonical::CanonicalHeaders::from_pairs(headers).render();
     let uri = canonical_uri(path);
     let qs = canonical_query(query);
     let canonical_request =

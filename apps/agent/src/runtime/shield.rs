@@ -222,7 +222,7 @@ impl AgentShieldRuntime {
         Ok(())
     }
 
-    pub fn status_reply(&self) -> ShieldStatusReply {
+    pub fn status_reply(&self) -> ShieldStatusReply<()> {
         // Lock IDs are shard-local: report every shard's record, never collapse equal IDs.
         let mut active_worm_locks = Vec::new();
         for shard in self.router.healthy_shards() {
@@ -234,6 +234,7 @@ impl AgentShieldRuntime {
             );
         }
         ShieldStatusReply {
+            policy_revision: (),
             policy: self.detector.policy(),
             active_worm_locks,
             quarantined_principals: self.quarantine.list(),

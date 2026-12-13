@@ -14,10 +14,7 @@ use crate::{
             },
             delta::{MultiVecDelta, MultiVecDeltaOp, PayloadDelta, PayloadDeltaOp},
         },
-        sparse::{
-            ops::{posting_list_remove, posting_list_upsert},
-            tiering::{load_cold_sparse_bucket_direct, remove_cold_bucket_tx},
-        },
+        sparse::tiering::{load_cold_sparse_bucket_direct, remove_cold_bucket_tx},
         write_tx::TableWriteTx,
     },
     keys,
@@ -341,9 +338,6 @@ fn update_sparse_postings(
 ) -> Result<()> {
     let doc_id_u64 = u64::from(target.doc_id);
     let mut lookup_dl = |id: u64| -> Result<u32> {
-        if id == doc_id_u64 {
-            return Ok(target.new_dl);
-        }
         let k = keys::sparse_doc_key(target.table_id, target.sidx_id, id as u32)?;
         match tx.get(&k)? {
             Some(raw) => Ok(SparseDocRecord::decode(&raw)?.doc_len.max(1)),
@@ -359,13 +353,7 @@ fn update_sparse_postings(
         if let Some((bucket_map, _, _, _)) = buckets.get_mut(&bucket_id)
             && let Some(list) = bucket_map.get_mut(&tid)
         {
-            posting_list_remove(
-                list,
-                doc_id_u64,
-                target.avg_dl,
-                target.params,
-                &mut lookup_dl,
-            )?;
+            list.remove(doc_id_u64, target.avg_dl, target.params, &mut lookup_dl)?;
             if list.blocks.is_empty() {
                 bucket_map.remove(&tid);
             }
@@ -376,8 +364,7 @@ fn update_sparse_postings(
         let bucket_id = keys::sparse_bucket_id(tid);
         if let Some((bucket_map, _, _, _)) = buckets.get_mut(&bucket_id) {
             let list = bucket_map.entry(tid).or_default();
-            posting_list_upsert(
-                list,
+            list.upsert(
                 doc_id_u64,
                 weight,
                 target.new_dl,

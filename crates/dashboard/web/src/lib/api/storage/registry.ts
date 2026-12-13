@@ -1,5 +1,5 @@
 import type { RegistryQueryResponse } from '../../types';
-import { jsonPost, type RequestOptions, withNotFoundFallback } from '../client';
+import { jsonPost, type RequestOptions } from '../client';
 
 export const getRegistry = (
   {
@@ -37,7 +37,4 @@ export const createUserRepository = (
   csrf: string,
   options?: RequestOptions,
 ): Promise<unknown> =>
-  withNotFoundFallback(
-    () => jsonPost<unknown>('/console/api/user/registry/repositories', { repository }, csrf, options),
-    () => registryCommand({ operation: 'create', repository }, csrf, options),
-  );
+  jsonPost<unknown>('/console/api/user/registry/repositories', { repository }, csrf, options);

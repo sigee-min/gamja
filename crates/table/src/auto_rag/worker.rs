@@ -5,8 +5,8 @@
 use crate::{
     auto_rag::{
         indexer::{
-            AutoRagIndexer, AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE,
-            IndexObjectRequest, NoopEmbedder, PolicyRevisionSuperseded,
+            AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, NoopEmbedder,
+            PolicyRevisionSuperseded,
         },
         store::{
             bucket_creation_key, disabled_reservation_key, dlq_identity, dlq_key, dlq_prefix,
@@ -18,9 +18,9 @@ use crate::{
     engine::{TableEngine, store_io::scan_snapshot_prefix},
 };
 use contracts::auto_rag::{
-    AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
-    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply,
-    BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+    AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagObjectEvent, AutoRagPolicy,
+    AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord,
+    DLQ_PAGE_SIZE, DocChunkIndexRecord,
     codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
     is_bucket_auto_index_policy_id,
 };
@@ -490,53 +490,7 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
     ) -> Result<ExecutedOutcome> {
-        let prev = self.get_index_record(&policy.policy_id, &event.bucket, &event.object_key)?;
-        let indexer = AutoRagIndexer::new(
-            self.table_target.as_ref(),
-            self.embedder.as_ref(),
-            self.fastcdc,
-        )
-        .with_embed_batch_size(self.embed_batch_size);
-        match event.kind {
-            AutoRagEventKind::Put => {
-                if event.payload.is_none() && event.source_chunks.is_none() {
-                    return Err(Error::InvalidArgument(
-                        "Auto-RAG Put event requires payload or source_chunks".into(),
-                    ));
-                }
-                let res = indexer.index_object(IndexObjectRequest {
-                    policy,
-                    bucket: &event.bucket,
-                    object_key: &event.object_key,
-                    etag: event.etag.as_deref(),
-                    content_type: event.content_type.as_deref(),
-                    payload: event.payload.as_deref().unwrap_or(&[]),
-                    exact_source_chunks: event.source_chunks.as_deref(),
-                    prev_record: prev.as_ref(),
-                    now_ms: event.timestamp_ms.max(now_ms()),
-                })?;
-                Ok(ExecutedOutcome {
-                    new_record: Some(res.record),
-                    indexed_chunks: res.indexed_chunks,
-                    skipped_unchanged_chunks: res.skipped_unchanged_chunks,
-                    deleted_chunks: 0,
-                })
-            }
-            AutoRagEventKind::Delete => {
-                let deleted_chunks = indexer.delete_object_chunks(
-                    policy,
-                    &event.bucket,
-                    &event.object_key,
-                    prev.as_ref(),
-                )?;
-                Ok(ExecutedOutcome {
-                    new_record: None,
-                    indexed_chunks: 0,
-                    skipped_unchanged_chunks: 0,
-                    deleted_chunks,
-                })
-            }
-        }
+        self.execute_policy_event_for_generation(policy, event, None, 0)
     }
 
     fn commit_success_and_clear_dlq(

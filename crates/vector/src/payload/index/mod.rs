@@ -14,7 +14,7 @@ use std::{
 
 use model::IntHashMap;
 
-use super::{DocBitset, DocIdAllocator, PayloadFieldType, PayloadValue};
+use super::{DocBitset, PayloadFieldType, PayloadValue};
 use crate::{Error, Result};
 
 /// Configurable memory and entry guards for [`PayloadIndex`].
@@ -162,7 +162,7 @@ impl FieldIndex {
 }
 
 /// In-memory inverted index over non-PK payload attributes for `u32` document IDs
-/// with incremental updates, `doc_id` reuse/compaction, and bounded memory guards.
+/// supplied by the caller. Only live documents count toward the document limit.
 #[derive(Debug, Clone, Default)]
 pub struct PayloadIndex {
     pub(super) fields: HashMap<Arc<str>, FieldIndex>,
@@ -170,11 +170,6 @@ pub struct PayloadIndex {
     pub(super) doc_values: IntHashMap<u32, Vec<(Arc<str>, PayloadValue)>>,
     pub(super) limits: PayloadIndexLimits,
     pub(super) total_postings: usize,
-    pub(super) doc_id_allocator: DocIdAllocator,
-    #[cfg(test)]
-    pub(super) ext_to_internal: IntHashMap<u64, u32>,
-    #[cfg(test)]
-    pub(super) internal_to_ext: IntHashMap<u32, u64>,
 }
 
 impl PayloadIndex {
@@ -186,10 +181,8 @@ impl PayloadIndex {
     /// Creates an empty [`PayloadIndex`] enforcing custom [`PayloadIndexLimits`].
     pub fn with_limits(limits: PayloadIndexLimits) -> Result<Self> {
         limits.validate()?;
-        let max_doc_id = u32::try_from(limits.max_docs.saturating_sub(1)).unwrap_or(u32::MAX);
         Ok(Self {
             limits,
-            doc_id_allocator: DocIdAllocator::with_max_id(max_doc_id),
             ..Self::default()
         })
     }
@@ -212,18 +205,25 @@ impl PayloadIndex {
         self.live_docs.len()
     }
 
-    /// Resolves the `u64` external document ID mapped to an internal `u32` slot, if any.
     #[cfg(test)]
-    #[inline]
-    pub(crate) fn resolve_external_id(&self, doc_id: u32) -> Option<u64> {
-        self.internal_to_ext.get(&doc_id).copied()
-    }
-
-    /// Resolves the internal `u32` slot mapped to a `u64` external document ID, if any.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn resolve_internal_id(&self, external_id: u64) -> Option<u32> {
-        self.ext_to_internal.get(&external_id).copied()
+    pub(crate) fn assert_no_retired_docs(&self) {
+        // Exhaustively account for every place the index could retain an ID.
+        let Self {
+            fields,
+            live_docs,
+            doc_values,
+            total_postings,
+            limits: _,
+        } = self;
+        assert_eq!(live_docs, &DocBitset::new());
+        assert!(doc_values.is_empty());
+        assert_eq!(*total_postings, 0);
+        for field in fields.values() {
+            match field {
+                FieldIndex::Bool(buckets) => assert!(buckets.iter().all(Vec::is_empty)),
+                _ => assert_eq!(field.term_count(), 0),
+            }
+        }
     }
 
     #[cfg(test)]

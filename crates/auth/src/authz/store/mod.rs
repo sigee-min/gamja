@@ -7,6 +7,7 @@
 
 mod bucket_owner;
 mod entities;
+mod external_roles;
 mod listing;
 
 use super::types::{
@@ -188,6 +189,7 @@ pub struct AuthzStore {
     pub(super) authz: AuthTable,
     pub(super) resources: AuthTable,
     pub(super) quotas: AuthzQuotas,
+    external_roles: external_roles::CandidateCache,
     local_epochs: Arc<AuthzEpochTracker>,
 }
 
@@ -199,6 +201,7 @@ impl AuthzStore {
             resources: AuthTable::new(tables.clone(), AuthTableKind::ResourcePolicies),
             tables,
             quotas,
+            external_roles: Default::default(),
             local_epochs: Arc::new(AuthzEpochTracker::new()),
         })
     }

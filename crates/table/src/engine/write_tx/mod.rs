@@ -84,6 +84,7 @@ pub struct TableWriteTx {
     multivec_deltas: Vec<MultiVecDelta>,
     pub(super) staged_extents: StagedExtents,
     pending_slab_releases: Vec<ExtentPtr>,
+    pub(super) migration: Option<super::platform_migration::MigrationPermit>,
     savepoints: Vec<child::SavepointUndo>,
 }
 
@@ -129,6 +130,7 @@ impl TableWriteTx {
             multivec_deltas: Vec::new(),
             staged_extents,
             pending_slab_releases: Vec::new(),
+            migration: None,
             savepoints: Vec::new(),
         }
     }

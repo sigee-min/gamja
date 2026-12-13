@@ -50,7 +50,11 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     cfg.providers.oidc = Some(p);
     let auth = Authority::new(mem_tables(), cfg).await?;
     let probe = auth.test_oidc_discovery(&k8s_idp.issuer).await;
-    assert!(probe.ok && probe.authorization_endpoint.is_none() && probe.token_endpoint.is_none());
+    assert!(!probe.ok && probe.authorization_endpoint.is_none() && probe.token_endpoint.is_none());
+    assert_eq!(
+        probe.error.as_deref(),
+        Some("OIDC discovery missing authorization_endpoint")
+    );
     let tok = ed_jwt(
         &ed_key,
         "k8s-1",

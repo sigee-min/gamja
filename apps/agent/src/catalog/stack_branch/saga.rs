@@ -374,8 +374,12 @@ impl StackBranchService {
         Ok(row.stack)
     }
 
-    pub(super) fn execute_delete(&self, account: &str, name: &str) -> StackBranchResult<()> {
-        let Some(mut row) = self.registry.get(account, name)? else {
+    pub(super) fn execute_delete(
+        &self,
+        ctx: &StackAuthContext,
+        name: &str,
+    ) -> StackBranchResult<()> {
+        let Some(mut row) = self.registry.get(ctx, name)? else {
             return Err(StackBranchError::StackNotFound(name.to_owned()));
         };
         let now = self.now_ms();
@@ -443,12 +447,7 @@ impl StackBranchService {
         }
 
         self.release_all_anchors(&row)?;
-        self.registry.cas_delete(
-            &row.stack.account,
-            &row.stack.name,
-            &row.stack.stack_id,
-            row.row_etag,
-        )
+        self.registry.cas_delete(&row)
     }
 
     fn fence_all_anchors(&self, row: &StackRow, phase: AnchorPhase) -> StackBranchResult<()> {

@@ -200,13 +200,13 @@ impl TableEngine {
 
     /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (local/test-only entry point).
     pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, 0)
+        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, 0, || Ok(()))
     }
 
     /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
     /// binding target ownership before projecting rows + secondary indexes + reconciliation.
     pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        self.import_routed_snapshot(SplitSnapshotHeader::read(bytes)?, op_id)
+        self.import_routed_snapshot(SplitSnapshotHeader::read(bytes)?, op_id, || Ok(()))
     }
 
     /// Consume the same validated header that selected this shard.
@@ -214,19 +214,21 @@ impl TableEngine {
         &self,
         header: SplitSnapshotHeader<'_>,
         op_id: u64,
+        pin_route: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
         if op_id == 0 {
             return Err(Error::InvalidArgument(
                 "split import requires a nonzero op_id".into(),
             ));
         }
-        self.import_range_snapshot_inner(header, op_id)
+        self.import_range_snapshot_inner(header, op_id, pin_route)
     }
 
     fn import_range_snapshot_inner(
         &self,
         header: SplitSnapshotHeader<'_>,
         op_id: u64,
+        pin_route: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
         let parsed = decode_split_snapshot(header)?;
         let window = SplitReconcileWindow::validate(&parsed, op_id)?;
@@ -237,24 +239,22 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        if op_id != 0
-            && self.execute_write_tx(table_id, &ctx, |tx| Ok(window.admit(tx)?.is_none()))?
-        {
-            return Ok(parsed.rows.len());
-        }
-        let mut pinned = self.prepare_pinned_rows(&parsed)?.into_iter();
-        match self.get_table_schema(table_id) {
-            Ok(existing) if existing.schema_version < parsed.schema.schema_version => {
-                self.sync_table_schema_revision(&parsed.schema)?;
-            }
-            Ok(existing) if *existing == parsed.schema => {}
-            Ok(_) => return Err(TableConflict::ImportSchemaMismatch.into()),
-            Err(Error::NotFound) => self.create_table(&parsed.schema)?,
-            Err(err) => return Err(err),
-        }
-
         let total = parsed.rows.len();
-        if self.execute_write_tx(table_id, &ctx, |tx| window.bind(tx))? {
+        let (completed, expected) = self.execute_write_tx(table_id, &ctx, |tx| {
+            if window.admit(tx)?.is_none() {
+                return Ok((true, None));
+            }
+            let current = window.target_schema(tx)?;
+            Ok((false, current))
+        })?;
+        if completed {
+            return Ok(total);
+        }
+        pin_route()?;
+        let mut pinned = self.prepare_pinned_rows(&parsed)?.into_iter();
+        if self.with_table_io_class(&parsed.schema, || {
+            self.bind_split_schema(&ctx, &window, &parsed.schema, expected.as_ref())
+        })? {
             return Ok(total);
         }
         let budget = SplitWriteBudget::new(self.store.limits());
@@ -313,6 +313,64 @@ impl TableEngine {
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
         Ok(total)
+    }
+
+    // Keep the established DDL -> shard order across publication. Ordinary
+    // pages need only the shard lock and never serialize unrelated imports.
+    fn bind_split_schema(
+        &self,
+        ctx: &WriteContext,
+        window: &SplitReconcileWindow<'_>,
+        schema: &TableSchema,
+        expected: Option<&TableSchema>,
+    ) -> Result<bool> {
+        let id = schema.id;
+        let changed = expected != Some(schema);
+        let ddl = changed.then(|| self.schema_catalog.lock_ddl());
+        let shard = self.lock_write_shard(id);
+        let publication = WriteContext {
+            table_id: id,
+            kind: match expected {
+                None => WriteOpKind::CreateTable,
+                Some(_) if changed => WriteOpKind::UpdateTableSchema,
+                _ => ctx.kind,
+            },
+        };
+        let (completed, pending) = self.run_write_tx_locked_deferred(id, &publication, |tx| {
+            if window.bind(tx)? {
+                return Ok(true);
+            }
+            if window.target_schema(tx)?.as_ref() != expected {
+                return Err(TableConflict::ImportSchemaMismatch.into());
+            }
+            match expected {
+                None => self.stage_create(tx, schema, None, true, &*self.now_ms)?,
+                Some(current) if changed => {
+                    self.ensure_no_prepared_rows(id)?;
+                    self.stage_revision(tx, current, schema)?;
+                    self.schema_catalog.begin_delete(id);
+                }
+                Some(_) => {}
+            }
+            Ok(false)
+        })?;
+        let generation = if changed && !completed {
+            let generation = self.store.generation()?;
+            self.schema_catalog.record_upserted(schema, generation);
+            Some(generation)
+        } else {
+            None
+        };
+        drop(shard);
+        drop(ddl);
+        pending.flush();
+        if let Some(generation) = generation {
+            if expected.is_none() {
+                self.initialize_created_indexes(schema);
+            }
+            self.bridge.after_commit(ctx, generation)?;
+        }
+        Ok(completed)
     }
 
     // Check the entire page before creating a table, binding a fence or committing

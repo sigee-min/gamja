@@ -30,7 +30,6 @@ import {
   uploadFile,
   userHybridSearchTable,
   userMultiVecSearchTable,
-  withNotFoundFallback,
 } from '@/lib/api';
 import { storageListWireResponse } from './storageListWireFixture';
 
@@ -249,27 +248,83 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     );
   });
 
-  it('withNotFoundFallback falls back only on 404/405 and rethrows other errors', async () => {
-    const fallback = vi.fn().mockResolvedValue('legacy-ok');
+  describe('typed user routes', () => {
+    const csrf = 'csrf-user';
+    const options = { branchName: 'field-trial' };
+    const copy = {
+      source_bucket: 'orchard',
+      source_key: 'north/plot 7',
+      dest_bucket: 'archive',
+      dest_key: 'spring/plot 7',
+      version: 'v3',
+    };
+    const rename = { share: 'survey', path: 'plot.csv', target: '2026/plot.csv', version: 'v2' };
+    const repository = 'agronomy/pollen-index';
+    const table = 'pollen+2026';
+    const hybrid = { top_k: 5, explain: true };
+    const multi = { index_name: 'petals', query_vectors: [[0.1]], top_k: 3, explain: false };
 
-    expect(
-      await withNotFoundFallback(() => Promise.reject(new ApiError(404)), fallback),
-    ).toBe('legacy-ok');
-    expect(
-      await withNotFoundFallback(() => Promise.reject(new ApiError(405)), fallback),
-    ).toBe('legacy-ok');
-    expect(fallback).toHaveBeenCalledTimes(2);
+    describe.each([
+      {
+        path: 'objects/copy',
+        body: copy,
+        send: () => copyUserObject(copy, csrf, options),
+      },
+      {
+        path: 'files/rename',
+        body: rename,
+        send: () => renameUserFile(rename, csrf, options),
+      },
+      {
+        path: 'registry/repositories',
+        body: { repository },
+        send: () => createUserRepository(repository, csrf, options),
+      },
+      {
+        path: 'tables/pollen%2B2026/hybrid-search',
+        body: hybrid,
+        send: () => userHybridSearchTable(table, hybrid, csrf, options),
+      },
+      {
+        path: 'tables/pollen%2B2026/multivec-search',
+        body: multi,
+        send: () => userMultiVecSearchTable(table, multi, csrf, options),
+      },
+    ])('$path', ({ path, body, send }) => {
+      it.each([200, 401, 403, 404, 405])('dispatches once and preserves HTTP %i', async (status) => {
+        const result = { table, table_id: 7, items: [], plan: null };
+        const error = { message: 'Original resource error', code: 'ResourceError', request_id: 'req-7' };
+        fetchMock.mockResolvedValueOnce(Response.json(status === 200 ? result : error, { status }));
 
-    await expect(
-      withNotFoundFallback(() => Promise.reject(new ApiError(403)), fallback),
-    ).rejects.toMatchObject({ status: 403 });
-    await expect(
-      withNotFoundFallback(() => Promise.reject(new Error('network reset')), fallback),
-    ).rejects.toThrow('network reset');
-    expect(fallback).toHaveBeenCalledTimes(2);
+        if (status === 200) {
+          await expect(send()).resolves.toEqual(result);
+        } else {
+          await expect(send()).rejects.toMatchObject({
+            name: 'ApiError',
+            status,
+            message: error.message,
+            code: error.code,
+            requestId: error.request_id,
+          });
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledWith(
+          `/console/api/user/${path}`,
+          expect.objectContaining({
+            method: 'POST',
+            credentials: 'same-origin',
+            body: JSON.stringify(body),
+            headers: expect.objectContaining({
+              'X-CSRF-Token': csrf,
+              'x-gamja-branch': options.branchName,
+            }),
+          }),
+        );
+      });
+    });
   });
 
-  it('tables API attaches time-travel fields, falls back on 404/405, and guards malformed Auto-RAG arrays', async () => {
+  it('tables API attaches time-travel fields and guards malformed Auto-RAG arrays', async () => {
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ items: [], count: 0, next_cursor: null }));
     await queryUserTableItems(
       'docs/rag',
@@ -299,25 +354,6 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
         body: JSON.stringify({ item: { pk: '1' } }),
       }),
     );
-
-    // userHybridSearchTable falls back to /console/api/tables/{name}/hybrid-search on 404
-    fetchMock
-      .mockResolvedValueOnce(makeJsonResponse({}, 404))
-      .mockResolvedValueOnce(makeJsonResponse({ table: 'docs', table_id: 1, items: [], plan: null }));
-    const hybridRes = await userHybridSearchTable('docs', { top_k: 5, explain: true }, 'csrf-t');
-    expect(hybridRes.table).toBe('docs');
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/tables/docs/hybrid-search');
-
-    // userMultiVecSearchTable falls back on 405
-    fetchMock
-      .mockResolvedValueOnce(makeJsonResponse({}, 405))
-      .mockResolvedValueOnce(makeJsonResponse({ table: 'docs', table_id: 1, items: [], plan: null }));
-    await userMultiVecSearchTable(
-      'docs',
-      { index_name: 'mv', query_vectors: [[0.1]], top_k: 5, explain: false },
-      'csrf-t',
-    );
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/tables/docs/multivec-search');
 
     // Auto-RAG list retains the valid empty envelope and encodes bucket params.
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ policies: [] }));
@@ -380,7 +416,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     }
   });
 
-  it('storage APIs handle pagination params, 404 command fallbacks, and empty list guards', async () => {
+  it('storage APIs handle pagination params and empty list guards', async () => {
     // getCatalog GET vs POST pagination
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ buckets: ['b1'], prefixes: [], objects: [] }));
     await getCatalog();
@@ -407,28 +443,6 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
         }),
       }),
     );
-
-    // copyUserObject, renameUserFile, createUserRepository fall back on 404
-    fetchMock
-      .mockResolvedValueOnce(makeJsonResponse({}, 404))
-      .mockResolvedValueOnce(makeJsonResponse({ ok: true }));
-    await copyUserObject(
-      { source_bucket: 'b1', source_key: 'k1', dest_bucket: 'b2', dest_key: 'k2' },
-      'csrf-s',
-    );
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/objects/command');
-
-    fetchMock
-      .mockResolvedValueOnce(makeJsonResponse({}, 404))
-      .mockResolvedValueOnce(makeJsonResponse({ ok: true }));
-    await renameUserFile({ share: 's1', path: 'a.txt', target: 'b.txt' }, 'csrf-s');
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/files/command');
-
-    fetchMock
-      .mockResolvedValueOnce(makeJsonResponse({}, 404))
-      .mockResolvedValueOnce(makeJsonResponse({ ok: true }));
-    await createUserRepository('org/app', 'csrf-s');
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/registry/command');
 
     // Branches & projections retain valid empty arrays and encode query params.
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ branches: [] }));

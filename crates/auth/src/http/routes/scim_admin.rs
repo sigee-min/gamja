@@ -37,11 +37,17 @@ impl Authority {
                 #[serde(deny_unknown_fields)]
                 struct CreateToken {
                     name: String,
+                    replace_id: Option<String>,
                 }
                 let input: CreateToken = body_json(request).await?;
                 json(
                     &self
-                        .issue_scim_token(ctx.cookie, ctx.csrf, &input.name)
+                        .issue_or_rotate_scim_token(
+                            ctx.cookie,
+                            ctx.csrf,
+                            &input.name,
+                            input.replace_id.as_deref(),
+                        )
                         .await?,
                 )
             }

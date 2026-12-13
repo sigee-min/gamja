@@ -179,9 +179,31 @@ def cmd_plan(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- execution
 
 
+def _verify_result(jobs, name, selected):
+    expected_result = "success" if selected else "skipped"
+    job = jobs.get(name)
+    actual = job.get("result") if isinstance(job, dict) else None
+    if actual != expected_result:
+        raise SystemExit(f"{name} ended with {actual}, expected {expected_result}")
+
+
+def _job_output(jobs, name, key, *, allow_empty=False):
+    outputs = jobs[name].get("outputs")
+    if not isinstance(outputs, dict):
+        raise SystemExit(f"Missing or invalid {name} outputs for {key}")
+    # Actions can omit an output whose planned value is empty.
+    value = outputs.get(key, "" if allow_empty else None)
+    if not isinstance(value, str) or (not value and not allow_empty):
+        raise SystemExit(f"Missing or invalid {name} output: {key}")
+    return value
+
+
 def verify_results(jobs):
-    outputs = jobs["lint"]["outputs"]
-    plan = json.loads(outputs["plan"])
+    _verify_result(jobs, "lint", True)
+    try:
+        plan = json.loads(_job_output(jobs, "lint", "plan"))
+    except json.JSONDecodeError as error:
+        raise SystemExit("Invalid lint output: plan") from error
     validate(plan)
     scope = plan["scope"]
     build = bool(plan["active_jobs"])
@@ -194,18 +216,16 @@ def verify_results(jobs):
     for line in job_outputs(plan):
         key, value = line.split("=", 1)
         if key in ("build", "web", "lint_ui", "build_ui", "lint", "metrics", "packed", "clippy_scope"):
-            if outputs[key] != value:
+            if _job_output(jobs, "lint", key, allow_empty=value == "") != value:
                 raise SystemExit(f"Inconsistent selection for {key}")
-    if outputs["local_test"] != ("success" if plan["packed"] else "skipped"):
+    if _job_output(jobs, "lint", "local_test") != ("success" if plan["packed"] else "skipped"):
         raise SystemExit("Missing packed test result")
-    if plan["expected"]["build"]:
-        if jobs["build"]["outputs"]["active_jobs"] != json.dumps(plan["active_jobs"], separators=(",", ":")):
-            raise SystemExit("Missing or invalid shard plan")
     for name, selected in plan["expected"].items():
-        expected_result = "success" if selected else "skipped"
-        actual = jobs[name]["result"]
-        if actual != expected_result:
-            raise SystemExit(f"{name} ended with {actual}, expected {expected_result}")
+        if name != "lint":
+            _verify_result(jobs, name, selected)
+    if plan["expected"]["build"]:
+        if _job_output(jobs, "build", "active_jobs") != json.dumps(plan["active_jobs"], separators=(",", ":")):
+            raise SystemExit("Invalid build output: active_jobs")
 
 
 if __name__ == "__main__":

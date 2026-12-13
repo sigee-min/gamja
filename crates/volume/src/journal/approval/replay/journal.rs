@@ -1,7 +1,7 @@
 //! Recovery, checkpointing, fencing, and status queries for [`ApprovalJournal`].
 
 use super::{
-    ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus,
+    ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus, ProjectionOrigin,
     log::{durable_streams, log_end},
     merge::{
         APPROVAL_CHECKPOINT_KEY_BYTES, Replay, checkpoint_key, decode_checkpoint_cursor, merge,
@@ -26,11 +26,23 @@ use std::sync::{
 
 static NEXT_JOURNAL_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-/// Exact write cost of staging both lane cursors and the paired approval checkpoint cursor.
-const CHECKPOINT_TAIL_COST: WriteCost = WriteCost {
-    operations: 3,
-    bytes: 2 * (CHECKPOINT_KEY_BYTES + CURSOR_VALUE_BYTES) + APPROVAL_CHECKPOINT_KEY_BYTES + 16,
+// Callers leave three puts and 256 bytes. A single advancing lane can use
+// the idle lane's slot for an origin. Reserve any further puts during apply.
+const LANE_BYTES: usize = CHECKPOINT_KEY_BYTES + CURSOR_VALUE_BYTES;
+const ORDER_BYTES: usize = APPROVAL_CHECKPOINT_KEY_BYTES + 2 * size_of::<u64>();
+const fn checkpoint_tail(lanes: usize, origins: usize) -> WriteCost {
+    WriteCost {
+        operations: 1 + lanes + origins * ProjectionOrigin::WRITE_COST.operations,
+        bytes: ORDER_BYTES + lanes * LANE_BYTES + origins * ProjectionOrigin::WRITE_COST.bytes,
+    }
+}
+
+const HEADROOM: WriteCost = WriteCost {
+    operations: checkpoint_tail(2, 0).operations,
+    bytes: 256,
 };
+const _: () = assert!(checkpoint_tail(2, 0).bytes <= HEADROOM.bytes);
+const _: () = assert!(checkpoint_tail(1, 1).bytes <= HEADROOM.bytes);
 
 impl ApprovalJournal {
     /// Another checkpoint already holds the checkpoint lock (transient contention).
@@ -133,6 +145,7 @@ impl ApprovalJournal {
         let projected = checkpoint_order.max(last_replayed);
         Ok(Self {
             lanes,
+            origins: parking_lot::Mutex::new([[None; SLOTS as usize]; 2]),
             active: AtomicU8::new(0),
             order: AtomicU64::new(last_order),
             term: AtomicU64::new(last_term),
@@ -186,8 +199,7 @@ impl ApprovalJournal {
         self.healthy()?;
         let store = &self.lanes[0].store;
         if maximum == 0
-            || maximum.saturating_add(CHECKPOINT_TAIL_COST.operations)
-                > store.limits().max_write_operations
+            || maximum.saturating_add(HEADROOM.operations) > store.limits().max_write_operations
         {
             return Err(Error::InvalidArgument(
                 "approval checkpoint batch outside Store limits".into(),
@@ -226,6 +238,9 @@ impl ApprovalJournal {
             self.lanes[0].pending_heads_through(&tx, visible[0])?,
             self.lanes[1].pending_heads_through(&tx, visible[1])?,
         ];
+        // At most one cursor per incarnation in the two bounded proof rings.
+        let mut origins = std::collections::BTreeMap::new();
+        let mut advanced = [false; 2];
         let mut writer = Some(tx);
         let (count, last_order, last_term, ends) =
             merge(&mut streams, maximum, |payload, record, decision| {
@@ -239,19 +254,41 @@ impl ApprovalJournal {
                 let mut tx = writer
                     .take()
                     .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
-                if !(tx.write_cost() + retire_cost + CHECKPOINT_TAIL_COST).fits(limit) {
+                let mut origin = None;
+                let mut origin_count = origins.len();
+                if !decision.is_barrier()
+                    && let Some(mark) = ProjectionOrigin::from_decision(&decision)?
+                {
+                    let previous = origins.get(&mark.lane);
+                    if mark.needs_checkpoint(&tx, previous)? {
+                        origin_count += usize::from(previous.is_none());
+                        origin = Some(mark);
+                    }
+                }
+                let tail = checkpoint_tail(1 + usize::from(advanced[1 - lane]), origin_count);
+                if !(tx.write_cost() + retire_cost + tail).fits(limit) {
                     writer = Some(tx);
                     return Ok(false);
                 }
                 let (mut tx, applied) = if decision.is_barrier() {
                     (tx, true)
                 } else {
-                    tx.set_reserved_write_cost(retire_cost);
+                    tx.set_reserved_write_cost(
+                        retire_cost
+                            + WriteCost {
+                                operations: tail.operations.saturating_sub(HEADROOM.operations),
+                                bytes: tail.bytes.saturating_sub(HEADROOM.bytes),
+                            },
+                    );
                     let (mut tx, applied) = apply(&context, tx, payload, record, decision)?;
                     tx.set_reserved_write_cost(WriteCost::default());
                     (tx, applied)
                 };
                 if applied {
+                    advanced[lane] = true;
+                    if let Some(mark) = origin {
+                        origins.insert(mark.lane, mark);
+                    }
                     for _ in 0..retire_count {
                         let head = pending_heads[lane].pop_front().ok_or_else(|| {
                             Error::Corruption("missing planned batch-head override".into())
@@ -266,6 +303,9 @@ impl ApprovalJournal {
             return Err(Error::ResourceExhausted(Self::CHECKPOINT_UNFIT.into()));
         }
         let mut tx = writer.ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
+        for mark in origins.into_values() {
+            tx.put(&mark.key(), mark.value())?;
+        }
         for (index, shard) in self.lanes.iter().enumerate() {
             shard.stage_checkpoint_cursor_only(&mut tx, starts[index], ends[index])?;
             debug_assert!(
@@ -308,6 +348,14 @@ impl ApprovalJournal {
                 format!("approval checkpoint committed but projection retirement failed: {error}")
                     .into(),
             ));
+        }
+        {
+            let mut index = self.origins.lock();
+            for (lane, (start, end)) in starts.iter().zip(ends).enumerate() {
+                for seq in start.sequence..end.sequence {
+                    index[lane][((seq + 1) % SLOTS) as usize] = None;
+                }
+            }
         }
         for (shard, end) in self.lanes.iter().zip(ends) {
             match shard.state() {

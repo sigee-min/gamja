@@ -138,7 +138,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 decision,
                 ProjectionOptions {
                     router: None,
-                    skip_routed_from: u64::MAX,
                     table_kv_observer: None,
                 },
             )
@@ -157,8 +156,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         })
     }
 
-    /// Project one committed decision, routing `GJS1` secondary-shard entries through `router`
-    /// unless `decision.order >= skip_routed_from` (already projected locally on Primary).
+    /// Project one committed decision, routing `GJS1` secondary-shard entries through `router`.
     pub(crate) fn project_with_router(
         &self,
         store: &Store,
@@ -166,7 +164,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         record: &Record,
         decision: Decision<'_>,
         router: Option<&ShardProjectHook>,
-        skip_routed_from: u64,
     ) -> Result<()> {
         project_decision(
             (&self.block, &self.files, &self.objects),
@@ -176,7 +173,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             decision,
             ProjectionOptions {
                 router,
-                skip_routed_from,
                 table_kv_observer: Some(&self.table_kv_observer),
             },
         )
@@ -247,7 +243,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
 
 struct ProjectionOptions<'a> {
     router: Option<&'a ShardProjectHook>,
-    skip_routed_from: u64,
     table_kv_observer: Option<&'a table_kv::ProjectObserverSlot>,
 }
 
@@ -267,9 +262,6 @@ fn project_decision(
     if let Some((shard_id, inner_mutation)) =
         contracts::replication::decode_shard_route(decision.mutation)
     {
-        if decision.order >= options.skip_routed_from {
-            return Ok(());
-        }
         let Some(hook) = options.router else {
             return Err(Error::Conflict(
                 format!(
@@ -281,6 +273,17 @@ fn project_decision(
         let (origin_incarnation, origin_sequence) = decision
             .origin
             .ok_or_else(|| Error::Corruption("routed shard decision missing origin".into()))?;
+        let target = hook(shard_id)?;
+        let origin = volume::journal::approval::ProjectionOrigin::new(
+            origin_incarnation,
+            origin_sequence,
+            decision.term,
+        )?;
+        // Avoid loading a potentially large payload on the primary echo.
+        // The target rechecks under its lock after any concurrent delivery.
+        if target.bound.shared.executor.has_origin(origin)? {
+            return Ok(());
+        }
         let payload_len = usize::try_from(record.payload_bytes())
             .map_err(|_| Error::Corruption("routed shard payload exceeds usize".into()))?;
         if payload_len > store.limits().max_transfer_bytes {
@@ -293,17 +296,14 @@ fn project_decision(
         if payload_len > 0 {
             payload.read(&mut raw)?;
         }
-        return hook(
-            shard_id,
-            RoutedShardEntry {
-                epoch: decision.epoch,
-                term: decision.term,
-                origin_incarnation,
-                origin_sequence,
-                mutation: inner_mutation,
-                payload: &raw,
-            },
-        );
+        return target.apply_routed_entry(RoutedShardEntry {
+            epoch: decision.epoch,
+            term: decision.term,
+            origin_incarnation,
+            origin_sequence,
+            mutation: inner_mutation,
+            payload: &raw,
+        });
     }
     if block::approval::matches(&decision) {
         block.project(payload, record, decision)

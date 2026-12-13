@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -256,11 +256,12 @@ export function TableItemDialogs({
       onEditorOpenChange(false);
       await onRunQuery();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('tables.save_failed_status', { status: err.status }, locale)
           : t('tables.save_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);
@@ -281,11 +282,12 @@ export function TableItemDialogs({
       onDeleteTargetChange(null);
       await onRunQuery();
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('tables.delete_failed_status', { status: err.status }, locale)
           : t('tables.delete_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);

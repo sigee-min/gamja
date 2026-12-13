@@ -37,6 +37,9 @@ use volume::Snapshot;
 pub const SLAB_SPILL_THRESHOLD_BYTES: usize = 4096;
 /// Multi-extent threshold (`256 KiB`): payloads exceeding this split across `ROW_TAG_SLAB_MULTI`.
 const SLAB_MULTI_CHUNK_BYTES: usize = 256 * 1024;
+// One tag and a u16 count precede the encoded pointers in a hot KV value.
+pub(super) const MAX_SLAB_PAYLOAD_BYTES: usize =
+    ((volume::tree::MAX_VALUE_BYTES - 3) / PTR_INLINE_BYTES) * SLAB_MULTI_CHUNK_BYTES;
 
 const ROW_TAG_INLINE: u8 = 0x00;
 pub(crate) const ROW_TAG_SLAB: u8 = 0x03;
@@ -251,10 +254,10 @@ fn read_single(slab: &dyn SlabPort, ptr: &ExtentPtr) -> Result<Bytes> {
 // At most 4 MiB of full-size writer chunks per batch.
 const READ_BATCH_PTRS: usize = 16;
 
-fn read_chunks(
+pub(super) fn read_chunks(
     slab: &dyn SlabPort,
     ptrs: &[ExtentPtr],
-    mut consume: impl FnMut(Bytes),
+    mut consume: impl FnMut(Bytes) -> Result<()>,
 ) -> Result<()> {
     for batch in ptrs.chunks(READ_BATCH_PTRS) {
         let chunks = slab.get_batch(batch)?;
@@ -262,10 +265,22 @@ fn read_chunks(
             return Err(Error::corruption("slab chunk count mismatch"));
         }
         for (ptr, chunk) in batch.iter().zip(chunks) {
-            consume(verified_chunk(ptr, chunk)?);
+            consume(verified_chunk(ptr, chunk)?)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn read_slab_sequence(slab: &dyn SlabPort, ptrs: &[ExtentPtr]) -> Result<Vec<u8>> {
+    let total = declared_bytes(ptrs)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| Error::corruption("slab payload too large"))?;
+    read_chunks(slab, ptrs, |chunk| {
+        out.extend_from_slice(&chunk);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 fn decode_slab_payload(slab: &dyn SlabPort, tag: u8, rest: &[u8]) -> Result<RawOrSlab<'static>> {
@@ -276,12 +291,7 @@ fn decode_slab_payload(slab: &dyn SlabPort, tag: u8, rest: &[u8]) -> Result<RawO
         )?)),
         ROW_TAG_SLAB_MULTI => {
             let ptrs = decode_slab_multi_ptrs(rest)?;
-            let total = declared_bytes(&ptrs)?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(total)
-                .map_err(|_| Error::corruption("slab payload too large"))?;
-            read_chunks(slab, &ptrs, |chunk| out.extend_from_slice(&chunk))?;
-            Ok(RawOrSlab::Owned(out))
+            Ok(RawOrSlab::Owned(read_slab_sequence(slab, &ptrs)?))
         }
         _ => Err(Error::corruption("unknown slab payload tag")),
     }
@@ -441,7 +451,10 @@ pub(super) fn decode_row_with(
             let ptrs = decode_slab_multi_ptrs(body)?;
             check_frame_size(declared_bytes(&ptrs)?, cap)?;
             let mut chunks = Vec::with_capacity(ptrs.len());
-            read_chunks(slab, &ptrs, |chunk| chunks.push(chunk))?;
+            read_chunks(slab, &ptrs, |chunk| {
+                chunks.push(chunk);
+                Ok(())
+            })?;
             as_item(decode_attribute_chunks_with_limit(&chunks, max_item_bytes)?)
         }
         _ => Err(Error::corruption("unknown stored row tag")),
