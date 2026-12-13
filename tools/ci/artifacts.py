@@ -42,7 +42,8 @@ def archive_filterset(units: list[str], *, metrics_hotpath: bool = True) -> str:
     packages = sorted({unit_archive_key(u) for u in units} - set(FIXED_UNITS))
     parts: list[str] = []
     if packages:
-        parts.append(f"({package_filter_expr(packages)}) - ({METRICS_TEST_FILTER})")
+        expr = package_filter_expr(packages)
+        parts.append(f"({expr}) - ({METRICS_TEST_FILTER})" if metrics_hotpath else expr)
     if METRICS_UNIT in units and metrics_hotpath:
         parts.append(f"({METRICS_TEST_FILTER})")
     return " | ".join(f"({p})" for p in parts) if parts else "none()"
@@ -53,10 +54,7 @@ def _shard_extras(keys: set[str], table: dict[str, tuple[str, ...]]) -> list[str
 
 
 def _archive_includes(keys: set[str], staged: bool) -> list[str]:
-    includes = _shard_extras(keys, ARCHIVE_INCLUDES)
-    if not staged and CI_BINS_DIR.removeprefix("target/") in includes:
-        includes.remove(CI_BINS_DIR.removeprefix("target/"))
-    return includes
+    return _shard_extras(keys, ARCHIVE_INCLUDES) if staged else []
 
 
 def archive_content_keys(units: list[str], *, metrics_hotpath: bool = True, staged: bool = True) -> list[str]:
