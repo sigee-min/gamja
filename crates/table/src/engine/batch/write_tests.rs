@@ -17,6 +17,10 @@ use std::{
 use volume::{Limits, Store, device::Group};
 
 const TID: TableId = TableId(1);
+const RAW_OP_LIMIT: usize = 52;
+// The pin already stamped the ready marker. Each key costs a mutation, preimage
+// and change entry. Reserve one counter key, then a row and LSI key per item.
+const HISTORY_CHUNK: usize = ((RAW_OP_LIMIT - TableEngine::HISTORY_OPS_PER_COMMIT) / 3 - 1) / 2;
 
 #[derive(Default)]
 struct ChunkBridge {
@@ -162,7 +166,7 @@ fn transact(ops: Vec<BatchWriteOp>) -> TransactWriteReq {
     }
 }
 
-fn assert_committed_items(engine: &TableEngine, base: u64, count: usize) -> Result<Vec<usize>> {
+fn assert_committed_items(engine: &TableEngine, base: u64, count: usize) -> Result<()> {
     let snap = engine.store.snapshot()?;
     let prefix = keys::row_prefix(TID)?;
     let changes = engine.changed_since(Some(&prefix), base, None, 25)?;
@@ -199,44 +203,55 @@ fn assert_committed_items(engine: &TableEngine, base: u64, count: usize) -> Resu
             *chunks.entry(generation).or_insert(0) += 1;
         }
     }
-    assert_eq!(snap.generation(), base + chunks.len() as u64);
-    Ok(chunks.into_values().collect())
+    let expected = (0..count)
+        .step_by(HISTORY_CHUNK)
+        .map(|start| HISTORY_CHUNK.min(count - start))
+        .collect::<Vec<_>>();
+    assert_eq!(snap.generation(), base + expected.len() as u64);
+    assert_eq!(chunks.into_values().collect::<Vec<_>>(), expected);
+    if count > 0 {
+        assert_eq!(
+            snap.get(branch::keys::MAIN_LAST_GEN)?.as_deref(),
+            Some(snap.generation().to_be_bytes().as_slice())
+        );
+    }
+    Ok(())
 }
 
 #[test]
 fn branch_history_batch_commits_whole_items_one_generation_per_chunk() -> Result<()> {
     // One base and one LSI key per item, plus one shared table counter per chunk.
-    let (_main_dir, main, main_bridge) = setup(52, 1, false, 0)?;
+    let (_main_dir, main, main_bridge) = setup(RAW_OP_LIMIT, 1, false, 0)?;
     let req = batch(put_ops(25));
     assert!(main.batch_write(&req)?.unprocessed.is_empty());
     assert_eq!(main_bridge.attempts.load(Ordering::Relaxed), 1);
 
-    let (_dir, engine, bridge) = setup(52, 1, true, 0)?;
+    let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, true, 0)?;
     let base = engine.store.generation()?;
     assert!(engine.batch_write(&req)?.unprocessed.is_empty());
     assert_eq!(bridge.attempts.load(Ordering::Relaxed), 4);
-    assert_eq!(assert_committed_items(&engine, base, 25)?, [8, 8, 8, 1]);
+    assert_committed_items(&engine, base, 25)?;
     Ok(())
 }
 
 #[test]
 fn branch_history_batch_retries_only_unprocessed_items_after_chunk_failure() -> Result<()> {
-    let (_dir, engine, bridge) = setup(52, 1, true, 2)?;
+    let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, true, 2)?;
     let base = engine.store.generation()?;
     let req = batch(put_ops(25));
     let resp = engine.batch_write(&req)?;
     assert_eq!(bridge.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(
         resp.unprocessed,
-        batch(req.tables[0].ops[8..].to_vec()).tables
+        batch(req.tables[0].ops[HISTORY_CHUNK..].to_vec()).tables
     );
-    assert_eq!(assert_committed_items(&engine, base, 8)?, [8]);
+    assert_committed_items(&engine, base, HISTORY_CHUNK)?;
 
     let retry = BatchWriteReq {
         tables: resp.unprocessed,
     };
     assert!(engine.batch_write(&retry)?.unprocessed.is_empty());
-    assert_eq!(assert_committed_items(&engine, base, 25)?, [8, 8, 8, 1]);
+    assert_committed_items(&engine, base, 25)?;
     Ok(())
 }
 
@@ -314,7 +329,7 @@ fn branch_history_batch_rejects_single_replacement_over_raw_byte_limit() -> Resu
 
 #[test]
 fn branch_history_batch_returns_only_untouched_items_after_post_commit_failure() -> Result<()> {
-    let (_dir, engine, bridge) = setup(52, 1, true, 0)?;
+    let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, true, 0)?;
     bridge.fail_after_commit_on.store(1, Ordering::Relaxed);
     let base = engine.store.generation()?;
     let req = batch(put_ops(25));
@@ -322,22 +337,22 @@ fn branch_history_batch_returns_only_untouched_items_after_post_commit_failure()
     assert_eq!(bridge.attempts.load(Ordering::Relaxed), 1);
     assert_eq!(
         resp.unprocessed,
-        batch(req.tables[0].ops[8..].to_vec()).tables
+        batch(req.tables[0].ops[HISTORY_CHUNK..].to_vec()).tables
     );
-    assert_eq!(assert_committed_items(&engine, base, 8)?, [8]);
+    assert_committed_items(&engine, base, HISTORY_CHUNK)?;
 
     let retry = BatchWriteReq {
         tables: resp.unprocessed,
     };
     assert!(engine.batch_write(&retry)?.unprocessed.is_empty());
-    assert_eq!(assert_committed_items(&engine, base, 25)?, [8, 8, 8, 1]);
+    assert_committed_items(&engine, base, 25)?;
     Ok(())
 }
 
 #[test]
 fn transact_write_reports_validation_for_raw_op_overflow() -> Result<()> {
     for (pinned, count) in [(false, 26), (true, 9)] {
-        let (_dir, engine, bridge) = setup(52, 1, pinned, 0)?;
+        let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, pinned, 0)?;
         let base = engine.store.generation()?;
         let result = engine.transact_write(&transact(put_ops(count)));
         assert!(result.is_err_and(|err| is_write_op_limit_error(&err)));
@@ -571,7 +586,7 @@ fn page_budget_singleton_neighbor_commit_and_post_commit_failure_converges_on_re
 
 #[test]
 fn capacity_rejection_after_committed_chunk_returns_exact_unprocessed_suffix() -> Result<()> {
-    let (_dir, engine, bridge) = setup(52, 1, true, 0)?;
+    let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, true, 0)?;
     bridge.reserve_exhausted_on.store(2, Ordering::Relaxed);
     let base = engine.store.generation()?;
     let req = batch(put_ops(25));
@@ -580,22 +595,22 @@ fn capacity_rejection_after_committed_chunk_returns_exact_unprocessed_suffix() -
     assert_eq!(bridge.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(
         resp.unprocessed,
-        batch(req.tables[0].ops[8..].to_vec()).tables
+        batch(req.tables[0].ops[HISTORY_CHUNK..].to_vec()).tables
     );
-    assert_eq!(assert_committed_items(&engine, base, 8)?, [8]);
+    assert_committed_items(&engine, base, HISTORY_CHUNK)?;
 
     bridge.reserve_exhausted_on.store(0, Ordering::Relaxed);
     let retry = BatchWriteReq {
         tables: resp.unprocessed,
     };
     assert!(engine.batch_write(&retry)?.unprocessed.is_empty());
-    assert_eq!(assert_committed_items(&engine, base, 25)?, [8, 8, 8, 1]);
+    assert_committed_items(&engine, base, 25)?;
     Ok(())
 }
 
 #[test]
 fn capacity_rejection_before_any_commit_returns_throughput_error() -> Result<()> {
-    let (_dir, engine, bridge) = setup(52, 1, true, 0)?;
+    let (_dir, engine, bridge) = setup(RAW_OP_LIMIT, 1, true, 0)?;
     bridge.reserve_exhausted_on.store(1, Ordering::Relaxed);
     let base = engine.store.generation()?;
     let req = batch(put_ops(25));
@@ -606,7 +621,7 @@ fn capacity_rejection_before_any_commit_returns_throughput_error() -> Result<()>
     assert!(error.is_reserve_exhausted(), "{error}");
     assert_eq!(bridge.attempts.load(Ordering::Relaxed), 1);
     assert_eq!(engine.store.generation()?, base);
-    assert!(assert_committed_items(&engine, base, 0)?.is_empty());
+    assert_committed_items(&engine, base, 0)?;
     Ok(())
 }
 
