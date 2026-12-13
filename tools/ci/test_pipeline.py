@@ -1352,7 +1352,10 @@ class TierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unclassified"):
             tiers.validate_inventory(data, [set()])
         nightly = {"bin " + name for name in tiers.heavy_cases()}
-        self.assertEqual(len(nightly), 5)
+        self.assertEqual(len(nightly), 6)
+        routed = "approval::table_kv::page_budget_tests::routed_tkv1_throughput"
+        self.assertIn("bin " + routed, nightly)
+        tiers.validate_inventory({"rust-suites": {"pool": {"testcases": {routed: cases["new"]}}}}, [set()])
         tiers.check_heavy(nightly)
         nightly.pop()
         with self.assertRaises(ValueError):
@@ -1477,7 +1480,9 @@ class TierTests(unittest.TestCase):
         limits = tiers.budgets(tiers.CONFIG.read_text())
         heavy = len(tiers.heavy_cases())
         costs = timing.profile_costs(sample, limits, heavy)
-        self.assertAlmostEqual(costs["heavy"], 818.909)
+        # The original five-case schedule costs 818.909s. Each additional unmeasured
+        # case is charged at the existing heavy deadline.
+        self.assertAlmostEqual(costs["heavy"], 818.909 + (heavy - 5) * limits["heavy"])
         self.assertGreater(costs["durability"], 0)
         for profile in ("fast", "durability", "heavy"):
             with self.assertRaises(ValueError):
