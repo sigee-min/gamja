@@ -2273,7 +2273,7 @@ impl TlsClusterHarness {
         );
         let notes = files.seed_dir(1, "notes").unwrap();
         files.seed_file(notes, "v1.txt", &[0u8; 16]).unwrap();
-        let (group1, rep1) = (ReplicaGroupId([1; 16]), ReplicaId([1; 16]));
+        let (group1, rep1) = (MemTable::GROUP_ID, ReplicaId([1; 16]));
         let ts = Arc::new(Mutex::new(TableState {
             next_id: 1,
             ..Default::default()
