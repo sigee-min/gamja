@@ -6,6 +6,7 @@ use contracts::containers::{
     Container, Create, Directory, Kind, UploadActivity,
     ownership::{BucketOwnership, OwnerSource},
 };
+use contracts::slab::{ContentId, SlabId};
 
 struct Fixture;
 impl UploadActivity for Fixture {
@@ -113,7 +114,65 @@ fn visible_owner(t: &MicroStoreTableRouter) -> Result<Option<Item>> {
         .item)
 }
 
-fn no_catalog_residue(t: &MicroStoreTableRouter) -> Result<()> {
+static PAYLOAD: [u8; 128 * 1024] = [0x5a; 128 * 1024];
+
+#[derive(Debug, PartialEq, Eq)]
+struct Usage {
+    live_bytes: u64,
+    references: u64,
+    extents: BTreeMap<SlabId, u64>,
+}
+
+// The four stores can share a slab fabric. Compare each view independently
+// and ignore empty slabs left available for reuse.
+fn usage(t: &MicroStoreTableRouter) -> BTreeMap<u32, Usage> {
+    let content = ContentId::from_bytes(&PAYLOAD);
+    let shards = t.router.shards();
+    assert_eq!(shards.len(), 4);
+    shards
+        .iter()
+        .map(|shard| {
+            let blob = shard.pool().blob();
+            let fabric = blob.fabric().unwrap();
+            let cas = fabric.cas_index();
+            let extents = fabric
+                .directory()
+                .list_slab_ids(None, usize::MAX)
+                .into_iter()
+                .chain([fabric.active_slab_id()])
+                .filter_map(|id| {
+                    cas.slab_live_extents(id)
+                        .filter(|n| *n > 0)
+                        .map(|n| (id, n))
+                })
+                .collect();
+            (
+                shard.shard_id,
+                Usage {
+                    live_bytes: cas.live_bytes(),
+                    references: cas.refcount_of(content).unwrap_or_default(),
+                    extents,
+                },
+            )
+        })
+        .collect()
+}
+
+fn no_residue(
+    t: &MicroStoreTableRouter,
+    d: &Descriptor,
+    baseline: &BTreeMap<u32, Usage>,
+) -> Result<()> {
+    let ds = dataset(d);
+    for shard in t.router.shards().iter() {
+        let counts = shard.pool().dataset_residual_counts(ds)?;
+        assert!(
+            counts.is_zero(),
+            "shard {} dataset {ds:?}: {counts:?}",
+            shard.shard_id
+        );
+    }
+    assert_eq!(&usage(t), baseline);
     let snap = t.router.primary_shard().read_snapshot().snapshot()?;
     for key in [
         "bucket/orders",
@@ -131,17 +190,20 @@ fn no_catalog_residue(t: &MicroStoreTableRouter) -> Result<()> {
     Ok(())
 }
 
-fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
-    let ds = DatasetId(
-        p.descriptor
-            .incarnation
+fn dataset(d: &Descriptor) -> DatasetId {
+    DatasetId(
+        d.incarnation
             .as_str()
             .split_once(':')
             .unwrap()
             .0
             .parse()
             .unwrap(),
-    );
+    )
+}
+
+fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
+    let ds = dataset(&p.descriptor);
     assert!(matches!(cat.bucket("orders"), Err(Error::NotFound)));
     assert!(cat.containers(Kind::Bucket)?.is_empty());
     assert!(cat.enter(ds).is_err());
@@ -196,7 +258,14 @@ impl PublicationParticipant for Pause<'_> {
     }
 }
 
-fn stop(t: &MicroStoreTableRouter, commit: bool) -> Result<(Preparation, Lease)> {
+struct Stopped {
+    p: Preparation,
+    lease: Lease,
+    baseline: BTreeMap<u32, Usage>,
+}
+
+fn stop(t: &MicroStoreTableRouter, commit: bool) -> Result<Stopped> {
+    let baseline = usage(t);
     let lease = acquire(t, "first");
     let cat = catalog(t)?;
     let svc = StackPublicationService::new(Arc::new(t.clone()));
@@ -213,10 +282,18 @@ fn stop(t: &MicroStoreTableRouter, commit: bool) -> Result<(Preparation, Lease)>
         svc.publish(&scope, &lease, d, &pause)
     }));
     assert!(crash.unwrap_err().is::<Crash>());
-    Ok((pause.pending(None, 1)?.entries.remove(0), lease))
+    Ok(Stopped {
+        p: pause.pending(None, 1)?.entries.remove(0),
+        lease,
+        baseline,
+    })
 }
 
-fn resume(t: &MicroStoreTableRouter, (p, lease): (Preparation, Lease), commit: bool) -> Result<()> {
+fn resume(
+    t: &MicroStoreTableRouter,
+    Stopped { p, lease, baseline }: Stopped,
+    commit: bool,
+) -> Result<()> {
     let cat = catalog(t)?;
     let svc = StackPublicationService::new(Arc::new(t.clone()));
     let owner = Buckets::recovery(&cat);
@@ -237,12 +314,13 @@ fn resume(t: &MicroStoreTableRouter, (p, lease): (Preparation, Lease), commit: b
     if !commit {
         assert!(visible_owner(t)?.is_none());
         assert_eq!(svc.lookup(&scope, &intent()).unwrap(), None);
-        no_catalog_residue(t)?;
+        no_residue(t, d, &baseline)?;
         let replacement = cat.create(ordinary())?;
         assert_ne!(replacement.bucket_instance_id(), d.incarnation.as_str());
         return Ok(());
     }
     let ds = cat.bucket("orders")?;
+    assert_eq!(ds, dataset(d));
     assert_eq!(cat.containers(Kind::Bucket)?.len(), 1);
     assert_eq!(
         visible_owner(t)?.unwrap()["val"],
@@ -262,7 +340,18 @@ fn resume(t: &MicroStoreTableRouter, (p, lease): (Preparation, Lease), commit: b
     };
     let objects = MicroStoreObjectRouter::new(t.router.clone());
     let planned = Buckets::plan(&cat, Arc::new(t.clone()), &scope, &delete, &Fixture)?;
-    objects.put_object_bytes(ds, "file", b"nonempty", ObjectCondition::Missing, b"")?;
+    let before = usage(t);
+    objects.put_object_bytes(ds, "file", &PAYLOAD, ObjectCondition::Missing, b"")?;
+    let written = usage(t);
+    assert!(
+        written.iter().any(|(id, live)| {
+            let old = &before[id];
+            live.references > old.references
+                && live.live_bytes > old.live_bytes
+                && live.extents != old.extents
+        }),
+        "expected a new live payload extent: {written:?}"
+    );
     assert!(
         svc.publish(&scope, &next, planned.descriptor()?, &planned)
             .is_err()
@@ -275,7 +364,7 @@ fn resume(t: &MicroStoreTableRouter, (p, lease): (Preparation, Lease), commit: b
     assert!(cat.bucket("orders").is_err());
     assert!(cat.enter(ds).is_err());
     cat.retire_all_until_done(64)?;
-    no_catalog_residue(t)?;
+    no_residue(t, d, &baseline)?;
     let replacement = cat.create(ordinary())?;
     assert_ne!(replacement.dataset, ds.0);
     assert_eq!(publish(&intent()).unwrap(), d.incarnation);
@@ -318,6 +407,7 @@ fn bucket_expiry_aborts_without_receipt() -> Result<()> {
     let dir = TempDir::new()?;
     let node = Node::open(dir.path())?;
     let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let baseline = usage(&t);
     let lease = acquire(&t, "first");
     let cat = catalog(&t)?;
     let svc = StackPublicationService::new(Arc::new(t.clone()));
@@ -337,7 +427,7 @@ fn bucket_expiry_aborts_without_receipt() -> Result<()> {
     assert!(visible_owner(&t)?.is_none());
     assert!(pause.pending(None, 1)?.entries.is_empty());
     assert!(svc.lookup(&scope, &intent()).unwrap().is_none());
-    no_catalog_residue(&t)?;
+    no_residue(&t, pause.owner.descriptor()?, &baseline)?;
     cat.create(ordinary())?;
     Ok(())
 }
