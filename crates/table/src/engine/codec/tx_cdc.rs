@@ -113,7 +113,7 @@ pub struct PreparedTxRecord {
     pub table_id: TableId,
     pub row_key: Vec<u8>,
     pub lock_key: Vec<u8>,
-    pub action: TransactWriteAction,
+    pub action: std::sync::Arc<TransactWriteAction>,
     pub schema_version: u64,
     pub incarnation: u64,
     pub max_item_bytes: usize,
@@ -197,7 +197,7 @@ impl PreparedTxRecord {
             }
             out.extend_from_slice(&self.schema_version.to_be_bytes());
             out.extend_from_slice(&self.incarnation.to_be_bytes());
-            if matches!(self.action, TransactWriteAction::Update { .. })
+            if matches!(self.action.as_ref(), TransactWriteAction::Update { .. })
                 != self.update_image.is_some()
             {
                 return Err(Error::corruption("2pc update image mismatch"));
@@ -269,7 +269,7 @@ impl PreparedTxRecord {
             table_id,
             row_key,
             lock_key,
-            action,
+            action: action.into(),
             schema_version,
             incarnation,
             max_item_bytes,

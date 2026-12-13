@@ -348,10 +348,7 @@ fn delete_all_repo_tags(state: &State, repo: &str, marker_rev: ChunkId) -> Resul
             .tables
             .client
             .tables()
-            .transact_write(&TransactWriteReq {
-                client_request_token: None,
-                items,
-            })
+            .transact_write(&TransactWriteReq::untokenized(items))
             .map_err(map_table_err)?;
     }
     Ok(())

@@ -528,7 +528,7 @@ impl TablePort for ShardedMemTable {
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         for item in &req.items {
-            match item {
+            match item.as_ref() {
                 TransactWriteAction::Put { item, .. } => {
                     if matches!(item.get("pk"), Some(AttributeValue::S(p)) if p == "meta")
                         && matches!(item.get("sk"), Some(AttributeValue::S(s)) if matches!(s.as_str(), "v1/counters" | "v1/static_counter"))
@@ -579,7 +579,7 @@ impl TablePort for ShardedMemTable {
                 .to_be_bytes(),
         );
         let tx_id = TransactId(tx_bytes);
-        let mut prepared: Vec<(usize, TableId, PartitionId, TransactWriteAction)> =
+        let mut prepared: Vec<(usize, TableId, PartitionId, Arc<TransactWriteAction>)> =
             Vec::with_capacity(routed.len());
         for (idx, ((shard_idx, _, _), action)) in routed.into_iter().enumerate() {
             let partition_id = PartitionId(idx as u64 + 1);
@@ -616,7 +616,7 @@ impl TablePort for ShardedMemTable {
         }
 
         // Phase 2: Commit per shard in ascending shard order with ordered follower replication.
-        let mut by_shard: [Vec<(TableId, PartitionId, TransactWriteAction)>; SHARD_COUNT] =
+        let mut by_shard: [Vec<(TableId, PartitionId, Arc<TransactWriteAction>)>; SHARD_COUNT] =
             std::array::from_fn(|_| Vec::new());
         for (shard_idx, table_id, partition_id, action) in prepared {
             by_shard[shard_idx].push((table_id, partition_id, action));

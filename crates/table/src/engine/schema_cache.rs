@@ -1008,12 +1008,14 @@ mod tests {
                     table_id: tid,
                     item: item_pk("pk", &format!("t-{tx_seed}-1"), "tv1"),
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Put {
                     table_id: tid,
                     item: item_pk("pk", &format!("t-{tx_seed}-2"), "tv2"),
                     condition: None,
-                },
+                }
+                .into(),
             ],
         })?;
         let tx_id = TransactId([tx_seed; 16]);
@@ -1029,7 +1031,8 @@ mod tests {
                 table_id: tid,
                 item: item_pk("pk", &format!("2pc-{tx_seed}"), "committed"),
                 condition: None,
-            },
+            }
+            .into(),
         })?;
         decisions.finish(tx_id, contracts::table::decision::Outcome::Commit);
         engine.commit_transact(&CommitTransactReq {
@@ -1116,11 +1119,14 @@ mod tests {
         assert!(matches!(
             engine.transact_write(&TransactWriteReq {
                 client_request_token: None,
-                items: vec![TransactWriteAction::Put {
-                    table_id: tid,
-                    item: item_pk("pk_v1", "k4", "v1"),
-                    condition: None,
-                }],
+                items: vec![
+                    TransactWriteAction::Put {
+                        table_id: tid,
+                        item: item_pk("pk_v1", "k4", "v1"),
+                        condition: None,
+                    }
+                    .into()
+                ],
             }),
             Err(Error::NotFound)
         ));
@@ -1136,7 +1142,8 @@ mod tests {
                     table_id: tid,
                     item: item_pk("pk_v1", "k4", "v1"),
                     condition: None,
-                },
+                }
+                .into(),
             }),
             Err(Error::NotFound)
         ));

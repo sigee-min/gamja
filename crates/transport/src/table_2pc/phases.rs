@@ -376,7 +376,7 @@ fn prepare_parallel(
     let jobs = req
         .items
         .iter()
-        .cloned()
+        .map(Arc::clone)
         .zip(entries.iter().cloned())
         .enumerate()
         .collect();

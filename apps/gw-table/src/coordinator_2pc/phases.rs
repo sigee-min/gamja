@@ -56,7 +56,10 @@ pub(super) const fn map_cancel_kind(kind: Tx2pcCancelKind) -> CancellationCode {
 
 /// Maps a single-partition `TransactWriteItems` failure. The participant applies the whole
 /// transaction atomically, so a `Conflict` is a definite cancellation.
-pub(super) fn map_single_tx_error(err: model::Error, items: &[TransactWriteAction]) -> DynamoError {
+pub(super) fn map_single_tx_error(
+    err: model::Error,
+    items: &[std::sync::Arc<TransactWriteAction>],
+) -> DynamoError {
     let cancel = match &err {
         model::Error::Conflict(msg) => {
             CancellationCode::for_conflict(TableConflictReason::classify(msg))
@@ -79,7 +82,7 @@ pub(super) fn map_single_tx_error(err: model::Error, items: &[TransactWriteActio
 }
 
 /// Indices of the items that can have caused a single-partition cancellation.
-fn failing_items(err: &model::Error, items: &[TransactWriteAction]) -> Vec<usize> {
+fn failing_items(err: &model::Error, items: &[std::sync::Arc<TransactWriteAction>]) -> Vec<usize> {
     let condition_kind = |action: &TransactWriteAction| match action {
         TransactWriteAction::ConditionCheck { .. } => Some(ConditionCheck::TxConditionCheck),
         TransactWriteAction::Put {

@@ -277,11 +277,11 @@ impl TablePort for Records {
             && req
                 .items
                 .iter()
-                .all(|item| matches!(item, TransactWriteAction::Delete { .. }));
+                .all(|item| matches!(item.as_ref(), TransactWriteAction::Delete { .. }));
         if is_delete_only && let Some(hook) = self.before_prune_delete.lock().unwrap().take() {
             hook();
         }
-        let is_lock_put = req.items.iter().any(|item| match item {
+        let is_lock_put = req.items.iter().any(|item| match item.as_ref() {
             TransactWriteAction::Put { item, .. } => matches!(
                 item.get("path_token"),
                 Some(AttributeValue::S(sk)) if sk.starts_with(store::LOCK_SK_PREFIX)

@@ -312,12 +312,14 @@ impl PlatformTableCsiStore {
                     table_id: self.volumes_table,
                     item: witness_item,
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Put {
                     table_id: self.volumes_table,
                     item: volume_item,
                     condition: None,
-                },
+                }
+                .into(),
             ],
         })?;
         Ok(())

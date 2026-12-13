@@ -613,6 +613,7 @@ fn prepare_four(
                     item: item("home", "new"),
                     condition: None
                 }
+                .into()
             })?
             .prepared
         );

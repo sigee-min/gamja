@@ -21,6 +21,8 @@ use std::{
 enum PrepareBehavior {
     Ok,
     ConditionFailed,
+    RejectOnce,
+    After(Arc<MockParticipant>),
     PartitionMoved,
     /// Acquires the prepared lock on the participant, then returns an indeterminate I/O error.
     IndeterminateAfterLock,
@@ -35,7 +37,7 @@ enum AbortBehavior {
 
 #[derive(Default)]
 struct MockState {
-    prepare_calls: usize,
+    actions: Vec<Arc<TransactWriteAction>>,
     commit_calls: usize,
     abort_calls: usize,
     prepared: Vec<(DecisionId, TransactId)>,
@@ -46,6 +48,7 @@ struct MockParticipant {
     prepare_behavior: PrepareBehavior,
     abort_behavior: AbortBehavior,
     state: Mutex<MockState>,
+    prepared: parking_lot::Condvar,
 }
 
 impl MockParticipant {
@@ -54,13 +57,14 @@ impl MockParticipant {
             prepare_behavior,
             abort_behavior,
             state: Mutex::new(MockState::default()),
+            prepared: parking_lot::Condvar::new(),
         })
     }
 
     fn snapshot(&self) -> (usize, usize, usize, usize) {
         let st = self.state.lock();
         (
-            st.prepare_calls,
+            st.actions.len(),
             st.commit_calls,
             st.abort_calls,
             st.held_locks.len(),
@@ -95,11 +99,19 @@ impl TablePort for MockParticipant {
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        if let PrepareBehavior::After(peer) = &self.prepare_behavior {
+            peer.prepared
+                .wait_while(&mut peer.state.lock(), |s| s.actions.is_empty());
+        }
         let mut st = self.state.lock();
-        st.prepare_calls += 1;
+        st.actions.push(Arc::clone(&req.action));
+        self.prepared.notify_all();
         st.prepared.push((req.decision_id, req.tx_id));
         match self.prepare_behavior {
-            PrepareBehavior::Ok => {
+            PrepareBehavior::RejectOnce if st.actions.len() == 1 => {
+                Ok(PrepareTransactResp { prepared: false })
+            }
+            PrepareBehavior::Ok | PrepareBehavior::After(_) | PrepareBehavior::RejectOnce => {
                 st.held_locks.insert((req.tx_id, req.partition_id));
                 Ok(PrepareTransactResp { prepared: true })
             }
@@ -218,7 +230,7 @@ impl Tx2pcResolver for StaticResolver {
     }
 }
 
-fn put_action(pk: &str) -> TransactWriteAction {
+fn put_action(pk: &str) -> Arc<TransactWriteAction> {
     let mut item = BTreeMap::new();
     item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
     TransactWriteAction::Put {
@@ -226,6 +238,7 @@ fn put_action(pk: &str) -> TransactWriteAction {
         item,
         condition: None,
     }
+    .into()
 }
 
 fn three_item_req(token: &str) -> TransactWriteReq {
@@ -477,5 +490,124 @@ fn changed_digest_can_advance_only_after_terminal_retention() {
         assert!(!row.record_ack(last, 13).unwrap());
         assert!(!row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS - 1));
         assert!(row.can_advance(&changed, 12 + TX_TOKEN_TTL_MS));
+    }
+}
+
+#[test]
+fn transaction_wire_fixture() {
+    use contracts::table::{TableRpcRequest, encode_rpc_request, hash_transact_write_req};
+    use model::hex::encode;
+    let req = three_item_req("shared");
+    let id = DecisionId::table(super::base_tx_for_request(&req).unwrap());
+    let prepare = PrepareTransactReq {
+        decision_id: id,
+        tx_id: id.action(1, 1),
+        partition_id: PartitionId(2),
+        action: req.items[1].clone(),
+    };
+    // Captured with the owned DTOs on 097c1d96.
+    assert_eq!(
+        encode(&hash_transact_write_req(&req).unwrap()),
+        "1c7b67d948b3c8f973e94123ecf90904771b6d89c07f01d2affbefadcccace89"
+    );
+    assert_eq!(
+        encode(&id.action(1, 1).0),
+        "1ea44d8b093fdd1a2bc3d8fa404b6cd7"
+    );
+    assert_eq!(
+        encode(&id.action(2, 1).0),
+        "f619a11714a8459fbcdc963e88a1c0e2"
+    );
+    assert_eq!(
+        encode(&encode_rpc_request(&TableRpcRequest::TransactWrite(req)).unwrap()),
+        "474a54423031050801000000067368617265640000000301000000000000002a0000000100000002706b0000000001610001000000000000002a0000000100000002706b0000000001620001000000000000002a0000000100000002706b00000000016300"
+    );
+    assert_eq!(
+        encode(&encode_rpc_request(&TableRpcRequest::PrepareTransact(prepare)).unwrap()),
+        "474a5442303105098c126054037ff1cb888598f9d3b3055f7267fc6d3fb45ae6017a0ac3bc3789830718a6fd21a3b7a706e68648687aa7340000000000000000000000000000000000000000000000001ea44d8b093fdd1a2bc3d8fa404b6cd7000000000000000201000000000000002a0000000100000002706b00000000016200"
+    );
+}
+
+#[test]
+fn large_puts_share_allocations_through_reordered_failure_and_retry() {
+    const BYTES: usize = 399 * 1024;
+    for count in [4, 8, 16] {
+        let req = TransactWriteReq {
+            client_request_token: Some(format!("large-{count}")),
+            items: (0..count)
+                .map(|i| {
+                    Arc::new(TransactWriteAction::Put {
+                        table_id: TableId(42),
+                        item: BTreeMap::from([
+                            ("pk".into(), AttributeValue::S(i.to_string())),
+                            ("blob".into(), AttributeValue::B(vec![i as u8; BYTES])),
+                        ]),
+                        condition: None,
+                    })
+                })
+                .collect(),
+        };
+        // Slot zero waits for slot one's rejection. No sleep or latency threshold.
+        let rejected = MockParticipant::new(PrepareBehavior::RejectOnce, AbortBehavior::Ok);
+        let peers: Vec<_> = (0..count)
+            .map(|i| match i {
+                0 => MockParticipant::new(
+                    PrepareBehavior::After(rejected.clone()),
+                    AbortBehavior::Ok,
+                ),
+                1 => rejected.clone(),
+                _ => MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok),
+            })
+            .collect();
+        let resolver = StaticResolver::new(
+            peers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (PartitionId(i as u64 + 1), p.clone() as Arc<dyn TablePort>))
+                .collect(),
+        );
+        let err = Table2pcCoordinator::execute(&resolver, &req).unwrap_err();
+        let Tx2pcError::Canceled {
+            total_items,
+            failures,
+        } = err
+        else {
+            panic!("unexpected prepare error: {err:?}");
+        };
+        assert_eq!(total_items, count);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].index, 1);
+        assert_eq!(
+            failures[0].kind,
+            super::Tx2pcCancelKind::ConditionalCheckFailed
+        );
+        assert!(peers.iter().all(|p| p.snapshot() == (1, 0, 1, 0)));
+
+        Table2pcCoordinator::execute(&resolver, &req).unwrap();
+        // A fresh call replays the settled abort before reserving the successor.
+        assert_eq!(*resolver.attempts.lock(), [1, 1, 2]);
+        // Keep both attempts live, so allocator reuse cannot hide a payload copy.
+        let mut buffers = BTreeMap::new();
+        for (i, peer) in peers.iter().enumerate() {
+            assert_eq!(peer.snapshot(), (2, 1, 1, 0));
+            let state = peer.state.lock();
+            let id = state.prepared[0].0;
+            assert_eq!(
+                state.prepared,
+                [(id, id.action(1, i)), (id, id.action(2, i))]
+            );
+            for action in state.actions.iter().chain([&req.items[i]]) {
+                assert!(Arc::ptr_eq(action, &req.items[i]));
+                let TransactWriteAction::Put { item, .. } = action.as_ref() else {
+                    unreachable!()
+                };
+                let AttributeValue::B(blob) = &item["blob"] else {
+                    unreachable!()
+                };
+                buffers.insert(blob.as_ptr(), blob.len());
+            }
+        }
+        assert_eq!(buffers.len(), count);
+        assert_eq!(buffers.values().sum::<usize>(), count * BYTES);
     }
 }

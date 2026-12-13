@@ -99,7 +99,8 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
                 table_id: tid,
                 item: abort_item,
                 condition: None,
-            },
+            }
+            .into(),
         })?;
         decisions.finish(abort_tx, contracts::table::decision::Outcome::Abort);
         eng.abort_transact(&AbortTransactReq {
@@ -127,7 +128,8 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
                 table_id: tid,
                 item: commit_item,
                 condition: None,
-            },
+            }
+            .into(),
         })?;
         decisions.finish(commit_tx, contracts::table::decision::Outcome::Commit);
         eng.commit_transact(&CommitTransactReq {

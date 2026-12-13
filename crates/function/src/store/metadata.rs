@@ -120,10 +120,7 @@ impl PlatformFunctionMetadataStore {
     ) -> FunctionResult<bool> {
         // Make the new parent etag or deletion visible after all child actions.
         items.push(parent);
-        let request = TransactWriteReq {
-            client_request_token: None,
-            items,
-        };
+        let request = TransactWriteReq::untokenized(items);
         retry_item_lock(|| self.client.tables().transact_write(&request))
     }
 

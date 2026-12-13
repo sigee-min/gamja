@@ -23,6 +23,7 @@ use contracts::table::{
 use contracts::table::{KeyScalar, TableKey};
 use model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 impl IdpDirectoryStore {
     fn get_user_row(&self, id: &str) -> Result<Option<(IdpUserRow, String)>> {
@@ -214,23 +215,23 @@ impl IdpDirectoryStore {
             return Err(Error::Conflict("concurrent user delete conflict".into()));
         }
         let pk = format!("USER#{SCIM_TENANT}#{id}");
-        let mut actions = vec![TransactWriteAction::Delete {
+        let mut actions = vec![Arc::new(TransactWriteAction::Delete {
             table_id: tid,
             key: TableKey {
                 pk: KeyScalar::String(pk),
                 sk: Some(KeyScalar::String(SK_META.to_owned())),
             },
             condition: Some(user_row_condition(Some(&raw))),
-        }];
+        })];
         for lookup_pk in scim_lookup_pks(&existing) {
-            actions.push(TransactWriteAction::Delete {
+            actions.push(Arc::new(TransactWriteAction::Delete {
                 table_id: tid,
                 key: TableKey {
                     pk: KeyScalar::String(lookup_pk),
                     sk: Some(KeyScalar::String(existing.user_id.clone())),
                 },
                 condition: None,
-            });
+            }));
         }
         self.tables.tables().transact_write(&TransactWriteReq {
             client_request_token: None,
@@ -280,11 +281,11 @@ impl IdpDirectoryStore {
             .unwrap_or_default();
         let new_pks = scim_lookup_pks(row);
         let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
-        actions.push(TransactWriteAction::Put {
+        actions.push(Arc::new(TransactWriteAction::Put {
             table_id: tid,
             item,
             condition,
-        });
+        }));
         append_scim_lookup_actions(tid, &row.user_id, &new_pks, &old_pks, &mut actions);
         self.tables.tables().transact_write(&TransactWriteReq {
             client_request_token: None,

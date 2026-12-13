@@ -28,10 +28,7 @@ impl OidcIdp {
     pub(in crate::idp) fn commit_grant(&self, items: Vec<TransactWriteAction>) -> Result<()> {
         self.store
             .table
-            .transact_write(&TransactWriteReq {
-                client_request_token: None,
-                items,
-            })
+            .transact_write(&TransactWriteReq::untokenized(items))
             .map_err(|e| match e {
                 Error::Conflict(_) => Error::Unauthorized,
                 other => other,

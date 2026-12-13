@@ -4,7 +4,7 @@ use crate::test_support::{
 };
 use contracts::{
     slab::SlabPort,
-    table::{AttributeValue, Item, TablePort, UpdateExpr, decision::*},
+    table::{AttributeValue, Item, TablePort, TransactWriteAction, UpdateExpr, decision::*},
 };
 use std::sync::{
     Arc,
@@ -73,7 +73,7 @@ fn request(i: u8, partition_id: PartitionId) -> PrepareTransactReq {
         decision_id: DecisionId::table(tx_id),
         tx_id,
         partition_id,
-        action,
+        action: action.into(),
     }
 }
 
@@ -106,11 +106,14 @@ fn blocked_writes_and_gc_survive_outage_promotion_and_lost_ack() -> Result<()> {
         }
         engine.transact_write(&TransactWriteReq {
             client_request_token: Some("token".into()),
-            items: vec![TransactWriteAction::Put {
-                table_id: TABLE,
-                item: row("token"),
-                condition: None,
-            }],
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: TABLE,
+                    item: row("token"),
+                    condition: None,
+                }
+                .into(),
+            ],
         })?;
         authority.records.finish(BLOCKED, Outcome::Commit);
         authority.offline.store(true, Ordering::SeqCst);

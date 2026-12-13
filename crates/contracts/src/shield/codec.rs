@@ -198,8 +198,9 @@ pub fn put_quarantine_record_transact(
                 table_id,
                 item: quarantine_record_item(record, ttl_secs)?,
                 condition: None,
-            },
-            quarantine_revision_bump_action(table_id),
+            }
+            .into(),
+            quarantine_revision_bump_action(table_id).into(),
         ],
         client_request_token: None,
     })
@@ -217,8 +218,9 @@ pub fn delete_quarantine_record_transact(
                 table_id,
                 key: quarantine_record_key(principal_id),
                 condition: None,
-            },
-            quarantine_revision_bump_action(table_id),
+            }
+            .into(),
+            quarantine_revision_bump_action(table_id).into(),
         ],
         client_request_token: None,
     }
@@ -274,20 +276,23 @@ mod tests {
         };
         let put_tx = put_quarantine_record_transact(TableId(7), &sample, Some(999)).unwrap();
         assert_eq!(put_tx.items.len(), 2);
-        assert!(matches!(put_tx.items[0], TransactWriteAction::Put { .. }));
         assert!(matches!(
-            put_tx.items[1],
+            put_tx.items[0].as_ref(),
+            TransactWriteAction::Put { .. }
+        ));
+        assert!(matches!(
+            put_tx.items[1].as_ref(),
             TransactWriteAction::Update { .. }
         ));
 
         let del_tx = delete_quarantine_record_transact(TableId(7), "user:mallory");
         assert_eq!(del_tx.items.len(), 2);
         assert!(matches!(
-            del_tx.items[0],
+            del_tx.items[0].as_ref(),
             TransactWriteAction::Delete { .. }
         ));
         assert!(matches!(
-            del_tx.items[1],
+            del_tx.items[1].as_ref(),
             TransactWriteAction::Update { .. }
         ));
 

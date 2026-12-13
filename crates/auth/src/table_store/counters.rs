@@ -270,7 +270,7 @@ impl AuthTable {
         let table_id = self.ensure_rw()?;
         let mut actions = Vec::with_capacity(counters.len() + changes.len());
         for counter in counters {
-            actions.push(self.build_counter_action(table_id, counter));
+            actions.push(self.build_counter_action(table_id, counter).into());
         }
         for change in changes {
             let condition = self.build_condition(&change.condition);
@@ -286,7 +286,7 @@ impl AuthTable {
                     condition,
                 },
             };
-            actions.push(action);
+            actions.push(action.into());
         }
         self.client.tables().transact_write(&TransactWriteReq {
             client_request_token: None,

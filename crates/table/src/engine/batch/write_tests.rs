@@ -157,6 +157,7 @@ fn transact(ops: Vec<BatchWriteOp>) -> TransactWriteReq {
                     condition: None,
                 },
             })
+            .map(Into::into)
             .collect(),
     }
 }

@@ -273,10 +273,7 @@ impl SecretsManager {
                 condition: Some(absent()),
             });
         }
-        let req = TransactWriteReq {
-            client_request_token: None,
-            items,
-        };
+        let req = TransactWriteReq::untokenized(items);
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         self.store.table.transact_write(&req)?;
         Ok(())

@@ -223,7 +223,7 @@ impl DirectoryService {
             &user.email,
         );
         let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
-        actions.push(user_put);
+        actions.push(user_put.into());
         auth::scim::append_scim_lookup_actions(
             tid,
             &user.user_id,
@@ -233,7 +233,7 @@ impl DirectoryService {
         );
         for action in verification {
             action.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-            actions.push(action);
+            actions.push(action.into());
         }
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,

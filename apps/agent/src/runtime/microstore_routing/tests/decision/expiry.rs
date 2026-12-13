@@ -34,7 +34,7 @@ fn counters(tables: &MicroStoreTableRouter, token: Option<&str>) -> Result<Trans
         });
     }
     Ok(TransactWriteReq {
-        items,
+        items: items.into_iter().map(Arc::new).collect(),
         client_request_token: token.map(str::to_owned),
     })
 }
@@ -136,7 +136,8 @@ fn conditional_abort_releases_changed_digest_at_exact_deadline_after_restart() -
         tables.decision_clock = clock.clone();
         let corrected = counters(&tables, Some("correct"))?;
         let mut failed = corrected.clone();
-        let TransactWriteAction::Update { condition, .. } = &mut failed.items[3] else {
+        let TransactWriteAction::Update { condition, .. } = Arc::make_mut(&mut failed.items[3])
+        else {
             unreachable!()
         };
         *condition = Some(ConditionExpr {
@@ -301,7 +302,7 @@ fn moved_abort_survives_restart_and_gateway_replay_fences_old_siblings() -> Resu
     let other = pool.pooled_table();
     assert_eq!(other.transact_write(&req)?, response);
     let mut changed = req.clone();
-    let TransactWriteAction::Update { update, .. } = &mut changed.items[0] else {
+    let TransactWriteAction::Update { update, .. } = Arc::make_mut(&mut changed.items[0]) else {
         unreachable!()
     };
     update
@@ -665,6 +666,7 @@ fn autopilot_guarded_transaction_via_platform_rpc() -> Result<()> {
                     expr_attr_values: [(":one".into(), AttributeValue::N("1".into()))].into(),
                 },
             })
+            .map(Into::into)
             .collect(),
     };
     let port = platform.tables();

@@ -550,11 +550,11 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .unprocessed
         .is_empty()
     );
-    let del_act = TransactWriteAction::Delete {
+    let del_act = std::sync::Arc::new(TransactWriteAction::Delete {
         table_id: tid,
         key: tkey("pk-1", "sk-1"),
         condition: None,
-    };
+    });
     assert_eq!(
         gw.transact_write(&TransactWriteReq {
             client_request_token: Some("t1".into()),

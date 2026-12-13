@@ -589,11 +589,14 @@ mod tests {
         item.insert("pk".to_owned(), AttributeValue::S("tenant-good".into()));
         let req = TransactWriteReq {
             client_request_token: None,
-            items: vec![TransactWriteAction::Put {
-                table_id: v1.id,
-                item,
-                condition: None,
-            }],
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: v1.id,
+                    item,
+                    condition: None,
+                }
+                .into(),
+            ],
         };
         // Fails at route_key (unused in mock), proving resolve_schema_by_id succeeded via pinned V1
         // with zero calls to backend.resolve_schema_by_id.

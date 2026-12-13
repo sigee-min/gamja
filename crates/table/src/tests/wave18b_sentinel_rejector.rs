@@ -134,11 +134,14 @@ fn platform_tables_reject_reserved_double_underscore_keys_across_all_write_ops()
             // 4. TransactWriteItems (Put & Update)
             let tx_put_err = engine.transact_write(&TransactWriteReq {
                 client_request_token: None,
-                items: vec![TransactWriteAction::Put {
-                    table_id: plat_id,
-                    item: item_kv(pk, sk),
-                    condition: None,
-                }],
+                items: vec![
+                    TransactWriteAction::Put {
+                        table_id: plat_id,
+                        item: item_kv(pk, sk),
+                        condition: None,
+                    }
+                    .into(),
+                ],
             });
             assert!(
                 matches!(tx_put_err, Err(Error::InvalidArgument(_))),
@@ -147,19 +150,22 @@ fn platform_tables_reject_reserved_double_underscore_keys_across_all_write_ops()
 
             let tx_upd_err = engine.transact_write(&TransactWriteReq {
                 client_request_token: None,
-                items: vec![TransactWriteAction::Update {
-                    table_id: plat_id,
-                    key: key_kv(pk, sk),
-                    update: UpdateExpr {
-                        expression: "SET v = :v".into(),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::from([(
-                            ":v".into(),
-                            AttributeValue::S("y".into()),
-                        )]),
-                    },
-                    condition: None,
-                }],
+                items: vec![
+                    TransactWriteAction::Update {
+                        table_id: plat_id,
+                        key: key_kv(pk, sk),
+                        update: UpdateExpr {
+                            expression: "SET v = :v".into(),
+                            expr_attr_names: BTreeMap::new(),
+                            expr_attr_values: BTreeMap::from([(
+                                ":v".into(),
+                                AttributeValue::S("y".into()),
+                            )]),
+                        },
+                        condition: None,
+                    }
+                    .into(),
+                ],
             });
             assert!(
                 matches!(tx_upd_err, Err(Error::InvalidArgument(_))),

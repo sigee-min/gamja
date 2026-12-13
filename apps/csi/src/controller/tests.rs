@@ -375,7 +375,7 @@ impl TablePort for MockCsiPlatformTable {
         self.transact_write_calls.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.items.lock().unwrap();
         for action in &req.items {
-            match action {
+            match action.as_ref() {
                 TransactWriteAction::Put {
                     table_id,
                     item,

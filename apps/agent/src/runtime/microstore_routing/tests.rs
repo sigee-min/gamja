@@ -613,7 +613,8 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
                 table_id: tid0,
                 item: item("tx-rollback", "should-not-commit"),
                 condition: None,
-            },
+            }
+            .into(),
             TransactWriteAction::ConditionCheck {
                 table_id: tid1,
                 key: key("b1"),
@@ -622,7 +623,8 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: BTreeMap::new(),
                 },
-            },
+            }
+            .into(),
         ],
     };
     assert!(router.transact_write(&failing_tx).is_err());
@@ -643,12 +645,14 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
                 table_id: tid0,
                 item: item("tx-ok-0", "s0"),
                 condition: None,
-            },
+            }
+            .into(),
             TransactWriteAction::Put {
                 table_id: tid1,
                 item: item("tx-ok-1", "s1"),
                 condition: None,
-            },
+            }
+            .into(),
         ],
     };
     let resp1 = router.transact_write(&ok_tx)?;
@@ -710,7 +714,8 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
             table_id: tid1,
             item: item("2pc-cold", "from-shard-1"),
             condition: None,
-        },
+        }
+        .into(),
     })?;
     authority.decision(&DecisionRequest::Decide {
         votes: reservation.participants.clone(),

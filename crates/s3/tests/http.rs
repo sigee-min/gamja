@@ -673,7 +673,7 @@ impl TablePort for FailTable {
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         let target_id = self.inner.get_table_schema_by_name(&self.target_table)?.id;
-        let hit = req.items.iter().any(|a| match a {
+        let hit = req.items.iter().any(|a| match a.as_ref() {
             TransactWriteAction::Put { table_id, item, .. } if *table_id == target_id => {
                 self.phase.is_none_or(|ph| match item.get("val") {
                     Some(AttributeValue::B(b)) => serde_json::from_slice::<serde_json::Value>(b)
@@ -1169,7 +1169,8 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
                             AttributeValue::B(old_rev),
                         )]),
                     }),
-                },
+                }
+                .into(),
                 TransactWriteAction::Delete {
                     table_id: mp_tid,
                     key: TableKey {
@@ -1177,12 +1178,14 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
                         sk: Some(KeyScalar::String(format!("{touched:020}/{id}"))),
                     },
                     condition: None,
-                },
+                }
+                .into(),
                 TransactWriteAction::Put {
                     table_id: mp_tid,
                     item: ttl_item,
                     condition: None,
-                },
+                }
+                .into(),
             ],
         })
         .unwrap();

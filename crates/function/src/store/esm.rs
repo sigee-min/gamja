@@ -13,6 +13,7 @@ use contracts::{
         platform_specs::{ESM_BY_POLL_STATE_INDEX, FUNCTION_ROW_PAYLOAD_ATTR},
     },
 };
+use std::sync::Arc;
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
@@ -272,23 +273,23 @@ impl PlatformFunctionMetadataStore {
             let req = TransactWriteReq {
                 client_request_token: None,
                 items: vec![
-                    TransactWriteAction::Delete {
+                    Arc::new(TransactWriteAction::Delete {
                         table_id: self.event_source_mapping_claims.id,
                         key: self
                             .event_source_mapping_claims
                             .key(&record.namespace, &old_pair),
                         condition: Some(claim_owner_condition(&record.uuid)),
-                    },
-                    TransactWriteAction::Put {
+                    }),
+                    Arc::new(TransactWriteAction::Put {
                         table_id: self.event_source_mapping_claims.id,
                         item: self.claim_item(&record.namespace, &new_pair, &record.uuid),
                         condition: Some(self.event_source_mapping_claims.existence(false)),
-                    },
-                    TransactWriteAction::Put {
+                    }),
+                    Arc::new(TransactWriteAction::Put {
                         table_id: self.event_source_mappings.id,
                         item,
                         condition: Some(old.row.cas(expected_revision_id)),
-                    },
+                    }),
                 ],
             };
             if retry_item_lock(|| self.client.tables().transact_write(&req))? {
@@ -333,16 +334,16 @@ impl PlatformFunctionMetadataStore {
             let req = TransactWriteReq {
                 client_request_token: None,
                 items: vec![
-                    TransactWriteAction::Delete {
+                    Arc::new(TransactWriteAction::Delete {
                         table_id: self.event_source_mappings.id,
                         key: key.clone(),
                         condition: Some(old.row.cas(&old.row.record.revision_id)),
-                    },
-                    TransactWriteAction::Delete {
+                    }),
+                    Arc::new(TransactWriteAction::Delete {
                         table_id: self.event_source_mapping_claims.id,
                         key: self.event_source_mapping_claims.key(namespace, &pair_key),
                         condition: Some(claim_owner_condition(uuid)),
-                    },
+                    }),
                 ],
             };
             Ok(

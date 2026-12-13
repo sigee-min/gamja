@@ -734,7 +734,8 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
                 sk: None,
             },
             condition: None,
-        },
+        }
+        .into(),
     })?;
     // Evict directory to verify table_id-addressed commit/abort refreshes and routes deterministically.
     cli.invalidate_directory(tid);

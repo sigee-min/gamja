@@ -14,6 +14,7 @@ use contracts::table::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Canonical base-table completeness marker for `_gamja.idp.directory` `SCIM_LOOKUP#*` index rows.
 pub(super) const SCIM_LOOKUP_META_PK: &str = "SCIM_LOOKUP#META";
@@ -265,27 +266,27 @@ pub fn append_scim_lookup_actions(
     user_id: &str,
     new_pks: &BTreeSet<String>,
     old_pks: &BTreeSet<String>,
-    actions: &mut Vec<TransactWriteAction>,
+    actions: &mut Vec<Arc<TransactWriteAction>>,
 ) {
     for lookup_pk in new_pks {
-        actions.push(TransactWriteAction::Put {
+        actions.push(Arc::new(TransactWriteAction::Put {
             table_id,
             item: BTreeMap::from([
                 ("pk".to_owned(), AttributeValue::S(lookup_pk.clone())),
                 ("sk".to_owned(), AttributeValue::S(user_id.to_owned())),
             ]),
             condition: None,
-        });
+        }));
     }
     for stale_pk in old_pks.difference(new_pks) {
-        actions.push(TransactWriteAction::Delete {
+        actions.push(Arc::new(TransactWriteAction::Delete {
             table_id,
             key: TableKey {
                 pk: KeyScalar::String(stale_pk.clone()),
                 sk: Some(KeyScalar::String(user_id.to_owned())),
             },
             condition: None,
-        });
+        }));
     }
 }
 
@@ -400,14 +401,14 @@ fn backfill_single_root_user(
             return Ok(());
         }
         let mut actions = Vec::with_capacity(1 + pks.len());
-        actions.push(TransactWriteAction::ConditionCheck {
+        actions.push(Arc::new(TransactWriteAction::ConditionCheck {
             table_id,
             key: TableKey {
                 pk: KeyScalar::String(pk.clone()),
                 sk: Some(KeyScalar::String(SK_META.to_owned())),
             },
             condition: user_row_condition(Some(raw_payload)),
-        });
+        }));
         let empty = BTreeSet::new();
         append_scim_lookup_actions(table_id, &row.user_id, &pks, &empty, &mut actions);
         match table.transact_write(&TransactWriteReq {

@@ -164,6 +164,7 @@ fn increments(tables: [TableId; 2], label: &str) -> TransactWriteReq {
                     expr_attr_values: [(":one".into(), AttributeValue::N("1".into()))].into(),
                 },
             })
+            .map(Into::into)
             .collect(),
     }
 }

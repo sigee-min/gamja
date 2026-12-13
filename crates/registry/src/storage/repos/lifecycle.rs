@@ -181,10 +181,7 @@ pub(crate) fn indexed_repo(state: &State, name: &str) -> Result<Option<RepoRecor
         .tables
         .client
         .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items,
-        })
+        .transact_write(&TransactWriteReq::untokenized(items))
         .map_err(map_table_err)?;
     if more {
         return Err(Error::busy());
