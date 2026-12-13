@@ -441,7 +441,11 @@ async fn handle_topology_and_autopilot_route(
                 &[PeerRole::Agent],
                 "heartbeat worker failed",
                 binary_codec::decode_heartbeat_batch_request,
-                move |peer, body| heartbeat::handle_agent_heartbeat_batch(&state, peer, body),
+                move |peer, body| {
+                    heartbeat::handle_agent_heartbeat_batch(&state, peer, body, |command| {
+                        state.consensus.propose(command)
+                    })
+                },
             )
             .await
         }

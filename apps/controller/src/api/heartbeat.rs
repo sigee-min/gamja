@@ -45,14 +45,6 @@ pub(super) fn handle_agent_heartbeat_batch(
     state: &ApiState,
     peer: PeerPrincipal,
     req: HeartbeatBatchRequest,
-) -> ControllerHttpResponse {
-    process_heartbeat_batch(state, peer, req, |command| state.consensus.propose(command))
-}
-
-fn process_heartbeat_batch(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    req: HeartbeatBatchRequest,
     propose: impl FnOnce(ControllerCommand) -> Result<ApplyOutcome, crate::consensus::ProposeError>,
 ) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
@@ -627,6 +619,7 @@ mod tests {
                 &state,
                 peer.clone(),
                 upgrade_request(replica_id, version, count),
+                |command| state.consensus.propose(command),
             )
         };
         let check = |response: ControllerHttpResponse, desired_state, count| {
@@ -662,7 +655,7 @@ mod tests {
         if overlap {
             // Commit the second request after the first has prepared its command,
             // but before it proposes. Both see the same fenced snapshot.
-            let response = process_heartbeat_batch(
+            let response = handle_agent_heartbeat_batch(
                 &state,
                 peer.clone(),
                 upgrade_request(replica_id, "0.1.2", 1),
