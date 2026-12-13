@@ -447,7 +447,7 @@ fn stripes_survive_reopen_and_the_expired_writer_cannot_overwrite_them() -> Resu
     Ok(())
 }
 
-fn fill_block_metadata(path: &Path) -> Result<()> {
+fn fill_block_metadata(path: &Path, remaining: u64) -> Result<()> {
     use volume::{PAGE_BYTES, device::Group};
     let shard = ShardId(3);
     let pool = Pool::create_image(path, 768 << 20, Limits::default())?;
@@ -457,18 +457,40 @@ fn fill_block_metadata(path: &Path) -> Result<()> {
     owner.attach(VOLUME, EPOCH, OLD)?;
     owner.write_and_flush(access(shard, OLD), 0, &[7; SECTOR_BYTES])?;
     owner.store.flush_delta_overlay()?;
-    drop((owner, pool));
-    let mut group = Group::open(&[path.to_path_buf()])?;
-    let root = group.root();
-    loop {
-        match group.append_page(&[0; PAGE_BYTES]) {
-            Ok(_) => {}
-            Err(e) if e.is_reserve_exhausted() => break,
-            Err(e) => return Err(e),
+    owner.store.drain(WRITE_WAIT)?;
+    owner.store.maintenance(|session| {
+        let group = session.group();
+        let root = group.root();
+        let empty = group.empty_segment_capacity(PAGE_BYTES)?;
+        assert!(empty > remaining);
+        let segments = empty - remaining;
+        let before = group.io_events();
+        // Reserve policy counts empty extents. Seal each cursor so the next
+        // allocation needs a new segment without writing its entire payload.
+        group.seal_metadata_segments()?;
+        for _ in 0..segments {
+            group.append_page(&[0; PAGE_BYTES])?;
+            group.seal_metadata_segments()?;
         }
-    }
-    assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
-    group.commit(root)?;
+        // One header and one page per segment, independent of device speed.
+        let events = group.io_events() - before;
+        assert!(
+            events as u64 <= 2 * segments,
+            "{events} I/O events for {segments} segments"
+        );
+        assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, remaining);
+        group.commit(root)
+    })?;
+    drop((owner, pool));
+
+    // Maintenance bypasses the reserve. Verify ordinary admission after reopen.
+    let mut group = Group::open(&[path.to_path_buf()])?;
+    assert!(
+        group
+            .append_page(&[0; PAGE_BYTES])
+            .unwrap_err()
+            .is_reserve_exhausted()
+    );
     Ok(())
 }
 
@@ -526,7 +548,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
     }
 
     let path = directory.path().join("block.img");
-    fill_block_metadata(&path)?;
+    fill_block_metadata(&path, 2)?;
     {
         let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
         let store = pool.raw_store();
@@ -624,20 +646,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
     }
 
     let full_path = directory.path().join("full.img");
-    fill_block_metadata(&full_path)?;
-    {
-        let pool = Pool::open(std::slice::from_ref(&full_path), Limits::default())?;
-        pool.raw_store().drain(WRITE_WAIT)?;
-        pool.raw_store().maintenance(|s| {
-            let g = s.group();
-            let root = g.root();
-            for _ in 0..(SEGMENT_BYTES as usize / PAGE_BYTES - 1) {
-                g.append_page(&[0; PAGE_BYTES])?;
-            }
-            assert_eq!(g.empty_segment_capacity(PAGE_BYTES)?, 1);
-            g.commit(root)
-        })?;
-    }
+    fill_block_metadata(&full_path, 1)?;
     let pool = Pool::open(&[full_path], Limits::default())?;
     let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     let before = pool.raw_store().generation()?;
