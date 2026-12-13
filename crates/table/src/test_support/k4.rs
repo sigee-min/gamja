@@ -3,7 +3,11 @@ use super::TableEngine;
 use contracts::branch::BranchFrameFormatSource;
 use model::Result;
 use std::{path::Path, sync::Arc, time::Duration};
-use volume::{Limits, Store, device::Group};
+use volume::{
+    Limits, Store,
+    block_container::{BlockContainer, BlockContainerFormat, MIN_CONTAINER_CAPACITY, RingLane},
+    device::Group,
+};
 
 pub fn open_store(path: &Path) -> Arc<Store> {
     let group = if path.exists() {
@@ -22,15 +26,33 @@ pub fn open_store(path: &Path) -> Arc<Store> {
 pub const DEFAULT_TEST_SHARD_COUNT: usize = 4;
 
 /// Open a real embedded `BlockTransport` + `SlabFabric` (zero sidecars) with inspectable `CasIndex`.
-pub fn open_test_slab_fabric(root: &Path, tag: &str) -> Result<Arc<replication::slab::SlabFabric>> {
+fn open_test_slab_fabric(
+    root: &Path,
+    tag: &str,
+    create: bool,
+) -> Result<Arc<replication::slab::SlabFabric>> {
+    let container = |disk_id: String, replica: u8| {
+        let path = root.join(format!("{disk_id}.img"));
+        if !create {
+            return BlockContainer::open(path);
+        }
+        BlockContainer::format_file(
+            path,
+            MIN_CONTAINER_CAPACITY,
+            BlockContainerFormat {
+                pool_id: [replica; 16],
+                replica_id: [replica; 16],
+                disk_id,
+                slab_slot_bytes: None,
+            },
+        )
+    };
     let tx = Arc::new(replication::slab::BlockTransport::new());
     for i in 1..=3u8 {
-        tx.open_or_format_disk(
+        tx.register_container(
             contracts::replication::ReplicaId([i; 16]),
-            root.join(format!("{tag}-disk-{i}.img")),
-            volume::block_container::MIN_CONTAINER_CAPACITY,
-            format!("{tag}-disk-{i}"),
-        )?;
+            &container(format!("{tag}-disk-{i}"), i)?,
+        );
     }
     let make_target = |id: u8| placement::replication::ReplicaTarget {
         replica: contracts::replication::ReplicaId([id; 16]),
@@ -49,21 +71,11 @@ pub fn open_test_slab_fabric(root: &Path, tag: &str) -> Result<Arc<replication::
         draining: false,
         unhealthy: false,
     };
-    let meta_container = volume::block_container::BlockContainer::format_file(
-        root.join(format!("{tag}-meta.img")),
-        volume::block_container::MIN_CONTAINER_CAPACITY,
-        volume::block_container::BlockContainerFormat {
-            pool_id: [1; 16],
-            replica_id: [1; 16],
-            disk_id: format!("{tag}-meta"),
-            slab_slot_bytes: None,
-        },
-    )?;
+    // Reopen the existing metadata WAL so SlabFabric::new replays it into a fresh CasIndex.
+    let meta_container = container(format!("{tag}-meta"), 1)?;
     let mut cfg =
         replication::slab::SlabConfig::new(vec![make_target(1), make_target(2), make_target(3)]);
-    cfg.meta_ring = Some(Arc::clone(
-        meta_container.ring_wal(volume::block_container::RingLane::MetaWal),
-    ));
+    cfg.meta_ring = Some(Arc::clone(meta_container.ring_wal(RingLane::MetaWal)));
     cfg.cache_budget_bytes = 0;
     Ok(Arc::new(replication::slab::SlabFabric::new(
         cfg,
@@ -155,7 +167,7 @@ impl contracts::storage::KvDurabilityPort for ReplicatedTableKvBridge {
 /// Reusable `K = DEFAULT_TEST_SHARD_COUNT` (`4`) multi-shard `TableEngine` cluster fixture
 /// with Primary/Follower replication, process restart, and real `SlabFabric` / `CasIndex`.
 pub struct K4TableCluster {
-    _dir: tempfile::TempDir,
+    pub dir: Option<tempfile::TempDir>,
     pub primary_paths: Vec<std::path::PathBuf>,
     pub follower_paths: Vec<std::path::PathBuf>,
     pub primary_stores: Vec<Arc<Store>>,
@@ -165,75 +177,46 @@ pub struct K4TableCluster {
     pub slab: Arc<replication::slab::SlabFabric>,
 }
 
-struct OpenedK4Shards {
-    primary_stores: Vec<Arc<Store>>,
-    follower_stores: Vec<Arc<Store>>,
-    primary_engines: Vec<TableEngine>,
-    follower_engines: Vec<TableEngine>,
-}
-
 impl K4TableCluster {
     pub fn new(tag: &str) -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let slab = open_test_slab_fabric(dir.path(), tag)?;
+        Self::open_at(tag, None, false)
+    }
+
+    /// A supplied directory belongs to the parent process. Never format its images.
+    pub fn open_at(tag: &str, existing: Option<&Path>, promote: bool) -> Result<Self> {
+        let dir = if existing.is_none() {
+            Some(tempfile::tempdir()?)
+        } else {
+            None
+        };
+        let root = existing.unwrap_or_else(|| dir.as_ref().unwrap().path());
+        let slab = open_test_slab_fabric(root, tag, existing.is_none())?;
         let mut primary_paths = Vec::with_capacity(DEFAULT_TEST_SHARD_COUNT);
         let mut follower_paths = Vec::with_capacity(DEFAULT_TEST_SHARD_COUNT);
         for s in 0..DEFAULT_TEST_SHARD_COUNT {
-            primary_paths.push(dir.path().join(format!("{tag}-primary-s{s}.img")));
-            follower_paths.push(dir.path().join(format!("{tag}-follower-s{s}.img")));
+            primary_paths.push(root.join(format!("{tag}-primary-s{s}.img")));
+            follower_paths.push(root.join(format!("{tag}-follower-s{s}.img")));
         }
-        let opened = Self::open_shards(&primary_paths, &follower_paths, &slab);
-        Ok(Self {
-            _dir: dir,
+        if promote {
+            std::mem::swap(&mut primary_paths, &mut follower_paths);
+        }
+        if existing.is_some() {
+            for path in primary_paths.iter().chain(&follower_paths) {
+                std::fs::metadata(path)?;
+            }
+        }
+        let mut cluster = Self {
+            dir,
             primary_paths,
             follower_paths,
-            primary_stores: opened.primary_stores,
-            follower_stores: opened.follower_stores,
-            primary_engines: opened.primary_engines,
-            follower_engines: opened.follower_engines,
+            primary_stores: Vec::new(),
+            follower_stores: Vec::new(),
+            primary_engines: Vec::new(),
+            follower_engines: Vec::new(),
             slab,
-        })
-    }
-
-    fn open_shards(
-        primary_paths: &[std::path::PathBuf],
-        follower_paths: &[std::path::PathBuf],
-        slab: &Arc<replication::slab::SlabFabric>,
-    ) -> OpenedK4Shards {
-        let mut p_stores = Vec::with_capacity(primary_paths.len());
-        let mut f_stores = Vec::with_capacity(follower_paths.len());
-        let mut p_engines = Vec::with_capacity(primary_paths.len());
-        let mut f_engines = Vec::with_capacity(follower_paths.len());
-        for (p_path, f_path) in primary_paths.iter().zip(follower_paths.iter()) {
-            let p_store = open_store(p_path);
-            let f_store = open_store(f_path);
-            let p_bridge =
-                ReplicatedTableKvBridge::primary(Arc::clone(&p_store), Arc::clone(&f_store));
-            let f_bridge =
-                ReplicatedTableKvBridge::follower(Arc::clone(&p_store), Arc::clone(&f_store));
-            let slab_port = Arc::clone(slab) as Arc<dyn contracts::slab::SlabPort>;
-            let fmt = BranchFrameFormatSource::new_gjbr02();
-            p_engines.push(TableEngine::with_bridge(
-                Arc::clone(&p_store),
-                p_bridge,
-                Arc::clone(&slab_port),
-                fmt.clone(),
-            ));
-            f_engines.push(TableEngine::with_bridge(
-                Arc::clone(&f_store),
-                f_bridge,
-                slab_port,
-                fmt,
-            ));
-            p_stores.push(p_store);
-            f_stores.push(f_store);
-        }
-        OpenedK4Shards {
-            primary_stores: p_stores,
-            follower_stores: f_stores,
-            primary_engines: p_engines,
-            follower_engines: f_engines,
-        }
+        };
+        cluster.restart();
+        Ok(cluster)
     }
 
     pub fn shard_count(&self) -> usize {
@@ -245,17 +228,37 @@ impl K4TableCluster {
         (h.as_bytes()[0] as usize) % self.shard_count()
     }
 
-    /// Reopen all Primary and Follower `Store`s & `TableEngine`s from persisted disk images.
+    /// Rebind stores and engines to the current roles within this process.
+    /// Process recovery uses `open_at` after the previous slab has released its disk locks.
     pub fn restart(&mut self) {
         self.primary_engines.clear();
         self.follower_engines.clear();
         self.primary_stores.clear();
         self.follower_stores.clear();
-        let opened = Self::open_shards(&self.primary_paths, &self.follower_paths, &self.slab);
-        self.primary_stores = opened.primary_stores;
-        self.follower_stores = opened.follower_stores;
-        self.primary_engines = opened.primary_engines;
-        self.follower_engines = opened.follower_engines;
+        for (p_path, f_path) in self.primary_paths.iter().zip(&self.follower_paths) {
+            let p_store = open_store(p_path);
+            let f_store = open_store(f_path);
+            let p_bridge =
+                ReplicatedTableKvBridge::primary(Arc::clone(&p_store), Arc::clone(&f_store));
+            let f_bridge =
+                ReplicatedTableKvBridge::follower(Arc::clone(&p_store), Arc::clone(&f_store));
+            let slab_port = Arc::clone(&self.slab) as Arc<dyn contracts::slab::SlabPort>;
+            let fmt = BranchFrameFormatSource::new_gjbr02();
+            self.primary_engines.push(TableEngine::with_bridge(
+                Arc::clone(&p_store),
+                p_bridge,
+                Arc::clone(&slab_port),
+                fmt.clone(),
+            ));
+            self.follower_engines.push(TableEngine::with_bridge(
+                Arc::clone(&f_store),
+                f_bridge,
+                slab_port,
+                fmt,
+            ));
+            self.primary_stores.push(p_store);
+            self.follower_stores.push(f_store);
+        }
     }
 }
 

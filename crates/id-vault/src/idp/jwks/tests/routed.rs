@@ -5,7 +5,10 @@ use crate::{
     tests::k4::{K4TableCluster, slab_live_extent_count},
 };
 use contracts::table::*;
+use std::{path::Path, process::Command};
 use table::engine::TableEngine;
+
+const RECOVERY_DIR: &str = "JWKS_TEST_RECOVERY_DIR";
 
 struct Router(Arc<K4TableCluster>);
 
@@ -144,7 +147,10 @@ fn check_abort(cluster: &K4TableCluster, client: &Client) -> Result<()> {
 async fn publication_survives_abort_restart_and_follower_promotion() -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
     let ids = h.svc.store.ids;
-    let mut cluster = Arc::new(K4TableCluster::new("jwks")?);
+    if let Some(root) = std::env::var_os(RECOVERY_DIR) {
+        return recover_and_promote(Path::new(&root), ids);
+    }
+    let cluster = Arc::new(K4TableCluster::new("jwks")?);
     assert!(cluster.shard_count() >= 4);
     for engine in &cluster.primary_engines {
         for id in [ids.idp_tokens, ids.vault_kms_audit] {
@@ -184,20 +190,55 @@ async fn publication_survives_abort_restart_and_follower_promotion() -> Result<(
     let committed = storage(&cluster)?;
     let (primaries, followers) = committed.split_at(cluster.shard_count());
     assert!(primaries == followers, "replicas diverged");
-    Arc::get_mut(&mut cluster).unwrap().restart();
-    assert!(storage(&cluster)? == committed);
-    {
-        let client = Client::new(&cluster, ids)?;
-        assert_keys(&client.store, &client.keys, &winner, 2)?;
+    // Drop every engine, store and slab before handing the images to a new process.
+    let dir = Arc::into_inner(cluster).unwrap().dir.unwrap();
+    save_expected(dir.path(), committed, winner)?;
+    let module = module_path!().split_once("::").unwrap().1;
+    for phase in ["recover", "promote", "verify"] {
+        let status = Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!(
+                "{module}::publication_survives_abort_restart_and_follower_promotion"
+            ))
+            .env(RECOVERY_DIR, dir.path())
+            .env("JWKS_TEST_PHASE", phase)
+            .status()?;
+        assert!(status.success(), "failed phase {phase}");
+        // A stale test filter also exits successfully, but cannot produce this receipt.
+        assert!(dir.path().join(phase).is_file());
     }
-    // Reopen only the follower images as writable primaries and reverse replication.
-    let deployment = Arc::get_mut(&mut cluster).unwrap();
-    std::mem::swap(
-        &mut deployment.primary_paths,
-        &mut deployment.follower_paths,
-    );
-    deployment.restart();
+    Ok(())
+}
+
+fn recover_and_promote(root: &Path, ids: VaultTables) -> Result<()> {
+    let phase = std::env::var("JWKS_TEST_PHASE").unwrap();
+    assert!(matches!(phase.as_str(), "recover" | "promote" | "verify"));
+    let expected = model::fs::read_bounded(&root.join("expected.json"), 1 << 20)?;
+    let (committed, kid, digest): (Vec<ShardRows>, String, [u8; 32]) =
+        serde_json::from_slice(&expected).unwrap();
+    let cluster = Arc::new(K4TableCluster::open_at(
+        "jwks",
+        Some(root),
+        phase != "recover",
+    )?);
+    assert_eq!(cluster.shard_count(), 4);
     assert!(storage(&cluster)? == committed);
+    let winner = {
+        let client = Client::new(&cluster, ids)?;
+        let signer = ensure_signing_key(&client.store, &client.keys)?;
+        assert_eq!(signer.0, kid);
+        assert_eq!(blake3::hash(&signer.1).as_bytes(), &digest);
+        assert_keys(
+            &client.store,
+            &client.keys,
+            &signer,
+            if phase == "verify" { 3 } else { 2 },
+        )?;
+        signer
+    };
+    if phase != "promote" {
+        return model::fs::atomic_write(&root.join(phase), b"ok", Some(0o600));
+    }
     let a = Client::new(&cluster, ids)?;
     let b = Client::new(&cluster, ids)?;
     for client in [&a, &b] {
@@ -209,5 +250,15 @@ async fn publication_survives_abort_restart_and_follower_promotion() -> Result<(
     for client in [&a, &b] {
         assert_keys(&client.store, &client.keys, &next, 3)?;
     }
-    Ok(())
+    let after = storage(&cluster)?;
+    let (primary, follower) = after.split_at(cluster.shard_count());
+    assert!(primary == follower);
+    save_expected(root, after, next)?;
+    model::fs::atomic_write(&root.join(phase), b"ok", Some(0o600))
+}
+
+fn save_expected(root: &Path, committed: Vec<ShardRows>, winner: Signer) -> Result<()> {
+    let expected =
+        serde_json::to_vec(&(committed, winner.0, *blake3::hash(&winner.1).as_bytes())).unwrap();
+    model::fs::atomic_write(&root.join("expected.json"), &expected, Some(0o600))
 }

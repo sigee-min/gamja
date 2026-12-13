@@ -338,7 +338,7 @@ mod round2_tests {
             });
             idp.dir.store.table = counter.clone();
             let exchange = || {
-                let result = idp.token_exchange(&token, "web-app", "openid");
+                let result = idp.token_exchange(&token, "web-app", Some("openid"));
                 assert_eq!(counter.reads.swap(0, Ordering::Relaxed), 1);
                 result
             };
