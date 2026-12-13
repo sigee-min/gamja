@@ -14,6 +14,7 @@ import { SessionBoundary } from './SessionBoundary';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
 import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 
+const FunctionsView = lazyView(() => import('@/views/user/functions'));
 const BucketsView = lazyView(() =>
   import('@/views/user/BucketsView').then((m) => ({ default: m.BucketsView })),
 );
@@ -57,7 +58,7 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
   );
 
   const { phase, session } = sessionState;
-  const { inventory, inventorySetters } = useUserInventory({
+  const { inventory, inventoryState, inventorySetters } = useUserInventory({
     phase,
     session,
     onSessionExpired: sessionState.handleSessionExpired,
@@ -158,6 +159,13 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
                 selectedVolumeId={selection.volumeId}
                 onSelectVolumeId={(volumeId) => updateSelection({ volumeId })}
                 onVolumesLoaded={inventorySetters.onVolumesLoaded}
+              />
+            )}
+            {activePage === 'functions' && (
+              <FunctionsView
+                key={session.permissions_revision}
+                csrf={session.csrf_token}
+                buckets={inventoryState.buckets}
               />
             )}
             {activePage === 'webhooks' && (
