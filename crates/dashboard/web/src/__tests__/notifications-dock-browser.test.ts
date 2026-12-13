@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -478,10 +479,13 @@ async function reapChromeProfile(
   rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
+type DevToolsSocket = EventTarget & Pick<WebSocket, 'readyState' | 'send' | 'close'>;
+type ConnectDevTools = (chrome: ChildProcess) => Promise<DevToolsSocket>;
+
 class HeadlessChromeSession {
   private chrome?: ChildProcess;
   private closed?: Promise<void>;
-  private ws?: WebSocket;
+  private ws?: DevToolsSocket;
   private readonly stopped = new AbortController();
   private sessionId = '';
   private nextCommandId = 1;
@@ -494,9 +498,9 @@ class HeadlessChromeSession {
 
   private constructor(private readonly userDataDir: string) {}
 
-  private listen(ws: WebSocket) {
+  private listen(ws: DevToolsSocket) {
     ws.addEventListener('message', (event) => {
-      const payload = JSON.parse(String(event.data)) as {
+      const payload = JSON.parse(String((event as MessageEvent).data)) as {
         id?: number;
         method?: string;
         params?: unknown;
@@ -543,6 +547,7 @@ class HeadlessChromeSession {
     url: string,
     startChrome = spawnChrome,
     timeoutMs = 25_000,
+    connect?: ConnectDevTools,
   ): Promise<HeadlessChromeSession> {
     // Own the profile, process and socket before any asynchronous startup step.
     const session = new HeadlessChromeSession(mkdtempSync(join(tmpdir(), 'gamja-dock-chrome-')));
@@ -555,7 +560,7 @@ class HeadlessChromeSession {
       const stopped = new Promise<never>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
-      await Promise.race([session.start(url, startChrome), stopped]);
+      await Promise.race([session.start(url, startChrome, connect), stopped]);
       return session;
     } catch (err) {
       const pageErrorText = session.pageErrors.length
@@ -575,12 +580,7 @@ class HeadlessChromeSession {
     }
   }
 
-  private async start(url: string, startChrome: typeof spawnChrome): Promise<void> {
-    const chrome = startChrome(this.userDataDir);
-    this.chrome = chrome;
-    // Observe close from spawn: unlike exit, it also waits for the stdio pipes to close.
-    this.closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
-
+  private async connectDevTools(chrome: ChildProcess): Promise<WebSocket> {
     const wsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let stderrText = '';
       let endpointFound = false;
@@ -622,6 +622,21 @@ class HeadlessChromeSession {
         once: true,
       });
     });
+    return ws;
+  }
+
+  private async start(
+    url: string,
+    startChrome: typeof spawnChrome,
+    connect: ConnectDevTools = (chrome) => this.connectDevTools(chrome),
+  ): Promise<void> {
+    const chrome = startChrome(this.userDataDir);
+    this.chrome = chrome;
+    // Observe close from spawn: unlike exit, it also waits for the stdio pipes to close.
+    this.closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
+
+    const ws = await connect(chrome);
+    this.ws = ws;
     this.stopped.signal.throwIfAborted();
     this.listen(ws);
 
@@ -809,10 +824,40 @@ function expectPanelControlsUsable(snapshot: LayoutSnapshot, label: string) {
   }
 }
 
+class NavigationRejectingSocket extends EventTarget implements DevToolsSocket {
+  readonly readyState = WebSocket.OPEN;
+
+  send(data: string) {
+    const { id, method, sessionId, params } = JSON.parse(data);
+    switch (method) {
+      case 'Target.createTarget':
+        return this.respond({ id, result: { targetId: 'target' } });
+      case 'Target.attachToTarget':
+        expect(params.targetId).toBe('target');
+        return this.respond({ id, result: { sessionId: 'attached' } });
+      case 'Page.navigate':
+        expect(sessionId).toBe('attached');
+        expect(params.url).toBe('not a valid URL');
+        return this.respond({ id, error: { message: 'Cannot navigate to invalid URL' } });
+      default:
+        return this.respond({ id, result: {} });
+    }
+  }
+
+  private respond(payload: unknown) {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(payload) }));
+  }
+
+  close() {
+    this.dispatchEvent(new Event('close'));
+  }
+}
+
 async function expectFailedLaunch(options: {
   startChrome: typeof spawnChrome;
   error: RegExp;
   timeout?: number;
+  connect?: ConnectDevTools;
   url?: string;
   expectGroupGone?: boolean;
 }) {
@@ -834,7 +879,7 @@ async function expectFailedLaunch(options: {
   };
   try {
     await expect(
-      HeadlessChromeSession.launch(options.url ?? 'about:blank', trackedSpawn, options.timeout),
+      HeadlessChromeSession.launch(options.url ?? 'about:blank', trackedSpawn, options.timeout, options.connect),
     ).rejects.toThrow(options.error);
     expect(profile).toBeDefined();
     if (chrome) expect(didClose).toBe(true);
@@ -898,7 +943,13 @@ describe('Chrome browser harness startup cleanup', () => {
   it('reaps Chrome and removes its profile when CDP navigation rejects after attachment', async () => {
     await expectFailedLaunch({
       startChrome: spawnChrome,
+      // Keep real process ownership but drive CDP without waiting for Chrome's endpoint.
+      connect: async (chrome) => {
+        await once(chrome, 'spawn');
+        return new NavigationRejectingSocket();
+      },
       url: 'not a valid URL',
+      expectGroupGone: true,
       error: /Cannot navigate to invalid URL/,
     });
   }, 30_000);
