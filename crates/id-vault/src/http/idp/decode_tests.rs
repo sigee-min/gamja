@@ -7,14 +7,13 @@ fn client_decode_moves_uri_and_outer_secret() -> Result<()> {
             let mut body =
                 json!({"tenant":"inner","client_id":"app","redirect_uris":["x".repeat(size)]});
             if wrapped {
-                body["client_secret"] = json!("ignored");
                 body = json!({"tenant":"outer","client":body});
             }
             body["client_secret"] = json!("secret");
             let client = body.get("client").unwrap_or(&body);
             let uri_ptr = client["redirect_uris"][0].as_str().map(str::as_ptr);
             let secret_ptr = req_str(&body, "client_secret")?.as_ptr();
-            let (client, secret) = split_client(body);
+            let (client, secret) = split_client(body)?;
             assert_eq!(req_str(&client, "tenant")?, "inner");
             let input = decode_client(client)?;
             assert_eq!(input.tenant, "inner");
@@ -28,17 +27,22 @@ fn client_decode_moves_uri_and_outer_secret() -> Result<()> {
 
 #[test]
 fn client_decode_preserves_secret_scope_and_validation() -> Result<()> {
-    let (client, secret) =
-        split_client(json!({"client":{"tenant":"t","client_id":"c","client_secret":"ignored"}}));
-    assert!(secret.is_none());
-    assert!(decode_client(client)?.enabled);
+    for invalid in [
+        json!({"client":{"client_secret":"nested"}}),
+        json!({"client":{"client_secret":"nested"},"client_secret":"outer"}),
+        json!({"client_secret":null}),
+        json!({"client_secret":""}),
+        json!({"client_secret":42}),
+    ] {
+        assert!(split_client(invalid).is_err());
+    }
     for body in [
         json!({"client":null,"tenant":"t","client_id":"c"}),
         json!({"tenant":"t","client_id":"c","client_secret_hash":"injected"}),
         json!({"client":{"tenant":42,"client_id":"c"}}),
     ] {
         assert!(matches!(
-            decode_client(split_client(body).0),
+            split_client(body).and_then(|(client, _)| decode_client(client)),
             Err(Error::InvalidArgument(_))
         ));
     }

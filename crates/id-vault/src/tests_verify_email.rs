@@ -859,3 +859,5 @@ async fn directory_email_proof_is_bound_across_scim_and_idp_restarts() -> Result
     }
     Ok(())
 }
+
+mod directory_transactions;

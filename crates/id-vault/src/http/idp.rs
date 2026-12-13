@@ -143,7 +143,10 @@ pub async fn handle_idp_route(
                     .dir
                     .create_group(&req.tenant, &req.group_name, req.principal_tags)
                 {
-                    Ok(g) => json_resp(StatusCode::OK, &g),
+                    Ok(mut g) => {
+                        g.membership_id = None;
+                        json_resp(StatusCode::OK, &g)
+                    }
                     Err(e) => json_error_response(&e),
                 }
             }
@@ -182,7 +185,10 @@ pub async fn handle_idp_route(
         }),
         (Method::POST, "/v1/idp/clients") => Some(match parse_json(body) {
             Ok(v) => {
-                let (client_val, secret) = split_client(v);
+                let (client_val, secret) = match split_client(v) {
+                    Ok(parts) => parts,
+                    Err(e) => return Some(json_error_response(&e)),
+                };
                 let tenant = client_val.get("tenant").and_then(Value::as_str);
                 if let Err(e) = require_operator_or_tenant_iam(
                     svc,
@@ -524,20 +530,22 @@ fn default_true() -> bool {
     true
 }
 
-fn split_client(mut body: Value) -> (Value, Option<String>) {
-    let Some(fields) = body.as_object_mut() else {
-        return (body, None);
-    };
-    // Only the outer secret is used, even when the client is wrapped.
+fn split_client(mut body: Value) -> Result<(Value, Option<String>)> {
+    let invalid = || Error::InvalidArgument("invalid OAuth client secret".into());
+    let fields = body.as_object_mut().ok_or_else(invalid)?;
     let secret = match fields.remove("client_secret") {
-        Some(Value::String(raw)) => Some(raw),
-        _ => None,
+        Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw),
+        None => None,
+        _ => return Err(invalid()),
     };
-    let mut client = fields.remove("client").unwrap_or(body);
-    if let Some(fields) = client.as_object_mut() {
-        fields.remove("client_secret");
+    if fields.contains_key("client_secret_hash")
+        || fields
+            .get("client")
+            .is_some_and(|v| v.get("client_secret").is_some())
+    {
+        return Err(invalid());
     }
-    (client, secret)
+    Ok((fields.remove("client").unwrap_or(body), secret))
 }
 
 fn decode_client(client: Value) -> Result<CreateOAuthClientInput> {

@@ -20,10 +20,10 @@ use crate::{
             UserStatus,
         },
     },
-    tables::{VaultStore, set_ttl},
+    tables::{VaultStore, decode_payload_with_raw, encode_json_item, set_ttl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::{AttributeValue, ConditionExpr};
+use contracts::table::{AttributeValue, TransactWriteAction};
 use model::{Error, Result, crypto::ct_eq, time::now_secs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,6 +90,8 @@ pub struct IssueAuthCodeReq {
 }
 
 struct MintUserReq<'a> {
+    actions: Vec<TransactWriteAction>,
+    expires_at_sec: u64,
     tenant: &'a str,
     user_id: &'a str,
     client_id: &'a str,
@@ -255,32 +257,16 @@ impl OidcIdp {
         if !ct_eq(computed.as_bytes(), rec.code_challenge.as_bytes()) {
             return Err(Error::Unauthorized);
         }
+        let (client, check) = self.dir.enabled_client(&rec.tenant, client_id)?;
         rec.used = true;
-        let exp = Some(rec.expires_at_sec);
-        let cond = unused_condition(&raw_prev);
-        self.store
-            .put_json_if(
-                self.store.ids.idp_tokens,
-                &pk,
-                SK_META,
-                &rec,
-                cond,
-                |item| {
-                    set_ttl(item, exp);
-                    item.insert("used".to_owned(), AttributeValue::Bool(true));
-                },
-            )
-            .map_err(|e| match e {
-                Error::Conflict(_) => Error::Unauthorized,
-                other => other,
-            })?;
-        self.mint_user_tokens(&MintUserReq {
+        let consume = self.consume_action(&pk, &rec, raw_prev, rec.expires_at_sec, None)?;
+        self.mint_user_tokens(MintUserReq {
+            actions: vec![check, consume],
+            expires_at_sec: rec.expires_at_sec,
             tenant: &rec.tenant,
             user_id: &rec.user_id,
-            client_id: &rec.client_id,
-            scope: &self
-                .scope_client(&rec.tenant, &rec.client_id)?
-                .granted_scope(None, &rec.scope, None, None)?,
+            client_id,
+            scope: &client.granted_scope(None, &rec.scope, None, None)?,
             nonce: rec.nonce,
             session_tags: &rec.session_tags,
             existing_family: None,
@@ -294,9 +280,11 @@ impl OidcIdp {
         device_code: &str,
         client_id: &str,
     ) -> Result<TokenResponse> {
-        let grant = device::consume_device_code(&self.store, device_code, client_id)?;
-        let client = self.scope_client(&grant.tenant, client_id)?;
-        self.mint_user_tokens(&MintUserReq {
+        let grant = device::device_grant(&self.store, device_code, client_id)?;
+        let (client, check) = self.dir.enabled_client(&grant.tenant, client_id)?;
+        self.mint_user_tokens(MintUserReq {
+            actions: vec![check, grant.consume],
+            expires_at_sec: grant.expires_at_sec,
             tenant: &grant.tenant,
             user_id: &grant.user_id,
             client_id,
@@ -317,10 +305,12 @@ impl OidcIdp {
         requested: Option<&str>,
     ) -> Result<TokenResponse> {
         let pk = format!("{PK_REFRESH_PREFIX}{refresh_token}");
-        let (mut grant, raw_prev): (StoredRefreshGrant, String) = self
+        let item = self
             .store
-            .get_json_with_raw(self.store.ids.idp_tokens, &pk, SK_META)?
+            .get_item(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
+        let used = item.get("used") == Some(&AttributeValue::Bool(true));
+        let (mut grant, raw_prev): (StoredRefreshGrant, String) = decode_payload_with_raw(item)?;
         let rec = &mut grant.token;
         if rec.client_id != client_id || rec.expires_at_sec <= now_secs() {
             return Err(Error::Unauthorized);
@@ -333,48 +323,53 @@ impl OidcIdp {
         {
             return Err(Error::Unauthorized);
         }
-        if rec.used {
+        if rec.used || used {
             return self.deny_refresh_replay(rec);
         }
-        let client = self.scope_client(&rec.tenant, client_id)?;
+        let (client, check) = self.dir.enabled_client(&rec.tenant, client_id)?;
         let scope = client.granted_scope(requested, &rec.scope, Some(&rec.scope), None)?;
         rec.used = true;
-        let exp = Some(rec.expires_at_sec);
-        let fid = rec.family_id.clone();
-        let cond = unused_condition(&raw_prev);
-        if let Err(err) = self.store.put_json_if(
-            self.store.ids.idp_tokens,
+        let rec = &grant.token;
+        let consume = self.consume_action(
             &pk,
-            SK_META,
             &grant,
-            cond,
-            |item| {
-                set_ttl(item, exp);
-                item.insert("used".to_owned(), AttributeValue::Bool(true));
-                item.insert("gsi_family_id_pk".to_owned(), AttributeValue::S(fid));
-            },
-        ) {
-            if matches!(err, Error::Conflict(_)) {
-                return self.deny_refresh_replay(&grant.token);
-            }
-            return Err(err);
-        }
+            raw_prev,
+            rec.expires_at_sec,
+            Some(&rec.family_id),
+        )?;
+        let live_family = TransactWriteAction::ConditionCheck {
+            table_id: self.store.ids.idp_tokens,
+            key: super::directory::meta_key(fam_rev_pk),
+            condition: auth::scim::user_row_condition(None),
+        };
         let Some(token_purpose @ (TOKEN_PURPOSE_INTERACTIVE | TOKEN_PURPOSE_EXCHANGED)) =
             grant.token_purpose.as_deref()
         else {
             return Err(Error::Unauthorized);
         };
-        let rec = grant.token;
-        self.mint_user_tokens(&MintUserReq {
+        self.mint_user_tokens(MintUserReq {
+            actions: vec![check, live_family, consume],
+            expires_at_sec: rec.expires_at_sec,
             tenant: &rec.tenant,
             user_id: &rec.user_id,
             client_id: &rec.client_id,
             scope: &scope,
             nonce: None,
             session_tags: &rec.session_tags,
-            existing_family: Some(rec.family_id),
+            existing_family: Some(rec.family_id.clone()),
             auth_time: rec.auth_time,
             token_purpose,
+        })
+        .or_else(|err| {
+            if matches!(err, Error::Unauthorized)
+                && self
+                    .store
+                    .get_json::<StoredRefreshGrant>(self.store.ids.idp_tokens, &pk, SK_META)?
+                    .is_some_and(|g| g.token.used && g.token.family_id == rec.family_id)
+            {
+                return self.deny_refresh_replay(rec);
+            }
+            Err(err)
         })
     }
 
@@ -429,8 +424,18 @@ impl OidcIdp {
         }
         let claims = self.verify_access_token(subject_token)?;
         // Audience must be an enabled registered OAuth client in the same tenant.
-        let client = self.scope_client(&claims.tenant, audience)?;
-        let mut resp = self.mint_user_tokens(&MintUserReq {
+        let (client, check) = self.dir.enabled_client(&claims.tenant, audience)?;
+        let mut actions = vec![check];
+        let source = if claims.aud != audience {
+            let (source, check) = self.dir.enabled_client(&claims.tenant, &claims.aud)?;
+            actions.push(check);
+            Some(source)
+        } else {
+            None
+        };
+        let mut resp = self.mint_user_tokens(MintUserReq {
+            actions,
+            expires_at_sec: claims.exp,
             tenant: &claims.tenant,
             user_id: &claims.sub,
             client_id: audience,
@@ -438,7 +443,7 @@ impl OidcIdp {
                 scope,
                 "openid",
                 Some(claims.scope.as_deref().unwrap_or_default()),
-                Some(&self.scope_client(&claims.tenant, &claims.aud)?),
+                Some(source.as_ref().unwrap_or(&client)),
             )?,
             nonce: None,
             session_tags: &BTreeMap::new(),
@@ -469,8 +474,8 @@ impl OidcIdp {
         simulate::simulate_token(self, iam, req)
     }
 
-    fn mint_user_tokens(&self, req: &MintUserReq<'_>) -> Result<TokenResponse> {
-        let user = self
+    fn mint_user_tokens(&self, mut req: MintUserReq<'_>) -> Result<TokenResponse> {
+        let mut user = self
             .dir
             .get_user(req.tenant, req.user_id)?
             .ok_or(Error::Unauthorized)?;
@@ -485,9 +490,9 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
 
-        let (groups, tags) =
-            self.dir
-                .user_groups_and_tags(req.tenant, req.user_id, user.principal_tags)?;
+        let (groups, tags) = self
+            .dir
+            .user_groups_and_tags(req.tenant, req.user_id, &mut user)?;
         let access = ClaimsInput {
             issuer: &self.issuer,
             tenant: req.tenant,
@@ -558,12 +563,22 @@ impl OidcIdp {
             token_purpose: Some(req.token_purpose.to_owned()),
         };
         let rpk = format!("{PK_REFRESH_PREFIX}{refresh}");
-        self.store
-            .put_json_if_absent(self.store.ids.idp_tokens, &rpk, SK_META, &rrec, |item| {
-                set_ttl(item, Some(exp));
-                item.insert("used".to_owned(), AttributeValue::Bool(false));
-                item.insert("gsi_family_id_pk".to_owned(), AttributeValue::S(family_id));
-            })?;
+        let item = encode_json_item(&rpk, SK_META, &rrec, |item| {
+            set_ttl(item, Some(exp));
+            item.insert("used".to_owned(), AttributeValue::Bool(false));
+            item.insert("gsi_family_id_pk".to_owned(), AttributeValue::S(family_id));
+        })?;
+        req.actions.push(TransactWriteAction::Put {
+            table_id: self.store.ids.idp_tokens,
+            item,
+            condition: Some(auth::scim::user_row_condition(None)),
+        });
+        // Signed bytes stay private until consumption, registration checks and
+        // successor publication commit at the same serialization point.
+        if req.expires_at_sec <= now_secs() {
+            return Err(Error::Unauthorized);
+        }
+        self.commit_grant(req.actions)?;
 
         self.audit.record(AuditInput {
             tenant: req.tenant,
@@ -585,20 +600,6 @@ impl OidcIdp {
     }
 }
 
-fn unused_condition(prev_payload: &str) -> ConditionExpr {
-    let expr_attr_values = BTreeMap::from([
-        (":false".to_owned(), AttributeValue::Bool(false)),
-        (
-            ":prev".to_owned(),
-            AttributeValue::S(prev_payload.to_owned()),
-        ),
-    ]);
-    ConditionExpr {
-        expression: "attribute_exists(pk) AND (used = :false OR (attribute_not_exists(used) AND payload = :prev))".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values,
-    }
-}
-
+mod grant;
 #[cfg(test)]
 mod tests;

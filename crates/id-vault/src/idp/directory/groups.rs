@@ -1,11 +1,11 @@
 //! Directory groups, expiring memberships, and effective principal tags.
 
-use super::{DirectoryService, SK_META};
+use super::{DirectoryService, PK_USER_PREFIX, SK_META, UserRecord, UserStatus, check_row};
 use crate::{
     idp::types::{GroupMembership, GroupRecord, validate_principal_tags},
-    tables::{decode_payload, set_ttl},
+    tables::{decode_payload, encode_json_item, set_ttl},
 };
-use contracts::table::AttributeValue;
+use contracts::table::{AttributeValue, TransactWriteAction, TransactWriteReq};
 use model::{
     Error, Result,
     time::{now_ms, now_secs},
@@ -15,7 +15,54 @@ use std::collections::BTreeMap;
 const PK_GROUP_PREFIX: &str = "GROUP#";
 const PK_MEMBER_PREFIX: &str = "MEMBER#";
 
+pub(super) fn new_membership_id() -> Result<[u8; 16]> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+    Ok(id)
+}
+
+fn matches_incarnation(value: Option<&AttributeValue>, expected: Option<[u8; 16]>) -> bool {
+    matches!((value,expected),(Some(AttributeValue::B(id)),Some(expected)) if id.as_slice()==expected)
+}
+
 impl DirectoryService {
+    // Bind an entity to a stable random incarnation on first use. SCIM
+    // preserves extra payload fields. Keep its other fields and indexes intact.
+    fn bind_entity<T: serde::de::DeserializeOwned>(
+        &self,
+        pk: String,
+        validate: impl FnOnce(T) -> Result<Option<[u8; 16]>>,
+    ) -> Result<([u8; 16], TransactWriteAction)> {
+        let table_id = self.store.ids.idp_directory;
+        let mut item = self
+            .store
+            .get_item(table_id, &pk, SK_META)?
+            .ok_or(Error::NotFound)?;
+        let id = validate(decode_payload(&item)?)?;
+        let Some(AttributeValue::S(raw)) = item.get("payload") else {
+            return Err(Error::corruption("missing directory payload"));
+        };
+        if let Some(id) = id {
+            return Ok((id, check_row(table_id, pk, raw)));
+        }
+        let condition = Some(auth::scim::user_row_condition(Some(raw)));
+        let mut payload: serde_json::Value = decode_payload(&item)?;
+        let id = new_membership_id()?;
+        payload["membership_id"] = serde_json::json!(id);
+        item.insert(
+            "payload".into(),
+            AttributeValue::S(serde_json::to_string(&payload).map_err(Error::backend)?),
+        );
+        Ok((
+            id,
+            TransactWriteAction::Put {
+                table_id,
+                item,
+                condition,
+            },
+        ))
+    }
+
     pub fn create_group(
         &self,
         tenant: &str,
@@ -25,6 +72,7 @@ impl DirectoryService {
         validate_principal_tags(&principal_tags)?;
         let now = now_ms();
         let rec = GroupRecord {
+            membership_id: Some(new_membership_id()?),
             tenant: tenant.to_owned(),
             group_name: group_name.to_owned(),
             principal_tags,
@@ -79,19 +127,45 @@ impl DirectoryService {
             granted_at_ms: now_ms(),
         };
         let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
-        self.store.put_json(
-            self.store.ids.idp_directory,
-            &pk,
-            group_name,
-            &mem,
-            |item| {
-                set_ttl(item, expires_at_sec);
-                item.insert(
-                    "gsi_tenant_group_pk".to_owned(),
-                    AttributeValue::S(format!("{tenant}#{group_name}")),
-                );
+        let (uid, user) = self.bind_entity(
+            format!("{PK_USER_PREFIX}{tenant}#{user_id}"),
+            |u: UserRecord| {
+                if u.tenant != tenant || u.user_id != user_id || u.status != UserStatus::Active {
+                    return Err(Error::Unauthorized);
+                }
+                Ok(u.membership_id)
             },
         )?;
+        let (gid, group) = self.bind_entity(
+            format!("{PK_GROUP_PREFIX}{tenant}#{group_name}"),
+            |g: GroupRecord| {
+                if g.tenant != tenant || g.group_name != group_name {
+                    return Err(Error::Unauthorized);
+                }
+                Ok(g.membership_id)
+            },
+        )?;
+        let item = encode_json_item(&pk, group_name, &mem, |item| {
+            set_ttl(item, expires_at_sec);
+            item.insert("user_incarnation".into(), AttributeValue::B(uid.to_vec()));
+            item.insert("group_incarnation".into(), AttributeValue::B(gid.to_vec()));
+            item.insert(
+                "gsi_tenant_group_pk".into(),
+                AttributeValue::S(format!("{tenant}#{group_name}")),
+            );
+        })?;
+        self.store.table.transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                user,
+                group,
+                TransactWriteAction::Put {
+                    table_id: self.store.ids.idp_directory,
+                    item,
+                    condition: None,
+                },
+            ],
+        })?;
         Ok(mem)
     }
 
@@ -101,6 +175,19 @@ impl DirectoryService {
         tenant: &str,
         user_id: &str,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        let user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
+        self.resolve_groups(tenant, user_id, &user)
+    }
+
+    fn resolve_groups(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        user: &UserRecord,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        if user.tenant != tenant || user.user_id != user_id {
+            return Err(Error::Unauthorized);
+        }
         let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
         let table = self.store.ids.idp_directory;
         let now = now_secs();
@@ -124,11 +211,26 @@ impl DirectoryService {
                 return Err(Error::InvalidArgument("invalid group claim value".into()));
             }
             let gpk = format!("{PK_GROUP_PREFIX}{tenant}#{}", mem.group_name);
-            if let Some(grp) = self.store.get_json::<GroupRecord>(table, &gpk, SK_META)? {
-                // Forward membership order makes later groups win on duplicate keys.
-                tags.extend(grp.principal_tags);
-                validate_principal_tags(&tags)?;
+            if user.status != UserStatus::Active
+                || mem.tenant != tenant
+                || mem.user_id != user_id
+                || !matches!(item.get("sk"), Some(AttributeValue::S(sk)) if sk == &mem.group_name)
+                || !matches_incarnation(item.get("user_incarnation"), user.membership_id)
+            {
+                return Err(Error::Unauthorized);
             }
+            let grp = self
+                .store
+                .get_json::<GroupRecord>(table, &gpk, SK_META)?
+                .ok_or(Error::Unauthorized)?;
+            if grp.tenant != tenant
+                || grp.group_name != mem.group_name
+                || !matches_incarnation(item.get("group_incarnation"), grp.membership_id)
+            {
+                return Err(Error::Unauthorized);
+            }
+            tags.extend(grp.principal_tags);
+            validate_principal_tags(&tags)?;
             groups.push(mem.group_name);
             Ok(())
         })?;
@@ -140,10 +242,10 @@ impl DirectoryService {
         &self,
         tenant: &str,
         user_id: &str,
-        user_tags: BTreeMap<String, String>,
+        user: &mut UserRecord,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-        let (groups, mut tags) = self.effective_groups_and_tags(tenant, user_id)?;
-        tags.extend(user_tags);
+        let (groups, mut tags) = self.resolve_groups(tenant, user_id, user)?;
+        tags.append(&mut user.principal_tags);
         validate_principal_tags(&tags)?;
         Ok((groups, tags))
     }

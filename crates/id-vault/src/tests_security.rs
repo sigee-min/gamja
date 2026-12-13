@@ -158,6 +158,12 @@ mod security_tests {
         svc.bootstrap_auto_unseal()?;
         let admin = admin_headers();
         let table = svc.store.ids.idp_directory;
+        svc.dir.create_user(
+            &serde_json::from_value(
+                json!({"tenant":"larch","user_id":"ivy","email":"ivy@larch.test"}),
+            )
+            .unwrap(),
+        )?;
         for (path, pk, sk, mut body, field, valid, invalid) in [
             (
                 "/v1/idp/tenants",
