@@ -439,6 +439,14 @@ impl TablePort for MicroStoreTableRouter {
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        if self.config.enrolled
+            && let Some(first) = req.items.first()
+            && self
+                .get_table_schema(first.table_id())?
+                .is_platform_managed()
+        {
+            return self.coordinate_platform_before(req, before_ms);
+        }
         transport::table_2pc::Table2pcCoordinator::execute_before(
             &super::table_batch::MicroStoreTx2pcResolver(self),
             req,
@@ -516,7 +524,12 @@ impl PartitionDirectoryPort for MicroStoreTableRouter {
     }
 
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.engine_for_table(table_id)?.get_table_schema(table_id)
+        match MicroStoreTableRouter::get_table_schema(self, table_id) {
+            Err(Error::NotFound) if self.config.enrolled && self.decision_routes.has_peers() => {
+                self.remote_platform_schema(table_id)
+            }
+            result => result,
+        }
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {

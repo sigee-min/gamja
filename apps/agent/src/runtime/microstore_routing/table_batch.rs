@@ -105,6 +105,24 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     }
 }
 
+pub(super) fn unique_action_key(
+    action: &TransactWriteAction,
+    schema: &TableSchema,
+    seen_keys: &mut BTreeSet<(TableId, Vec<u8>)>,
+) -> std::result::Result<TableKey, Tx2pcError> {
+    let key = extract_transact_action_key(action, schema)
+        .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+    let composite = key
+        .encode_composite_key()
+        .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+    if !seen_keys.insert((action.table_id(), composite)) {
+        return Err(Tx2pcError::Validation(
+            "Transaction request cannot include multiple operations on one item".into(),
+        ));
+    }
+    Ok(key)
+}
+
 impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
     fn resolve_actions(
         &self,
@@ -127,16 +145,7 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
             let schema = eng
                 .get_table_schema(table_id)
                 .map_err(Tx2pcError::Request)?;
-            let key = extract_transact_action_key(action, &schema)
-                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
-            let composite = key
-                .encode_composite_key()
-                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
-            if !seen_keys.insert((table_id, composite)) {
-                return Err(Tx2pcError::Validation(
-                    "Transaction request cannot include multiple operations on one item".into(),
-                ));
-            }
+            let key = unique_action_key(action, &schema, &mut seen_keys)?;
             // Preflight every key before the first prepare. Persist the same
             // checked partition for redelivery from a remote decision primary.
             let mut partition_id = self.0.config.partition_id;
@@ -258,8 +267,13 @@ impl MicroStoreTableRouter {
 
 type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
 
+#[cfg(test)]
+type AfterPrepare = dyn Fn(&Reservation) -> bool + Send + Sync;
+
 #[derive(Default)]
 pub(super) struct DecisionRoutes {
+    #[cfg(test)]
+    pub(super) after_prepare: OnceLock<Box<AfterPrepare>>,
     leader_term: OnceLock<Box<dyn Fn() -> Result<AuthorityTerm> + Send + Sync>>,
     decision_table: OnceLock<TableId>,
     peer: OnceLock<Box<DecisionPeer>>,
@@ -278,7 +292,11 @@ impl DecisionRoutes {
             .transpose()
     }
 
-    fn remote(&self, group: ReplicaGroupId) -> Result<TableClient> {
+    pub(super) fn has_peers(&self) -> bool {
+        self.peer.get().is_some()
+    }
+
+    pub(super) fn remote(&self, group: ReplicaGroupId) -> Result<TableClient> {
         self.peer
             .get()
             .ok_or_else(|| Error::outcome_unknown("missing 2PC peer directory"))?(group)
@@ -457,7 +475,17 @@ impl MicroStoreTableRouter {
                         let Ok(client) = self.decision_routes.remote(group) else {
                             continue;
                         };
-                        remote = client;
+                        // A guarded remote delivery needs an affirmative
+                        // table classification. Never guess on controller loss.
+                        remote = if r.reservation.commit_before_ms.is_some() && self.config.enrolled
+                        {
+                            let Ok(port) = self.guarded_delivery(client, p, group) else {
+                                continue;
+                            };
+                            port
+                        } else {
+                            client
+                        };
                         &remote
                     }
                     _ => self,
