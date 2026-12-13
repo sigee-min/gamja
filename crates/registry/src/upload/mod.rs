@@ -89,7 +89,11 @@ pub(crate) struct Binding {
 
 impl Binding {
     pub fn verify(&self, state: &State) -> Result<()> {
-        if self.dataset != Some(state.config.dataset.0) || !wire::valid_id(&self.incarnation) {
+        if self.dataset != Some(state.config.dataset.0)
+            || !wire::valid_id(&self.incarnation)
+            || wire::repository(&self.repo).is_err()
+            || !wire::valid_id(&self.id)
+        {
             return Err(Error::unknown());
         }
         Ok(())
@@ -99,7 +103,12 @@ impl Binding {
         storage::active_repo(state, &self.repo, &self.incarnation).map(drop)
     }
     pub fn owns(&self, other: &Binding, key: &str) -> Result<()> {
-        if self != other || !key.starts_with(&format!("upload-data/{}/", self.id)) {
+        if self != other
+            || !key
+                .strip_prefix("upload-data/")
+                .and_then(|tail| tail.split_once('/'))
+                .is_some_and(|(id, leaf)| id == self.id && !leaf.is_empty() && !leaf.contains('/'))
+        {
             return Err(Error::unknown());
         }
         Ok(())
@@ -114,10 +123,10 @@ pub(crate) struct Part {
     pub sha256: String,
     pub object_version: String,
 }
-fn key(id: &str) -> String {
+pub(crate) fn key(id: &str) -> String {
     format!("upload/{id}")
 }
-fn part_key(id: &str, part: u32) -> String {
+pub(crate) fn part_key(id: &str, part: u32) -> String {
     format!("part/{id}/{part:08}")
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +137,21 @@ pub(crate) struct Intent {
     pub bytes: u64,
     #[serde(flatten)]
     pub binding: Binding,
+}
+
+impl Intent {
+    // The queue key is an independent input to cleanup and registration. A
+    // valid payload at another upload's address cannot authorize either.
+    pub(crate) fn verify_location(&self, entry: &str, expires: u64) -> Result<()> {
+        let prefix = format!("intent/{expires:020}/{}/", self.binding.id);
+        if !entry
+            .strip_prefix(&prefix)
+            .is_some_and(|nonce| !nonce.is_empty() && !nonce.contains('/'))
+        {
+            return Err(Error::unknown());
+        }
+        Ok(())
+    }
 }
 
 mod append;

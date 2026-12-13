@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     server::State,
-    upload::{Intent, Part, Upload},
+    upload::{self, Intent, Part, Upload},
     wire::{Error, Result},
 };
 use contracts::table::{
@@ -45,7 +45,10 @@ fn upload_key(key: &str) -> TableKey {
     }
 }
 
-fn upload_item(key: &str, bytes: &[u8], ttl_secs: Option<u64>) -> Result<Item> {
+// Only the registry expiry queue can retire these records. Independent
+// table TTL eviction would lose the evidence needed to recover private
+// objects and release their reservations after an interrupted write.
+fn upload_item(key: &str, bytes: &[u8]) -> Result<Item> {
     if key.len() + bytes.len() > MAX_UPLOAD_ROW_BYTES {
         return Err(Error::new(
             413,
@@ -55,7 +58,7 @@ fn upload_item(key: &str, bytes: &[u8], ttl_secs: Option<u64>) -> Result<Item> {
     }
     let (kind, item_key) = split_kind_key(key);
     let rev = ChunkId::from_bytes(bytes);
-    let mut item = BTreeMap::from([
+    Ok(BTreeMap::from([
         ("record_kind".to_owned(), AttributeValue::S(kind.to_owned())),
         (
             "item_key".to_owned(),
@@ -63,11 +66,7 @@ fn upload_item(key: &str, bytes: &[u8], ttl_secs: Option<u64>) -> Result<Item> {
         ),
         ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
         ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
-    ]);
-    if let Some(ttl) = ttl_secs {
-        item.insert("ttl_secs".to_owned(), AttributeValue::N(ttl.to_string()));
-    }
-    Ok(item)
+    ]))
 }
 
 fn absent_cond() -> ConditionExpr {
@@ -95,9 +94,12 @@ pub(crate) fn load_upload_kv<T: DeserializeOwned>(
     resp.item.as_ref().map(extract_val::<T>).transpose()
 }
 
-fn upload_guard(state: &State, upload: &Upload) -> Result<TransactWriteAction> {
+fn upload_guard(state: &State, key: &str, upload: &Upload) -> Result<TransactWriteAction> {
     let owner = &upload.binding;
     owner.verify(state)?;
+    if key != upload::key(&owner.id) {
+        return Err(Error::unknown());
+    }
     guard(state, &owner.repo, &owner.incarnation)
 }
 
@@ -105,9 +107,9 @@ pub(crate) fn put_intent(
     state: &State,
     key: &str,
     intent: &Intent,
-    ttl_secs: u64,
+    expires: u64,
 ) -> Result<ChunkId> {
-    save_intent(state, key, intent, ttl_secs, absent_cond())
+    save_intent(state, key, intent, expires, absent_cond())
 }
 
 /// Record the actual reservation once streamed length is known. The original
@@ -116,7 +118,7 @@ pub(crate) fn bind_reservation(
     state: &State,
     key: &str,
     intent: &Intent,
-    ttl_secs: u64,
+    expires: u64,
     rev: ChunkId,
 ) -> Result<ChunkId> {
     let original = Intent {
@@ -127,30 +129,31 @@ pub(crate) fn bind_reservation(
     if ChunkId::from_bytes(&encoded(&original)?) != rev {
         return Err(Error::unknown());
     }
-    save_intent(state, key, intent, ttl_secs, rev_cond(rev))
+    save_intent(state, key, intent, expires, rev_cond(rev))
 }
 
 fn save_intent(
     state: &State,
     key: &str,
     intent: &Intent,
-    ttl_secs: u64,
+    expires: u64,
     condition: ConditionExpr,
 ) -> Result<ChunkId> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(intent)?;
     let rev = ChunkId::from_bytes(&bytes);
-    let upload_k = format!("upload/{}", intent.binding.id);
+    intent.verify_location(key, expires)?;
+    let upload_k = upload::key(&intent.binding.id);
     let (upload, upload_rev) =
         load_upload_kv::<Upload>(state, &upload_k)?.ok_or_else(Error::unknown)?;
     upload.binding.owns(&intent.binding, &intent.key)?;
-    if intent.claimed || upload.phase != "active" || upload.expires != ttl_secs {
+    if intent.claimed || upload.phase != "active" || upload.expires != expires {
         return Err(Error::unknown());
     }
     state
         .tables
         .transact_upload(vec![
-            upload_guard(state, &upload)?,
+            upload_guard(state, &upload_k, &upload)?,
             TransactWriteAction::ConditionCheck {
                 table_id: tid,
                 key: upload_key(&upload_k),
@@ -158,7 +161,7 @@ fn save_intent(
             },
             TransactWriteAction::Put {
                 table_id: tid,
-                item: upload_item(key, &bytes, Some(ttl_secs))?,
+                item: upload_item(key, &bytes)?,
                 condition: Some(condition),
             },
         ])
@@ -189,7 +192,7 @@ pub(crate) fn claim_intent(
         .tables
         .transact_upload(vec![TransactWriteAction::Put {
             table_id: state.tables.uploads().map_err(map_table_err)?,
-            item: upload_item(key, &bytes, None)?,
+            item: upload_item(key, &bytes)?,
             condition: Some(rev_cond(rev)),
         }])
         .map_err(map_table_err)?;
@@ -217,7 +220,6 @@ pub(crate) fn put_upload_kv_rev(
     key: &str,
     old_rev: ChunkId,
     value: &Upload,
-    ttl_secs: Option<u64>,
 ) -> Result<ChunkId> {
     let tid = state.tables.uploads().map_err(map_table_err)?;
     let bytes = encoded(value)?;
@@ -225,10 +227,10 @@ pub(crate) fn put_upload_kv_rev(
     state
         .tables
         .transact_upload(vec![
-            upload_guard(state, value)?,
+            upload_guard(state, key, value)?,
             TransactWriteAction::Put {
                 table_id: tid,
-                item: upload_item(key, &bytes, ttl_secs)?,
+                item: upload_item(key, &bytes)?,
                 condition: Some(rev_cond(old_rev)),
             },
         ])
@@ -257,21 +259,29 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
         binding: part.binding.clone(),
     };
     // The transactional delete must consume the exact reservation for this part.
-    if ChunkId::from_bytes(&encoded(&intent)?) != commit.intent_rev {
+    intent.verify_location(commit.intent_k, commit.next.expires)?;
+    let index = commit
+        .next
+        .parts
+        .checked_sub(1)
+        .ok_or_else(Error::unknown)?;
+    if commit.part_k != upload::part_key(&part.binding.id, index)
+        || ChunkId::from_bytes(&encoded(&intent)?) != commit.intent_rev
+    {
         return Err(Error::unknown());
     }
     let part_bytes = encoded(part)?;
     let next_bytes = encoded(commit.next)?;
     let actions = vec![
-        upload_guard(state, commit.next)?,
+        upload_guard(state, commit.upload_k, commit.next)?,
         TransactWriteAction::Put {
             table_id: tid,
-            item: upload_item(commit.upload_k, &next_bytes, Some(commit.next.expires))?,
+            item: upload_item(commit.upload_k, &next_bytes)?,
             condition: Some(rev_cond(commit.upload_rev)),
         },
         TransactWriteAction::Put {
             table_id: tid,
-            item: upload_item(commit.part_k, &part_bytes, Some(commit.next.expires))?,
+            item: upload_item(commit.part_k, &part_bytes)?,
             condition: Some(absent_cond()),
         },
         TransactWriteAction::Delete {
@@ -299,13 +309,13 @@ pub(crate) fn create_upload_tx(
     let actions = vec![
         TransactWriteAction::Put {
             table_id: uploads_id,
-            item: upload_item(upload_k, &bytes, Some(value.expires))?,
+            item: upload_item(upload_k, &bytes)?,
             condition: Some(absent_cond()),
         },
-        upload_guard(state, value)?,
+        upload_guard(state, upload_k, value)?,
         TransactWriteAction::Put {
             table_id: uploads_id,
-            item: upload_item(&exp_key, &[1], Some(value.expires))?,
+            item: upload_item(&exp_key, &[1])?,
             condition: Some(absent_cond()),
         },
     ];
@@ -324,16 +334,16 @@ pub(crate) fn terminal_upload_tx(
     let mut actions = vec![
         TransactWriteAction::Put {
             table_id: uploads_id,
-            item: upload_item(upload_k, &bytes, Some(value.expires))?,
+            item: upload_item(upload_k, &bytes)?,
             condition: Some(rev_cond(old_rev)),
         },
-        upload_guard(state, value)?,
+        upload_guard(state, upload_k, value)?,
     ];
     let gc_key = format!("gc/{}", value.binding.id);
     if value.cleanup < value.parts {
         actions.push(TransactWriteAction::Put {
             table_id: uploads_id,
-            item: upload_item(&gc_key, &[1], None)?,
+            item: upload_item(&gc_key, &[1])?,
             condition: None,
         });
     } else {
@@ -360,7 +370,7 @@ pub(crate) fn cleanup_part_tx(
     let mut actions = vec![
         TransactWriteAction::Put {
             table_id: tid,
-            item: upload_item(upload_k, &bytes, Some(next.expires))?,
+            item: upload_item(upload_k, &bytes)?,
             condition: Some(rev_cond(old_rev)),
         },
         TransactWriteAction::Delete {
