@@ -230,6 +230,15 @@ enum Change {
     Delete(model::DatasetId, String),
 }
 
+impl Change {
+    fn target(&self) -> Result<(model::DatasetId, &str)> {
+        match self {
+            Self::Merge(progress) => target(progress),
+            Self::Delete(dataset, key) => Ok((*dataset, key)),
+        }
+    }
+}
+
 struct Installed {
     incarnation: [u8; 16],
     sequence: u64,
@@ -272,7 +281,7 @@ impl View {
             || false,
             |slots| {
                 for row in slots.iter().flatten() {
-                    if target(&row.progress)?.0 == dataset {
+                    if row.change.target()?.0 == dataset {
                         return Ok(true);
                     }
                 }
@@ -413,21 +422,18 @@ impl View {
                 },
             )?
             .ok_or_else(|| Error::corruption("merge approval missing from projection"))?;
-        let progress = match &row.change {
-            Change::Delete(dataset, key) => {
-                return Ok((
-                    pool.object_storage(*dataset)
-                        .metadata
-                        .stage_native_delete(tx, *dataset, key)?,
-                    true,
-                ));
-            }
-            Change::Merge(progress) => progress,
-        };
-        let (dataset, key) = target(progress)?;
+        let (dataset, key) = row.change.target()?;
         if super::dataset::drop_retired(&mut tx, dataset)? {
             return Ok((tx, true));
         }
+        let Change::Merge(progress) = &row.change else {
+            return Ok((
+                pool.object_storage(dataset)
+                    .metadata
+                    .stage_native_delete(tx, dataset, key)?,
+                true,
+            ));
+        };
         let merge_key = keys::branch_merge_key(&progress.merge_id)?;
         let current = decode_merge_progress(
             &tx.get(&merge_key)?
