@@ -9,14 +9,15 @@ use crate::branch::commit::{
     OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay, lock_two_overlays,
 };
 use branch::{
-    codec::{State, encode_ref},
+    codec::{State, encode_branch_rewrite},
     iter::{RangeScanner, ScanRange},
     keys::{self, HistoryChangeKind, OverlayEntry},
     view::{get_branch_from_snapshot, read_base_at},
 };
 use contracts::branch::{
-    BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchStatus, DiffBranchReq,
-    MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+    BranchDiffEntry, BranchDiffKind, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
+    DiffBranchReq, MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport,
+    MergeStrategy,
 };
 use contracts::storage::KvDurabilityPort;
 use model::{Error, Result};
@@ -223,6 +224,7 @@ pub(super) fn merge_branch(
     pin_cache: &BranchPinPresenceCache,
     req: &MergeBranchReq,
     now_ms: u64,
+    frame_format: BranchFrameFormat,
 ) -> Result<MergeReport> {
     bridge.before_write(0)?;
     let _catalog_guard = lock_catalog();
@@ -233,7 +235,7 @@ pub(super) fn merge_branch(
     };
     let source_entries = collect_branch_overlay(store, &req.source_branch)?;
     let snap = store.snapshot()?;
-    let (mut source_ref, source_state) =
+    let (mut source_ref, source_state, source_format) =
         load_active_branch_in_snap(&snap, &req.source_branch, "source")?;
     let mut target_branch_state = if req.target_branch.is_main() {
         None
@@ -287,7 +289,7 @@ pub(super) fn merge_branch(
             now_ms,
             &mut ops,
         )?
-    } else if let Some((mut tref, mut tstate)) = target_branch_state.take() {
+    } else if let Some((mut tref, mut tstate, target_format)) = target_branch_state.take() {
         apply_merge_to_branch_ops(
             &snap,
             &req.target_branch,
@@ -295,13 +297,14 @@ pub(super) fn merge_branch(
             &mut tstate,
             &source_entries,
             &mut ops,
+            (target_format, frame_format),
         )?
     } else {
         (0, 0)
     };
 
     source_ref.status = BranchStatus::Merged;
-    let encoded_src = encode_ref(&source_ref)?;
+    let encoded_src = encode_branch_rewrite(&source_ref, source_format, frame_format)?;
     ops.push(OwnedKvOp::Put(
         keys::branch_meta_key(&req.source_branch),
         encoded_src,
@@ -344,15 +347,15 @@ fn load_active_branch_in_snap(
     snap: &Snapshot,
     branch_id: &BranchId,
     role: &str,
-) -> Result<(BranchRef, State)> {
-    let branch_ref = get_branch_from_snapshot(snap, branch_id)?;
+) -> Result<(BranchRef, State, BranchFrameFormat)> {
+    let (branch_ref, stored) = branch::view::stored_branch_from_snapshot(snap, branch_id)?;
     if branch_ref.status != BranchStatus::Active {
         return Err(Error::Conflict(
             format!("{role} branch '{branch_id}' is not active").into(),
         ));
     }
     let state = read_internal_state_snap(snap, branch_id, branch_ref.base_generation)?;
-    Ok((branch_ref, state))
+    Ok((branch_ref, state, stored))
 }
 
 fn apply_merge_to_main_ops(
@@ -411,6 +414,7 @@ fn apply_merge_to_branch_ops(
     tstate: &mut State,
     source_entries: &[OverlayRow],
     ops: &mut Vec<OwnedKvOp>,
+    (stored, frame_format): (BranchFrameFormat, BranchFrameFormat),
 ) -> Result<(u64, u64)> {
     let write_gen = tstate
         .last_overlay_gen
@@ -453,7 +457,7 @@ fn apply_merge_to_branch_ops(
         }
     }
     tstate.last_overlay_gen = write_gen;
-    let encoded_tref = encode_ref(tref)?;
+    let encoded_tref = encode_branch_rewrite(tref, stored, frame_format)?;
     ops.push(OwnedKvOp::Put(
         keys::branch_meta_key(target_branch),
         encoded_tref,
@@ -470,7 +474,7 @@ fn check_fast_forward_precondition_snap(
     target_branch: &BranchId,
     source_ref: &BranchRef,
     source_state: State,
-    target_state_opt: Option<&(BranchRef, State)>,
+    target_state_opt: Option<&(BranchRef, State, BranchFrameFormat)>,
 ) -> Result<()> {
     if target_branch.is_main() {
         let current_main_gen = read_main_last_write_gen_snap(snap)?;
@@ -484,7 +488,7 @@ fn check_fast_forward_precondition_snap(
         }
         return Ok(());
     }
-    let Some((tref, tstate)) = target_state_opt else {
+    let Some((tref, tstate, _)) = target_state_opt else {
         return Err(Error::NotFound);
     };
     let same_lineage = source_ref.parent_branch.as_ref() == Some(target_branch);

@@ -16,11 +16,12 @@ use volume::{Snapshot, tree::MAX_SCAN};
 pub use backfill::{
     BackfillOp, BackfillPlan, BackfillReport, BackfillStepReport, DEFAULT_BACKFILL_BATCH,
     backfill_history_index, backfill_history_index_step, backfill_history_index_step_with,
-    backfill_history_index_with, needs_history_index_backfill, plan_backfill_step,
+    backfill_history_index_with, commit_backfill_ops_with, needs_history_index_backfill,
+    plan_backfill_step,
 };
 pub use maintenance::{
     HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
-    min_active_pin_generation, min_retained_history_generation, min_retained_timestamp_generation,
+    min_active_pin_generation,
 };
 pub use prune::{
     DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,

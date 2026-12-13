@@ -52,8 +52,16 @@ fn branch_lock_shard(branch_id: &BranchId) -> usize {
 const HISTORY_OPS_PER_KEY: usize = 2;
 const WRITE_BYTE_LIMIT_ERROR: &str = "table write exceeds the raw byte limit";
 
-fn main_history_active(snap: &Snapshot) -> bool {
-    snap.may_contain_prefix(PIN) || snap.may_contain_prefix(TS)
+fn main_history_active(snap: &Snapshot) -> Result<bool> {
+    // A Bloom false positive would emit a timestamp and keep history active
+    // on subsequent writes. Confirm a live key in the same snapshot first.
+    for prefix in [PIN, TS] {
+        if snap.may_contain_prefix(prefix) && !snap.scan_prefix(prefix, None, 1)?.entries.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct BranchItemWrite<'a> {
@@ -234,7 +242,7 @@ impl TableEngine {
             .snapshot_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let raw_limit = self.store.limits().write_limit().operations;
-        let table_limit = if main_history_active(snap) {
+        let table_limit = if main_history_active(snap)? {
             let overhead = 1 + usize::from(branch::should_stamp_ready_marker(snap)?);
             raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
         } else {
@@ -264,7 +272,7 @@ impl TableEngine {
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let limit = self.store.limits().write_limit().bytes;
         let mut table_ops = tx.staged_table_ops().peekable();
-        let capture_history = main_history_active(snap) && table_ops.peek().is_some();
+        let capture_history = main_history_active(snap)? && table_ops.peek().is_some();
         // Use the bulk estimate as an additional cut for history-bearing CoW chunks.
         // The CoW writer enforces the physical page limit for every commit.
         let mut pages = (capture_history && can_split).then(BulkEstimate::default);
@@ -330,7 +338,7 @@ impl TableEngine {
         let Some(snap) = wtx.snapshot_ref() else {
             return Ok(());
         };
-        if !main_history_active(snap) {
+        if !main_history_active(snap)? {
             return Ok(());
         }
         let snap_gen = snap.generation();
@@ -440,7 +448,15 @@ impl TableEngine {
                 kind: WriteOpKind::PutItem,
             },
             |tx, old_item, logical_old| {
-                apply_branch_transition(tx, &branch_id, &schema, &key, old_item, Some(&req.item))?;
+                apply_branch_transition(
+                    tx,
+                    &branch_id,
+                    &schema,
+                    &key,
+                    old_item,
+                    Some(&req.item),
+                    self.branch_frame_format.current(),
+                )?;
                 compute_put_delete_return(req.return_values, logical_old, Some(&req.item))
             },
         )?;
@@ -501,6 +517,7 @@ impl TableEngine {
                     &req.key,
                     old_item,
                     Some(&new_item),
+                    self.branch_frame_format.current(),
                 )?;
                 Ok(returned)
             },
@@ -546,7 +563,15 @@ impl TableEngine {
             },
             |tx, old_item, logical_old| {
                 if old_item.is_some() {
-                    apply_branch_transition(tx, &branch_id, &schema, &req.key, old_item, None)?;
+                    apply_branch_transition(
+                        tx,
+                        &branch_id,
+                        &schema,
+                        &req.key,
+                        old_item,
+                        None,
+                        self.branch_frame_format.current(),
+                    )?;
                 }
                 compute_put_delete_return(req.return_values, logical_old, None)
             },

@@ -5,9 +5,7 @@ use super::error_mapper::{ApiResult, UserApiError};
 use auth::sts::SigningCredential;
 use auth::{
     Authority,
-    authz::{
-        ActorAuthority, AuthzRequest, MAX_CAPABILITIES_BATCH, UpsertNamespaceInput, UpsertRoleInput,
-    },
+    authz::{ActorAuthority, AuthzRequest, UpsertNamespaceInput, UpsertRoleInput},
     http::front_door::{CsrfOriginGuard, ParsedAuthorization},
 };
 use contracts::authz::Principal;
@@ -137,11 +135,7 @@ pub async fn authorize_http_caller(
             return Err(contracts::QuarantineSet::denied_error());
         }
         let principal_obj = sess.authz_principal().cloned().ok_or(Error::Unauthorized)?;
-        let display_principal = principal_obj
-            .sub()
-            .or_else(|| principal_obj.role_session_name())
-            .unwrap_or_else(|| principal_obj.userid())
-            .to_owned();
+        let display_principal = contracts::branch::BranchOwner::from(&principal_obj).into_inner();
         return Ok(ConsoleHttpAuth {
             principal: display_principal,
             cookie: String::new(),
@@ -171,30 +165,13 @@ pub async fn authorize_http_caller(
 }
 
 /// Evaluate one `(action, resource)` check through `auth::authz::Authorizer`.
+#[cfg(feature = "user")]
 pub(crate) async fn authorize_action(
     authority: &Authority,
     caller: &ConsoleHttpAuth,
     action: &str,
     resource: &str,
 ) -> ApiResult<bool> {
-    if let Some(principal) = caller.authz_principal.clone() {
-        let authorizer = authority.authorizer().clone();
-        let action_owned = action.to_owned();
-        let resource_owned = resource.to_owned();
-        let decision = tokio::task::spawn_blocking(move || {
-            authorizer.authorize(
-                &principal,
-                &AuthzRequest::new(&action_owned, &resource_owned),
-            )
-        })
-        .await
-        .map_err(|_| {
-            UserApiError::Core(Error::ResourceExhausted(
-                "authz evaluation task failed".into(),
-            ))
-        })??;
-        return Ok(decision.is_allow());
-    }
     let results = authorize_batch(
         authority,
         caller,
@@ -212,13 +189,33 @@ pub(crate) async fn require_authorized(
     resource: &str,
     denied_msg: &'static str,
 ) -> ApiResult<()> {
-    if !authorize_action(authority, caller, action, resource).await? {
+    let principal = if let Some(principal) = &caller.authz_principal {
+        principal.clone()
+    } else {
+        ensure_root_admin_role(authority).await?;
+        authority
+            .console_action_principal(&caller.cookie, &caller.csrf_token, console_role(caller))
+            .await?
+    };
+    let id = model::log::current_request_id()
+        .and_then(|id| contracts::RequestId::parse_strict(&id).ok());
+    let authorizer = authority.authorizer().clone();
+    let (action, resource) = (action.to_owned(), resource.to_owned());
+    let decision = authority
+        .run_authz_blocking(move || {
+            let mut req = AuthzRequest::new(&action, &resource);
+            req.request_id = id;
+            authorizer.authorize(&principal, &req)
+        })
+        .await?;
+    if !decision.is_allow() {
         return Err(UserApiError::Forbidden(denied_msg));
     }
     Ok(())
 }
 
 /// Evaluate a batch of `(action, resource)` checks through `auth::authz::Authorizer`.
+#[cfg(feature = "user")]
 pub(crate) async fn authorize_batch(
     authority: &Authority,
     caller: &ConsoleHttpAuth,
@@ -245,10 +242,9 @@ pub(crate) async fn authorize_batch(
     }
 
     ensure_root_admin_role(authority).await?;
-    let role_arn =
-        (caller.principal == "admin").then_some("arn:gamja:iam::root:role/Administrator");
+    let role_arn = console_role(caller);
     let mut allowed = Vec::with_capacity(checks.len());
-    for chunk in checks.chunks(MAX_CAPABILITIES_BATCH) {
+    for chunk in checks.chunks(auth::authz::MAX_CAPABILITIES_BATCH) {
         let chunk_allowed = authority
             .evaluate_session_capabilities(
                 &caller.cookie,
@@ -260,4 +256,8 @@ pub(crate) async fn authorize_batch(
         allowed.extend(chunk_allowed);
     }
     Ok(allowed)
+}
+
+fn console_role(caller: &ConsoleHttpAuth) -> Option<&'static str> {
+    (caller.principal == "admin").then_some("arn:gamja:iam::root:role/Administrator")
 }

@@ -1160,6 +1160,7 @@ fn queued_tier2_tick_rechecks_node_eligibility_before_advancing() -> Result<()> 
         disks,
         16 << 20,
         Some(Arc::clone(&fabric)),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     assert_eq!(router.shards().len(), 4);
     for shard in &router.shards()[..3] {

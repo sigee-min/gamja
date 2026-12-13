@@ -8,7 +8,7 @@ use crate::{
 };
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus, DeleteBranchReq},
-    branch_rpc::{BranchRpcReq, BranchRpcResp},
+    branch_rpc::{BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp},
     table::{
         BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, PartitionDirectoryPort, TableName,
         TableSchema, VectorQueryResp,
@@ -49,6 +49,10 @@ impl BranchRpcHandler for BranchProbe {
             }
             _ => Err(Error::NotFound),
         }
+    }
+
+    fn handle_stack_branch(&self, _: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+        Err(Error::NotFound)
     }
 
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
@@ -121,6 +125,7 @@ impl Fixture {
                     created_at_ms: 2,
                     overlay_key_count: 0,
                     status: BranchStatus::Active,
+                    owner: None,
                 },
                 captured,
             ))),

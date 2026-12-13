@@ -38,6 +38,7 @@ fn verify_read_phase(cluster: &K4TableCluster, follower: bool, title: &str) -> R
     let id = TableId(42);
     let key = tkey("alice", Some(1));
     let batch = BatchGetReq {
+        page_bytes: None,
         tables: vec![BatchGetTableKeys {
             table_id: id,
             keys: vec![key.clone(), tkey("missing", Some(1))],
@@ -62,6 +63,7 @@ fn verify_read_phase(cluster: &K4TableCluster, follower: bool, title: &str) -> R
                 replacement: replacement.clone(),
             }),
             cluster.slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
         .with_schema_fences(&[(id, old)]);
         let result = get(&racing, id, key.clone(), true);

@@ -108,7 +108,7 @@ prost-types = "0.14"
 protoc-bin-vendored = "3"
 quinn = { version = "0.11.12", default-features = false }
 # ZIP central-directory reader. The `zip` crate is unusable here: 8.x has open RustSec
-# advisories and >= 9.4.2 hard-depends on `constant_time_eq`, which deny.toml bans.
+# advisories and >= 9.4.2 hard-depends on `constant_time_eq`, which .config/deny.toml bans.
 rawzip = "0.5.3"
 regex = "1"
 ring = "0.17"
@@ -158,7 +158,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Compose smoke binaries (scripts/ci/smoke_edge.sh, #976): release semantics (no debug
+# Compose smoke binaries (tools/ci/smoke_edge.sh, #976): release semantics (no debug
 # assertions or overflow checks, stripped) at a fraction of the compile cost. 16 is Cargo's
 # default codegen-units, restored from release's 1.
 [profile.ci-smoke]

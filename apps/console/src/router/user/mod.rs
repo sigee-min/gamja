@@ -6,6 +6,7 @@ mod events_stream;
 mod exact;
 mod rdb;
 mod routes;
+mod stack_branches;
 mod tables;
 mod volumes_webhooks;
 
@@ -137,16 +138,19 @@ impl UserRouterState {
         let branch_hdr = parse_branch_header(req.headers())?;
         let as_of_hdr = parse_as_of_header(req.headers())?;
         let last_event_id = events_stream::parse_last_event_id(req.headers())?;
-        if let Some(ref b) = branch_hdr {
-            self.user_ops
-                .validate_user_branch_selector(&auth, Some(b))
-                .await?;
-        }
-
         let normalized_branch = branch_hdr
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != contracts::branch::MAIN_BRANCH);
+        if !matches!(
+            match_domain_route(&path),
+            Some((UserDomain::StackBranches, _))
+        ) && let Some(b) = normalized_branch
+        {
+            self.user_ops
+                .validate_user_branch_selector(&auth, Some(b))
+                .await?;
+        }
 
         if method.is_get() && path == events_stream::USER_EVENTS_STREAM_PATH {
             return self
@@ -208,6 +212,10 @@ impl UserRouterState {
                     ctx.body_bytes,
                 )
                 .await
+            }
+            UserDomain::StackBranches => {
+                ctx.reject_unsupported_branch()?;
+                self.handle_user_stack_branches(ctx).await
             }
             UserDomain::Projections => {
                 ctx.reject_unsupported_branch()?;

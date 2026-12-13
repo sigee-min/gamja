@@ -127,26 +127,19 @@ fn reloaded_ownership_probes_stay_bounded_per_batch() {
 }
 
 #[test]
-fn digest_skips_encoded_buffer() {
-    let input = json!({"data":{"rows":vec!["\n".repeat(4096); 64]}});
-    let normalized = measure(|| {
-        std::hint::black_box(serde_json::to_value(&input).unwrap());
-    });
-    let mut bytes = Vec::new();
-    let encoded = measure(|| bytes = canonical_json_bytes(&input).unwrap());
-    let mut digest = None;
-    let streamed = measure(|| digest = Some(canonical_json_digest(&input).unwrap()));
-    assert_eq!(
-        digest.unwrap().0,
-        model::hex::encode(&model::crypto::sha256(&bytes))
-    );
-    let wire = bytes.len() as u64;
-    assert!(encoded.bytes_total >= normalized.bytes_total + wire);
-    assert!(
-        streamed.bytes_total <= normalized.bytes_total + 1024,
-        "{streamed:?} vs {normalized:?}"
-    );
-    assert!(streamed.bytes_max + wire <= encoded.bytes_max + 1024);
+fn digest_scratch_is_independent_of_payload_length() {
+    let scratch = |size| {
+        let input = json!({"data":{"rows":vec!["\n".repeat(size); 16]}});
+        let bytes = canonical_json_bytes(&input).unwrap();
+        let mut digest = None;
+        let stats = measure(|| digest = Some(canonical_json_digest(&input).unwrap()));
+        assert_eq!(
+            digest.unwrap().0,
+            model::hex::encode(&model::crypto::sha256(&bytes))
+        );
+        (stats.bytes_max, stats.bytes_total)
+    };
+    assert_eq!(scratch(1024), scratch(64 * 1024));
 }
 
 #[tokio::test]
@@ -261,11 +254,10 @@ fn nested_field_allocation_counts() {
         ]);
     }
     // Subtract fixed overhead. Per extra string, the fake describe and
-    // before/after diff allocate three times, then digest normalization
-    // copies those three values. Drift shares the diff. Apply also copies
+    // before/after diff allocate three times. Drift shares the diff. Apply also copies
     // desired data twice for journaling and twice for the fake update.
     // Leave room for runtime bookkeeping, well below one extra deep copy.
-    for (i, (phase, budget)) in [("plan", 6), ("drift", 6), ("apply", 10)]
+    for (i, (phase, budget)) in [("plan", 3), ("drift", 3), ("apply", 7)]
         .into_iter()
         .enumerate()
     {
@@ -275,4 +267,29 @@ fn nested_field_allocation_counts() {
             "{phase}: {extra} extra allocations"
         );
     }
+}
+
+#[test]
+fn canonical_sinks_reject_changed_key_order_on_replay() {
+    #[derive(Default)]
+    struct Alternating(std::cell::Cell<bool>);
+
+    impl serde::Serialize for Alternating {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut entries = [("a", 1), ("b", 2)];
+            if self.0.replace(!self.0.get()) {
+                entries.reverse();
+            }
+            serializer.collect_map(entries)
+        }
+    }
+
+    assert!(matches!(
+        canonical_json_bytes(&Alternating::default()),
+        Err(EngineError::Serialization(_))
+    ));
+    assert!(matches!(
+        canonical_json_digest(&Alternating::default()),
+        Err(EngineError::Serialization(_))
+    ));
 }

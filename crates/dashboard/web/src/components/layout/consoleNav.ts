@@ -8,6 +8,7 @@ import {
   Network,
   Package,
   ShieldCheck,
+  ShieldAlert,
   Webhook,
   Workflow,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ const USER_PAGE_DEFS = [
   { id: 'registry', labelKey: 'nav.registry', icon: Package, keywords: 'oci docker images tags manifests' },
   { id: 'volumes', labelKey: 'nav.block_volumes', icon: Disc, keywords: 'csi pvc snapshots storageclass' },
   { id: 'webhooks', labelKey: 'nav.webhooks', icon: Webhook, keywords: 'events dlq slack discord hmac' },
+  { id: 'denials', labelKey: 'nav.denials', icon: ShieldAlert, keywords: 'access denied iam debug request id' },
   { id: 'credentials', labelKey: 'nav.credentials', icon: KeyRound, keywords: 'sts rbac endpoints tokens account' },
 ] as const satisfies readonly PageDef[];
 

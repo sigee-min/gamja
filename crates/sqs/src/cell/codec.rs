@@ -53,6 +53,8 @@ pub struct StoredMessageRecord {
     pub receipt_gen: u64,
     #[serde(default)]
     pub move_claim: MoveClaim,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<contracts::sqs::ExecutionAdmission>,
     pub group_id: Option<String>,
     pub dedup_id: Option<String>,
     pub sequence_number: Option<String>,
@@ -189,6 +191,8 @@ pub struct StoredMessageRecordRef<'a> {
     pub last_receive_ts_ms: Option<u64>,
     pub receipt_gen: u64,
     pub move_claim: MoveClaim,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<contracts::sqs::ExecutionAdmission>,
     pub group_id: Option<&'a str>,
     pub dedup_id: Option<&'a str>,
     pub sequence_number: Option<&'a str>,
@@ -213,6 +217,7 @@ impl<'a> From<&'a StoredMessageRecord> for StoredMessageRecordRef<'a> {
             last_receive_ts_ms: r.last_receive_ts_ms,
             receipt_gen: r.receipt_gen,
             move_claim: r.move_claim,
+            execution: r.execution,
             group_id: r.group_id.as_deref(),
             dedup_id: r.dedup_id.as_deref(),
             sequence_number: r.sequence_number.as_deref(),
@@ -309,6 +314,12 @@ mod tests {
             first_receive_ts_ms: Some(1_700_000_001_000),
             last_receive_ts_ms: Some(1_700_000_002_000),
             receipt_gen: 3,
+            execution: Some(contracts::sqs::ExecutionAdmission {
+                ordinal: 1,
+                first_ms: 42,
+                last_ms: 42,
+                receipt_gen: 3,
+            }),
             move_claim: MoveClaim::ExternalExact,
             group_id: Some("g1".into()),
             dedup_id: Some("d1".into()),

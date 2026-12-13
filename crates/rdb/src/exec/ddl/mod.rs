@@ -376,6 +376,7 @@ impl RdbEngine {
                 src.branch_id.as_deref(),
                 name,
                 base_seq,
+                self.branch_frame_format.current(),
             )
             .map_err(RdbError::from_model_error)?;
             let dst = DatabaseMeta {

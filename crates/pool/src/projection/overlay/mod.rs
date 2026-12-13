@@ -54,7 +54,10 @@ mod tests {
             64 << 20,
             Limits::default(),
         )?;
-        let (proj, store) = (pool.projection_store(), pool.raw_store());
+        let (proj, store) = (
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()),
+            pool.raw_store(),
+        );
         let receipt =
             pool.blob()
                 .prepare(DatasetId(1), OperationId(7001), &mut Cursor::new(b"hello"))?;
@@ -138,10 +141,12 @@ mod tests {
         let cow_dir = lookup_child(store.snapshot()?, &cow_ref, 1, "dir")?;
         let durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort> =
             std::sync::Arc::new(contracts::storage::NoopKvDurabilityPort);
+        let fmt = contracts::branch::BranchFrameFormatSource::new_gjbr02();
         let created = create_entry_overlay(
             OverlayStoreContext {
                 store: &store,
                 durability: &durability,
+                frame_format: &fmt,
             },
             &cow_ref,
             cow_dir.inode,
@@ -195,7 +200,10 @@ mod tests {
             64 << 20,
             Limits::default(),
         )?;
-        let (proj, store) = (pool.projection_store(), pool.raw_store());
+        let (proj, store) = (
+            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()),
+            pool.raw_store(),
+        );
         let file_name = |i| format!("file-{i:016x}.txt");
         let pid = ProjectionId::parse("merged-scan-limit")?;
         proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
@@ -237,10 +245,12 @@ mod tests {
 
         let durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort> =
             std::sync::Arc::new(contracts::storage::NoopKvDurabilityPort);
+        let fmt = contracts::branch::BranchFrameFormatSource::new_gjbr02();
         let extra = create_entry_overlay(
             OverlayStoreContext {
                 store: &store,
                 durability: &durability,
+                frame_format: &fmt,
             },
             &record,
             ROOT_INODE,

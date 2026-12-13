@@ -86,7 +86,12 @@ fn exercise_split(cluster: &K4TableCluster, shard: usize, round: usize) -> Resul
         releases: AtomicUsize::new(0),
         approvals: parking_lot::Mutex::default(),
     });
-    let engine = TableEngine::with_bridge(store.clone(), meter.clone(), meter.clone());
+    let engine = TableEngine::with_bridge(
+        store.clone(),
+        meter.clone(),
+        meter.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     // Five sparse rows plus the counter fill the first chunk. The sixth row
     // trips the savepoint limit while still inline, isolating probe traffic.
     let mut ops = put_ops(8);

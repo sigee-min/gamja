@@ -1,6 +1,7 @@
 use crate::MetadataStore;
 use crate::format::*;
 use contracts::MetadataPort;
+use contracts::branch_cow::HistoryChangeKind;
 use model::*;
 impl MetadataPort for MetadataStore {
     fn decision_outbox(&self) -> &dyn contracts::DecisionOutbox {
@@ -110,6 +111,15 @@ pub(crate) enum CommitRecordOutcome {
     Rejected(Error),
 }
 
+pub(crate) struct CommitRecordParams<'a> {
+    pub(crate) request: &'a UploadRequest,
+    pub(crate) receipt: &'a PreparedReceipt,
+    pub(crate) condition: ObjectCondition,
+    pub(crate) metadata: &'a [u8],
+    pub(crate) policy: PreconditionRejectionPolicy,
+    pub(crate) capture_cow: bool,
+}
+
 fn check_namespace_precondition(
     current: Option<&CommittedObject>,
     condition: ObjectCondition,
@@ -147,14 +157,17 @@ impl MetadataStore {
         metadata: &[u8],
     ) -> Result<ObjectCommit> {
         for _ in 0..crate::database::COUNTER_CAS_RETRIES {
-            let transaction = self.database.begin_write_for(request.dataset_id.0)?;
+            let (transaction, capture_cow) = self.begin_object_mutation_tx(request.dataset_id)?;
             let CommitRecordOutcome::Committed(committed) = self.commit_object_record_in(
                 &transaction,
-                request,
-                receipt,
-                condition,
-                metadata,
-                PreconditionRejectionPolicy::KeepPending,
+                CommitRecordParams {
+                    request,
+                    receipt,
+                    condition,
+                    metadata,
+                    policy: PreconditionRejectionPolicy::KeepPending,
+                    capture_cow,
+                },
             )?
             else {
                 unreachable!("KeepPending returns precondition rejections directly as Err");
@@ -179,12 +192,16 @@ impl MetadataStore {
     pub(crate) fn commit_object_record_in(
         &self,
         transaction: &kv::WriteTransaction<'_>,
-        request: &UploadRequest,
-        receipt: &PreparedReceipt,
-        condition: ObjectCondition,
-        metadata: &[u8],
-        policy: PreconditionRejectionPolicy,
+        params: CommitRecordParams<'_>,
     ) -> Result<CommitRecordOutcome> {
+        let CommitRecordParams {
+            request,
+            receipt,
+            condition,
+            metadata,
+            policy,
+            capture_cow,
+        } = params;
         request.validate()?;
         validate_meta(metadata)?;
         if receipt.dataset_id != request.dataset_id || receipt.operation_id != request.operation_id
@@ -220,10 +237,36 @@ impl MetadataStore {
             Outcome::Pending => {}
         }
         let mut objects = transaction.open_table(OBJECTS)?;
-        let current = objects
-            .get(namespace_key.as_slice())?
-            .map(|value| decode_object(value.value(), request.dataset_id, &request.key))
-            .transpose()?;
+        let (current, preimage) = match objects.get(namespace_key.as_slice())? {
+            Some(value) => {
+                let raw = value.value();
+                let decoded = decode_object(raw, request.dataset_id, &request.key)?;
+                let pre = if capture_cow {
+                    Some(crate::cow::ObjectPreimage::from_raw(
+                        request.dataset_id,
+                        &request.key,
+                        Some(raw),
+                        HistoryChangeKind::Put,
+                    )?)
+                } else {
+                    None
+                };
+                (Some(decoded), pre)
+            }
+            None => {
+                let pre = if capture_cow {
+                    Some(crate::cow::ObjectPreimage::from_raw(
+                        request.dataset_id,
+                        &request.key,
+                        None,
+                        HistoryChangeKind::Put,
+                    )?)
+                } else {
+                    None
+                };
+                (None, pre)
+            }
+        };
         let generation = match check_namespace_precondition(
             current.as_ref(),
             condition,
@@ -252,6 +295,9 @@ impl MetadataStore {
         objects.insert(namespace_key.as_slice(), bytes.as_slice())?;
         operations.insert(key.as_slice(), bytes.as_slice())?;
         drop((objects, operations));
+        if let Some(pre) = preimage {
+            self.stage_cow_preimages(transaction, &[pre])?;
+        }
         let delta = contracts::ops::signed_usage_delta(receipt.logical_bytes, prev_size);
         self.stage_dataset_bytes_delta(transaction, request.dataset_id, delta)?;
         record

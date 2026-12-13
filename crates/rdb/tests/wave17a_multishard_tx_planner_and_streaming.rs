@@ -252,6 +252,7 @@ impl FourShardFixture {
         let tbl_engine = Arc::new(TableEngine::new(
             cat_store,
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> =
             Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
@@ -265,6 +266,7 @@ impl FourShardFixture {
             platform,
             None,
             config,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         (stores, engine)
     }

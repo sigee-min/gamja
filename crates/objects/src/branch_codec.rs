@@ -3,15 +3,16 @@
 use contracts::{
     BlobPort, NamespacePort,
     branch::{BRANCH_RECEIPT_MAGIC, BranchSelector},
-    shard::ReadBody,
-    validation::validate_object_key_len,
+    branch_cow::{
+        BRANCH_OBJ_RECORD_MAGIC, BRANCH_OBJ_TAG_DELETED, branch_obj_key, branch_obj_prefix,
+        encode_deleted_object_entry, encode_object_preimage_bytes,
+    },
 };
-use model::{ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, PreparedReceipt, Result};
-use std::{io::Write, sync::Arc};
+use model::{
+    ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
+};
 
-const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
-const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::BranchObjectRecord.as_8();
-const TAG_DELETED: u8 = 0;
+const TAG_DELETED: u8 = BRANCH_OBJ_TAG_DELETED;
 
 /// `BlobPort` adapter with `Send + Sync` bounds required by `ReadBody` and `ObjectService`.
 pub trait SyncBlobPort: BlobPort + Send + Sync {}
@@ -42,55 +43,42 @@ pub(crate) enum BranchObjectEntry {
 }
 
 pub(crate) fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
-    let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9);
-    out.extend_from_slice(BRANCH_OBJ_PREFIX);
-    out.extend_from_slice(&dataset.0.to_be_bytes());
-    out.push(b'/');
-    out
+    branch_obj_prefix(dataset)
 }
 
 pub(crate) fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
-    validate_object_key_len(key)?;
-    let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9 + key.len());
-    out.extend_from_slice(BRANCH_OBJ_PREFIX);
-    out.extend_from_slice(&dataset.0.to_be_bytes());
-    out.push(b'/');
-    out.extend_from_slice(key.as_bytes());
-    Ok(out)
+    branch_obj_key(dataset, key)
 }
 
 pub(crate) fn encode_deleted_entry() -> Vec<u8> {
-    let mut out = Vec::with_capacity(BRANCH_OBJ_RECORD_MAGIC.len() + 1);
-    out.extend_from_slice(BRANCH_OBJ_RECORD_MAGIC);
-    out.push(TAG_DELETED);
-    out
+    encode_deleted_object_entry()
+}
+
+/// Encode the internal KV branch key (`\x82obj/<dataset_be8>/<key>`) for an object.
+pub fn encode_branch_object_key_bytes(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
+    branch_obj_key(dataset, key)
+}
+
+/// Encode an object's pre-mutation state for `\x82branch_hist/` COW history:
+/// - `None` (object did not exist before the `main` write) -> [`BranchObjectEntry::Deleted`]
+/// - `Some(info)` (existing blob object overwritten/deleted on `main`) -> receipt + metadata header
+pub fn encode_object_preimage(info: Option<&ObjectInfo>) -> Result<Vec<u8>> {
+    let Some(info) = info else {
+        return encode_object_preimage_bytes(None);
+    };
+    let ObjectReference::Blob(receipt) = &info.reference else {
+        return Err(Error::InvalidArgument(
+            "COW branch pre-image requires a native blob object".into(),
+        ));
+    };
+    encode_object_preimage_bytes(Some((receipt, &info.application_metadata)))
 }
 
 pub(crate) fn encode_receipt_entry_meta(
     modified_secs: Option<u64>,
     application_metadata: &[u8],
 ) -> Result<Vec<u8>> {
-    model::validate_meta(application_metadata)?;
-    let mut out = Vec::with_capacity(1 + 8 + 4 + application_metadata.len());
-    match modified_secs {
-        Some(ts) => {
-            out.push(1);
-            out.extend_from_slice(&ts.to_be_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0u64.to_be_bytes());
-        }
-    }
-    out.extend_from_slice(
-        &model::binary::checked_u32_len(
-            application_metadata.len(),
-            "branch receipt application metadata",
-        )?
-        .to_be_bytes(),
-    );
-    out.extend_from_slice(application_metadata);
-    Ok(out)
+    contracts::branch_cow::encode_receipt_entry_meta(modified_secs, application_metadata)
 }
 
 fn decode_receipt_payload_bytes(raw: &[u8]) -> Result<Option<(PreparedReceipt, &[u8])>> {
@@ -184,26 +172,14 @@ pub(crate) fn entry_to_object_info(
     }
 }
 
-pub(crate) struct ReceiptReadBody {
-    pub(crate) blob: Arc<dyn SyncBlobPort>,
-    pub(crate) receipt: PreparedReceipt,
-}
-
-impl ReadBody for ReceiptReadBody {
-    fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
-        offset
-            .checked_add(length)
-            .filter(|&end| end <= self.receipt.logical_bytes)
-            .ok_or_else(|| Error::InvalidArgument("read exceeds object size".into()))?;
-        self.blob.read_range(&self.receipt, offset, length, output)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use model::{OperationDecision, OperationId};
-    use std::io::Read;
+    use std::{
+        io::{Read, Write},
+        sync::Arc,
+    };
 
     struct MemoryBlob(Vec<u8>);
 
@@ -295,10 +271,12 @@ mod tests {
         assert_eq!(info.size, payload.len() as u64);
         assert_eq!(info.application_metadata, b"meta-v1");
 
+        let ObjectReference::Blob(decoded_receipt) = info.reference else {
+            panic!("decoded branch entry must preserve the Blob receipt");
+        };
+        assert_eq!(decoded_receipt, receipt);
         let mut out = Vec::new();
-        Box::new(ReceiptReadBody { blob, receipt })
-            .copy(8, 6, &mut out)
-            .unwrap();
+        blob.read_range(&decoded_receipt, 8, 6, &mut out).unwrap();
         assert_eq!(out, &payload[8..14]);
     }
 }

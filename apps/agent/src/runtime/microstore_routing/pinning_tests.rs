@@ -114,6 +114,7 @@ impl TestFixture {
             disks,
             16 << 20,
             Some(fabric),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards_guard = router.shards();
         let mut specs: Vec<(&pool::approval::Owner, usize)> =
@@ -512,6 +513,7 @@ fn branch_scope_lookups_fail_closed_and_preserve_confirmed_miss_routes() -> Resu
             parent_branch: None,
             scope,
             as_of: None,
+            owner: None,
         })?;
         let owning_shard = fx
             .router
@@ -559,6 +561,7 @@ fn branch_scope_lookups_fail_closed_and_preserve_confirmed_miss_routes() -> Resu
             parent_branch: None,
             scope,
             as_of: None,
+            owner: None,
         });
         assert_eq!(
             result

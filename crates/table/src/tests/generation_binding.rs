@@ -343,8 +343,12 @@ fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
                 competitor: Default::default(),
                 approvals: Default::default(),
             });
-            let engine =
-                TableEngine::with_bridge(primary.clone(), gate.clone(), cluster.slab.clone());
+            let engine = TableEngine::with_bridge(
+                primary.clone(),
+                gate.clone(),
+                cluster.slab.clone(),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+            );
             engine.create_table(&simple_schema(old, name.as_str(), "pk", false))?;
             for id in [active, discarded] {
                 engine.create_hidden_generation_table(

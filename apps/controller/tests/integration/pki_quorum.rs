@@ -287,6 +287,60 @@ fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
 }
 
 #[test]
+fn shield_cli_and_console_race_then_reject_stale_write_on_new_leader() -> Result<()> {
+    use contracts::security_shield::ShieldPolicyUpdate;
+    let dir = tempfile::tempdir()?;
+    let (configs, listeners, init) = build_three_node_cluster(dir.path(), "shield-policy-race")?;
+    let (mut nodes, leader, seeds, _) = start_three_nodes(&configs, listeners)?;
+    let cli = mk_admin(seeds.clone(), &init)?;
+    let (_, _, console) = enroll_peer(&cli, &seeds, PeerRole::Console, "shield-console")?;
+    let observed = cli.shield_status()?;
+    let mut left = ShieldPolicyUpdate {
+        expected_policy_revision: observed.policy_revision,
+        policy: observed.policy,
+    };
+    let mut right = left.clone();
+    left.policy.exempt_buckets = vec!["nightly-onyx-319".into()];
+    right.policy.exempt_buckets = vec!["glacier-iris-813".into()];
+    let barrier = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            barrier.wait();
+            cli.shield_update_policy(&left)
+        });
+        barrier.wait();
+        let result = console.shield_update_policy(&right);
+        (writer.join().unwrap(), result)
+    });
+    let winner = match results {
+        (Ok(reply), Err(Error::Conflict(_))) => {
+            assert_eq!(reply.policy, left.policy);
+            reply
+        }
+        (Err(Error::Conflict(_)), Ok(reply)) => {
+            assert_eq!(reply.policy, right.policy);
+            reply
+        }
+        other => panic!("expected exactly one successful policy update: {other:?}"),
+    };
+    drop(nodes[leader].take().unwrap());
+    let next = wait_for_leader(
+        &nodes,
+        election_timing::worst_case_failover(&configs[leader]),
+    )
+    .unwrap();
+    let client = mk_admin(vec![seeds[next].clone()], &init)?;
+    assert!(matches!(
+        client.shield_update_policy(&left),
+        Err(Error::Conflict(_))
+    ));
+    let status = client.shield_status()?;
+    assert_eq!(status.policy_revision, winner.policy_revision);
+    assert_eq!(status.policy, winner.policy);
+    Ok(())
+}
+
+#[test]
 fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_closed() -> Result<()>
 {
     let dir = tempfile::tempdir()?;

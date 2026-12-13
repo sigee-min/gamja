@@ -1176,7 +1176,11 @@ fn cold_bytes_reopen_and_dense_prune_preserve_other_index() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    let engine = TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert_eq!(
         engine.vector_perf_metrics().cold_lrc_segment_bytes,
         a.segment_bytes
@@ -1249,15 +1253,19 @@ fn cold_bytes_reopen_and_sparse_prune_and_table_delete() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    let engine = TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     assert_eq!(
         engine.vector_perf_metrics().cold_lrc_segment_bytes,
         seal.segment_bytes
     );
     let cold = load_cold_sparse_manifest_snap(&store.snapshot()?, slab.as_ref(), table, index_id)?
         .expect("reopened sparse index must have a cold manifest");
-    let first = cold.buckets[&keys::sparse_bucket_id(1)];
-    let second = cold.buckets[&keys::sparse_bucket_id(2)];
+    let first = cold.buckets[&keys::sparse_bucket_id(1)][0];
+    let second = cold.buckets[&keys::sparse_bucket_id(2)][0];
 
     del(&engine, table, tkey("pk", Some(1)))?;
     assert_eq!(

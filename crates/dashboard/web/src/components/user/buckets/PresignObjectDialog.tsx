@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Copy } from 'lucide-react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -71,11 +71,12 @@ export function PresignObjectDialog({
       setResult(res);
       toast(t('buckets.presign_generated', undefined, locale), 'success');
     } catch (err) {
-      toast(
+      toastFailure(
+        toast,
         err instanceof ApiError
           ? t('buckets.presign_unavailable', { status: err.status }, locale)
           : t('buckets.presign_failed', undefined, locale),
-        'error',
+        err,
       );
     } finally {
       setBusy(false);

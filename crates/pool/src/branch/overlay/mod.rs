@@ -7,7 +7,7 @@ pub(crate) use write::OverlayMutation;
 
 use crate::approval::Runtime;
 use contracts::{
-    branch::{AsOfPoint, BranchId},
+    branch::{AsOfPoint, BranchFrameFormatSource, BranchId},
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::Result;
@@ -19,14 +19,21 @@ use volume::{Snapshot, Store};
 pub struct BranchOverlayView {
     inner: branch::OverlayView,
     bridge: Arc<dyn KvDurabilityPort>,
+    frame_format: BranchFrameFormatSource,
 }
 
 impl BranchOverlayView {
     /// Open a view for `branch_id` (optionally pinned to `as_of`).
-    pub fn open(store: Arc<Store>, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
+    pub fn open(
+        store: Arc<Store>,
+        branch_id: &BranchId,
+        as_of: Option<AsOfPoint>,
+        frame_format: BranchFrameFormatSource,
+    ) -> Result<Self> {
         Ok(Self {
             inner: branch::OverlayView::open(store, branch_id, as_of)?,
             bridge: Arc::new(NoopKvDurabilityPort),
+            frame_format,
         })
     }
 
@@ -46,6 +53,7 @@ impl BranchOverlayView {
         Ok(Self {
             inner: self.inner.with_base_snapshot(base)?,
             bridge: self.bridge,
+            frame_format: self.frame_format,
         })
     }
 

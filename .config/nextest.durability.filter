@@ -3,7 +3,7 @@
 # Both `profile.durability.default-filter` and `profile.fast.default-filter` (`all() - (<this>)`)
 # in `.config/nextest.toml` are generated mechanically from this file.
 # After editing this file, regenerate `.config/nextest.toml` with:
-#   bash scripts/ci/sync_nextest_filters.sh --write
+#   bash tools/ci/sync_nextest_filters.sh --write
 (package(volume) & binary(integration) & (
     test(/^commit_metrics::/)
   | test(/^device_faults::/)
@@ -72,5 +72,5 @@
   | test(/^shared_approval::/)
   | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
 ))
-| (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds))
+| (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_restart_zero_reembeds))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))

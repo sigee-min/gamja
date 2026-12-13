@@ -35,6 +35,7 @@ impl FunctionAuthzEvaluator for StubAuthz {
         &'a self,
         _caller: &'a UserHttpAuth,
         function_arn: &'a str,
+        _required: bool,
     ) -> Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>> {
         let err = self.force_error;
         let allowed = self.allowed_arns.contains(function_arn);

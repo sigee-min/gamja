@@ -328,7 +328,7 @@ fn k8s_enrollment_allows_helm_agent_pod_ip_bound_to_peer_addr_and_rejects_spoofe
         next_serial: 2,
     };
 
-    // Exact effective inputs from deploy/helm/templates/agent-statefulset.yaml:74 + configmap.yaml:45:
+    // Exact effective inputs from tools/deploy/helm/templates/agent-statefulset.yaml:74 + configmap.yaml:45:
     // GAMJA_NODE_ID=metadata.name, GAMJA_CERT_IPS=status.podIP, dns_names=[<fullname>-agent, <fullname>-agent-headless].
     let pod_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 17));
     let helm_agent_req = build_enroll_req(

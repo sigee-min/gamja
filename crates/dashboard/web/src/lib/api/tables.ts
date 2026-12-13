@@ -11,7 +11,7 @@ import type {
   TableItemsResponse,
   UserTablesResponse,
 } from '../types';
-import { fetchJson, fetchRequiredArray, jsonPost, type RequestOptions, withNotFoundFallback } from './client';
+import { fetchJson, fetchRequiredArray, jsonPost, type RequestOptions } from './client';
 
 function withTableTimeTravel(options: RequestOptions): Record<string, unknown> {
   return {
@@ -123,15 +123,11 @@ export const userHybridSearchTable = (
   csrf: string,
   options: RequestOptions = {},
 ): Promise<HybridSearchResponse> =>
-  withNotFoundFallback(
-    () =>
-      jsonPost<HybridSearchResponse>(
-        `/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`,
-        payload,
-        csrf,
-        options,
-      ),
-    () => hybridSearchTable(tableName, payload, csrf, options),
+  jsonPost<HybridSearchResponse>(
+    `/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`,
+    payload,
+    csrf,
+    options,
   );
 
 export const userMultiVecSearchTable = (
@@ -140,15 +136,11 @@ export const userMultiVecSearchTable = (
   csrf: string,
   options: RequestOptions = {},
 ): Promise<MultiVecSearchResponse> =>
-  withNotFoundFallback(
-    () =>
-      jsonPost<MultiVecSearchResponse>(
-        `/console/api/user/tables/${encodeURIComponent(tableName)}/multivec-search`,
-        payload,
-        csrf,
-        options,
-      ),
-    () => multiVecSearchTable(tableName, payload, csrf, options),
+  jsonPost<MultiVecSearchResponse>(
+    `/console/api/user/tables/${encodeURIComponent(tableName)}/multivec-search`,
+    payload,
+    csrf,
+    options,
   );
 
 function autoRagQueryString(bucket?: string): string {

@@ -348,7 +348,11 @@ impl QueryReq {
             ));
         }
         if let Some(start) = &self.exclusive_start_key {
-            start.validate()?;
+            if self.index_name.is_some() {
+                start.validate_query_cursor()?;
+            } else {
+                start.validate()?;
+            }
         }
         Ok(())
     }

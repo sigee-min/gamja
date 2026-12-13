@@ -13,7 +13,7 @@ use contracts::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeSet, fmt, sync::LazyLock};
+use std::{collections::BTreeSet, fmt, sync::LazyLock};
 
 pub const MAX_RESOURCES: usize = 500;
 
@@ -81,13 +81,13 @@ pub(super) fn pointer(parent: &str, field: &str) -> String {
 }
 
 #[derive(Default)]
-struct Validator {
+struct Validator<'a> {
     errors: Vec<SpecError>,
     graph: Graph,
-    count: usize,
+    parsed: std::slice::Iter<'a, Option<Value>>,
 }
 
-impl Validator {
+impl Validator<'_> {
     fn error(&mut self, path: &str, kind: SpecErrorKind, message: impl Into<String>) {
         self.errors.push(SpecError::new(path, kind, message));
     }
@@ -131,7 +131,6 @@ impl Validator {
 
     fn resource(&mut self, parent: &str, logical: &str) -> String {
         let path = pointer(parent, logical);
-        self.count += 1;
         self.graph.add(&path);
         path
     }
@@ -163,10 +162,10 @@ impl Validator {
     fn policy(&mut self, policy: &PolicyDocument, path: &str, owner: &str) {
         let inline = matches!(policy, PolicyDocument::Object(_));
         let document = match policy {
-            PolicyDocument::Object(value) => Cow::Borrowed(value),
-            PolicyDocument::JsonString(raw) => match serde_json::from_str::<Value>(raw) {
-                Ok(value) => Cow::Owned(value),
-                Err(_) => {
+            PolicyDocument::Object(value) => value,
+            PolicyDocument::JsonString(_) => match self.parsed.next() {
+                Some(Some(value)) => value,
+                _ => {
                     self.error(
                         path,
                         SpecErrorKind::InvalidPolicy,
@@ -549,7 +548,24 @@ static SECRET_VALUE: LazyLock<Regex> =
 
 /// Validate all independent stack invariants and collect deterministic diagnostics.
 pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
-    let mut validator = Validator::default();
+    if spec.resource_count() > MAX_RESOURCES {
+        return Err(vec![SpecError::new(
+            "",
+            SpecErrorKind::TooManyResources,
+            "stack exceeds 500 resources",
+        )]);
+    }
+    let parsed = super::size::check(spec).map_err(|_| {
+        vec![SpecError::new(
+            "",
+            SpecErrorKind::InputTooLarge,
+            "canonical stack TOML exceeds 1 MiB",
+        )]
+    })?;
+    let mut validator = Validator {
+        parsed: parsed.iter(),
+        ..Validator::default()
+    };
     if validate_segment_id(&spec.name).is_err() {
         validator.error("/name", SpecErrorKind::InvalidName, "invalid stack name");
     }
@@ -565,24 +581,11 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     validator.data_resources(spec);
     validator.execution_resources(spec);
     validator.identity_resources(spec);
-    if validator.count > MAX_RESOURCES {
-        validator.error(
-            "",
-            SpecErrorKind::TooManyResources,
-            "stack exceeds 500 resources",
-        );
-    }
-    if super::to_toml(spec).len() > super::MAX_SPEC_BYTES {
-        validator.error(
-            "",
-            SpecErrorKind::InputTooLarge,
-            "canonical stack TOML exceeds 1 MiB",
-        );
-    }
     validator.graph.check(&mut validator.errors);
     if validator.errors.is_empty() {
         let mut validated = spec.clone();
-        super::codec::canonicalize_policies(&mut validated);
+        let mut parsed = parsed.into_iter();
+        super::codec::canonicalize_policies(&mut validated, |_| parsed.next().flatten());
         Ok(ValidatedStack(validated))
     } else {
         validator.errors.sort_by(|a, b| a.path.cmp(&b.path));

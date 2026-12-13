@@ -161,6 +161,38 @@ async fn async_retry_exhaustion_delivers_on_failure_sqs_destination() {
 
 #[tokio::test]
 async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
+    let fixture = expired_fixture(Some(ALLOWED_DEST_ARN)).await;
+    let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
+    assert_eq!(
+        arn.as_str(),
+        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
+    );
+    assert!(fixture.queue_stub.attempts.lock().is_empty());
+    assert_eq!(record["requestContext"]["requestId"], "expired-req-1");
+    assert_eq!(record["requestContext"]["condition"], "EventAgeExceeded");
+    assert_eq!(record["requestContext"]["approximateInvokeCount"], 0);
+    assert_eq!(record["responsePayload"], Value::Null);
+}
+
+#[tokio::test]
+async fn expiry_before_admission_leaves_default_dlq_attempt_times_unset() {
+    let fixture = expired_fixture(None).await;
+    let response = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({"function":"async-expired"})),
+            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
+        )
+        .await;
+    assert_status(&response, StatusCode::OK);
+    let failure = &json_body(&response)["dead_letters"][0]["failure"];
+    assert_eq!(failure["attempts"], 0);
+    assert_eq!(failure["first_attempt_ms"], 0);
+    assert_eq!(failure["last_attempt_ms"], 0);
+}
+
+async fn expired_fixture(destination: Option<&str>) -> Fixture {
     let fixture = Fixture::start(PassRole::Lambda).await;
     assert_status(
         &fixture
@@ -183,9 +215,9 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
                 Some(json!({
                     "MaximumRetryAttempts": 2,
                     "MaximumEventAgeInSeconds": 60,
-                    "DestinationConfig": {
-                        "OnFailure": { "Destination": ALLOWED_DEST_ARN }
-                    }
+                    "DestinationConfig": destination.map_or_else(|| json!({}), |arn| json!({
+                        "OnFailure": { "Destination": arn }
+                    }))
                 })),
                 &[],
             )
@@ -210,19 +242,10 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
         .await
         .unwrap();
 
-    wait_for(Duration::from_secs(10), || {
-        !fixture.sqs_deliveries.lock().is_empty()
-    })
-    .await;
-    let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
-    assert_eq!(
-        arn.as_str(),
-        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
-    );
-    assert_eq!(record["requestContext"]["requestId"], "expired-req-1");
-    assert_eq!(record["requestContext"]["condition"], "EventAgeExceeded");
-    assert_eq!(record["requestContext"]["approximateInvokeCount"], 0);
-    assert_eq!(record["responsePayload"], Value::Null);
+    let history = acknowledged_history(&fixture, "async-expired").await;
+    assert!(history.is_empty());
+    assert_eq!(*fixture.queue_stub.acknowledged.lock(), [None]);
+    fixture
 }
 
 #[tokio::test]
@@ -848,7 +871,7 @@ async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_re
     let last_attempt_ms = first_dlq["failure"]["last_attempt_ms"].as_u64().unwrap();
     assert!(
         first_attempt_ms >= enqueued_at_ms + 25_000,
-        "first_attempt_ms ({first_attempt_ms}) must come from ApproximateFirstReceiveTimestamp, not enqueued_at_ms ({enqueued_at_ms})"
+        "first_attempt_ms ({first_attempt_ms}) must reflect execution admission after enqueued_at_ms ({enqueued_at_ms})"
     );
     assert!(
         last_attempt_ms > first_attempt_ms,
@@ -906,5 +929,204 @@ async fn history_targets_require_their_own_signed_action() {
         assert_status(&denied, StatusCode::FORBIDDEN);
         assert_eq!(denied.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
         assert!(!denied.headers[X_AMZN_REQUEST_ID].is_empty());
+    }
+}
+
+async fn acknowledged_history(
+    fixture: &Fixture,
+    name: &str,
+) -> Vec<function::history::InvocationSummary> {
+    wait_for(Duration::from_secs(5), || {
+        !fixture.queue_stub.acknowledged.lock().is_empty()
+    })
+    .await;
+    fixture
+        .service
+        .shutdown_invocation_writer(Duration::from_secs(5))
+        .await;
+    fixture
+        .service
+        .list_invocations("root", name.into())
+        .await
+        .unwrap()
+        .invocations
+}
+
+async fn admission_fixture(retries: u32, code: &str) -> Fixture {
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    assert_status(
+        &fixture
+            .create("admission", ROLE, 5, &[("index.js", code)])
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_status(&fixture.request(Method::PUT,&format!("{EVENT_INVOKE_FUNCTIONS}/admission/event-invoke-config"),Some(json!({
+        "MaximumRetryAttempts":retries,
+        "DestinationConfig":{"OnSuccess":{"Destination":ALLOWED_DEST_ARN},"OnFailure":{"Destination":ALLOWED_DEST_ARN}}
+    })),&[]).await,StatusCode::OK);
+    fixture
+}
+
+async fn enqueue_admission(fixture: &Fixture) {
+    fixture
+        .async_queue
+        .enqueue(AsyncInvocationEnvelope {
+            request_id: "admission-test".into(),
+            namespace: "root".into(),
+            function_name: "admission".into(),
+            qualifier: None,
+            function_instance_id: None,
+            payload: "{}".into(),
+            enqueued_at_ms: model::time::now_ms(),
+            attempt: 0,
+            first_attempt_ms: None,
+            failure: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn config_failure_then_runtime_retry_records_only_the_two_admissions() {
+    use contracts::table::{
+        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, TableKey,
+        platform_specs::{FUNCTION_ROW_PAYLOAD_ATTR, function_event_invoke_configs_spec},
+    };
+    use function::record::InvocationStatus;
+    use std::sync::atomic::Ordering;
+    let fixture =
+        admission_fixture(1, "exports.handler = () => {throw new Error('first');};").await;
+    // Make exactly the config read fail, then restore the row after its nack.
+    let client = PlatformTableClient::from_unified(fixture.table().clone());
+    let table_id = client
+        .ensure_table(&function_event_invoke_configs_spec())
+        .unwrap();
+    let valid = client
+        .tables()
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String("root/admission".into()),
+                sk: Some(KeyScalar::String("$LATEST".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    let put = |item| {
+        client
+            .tables()
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: Default::default(),
+            })
+            .unwrap()
+    };
+    let mut invalid = valid.clone();
+    invalid.insert(
+        FUNCTION_ROW_PAYLOAD_ATTR.into(),
+        AttributeValue::S("{".into()),
+    );
+    put(invalid);
+    enqueue_admission(&fixture).await;
+    let nacks = &fixture.queue_stub.nacks;
+    wait_for(Duration::from_secs(5), || nacks.load(Ordering::SeqCst) == 1).await;
+    assert!(fixture.queue_stub.attempts.lock().is_empty());
+    put(valid);
+    wait_for(Duration::from_secs(10), || {
+        nacks.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(*fixture.queue_stub.attempts.lock(), [1]);
+    assert_status(
+        &fixture
+            .request(
+                Method::PUT,
+                &format!("{FUNCTIONS}/admission/code"),
+                Some(json!({"ZipFile":zip(&[("index.js","exports.handler = () => 42;")])})),
+                &[],
+            )
+            .await,
+        StatusCode::OK,
+    );
+    wait_for(Duration::from_secs(10), || {
+        !fixture.sqs_deliveries.lock().is_empty()
+    })
+    .await;
+    let record = fixture.sqs_deliveries.lock()[0].1.clone();
+    assert_eq!(record["requestContext"]["condition"], "Success");
+    assert_eq!(record["requestContext"]["approximateInvokeCount"], 2);
+    assert_eq!(*fixture.queue_stub.attempts.lock(), [1, 2]);
+    let history = fixture
+        .service
+        .list_invocations("root", "admission".into())
+        .await
+        .unwrap()
+        .invocations;
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        (history[1].attempts, history[1].status),
+        (1, InvocationStatus::Retrying)
+    );
+    assert_eq!(
+        (history[0].attempts, history[0].status),
+        (2, InvocationStatus::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn unknown_admission_and_lost_ack_exhaust_the_last_slot_without_another_execution() {
+    use std::sync::atomic::Ordering;
+    for lose_claim in [true, false] {
+        let fixture = admission_fixture(0, "exports.handler = () => 42;").await;
+        fixture
+            .queue_stub
+            .lose_claim
+            .store(lose_claim, Ordering::SeqCst);
+        fixture
+            .queue_stub
+            .lose_ack
+            .store(!lose_claim, Ordering::SeqCst);
+        enqueue_admission(&fixture).await;
+        wait_for(Duration::from_secs(10), || {
+            fixture
+                .sqs_deliveries
+                .lock()
+                .iter()
+                .any(|(_, v)| v["requestContext"]["condition"] == "RetriesExhausted")
+        })
+        .await;
+        let history = acknowledged_history(&fixture, "admission").await;
+        let admission = fixture.queue_stub.acknowledged.lock()[0].unwrap();
+        assert_eq!(admission.ordinal, 1);
+        assert_eq!(admission.first_ms, admission.last_ms);
+        assert_eq!(history.len(), 1);
+        let row = &history[0];
+        assert_eq!(row.request_id, "admission-test");
+        assert_eq!(row.attempts, admission.ordinal);
+        assert_eq!(row.started_ms, admission.last_ms);
+        use function::record::InvocationStatus;
+        if lose_claim {
+            assert_eq!(row.status, InvocationStatus::Failed);
+            assert_eq!(row.error_type.as_deref(), Some("RetriesExhausted"));
+        } else {
+            assert_eq!(row.status, InvocationStatus::Succeeded);
+            assert_eq!(row.error_type, None);
+        }
+        let records = fixture.sqs_deliveries.lock();
+        assert_eq!(records.len(), if lose_claim { 1 } else { 2 });
+        if !lose_claim {
+            assert_eq!(records[0].1["requestContext"]["condition"], "Success");
+        }
+        assert_eq!(
+            records.last().unwrap().1["requestContext"]["approximateInvokeCount"],
+            1
+        );
+        assert_eq!(*fixture.queue_stub.attempts.lock(), [1]);
     }
 }

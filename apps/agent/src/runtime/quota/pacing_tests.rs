@@ -106,6 +106,7 @@ fn fixture(bucket_name: &str, quotas: &[TenantQuota]) -> Result<PacingFixture> {
             shards_override: Some(4),
         }],
         16 << 20,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?);
     assert_eq!(router.shards().len(), 4);
     let shards = router.shards();

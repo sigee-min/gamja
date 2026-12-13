@@ -249,10 +249,11 @@ fn rss_method_label() -> &'static str {
 fn run(cli: CliArgs) -> Result<()> {
     let selected = ci_metrics::select_scenarios(cli.filter.as_deref())?;
     let mut results = Vec::with_capacity(selected.len());
+    let branch_frame_format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
 
     for scenario in selected {
         ALLOC.reset_window();
-        let ops = (scenario.run)()?;
+        let ops = (scenario.run)(&branch_frame_format)?;
         let snap = ALLOC.snapshot();
         let rss_after_bytes = bench::memory::current();
         results.push(ScenarioMetrics {

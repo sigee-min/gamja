@@ -209,6 +209,10 @@ async fn dispatch_request(
             engine.delete_message_batch(&r).await,
             SqsRpcResponse::DeleteMessageBatch,
         ),
+        SqsRpcRequest::ChangeMessageVisibility(r) if r.execution.is_some() => map_res(
+            engine.claim_execution(&r).await,
+            SqsRpcResponse::ExecutionAdmitted,
+        ),
         SqsRpcRequest::ChangeMessageVisibility(r) => {
             map_res(engine.change_message_visibility(&r).await, |()| {
                 SqsRpcResponse::Ack
@@ -329,7 +333,11 @@ mod tests {
     fn test_engine_from_group(group: Group) -> (Arc<SqsEngine>, SqsRouteHandler) {
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
         let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
-        let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+        let tables = Arc::new(TableEngine::new(
+            store.clone(),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         let engine = SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default());
         let handler = SqsRouteHandler {
             engine: Arc::clone(&engine),
@@ -473,11 +481,31 @@ mod tests {
             panic!("expected ReceiveMessage response");
         };
         let rh = recv.messages[0].receipt_handle.clone();
+        let claim = SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+            queue_url: sys_url.clone(),
+            receipt_handle: rh.clone(),
+            visibility_timeout: 30,
+            execution: Some(contracts::sqs::ExecutionCondition {
+                message_id: recv.messages[0].message_id.clone(),
+                expires_at_ms: u64::MAX,
+                max_attempts: 2,
+            }),
+        });
+        assert!(
+            matches!(call_rpc(&handler,PeerRole::GatewayFunction,&claim).await.unwrap(),SqsRpcResponse::ExecutionAdmitted(a) if a.ordinal==1)
+        );
+        assert!(matches!(
+            call_rpc(&handler, PeerRole::GatewayFunction, &claim)
+                .await
+                .unwrap(),
+            SqsRpcResponse::SqsErr(_)
+        ));
         assert!(matches!(
             call_rpc(
                 &handler,
                 PeerRole::GatewayFunction,
                 &SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+                    execution: None,
                     queue_url: sys_url.clone(),
                     receipt_handle: rh.clone(),
                     visibility_timeout: 10,

@@ -238,6 +238,13 @@ impl Arn {
         Self::gamja("kvstore", region, ns, format!("snapshot:{snapshot}"))
     }
 
+    /// Construct a canonical Stack Branch ARN (`arn:gamja:branch:<region>:<ns>:stack/<name>`).
+    ///
+    /// Single Source of Truth for stack branch ARNs across control plane, gateways, and Console.
+    pub fn branch_stack(region: &str, ns: &str, name: &str) -> Self {
+        Self::gamja("branch", region, ns, format!("stack/{name}"))
+    }
+
     /// Construct a canonical IAM role ARN (`arn:gamja:iam::<ns>:role/<role>`).
     pub fn iam_role(ns: &str, role: &str) -> Self {
         Self::gamja("iam", "", ns, format!("role/{role}"))

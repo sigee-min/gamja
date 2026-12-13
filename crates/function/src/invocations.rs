@@ -61,6 +61,9 @@ impl PendingInvocationWrite {
 pub trait InvocationRecordStore: Send + Sync + 'static {
     async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()>;
 
+    /// Insert a recovered outcome only if the instance is live and the attempt has no row.
+    async fn insert_missing_invocation(&self, record: InvocationRecord) -> FunctionResult<bool>;
+
     async fn list_invocations(
         &self,
         namespace: &str,
@@ -97,6 +100,37 @@ pub trait InvocationRecordStore: Send + Sync + 'static {
     fn wait_in_flight_blocking(&self) {}
 }
 
+#[derive(PartialEq, Eq)]
+struct InFlightKey {
+    namespace: String,
+    function: String,
+    instance: String,
+    request: String,
+    started_ms: u64,
+}
+
+impl From<&InvocationRecord> for InFlightKey {
+    fn from(record: &InvocationRecord) -> Self {
+        InFlightKey {
+            namespace: record.namespace.clone(),
+            function: record.function_name.clone(),
+            instance: record.function_instance_id.clone(),
+            request: record.request_id.clone(),
+            started_ms: record.started_ms,
+        }
+    }
+}
+
+impl InFlightKey {
+    fn matches(&self, record: &InvocationRecord) -> bool {
+        self.started_ms == record.started_ms
+            && self.request == record.request_id
+            && self.instance == record.function_instance_id
+            && self.namespace == record.namespace
+            && self.function == record.function_name
+    }
+}
+
 struct WriterState {
     /// Backing store owned by the writer while open; cleared synchronously on drop/shutdown.
     /// The background consumer never holds a strong reference while idle.
@@ -109,8 +143,8 @@ struct WriterState {
     drain_on_close: bool,
     /// True while a consumer task is spawned and has not exited.
     worker_running: bool,
-    /// Target `(namespace, function_name)` of the single currently executing persistence write.
-    in_flight: Option<(String, String)>,
+    /// Key of the single currently executing persistence write.
+    in_flight: Option<InFlightKey>,
     /// Synchronous cancel hook for queued off-reactor work owned by the active persistence write.
     in_flight_cancel: Option<QueuedWriteCancel>,
     /// Active full-function delete fences keyed by `(namespace, function_name)` -> refcount.
@@ -270,6 +304,14 @@ impl BoundedInvocationWriter {
         true
     }
 
+    /// A redelivery can beat the background writer even after a successful execution.
+    pub(crate) fn has_pending_outcome(&self, record: &InvocationRecord) -> bool {
+        let key = InFlightKey::from(record);
+        let state = self.shared.state.lock();
+        state.in_flight.as_ref() == Some(&key)
+            || state.queue.iter().any(|queued| key.matches(queued))
+    }
+
     /// Fence a function before deleting its metadata rows: purges any queued invocation records
     /// for `(namespace, function_name)`, rejects newly arriving records while the returned guard
     /// is held, and waits for any already in-flight write for that function to finish.
@@ -295,7 +337,7 @@ impl BoundedInvocationWriter {
                 let still_in_flight = state
                     .in_flight
                     .as_ref()
-                    .is_some_and(|(ns, name)| ns == namespace && name == function_name);
+                    .is_some_and(|key| key.namespace == namespace && key.function == function_name);
                 if !still_in_flight {
                     break;
                 }
@@ -430,7 +472,7 @@ async fn run_consumer(shared: Arc<WriterShared>) {
                         continue;
                     }
                     if let Some(store) = state.store.clone() {
-                        let key = (record.namespace.clone(), record.function_name.clone());
+                        let key = InFlightKey::from(&record);
                         // Register blocking persistence while the state lock is held, so
                         // Drop can cancel queued work or observe a running write atomically.
                         let (fut, cancel) = store.begin_put_invocation_record(record).into_parts();

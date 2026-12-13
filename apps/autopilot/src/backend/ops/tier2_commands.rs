@@ -1,14 +1,14 @@
 //! Per-action Tier-2 [`ActionCommand`] implementations and dispatcher.
 
 use super::{
-    ActionCommand, CommandContext, dispatch_command,
-    promote::{parse_erasure_policy, resolve_promote_term_request},
+    ActionCommand, CommandContext, dispatch_command, promote::resolve_promote_term_request,
     tier2_executed_response,
 };
 use autopilot::{ActionDescriptor, ActionId, Tier2Action, descriptor, now_ms};
 use contracts::{
     agent::{NodeState, NodeStateRequest},
     controller::{AdminOpKind, PlacementPolicyRecord},
+    replication::ErasurePolicy,
 };
 
 /// Resolve an approved [`Tier2Action`] to its dedicated [`ActionCommand`] and execute it.
@@ -43,7 +43,9 @@ pub(super) fn dispatch_tier2_action(
         } => dispatch_command(
             &ChangeErasurePolicyCommand {
                 target,
-                policy,
+                policy: policy
+                    .parse::<ErasurePolicy>()
+                    .map_err(|err| err.to_string())?,
                 reason,
             },
             ctx,
@@ -160,7 +162,7 @@ impl ActionCommand for DrainRackCommand<'_> {
 
 struct ChangeErasurePolicyCommand<'a> {
     target: &'a str,
-    policy: &'a str,
+    policy: ErasurePolicy,
     reason: &'a str,
 }
 
@@ -176,7 +178,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
         let ctrl = ctx.controller();
         let record = PlacementPolicyRecord {
             policy_id: self.target.to_owned(),
-            erasure_policy: parse_erasure_policy(self.policy),
+            erasure_policy: self.policy,
             tier1_replicas: None,
             failure_domain: None,
             required_zone: None,

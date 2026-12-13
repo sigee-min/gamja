@@ -2,21 +2,20 @@
 
 import { useState } from "react";
 
-type BranchMode = "prod" | "exp" | "past";
+interface BranchState {
+  id: string;
+  label: string;
+  stat: string;
+  midText: string;
+  topOpacity: number;
+  topText: string;
+  topTextFill: string;
+  topTextOpacity: number;
+}
 
-const BRANCH_STATES: Record<
-  BranchMode,
+export const BRANCH_STATES = [
   {
-    label: string;
-    stat: string;
-    midText: string;
-    topOpacity: number;
-    topText: string;
-    topTextFill: string;
-    topTextOpacity: number;
-  }
-> = {
-  prod: {
+    id: "prod",
     label: "prod",
     stat: "prod · 10 TB live · 0 B copy overhead",
     midText: "prod pointer (live)",
@@ -25,7 +24,8 @@ const BRANCH_STATES: Record<
     topTextFill: "#0071e3",
     topTextOpacity: 0.55,
   },
-  exp: {
+  {
+    id: "exp",
     label: "exp-rag",
     stat: "exp-rag · < 1 ms branch create · isolated delta only",
     midText: "shared prod base (0 B copied)",
@@ -34,7 +34,8 @@ const BRANCH_STATES: Record<
     topTextFill: "#ffffff",
     topTextOpacity: 1,
   },
-  past: {
+  {
+    id: "past",
     label: "t - 3 min",
     stat: "time-travel · instant point-in-time read · 0 restore wait",
     midText: "immutable historical generation",
@@ -43,32 +44,27 @@ const BRANCH_STATES: Record<
     topTextFill: "#ffffff",
     topTextOpacity: 1,
   },
-};
+] as const;
 
-export function BranchStage() {
-  const [mode, setMode] = useState<BranchMode>("prod");
-  const current = BRANCH_STATES[mode];
+export function BranchStage({ states = BRANCH_STATES }: { states?: readonly [BranchState, ...BranchState[]] }) {
+  const [mode, setMode] = useState(states[0].id);
+  const current = states.find(({ id }) => id === mode) ?? states[0];
 
   return (
     <div className="g-branch-stage reveal">
       <div className="g-branch-copy">
         <h3>Branch terabytes. Copy zero bytes.</h3>
         <p>
-          Fork production buckets, tables, vectors, or block volumes like Git branches. Run safe
-          experiments, compare diffs, or query any past second without waiting for restores.
+          Fork production buckets, tables, vectors, or block volumes like Git branches. Run safe experiments, compare
+          diffs, or query any past second without waiting for restores.
         </p>
-        <div className="g-light-segment" role="group" aria-label="Branch state">
-          {(["prod", "exp", "past"] as const).map((key) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={mode === key}
-              onClick={() => setMode(key)}
-            >
-              {BRANCH_STATES[key].label}
+        <fieldset className="g-light-segment" aria-label="Branch state">
+          {states.map(({ id, label }) => (
+            <button key={id} type="button" aria-pressed={current.id === id} onClick={() => setMode(id)}>
+              {label}
             </button>
           ))}
-        </div>
+        </fieldset>
         <div className="g-branch-stat-line" aria-live="polite">
           {current.stat}
         </div>
@@ -98,12 +94,7 @@ export function BranchStage() {
           >
             Shared Immutable Chunks
           </text>
-          <polygon
-            points="240,72 416,110 240,150 64,110"
-            fill="#e8e8ed"
-            stroke="#ffffff"
-            strokeWidth="1.5"
-          />
+          <polygon points="240,72 416,110 240,150 64,110" fill="#e8e8ed" stroke="#ffffff" strokeWidth="1.5" />
           <text
             x="240"
             y="115"

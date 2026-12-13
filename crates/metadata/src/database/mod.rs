@@ -250,15 +250,16 @@ impl MetadataStore {
             deleted += removed;
             remaining = remaining.saturating_sub(removed);
         }
+        // Remove live namespace references before deleting the operations they describe.
         if remaining > 0 {
-            let mut ops = tx.open_table(OPERATIONS)?;
-            let removed = remove_prefix_keys(&mut ops, &prefix, remaining)?;
+            let mut objs = tx.open_table(OBJECTS)?;
+            let removed = remove_prefix_keys(&mut objs, &prefix, remaining)?;
             deleted += removed;
             remaining = remaining.saturating_sub(removed);
         }
         if remaining > 0 {
-            let mut objs = tx.open_table(OBJECTS)?;
-            let removed = remove_prefix_keys(&mut objs, &prefix, remaining)?;
+            let mut ops = tx.open_table(OPERATIONS)?;
+            let removed = remove_prefix_keys(&mut ops, &prefix, remaining)?;
             deleted += removed;
             remaining = remaining.saturating_sub(removed);
         }

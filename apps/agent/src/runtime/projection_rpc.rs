@@ -341,6 +341,7 @@ mod tests {
                 Self::disk_specs(dir.path(), shard_count),
                 16 << 20,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?);
             let shards_guard = router.shards();
             let mut specs: Vec<(&pool::approval::Owner, usize)> =
@@ -392,6 +393,7 @@ mod tests {
                 Self::disk_specs(dir.path(), shard_count),
                 16 << 20,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?;
             Ok((dir, reopened))
         }
@@ -473,6 +475,7 @@ mod tests {
             parent_branch: None,
             scope: BranchScope::Namespace("test".into()),
             as_of: None,
+            owner: None,
         })?;
         branches.merge_branch(&MergeBranchReq {
             source_branch: branch_id.clone(),
@@ -1015,6 +1018,7 @@ mod tests {
                 TestEnv::disk_specs(&node_root, 4),
                 16 << 20,
                 None,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?);
             assert_eq!(router.shards().len(), 4);
             router.project_secondary_tails()?;
@@ -1193,6 +1197,7 @@ mod tests {
                     parent_branch: None,
                     scope: BranchScope::Namespace("k4-failover".into()),
                     as_of: None,
+                    owner: None,
                 })?;
             branch_target.branch_store().merge_branch(&MergeBranchReq {
                 source_branch: archived_branch.clone(),

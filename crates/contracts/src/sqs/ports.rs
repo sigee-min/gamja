@@ -51,6 +51,14 @@ pub trait SqsPort: Send + Sync {
         &'a self,
         req: &'a DeleteMessageBatchReq,
     ) -> SqsFuture<'a, DeleteMessageBatchResp>;
+    /// Only a freshly committed conditional visibility change can return an admission.
+    fn claim_execution<'a>(
+        &'a self,
+        _req: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, super::ExecutionAdmission> {
+        Box::pin(async { Err(SqsError::internal("Execution claims unsupported")) })
+    }
+
     fn change_message_visibility<'a>(
         &'a self,
         req: &'a ChangeMessageVisibilityReq,

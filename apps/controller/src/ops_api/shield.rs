@@ -4,7 +4,7 @@ use crate::{
     consensus::ConsensusEngine,
     svc::shield::ShieldService,
 };
-use contracts::security_shield::ShieldPolicy;
+use contracts::security_shield::ShieldPolicyUpdate;
 use model::Error;
 use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
@@ -54,7 +54,7 @@ async fn handle_update_policy(
         req,
         "shield policy worker failed",
         no_pre_validation,
-        |svc, body: ShieldPolicy| map_shield_result(svc.update_policy(&body)),
+        |svc, body: ShieldPolicyUpdate| map_shield_result(svc.update_policy(body)),
     )
     .await
 }

@@ -1,12 +1,14 @@
 //! Typed BLAKE3-sealed binary `:7000` extension RPC clients and Shield wire DTOs
 //! for branch, table-branch, projection, AutoRAG, and Shield services.
 
+mod branch_client;
 mod clients;
 pub mod handlers;
 pub mod live_events;
 pub mod rdb;
 
-pub use clients::{AutoRagClient, BranchClient, ProjectionClient};
+pub use branch_client::BranchClient;
+pub use clients::{AutoRagClient, ProjectionClient};
 pub use live_events::{
     AsyncLiveEventPublisher, LiveEventsClient, LiveEventsRpcExtension, LiveEventsRpcHandler,
     PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH,
@@ -56,7 +58,7 @@ pub enum ShieldRpcReq {
 /// Typed binary-framed reply returned by `/v1/shield/*`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ShieldRpcResp {
-    Status(ShieldStatusReply),
+    Status(ShieldStatusReply<()>),
     Policy(ShieldPolicy),
     QuarantineList(Vec<QuarantinedPrincipal>),
     Events(Vec<CloudEvent>),

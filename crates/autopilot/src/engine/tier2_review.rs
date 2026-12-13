@@ -20,6 +20,7 @@ use crate::{
 use std::sync::Arc;
 
 pub(super) struct ReviewContext {
+    policy_epoch: Option<u64>,
     mode: Tier2ApprovalMode,
     model: String,
     actor: String,
@@ -128,21 +129,52 @@ async fn fetch_and_parse_review(
 }
 
 impl AutopilotEngine {
+    pub(super) fn require_loaded_policy(&self) -> Result<(), super::AutopilotError> {
+        if let Some(store) = &self.durability
+            && let Some(epoch) = store.held_epoch()
+            && self.policy_epoch != Some(epoch)
+        {
+            return Err(super::AutopilotError::Backend(
+                "autopilot policy reload pending".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Standbys can materialize pending cards, but cannot submit or commit reviews.
+    pub(super) async fn verify_policy_fence(&self) -> Result<(), super::AutopilotError> {
+        let Some(store) = self.durability.clone() else {
+            return Ok(());
+        };
+        let epoch = tokio::task::spawn_blocking(move || store.verify_replica_fence())
+            .await
+            .map_err(|e| super::AutopilotError::Backend(e.to_string()))?
+            .map_err(super::AutopilotError::Backend)?;
+        if self.policy_epoch != Some(epoch) {
+            return Err(super::AutopilotError::Backend(
+                "autopilot policy epoch changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Phase 1 (Short Lock): inspect emitted Tier-2 cards, handle immediate air-gapped fallback,
     /// or return an owned [`Tier2ReviewPlan`] for unlocked Phase 2 LLM I/O.
-    pub(super) fn prepare_tier2_reviews(
+    pub(super) async fn prepare_tier2_reviews(
         &mut self,
         eval: &mut DecisionEvalResult,
         now_ms: u64,
     ) -> Option<Tier2ReviewPlan> {
         if eval.blocked_cards.is_empty()
             || self.tier2_approval_mode == Tier2ApprovalMode::ManualOnly
+            || self.verify_policy_fence().await.is_err()
         {
             return None;
         }
 
         let cfg = self.client.config().clone();
         let ctx = ReviewContext {
+            policy_epoch: self.policy_epoch,
             mode: self.tier2_approval_mode,
             model: cfg.deep_model.clone(),
             actor: AuditLog::decision_ai_actor(cfg.provider, &cfg.deep_model),
@@ -212,7 +244,10 @@ impl AutopilotEngine {
         completed: CompletedTier2Reviews,
     ) {
         let current_mode = self.tier2_approval_mode;
-        if current_mode == Tier2ApprovalMode::ManualOnly {
+        if current_mode == Tier2ApprovalMode::ManualOnly
+            || completed.ctx.policy_epoch != self.policy_epoch
+            || self.verify_policy_fence().await.is_err()
+        {
             self.sync_eval_from_stored_state(eval);
             self.prune_cards();
             return;
@@ -228,7 +263,7 @@ impl AutopilotEngine {
             // Re-validate card is still Pending (human operator may have decided it while LLM was in-flight).
             if !self.is_card_still_pending(&item.card_id) {
                 if let Some(stored) = self.cards.iter().find(|c| c.card_id == item.card_id) {
-                    *card = stored.clone();
+                    *card = stored.as_ref().clone();
                 }
                 self.sync_prescription_from_history(&mut eval.prescription);
                 continue;
@@ -291,7 +326,7 @@ impl AutopilotEngine {
     fn sync_eval_from_stored_state(&self, eval: &mut DecisionEvalResult) {
         for card in &mut eval.blocked_cards {
             if let Some(stored) = self.cards.iter().find(|c| c.card_id == card.card_id) {
-                *card = stored.clone();
+                *card = stored.as_ref().clone();
             }
         }
         self.sync_prescription_from_history(&mut eval.prescription);
@@ -405,7 +440,7 @@ impl AutopilotEngine {
                             detail,
                         );
                         if let Some(stored) = self.cards.iter().find(|c| c.card_id == card_id) {
-                            *card = stored.clone();
+                            *card = stored.as_ref().clone();
                         }
                         self.sync_prescription_from_history(prescription);
                     }
@@ -454,7 +489,7 @@ impl AutopilotEngine {
 
     fn store_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
         if let Some(stored) = self.cards.iter_mut().find(|c| c.card_id == card_id) {
-            stored.ai_review = Some(review.clone());
+            Arc::make_mut(stored).ai_review = Some(review.clone());
         }
         self.decision.attach_card_review(card_id, review);
     }

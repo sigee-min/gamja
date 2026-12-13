@@ -253,7 +253,7 @@ impl SchemaCatalog {
         check_visible(snap, table_id)?;
         let snap_gen = snap.generation();
         let (ddl_epoch, cached, hit) = self.lookup_cached(snap_gen, table_id);
-        if let Some(schema) = hit {
+        if let Some(schema) = hit.filter(|s| !s.is_platform_managed()) {
             check_cached(snap, table_id)?;
             return Ok(schema);
         }
@@ -280,9 +280,10 @@ impl SchemaCatalog {
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
         let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
-        check_visible(snap, table_id)?;
+        super::ddl::lifecycle::check_drop(snap, table_id)?;
+        super::platform_migration::check_migration(snap, table_id, true)?;
         let (ddl_epoch, cached, hit) = self.lookup_cached(pre_gen, table_id);
-        if let Some(schema) = hit {
+        if let Some(schema) = hit.filter(|s| !s.is_platform_managed()) {
             check_cached(snap, table_id)?;
             #[cfg(test)]
             self.write_hits.fetch_add(1, Ordering::AcqRel);
@@ -419,6 +420,18 @@ impl TableEngine {
         Ok(schema)
     }
 
+    pub(super) fn prepared_write_schema(
+        &self,
+        tx: &TableWriteTx,
+        prepared: &TableSchema,
+    ) -> Result<Arc<TableSchema>> {
+        let schema = self.get_table_schema_for_write(tx, prepared.id)?;
+        if *schema != *prepared {
+            return Err(Error::Conflict("table schema changed before write".into()));
+        }
+        Ok(schema)
+    }
+
     pub(crate) fn get_table_schema_for_write(
         &self,
         tx: &TableWriteTx,
@@ -452,10 +465,23 @@ impl TableEngine {
     // Hidden generations share the same schema name. Only the directory pointer
     // in this snapshot identifies the active generation, including peer swaps.
     fn resolve_name(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
+        let schema = self.bound_schema(snap, name)?;
+        super::platform_migration::check_migration(snap, schema.id, false)?;
+        Ok(schema)
+    }
+
+    pub(super) fn schema_for_ensure(&self, name: &TableName) -> Result<Arc<TableSchema>> {
+        let snap = self.store.snapshot()?;
+        self.bound_schema(&snap, name)
+    }
+
+    fn bound_schema(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
         let id = snap
             .get_with(&global_table_name_key(name.as_str())?, decode_name_binding)?
             .ok_or(Error::NotFound)?;
-        let schema = self.point_read_schema(snap, id)?;
+        super::ddl::lifecycle::check_drop(snap, id)?;
+        let schema = SchemaCatalog::read_schema(snap, id)?.ok_or(Error::NotFound)?;
+        self.verify_schema_fence(&schema)?;
         if schema.id != id || schema.name != name.as_str() {
             return Err(Error::corruption(
                 "table name binding disagrees with schema",
@@ -482,6 +508,7 @@ impl TableEngine {
             .get_key(&snap, &global_table_name_key(name.as_str())?)?
             .ok_or(Error::NotFound)?;
         let id = decode_name_binding(&raw_id)?;
+        super::platform_migration::check_migration(&snap, id, false)?;
         if view.get_key(&snap, &dropping_key(id)?)?.is_some() {
             return Err(Error::NotFound);
         }
@@ -516,14 +543,25 @@ impl TableEngine {
     ///
     /// Intended strictly for internal `TableId` floor calculations and maintenance.
     pub fn list_all_tables_including_hidden(&self) -> Result<Vec<TableSchema>> {
-        let snap = self.store.snapshot()?;
-        let prefix = table_directory_prefix()?;
         let mut out = Vec::new();
-        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            out.push(decode_table_schema(v)?);
-            Ok(true)
+        self.visit_tables_including_hidden(|schema| {
+            out.push(schema);
+            Ok(())
         })?;
         Ok(out)
+    }
+
+    /// Stream the physical catalog in TableId order, independently of name bindings.
+    pub(super) fn visit_tables_including_hidden(
+        &self,
+        mut visit: impl FnMut(TableSchema) -> Result<()>,
+    ) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        let prefix = table_directory_prefix()?;
+        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
+            visit(decode_table_schema(v)?)?;
+            Ok(true)
+        })
     }
 }
 

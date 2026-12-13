@@ -287,6 +287,7 @@ pub enum SqsRpcResponse {
     PeekMessages(PeekMessagesResp),
     ClaimMessageByCursor(ClaimMessageByCursorResp),
     GetQueueAuthzInfo(QueueAuthzInfo),
+    ExecutionAdmitted(super::ExecutionAdmission),
     SqsErr(SqsError),
 }
 
@@ -515,6 +516,7 @@ mod tests {
         let sample = ReceiveMessageResp {
             messages: (0..4)
                 .map(|i| SqsMessage {
+                    execution: None,
                     message_id: format!("m-{i}"),
                     receipt_handle: format!("rh-{i}"),
                     md5_of_body: "d41d8cd98f00b204e9800998ecf8427e".into(),

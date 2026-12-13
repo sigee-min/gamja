@@ -87,7 +87,11 @@ fn marked_rows_are_absent_to_write_conditions_and_updates() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
+    let engine = TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     engine.create_table(&schema())?;
     let first = tkey("doc", Some(1));
     let second = tkey("doc", Some(2));

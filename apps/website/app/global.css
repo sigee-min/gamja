@@ -171,12 +171,9 @@
   color: inherit;
   flex-shrink: 0;
 }
-.g-brand-mark svg {
+.g-nav-mark {
   width: 19px;
   height: 21px;
-}
-.g-brand-mark path {
-  fill: currentColor;
 }
 .g-nav-links {
   display: flex;
@@ -246,6 +243,7 @@
   fill: none;
 }
 .g-mobile-menu {
+  display: none;
   border-top: 1px solid rgba(128, 128, 134, 0.2);
   padding: 12px 24px 18px;
 }
@@ -888,6 +886,9 @@
   .g-nav-cta {
     display: none;
   }
+  .g-mobile-menu {
+    display: block;
+  }
   .g-nav-toggle {
     display: inline-flex;
   }
@@ -920,7 +921,9 @@
   .landing-page *::before,
   .landing-page *::after {
     transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+  }
+  .landing-page .g-hero * {
+    animation: none;
   }
   .landing-page .reveal,
   .landing-page .reveal.is-hidden {

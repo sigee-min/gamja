@@ -1,3 +1,4 @@
+import { DownloadLink } from '@/components/user/DownloadLink';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import {
@@ -214,7 +215,7 @@ export function ShareDirectoryPanel({
                     <TableCell className="text-right">
                       <div className="inline-flex items-center gap-1">
                         {entry.kind === 'file' && entry.version && (
-                          <a
+                          <DownloadLink name={entry.name}
                             href={`/console/api/user/files/download?${new URLSearchParams({
                               share: selectedShareId,
                               path: fullPath,
@@ -225,7 +226,7 @@ export function ShareDirectoryPanel({
                             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
                           >
                             <Download className="h-3.5 w-3.5" />
-                          </a>
+                          </DownloadLink>
                         )}
                         {!fileList?.read_only && (entry.can_move ?? entry.can_delete) && (
                           <IconButton

@@ -111,6 +111,7 @@ struct ShardedBranchBackend {
 impl ShardedBranchBackend {
     fn resolve(&self, dataset: DatasetId) -> Result<Arc<BranchedObjectService>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        shard.branch_store().check_dataset_history(dataset)?;
         let mut guard = self.shards.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));

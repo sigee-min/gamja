@@ -39,7 +39,7 @@ fn submit(runtime: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
 
 fn attach(
     dir: &Path,
-    replicas: &[Arc<Runtime>; 3],
+    replicas: &[Arc<Runtime>],
     primary: usize,
     term: AuthorityTerm,
 ) -> Result<(Arc<QuorumCoordinator>, Vec<Arc<ReplicaApplier>>)> {
@@ -108,6 +108,13 @@ fn over_budget_frame() -> (Bytes, Vec<Vec<u8>>) {
 
 fn assert_replica_contents(runtime: &Runtime, rejected_keys: &[Vec<u8>]) -> Result<()> {
     let snapshot = runtime.pool().raw_store().snapshot()?;
+    assert_eq!(
+        snapshot
+            .scan_prefix(b"\x82tbl/budget-", None, 3)?
+            .entries
+            .len(),
+        2
+    );
     for key in [LEFT, RIGHT] {
         assert_eq!(snapshot.get(key)?.as_deref(), Some(b"ok".as_slice()));
     }
@@ -125,12 +132,19 @@ struct RoutedCluster {
 
 impl RoutedCluster {
     fn open(dir: &Path) -> Result<Self> {
+        Self::open_with_limits(dir, Limits::default())
+    }
+
+    fn open_with_limits(dir: &Path, limits: Limits) -> Result<Self> {
         const SHARDS: usize = 4;
         let open_replica = |replica| -> Result<_> {
             let path = dir.join(format!("replica-{replica}"));
             std::fs::create_dir_all(&path)?;
             let router = Arc::new(crate::MicroStoreRouter::open_with_image_capacity(
-                crate::MicroStoreConfig::default(),
+                crate::MicroStoreConfig {
+                    limits: limits.clone(),
+                    ..crate::MicroStoreConfig::default()
+                },
                 vec![crate::DiskSpec {
                     disk_id: format!("disk-{replica}"),
                     control_path: path.join("disk.img"),
@@ -139,6 +153,7 @@ impl RoutedCluster {
                     shards_override: Some(SHARDS),
                 }],
                 32 << 20,
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?);
             assert_eq!(router.shards().len(), SHARDS);
             router.install_shard_replication_router();
@@ -239,7 +254,17 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
     let reopened = RoutedCluster::open(dir)?;
     let mut additional_applications = [0; 3];
     for (index, (root, writer)) in reopened.roots.iter().zip(&reopened.writers).enumerate() {
+        let observed = Arc::new(AtomicU64::new(0));
+        let calls = observed.clone();
+        writer.install_table_kv_project_observer(
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }),
+            || {},
+        );
+        reopened.routers[index].project_secondary_tails()?;
         root.project_through(committed_order)?;
+        assert_eq!(observed.load(Ordering::Relaxed), 0);
         assert_replica_contents(writer, &rejected_keys)?;
         additional_applications[index] = writer.last_order() - before_replay[index];
     }
@@ -251,9 +276,8 @@ fn over_budget_is_absent_from_three_replica_log_after_promotion_and_restart() ->
     let dir = tempfile::tempdir()?;
     let control = routed_replay(&dir.path().join("control"), false)?;
     let rejected = routed_replay(&dir.path().join("rejected"), true)?;
-    // The control has only the admitted entries. Their append/project path
-    // is unchanged from main, including pre-checkpoint routed replay (#1628).
-    assert_eq!(rejected, control);
+    assert_eq!(control, [0; 3]);
+    assert_eq!(rejected, [0; 3]);
     Ok(())
 }
 
@@ -354,5 +378,203 @@ fn forced_budget_trip_after_append_is_outcome_unknown_and_counted() -> Result<()
     assert!(replicas[0].pool().raw_store().get(LEFT)?.is_none());
     coord.shutdown();
     drop(followers);
+    Ok(())
+}
+
+#[test]
+#[ignore = "heavy: routed TKV1 projection throughput comparison"]
+fn routed_tkv1_throughput() -> Result<()> {
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+        let primary = &cluster.writers[0];
+        let frame = encode(&[TableKvOp::Put(LEFT, b"ok")]);
+        let start = std::time::Instant::now();
+        for _ in 0..48 {
+            let job = submit(primary, 1, frame.clone())?;
+            assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+            job.blocking_wait()?;
+        }
+        for follower in &followers {
+            follower
+                .replicated_log()
+                .commit_through(coord.committed_order())?;
+        }
+        samples.push(start.elapsed().as_micros());
+        coord.shutdown();
+    }
+    samples.sort_unstable();
+    eprintln!("48 routed approvals (us): {samples:?}");
+    Ok(())
+}
+
+#[test]
+fn routed_origin_survives_guard_failure_checkpoint_and_truncation() -> Result<()> {
+    use crate::approval::RoutedShardEntry;
+
+    let dir = tempfile::tempdir()?;
+    let deliver = |writer: &Runtime, lane: u8, sequence, term, ops: &[TableKvOp<'_>]| {
+        let store = writer.pool().raw_store();
+        let batch = ValidatedTableKvBatch::new(&store, encode(ops))?;
+        let (mut stage, _context) = prepare_batch(&store, 1, batch, Arc::new(OnceLock::new()))?;
+        let (epoch, header, payload) = stage.batch_parts();
+        writer.apply_routed_entry(RoutedShardEntry {
+            epoch,
+            term,
+            origin_incarnation: [lane; 16],
+            origin_sequence: sequence,
+            mutation: &header[Decision::HEADER_BYTES..],
+            payload,
+        })
+    };
+    let rejected = [
+        TableKvOp::AssertEq(LEFT, b"ready"),
+        TableKvOp::Put(RIGHT, b"wrong"),
+    ];
+    let put = [TableKvOp::Put(LEFT, b"ready")];
+    let ddl = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/schema";
+    let committed = {
+        let cluster = RoutedCluster::open(dir.path())?;
+        let writer = &cluster.writers[0];
+        let start = writer.last_order();
+        deliver(writer, 1, 5, 1, &rejected)?;
+        deliver(writer, 2, 5, 1, &put)?;
+        deliver(writer, 1, 5, 1, &rejected)?;
+        deliver(writer, 1, 4, 1, &rejected)?;
+        assert_eq!(writer.last_order(), start + 2);
+        assert!(writer.pool().raw_store().get(RIGHT)?.is_none());
+        start + 2
+    };
+    {
+        let cluster = RoutedCluster::open(dir.path())?;
+        let writer = &cluster.writers[0];
+        cluster.routers[0].project_secondary_tails()?;
+        assert!(writer.pool().raw_store().get(RIGHT)?.is_none());
+        assert_eq!(
+            writer.pool().raw_store().get(LEFT)?.as_deref(),
+            Some(b"ready".as_slice())
+        );
+        deliver(writer, 1, 6, 1, &[TableKvOp::Put(ddl, b"new")])?;
+        assert_eq!(writer.checkpoint(1)?, 1);
+        deliver(writer, 1, 5, 1, &rejected)?;
+        assert_eq!(writer.checkpoint(8)?, 2);
+        let end = writer.last_order();
+        assert_eq!(end, committed + 1);
+        writer.append_leadership_barrier(2)?;
+        writer.truncate_replicated_after(end)?;
+        assert_eq!(writer.last_order(), end);
+    }
+    let cluster = RoutedCluster::open(dir.path())?;
+    let writer = &cluster.writers[0];
+    assert_eq!(writer.projected_order(), committed + 1);
+    deliver(writer, 1, 6, 1, &rejected)?;
+    deliver(writer, 2, 5, 1, &rejected)?;
+    assert_eq!(writer.last_order(), committed + 1);
+    assert_eq!(writer.checkpoint(8)?, 0);
+    assert!(writer.pool().raw_store().get(RIGHT)?.is_none());
+    assert_eq!(
+        writer.pool().raw_store().get(ddl)?.as_deref(),
+        Some(b"new".as_slice())
+    );
+    deliver(writer, 1, 7, 2, &[TableKvOp::Put(RIGHT, b"ok")])?;
+    deliver(writer, 1, 6, 1, &rejected)?;
+    assert_eq!(writer.last_order(), committed + 2);
+    assert_eq!(
+        writer.pool().raw_store().get(RIGHT)?.as_deref(),
+        Some(b"ok".as_slice())
+    );
+    Ok(())
+}
+
+#[test]
+fn routed_cow_reserves_cursor_before_append_and_replays_at_both_limits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits {
+        max_write_operations: 8,
+        max_write_bytes: 64 << 10,
+        ..Limits::default()
+    };
+    let schema = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/schema";
+    let keys: Vec<_> = (0..6)
+        .map(|i| [b"\x82tbl/row-".as_slice(), &[i]].concat())
+        .collect();
+    let fixed = schema.len() + keys.iter().map(|key| key.len() + 1).sum::<usize>();
+    let fitting = limits.max_write_bytes - fixed - 56;
+    let value = vec![7; fitting + 1];
+    let frame = |size, extra| {
+        let mut ops = vec![TableKvOp::Put(schema, &value[..size])];
+        ops.extend(keys.iter().map(|key| TableKvOp::Put(key, b"x")));
+        if extra {
+            ops.push(TableKvOp::Put(RIGHT, b"x"));
+        }
+        encode(&ops)
+    };
+
+    // Provision the initial metadata before tightening the transaction limits.
+    drop(RoutedCluster::open(dir.path())?);
+    let cluster = RoutedCluster::open_with_limits(dir.path(), limits.clone())?;
+    // Keep one replica offline so shutdown cannot project its committed entry.
+    let (coord, followers) = attach(dir.path(), &cluster.roots[..2], 0, AuthorityTerm(1))?;
+    for router in &cluster.routers[1..] {
+        router.set_all_follower_mode();
+    }
+    cluster.writers[0].attach_quorum(coord.clone())?;
+    let primary = &cluster.writers[0];
+    let root_order = cluster.roots[0].last_order();
+    let local_order = primary.last_order();
+    // Eight small puts exhaust operations. Seven puts leave only 55 bytes.
+    for body in [frame(1, true), frame(fitting + 1, false)] {
+        let job = submit(primary, 1, body)?;
+        assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+        assert!(matches!(
+            job.blocking_wait(),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(cluster.roots[0].last_order(), root_order);
+        assert_eq!(primary.last_order(), local_order);
+        assert!(primary.pool().raw_store().get(schema)?.is_none());
+    }
+    let job = submit(primary, 1, frame(fitting, false))?;
+    assert_eq!(primary.dispatch_batch(Duration::ZERO)?, 1);
+    job.blocking_wait()?;
+    let committed = coord.committed_order();
+    assert_eq!(committed, root_order + 1);
+    assert_eq!(primary.last_order(), local_order + 1);
+    followers[0].replicated_log().commit_through(committed)?;
+    cluster.routers[0]
+        .demote_all_to_follower()
+        .expect("primary")
+        .shutdown();
+    followers[0].promote_to_term(AuthorityTerm(2), committed)?;
+    // Deliver the durable root entry to the offline replica without projecting it.
+    let log = cluster.roots[0].read_replicated_log(root_order, None, 1, 128 << 10, true)?;
+    let entry = &log.entries[0];
+    cluster.roots[2].append_replicated_batch(&[volume::journal::approval::ReplicatedRecord {
+        order: entry.order,
+        epoch: entry.epoch,
+        term: entry.term,
+        origin_incarnation: entry.origin_incarnation,
+        origin_sequence: entry.origin_sequence,
+        mutation: &entry.mutation,
+        payload: entry.payload.as_deref().unwrap(),
+    }])?;
+    assert_eq!(cluster.roots[2].last_order(), committed);
+    assert_eq!(cluster.writers[2].last_order(), local_order);
+    drop((followers, coord, cluster));
+
+    let reopened = RoutedCluster::open_with_limits(dir.path(), limits)?;
+    for (index, writer) in reopened.writers.iter().enumerate() {
+        reopened.routers[index].project_secondary_tails()?;
+        reopened.roots[index].project_through(committed)?;
+        assert_eq!(writer.last_order(), local_order + 1);
+        let store = writer.pool().raw_store();
+        assert_eq!(store.get(schema)?.as_deref(), Some(&value[..fitting]));
+        for key in &keys {
+            assert_eq!(store.get(key)?.as_deref(), Some(b"x".as_slice()));
+        }
+        assert!(store.get(RIGHT)?.is_none());
+    }
     Ok(())
 }

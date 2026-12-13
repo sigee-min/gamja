@@ -154,6 +154,7 @@ fn import_pages(cluster: &K4TableCluster, inline: &[u8], pinned: &[u8]) -> Resul
             cluster.primary_stores[shard].clone(),
             approval.clone(),
             cluster.slab.clone(),
+            cluster.primary_engines[shard].branch_frame_format.clone(),
         );
         assert_eq!(engine.import_range_snapshot(page)?, 1);
         assert!(approval.acknowledged.load(Ordering::SeqCst));
@@ -319,6 +320,7 @@ fn export_local(cluster: &K4TableCluster, id: TableId) -> Result<Vec<u8>> {
             cluster.follower_stores[0].clone(),
         ),
         Arc::new(LocalReader(cluster.slab.clone())),
+        cluster.primary_engines[0].branch_frame_format.clone(),
     );
     let raw = cluster.primary_stores[0]
         .snapshot()?

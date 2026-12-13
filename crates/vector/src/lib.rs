@@ -31,8 +31,8 @@ pub use multivec::{
     max_sim_exact, max_sim_metric_exact,
 };
 pub use payload::{
-    DocBitset, DocIdAllocator, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType,
-    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadValue, PlannedFilter, plan_filter,
+    DocBitset, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType, PayloadIndex,
+    PayloadIndexLimits, PayloadPredicate, PayloadValue, PlannedFilter, plan_filter,
 };
 pub use quantizer::{
     Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery, Quantizer,

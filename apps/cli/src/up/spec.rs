@@ -1,6 +1,6 @@
 //! Declarative Compose topology specification for `gamja up` / `gamja down` / `gamja status`.
 //!
-//! Wraps the canonical `deploy/docker/compose*.yaml` definitions without introducing a
+//! Wraps the canonical `tools/deploy/docker/compose*.yaml` definitions without introducing a
 //! second deployment manifest.
 
 use contracts::controller::PeerRole;
@@ -15,7 +15,7 @@ pub(crate) const JOIN_TOKEN_MAX_USES: u32 = 1;
 const SINGLE_CONTROLLER_SEEDS: &str = "https://gamja-controller:7443";
 const HA_CONTROLLER_SEEDS: &str = "https://gamja-controller-1:7443,https://gamja-controller-2:7443,https://gamja-controller-3:7443";
 
-/// Supported local Compose deployment profiles matching `deploy/docker/compose*.yaml`.
+/// Supported local Compose deployment profiles matching `tools/deploy/docker/compose*.yaml`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StackProfile {
@@ -375,7 +375,7 @@ pub struct InitSpec {
 /// Metadata for a single enrollable Compose service.
 ///
 /// The `.env` variable name for each service's join token is read directly from
-/// `deploy/docker/compose*.yaml` (`GAMJA_JOIN_TOKEN: ${<VAR>:-}`) via
+/// `tools/deploy/docker/compose*.yaml` (`GAMJA_JOIN_TOKEN: ${<VAR>:-}`) via
 /// [`resolve_service_token_env_keys`] so Compose remains the single source of truth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceSpec {

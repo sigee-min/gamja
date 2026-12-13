@@ -138,6 +138,12 @@ impl Runtime {
         self.settle_pending_inner(has_pending, None)
     }
 
+    /// Settle all pending approval-journal mutations into `MetadataStore` before capturing a
+    /// shard branch or stack snapshot cut.
+    pub fn settle_all_pending_objects(&self) -> Result<()> {
+        self.settle_pending(|| Ok(!self.bound.shared.executor.pending_status()?.is_empty()))
+    }
+
     pub(crate) fn settle_pending_bounded(
         &self,
         has_pending: impl FnMut() -> Result<bool>,

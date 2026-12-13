@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
+import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { createUserRepository, getRegistry, getUserUsage, registryCommand } from '@/lib/api';
@@ -131,8 +131,8 @@ export function useRegistryState({
       setNewRepoName('');
       toast(t('registry.repo_created', { name: trimmed }), 'success');
       await Promise.all([reposResource.scope.invalidate(() => true), usageResource.reload()]);
-    } catch {
-      toast(t('registry.repo_create_failed'), 'error');
+    } catch (err) {
+      toastFailure(toast, t('registry.repo_create_failed'), err);
     } finally {
       setBusy(false);
     }
@@ -159,8 +159,8 @@ export function useRegistryState({
       );
       // A deletion affects this repository in either list mode, even after navigation.
       await imagesResource.scope.invalidate((key) => key?.startsWith(repositoryScopePrefix) ?? false);
-    } catch {
-      toast(t('registry.ref_delete_failed'), 'error');
+    } catch (err) {
+      toastFailure(toast, t('registry.ref_delete_failed'), err);
     } finally {
       setBusy(false);
     }

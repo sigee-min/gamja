@@ -8,6 +8,7 @@ use crate::{
     scan_prefix_paged,
 };
 use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
+use contracts::branch_cow::pins::{self, HistoryPinKind};
 use model::{Error, Result};
 use std::collections::HashSet;
 use volume::Snapshot;
@@ -17,8 +18,7 @@ use volume::Snapshot;
 /// Uses `PrefixFilter::may_contain_prefix` for an `O(1)` 0-page-read fast path when no branches exist.
 pub fn max_active_pin_generation(source: &Snapshot) -> Result<Option<u64>> {
     let mut max_gen: Option<u64> = None;
-    scan_prefix_paged(source, keys::PIN).visit(|key, _| {
-        let (gen_num, _) = keys::decode_branch_pin_key(key)?;
+    branch::history_pins::visit_history_pins(source, model::time::now_ms(), |gen_num| {
         max_gen = Some(max_gen.map_or(gen_num, |cur| cur.max(gen_num)));
         Ok(())
     })?;
@@ -31,6 +31,12 @@ pub fn active_pin_count(source: &Snapshot) -> Result<u64> {
     scan_prefix_paged(source, keys::PIN).visit(|key, _| {
         keys::decode_branch_pin_key(key)?;
         count = count.saturating_add(1);
+        Ok(())
+    })?;
+    scan_prefix_paged(source, pins::PREFIX).visit(|key, value| {
+        if pins::decode(key, value)?.kind == HistoryPinKind::Branch {
+            count = count.saturating_add(1);
+        }
         Ok(())
     })?;
     Ok(count)
@@ -58,7 +64,8 @@ pub fn visit_branch_live_receipts(
 }
 
 /// Emit receipts owned by branch keyspaces only: `\x82br/` overlays always, and
-/// `\x82branch_hist/` / `\x82branch_ohist/` history while any branch pin is active.
+/// main history needed by active branch pins or retained timestamps, and overlay
+/// history while any branch pin is active.
 ///
 /// Pinned committed base stages are classified by [`crate::roots::visit_pinned_committed_stages`].
 pub(crate) fn visit_branch_owned_receipts(
@@ -66,10 +73,12 @@ pub(crate) fn visit_branch_owned_receipts(
     pinned: bool,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    visit_overlay_receipts(source, keys::OVERLAY, emit)?;
+    visit_overlay_receipts(source, keys::OVERLAY, None, emit)?;
+    if let Some(base) = branch::min_active_pin_generation(source)? {
+        visit_overlay_receipts(source, keys::HIST, Some(base), emit)?;
+    }
     if pinned {
-        visit_overlay_receipts(source, keys::HIST, emit)?;
-        visit_overlay_receipts(source, keys::OHIST, emit)?;
+        visit_overlay_receipts(source, keys::OHIST, None, emit)?;
     }
     Ok(())
 }
@@ -93,6 +102,7 @@ pub fn visit_branch_block_references(
 fn visit_overlay_receipts(
     source: &Snapshot,
     prefix: &[u8],
+    base: Option<u64>,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
     scan_prefix_paged(source, prefix).visit(|key, value| {
@@ -101,7 +111,13 @@ fn visit_overlay_receipts(
         };
         let user_key = match prefix {
             keys::OVERLAY => keys::decode_branch_overlay_key(key)?.1,
-            keys::HIST => keys::decode_branch_hist_key(key)?.0,
+            keys::HIST => {
+                let (user_key, generation) = keys::decode_branch_hist_key(key)?;
+                if base.is_some_and(|base| generation <= base) {
+                    return Ok(());
+                }
+                user_key
+            }
             keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
             _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
         };

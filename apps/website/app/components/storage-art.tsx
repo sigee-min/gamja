@@ -72,7 +72,7 @@ export function SharedFilesArt() {
       <svg viewBox="0 0 540 365" role="img" aria-labelledby="shared-files-title shared-files-desc">
         <title id="shared-files-title">Control Plane and Data Plane Separation</title>
         <desc id="shared-files-desc">
-          Stateless gateways, gamja-console-{user,admin} (optional proxy to gamja-autopilot :8082), and CSI nodes connect to gamja-controller on :7443 for topology and CA, and route data over GJRPC01 :7000 to gamja-agent Micro-Stores.
+          Stateless gateways, {"gamja-console-{user,admin}"} (optional proxy to gamja-autopilot :8082), and CSI nodes connect to gamja-controller on :7443 for topology and CA, and route data over GJRPC01 :7000 to gamja-agent Micro-Stores.
         </desc>
         <defs>
           <pattern id="art-grid" width="18" height="18" patternUnits="userSpaceOnUse">

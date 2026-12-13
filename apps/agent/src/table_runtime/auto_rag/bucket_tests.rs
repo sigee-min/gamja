@@ -8,7 +8,9 @@ use super::{
     catalog_port::GenerationActivation,
 };
 use crate::{
-    catalog::{AgentBranchRpc, Catalog},
+    catalog::{
+        AgentBranchRpc, Catalog, MicroStoreBranchRouter, StackBranchDeps, StackBranchService,
+    },
     runtime::microstore_routing::MicroStoreTableRouter,
     table_runtime::{TableRuntime, TableRuntimeConfig},
 };
@@ -20,7 +22,10 @@ use contracts::{
         is_auto_index_table_conflict, is_auto_index_unsupported_topology,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
-    branch::{AsOfPoint, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq},
+    branch::{
+        AsOfPoint, BranchFrameFormatSource, BranchId, BranchRef, BranchScope, CreateBranchReq,
+        DeleteBranchReq,
+    },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::UploadActivity,
     events::{CloudEvent, EventSeverity},
@@ -193,6 +198,7 @@ struct SingleNodeFixture {
     owner: Arc<pool::approval::Owner>,
     gc: OnlineGcEngine,
     tr: Arc<TableRuntime>,
+    frame_format: BranchFrameFormatSource,
 }
 
 impl SingleNodeFixture {
@@ -214,8 +220,19 @@ impl SingleNodeFixture {
             group_id: ReplicaGroupId([7; 16]),
             ..TableRuntimeConfig::default()
         };
-        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
-        Ok(Self { owner, gc, tr })
+        let frame_format = BranchFrameFormatSource::new_gjbr02();
+        let tr = TableRuntime::open(
+            owner.raw_store(),
+            owner.runtime().clone(),
+            cfg,
+            frame_format.clone(),
+        )?;
+        Ok(Self {
+            owner,
+            gc,
+            tr,
+            frame_format,
+        })
     }
 
     fn run_gc(&self) -> Result<()> {
@@ -340,13 +357,30 @@ fn plain_table_schema(id: TableId, name: &str) -> TableSchema {
     s
 }
 
+const PR_OBJECTS: usize = 289;
+const NIGHTLY_OBJECTS: usize = 10_000;
+
 #[test]
+fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
+    backfill_restart(32, 4, PR_OBJECTS)
+}
+
+#[test]
+#[ignore = "heavy: full bucket backfill"]
 fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<()> {
+    backfill_restart(500, 8, NIGHTLY_OBJECTS)
+}
+
+fn check_embeddings(objects: usize, calls: usize) -> std::result::Result<(), usize> {
+    if objects == calls { Ok(()) } else { Err(calls) }
+}
+
+fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
+    let interrupted = page * steps;
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("ac1.img");
     let reader = Arc::new(InMemBucketReader::new());
-    const TOTAL: usize = 10_000;
-    for i in 0..TOTAL {
+    for i in 0..total {
         let key = format!("doc-{i:05}.txt");
         let etag = format!("etag-{i:05}");
         let body = format!("gamja document number {i} content alpha beta").into_bytes();
@@ -358,7 +392,7 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     req.provider_id = Some("local-4d".into());
     req.sparse_bm25 = Some(false);
 
-    // Phase 1: create store, enable toggle, backfill partway (4,000 objects), then simulate crash/restart.
+    // Phase 1: create store, enable toggle, backfill partway, then simulate crash/restart.
     let target_table_name;
     {
         // 16 GiB sparse image gives a 2 GiB B+Tree window (capacity/8 = 32 segments) while using
@@ -376,9 +410,9 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
         assert_eq!(st.state, BucketAutoIndexPhase::Backfilling);
         target_table_name = st.target_table.clone();
 
-        // Advance 4,000 objects (8 pages x 500 = 4,000), running checkpoint + GC periodically.
-        for step in 0..8 {
-            rt.step_bucket_jobs(500)?;
+        // Advance several pages, running checkpoint + GC periodically.
+        for step in 0..steps {
+            rt.step_bucket_jobs(page)?;
             if step % 2 == 1 {
                 fx.run_gc()?;
             }
@@ -391,12 +425,12 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
             rt.list_dlq(Some("bucket.docs"), 1, None)?.entries.first()
         );
         assert_eq!(mid.state, BucketAutoIndexPhase::Backfilling);
-        assert_eq!(mid.indexed, 4_000);
-        assert_eq!(embed_calls.load(Ordering::Relaxed), 4_000);
+        assert_eq!(mid.indexed, interrupted as u64);
+        assert_eq!(embed_calls.load(Ordering::Relaxed), interrupted);
         // Drop runtime + fixture (simulated crash/restart).
     }
 
-    // Phase 2: reopen from disk and resume to 10,000 with ZERO re-embeds of the first 4,000 docs!
+    // Phase 2: reopen from disk and resume without re-embedding the checkpointed prefix.
     let fx = SingleNodeFixture::open(&img)?;
     let engine = fx.tr.engine().clone();
     let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
@@ -407,7 +441,7 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     rt.set_reconcile_interval_ms(0);
 
     let mut post_steps = 0usize;
-    while rt.step_bucket_jobs(500)? > 0 {
+    while rt.step_bucket_jobs(page)? > 0 {
         post_steps += 1;
         if post_steps.is_multiple_of(2) {
             fx.run_gc()?;
@@ -415,25 +449,30 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     }
     let done = rt.get_bucket_auto_index("docs")?;
     assert_eq!(done.state, BucketAutoIndexPhase::Ready);
-    assert_eq!(done.indexed, TOTAL as u64);
+    assert_eq!(done.indexed, total as u64);
     assert_eq!(done.failed, 0);
     assert_eq!(done.pending, 0);
 
-    // Exact zero re-embeds: 10,000 total single-chunk objects -> exactly 10,000 embed calls!
-    assert_eq!(embed_calls.load(Ordering::Relaxed), TOTAL);
+    // Exact zero re-embeds: one call per single-chunk object.
+    let check = || check_embeddings(total, embed_calls.load(Ordering::Relaxed));
+    assert_eq!(check(), Ok(()), "unexpected backfill embedding count");
 
     // Spot-check first, mid (around restart boundary), and last documents exist in the RAG table.
     let tid = engine
         .get_table_schema_by_name(&TableName::parse(&target_table_name)?)?
         .id;
-    for k in [
-        "doc-00000.txt",
-        "doc-03999.txt",
-        "doc-04000.txt",
-        "doc-09999.txt",
-    ] {
-        assert_eq!(query_doc_chunks(&engine, tid, "docs", k)?, 1);
+    for index in [0, interrupted - 1, interrupted, total - 1] {
+        let key = format!("doc-{index:05}.txt");
+        assert_eq!(query_doc_chunks(&engine, tid, "docs", &key)?, 1);
     }
+    // Seed a replay of a checkpointed document through the same counting embedder.
+    // Both scales must reject this extra request even though the table is intact.
+    CountingDimEmbedder {
+        dims: 4,
+        calls: Arc::clone(&embed_calls),
+    }
+    .embed_batch(&["gamja document number 0 content alpha beta"])?;
+    assert_eq!(check(), Err(total + 1));
     Ok(())
 }
 
@@ -658,6 +697,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
         fx.owner.raw_store(),
         delay.clone(),
         Arc::clone(fx.tr.engine().slab_port()),
+        fx.frame_format.clone(),
     );
     let reader = Arc::new(InMemBucketReader::new());
     reader.put("docs", "one.txt", "a", b"first document".to_vec());
@@ -1779,6 +1819,7 @@ impl K4BucketFixture {
             disks,
             16 << 20,
             Some(fabric),
+            BranchFrameFormatSource::new_gjbr02(),
         )?);
         let guard = router.shards();
         let specs: Vec<_> = guard.iter().map(|s| (s.owner.as_ref(), 1usize)).collect();
@@ -1820,13 +1861,12 @@ impl K4BucketFixture {
             .with_table_id_authority(Arc::new(EmbeddedTableIdCatalog)),
         );
         let rag = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
-        let branch = Arc::new(AgentBranchRpc::new(
-            Arc::clone(&self.router),
+        let branch = Arc::new(bucket_branch_rpc(
+            &self.router,
             catalog,
             Arc::clone(&self.slab),
-            Arc::clone(&table_router),
-            Arc::clone(&rag),
-            None,
+            &table_router,
+            &rag,
         ));
         let reader: Arc<dyn AutoRagBranchReader> = branch.clone();
         rag.authority_engine()?
@@ -2052,6 +2092,35 @@ fn as_of_reads_fail_closed_when_new_generation_is_fenced_before_job_checkpoint()
     assert_fenced_generation_reads(true)
 }
 
+fn bucket_branch_rpc(
+    router: &Arc<MicroStoreRouter>,
+    catalog: Arc<Catalog>,
+    slab: Arc<dyn SlabPort>,
+    table_router: &Arc<MicroStoreTableRouter>,
+    rpc: &Arc<AgentAutoRagRpc>,
+) -> AgentBranchRpc {
+    let branch_router = Arc::new(MicroStoreBranchRouter::new(
+        router.clone(),
+        catalog.clone(),
+        table_router.clone(),
+    ));
+    let stack = Arc::new(StackBranchService::new(StackBranchDeps {
+        branch_router: branch_router.clone(),
+        catalog,
+        table_router: table_router.clone(),
+        table_port: table_router.clone(),
+        ensure_port: table_router.clone(),
+    }));
+    AgentBranchRpc::new(
+        branch_router,
+        slab,
+        table_router.clone(),
+        rpc.clone(),
+        None,
+        stack,
+    )
+}
+
 fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let K4BucketFixture {
@@ -2079,14 +2148,7 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
         .with_table_id_authority(Arc::new(EmbeddedTableIdCatalog)),
     );
     let rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
-    let branch_rpc = AgentBranchRpc::new(
-        Arc::clone(&router),
-        catalog,
-        slab,
-        Arc::clone(&table_router),
-        Arc::clone(&rpc),
-        None,
-    );
+    let branch_rpc = bucket_branch_rpc(&router, catalog, slab, &table_router, &rpc);
     let authority = rpc.authority_engine()?;
     let rag = authority.auto_rag();
     let reader = Arc::new(InMemBucketReader::new());
@@ -2372,13 +2434,12 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     let rag = auth_rt.auto_rag();
     rag.set_generation_drain_ms(u64::MAX);
     rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
-    let branch_rpc = Arc::new(AgentBranchRpc::new(
-        Arc::clone(&router),
+    let branch_rpc = Arc::new(bucket_branch_rpc(
+        &router,
         catalog,
         slab,
-        Arc::clone(&table_router),
-        Arc::clone(&rpc),
-        None,
+        &table_router,
+        &rpc,
     ));
     let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
     rag.attach_branch_reader(Arc::downgrade(&branch_reader));
@@ -2632,6 +2693,7 @@ fn fork_branch(rpc: &AgentBranchRpc, scope: &str, name: &str, as_of: u64) -> Res
         parent_branch: None,
         scope: BranchScope::Table(scope.to_string()),
         as_of: Some(AsOfPoint::TimestampMs(as_of)),
+        owner: None,
     }))?;
     assert!(matches!(response, BranchRpcResp::CreatedBranch(_)));
     Ok(branch_id)

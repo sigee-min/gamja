@@ -6,7 +6,7 @@
 //!   optional `gsi_email_pk = "root#{email_lower}"`, JSON `payload` compatible with `UserRecord`.
 //! - Groups: `pk = "GROUP#root#{id}"`, `sk = "META"`, `entity_kind = "GROUP"`, `entity_sk = "root#{id}"`,
 //!   `gsi_tenant_group_pk = "root#{display_name}"`, JSON `payload` compatible with `GroupRecord`.
-//! - SCIM Tokens: `pk = "SCIM_TOKEN"`, `sk = "{id}"`, JSON `payload` (`ScimTokenRecord`).
+//! - SCIM Tokens: `pk = "SCIM_TOKEN"`, `sk = stable slot key`, JSON `payload` (`ScimTokenRecord`).
 //!
 //! Zero `ScanReq` operations and zero `"__*"` magic keys: all list operations run indexed
 //! `QueryReq`s (`gsi_kind` for users/groups and base PK `SCIM_TOKEN` for tokens).
@@ -33,7 +33,7 @@ use contracts::table::DeleteItemReq;
 use contracts::table::{
     AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar,
     MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId,
-    TableKey, platform_specs::idp_directory_spec,
+    TableKey, TransactWriteAction, TransactWriteReq, platform_specs::idp_directory_spec,
 };
 use model::{ChunkId, Error, Result};
 use std::{
@@ -54,6 +54,13 @@ const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
 #[cfg(any(feature = "scim-admin", test))]
 const KIND_GROUP: &str = "GROUP";
+
+/// The key is stable across rotation. The payload's public id changes on every issue.
+pub(super) struct TokenSlot {
+    pub(super) key: String,
+    pub(super) record: ScimTokenRecord,
+    pub(super) rev: Vec<u8>,
+}
 
 pub(crate) struct IdpDirectoryStore {
     tables: PlatformTableClient,
@@ -192,7 +199,7 @@ impl IdpDirectoryStore {
         self.put_item(tid, item, condition)
     }
 
-    pub(super) fn list_tokens(&self, max_items: usize) -> Result<Vec<ScimTokenRecord>> {
+    pub(super) fn list_tokens(&self, max_items: usize) -> Result<Vec<TokenSlot>> {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(Vec::new());
         };
@@ -219,7 +226,15 @@ impl IdpDirectoryStore {
                 exclusive_start_key: cursor,
             })?;
             for item in resp.items {
-                out.push(decode_payload(&item)?);
+                let Some(AttributeValue::S(key)) = item.get("sk") else {
+                    return Err(Error::Corruption("missing SCIM token key".into()));
+                };
+                out.push(TokenSlot {
+                    key: key.clone(),
+                    record: decode_payload(&item)?,
+                    rev: extract_rev(&item)
+                        .ok_or_else(|| Error::Corruption("missing SCIM token revision".into()))?,
+                });
             }
             if resp.last_evaluated_key.is_none() || out.len() >= max_items {
                 break;
@@ -229,42 +244,51 @@ impl IdpDirectoryStore {
         Ok(out)
     }
 
-    pub(super) fn get_token(&self, id: &str) -> Result<Option<(ScimTokenRecord, Option<Vec<u8>>)>> {
+    #[cfg(any(feature = "scim-admin", test))]
+    pub(super) fn get_token(&self, key: &str) -> Result<Option<ScimTokenRecord>> {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
         };
-        let Some(item) = self.get_item(tid, PK_SCIM_TOKEN, id)? else {
-            return Ok(None);
-        };
-        let rec: ScimTokenRecord = decode_payload(&item)?;
-        Ok(Some((rec, extract_rev(&item))))
+        self.get_item(tid, PK_SCIM_TOKEN, key)?
+            .as_ref()
+            .map(decode_payload)
+            .transpose()
     }
 
-    pub(super) fn create_token(&self, rec: &ScimTokenRecord, max_tokens: u64) -> Result<()> {
-        let current = self.list_tokens(max_tokens.saturating_add(1) as usize)?;
-        if current.len() as u64 >= max_tokens {
-            return Err(Error::ResourceExhausted(
-                "authority record quota reached".into(),
-            ));
-        }
-        self.put_token(rec, Some(absent_condition()))
+    pub(super) fn retire_tokens(&self, slots: &[TokenSlot]) -> Result<()> {
+        let table_id = self.table_id()?;
+        let items = slots
+            .iter()
+            .filter(|s| s.record.revoked)
+            .map(|slot| TransactWriteAction::Delete {
+                table_id,
+                key: TableKey {
+                    pk: KeyScalar::String(PK_SCIM_TOKEN.to_owned()),
+                    sk: Some(KeyScalar::String(slot.key.clone())),
+                },
+                condition: Some(rev_condition(&slot.rev)),
+            })
+            .collect();
+        self.tables.tables().transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items,
+        })?;
+        Ok(())
     }
 
-    pub(super) fn update_token(
+    pub(super) fn put_token(
         &self,
+        key: &str,
         rec: &ScimTokenRecord,
-        expected_rev: Option<&[u8]>,
+        expected: Option<&[u8]>,
     ) -> Result<()> {
-        self.put_token(rec, expected_rev.map(rev_condition))
-    }
-
-    fn put_token(&self, rec: &ScimTokenRecord, condition: Option<ConditionExpr>) -> Result<()> {
+        let condition = Some(expected.map_or_else(absent_condition, rev_condition));
         let tid = self.table_id()?;
         let payload = serde_json::to_string(rec).map_err(Error::backend)?;
         let rev = ChunkId::from_bytes(payload.as_bytes()).0.to_vec();
         let item = BTreeMap::from([
             ("pk".to_owned(), AttributeValue::S(PK_SCIM_TOKEN.to_owned())),
-            ("sk".to_owned(), AttributeValue::S(rec.id.clone())),
+            ("sk".to_owned(), AttributeValue::S(key.to_owned())),
             ("payload".to_owned(), AttributeValue::S(payload)),
             ("rev".to_owned(), AttributeValue::B(rev)),
         ]);

@@ -28,6 +28,8 @@ const MAX_PAGE_ITEMS_BYTES: usize = MAX_DENIAL_PAGE_BYTES - 256;
 /// Filter and pagination parameters for `ListAccessDenials`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListDenialsQuery {
+    /// Restrict even account-wide readers to their canonical owner identity.
+    pub own_only: bool,
     pub principal_arn: Option<String>,
     pub action: Option<String>,
     pub since_ms: Option<u64>,

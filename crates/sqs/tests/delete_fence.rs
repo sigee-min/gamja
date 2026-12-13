@@ -269,7 +269,11 @@ fn open_engine(
     router: Arc<InstrumentedSqsRouter>,
     slab: Arc<TestSlab>,
 ) -> Arc<SqsEngine> {
-    let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+    let table = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    ));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
     SqsEngine::open_with_router(router, slab, table_port, ensure, SqsConfig::default())

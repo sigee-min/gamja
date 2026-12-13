@@ -213,6 +213,17 @@ impl Runtime {
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
         let _order_guard = coord.lock_batch_order();
+        let shared = &self.bound.shared;
+        let router = self.shard_project_hook();
+        let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {
+            shared.project_with_router(
+                &self.bound.pool.store,
+                payload,
+                record,
+                decision,
+                router.as_ref(),
+            )
+        };
         if shard_id > 0 && !dedicated_shard_quorum {
             let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;
             let routed_items: Vec<replication::RoutedShardItem<'_>> = records
@@ -231,18 +242,21 @@ impl Runtime {
                 coord
                     .replicated_log()
                     .append_routed_entries(shard_id, term, &routed_items)?;
-            let first_global_order = global_entries.first().map_or(0, |entry| entry.order);
             let last_global_order = global_entries.last().map_or(0, |entry| entry.order);
             // Global routed entries already have durable proofs, even if
             // local publication never reaches its attempted/published masks.
             let result = (|| {
                 coord.replicate_entries(global_entries)?;
-                let committed = publication.commit_batch(records, project_fn)?;
-                if last_global_order > 0 {
-                    coord
-                        .replicated_log()
-                        .mark_routed_projected(last_global_order, first_global_order)?;
-                }
+                // Quorum is already durable on shard zero. Preserve its exact
+                // term and reserved origin in the secondary proof as well.
+                let committed = publication.commit_batch_replicated(
+                    term.get(),
+                    records,
+                    |_, _| Ok(()),
+                    replay,
+                    project_fn,
+                )?;
+                coord.replicated_log().commit_through(last_global_order)?;
                 Ok(committed)
             })();
             return result.map_err(|error| match error {
@@ -252,22 +266,11 @@ impl Runtime {
                 error => error,
             });
         }
-        let shared = &self.bound.shared;
-        let router = self.shard_project_hook();
         publication.commit_batch_replicated(
             term.get(),
             records,
             |_lane, published| replicate_published_entries(coord, published, wire_payloads),
-            |payload, record, decision| {
-                shared.project_with_router(
-                    &self.bound.pool.store,
-                    payload,
-                    record,
-                    decision,
-                    router.as_ref(),
-                    u64::MAX,
-                )
-            },
+            replay,
             project_fn,
         )
     }

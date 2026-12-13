@@ -313,3 +313,15 @@ pub mod kvstore {
     pub const UNTAG_RESOURCE: &str = "kvstore:UntagResource";
     pub const LIST_TAGS: &str = "kvstore:ListTags";
 }
+
+/// Canonical Gamja stack branch IAM action identifiers (SSOT).
+pub mod branch {
+    pub const ALL: &str = "branch:*";
+    pub const CREATE_BRANCH: &str = "branch:CreateBranch";
+    pub const GET_BRANCH: &str = "branch:GetBranch";
+    pub const LIST_BRANCHES: &str = "branch:ListBranches";
+    pub const DELETE_BRANCH: &str = "branch:DeleteBranch";
+    pub const DIFF_BRANCH: &str = "branch:DiffBranch";
+    pub const MERGE_BRANCH: &str = "branch:MergeBranch";
+    pub const ROLLBACK_BRANCH: &str = "branch:RollbackBranch";
+}

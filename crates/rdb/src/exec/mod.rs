@@ -79,6 +79,7 @@ pub struct RdbEngine {
     pub(crate) vector_indexes: Arc<VectorIndexRegistry>,
     pub(crate) outbox: Option<OutboxDelivery>,
     pub(crate) config: RdbConfig,
+    pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
     pub(crate) rows_scanned: AtomicU64,
 }
 
@@ -92,6 +93,7 @@ impl RdbEngine {
         platform_tables: PlatformTableClient,
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Arc<Self> {
         Self::open_with_clock(
             store_router,
@@ -100,6 +102,7 @@ impl RdbEngine {
             sqs,
             config,
             Arc::new(SystemClock),
+            branch_frame_format,
         )
     }
 
@@ -110,6 +113,7 @@ impl RdbEngine {
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
         clock: Arc<dyn Clock>,
+        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Arc<Self> {
         // Keep `open` strictly lazy w.r.t. `_gamja.rdb.*` platform-table creation so idle
         // `gamja-agent` nodes do not allocate local `TableId`s before `gamja-controller`
@@ -135,6 +139,7 @@ impl RdbEngine {
             vector_indexes,
             outbox,
             config,
+            branch_frame_format,
             rows_scanned: AtomicU64::new(0),
         })
     }

@@ -116,6 +116,8 @@ define_magics! {
     // --- Branch & Objects (crates/branch, crates/objects) ---
     /// Branch reference sealed binary frame (`crates/branch/src/codec.rs`).
     BranchRef => b"GJBR01",
+    /// Branch reference v2 sealed binary frame carrying optional owner (`crates/branch/src/codec.rs`).
+    BranchRefV2 => b"GJBR02",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
     BranchObjectRecord => b"\x82BROBJ1\0",
 
@@ -244,6 +246,8 @@ define_magics! {
     TransportTableSplitWire => b"GJTBS1",
     /// Branch control `:7000` RPC wire header (`crates/contracts/src/branch_rpc.rs`).
     BranchRpcWire => b"GJBRW1",
+    /// Stack branch `:7000` RPC wire header (`crates/contracts/src/branch_rpc.rs`).
+    BranchStackRpcWire => b"GJBSW1",
     /// Table branch `:7000` RPC wire header (`crates/contracts/src/table/branch_rpc.rs`).
     BranchTableRpcWire => b"GJBTW1",
     /// Projection `:7000` RPC wire header (`crates/contracts/src/projection_rpc.rs`).
@@ -407,7 +411,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 119);
+        assert_eq!(Magic::ALL.len(), 121);
     }
 
     #[test]

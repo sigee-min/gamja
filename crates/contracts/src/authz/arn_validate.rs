@@ -304,6 +304,16 @@ pub(super) fn validate_resource_by_service(
                 ));
             }
         }
+        "branch" => {
+            let Some(name) = resource.strip_prefix("stack/") else {
+                return Err(Error::InvalidArgument(
+                    "Branch ARN requires stack/<name>".into(),
+                ));
+            };
+            if name.is_empty() || has_unsafe_path_segments(name) {
+                return Err(Error::InvalidArgument("invalid Branch stack ARN".into()));
+            }
+        }
         "function" => {
             if let Some(uuid) = resource.strip_prefix("event-source-mapping:") {
                 if uuid.is_empty()

@@ -262,6 +262,23 @@ fn record_from_deny(
         trace,
         truncated,
         source_ip: req.source_ip.map(|ip| ip.to_string()),
+        context: Some(contracts::table::denial::DenialContext {
+            secure_transport: req.secure_transport,
+            s3_prefix: req.s3_prefix.map(str::to_owned),
+            s3_delimiter: req.s3_delimiter.map(str::to_owned),
+            session_policy: req.session_policy_json.is_some(),
+            resource_policy: req.resource_policy_json.is_some(),
+            resource_tags: !req.resource_tags.is_empty() || !req.existing_object_tags.is_empty(),
+            incomplete: req.source_arn.is_some()
+                || req.source_account.is_some()
+                || req.passed_to_service.is_some()
+                || !req.request_tags.is_empty()
+                || req.s3_max_keys.is_some()
+                || !req.leading_keys.is_empty()
+                || req.inline_policy_json.is_some()
+                || req.allow_console_admin.is_some()
+                || req.email_verified.is_some(),
+        }),
         ttl: AccessDenialRecord::ttl_for_at_ms(at_ms),
     }
 }

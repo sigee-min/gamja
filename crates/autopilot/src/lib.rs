@@ -24,9 +24,9 @@ pub use audit::{
     DEFAULT_MAX_AUDIT_ENTRIES, GENESIS_PREV_HASH,
 };
 pub use coalescer::{
-    AlertEvent, CoalesceDecision, CoalescedIncident, IncidentCoalescer, MAX_ACTIVE_INCIDENTS,
-    MAX_CORRELATED_EVENT_IDS, MAX_EVENT_TYPES, MaintenanceConflictGuard, MaintenanceKind,
-    MaintenanceMarker,
+    AlertEvent, CoalesceDecision, CoalescedIncident, ControllerMaintenance, IncidentCoalescer,
+    MAX_ACTIVE_INCIDENTS, MAX_CORRELATED_EVENT_IDS, MAX_EVENT_TYPES, MaintenanceConflictGuard,
+    MaintenanceKind, MaintenanceMarker,
 };
 pub use config::{
     AutopilotConfig, DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL,

@@ -1,3 +1,4 @@
+import { DownloadLink } from '@/components/user/DownloadLink';
 import { TableStateRow } from '@/components/shared/state';
 import { ChevronRight, Download, Files, Folder, Link2, Trash2 } from 'lucide-react';
 import { IconButton } from '@/components/ui/icon-button';
@@ -79,7 +80,7 @@ export function ObjectBrowserRows({
             <TableCell className="text-right">
               <div className="inline-flex items-center gap-1">
                 {row.obj.version && (
-                  <a
+                  <DownloadLink name={row.name}
                     href={`/console/api/user/objects/download?${new URLSearchParams({
                       share: selectedBucket,
                       path: row.obj.key,
@@ -90,7 +91,7 @@ export function ObjectBrowserRows({
                     className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
                   >
                     <Download className="h-3.5 w-3.5" />
-                  </a>
+                  </DownloadLink>
                 )}
                 <IconButton
                   icon={Files}

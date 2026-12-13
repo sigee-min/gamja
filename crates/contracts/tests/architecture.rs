@@ -577,7 +577,7 @@ fn workspace_dependency_ssot_and_banned_crates() {
 
     // 1. Every external dependency in every member Cargo.toml must use `workspace = true`
     //    (except `workspace-hack`, which is auto-generated from `Cargo.lock` by
-    //    `scripts/ci/workspace_hack.py` to unify transitive third-party features across CI scopes).
+    //    `tools/ci/workspace_hack.py` to unify transitive third-party features across CI scopes).
     for pkg in members.values() {
         if pkg.name == "workspace-hack" {
             continue;
@@ -665,14 +665,14 @@ fn workspace_dependency_ssot_and_banned_crates() {
         }
     }
 
-    // Also verify deny.toml locks the same banned crates.
-    let deny_toml = model::fs::read_text(&root.join("deny.toml"), MAX_MANIFEST_BYTES)
-        .expect("deny.toml must be readable");
+    // Also verify .config/deny.toml locks the same banned crates.
+    let deny_toml = model::fs::read_text(&root.join(".config/deny.toml"), MAX_MANIFEST_BYTES)
+        .expect(".config/deny.toml must be readable");
     for &banned in BANNED_CRATES {
         let needle = format!("crate = \"{banned}\"");
         if !deny_toml.contains(&needle) {
             violations.push(format!(
-                "deny.toml must explicitly ban `{banned}` with `{needle}`"
+                ".config/deny.toml must explicitly ban `{banned}` with `{needle}`"
             ));
         }
     }

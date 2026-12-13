@@ -12,8 +12,10 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
     }
 }
 
+mod branch;
 mod function;
 mod kvstore;
+mod rdb;
 mod sqs;
 
 /// Canonical `_gamja.auth.*` / `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
@@ -25,6 +27,10 @@ pub const IDP_TOKENS_TABLE: &str = "_gamja.idp.tokens";
 pub const VAULT_SECRETS_TABLE: &str = "_gamja.vault.secrets";
 pub const VAULT_KMS_AUDIT_TABLE: &str = "_gamja.vault.kms_audit";
 
+pub use branch::{
+    BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX, BRANCH_STACKS_TABLE,
+    attrs as branch_stack_attrs, branch_platform_table_specs, branch_stack_pk, branch_stacks_spec,
+};
 pub use function::{
     ESM_BY_POLL_STATE_INDEX, FUNCTION_ALIAS_BY_TARGET_INDEX, FUNCTION_ALIAS_RECORD_TARGET_FIELD,
     FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_INVOCATIONS_TABLE,
@@ -37,6 +43,10 @@ pub use function::{
 pub use kvstore::{
     KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE, KVSTORE_PUBSUB_TABLE, kvstore_clusters_spec,
     kvstore_data_spec, kvstore_platform_table_specs, kvstore_pubsub_spec,
+};
+pub use rdb::{
+    rdb_clusters_spec, rdb_databases_spec, rdb_indexes_spec, rdb_platform_table_specs,
+    rdb_roles_spec, rdb_schemas_spec, rdb_snapshots_spec, rdb_tables_spec,
 };
 pub use sqs::{
     SQS_DLQ_TARGET_INDEX, SQS_MOVE_HANDLE_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUE_ARN_INDEX,
@@ -353,96 +363,6 @@ pub fn shield_events_spec() -> EnsurePlatformTableSpec {
         Vec::new(),
         Some("ttl_secs"),
     )
-}
-
-pub fn rdb_clusters_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.clusters",
-        ("cluster_id", AttributeType::String),
-        None,
-        Vec::new(),
-        None,
-    )
-}
-
-pub fn rdb_databases_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.databases",
-        ("cluster_id", AttributeType::String),
-        Some(("db_name", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-pub fn rdb_schemas_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.schemas",
-        ("db_id", AttributeType::String),
-        Some(("schema_name", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-pub fn rdb_tables_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.tables",
-        ("db_id", AttributeType::String),
-        Some(("table_key", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-pub fn rdb_indexes_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.indexes",
-        ("db_id", AttributeType::String),
-        Some(("index_key", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-pub fn rdb_roles_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.roles",
-        ("cluster_id", AttributeType::String),
-        Some(("role_name", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-pub fn rdb_snapshots_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Rdb,
-        "_gamja.rdb.snapshots",
-        ("db_id", AttributeType::String),
-        Some(("snapshot_id", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-/// Complete ordered set of `_gamja.rdb.*` catalog platform table specifications.
-pub fn rdb_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
-    vec![
-        rdb_clusters_spec(),
-        rdb_databases_spec(),
-        rdb_schemas_spec(),
-        rdb_tables_spec(),
-        rdb_indexes_spec(),
-        rdb_roles_spec(),
-        rdb_snapshots_spec(),
-    ]
 }
 
 pub fn csi_volumes_spec() -> EnsurePlatformTableSpec {

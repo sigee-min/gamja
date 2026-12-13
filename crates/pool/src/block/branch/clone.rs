@@ -62,6 +62,7 @@ pub fn clone_volume_cow_branch(
         parent_branch: None,
         scope: BranchScope::Volume(model::hex::encode(&source_volume.0)),
         as_of,
+        owner: None,
     })?;
     let overlay = branch_store.open_view(&branch_id, as_of)?;
     Ok(BlockBranchVolume {
@@ -113,7 +114,7 @@ impl NativeBlockShard {
         as_of: Option<AsOfPoint>,
     ) -> Result<BlockBranchVolume> {
         clone_volume_cow_branch(
-            BranchStore::new(Arc::clone(&self.store)),
+            BranchStore::new(Arc::clone(&self.store), self.frame_format.clone()),
             self.shard,
             source_volume,
             branch_id,
@@ -130,7 +131,7 @@ impl NativeBlockShard {
         as_of: Option<AsOfPoint>,
     ) -> Result<BlockBranchVolume> {
         open_volume_cow_branch(
-            BranchStore::new(Arc::clone(&self.store)),
+            BranchStore::new(Arc::clone(&self.store), self.frame_format.clone()),
             self.shard,
             volume,
             branch_id,

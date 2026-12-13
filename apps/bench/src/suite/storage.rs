@@ -36,7 +36,10 @@ fn fill_bytes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
+pub(super) fn run(
+    args: &Args,
+    branch_frame_format: contracts::branch::BranchFrameFormatSource,
+) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("storage");
     fs::create_dir(&dir)?;
 
@@ -44,7 +47,9 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     out.extend(bench_pool_objects(args, &dir)?);
     out.push(bench_write_approval_coalescing(args, &dir)?);
     out.extend(super::table_concurrent::table_concurrent_put_get(
-        args, &dir,
+        args,
+        &dir,
+        branch_frame_format,
     )?);
     Ok(out)
 }

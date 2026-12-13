@@ -220,6 +220,7 @@ impl Authority {
     pub fn sync_revocation_epoch(&self) -> Result<bool> {
         let (remote_epoch, _) = load_remote_epoch_raw(&self.records)?;
         if remote_epoch <= self.applied_revocation_epoch.load(Ordering::Acquire) {
+            self.idp_oidc.sync_cached_revision()?;
             return Ok(false);
         }
         // Observation is monotonic, but the generation is not fully applied until every

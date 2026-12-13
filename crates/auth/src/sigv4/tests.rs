@@ -961,3 +961,132 @@ fn sigv4_verifies_h2_authority_normalized_host_with_h1_parity() {
     assert_eq!(verified_h2.region, verified_h1.region);
     assert_eq!(verified_h2.epoch_secs, verified_h1.epoch_secs);
 }
+
+#[test]
+fn repeated_headers_match_independent_header_and_query_signatures() {
+    let credentials = SigV4Credentials {
+        access_key: AK,
+        secret_key: SK,
+        region: "us-east-1",
+        service: "s3",
+    };
+    let verifier = SigV4Verifier::new("us-east-1", &["s3"], 300);
+    // Python hashlib/hmac over literal canonical lines in SignedHeaders order.
+    // x-orbit-73:z one,,a two (or a two,,z one), x-zone:north,south.
+    for (first, last, signature, query_signature) in [
+        (
+            "  z   one ",
+            "a\t two ",
+            "8aa036a7530b204ee06b50fe2da92bc5c2f4be7b7b5d2d2faeeb634f80be4818",
+            "9c3e528e8c559bc7f85ad4c6cb83ce714a7c37996d044181b7e622c03114f9c6",
+        ),
+        (
+            "a\t two ",
+            "  z   one ",
+            "3b494154cd27a27a2d43e4156ee2884e3d724cffe80b69b89358ee6c8cffd1b4",
+            "472cd0066f8d8e8db86f7e72d21f9346066e1a9d6ce0341458224698055b220b",
+        ),
+    ] {
+        let pairs = [
+            ("X-Zone", "north"),
+            ("x-Orbit-73", first),
+            ("Host", "example.org"),
+            ("X-ORBIT-73", " \t"),
+            ("x-zone", " south "),
+            (contracts::headers::amz::DATE, AMZ_DATE),
+            ("x-orbit-73", last),
+        ];
+        let auth = sign_v4(
+            credentials,
+            "GET",
+            "/",
+            "",
+            &pairs,
+            AMZ_DATE,
+            EMPTY_BODY_SHA256,
+        );
+        assert_eq!(
+            auth,
+            format!(
+                "AWS4-HMAC-SHA256 Credential={AK}/20231114/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date;x-orbit-73;x-zone, Signature={signature}"
+            )
+        );
+        let url = presign_v4(SigV4PresignRequest {
+            credentials,
+            session_token: None,
+            method: "GET",
+            endpoint: "https://example.org",
+            path: "/",
+            extra_query: &[],
+            extra_headers: &pairs,
+            amz_date: AMZ_DATE,
+            expires_secs: 60,
+        })
+        .unwrap();
+        let query = url.split_once('?').unwrap().1;
+        assert!(query.ends_with(&format!("&X-Amz-Signature={query_signature}")));
+
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        let verify_query = |headers: &HeaderMap| {
+            verifier
+                .parse_and_validate_presigned_at(
+                    SigV4PresignedRequest {
+                        method: "GET",
+                        path: "/",
+                        query,
+                        headers,
+                        max_expires_secs: 60,
+                        allowed_payload_hashes: &[UNSIGNED_PAYLOAD],
+                    },
+                    NOW,
+                )?
+                .verify_signature(SK)
+        };
+        verify_query(&headers).unwrap();
+        headers.insert("authorization", auth.parse().unwrap());
+        let verify =
+            |headers: &HeaderMap| verifier.verify_at(SK, req("GET", "/", "", headers, &[]), NOW);
+        verify(&headers).unwrap();
+
+        headers.remove("x-orbit-73");
+        for value in [last, "", first] {
+            headers.append("x-orbit-73", value.parse().unwrap());
+        }
+        assert_eq!(
+            verify(&headers).unwrap_err().kind,
+            SigV4ErrorKind::SignatureMismatch
+        );
+        headers.remove("authorization");
+        assert_eq!(
+            verify_query(&headers).unwrap_err().kind,
+            SigV4ErrorKind::SignatureMismatch
+        );
+    }
+}
+
+#[test]
+fn repeated_control_headers_are_rejected_before_grouping() {
+    let verifier = SigV4Verifier::new("us-east-1", &["s3"], 300);
+    for name in [
+        "authorization",
+        contracts::headers::amz::DATE,
+        contracts::headers::amz::CONTENT_SHA256,
+    ] {
+        let mut headers = signed_headers("s3", "GET", "/", "", &[]);
+        let duplicate = headers[name].clone();
+        headers.append(name, duplicate);
+        assert_eq!(
+            verifier
+                .verify_at(SK, req("GET", "/", "", &headers, &[]), NOW)
+                .unwrap_err()
+                .kind,
+            SigV4ErrorKind::InvalidHeader
+        );
+    }
+}

@@ -31,6 +31,7 @@ fn put_branch_meta(
         created_at_ms: 1_000,
         overlay_key_count: 0,
         status,
+        owner: None,
     };
     let encoded = codec::encode_ref(&meta).expect("encode branch ref");
     store
@@ -149,6 +150,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
             created_at_ms: 1_700_000_000_456,
             overlay_key_count: 19,
             status: BranchStatus::Active,
+            owner: None,
         },
         BranchRef {
             branch_id: BranchId::parse("exp/bin-2").unwrap(),
@@ -159,6 +161,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
             created_at_ms: 20,
             overlay_key_count: 0,
             status: BranchStatus::Merged,
+            owner: None,
         },
         BranchRef {
             branch_id: BranchId::parse("exp/bin-3").unwrap(),
@@ -169,6 +172,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
             created_at_ms: 40,
             overlay_key_count: 5,
             status: BranchStatus::Deleted,
+            owner: None,
         },
         BranchRef {
             branch_id: BranchId::parse("exp/bin-4").unwrap(),
@@ -179,6 +183,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
             created_at_ms: 60,
             overlay_key_count: 8,
             status: BranchStatus::Active,
+            owner: None,
         },
     ];
     for meta in &samples {
@@ -644,4 +649,147 @@ fn branch_lock_shard_is_deterministic_and_bounded() {
         assert!(shard < BRANCH_LOCK_SHARDS);
         assert_eq!(shard, branch_lock_shard(bid));
     }
+}
+
+#[test]
+fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
+    use contracts::branch::{BranchFrameFormat, BranchOwner};
+    use model::binary::{
+        BinaryWriter, Endian, contract::assert_codec_contract, seal_blake3_frame_with,
+    };
+
+    let base = BranchRef {
+        branch_id: BranchId::parse("exp/v2-codec").unwrap(),
+        parent_branch: Some(BranchId::parse("exp/parent").unwrap()),
+        scope: BranchScope::Bucket("analytics".into()),
+        base_generation: 99,
+        base_timestamp_ms: 1_700_000_000_000,
+        created_at_ms: 1_700_000_001_000,
+        overlay_key_count: 7,
+        status: BranchStatus::Active,
+        owner: None,
+    };
+
+    // GJBR01 round-trip (owner: None) and strict v1 decoder.
+    assert_codec_contract(
+        &base,
+        |m| encode_branch_ref(m, BranchFrameFormat::Gjbr01),
+        decode_ref,
+    );
+    let v1_bytes = encode_branch_ref(&base, BranchFrameFormat::Gjbr01).unwrap();
+    assert!(v1_bytes.starts_with(REF_MAGIC));
+    assert_eq!(decode_ref_v1(&v1_bytes).unwrap(), base);
+
+    // GJBR02 round-trip with owner None and Some.
+    let v2_none = encode_branch_ref(&base, BranchFrameFormat::Gjbr02).unwrap();
+    assert!(v2_none.starts_with(REF_MAGIC_V2));
+    assert_eq!(decode_ref(&v2_none).unwrap(), base);
+    assert!(decode_ref_v1(&v2_none).is_err());
+
+    let mut owned = base.clone();
+    owned.owner = Some(BranchOwner::parse("user:alice").unwrap());
+    assert_codec_contract(
+        &owned,
+        |m| encode_branch_ref(m, BranchFrameFormat::Gjbr02),
+        decode_ref,
+    );
+    let v2_some = encode_branch_ref(&owned, BranchFrameFormat::Gjbr02).unwrap();
+    assert!(v2_some.starts_with(REF_MAGIC_V2));
+    assert_eq!(decode_ref(&v2_some).unwrap(), owned);
+
+    // GJBR01 refuses an owned BranchRef fail-closed with FeatureNotActive.
+    assert!(matches!(
+        encode_branch_ref(&owned, BranchFrameFormat::Gjbr01),
+        Err(Error::FeatureNotActive)
+    ));
+
+    // Synthesize valid-MAC GJBR02 frames with invalid owner payloads or presence tags;
+    // decoder must reject all of them with Error::Corruption.
+    let craft_v2 = |presence: u8, bad_owner: Option<&str>| -> Vec<u8> {
+        seal_blake3_frame_with(REF_MAGIC_V2, 128, |out| {
+            let mut w = BinaryWriter::from_vec(std::mem::take(out));
+            w.write_u16_be(REF_VERSION_V2);
+            w.write_str_u16("exp/bad", 128, "branch_id", Endian::Big)?;
+            w.write_opt_str_u16(None, 128, "parent_branch", Endian::Big)?;
+            w.write_u8(0);
+            w.write_str_u16("analytics", 256, "branch_scope", Endian::Big)?;
+            w.write_u64_be(1);
+            w.write_u64_be(1);
+            w.write_u64_be(1);
+            w.write_u64_be(0);
+            w.write_u8(0);
+            w.write_u8(presence);
+            if let Some(raw) = bad_owner {
+                w.write_str_u16(raw, 1024, "owner", Endian::Big)?;
+            }
+            *out = w.into_bytes();
+            Ok::<(), Error>(())
+        })
+        .unwrap()
+    };
+
+    for bad in ["", "bad space", "anonymous", "ctl\0byte", "lead "] {
+        let frame = craft_v2(1, Some(bad));
+        assert!(
+            matches!(decode_ref(&frame), Err(Error::Corruption(_))),
+            "expected Corruption for bad GJBR02 owner {bad:?}"
+        );
+    }
+    let bad_tag = craft_v2(2, None);
+    assert!(matches!(decode_ref(&bad_tag), Err(Error::Corruption(_))));
+}
+
+#[test]
+fn no_production_path_calls_raw_encode_ref() {
+    fn walk(dir: &std::path::Path, violations: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .is_some_and(|n| n == "target" || n == "tests")
+                {
+                    continue;
+                }
+                walk(&path, violations);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.contains("test") {
+                continue;
+            }
+            let Ok(text) = model::fs::read_text(&path, 2 << 20) else {
+                continue;
+            };
+            let prod_prefix = text.split("#[cfg(test)]").next().unwrap_or(&text);
+            for (idx, line) in prod_prefix.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("encode_ref(") {
+                    violations.push(format!("{}:{}", path.display(), idx + 1));
+                }
+            }
+        }
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let mut violations = Vec::new();
+    for top in ["crates", "apps"] {
+        walk(&root.join(top), &mut violations);
+    }
+    assert!(
+        violations.is_empty(),
+        "production paths must call encode_branch_ref(&meta, source.current()), not raw encode_ref: {violations:?}"
+    );
 }

@@ -16,7 +16,7 @@ hyper = { workspace = true, features = ["http1", "server", "client"] }
 parking_lot.workspace = true
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true

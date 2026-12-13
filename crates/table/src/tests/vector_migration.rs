@@ -15,7 +15,7 @@ use crate::{
 };
 use contracts::{
     slab::{ContentId, SlabPort},
-    table::{QuantizationKind, TableId, VectorSearchPort},
+    table::{QuantizationKind, TableGeneration, TableId, TableName, VectorSearchPort},
 };
 use model::{
     Error, Result,
@@ -59,8 +59,9 @@ impl RecordingMigration {
         replica: &Arc<Store>,
         slab: Arc<dyn SlabPort>,
         fault: Option<Fault>,
+        format: contracts::branch::BranchFrameFormatSource,
     ) -> (TableEngine, Arc<Self>) {
-        let mut engine = TableEngine::new(owner.clone(), slab);
+        let mut engine = TableEngine::new(owner.clone(), slab, format);
         let bridge = Arc::new(Self {
             probe: engine.clone(),
             inner: ReplicatedTableKvBridge::primary(owner.clone(), replica.clone()),
@@ -157,7 +158,21 @@ fn legacy_directory(dir: &CentroidDirectory) -> Result<Vec<u8>> {
 
 #[test]
 fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()> {
-    let mut cluster = K4TableCluster::new("vector-migration")?;
+    exercise_directory_upgrade(false)
+}
+
+#[test]
+fn hidden_directory_is_ready_before_same_term_binding() -> Result<()> {
+    exercise_directory_upgrade(true)
+}
+
+fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
+    let mut cluster = K4TableCluster::new(if hidden {
+        "hidden-vector-migration"
+    } else {
+        "vector-migration"
+    })?;
+    let name = TableName::parse("legacy-vectors")?;
     assert_eq!(cluster.shard_count(), DEFAULT_TEST_SHARD_COUNT);
     let tid = TableId(396);
     let index_id = keys::deterministic_index_id("vec-idx");
@@ -169,19 +184,30 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
     let mut expected = Vec::new();
     let faults = [
         Fault::AppliedUnknown,
-        Fault::UnappliedUnknown,
+        // Keep the hidden case free of the unrelated staged reference in #1612.
+        if hidden {
+            Fault::Rejected
+        } else {
+            Fault::UnappliedUnknown
+        },
         Fault::Rejected,
         Fault::BeforeIntentDelete,
     ];
     for (shard, fault) in faults.into_iter().enumerate() {
         let engine = &cluster.primary_engines[shard];
-        engine.create_table(&full_schema(
-            tid,
-            "legacy-vectors",
-            QuantizationKind::Float32,
-            dim as u16,
-            7,
-        ))?;
+        let schema = full_schema(tid, name.as_str(), QuantizationKind::Float32, dim as u16, 7);
+        if hidden {
+            engine.create_hidden_generation_table(
+                &schema,
+                &TableGeneration {
+                    n: 1,
+                    provider_fingerprint: "legacy-vectors-v1".into(),
+                    activated_at_ms: None,
+                },
+            )?;
+        } else {
+            engine.create_table(&schema)?;
+        }
         put_v(engine, tid, "pk", 1, vec![1.0 + shard as f32; dim])?;
         SpfreshMaintainer::new(engine).maintain_once(tid, "vec-idx")?;
         let directory = load_centroid_directory(
@@ -253,8 +279,13 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             Err(Error::Corruption(_))
         ));
 
-        let (interrupted, bridge) =
-            RecordingMigration::attach(&primary, &follower, slab, Some(*fault));
+        let (interrupted, bridge) = RecordingMigration::attach(
+            &primary,
+            &follower,
+            slab,
+            Some(*fault),
+            cluster.primary_engines[shard].branch_frame_format.clone(),
+        );
         let result = interrupted.activate_vector_directory_format();
         match fault {
             Fault::AppliedUnknown | Fault::UnappliedUnknown => {
@@ -304,7 +335,13 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             )
         };
         let slab: Arc<dyn SlabPort> = cluster.slab.clone();
-        let (engine, bridge) = RecordingMigration::attach(owner, replica, slab, None);
+        let (engine, bridge) = RecordingMigration::attach(
+            owner,
+            replica,
+            slab,
+            None,
+            cluster.primary_engines[shard].branch_frame_format.clone(),
+        );
         let refs_before = slab_live_extent_count(&cluster.slab);
         engine.activate_vector_directory_format()?;
         engine.activate_vector_directory_format()?;
@@ -333,8 +370,17 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             assert_eq!(dir.encode()?, encoded);
         }
         // Limit the recording probe to activation. Maintenance has its own lock protocol.
-        let engine =
-            TableEngine::with_bridge(owner.clone(), bridge.inner.clone(), cluster.slab.clone());
+        let engine = TableEngine::with_bridge(
+            owner.clone(),
+            bridge.inner.clone(),
+            cluster.slab.clone(),
+            engine.branch_frame_format.clone(),
+        );
+        if hidden {
+            assert!(engine.list_tables()?.is_empty());
+            engine.bind_table_name_for_generation(&name, tid, &|| 1_000)?;
+        }
+        assert_eq!(engine.get_table_schema_by_name(&name)?.id, tid);
         let cas = cluster.slab.cas_index();
         let hit = engine.vector_query(&query)?.hits.remove(0);
         assert_eq!((hit.key, hit.score.to_bits()), (key, distance));
@@ -353,10 +399,11 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
     }
     // Drop all directories and test pins before inspecting the known residual, since
     // delta-compressed extents can pin other extents as bases.
-    let cas = cluster.slab.cas_index();
-    let staged = cas.lookup_live_ptr(unapplied_content.unwrap()).unwrap();
-    // Remove the single test-observed staged reference tracked by #1612.
-    cluster.slab.release(&staged)?;
+    if let Some(content) = unapplied_content {
+        // Remove the single test-observed staged reference tracked by #1612.
+        let staged = cluster.slab.cas_index().lookup_live_ptr(content).unwrap();
+        cluster.slab.release(&staged)?;
+    }
     assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
     assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
     Ok(())

@@ -388,7 +388,11 @@ mod tests {
             store.block_container(),
             None,
         )?);
-        let engine = TableEngine::new(store.clone(), slab.clone());
+        let engine = TableEngine::new(
+            store.clone(),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         Ok((slab, engine))
     }
 
@@ -558,7 +562,11 @@ mod tests {
             bytes: AtomicUsize::new(0),
             failed_read: parking_lot::Mutex::new(None),
         });
-        let engine = TableEngine::new(store.clone(), counted.clone());
+        let engine = TableEngine::new(
+            store.clone(),
+            counted.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let worker = AutoRagWorker::zero_egress(engine.clone());
         install_dlq_policy(&worker)?;
 
@@ -631,7 +639,11 @@ mod tests {
             bytes: AtomicUsize::new(0),
             failed_read: parking_lot::Mutex::new(None),
         });
-        let worker = AutoRagWorker::zero_egress(TableEngine::new(store.clone(), counted.clone()));
+        let worker = AutoRagWorker::zero_egress(TableEngine::new(
+            store.clone(),
+            counted.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
         install_dlq_policy(&worker)?;
         let mut inline = dlq_record_at_size(512, 10)?;
         let mut spilled = dlq_record_at_size(256 * 1024 + 1, 10)?;
@@ -766,8 +778,19 @@ mod tests {
     #[test]
     fn tagged_index_roundtrips_all_envelopes_and_releases_on_delete() -> Result<()> {
         let (_dir, store, slab, engine) = fixture("tagged-idx.img")?;
+        let worker = AutoRagWorker::zero_egress(engine.clone());
+        install_dlq_policy(&worker)?;
+        let policy = worker.get_policy("policy")?.unwrap();
+        let schema = crate::auto_rag::indexer::default_rag_table_schema(
+            contracts::table::TableId(910),
+            &policy,
+        )?;
         for (hashes, tag, chunks) in [(1, 0x00, 0), (128, 0x03, 1), (5000, 0x04, 2)] {
             let rec = DocChunkIndexRecord {
+                derivation: contracts::auto_rag::DerivationFingerprint::new(
+                    &policy, &schema, 0, None,
+                ),
+                committed: true,
                 policy_id: "policy".into(),
                 bucket: "bucket".into(),
                 object_key: "file".into(),

@@ -320,6 +320,7 @@ pub struct MockBranchState {
 
 pub struct MockBranchStateHandler {
     inner: Mutex<MockBranchState>,
+    pub stack_calls: AtomicU64,
 }
 
 impl MockBranchStateHandler {
@@ -327,6 +328,7 @@ impl MockBranchStateHandler {
         let mut timestamps = BTreeMap::new();
         timestamps.insert(1_700_000_000_000, 1);
         Self {
+            stack_calls: AtomicU64::new(0),
             inner: Mutex::new(MockBranchState {
                 next_gen: 1,
                 branches: BTreeMap::new(),
@@ -384,6 +386,7 @@ impl MockBranchStateHandler {
                         created_at_ms: 0,
                         overlay_key_count: 0,
                         status: BranchStatus::Active,
+                        owner: None,
                     })));
                 }
                 Ok(BranchRpcResp::Branch(g.branches.get(id.as_str()).cloned()))
@@ -421,6 +424,7 @@ impl MockBranchStateHandler {
                     created_at_ms: now,
                     overlay_key_count: 0,
                     status: BranchStatus::Active,
+                    owner: req.owner,
                 };
                 g.branches
                     .insert(req.branch_id.as_str().to_owned(), b.clone());
@@ -539,6 +543,7 @@ impl MockBranchStateHandler {
                         created_at_ms: now,
                         overlay_key_count: 0,
                         status: BranchStatus::Active,
+                        owner: None,
                     },
                 );
                 Ok(BranchRpcResp::BlockSnapshot(
@@ -582,6 +587,25 @@ impl MockBranchStateHandler {
                     },
                 ))
             }
+            BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
+                let b = g
+                    .branches
+                    .get_mut(branch_id.as_str())
+                    .ok_or(Error::NotFound)?;
+                match &b.owner {
+                    None => {
+                        b.owner = Some(owner);
+                        Ok(BranchRpcResp::Unit)
+                    }
+                    Some(existing) if existing == &owner => Ok(BranchRpcResp::Unit),
+                    Some(_) => Err(Error::Conflict(
+                        "branch already has a different owner".into(),
+                    )),
+                }
+            }
+            BranchRpcReq::GetFrameFormat => Ok(BranchRpcResp::FrameFormat(
+                contracts::branch::BranchFrameFormat::Gjbr02,
+            )),
         }
     }
 }
@@ -963,6 +987,73 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
     }
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         self.table.handle_table_branch(req)
+    }
+    fn handle_stack_branch(
+        &self,
+        req: contracts::branch_rpc::StackBranchRpcReq,
+    ) -> Result<contracts::branch_rpc::StackBranchRpcResp> {
+        use contracts::{
+            branch::{BranchScope, CreateBranchReq},
+            branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
+            branch_stack::{
+                StackBranchError, StackMember, StackRef, StackState, generate_stack_ulid,
+                stack_arn, stack_member_branch_id,
+            },
+        };
+
+        self.branch.stack_calls.fetch_add(1, Ordering::SeqCst);
+        let StackBranchRpcReq::Create { ctx, req } = req else {
+            return Err(Error::NotFound);
+        };
+        let now = model::time::now_ms();
+        let stack_id = generate_stack_ulid(now).map_err(Error::from)?;
+        let mut members = Vec::new();
+        for (idx, spec) in req.members.into_iter().enumerate() {
+            if spec.service != contracts::branch_stack::MemberService::S3 {
+                return Err(Error::from(StackBranchError::UnsupportedService(
+                    spec.service,
+                )));
+            }
+            let branch_id =
+                stack_member_branch_id(&stack_id, spec.service, idx).map_err(Error::from)?;
+            let owner = contracts::branch::BranchOwner::parse(&ctx.principal)?;
+            let resp = self
+                .branch
+                .handle_branch(BranchRpcReq::CreateBranch(CreateBranchReq {
+                    branch_id,
+                    scope: BranchScope::Bucket(spec.resource.clone()),
+                    parent_branch: None,
+                    as_of: Some(req.as_of),
+                    owner: Some(owner),
+                }))?;
+            let BranchRpcResp::CreatedBranch(branch) = resp else {
+                unreachable!("create branch reply");
+            };
+            members.push(StackMember {
+                service: spec.service,
+                resource: spec.resource,
+                branch_id: branch.branch_id,
+                shard_id: 0,
+                resource_id: String::new(),
+                base_generation: branch.base_generation,
+                base_timestamp_ms: branch.base_timestamp_ms,
+            });
+        }
+        Ok(StackBranchRpcResp::Stack(Ok(StackRef {
+            arn: stack_arn(&ctx.region, &ctx.account, &req.name),
+            stack_id,
+            name: req.name,
+            account: ctx.account,
+            region: ctx.region,
+            as_of_ms: now,
+            state: StackState::Ready,
+            step: members.len() as u32,
+            members,
+            created_at_ms: now,
+            updated_at_ms: now,
+            owner_principal: ctx.principal,
+            error: None,
+        })))
     }
 }
 
@@ -1626,9 +1717,8 @@ pub struct MockOidcMode {
     pub gamja_role: String,
     pub nonce: Option<String>,
 }
-pub async fn start_mock_oidc_idp(
-    mode: Arc<Mutex<MockOidcMode>>,
-) -> (String, tokio::task::JoinHandle<()>) {
+pub async fn start_mock_oidc_idp(mode: MockOidcMode) -> (String, tokio::task::JoinHandle<()>) {
+    let mode = Arc::new(parking_lot::Mutex::new(mode));
     let iss_cell: Arc<std::sync::OnceLock<String>> = Default::default();
     let ic = iss_cell.clone();
     let (addr, h) = spawn_http(true, move |req| {
@@ -1640,13 +1730,13 @@ pub async fn start_mock_oidc_idp(
                 "/jwks" | "/openid/v1/jwks" => json_http(200, format!(r#"{{"keys":[{{"kty":"RSA","kid":"rsa-test-1","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#, rs256::N_B64, rs256::E_B64)),
                 "/authorize" => {
                     let p: BTreeMap<String, String> = url::form_urlencoded::parse(q.as_bytes()).into_owned().collect();
-                    mode.lock().unwrap().nonce = p.get("nonce").cloned();
+                    mode.lock().nonce = p.get("nonce").cloned();
                     let st: String = url::form_urlencoded::byte_serialize(p.get("state").map_or("", String::as_str).as_bytes()).collect();
                     Response::builder().status(302).header("location", format!("{}?code=mock-auth-code&state={st}", p.get("redirect_uri").map_or("", String::as_str))).body(Full::new(Bytes::new())).unwrap()
                 }
                 "/token" => {
                     let _ = req.into_body().collect().await;
-                    let (now, s) = (pki::now_secs(), mode.lock().unwrap());
+                    let (now, s) = (pki::now_secs(), mode.lock());
                     let claims = format!(r#"{{"iss":"{iss}","sub":"{}","aud":"console-client","iat":{},"exp":{},"nonce":"{}","gamja_role":"{}","email":"{}@example.com"}}"#, s.sub, now - 1, now + 600, s.nonce.as_deref().unwrap_or(""), s.gamja_role, s.sub);
                     json_http(200, format!(r#"{{"id_token":"{}"}}"#, rs256::sign_jwt(&claims, "rsa-test-1")))
                 }
@@ -1948,7 +2038,9 @@ static USER_NODES: std::sync::LazyLock<Mutex<BTreeMap<String, SocketAddr>>> =
 
 /// `true` for paths the ingress routes to `gamja-console-user`.
 pub fn is_user_portal_path(path: &str) -> bool {
-    path.starts_with("/console/api/user/") || path.starts_with("/console/user/")
+    path.starts_with("/console/api/user/")
+        || path.starts_with("/console/user/")
+        || path.starts_with("/auth/v1/denials/")
 }
 
 /// Resolve `path` under `origin` to the serving binary: User Portal paths go to the user node,
@@ -2244,6 +2336,7 @@ impl TlsClusterHarness {
                 contracts::ops::ExternalAuthRuntimeConfig::default(),
             )),
             Arc::new(Mutex::new(contracts::security_shield::ShieldStatusReply {
+                policy_revision: 0_u64,
                 policy: Default::default(),
                 active_worm_locks: vec![],
                 quarantined_principals: vec![],
@@ -2345,7 +2438,12 @@ impl TlsClusterHarness {
                         })
                     }
                     "/v1/ctrl/ops/shield/status" => ok(&*shield.lock().unwrap()),
-                    "/v1/ctrl/ops/shield/policy" => { let pol: contracts::security_shield::ShieldPolicy = js(&req.body); shield.lock().unwrap().policy = pol.clone(); ok(&pol) }
+                    "/v1/ctrl/ops/shield/policy" => { let update: contracts::security_shield::ShieldPolicyUpdate = js(&req.body);
+                    let mut status = shield.lock().unwrap();
+                    assert_eq!(status.policy_revision, update.expected_policy_revision);
+                    status.policy_revision += 1;
+                    status.policy = update.policy;
+                    ok(&contracts::security_shield::ShieldPolicyReply { policy: status.policy.clone(), policy_revision: status.policy_revision }) }
                     "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = js(&req.body); let now = 1_700_000_100_000u64; let lock = contracts::security_shield::WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: s.retain_until_ms.unwrap_or(now + s.retain_secs * 1000), sealed_at_ms: s.sealed_at_ms.unwrap_or(now), sealed_by: s.sealed_by.unwrap_or_else(|| "console".into()) }; shield.lock().unwrap().active_worm_locks.push(lock.clone()); ok(&lock) }
                     "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = js(&req.body); shield.lock().unwrap().active_worm_locks.iter().find(|l| l.lock_id == r.lock_id).cloned().map_or_else(nf, |lock| ok(&json!({"restored":true,"target_scope":r.target_scope.unwrap_or_else(|| lock.target.scope.clone()),"target_generation":r.target_generation.unwrap_or(lock.target.base_generation),"lock":lock,"restored_at_ms":1700000200000u64}))) }
                     "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = js(&req.body); let rec = contracts::security_shield::QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: 1_700_000_150_000, quarantined_by: q.quarantined_by.unwrap_or_else(|| "console".into()) }; let mut g = shield.lock().unwrap(); g.quarantined_principals.retain(|p| p.target.principal_id != rec.target.principal_id); g.quarantined_principals.push(rec.clone()); quarantine_table.transact_write(&contracts::shield::put_quarantine_record_transact(quarantine_tid, &rec, None).unwrap()).unwrap(); ok(&rec) }

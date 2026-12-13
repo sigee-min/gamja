@@ -14,6 +14,27 @@ use crate::{
 use contracts::table::{EnsurePlatformTableSpec, TableSchema};
 use model::{Error, Result};
 
+impl MigrationKind {
+    fn matches_target(self, spec: &EnsurePlatformTableSpec) -> bool {
+        use contracts::table::platform_specs::{
+            function_aliases_spec, sqs_move_tasks_spec, sqs_queues_spec,
+        };
+        match self {
+            Self::FunctionAliasesV1ToV2 => *spec == function_aliases_spec(),
+            Self::SqsQueuesCanonicalArn => *spec == sqs_queues_spec(),
+            Self::SqsMoveTasksCanonicalArn => *spec == sqs_move_tasks_spec(),
+            Self::SqsQueuesV1ToV2 | Self::SqsMoveTasksV1ToV2 => {
+                let canonical = if self == Self::SqsQueuesV1ToV2 {
+                    sqs_queues_spec()
+                } else {
+                    sqs_move_tasks_spec()
+                };
+                previous_sqs_spec(&canonical).is_some_and(|(previous, _)| previous == *spec)
+            }
+        }
+    }
+}
+
 impl TableEngine {
     /// Verifies that an existing platform table matches `spec`, executing any registered
     /// recoverable schema migration (or completing an interrupted cleanup) in place on the
@@ -36,6 +57,7 @@ impl TableEngine {
         spec: &EnsurePlatformTableSpec,
         control: MigrationControl,
     ) -> Result<TableSchema> {
+        let _guard = super::admission::migration_lock(self, existing.id);
         // A checkpoint written by an older binary must finish using its original
         // transform and target schema. Only then can the canonical ARN migration
         // start; partially applied old keys must never be mixed with new keys.
@@ -88,6 +110,12 @@ impl TableEngine {
         recovery_kind: Option<MigrationKind>,
         control: MigrationControl,
     ) -> Result<TableSchema> {
+        if spec.name != existing.name
+            || *self.schema_for_ensure(&contracts::table::TableName::parse(&spec.name)?)?
+                != *existing
+        {
+            return Err(Error::Conflict("platform migration source changed".into()));
+        }
         let meta_key = keys::meta_key(existing.id, MIGRATION_META_SUFFIX)?;
         if spec.matches_existing(existing) {
             let snap = self.store.snapshot()?;
@@ -98,6 +126,7 @@ impl TableEngine {
             let state = MigrationState::decode_bytes(&raw_state)?;
             if state.phase != MigrationPhase::Cleanup
                 || recovery_kind.is_some_and(|kind| kind != state.kind)
+                || !state.kind.matches_target(spec)
             {
                 return Err(Error::Corruption(
                     format!(
@@ -119,6 +148,7 @@ impl TableEngine {
                 let mut run = MigrationRun {
                     table_id: existing.id,
                     kind: state.kind,
+                    source: std::sync::Arc::new(existing.clone()),
                     ctx: ctx.clone(),
                     meta_key,
                     next_rel_seq: self.next_mig_release_seq(existing.id, &rel_seq_key)?,
@@ -141,7 +171,17 @@ impl TableEngine {
             ));
         };
 
-        let target_schema = spec.to_table_schema(existing.id, existing.created_at_ms)?;
+        if !kind.matches_target(spec) {
+            return Err(Error::Conflict(
+                "unregistered platform migration target".into(),
+            ));
+        }
+        let mut target_schema = spec.to_table_schema(existing.id, existing.created_at_ms)?;
+        target_schema.incarnation = existing.incarnation;
+        target_schema.schema_version = existing
+            .schema_version
+            .checked_add(1)
+            .ok_or_else(|| Error::Corruption("platform schema version overflow".into()))?;
         let ctx = WriteContext {
             table_id: existing.id,
             kind: WriteOpKind::MigrateTable,
@@ -155,6 +195,7 @@ impl TableEngine {
             let mut run = MigrationRun {
                 table_id: existing.id,
                 kind,
+                source: std::sync::Arc::new(existing.clone()),
                 ctx: ctx.clone(),
                 meta_key,
                 next_rel_seq: self.next_mig_release_seq(existing.id, &rel_seq_key)?,

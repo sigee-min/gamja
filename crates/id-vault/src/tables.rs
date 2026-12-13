@@ -8,9 +8,9 @@ use crate::crypto::{KeyHierarchy, open_aead, seal_aead};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, MAX_SORT_KEY_BYTES,
-    PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId,
-    TableKey, TableName, TablePort,
+    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, PartitionDirectoryPort,
+    PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
+    TablePort,
     platform_specs::{
         IDP_DIRECTORY_TABLE, IDP_OIDC_TABLE, IDP_TOKENS_TABLE, VAULT_KMS_AUDIT_TABLE,
         VAULT_SECRETS_TABLE, idp_directory_spec, idp_oidc_spec, idp_tokens_spec,
@@ -449,25 +449,34 @@ impl VaultStore {
             };
             let TableKey {
                 pk: KeyScalar::String(pk),
-                sk: Some(KeyScalar::String(sk)),
+                sk: Some(sk),
             } = &next
             else {
                 return Err(Error::corruption("invalid vault list cursor"));
             };
-            if pk != page.partition
-                || sk.is_empty()
-                || query.exclusive_start_key.as_ref().is_some_and(
-                    |old| !matches!(&old.sk, Some(KeyScalar::String(previous)) if previous < sk),
-                )
+            let valid_position = match (&query.index_name, sk) {
+                (None, KeyScalar::String(value)) => !value.is_empty(),
+                (Some(_), KeyScalar::Binary(value)) => !value.is_empty(),
+                _ => false,
+            };
+            if pk != page.partition || !valid_position {
+                return Err(Error::corruption("invalid vault list cursor"));
+            }
+            if let Some(old) = &query.exclusive_start_key
+                && !old.sk.as_ref().is_some_and(|previous| {
+                    previous.cmp_canonical(sk).is_ok_and(|order| order.is_lt())
+                })
             {
                 return Err(Error::corruption("invalid vault list progress"));
             }
             if rows.len() == page.limit || budget == 0 || remaining == 0 {
-                // Only the sort key varies within this authorized partition.
+                // Preserve the contract's scalar tag. GSI positions are opaque
+                // binary keys, while version queries use string sort keys.
+                let position = serde_json::to_vec(sk).map_err(Error::backend)?;
                 let sealed = seal_aead(
                     &*page.keys.tenant_dek(page.tenant)?,
                     &page.aad,
-                    sk.as_bytes(),
+                    &position,
                     1,
                 )?;
                 return Ok((rows, Some(URL_SAFE_NO_PAD.encode(sealed))));
@@ -513,12 +522,13 @@ impl<'a> ListRequest<'a> {
             .filter(|(k, _)| k.as_str() != size && k.as_str() != token)
             .collect();
         let aad =
-            serde_json::to_vec(&("vault-list-v1", tenant, action, partition, branch, filters))
+            serde_json::to_vec(&("vault-list-v2", tenant, action, partition, branch, filters))
                 .map_err(Error::backend)?;
         let invalid = || Error::InvalidArgument(format!("invalid {token}").into());
         let start = if let Some(value) = body.get(token) {
             // Bound allocation before base64 decoding, including envelope overhead.
-            const MAX_TOKEN_BYTES: usize = 2 * MAX_SORT_KEY_BYTES;
+            // Allow for the JSON byte array of a composite index position.
+            const MAX_TOKEN_BYTES: usize = 64 * 1024;
             let encoded = value
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= MAX_TOKEN_BYTES)
@@ -526,10 +536,10 @@ impl<'a> ListRequest<'a> {
             let sealed = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
             let raw =
                 open_aead(&*keys.tenant_dek(tenant)?, &aad, &sealed).map_err(|_| invalid())?;
-            let sk = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+            let sk: KeyScalar = serde_json::from_slice(&raw).map_err(|_| invalid())?;
             Some(TableKey {
                 pk: KeyScalar::String(partition.to_owned()),
-                sk: Some(KeyScalar::String(sk.to_owned())),
+                sk: Some(sk),
             })
         } else {
             None

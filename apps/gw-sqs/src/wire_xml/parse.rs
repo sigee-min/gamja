@@ -280,6 +280,7 @@ pub fn decode_query_request(
         }
         "ChangeMessageVisibility" => {
             SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+                execution: None,
                 queue_url: infer_queue_url(&params, path)?,
                 receipt_handle: req_param(&params, "ReceiptHandle")?,
                 visibility_timeout: opt_u32(&params, "VisibilityTimeout")?

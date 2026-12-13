@@ -93,6 +93,7 @@ impl ShardedEsmTables {
     pub(super) fn open(dir: &Path, lose_next_put_ack: Arc<AtomicBool>) -> Self {
         let slab = Arc::new(TestSlab(dir.join("slab")));
         std::fs::create_dir_all(&slab.0).unwrap();
+        let branch_frame_format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
         let engines = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -103,6 +104,7 @@ impl ShardedEsmTables {
             TableEngine::new(
                 Arc::new(Store::new(group, Limits::default()).unwrap()),
                 slab.clone(),
+                branch_frame_format.clone(),
             )
         });
         let tables = Self {

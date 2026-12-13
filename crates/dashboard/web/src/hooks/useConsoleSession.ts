@@ -1,157 +1,125 @@
 import * as React from 'react';
 import { ApiError, getAuthStatus, getSession, logout } from '@/lib/api';
 import { getLocale, setLocale as persistLocale } from '@/lib/i18n';
-import { isAbortError } from '@/lib/polling';
 import type { AuthStatus, Locale, Session } from '@/lib/types';
 
 export type ConsolePhase = 'booting' | 'login' | 'ready' | 'offline';
 
-interface RequestGuard {
-  seq: number;
-  controller: AbortController | null;
+interface SessionState {
+  generation: number;
+  signal: AbortSignal;
+  phase: ConsolePhase;
+  session: Session | null;
+  authStatus: AuthStatus | null;
+  loginError: string;
 }
 
-function abortGuard(guard: RequestGuard) {
-  guard.seq += 1;
-  guard.controller?.abort();
-  guard.controller = null;
-}
-
-export interface UseConsoleSessionOptions {
-  onSessionReady: (session: Session) => void;
-  onBeforeSignOut?: () => void;
-  onAfterSignOut?: () => void;
+function initialState(generation: number, signal: AbortSignal): SessionState {
+  return { generation, signal, phase: 'booting', session: null, authStatus: null, loginError: '' };
 }
 
 export function useConsoleSession({
   onSessionReady,
-  onBeforeSignOut,
-  onAfterSignOut,
-}: UseConsoleSessionOptions) {
-  const [phase, setPhase] = React.useState<ConsolePhase>('booting');
-  const [session, setSession] = React.useState<Session | null>(null);
-  const [authStatus, setAuthStatus] = React.useState<AuthStatus | null>(null);
+}: {
+  onSessionReady?: (session: Session) => void;
+} = {}) {
   const [locale, setLocaleState] = React.useState<Locale>(() => getLocale());
-  const [loginError, setLoginError] = React.useState('');
+  const owner = React.useRef<AbortController | null>(null);
+  const [state, setState] = React.useState(() => initialState(0, AbortSignal.abort()));
+  const ready = React.useRef(onSessionReady);
+  ready.current = onSessionReady;
 
-  const bootGuardRef = React.useRef<RequestGuard>({ seq: 0, controller: null });
-  const authStatusGuardRef = React.useRef<RequestGuard>({ seq: 0, controller: null });
-
-  const callbacksRef = React.useRef({
-    onSessionReady,
-    onBeforeSignOut,
-    onAfterSignOut,
-  });
-  callbacksRef.current = { onSessionReady, onBeforeSignOut, onAfterSignOut };
-
-  const loadAuthStatusGuarded = React.useCallback(() => {
-    authStatusGuardRef.current.controller?.abort();
+  // Revoke synchronously, even when React batches the exit and next entry.
+  const renew = React.useCallback(() => {
+    owner.current?.abort();
     const controller = new AbortController();
-    const seq = ++authStatusGuardRef.current.seq;
-    authStatusGuardRef.current.controller = controller;
-    getAuthStatus({ signal: controller.signal })
-      .then((status) => {
-        if (seq === authStatusGuardRef.current.seq && !controller.signal.aborted) {
-          setAuthStatus(status);
-        }
-      })
-      .catch((err) => {
-        if (
-          seq === authStatusGuardRef.current.seq &&
-          !controller.signal.aborted &&
-          !isAbortError(err)
-        ) {
-          setAuthStatus(null);
-        }
-      });
+    owner.current = controller;
+    setState((prev) => initialState(prev.generation + 1, controller.signal));
+    return controller.signal;
   }, []);
 
-  const handleLocaleChange = React.useCallback((next: Locale) => {
-    const resolved = persistLocale(next);
-    setLocaleState(resolved);
+  const showLogin = React.useCallback(async (signal: AbortSignal, loginError = '') => {
+    try {
+      const authStatus = await getAuthStatus({ signal });
+      if (!signal.aborted)
+        setState((prev) => ({ ...prev, phase: 'login', authStatus, loginError }));
+    } catch {
+      if (!signal.aborted) setState((prev) => ({ ...prev, phase: 'offline' }));
+    }
   }, []);
-
-  const enterSession = React.useCallback(
-    (nextSession: Session) => {
-      setSession(nextSession);
-      callbacksRef.current.onSessionReady(nextSession);
-      setPhase('ready');
-      loadAuthStatusGuarded();
-    },
-    [loadAuthStatusGuarded],
-  );
 
   const boot = React.useCallback(async () => {
-    bootGuardRef.current.controller?.abort();
-    const controller = new AbortController();
-    const seq = ++bootGuardRef.current.seq;
-    bootGuardRef.current.controller = controller;
-    const isCurrent = () => seq === bootGuardRef.current.seq && !controller.signal.aborted;
-
-    setPhase('booting');
-    setLoginError('');
+    const signal = renew();
+    let session: Session;
     try {
-      const sess = await getSession({ signal: controller.signal });
-      if (!isCurrent()) return;
-      enterSession(sess);
+      session = await getSession({ signal });
     } catch (err) {
-      if (!isCurrent() || isAbortError(err)) return;
+      if (signal.aborted) return;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        try {
-          const status = await getAuthStatus({ signal: controller.signal });
-          if (!isCurrent()) return;
-          setAuthStatus(status);
-          setPhase('login');
-        } catch (authErr) {
-          if (!isCurrent() || isAbortError(authErr)) return;
-          setPhase('offline');
-        }
+        await showLogin(signal);
       } else {
-        setPhase('offline');
+        setState((prev) => ({ ...prev, phase: 'offline' }));
       }
+      return;
     }
-  }, [enterSession]);
+    if (signal.aborted) return;
+    if (!(session.expires_at * 1000 > Date.now())) {
+      await showLogin(signal, 'Session expired or access denied.');
+      return;
+    }
+    ready.current?.(session);
+    if (!signal.aborted) setState((prev) => ({ ...prev, phase: 'ready', session }));
+  }, [renew, showLogin]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     void boot();
-    return () => {
-      abortGuard(bootGuardRef.current);
-      abortGuard(authStatusGuardRef.current);
-    };
+    return () => owner.current?.abort();
   }, [boot]);
 
-  const handleSignOut = React.useCallback(async () => {
-    if (!session) return;
-    abortGuard(bootGuardRef.current);
-    callbacksRef.current.onBeforeSignOut?.();
-
-    try {
-      await logout(session.csrf_token);
-    } catch {
-      // Proceed to login view even if session already expired.
-    }
-    setSession(null);
-    callbacksRef.current.onAfterSignOut?.();
-    setPhase('login');
-    loadAuthStatusGuarded();
-  }, [loadAuthStatusGuarded, session]);
-
+  const { session, signal } = state;
   const handleSessionExpired = React.useCallback(() => {
-    setSession(null);
-    setLoginError('Session expired or access denied.');
-    setPhase('login');
+    if (!signal.aborted && session) void showLogin(renew(), 'Session expired or access denied.');
+  }, [renew, session, showLogin, signal]);
+
+  React.useEffect(() => {
+    if (!session) return;
+    let timer: number;
+    const checkExpiry = () => {
+      if (signal.aborted) return;
+      const remaining = session.expires_at * 1000 - Date.now();
+      if (remaining <= 0) handleSessionExpired();
+      else timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+    };
+    checkExpiry();
+    return () => window.clearTimeout(timer);
+  }, [session, signal, handleSessionExpired]);
+
+  const handleSignOut = React.useCallback(async () => {
+    if (!session || signal.aborted) return;
+    const next = renew();
+    try {
+      await logout(session.csrf_token, { signal: next });
+    } catch {
+      // Local access remains revoked even if the server cannot acknowledge logout.
+    }
+    if (!next.aborted) await showLogin(next);
+  }, [renew, session, showLogin, signal]);
+
+  const handleLocaleChange = React.useCallback((next: Locale) => {
+    setLocaleState(persistLocale(next));
   }, []);
 
   return {
-    phase,
-    session,
-    authStatus,
+    ...state,
     locale,
-    loginError,
     boot,
-    enterSession,
+    enterSession: () => {
+      if (!signal.aborted && state.phase === 'login') void boot();
+    },
     handleLocaleChange,
     handleSignOut,
     handleSessionExpired,
   };
 }
+
+export type ReadySession = ReturnType<typeof useConsoleSession> & { session: Session };

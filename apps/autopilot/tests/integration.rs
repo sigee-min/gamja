@@ -273,21 +273,35 @@ impl MockPlatformTableAgent {
         existing: Option<&contracts::table::Item>,
     ) -> bool {
         let expr = cond.expression.as_str();
-        if expr == "attribute_not_exists(lease_key)" {
+        if matches!(
+            expr,
+            "attribute_not_exists(lease_key)" | "attribute_not_exists(state_key)"
+        ) {
             return existing.is_none();
         }
         if expr
-            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
+            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp AND policy_init_epoch = :init"
         {
             let Some(ex) = existing else { return false };
             return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
                 && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
-                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp");
+                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp")
+                && ex.get("policy_init_epoch") == cond.expr_attr_values.get(":init");
         }
         if expr == "holder_id = :me AND fence_epoch = :epoch" {
             let Some(ex) = existing else { return false };
             return ex.get("holder_id") == cond.expr_attr_values.get(":me")
                 && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
+        }
+        if matches!(
+            expr,
+            "fence_epoch = :epoch" | "fence_epoch = :epoch AND mode = :previous"
+        ) {
+            return existing.is_some_and(|ex| {
+                ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch")
+                    && (expr == "fence_epoch = :epoch"
+                        || ex.get("mode") == cond.expr_attr_values.get(":previous"))
+            });
         }
         if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
             let Some(ex) = existing else { return true };
@@ -1160,13 +1174,17 @@ POST /v1/autopilot/mode | 200 | {"mode":"manual_only"} | {"tier2_approval_mode":
     st.reset_active();
     let n3 = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-3", 2)).await?;
     run_cases(&st.console_http, n3.http_addr(), r#"
+GET /v1/autopilot/status | 200 | - | {"tier2_approval_mode":"manual_only"}
+POST /v1/autopilot/mode | 200 | {"mode":"auto_approve"} | {"tier2_approval_mode":"auto_approve"}
 POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb1"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-02","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb2"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb3"} | {"circuit_breaker":{"tripped":true},"blocked_cards":[{"ai_review":{"fallback_reason":"circuit_breaker_tripped:2/2"}}]}
 "#).await;
     n3.shutdown().await?;
+    ctrl_srv.shutdown()?;
 
-    st.reset_active();
+    // The first decision promoted node-02. Start the RPC cases with both targets as followers.
+    let (_, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(false);
     let be = ControllerBackend::new(ctrl_cli);
     let exec_ctx = autopilot::ExecutionContext::new(
         "decision-ai:openrouter:anthropic/claude-sonnet-4",

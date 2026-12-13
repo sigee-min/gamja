@@ -13,9 +13,9 @@ const HEADERS_SSOT_REL: &str = "crates/contracts/src/headers.rs";
 const WEB_SRC_REL: &str = "crates/dashboard/web/src";
 const NEXTEST_CONFIG_REL: &str = ".config/nextest.toml";
 const NEXTEST_DURABILITY_FILTER_REL: &str = ".config/nextest.durability.filter";
-const NEXTEST_FAST_BEGIN: &str = "# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)";
+const NEXTEST_FAST_BEGIN: &str = "# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash tools/ci/sync_nextest_filters.sh --write)";
 const NEXTEST_FAST_END: &str = "# END GENERATED: fast.default-filter";
-const NEXTEST_DUR_BEGIN: &str = "# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)";
+const NEXTEST_DUR_BEGIN: &str = "# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash tools/ci/sync_nextest_filters.sh --write)";
 const NEXTEST_DUR_END: &str = "# END GENERATED: durability.default-filter";
 
 /// Parse every `pub const ...: &str = "x-gamja-...";` value from `crates/contracts/src/headers.rs`.
@@ -363,7 +363,7 @@ fn validate_nextest_config(filter_src: &str, config_src: &str) -> Vec<String> {
             Ok(expected) => {
                 if expected != config_src {
                     violations.push(format!(
-                        "{NEXTEST_CONFIG_REL} is out of sync with {NEXTEST_DURABILITY_FILTER_REL}; run `bash scripts/ci/sync_nextest_filters.sh --write`"
+                        "{NEXTEST_CONFIG_REL} is out of sync with {NEXTEST_DURABILITY_FILTER_REL}; run `bash tools/ci/sync_nextest_filters.sh --write`"
                     ));
                 }
             }

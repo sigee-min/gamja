@@ -1,8 +1,10 @@
 //! Atomic single-item transition projection across Primary Row, LSIs, TTL, `vec_delta`, and CDC.
 
+mod gsi;
 mod preimage;
 mod split_fence;
 
+pub use gsi::{GsiCandidate, GsiPage, GsiResolver, LocalGsiResolver};
 pub(crate) use preimage::{RowPreimage, load_row_preimage_tx};
 pub use preimage::{load_row_tx, load_row_tx_with_limit};
 pub use split_fence::{
@@ -527,40 +529,30 @@ pub fn resolve_lsi_item_from_snap(
     })
 }
 
-/// Decodes a materialized GSI entry, falling back to projecting the base row when pointer-only.
-pub fn resolve_gsi_item_from_snap(
-    snap: &volume::Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
+/// Discovery is eventual. Only the current owner image determines membership and payload.
+pub(super) fn current_gsi_projection(
     schema: &TableSchema,
     gsi: &GlobalSecondaryIndex,
-    base_key: &TableKey,
-    raw_gsi: &[u8],
+    candidate: &GsiCandidate,
+    item: Item,
+    now_secs: u64,
 ) -> Result<Option<Item>> {
-    resolve_gsi_item_from_snap_with_limit(snap, slab, schema, gsi, base_key, raw_gsi)
-}
-
-/// Decodes a materialized GSI entry enforcing `schema.max_item_bytes()`.
-pub fn resolve_gsi_item_from_snap_with_limit(
-    snap: &volume::Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
-    schema: &TableSchema,
-    gsi: &GlobalSecondaryIndex,
-    base_key: &TableKey,
-    raw_gsi: &[u8],
-) -> Result<Option<Item>> {
-    let max_item_bytes = schema.max_item_bytes();
-    let r_key = keys::row_key(schema.id, base_key)?;
-    if schema.ttl.as_ref().is_some_and(|ttl| ttl.enabled) && !snapshot_row_is_visible(snap, &r_key)?
+    if let Some(ttl) = schema.ttl.as_ref().filter(|ttl| ttl.enabled)
+        && parse_ttl_secs(&item, &ttl.attr_name)?.is_some_and(|ts| ts <= now_secs)
     {
         return Ok(None);
     }
-    match decode_lsi_value_with_limit(raw_gsi, max_item_bytes)? {
-        Some(item) => Ok(Some(item)),
-        None => snap.get_with(&r_key, |raw_row| {
-            let full = decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)?;
-            Ok(project_gsi_item(&full, schema, gsi).into_owned())
-        }),
+    let Some((pk, sk)) = extract_gsi_keys(&item, gsi)? else {
+        return Ok(None);
+    };
+    let current = TableKey { pk, sk };
+    if current.encode_composite_key()? != candidate.index.encode_composite_key()? {
+        return Ok(None);
     }
+    Ok(Some(match project_gsi_item(&item, schema, gsi) {
+        Cow::Borrowed(_) => item,
+        Cow::Owned(projected) => projected,
+    }))
 }
 
 /// Checks if a `TableKey`'s PK matches an optional `AttributeValue` partition key filter.

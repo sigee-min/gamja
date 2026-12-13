@@ -20,7 +20,11 @@ use std::sync::Arc;
 impl TableRuntime {
     /// Returns [`BranchStore`] wired to the agent's Tier 1 `pool::approval::Runtime`.
     pub fn branch_store(&self) -> BranchStore {
-        BranchStore::with_runtime(Arc::clone(&self.store), Arc::clone(&self.runtime))
+        BranchStore::with_runtime(
+            Arc::clone(&self.store),
+            Arc::clone(&self.runtime),
+            self.branch_frame_format.clone(),
+        )
     }
 
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {

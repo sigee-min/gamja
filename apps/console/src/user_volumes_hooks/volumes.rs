@@ -4,7 +4,7 @@ use super::{CreateVolumeSnapshotRequest, ResolvedVolume, UserVolumesResponse, Vo
 use crate::{
     encode_hex,
     router::user::UserHttpAuth,
-    user_ops::{ApiResult, UserApiError, UserOpsService, now_ms},
+    user_ops::{ApiResult, UserOpsService, now_ms},
 };
 use contracts::{
     block::{BlockBranchCloneReq, BlockVolumeRestoreReq, BlockVolumeStatus, VolumeId},
@@ -50,9 +50,8 @@ impl UserOpsService {
         let vol = self
             .resolve_real_volume(volume_id)?
             .ok_or(Error::NotFound)?;
-        if !self.authorize_volume(auth, &vol, "get").await? {
-            return Err(UserApiError::Forbidden("volume snapshot access denied"));
-        }
+        self.require_volume(auth, &vol, "get", "volume snapshot access denied")
+            .await?;
         let scope = BranchScope::Volume(vol.info.volume_id.clone());
         let branches = self.catalogs.branches.list_branches(Some(&scope))?;
         let mut snapshots: Vec<VolumeSnapshot> = branches
@@ -83,9 +82,8 @@ impl UserOpsService {
         let vol = self
             .resolve_real_volume(volume_id)?
             .ok_or(Error::NotFound)?;
-        if !self.authorize_volume(auth, &vol, "snapshot").await? {
-            return Err(UserApiError::Forbidden("volume snapshot creation denied"));
-        }
+        self.require_volume(auth, &vol, "snapshot", "volume snapshot creation denied")
+            .await?;
         let source_volume = VolumeId::from_hex(&vol.info.volume_id)?;
         let mut rnd = [0u8; 4];
         getrandom::fill(&mut rnd).map_err(Error::backend)?;
@@ -96,9 +94,6 @@ impl UserOpsService {
             branch_name: Some(branch_name),
             as_of_ms: None,
         })?;
-        self.catalogs
-            .owners
-            .save_branch_owner(&cloned.branch_id, &auth.principal)?;
         Ok(VolumeSnapshot {
             snap_id: cloned.branch_id,
             volume_id: vol.info.volume_id,
@@ -121,9 +116,8 @@ impl UserOpsService {
         let vol = self
             .resolve_real_volume(volume_id)?
             .ok_or(Error::NotFound)?;
-        if !self.authorize_volume(auth, &vol, "restore").await? {
-            return Err(UserApiError::Forbidden("volume restore denied"));
-        }
+        self.require_volume(auth, &vol, "restore", "volume restore denied")
+            .await?;
         let restored = self
             .block_volumes
             .restore_snapshot(&BlockVolumeRestoreReq {
@@ -197,19 +191,20 @@ const fn snapshot_state(status: BranchStatus) -> &'static str {
 }
 
 impl UserOpsService {
-    pub(crate) async fn authorize_volume(
+    pub(crate) async fn require_volume(
         &self,
         auth: &UserHttpAuth,
         rec: &ResolvedVolume,
         action: &str,
-    ) -> ApiResult<bool> {
+        denied: &'static str,
+    ) -> ApiResult<()> {
         let iam_action = match action {
             "get" => "volumes:Get",
             "snapshot" => "volumes:Snapshot",
             "restore" => "volumes:Promote",
             _ => "volumes:Get",
         };
-        self.authorize_authz(auth, iam_action, &volume_arn(rec))
+        self.require_authz(auth, iam_action, &volume_arn(rec), denied)
             .await
     }
 }
@@ -227,6 +222,7 @@ pub(crate) fn volume_arn(rec: &ResolvedVolume) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::user_ops::UserApiError;
     use crate::{
         branch_ops::BranchCatalogService,
         shared::tests::test_tables,
@@ -337,28 +333,28 @@ mod tests {
         .await;
         assert!(
             svc_ro
-                .authorize_volume(&ro_auth, &rec_alice, "get")
+                .require_volume(&ro_auth, &rec_alice, "get", "denied")
                 .await
-                .unwrap()
+                .is_ok()
         );
-        assert!(
-            !svc_ro
-                .authorize_volume(&ro_auth, &rec_alice, "snapshot")
-                .await
-                .unwrap()
-        );
-        assert!(
-            !svc_ro
-                .authorize_volume(&ro_auth, &rec_alice, "restore")
-                .await
-                .unwrap()
-        );
-        assert!(
-            !svc_ro
-                .authorize_volume(&ro_auth, &rec_bob, "get")
-                .await
-                .unwrap()
-        );
+        assert!(matches!(
+            svc_ro
+                .require_volume(&ro_auth, &rec_alice, "snapshot", "denied")
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            svc_ro
+                .require_volume(&ro_auth, &rec_alice, "restore", "denied")
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            svc_ro
+                .require_volume(&ro_auth, &rec_bob, "get", "denied")
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
 
         let svc_rw = crate::user_ops::tests::test_user_ops(Some(test_tables())).await;
         let rw_auth = setup_test_auth(
@@ -370,22 +366,22 @@ mod tests {
         .await;
         assert!(
             svc_rw
-                .authorize_volume(&rw_auth, &rec_alice, "snapshot")
+                .require_volume(&rw_auth, &rec_alice, "snapshot", "denied")
                 .await
-                .unwrap()
+                .is_ok()
         );
         assert!(
             svc_rw
-                .authorize_volume(&rw_auth, &rec_alice, "restore")
+                .require_volume(&rw_auth, &rec_alice, "restore", "denied")
                 .await
-                .unwrap()
+                .is_ok()
         );
-        assert!(
-            !svc_rw
-                .authorize_volume(&rw_auth, &rec_bob, "get")
-                .await
-                .unwrap()
-        );
+        assert!(matches!(
+            svc_rw
+                .require_volume(&rw_auth, &rec_bob, "get", "denied")
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
         Ok(())
     }
 
@@ -431,6 +427,7 @@ mod tests {
                 created_at_ms: 1_700_000_000_000,
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
+                owner: None,
             });
             Ok(BlockBranchCloneResp {
                 branch_id: bid,
@@ -497,6 +494,16 @@ mod tests {
         }
         fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
             Ok(0)
+        }
+        fn adopt_legacy_owner(
+            &self,
+            _branch_id: &BranchId,
+            _owner: &contracts::branch::BranchOwner,
+        ) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn branch_frame_format(&self) -> Result<contracts::branch::BranchFrameFormat> {
+            Ok(contracts::branch::BranchFrameFormat::Gjbr02)
         }
     }
 

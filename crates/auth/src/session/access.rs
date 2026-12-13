@@ -3,10 +3,9 @@ use crate::{
     Authority,
     authz::RoleRecord,
     identity::{Identity, IdentityProvider},
-    sts::trust::{TrustEvalParams, evaluate_role_trust},
 };
 use model::{Error, Result};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) struct CheckedSessionContext {
     pub(crate) session_key: String,
@@ -23,85 +22,19 @@ impl Authority {
     ) -> Result<Option<RoleRecord>> {
         identity.validate()?;
         if self
-            .scim_enrichment(identity)
+            .scim_enrichment_live(identity)
             .await?
             .is_some_and(|s| !s.active)
         {
             return Err(Error::Unauthorized);
         }
-        let now_secs = crate::now()?;
-        let store = self.authz_store.clone();
-        let authorizer = self.authorizer.clone();
-        let max_ns = self.config.authz.quotas.max_namespaces as usize;
-        let max_roles = self.config.authz.quotas.max_roles_per_namespace as usize;
-        let id = identity.clone();
-        let action_owned = action.to_owned();
-        let empty_tags = BTreeMap::new();
-
+        let authorizer = Arc::clone(&self.authorizer);
+        let identity = identity.clone();
+        let action = action.to_owned();
         self.run_state_blocking("role lookup worker failed", move || {
-            let mut ns_cursor = None;
-            let mut ns_seen = 0usize;
-            let mut selected: Option<RoleRecord> = None;
-            loop {
-                let ns_page = store.list_namespaces(ns_cursor.as_deref(), 128)?;
-                for ns in &ns_page.items {
-                    if ns_seen >= max_ns {
-                        break;
-                    }
-                    ns_seen += 1;
-                    let mut role_cursor = None;
-                    let mut roles_seen = 0usize;
-                    loop {
-                        let role_page =
-                            store.list_roles(&ns.namespace, role_cursor.as_deref(), 128)?;
-                        for role in role_page.items {
-                            if roles_seen >= max_roles {
-                                break;
-                            }
-                            roles_seen += 1;
-                            if !role.enabled {
-                                continue;
-                            }
-                            let trust_principal = crate::authz::build_session_principal(
-                                &id,
-                                &role.arn(),
-                                &role.namespace,
-                                &role.name,
-                            )?;
-                            if evaluate_role_trust(
-                                &authorizer,
-                                &role,
-                                &trust_principal,
-                                &TrustEvalParams {
-                                    action: &action_owned,
-                                    role_arn: &role.arn(),
-                                    now_secs,
-                                    request_tags: &empty_tags,
-                                    external_id: None,
-                                    email_verified: None,
-                                    require_tag_session: false,
-                                },
-                            )
-                            .is_ok()
-                                && selected.as_ref().is_none_or(|old| {
-                                    role.allow_console_admin && !old.allow_console_admin
-                                })
-                            {
-                                selected = Some(role);
-                            }
-                        }
-                        if role_page.next_cursor.is_none() || roles_seen >= max_roles {
-                            break;
-                        }
-                        role_cursor = role_page.next_cursor;
-                    }
-                }
-                if ns_page.next_cursor.is_none() || ns_seen >= max_ns {
-                    break;
-                }
-                ns_cursor = ns_page.next_cursor;
-            }
-            Ok(selected)
+            authorizer
+                .store()
+                .select_external_role(&authorizer, &identity, &action)
         })
         .await
     }

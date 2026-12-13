@@ -1,0 +1,897 @@
+# Default images point to published GHCR multi-arch releases (override with local tags after `mise run build docker`).
+# Empty `tag` derives from `.Chart.AppVersion` automatically.
+images:
+  agent:
+    repository: ghcr.io/gldscc/gamja-agent
+    tag: ""
+    pullPolicy: IfNotPresent
+  consoleUser:
+    repository: ghcr.io/gldscc/gamja-console-user
+    tag: ""
+    pullPolicy: IfNotPresent
+  consoleAdmin:
+    repository: ghcr.io/gldscc/gamja-console-admin
+    tag: ""
+    pullPolicy: IfNotPresent
+  autopilot:
+    repository: ghcr.io/gldscc/gamja-autopilot
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwS3:
+    repository: ghcr.io/gldscc/gamja-gw-s3
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwNfs:
+    repository: ghcr.io/gldscc/gamja-gw-nfs
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwRegistry:
+    repository: ghcr.io/gldscc/gamja-gw-registry
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwWebdav:
+    repository: ghcr.io/gldscc/gamja-gw-webdav
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwTable:
+    repository: ghcr.io/gldscc/gamja-gw-table
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwSqs:
+    repository: ghcr.io/gldscc/gamja-gw-sqs
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwFunction:
+    repository: ghcr.io/gldscc/gamja-gw-function
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwRdb:
+    repository: ghcr.io/gldscc/gamja-gw-rdb
+    tag: ""
+    pullPolicy: IfNotPresent
+  gwKvstore:
+    repository: ghcr.io/gldscc/gamja-gw-kvstore
+    tag: ""
+    pullPolicy: IfNotPresent
+  idVault:
+    repository: ghcr.io/gldscc/gamja-id
+    tag: ""
+    pullPolicy: IfNotPresent
+  edge:
+    repository: ghcr.io/gldscc/gamja-edge
+    tag: ""
+    pullPolicy: IfNotPresent
+  cli:
+    repository: ghcr.io/gldscc/gamja-cli
+    tag: ""
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Master workload switch. Set enabled=false when running formatJob or inspectionJob.
+daemon:
+  enabled: true
+
+# Optional Block CSI subchart. See charts/csi/values.yaml for its settings.
+csi:
+  enabled: false
+
+# Optional Kubernetes Operator subchart (requires Kubernetes >= 1.33). See charts/operator/values.yaml.
+operator:
+  enabled: false
+
+# Cluster connectivity:
+# - mode: "cluster" -> connects to tools/deploy/controller (`:7443` mTLS + zero-touch K8s SA JWT enrollment)
+# - mode: "direct"  -> single-node bypass directly to `<fullname>-agent:7000` via static mTLS Secret
+connection:
+  mode: cluster
+  controllerSeeds:
+    - https://gamja-controller.gamja-control.svc.cluster.local:7443
+  # Controller Root CA SHA-256 pin (64 lowercase hex digits) for anti-MITM TLS verification
+  # during zero-touch Kubernetes ServiceAccount enrollment (`POST /v1/ctrl/enroll-k8s`).
+  controllerCaPin: ""
+  # Projected ServiceAccount token settings mounted read-only in `mode: cluster`.
+  k8sEnroll:
+    audience: gamja-enroll
+    expirationSeconds: 600
+  # Required in `mode: direct`: existing Secret holding static ca.crt, tls.crt, tls.key.
+  directTlsSecret: ""
+
+# Zone 2 Storage Owner (`gamja-agent`, :7000 mTLS multiplex + :9090 probes/metrics)
+agent:
+  replicaCount: 1 # 1 for single-owner Pool; use 3 only with explicit multi-node replication.
+  rack: ""
+  rpcPort: 7000
+  metricsPort: 9090
+  maxBlockingWorkers: 4
+  drainTimeoutSeconds: 60
+  terminationGracePeriodSeconds: 120 # Must be >= drainTimeoutSeconds + 35.
+  # Auto-sized from Pod cgroup memory.max (65% of effective limit, 20 MiB floor, ~60% elastic S3-FIFO cache)
+  # when omitted (`{}`). Set explicit keys (e.g. memory_bytes, cache_bytes) only to override auto-sizing.
+  limits: {}
+  storageSettings:
+    journalWaitMs: 0
+  block:
+    enabled: true
+    shard: 1
+  allowConsoleAdmin: false
+  securityContext:
+    runAsUser: 0 # Raw CSI block devices commonly require root; set 10001 for nonroot Filesystem/CSI.
+    runAsGroup: 0
+    fsGroup: null
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+      ephemeral-storage: 512Mi
+    limits:
+      cpu: "2"
+      memory: 256Mi
+      ephemeral-storage: 4Gi
+  extraEnv: []
+  podAnnotations: {}
+  nodeSelector: {}
+  affinity: {}
+  topologySpreadConstraints: []
+  tolerations: []
+  # Opt-in PodDisruptionBudget (defaults to maxUnavailable: 1 when enabled to preserve quorum).
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+
+# Retained storage claims for `gamja-agent` (self-contained raw Block PVC, or Filesystem image).
+storage:
+  existingClaim: ""
+  volumeMode: Block
+  imageCapacityBytes: 0 # Required for explicit Filesystem initialization. Leave free space on the PVC.
+  expectedPoolId: "" # Pin the existing 32-hex Pool identity for reinstall and path changes.
+  additionalDevices: [] # [{claimName: gamja-member-1, devicePath: /dev/gamja1}]
+  candidateDevices: [] # Approved raw PVCs to inspect or explicitly join/replace.
+  claimMode: standalone # standalone creates a retained PVC even with daemon disabled; template uses VCT.
+  capacity: 100Gi
+  accessMode: ReadWriteOncePod
+  storageClass: null # null: cluster default; "": no dynamic provisioner
+
+# Shared authentication / OIDC settings consumed by Console & HTTP gateways. Every edge-fronted
+# upstream (console, s3/registry/webdav/table/sqs/function/rdb, id-vault) trusts X-Forwarded-*
+# solely from verified PeerRole::Edge mTLS peers; there is no proxy IP/CIDR trust setting (#989).
+auth:
+  publicOrigin: https://gamja.example.invalid
+  bootstrapAdminPasswordEnv: "" # Optional singleton recovery admin; source value from secrets.environment.
+  sessionTTLSeconds: 3600
+  credentialMaxTTLSeconds: 3600
+  oidc:
+    enabled: true
+    issuer: https://idp.example.invalid
+    clientId: gamja
+    clientSecretEnv: "" # Environment VARIABLE NAME only; source value from secrets.environment.
+    clientSecretPost: false
+    allowedAlgorithms: [RS256]
+    scopes: [openid, groups]
+    approvedEndpointOrigins: []
+  authz:
+    bootstrapConfigMap: ""
+    bootstrapFile: "" # JSON filename in auth.authz.bootstrapConfigMap mounted at /etc/gamja/authz/<bootstrapFile>.
+    securityMaxStalenessSecs: 120
+  # Federated Workload OIDC / Kubernetes ServiceAccount issuers for STS AssumeRoleWithWebIdentity.
+  # Entry: {name, issuerUrl, audiences: ["gamja-sts"], allowedAlgorithms: ["RS256", "ES256", "EdDSA"], jwksUriOverride: "", enabled: true}
+  workloadOidcIssuers: []
+
+# Stateless consoles, one Deployment each with the settings below: `console-user` runs
+# `gamja-console-user` (User Portal) and `console-admin` runs `gamja-console-admin` (Admin Console,
+# IAM/STS administration). Both serve :8080 HTTP + :9090 probes/metrics.
+console:
+  enabled: true
+  replicaCount: 1
+  loopbackOnly: false # Local console through Pod port-forward; omits Service port.
+  port: 8080
+  metricsPort: 9090
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
+      ephemeral-storage: 5Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in Standalone AI Ops Autopilot (`gamja-autopilot`, :8082 mTLS + :9090 probes/metrics).
+# Sole component holding GAMJA_AI_API_KEY and external 443/11434 LLM egress when enabled.
+autopilot:
+  enabled: false
+  replicaCount: 1
+  port: 8082
+  metricsPort: 9090
+  eventPollIntervalMs: 2000
+  drainTimeoutSeconds: 30
+  provider: openrouter
+  baseUrl: ""
+  fastModel: google/gemini-2.5-flash
+  deepModel: anthropic/claude-sonnet-4
+  maxSteps: 8
+  coalesceWindowSecs: 60
+  requestTimeoutSecs: 30
+  allowKeylessLocal: false
+  llmEgressCIDRs: [] # Optional IP CIDRs for external LLM egress (443/11434) when networkPolicy.enabled=true.
+  aiApiKeySecret:
+    name: ""
+    key: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+
+# Stateless S3 Gateway (`gamja-gw-s3`, :9000 HTTP + :9090 probes/metrics)
+s3:
+  enabled: true
+  replicaCount: 1
+  port: 9000
+  metricsPort: 9090
+  buckets:
+    objects: 1
+  maxConnections: 16
+  maxActiveRequests: 4
+  storageWorkers: 4
+  readWorkers: 4
+  maxBlockingWorkers: 4
+  streamBufferBytes: 65536
+  streamBufferCount: 2
+  requestTimeoutSeconds: 15
+  drainTimeoutSeconds: 30
+  maxObjectBytes: 5368709120
+  maxSpoolBytes: 17179869184
+  maxMultipartUploads: 1024
+  multipartTTLSeconds: 86400
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 512Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 22Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in NFSv4.0 Gateway (`gamja-gw-nfs`, :2049 TCP + :9090 probes/metrics)
+nfs:
+  enabled: false
+  replicaCount: 1
+  port: 2049
+  metricsPort: 9090
+  serviceType: ClusterIP
+  serviceAnnotations: {}
+  externalTrafficPolicy: ""
+  dataset: 1
+  create: true
+  allowedPeers: [] # Explicit client IP/CIDR list required when enabled; AUTH_SYS stays on trusted networks.
+  rootSquash: true
+  readOnly: false
+  rootUid: 1000
+  rootGid: 1000
+  rootMode: 493 # 0755
+  maxConnections: 32
+  maxClients: 128
+  maxStates: 1024
+  maxIOBytes: 65536
+  maxReplayBytes: 4194304
+  leaseSeconds: 90
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in OCI Registry Gateway (`gamja-gw-registry`, :5000 HTTP + :9090 probes/metrics)
+registry:
+  enabled: false
+  replicaCount: 1
+  port: 5000
+  metricsPort: 9090
+  publicOrigin: https://registry.example.invalid
+  maxConnections: 16
+  maxActiveRequests: 4
+  storageWorkers: 2
+  maxBlockingWorkers: 4
+  streamBufferBytes: 65536
+  streamBufferCount: 2
+  requestTimeoutSeconds: 15
+  drainTimeoutSeconds: 30
+  maxBlobBytes: 5368709120
+  maxManifestBytes: 4194304
+  manifestMemoryBytes: 33554432
+  maxPatchBytes: 67108864
+  maxUploads: 1024
+  maxSpoolBytes: 17179869184
+  uploadTTLSeconds: 86400
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 512Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 22Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in WebDAV Gateway (`gamja-gw-webdav`, :8081 HTTP + :9090 probes/metrics)
+webdav:
+  enabled: false
+  replicaCount: 1
+  port: 8081
+  metricsPort: 9090
+  readOnly: false
+  maxFileBytes: 1099511627776
+  maxBlockingWorkers: 4
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in DynamoDB-compatible Table & Vector Gateway (`gamja-gw-table`, :8000 HTTP + :9090 probes/metrics)
+table:
+  enabled: false
+  replicaCount: 1
+  port: 8000
+  metricsPort: 9090
+  region: us-east-1
+  maxConnections: 64
+  maxActiveRequests: 32
+  maxBlockingWorkers: 16
+  maxBodyBytes: 16777216
+  requestTimeoutSeconds: 30
+  drainTimeoutSeconds: 30
+  defaultRcu: 0
+  defaultWcu: 0
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in AWS SQS Dual-Wire Queue Gateway (`gamja-gw-sqs`, :8085 HTTP + :9090 probes/metrics)
+sqs:
+  enabled: false
+  replicaCount: 1
+  port: 8085
+  metricsPort: 9090
+  region: us-east-1
+  # Optional public SQS QueueUrl base (e.g. https://sqs.example.com); empty uses default region URL.
+  endpointBase: ""
+  maxConnections: 64
+  maxActiveRequests: 64
+  maxBlockingWorkers: 32
+  maxBodyBytes: 20971520
+  requestTimeoutSeconds: 30
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in AWS Lambda-compatible V8 Function Gateway (`gamja-gw-function`, :8087 HTTP + :9090 probes/metrics).
+# Runs tenant JavaScript: requires networkPolicy.enabled=true so `<fullname>-gw-function-egress` confines the Pod.
+# List the controller namespace in networkPolicy.internalPeers when the controller runs in another namespace.
+function:
+  enabled: false
+  replicaCount: 1
+  port: 8087
+  metricsPort: 9090
+  region: us-east-1
+  maxConnections: 64
+  maxActiveRequests: 32
+  maxBlockingWorkers: 16
+  maxBodyBytes: 73400320 # Fits a 50 MiB ZIP bundle base64-encoded in a CreateFunction JSON body.
+  maxPayloadBytes: 6291456 # Invoke request/response payload cap (AWS synchronous limit).
+  requestTimeoutSeconds: 65 # Must be >= runtime.maxTimeoutSeconds.
+  drainTimeoutSeconds: 70 # Must be >= requestTimeoutSeconds + 2.
+  runtime:
+    maxIsolates: 4 # Concurrent V8 isolates; reserve maxIsolates * (maxMemoryMb + 128) + 512 MiB, plus code cache above 64 MiB.
+    maxMemoryMb: 256 # Largest function MemorySize accepted.
+    maxTimeoutSeconds: 60 # Largest function Timeout accepted.
+    codeCacheBytes: 67108864
+  egress: # Per-request bounds for function fetch(); always HTTPS on port 443 only.
+    connectTimeoutSeconds: 5
+    requestTimeoutSeconds: 30
+    maxResponseBytes: 4194304
+  # true: allow 0.0.0.0/0:443 minus every private, cluster, and cloud-metadata range.
+  allowPublicHttpsEgress: true
+  # Public-only CIDR allowlist for :443. When set, it replaces the broad public egress above.
+  externalEgressCIDRs: []
+  # Extra ranges to exclude from public egress, e.g. publicly addressed node, Pod, or Service CIDRs.
+  egressBlockedCIDRs: []
+  enableIpv6Egress: false
+  # Let functions call the enabled gw-s3 / gw-sqs / gw-table Services with their STS execution-role credentials.
+  internalGatewayAccess:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      # Default minimum is 2248Mi, including 50Mi of cold ZIP data per execution slot.
+      memory: 2560Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in Aurora PostgreSQL v3 + RDS IAM + RDS Data API Gateway (`gamja-gw-rdb`, :5432 pgwire + :8086 Data API + :9090 probes/metrics).
+# Clients connect with PostgreSQL TLS to `<fullname>-edge-data:<rdb.port>` (not gw-rdb).
+# Requires cluster enrollment and an existing data-only TLS Secret, even when HTTP Ingress is disabled.
+rdb:
+  enabled: false
+  replicaCount: 1
+  port: 5432
+  # The pgwire gateway consumes the same enrolled cluster identity as its HTTP listener.
+  pgTlsMode: edge_mtls
+  # Existing TLS Secret (tls.crt/tls.key) in the release namespace, required when rdb.enabled.
+  # Use a separate key pair and certificate covering the PostgreSQL hostname, not the admin
+  # HTTPS identity. Must differ from ingress.tlsSecretName when HTTP Ingress is enabled.
+  # Edge loads the certificate at startup. After renewing the Secret, roll the data Edge pods:
+  # kubectl -n <namespace> rollout restart deployment/<fullname>-edge-data
+  # kubectl -n <namespace> rollout status deployment/<fullname>-edge-data
+  pgwireTlsSecretName: ""
+  dataApiPort: 8086
+  metricsPort: 9090
+  region: us-east-1
+  cluster: default
+  maxConnections: 64
+  maxActiveRequests: 64
+  maxBlockingWorkers: 32
+  maxBodyBytes: 20971520
+  requestTimeoutSeconds: 30
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in Valkey/Redis RESP2/RESP3 + ElastiCache Control-Plane Gateway (`gamja-gw-kvstore`, :6379 RESP + :8088 control API + :9090 probes/metrics).
+# Clients connect with RESP TLS to `<fullname>-edge-data:<kvstore.port>` (not gw-kvstore); control API traffic
+# traverses `<fullname>-edge-control` over HTTP/2 cluster mTLS.
+# Requires cluster enrollment and an existing data-only TLS Secret, even when HTTP Ingress is disabled.
+kvstore:
+  enabled: false
+  replicaCount: 1
+  port: 6379
+  # The RESP listener consumes the same enrolled cluster identity as its HTTP control-plane listener.
+  tlsMode: edge_mtls
+  # Existing TLS Secret (tls.crt/tls.key) in the release namespace, required when kvstore.enabled.
+  # Must differ from ingress.tlsSecretName when HTTP Ingress is enabled; when both rdb.enabled and
+  # kvstore.enabled are true, rdb.pgwireTlsSecretName and kvstore.tlsSecretName must reference the same Secret.
+  tlsSecretName: ""
+  apiPort: 8088
+  metricsPort: 9090
+  # Client-facing shared Edge RESP endpoint advertised by ElastiCache/native cluster APIs.
+  # Empty defaults to `<fullname>-edge-data.<namespace>.svc` and `kvstore.port`.
+  publicEndpointHost: ""
+  publicEndpointPort: 0
+  region: us-east-1
+  cluster: default
+  maxConnections: 256
+  maxBlockingWorkers: 32
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics).
+# Multi-replica deployments (`replicaCount > 1`) MUST configure envelope auto-unseal via `unsealKeySecret`;
+# manual Shamir unseal keeps shares/root KEK in pod-local RAM (requires `replicaCount: 1`).
+# `/readyz` admits a manually sealed single-replica service once auth is initialized.
+# Auto-unseal pods must be unsealed to be ready, so the shared Service excludes resealed replicas.
+idVault:
+  enabled: false
+  replicaCount: 1
+  port: 8084
+  metricsPort: 9090
+  issuer: ""
+  region: us-east-1
+  shamirThreshold: 1
+  shamirShares: 1
+  maxConnections: 64
+  maxBlockingWorkers: 16
+  drainTimeoutSeconds: 30
+  externalEgressCIDRs: [] # Optional IP CIDRs for external HTTPS/SMTP egress (443/587/465: SmtpTls, HttpWebhook, external OIDC JWKS).
+  oidcEgressCIDRs: [] # Approved OIDC discovery, token and JWKS endpoint IP CIDRs (TCP 443 only); required with a dedicated WebDAV host, OIDC and NetworkPolicy.
+  unsealKeySecret:
+    name: ""
+    key: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 128Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 1Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+
+# Existing Secret references only (never renders Secret manifests or plaintext values).
+secrets:
+  environment: [] # [{name: GAMJA_OIDC_CLIENT_SECRET, secretName: gamja-oidc, key: client-secret}]
+  envFrom: []
+
+# Nonsecret extra env (RUST_LOG, RUST_BACKTRACE, GLIBC_TUNABLES) applied to stateless services.
+extraEnv: []
+
+probes:
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 120
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 2
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+
+nodeSelector: {}
+affinity: {}
+topologySpreadConstraints: []
+tolerations: []
+
+# 2-Zone NetworkPolicy:
+# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-function / gw-rdb / id-vault; nfsCIDRs -> gw-nfs)
+# - Zone 2 (gamja-agent:7000 ONLY from internal gateways/console/CSI/controller — NEVER from external ingress)
+networkPolicy:
+  enabled: false
+  httpCIDRs: []
+  httpNamespaceSelector: null
+  httpPodSelector: null
+  nfsCIDRs: []
+  rdbCIDRs: [] # Additional client CIDRs allowed to the data Edge pgwire listener, never gw-rdb.
+  kvstoreCIDRs: [] # Additional client CIDRs allowed to the data Edge kvstore RESP TLS listener, never gw-kvstore.
+  metricsCIDRs: []
+  metricsNamespaceSelector: null
+  metricsPodSelector: null
+  internalPeers: [] # Additional NetworkPolicyPeer entries allowed to reach gamja-agent:7000 (e.g. controller/CSI ns)
+
+# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-function, gw-rdb Data API, id-vault).
+# Never exposes gamja-agent:7000, gamja-controller:7443, or gamja-gw-nfs:2049.
+# Every Ingress backend is a gamja-edge role (#646/#647); gateways and consoles accept cluster-mTLS
+# `PeerRole::Edge` peers only, so `ingress.enabled` requires `connection.mode=cluster`.
+# BREAKING (#647): the Admin Console is served only on `adminConsoleHost` (through
+# `<fullname>-edge-control`); `consoleHost/console/` is the User Portal. There is no redirect from
+# the old `consoleHost/console/` admin URL. `adminConsoleHost` is required with the console
+# enabled and must differ from `consoleHost`.
+#
+# | Host / path                                      | Backend                    |
+# | ------------------------------------------------ | -------------------------- |
+# | adminConsoleHost `/`                             | edge-control (Admin, SCIM) |
+# | consoleHost public `gamja-edge control-paths`    | edge-control               |
+# | consoleHost `/auth/v1/authz/capabilities` Exact  | edge-data                  |
+# | consoleHost `/` (User Portal, /dav, /v2, S3 ...) | edge-data                  |
+# | s3/registry/webdav/table/sqs/function/rdbData    | edge-data                  |
+# | idVaultHost public OIDC/OAuth2/STS paths         | edge-data                  |
+#
+# `ingress.trustedOuterCIDRs` must cover the Ingress controller Pods (edge `trusted_outer_cidrs`):
+# only that hop's X-Forwarded-For is trusted. Upstreams trust only the verified Edge mTLS peer.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {} # No Host/path rewrite annotations (they break S3 SigV4).
+  consoleHost: gamja.example.invalid
+  adminConsoleHost: "" # Required with console.enabled: Admin Console host (edge-control).
+  s3Host: s3.gamja.example.invalid
+  registryHost: registry.example.invalid
+  webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty. A dedicated host needs idVault.enabled and becomes the public origin of both gamja-id auth and gw-webdav.
+  tableHost: "" # Optional separate host for Table & Vector API.
+  sqsHost: "" # Optional separate host for SQS HTTP gateway.
+  functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).
+  rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
+  kvstoreHost: "" # Optional separate host for KVStore / ElastiCache control-plane HTTP gateway (`gamja-gw-kvstore:8088` via edge-control).
+  idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
+  tlsSecretName: "" # Existing TLS Secret (tls.crt/tls.key) for HTTP Ingress only.
+  # Ingress controller Pod CIDRs trusted by gamja-edge for the outer X-Forwarded-For hop only;
+  # never all cluster Pods. Required when enabled.
+  trustedOuterCIDRs: []
+
+# Data-plane edge (#646/#647/#648): rendered whenever the Ingress or RDB gateway is enabled. The Ingress controller
+# terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a
+# `PeerRole::Edge` identity via ServiceAccount `<fullname>-edge` and dials the User Portal and every
+# data-plane gateway over HTTP/2 cluster mTLS. With RDB enabled, Edge also terminates client pgwire
+# TLS at rdb.port and dials gw-rdb over cluster mTLS; without HTTP Ingress its HTTP bind is loopback-only.
+# Requires `connection.mode=cluster`.
+edgeData:
+  replicaCount: 2
+  port: 8443
+  metricsPort: 9090
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: "2"
+      memory: 256Mi
+      ephemeral-storage: 256Mi
+  affinity: {}
+  topologySpreadConstraints: []
+
+# Control-plane edge (#647): the same gamja-edge image with `--role control`, rendered with the
+# Ingress and the console. Serves `ingress.adminConsoleHost` and the data host's control-only paths
+# (`gamja-edge control-paths`), dialing only the Admin Console and gamja-id over cluster mTLS.
+# Sized for operator/control traffic (no object or streaming payloads).
+edgeControl:
+  replicaCount: 2
+  port: 8443
+  # Restricted entry point for internal-only id-vault management (`/v1/sys/*`, `/v1/idp/{tenants,
+  # users,groups,clients,settings/email,...}`, IAM SigV4): effective client CIDRs edge-control may
+  # dial gamja-id for. Empty (default) rejects them with 403, so the public Ingress never reaches
+  # them; the data host never forwards them (edge-data denies them with 404).
+  idVaultAdminCIDRs: []
+  metricsPort: 9090
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
+      ephemeral-storage: 256Mi
+  affinity: {}
+  topologySpreadConstraints: []
+
+# io_uring seccomp profile for the data plane. The storage engine requires io_uring with no
+# buffered fallback, and container runtimes' default seccomp profiles may deny it. Pods that open
+# storage run under `seccompProfile: {type: Localhost, localhostProfile: gamja/gamja-io_uring.json}`,
+# which is tools/deploy/seccomp/gamja-io_uring.json (Moby's default profile plus io_uring_setup,
+# io_uring_enter and io_uring_register only). Every other pod keeps RuntimeDefault; nothing
+# falls back to Unconfined. The node must hold that file at <kubeletRootDir>/seccomp/gamja/.
+# - provisioner: "daemonset" -> a capability-free root DaemonSet copies the chart's ConfigMap
+#   (rendered from tools/deploy/seccomp/gamja-io_uring.json) to every matching node. Its hostPath
+#   volume needs a namespace whose Pod Security admission allows hostPath (privileged level).
+# - provisioner: "external"  -> you place the same file on every node yourself (node image,
+#   configuration management); the chart renders no installer.
+seccomp:
+  ioUring:
+    provisioner: daemonset
+    kubeletRootDir: /var/lib/kubelet
+    nodeSelector: {}
+    # Default: every node, so pods with any toleration find the profile.
+    tolerations:
+      - operator: Exists
+    resources:
+      requests:
+        cpu: 5m
+        memory: 8Mi
+        ephemeral-storage: 1Mi
+      limits:
+        cpu: 50m
+        memory: 32Mi
+        ephemeral-storage: 16Mi
+
+# One-off explicit storage initialization Job (keep enabled=false in normal releases; no Helm hooks).
+formatJob:
+  enabled: false
+  acknowledgeDataDestruction: false
+  operationId: ""
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 300
+
+# One-off explicit device inspection Job (`gamja storage inspect-devices /etc/gamja/agent.toml`).
+inspectionJob:
+  enabled: false
+  operationId: ""
+
+# Opt-in Prometheus Operator & Grafana sidecar auto-provisioning (all disabled by default so
+# clusters without Prometheus Operator CRDs stay 100% compatible).
+observability:
+  serviceMonitor:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    interval: 15s
+    scrapeTimeout: 10s
+    additionalLabels: {} # e.g. {release: kube-prometheus-stack}
+    annotations: {}
+    relabelings: []
+    metricRelabelings: []
+  prometheusRule:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    additionalLabels: {} # e.g. {release: kube-prometheus-stack}
+    annotations: {}
+  grafanaDashboards:
+    enabled: false
+    namespace: "" # Optional override; defaults to Release.Namespace.
+    label: grafana_dashboard
+    labelValue: "1"
+    folderAnnotation: "" # e.g. grafana_folder
+    folder: "" # e.g. Gamja
+    additionalLabels: {}
+    annotations: {}

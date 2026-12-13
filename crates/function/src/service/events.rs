@@ -19,6 +19,7 @@ pub enum TraceFailure {
     RuntimeError,
     ResourceNotFound,
     EventAgeExceeded,
+    RetriesExhausted,
     ResponseSizeTooLarge,
     BatchFailureResponseError,
     SqsDeleteBatchError,
@@ -38,6 +39,7 @@ impl TraceFailure {
             Self::Unhandled => "Unhandled",
             Self::RuntimeError => "RuntimeError",
             Self::ResourceNotFound => "ResourceNotFound",
+            Self::RetriesExhausted => "RetriesExhausted",
             Self::EventAgeExceeded => "EventAgeExceeded",
             Self::ResponseSizeTooLarge => "Function.ResponseSizeTooLarge",
             Self::BatchFailureResponseError => "BatchFailureResponseError",
@@ -153,7 +155,7 @@ where
             request_id: &env.request_id,
             started_ms,
             duration_ms: None,
-            attempt: Some(env.attempt + 1),
+            attempt: Some(env.attempt),
             error_type: None,
             payload: env.payload.as_bytes(),
         });
@@ -173,7 +175,7 @@ where
             request_id: &env.request_id,
             started_ms,
             duration_ms: Some(duration_ms),
-            attempt: Some(env.attempt + 1),
+            attempt: Some(env.attempt),
             error_type: None,
             payload: env.payload.as_bytes(),
         });
@@ -194,7 +196,7 @@ where
             request_id: &env.request_id,
             started_ms,
             duration_ms: Some(duration_ms),
-            attempt: Some(env.attempt + 1),
+            attempt: Some(env.attempt),
             error_type: Some(error_type),
             payload: env.payload.as_bytes(),
         });

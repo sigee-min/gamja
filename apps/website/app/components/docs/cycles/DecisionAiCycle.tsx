@@ -1,47 +1,53 @@
 "use client";
 
-import { useState } from "react";
-import { CycleFrame, type CycleSteps } from "./CycleFrame";
+import { CycleFrame } from "./CycleFrame";
 
-const CYCLE_4_STEPS: CycleSteps = [
+const steps = [
   {
-    title: "1. 0% Idle Watch",
+    title: "0% Idle Watch",
     summary: "Zstd 2.8x · Decision AI at 0% CPU",
-    headline: "Step 1/4 · Normal writes maintain Zstd 2.8x; Decision AI consumes 0% CPU",
+    id: "idle",
+    headline: "Normal writes maintain Zstd 2.8x; Decision AI consumes 0% CPU",
   },
   {
-    title: "2. Tier-1 Contain",
+    title: "Tier-1 Contain",
     summary: "1.01x burst -> WORM + 403 Quarantine",
-    headline: "Step 2/4 · Pure-Rust Tier-1 seals WORM snapshot & quarantines suspect key",
+    id: "contain",
+    headline: "Pure-Rust Tier-1 seals WORM snapshot & quarantines suspect key",
   },
   {
-    title: "3. Tier-2 Dossier",
+    title: "Tier-2 Dossier",
     summary: "Scrubbed BLAKE3 evidence assembled",
-    headline: "Step 3/4 · Tier2EvidenceDossier scrubbed & routed via Tier2ApprovalMode",
+    id: "dossier",
+    headline: "Tier2EvidenceDossier scrubbed & routed via Tier2ApprovalMode",
   },
   {
-    title: "4. AI or Fallback",
+    title: "AI or Fallback",
     summary: "OpenRouter Auto-Approve / Human gate",
-    headline: "Step 4/4 · OpenRouter Auto-Approve (>=85%, 12/hr cap) or air-gapped human approval",
+    id: "review",
+    headline: "OpenRouter Auto-Approve (>=85%, 12/hr cap) or air-gapped human approval",
   },
-];
+] as const;
 
 /** Cycle 4 diagram: event-driven Decision AI Tier-1 containment and Tier-2 dossier adjudication. */
 export function DecisionAiCycle() {
-  const [step, setStep] = useState(0);
-  const attacked = step >= 1;
-  const tier1Active = step === 1;
-  const dossierActive = step === 2;
-  const reviewActive = step === 3;
-
   return (
     <CycleFrame
       title="Cycle 4 · Event-Driven Decision AI: Tier-1 Rust + Tier-2 Dossier & OpenRouter Auto-Approve"
-      steps={CYCLE_4_STEPS}
-      step={step}
-      onStepChange={setStep}
+      steps={steps}
+      renderDiagram={renderDiagram}
       diagramLabel="Event-driven Decision AI cycle from normal idle to pure-Rust Tier-1 containment and Tier-2 evidence dossier adjudication"
-    >
+    />
+  );
+}
+
+function renderDiagram(step: (typeof steps)[number]) {
+  const attacked = step.id !== "idle";
+  const tier1Active = step.id === "contain";
+  const dossierActive = step.id === "dossier";
+  const reviewActive = step.id === "review";
+  return (
+    <>
       <rect
         x="14"
         y="32"
@@ -52,10 +58,26 @@ export function DecisionAiCycle() {
         stroke={attacked ? "#ff453a" : "#30d158"}
         strokeWidth="1.8"
       />
-      <text x="110" y="64" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="13.5" fontWeight="600" textAnchor="middle">
+      <text
+        x="110"
+        y="64"
+        fill="#ffffff"
+        fontFamily="system-ui, sans-serif"
+        fontSize="13.5"
+        fontWeight="600"
+        textAnchor="middle"
+      >
         Write Telemetry
       </text>
-      <text x="110" y="92" fill={attacked ? "#ff453a" : "#30d158"} fontFamily="ui-monospace, monospace" fontSize="14.5" fontWeight="600" textAnchor="middle">
+      <text
+        x="110"
+        y="92"
+        fill={attacked ? "#ff453a" : "#30d158"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="14.5"
+        fontWeight="600"
+        textAnchor="middle"
+      >
         {attacked ? "Zstd 1.01x !" : "Zstd 2.8x OK"}
       </text>
       <text x="110" y="118" fill="#86868b" fontFamily="ui-monospace, monospace" fontSize="10.5" textAnchor="middle">
@@ -75,25 +97,48 @@ export function DecisionAiCycle() {
         rx="12"
         fill="#17191e"
         stroke={tier1Active ? "#ff453a" : dossierActive ? "#2997ff" : "rgba(255,255,255,0.18)"}
-        strokeDasharray={step === 0 ? "5 4" : undefined}
+        strokeDasharray={step.id === "idle" ? "5 4" : undefined}
         strokeWidth={tier1Active || dossierActive ? 1.8 : 1.2}
       />
-      <text x="368" y="60" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="13.5" fontWeight="600" textAnchor="middle">
+      <text
+        x="368"
+        y="60"
+        fill="#ffffff"
+        fontFamily="system-ui, sans-serif"
+        fontSize="13.5"
+        fontWeight="600"
+        textAnchor="middle"
+      >
         Decision AI (Pure Rust)
       </text>
-      <text x="368" y="84" fill={step === 0 ? "#86868b" : "#64d2ff"} fontFamily="ui-monospace, monospace" fontSize="11" textAnchor="middle">
-        {step === 0
-          ? "IDLE · 0% CPU"
-          : tier1Active
-            ? "Tier-1: WORM Lock + 403"
-            : "Tier2EvidenceDossier"}
+      <text
+        x="368"
+        y="84"
+        fill={step.id === "idle" ? "#86868b" : "#64d2ff"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="11"
+        textAnchor="middle"
+      >
+        {step.id === "idle" ? "IDLE · 0% CPU" : tier1Active ? "Tier-1: WORM Lock + 403" : "Tier2EvidenceDossier"}
       </text>
-      <text x="368" y="108" fill={attacked ? "#e5e5ea" : "#86868b"} fontFamily="ui-monospace, monospace" fontSize="10.5" textAnchor="middle">
-        {step <= 1
-          ? "Offline deterministic rules"
-          : "Scrubbed + BLAKE3 sealed"}
+      <text
+        x="368"
+        y="108"
+        fill={attacked ? "#e5e5ea" : "#86868b"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="10.5"
+        textAnchor="middle"
+      >
+        {!dossierActive && !reviewActive ? "Offline deterministic rules" : "Scrubbed + BLAKE3 sealed"}
       </text>
-      <text x="368" y="130" fill={dossierActive ? "#30d158" : "#86868b"} fontFamily="ui-monospace, monospace" fontSize="10" textAnchor="middle">
+      <text
+        x="368"
+        y="130"
+        fill={dossierActive ? "#30d158" : "#86868b"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="10"
+        textAnchor="middle"
+      >
         {dossierActive ? "Mode: auto_approve | advisory" : "Zero steady-state LLM calls"}
       </text>
 
@@ -118,16 +163,24 @@ export function DecisionAiCycle() {
       <text x="550" y="102" fill={attacked ? "#ff6961" : "#86868b"} fontFamily="ui-monospace, monospace" fontSize="11">
         {attacked ? "2. Principal Key: 403 QUARANTINED" : "2. Principal Key: active"}
       </text>
-      <text x="550" y="126" fill={reviewActive ? "#64d2ff" : "#86868b"} fontFamily="ui-monospace, monospace" fontSize="11">
-        {reviewActive
-          ? "3. OpenRouter >=85% (12/hr breaker)"
-          : "3. Auto-Approve gate: ready"}
+      <text
+        x="550"
+        y="126"
+        fill={reviewActive ? "#64d2ff" : "#86868b"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="11"
+      >
+        {reviewActive ? "3. OpenRouter >=85% (12/hr breaker)" : "3. Auto-Approve gate: ready"}
       </text>
-      <text x="550" y="148" fill={reviewActive ? "#cce6ff" : "#86868b"} fontFamily="ui-monospace, monospace" fontSize="10.5">
-        {reviewActive
-          ? "Air-gapped / low-conf -> Human card"
-          : "Actor: decision-ai:openrouter:<model>"}
+      <text
+        x="550"
+        y="148"
+        fill={reviewActive ? "#cce6ff" : "#86868b"}
+        fontFamily="ui-monospace, monospace"
+        fontSize="10.5"
+      >
+        {reviewActive ? "Air-gapped / low-conf -> Human card" : "Actor: decision-ai:openrouter:<model>"}
       </text>
-    </CycleFrame>
+    </>
   );
 }

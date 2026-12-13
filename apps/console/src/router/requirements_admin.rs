@@ -119,13 +119,29 @@ pub(super) const ADMIN_ROUTES: &[RouteRule] = &[
             resource: B::PlatformTableSegment,
         },
     ),
-    get_post("/console/api/admin/branches", "storage:BranchManage"),
-    get_post("/console/api/admin/branches/diff", "storage:BranchManage"),
-    post("/console/api/admin/branches/merge", "storage:BranchManage"),
-    post("/console/api/admin/branches/delete", "storage:BranchManage"),
+    get(
+        "/console/api/admin/branches",
+        contracts::iam_actions::branch::LIST_BRANCHES,
+    ),
+    post(
+        "/console/api/admin/branches",
+        contracts::iam_actions::branch::CREATE_BRANCH,
+    ),
+    get_post(
+        "/console/api/admin/branches/diff",
+        contracts::iam_actions::branch::DIFF_BRANCH,
+    ),
+    post(
+        "/console/api/admin/branches/merge",
+        contracts::iam_actions::branch::MERGE_BRANCH,
+    ),
+    post(
+        "/console/api/admin/branches/delete",
+        contracts::iam_actions::branch::DELETE_BRANCH,
+    ),
     get_post(
         "/console/api/admin/branches/resolve-as-of",
-        "storage:BranchManage",
+        contracts::iam_actions::branch::GET_BRANCH,
     ),
     get("/console/api/admin/projections", "storage:ProjectionList"),
     post("/console/api/admin/projections", "storage:ProjectionManage"),

@@ -302,7 +302,11 @@ mod tests {
             payload: Bytes::from(encoded),
         });
         let (_dir, store) = temp_store("cold-cache-weight-parity.img", 16 << 20).expect("store");
-        let engine = TableEngine::new(store, slab);
+        let engine = TableEngine::new(
+            store,
+            slab,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let manifest = ColdVectorManifest {
             manifest_epoch: 1,
             lists: BTreeMap::from([(

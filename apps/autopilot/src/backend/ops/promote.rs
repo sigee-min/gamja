@@ -1,10 +1,11 @@
-//! Snapshot resolution, maintenance conflict checks, and erasure policy parsing for backend ops.
+//! Snapshot resolution and maintenance conflict checks for backend ops.
 
 use contracts::{
     agent::{NodeState, PromotePeer, PromoteTermRequest},
     controller::{AgentRecord, ClusterSnapshot, ReplicaGroupRecord},
-    replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaGroupId},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
+use std::collections::HashMap;
 
 pub(super) fn resolve_promote_term_request(
     snap: &ClusterSnapshot,
@@ -13,8 +14,9 @@ pub(super) fn resolve_promote_term_request(
     force_subquorum: bool,
 ) -> Result<(String, PromoteTermRequest), String> {
     let group = find_replica_group(snap, group_id_str)?;
-    let target_agent = find_target_agent(snap, group, target_hint)?;
-    let peers = collect_promote_peers(snap, group, target_agent);
+    let members = group_agents(group, snap.agents.iter());
+    let target_agent = find_target_agent(&members, group.leader_replica, target_hint)?;
+    let peers = collect_promote_peers(&members, target_agent);
 
     let new_term = AuthorityTerm(group.term.0.max(snap.term.0).saturating_add(1).max(1));
     let min_required_order = target_agent
@@ -60,56 +62,54 @@ fn find_replica_group<'a>(
         .ok_or_else(|| format!("replica group '{group_id_str}' not found in cluster snapshot"))
 }
 
-fn find_target_agent<'a>(
-    snap: &'a ClusterSnapshot,
+/// Scan the snapshot once, keeping only group members in controller preference order.
+pub(super) fn group_agents<'a>(
     group: &ReplicaGroupRecord,
-    target_hint: &str,
-) -> Result<&'a AgentRecord, String> {
-    if let Some(exact) = snap
-        .agents
-        .iter()
-        .find(|a| a.node_id == target_hint || a.replica_id.to_hex() == target_hint)
-    {
-        return Ok(exact);
+    agents: impl Iterator<Item = &'a AgentRecord>,
+) -> Vec<&'a AgentRecord> {
+    let mut by_id: HashMap<_, _> = group.members.iter().map(|id| (*id, None)).collect();
+    for agent in agents {
+        if let Some(slot) = by_id.get_mut(&agent.replica_id) {
+            *slot = Some(agent);
+        }
     }
-
-    if !matches!(
-        target_hint,
-        "healthy-replica" | "standby-auto" | "unspecified" | ""
-    ) {
-        return Err(format!(
-            "target replica '{target_hint}' not found in cluster snapshot"
-        ));
-    }
-
     group
         .members
         .iter()
-        .filter(|id| **id != group.leader_replica)
-        .filter_map(|id| snap.agents.iter().find(|a| a.replica_id == *id))
-        .find(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
-        .or_else(|| {
-            group
-                .members
-                .iter()
-                .filter_map(|id| snap.agents.iter().find(|a| a.replica_id == *id))
-                .next()
-        })
-        .ok_or_else(|| format!("target replica '{target_hint}' not found in cluster snapshot"))
+        .filter_map(|id| by_id.remove(id).flatten())
+        .collect()
 }
 
-fn collect_promote_peers(
-    snap: &ClusterSnapshot,
-    group: &ReplicaGroupRecord,
-    target_agent: &AgentRecord,
-) -> Vec<PromotePeer> {
-    snap.agents
+fn find_target_agent<'a>(
+    members: &[&'a AgentRecord],
+    leader: ReplicaId,
+    target_hint: &str,
+) -> Result<&'a AgentRecord, String> {
+    let automatic = matches!(
+        target_hint,
+        "healthy-replica" | "standby-auto" | "unspecified" | ""
+    );
+    let requested_id = ReplicaId::from_hex(target_hint).ok();
+    members
         .iter()
-        .filter(|a| {
-            a.replica_id != target_agent.replica_id
-                && group.members.contains(&a.replica_id)
-                && !a.rpc_addr.is_empty()
+        .copied()
+        .find(|agent| {
+            agent.replica_id != leader
+                && agent.role == ReplicaRole::Follower
+                && agent.node_state == NodeState::Active
+                && (automatic
+                    || agent.node_id == target_hint
+                    || Some(agent.replica_id) == requested_id)
         })
+        .ok_or_else(|| {
+            format!("target replica '{target_hint}' not found among active group followers")
+        })
+}
+
+fn collect_promote_peers(members: &[&AgentRecord], target_agent: &AgentRecord) -> Vec<PromotePeer> {
+    members
+        .iter()
+        .filter(|a| a.replica_id != target_agent.replica_id && !a.rpc_addr.is_empty())
         .map(|a| PromotePeer {
             replica: a.replica_id,
             node: a.node_id.clone(),
@@ -147,15 +147,4 @@ pub(crate) fn find_maintenance_conflict(
         }
     }
     None
-}
-
-pub(super) fn parse_erasure_policy(raw: &str) -> ErasurePolicy {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => ErasurePolicy::Auto,
-        "rs_2_1" | "rs(2,1)" => ErasurePolicy::Manual(ErasureScheme::RS_2_1),
-        "rs_4_2" | "rs(4,2)" => ErasurePolicy::Manual(ErasureScheme::RS_4_2),
-        "rs_8_2" | "rs(8,2)" => ErasurePolicy::Manual(ErasureScheme::RS_8_2),
-        "lrc_12_2_2" | "lrc(12,2,2)" => ErasurePolicy::Manual(ErasureScheme::LRC_12_2_2),
-        _ => ErasurePolicy::Auto,
-    }
 }

@@ -100,15 +100,12 @@ impl ApiState {
         }
         let actor = format!("{}:{}", peer.role.as_str(), peer.node_id);
         match self.dispatch(req, &actor).await {
-            Ok(val) => match json_response(StatusCode::OK, &val) {
-                Ok(resp) => resp,
-                Err(err) => gateway_error_response(&err),
-            },
+            Ok(resp) => resp,
             Err(err) => gateway_error_response(&err),
         }
     }
 
-    async fn dispatch(&self, req: Request<Incoming>, actor: &str) -> Result<serde_json::Value> {
+    async fn dispatch(&self, req: Request<Incoming>, actor: &str) -> Result<Response<BoxHttpBody>> {
         let is_get = *req.method() == Method::GET;
         let is_post = *req.method() == Method::POST;
         let path = req.uri().path().to_owned();
@@ -121,7 +118,7 @@ impl ApiState {
             Bytes::new()
         };
 
-        match (is_get, is_post, path.as_str()) {
+        let value = match (is_get, is_post, path.as_str()) {
             (false, true, "/v1/autopilot/tickets") => {
                 let payload: TicketIngestPayload = parse_json_body(&body_bytes)?;
                 self.service.ingest_ticket(payload).await
@@ -133,7 +130,7 @@ impl ApiState {
             (false, true, "/v1/autopilot/mode") => {
                 let req: SetModeRequest = parse_json_body(&body_bytes)?;
                 let reply = self.service.set_mode(req).await?;
-                serde_json::to_value(reply).map_err(Error::backend)
+                return json_response(StatusCode::OK, &reply);
             }
             (false, true, "/v1/autopilot/ask") => {
                 let ask: AskRequest = parse_json_body(&body_bytes)?;
@@ -141,11 +138,11 @@ impl ApiState {
             }
             (true, false, "/v1/autopilot/prescriptions") => {
                 let reply = self.service.prescriptions().await?;
-                serde_json::to_value(reply).map_err(Error::backend)
+                return json_response(StatusCode::OK, &reply);
             }
             (true, false, "/v1/autopilot/status") => {
                 let st = self.service.status().await?;
-                serde_json::to_value(st).map_err(Error::backend)
+                return json_response(StatusCode::OK, &st);
             }
             (false, true, p) if p.starts_with("/v1/autopilot/approvals/") => {
                 let rest = p.strip_prefix("/v1/autopilot/approvals/").unwrap_or("");
@@ -166,7 +163,8 @@ impl ApiState {
                 }
             }
             _ => Err(Error::NotFound),
-        }
+        }?;
+        json_response(StatusCode::OK, &value)
     }
 }
 

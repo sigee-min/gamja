@@ -4,7 +4,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{decode_raw_or_slab, decode_raw_or_slab_tx, release_slab_blob_tx},
-        hybrid::codec::{ColdSparseManifest, SparseIndexMeta, decode_sparse_bucket},
+        hybrid::codec::{ColdSparseManifest, SparseIndexMeta, bucket_chunks, decode_sparse_bucket},
         store_io,
         vector_tiering::{ColdSealReport, approx_sparse_bucket_mem_bytes},
         write_tx::TableWriteTx,
@@ -12,7 +12,7 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::{ScopedSlabWrite, SlabPort},
+    slab::{ExtentPtr, MAX_CHUNK_BYTES, ScopedSlabWrite, SlabPort},
     table::TableId,
 };
 use model::{Error, Result, io};
@@ -45,11 +45,58 @@ pub(crate) fn load_cold_sparse_bucket_direct(
     manifest: &ColdSparseManifest,
     bucket_id: u32,
 ) -> Result<(BTreeMap<u32, PostingList>, u64)> {
-    let ptr = manifest.buckets.get(&bucket_id).ok_or(Error::NotFound)?;
-    let bytes = slab.get(ptr)?;
+    let chunks = manifest.buckets.get(&bucket_id).ok_or(Error::NotFound)?;
+    let bytes = crate::engine::codec::read_slab_sequence(slab, chunks)?;
     let fetched = bytes.len() as u64;
     let decoded = decode_sparse_bucket(&bytes)?;
     Ok((decoded, fetched))
+}
+
+// Repack verified hot batches with at most one unfinished cold chunk in memory.
+fn stage_bucket(
+    slab: &dyn SlabPort,
+    raw: &[u8],
+    mut put: impl FnMut(&[u8]) -> Result<ExtentPtr>,
+) -> Result<(Vec<ExtentPtr>, u64)> {
+    use crate::engine::codec::{declared_bytes, decode_slab_row_ptrs, read_chunks};
+    let source = decode_slab_row_ptrs(raw)?;
+    let len = if source.is_empty() {
+        raw.len()
+    } else {
+        declared_bytes(&source)?
+    };
+    let mut chunks = Vec::with_capacity(bucket_chunks(len as u64)?);
+    let mut push = |chunk: &[u8]| -> Result<()> {
+        let ptr = put(chunk)?;
+        if ptr.raw_len as usize != chunk.len() {
+            return Err(Error::corruption("staged sparse chunk length mismatch"));
+        }
+        chunks.push(ptr);
+        Ok(())
+    };
+    let cap = MAX_CHUNK_BYTES as usize;
+    let mut buffer = Vec::with_capacity(cap.min(len));
+    let mut append = |mut bytes: &[u8]| -> Result<()> {
+        while !bytes.is_empty() {
+            let (part, rest) = bytes.split_at(bytes.len().min(cap - buffer.len()));
+            buffer.extend_from_slice(part);
+            if buffer.len() == cap {
+                push(&buffer)?;
+                buffer.clear();
+            }
+            bytes = rest;
+        }
+        Ok(())
+    };
+    if source.is_empty() {
+        append(raw)?;
+    } else {
+        read_chunks(slab, &source, |chunk| append(&chunk))?;
+    }
+    if !buffer.is_empty() {
+        push(&buffer)?;
+    }
+    Ok((chunks, len as u64))
 }
 
 // Projection writers share the table write shard, but not the maintenance lock.
@@ -145,9 +192,10 @@ impl TableEngine {
             });
         }
 
-        let mut buckets = existing_cold
+        let next_epoch = existing_cold
             .as_ref()
-            .map_or_else(BTreeMap::new, |c| c.buckets.clone());
+            .map_or(1, |c| c.manifest_epoch.saturating_add(1));
+        let mut buckets = existing_cold.map_or_else(BTreeMap::new, |c| c.buckets);
         let mut slab_guard = ScopedSlabWrite::new(slab);
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
@@ -155,17 +203,15 @@ impl TableEngine {
         for &bucket_id in &to_seal {
             let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
             let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
-            let bytes = decode_raw_or_slab(slab, &raw)?;
-            sealed_bytes = sealed_bytes.saturating_add(bytes.len() as u64);
-            let ptr = slab_guard.put(&bytes)?;
-            if let Some(old_ptr) = buckets.insert(bucket_id, ptr) {
-                replaced_ptrs.push(old_ptr);
+            let (chunks, len) = stage_bucket(slab, &raw, |chunk| slab_guard.put(chunk))?;
+            sealed_bytes += len;
+            if let Some(old) = buckets.insert(bucket_id, chunks) {
+                replaced_ptrs.extend(old);
             }
         }
         #[cfg(test)]
         after_stage()?;
 
-        let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let cold_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
         let manifest = ColdSparseManifest {
             manifest_epoch: next_epoch,
@@ -197,10 +243,11 @@ impl TableEngine {
             }
             smeta.version = smeta.version.saturating_add(1);
             tx.put(&smeta_key, &smeta.encode())?;
+            // Transfer ownership to the same commit guard as a spilled manifest.
+            tx.track_staged_extents(&slab_guard.disarm_after_kv_commit());
             Ok(())
         })?;
 
-        let _ = slab_guard.disarm_after_kv_commit();
         let post_gen = self.store.generation()?;
         self.invalidate_sparse_index(table_id, sidx_id);
         let perf = self.cold_runtime.perf();
@@ -267,10 +314,12 @@ pub(crate) fn remove_cold_bucket_tx(
         let bytes = decode_raw_or_slab_tx(tx, &old_raw)?;
         ColdSparseManifest::decode(&bytes)?
     };
-    let Some(removed_ptr) = manifest.buckets.remove(&bucket_id) else {
+    let Some(removed) = manifest.buckets.remove(&bucket_id) else {
         return Ok(());
     };
-    tx.schedule_slab_release(removed_ptr);
+    for ptr in removed {
+        tx.schedule_slab_release(ptr);
+    }
     if manifest.buckets.is_empty() {
         release_slab_blob_tx(tx, Some(&old_raw))?;
         tx.delete_owned(cold_key)?;

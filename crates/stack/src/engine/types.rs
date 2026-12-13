@@ -19,78 +19,45 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 /// Default deployment lease background renewal period (10 seconds).
 pub const DEFAULT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Closed taxonomy of declarative stack resource kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ResourceKind {
-    Bucket,
-    BucketPolicy,
-    Table,
-    RdbDatabase,
-    RdbRole,
-    KvCluster,
-    Queue,
-    Function,
-    IamPolicy,
-    IamRole,
-    Trigger,
-    AutoIndex,
+macro_rules! resource_kinds {
+    ($($kind:ident => $wire:literal),+ $(,)?) => {
+        /// Closed taxonomy of declarative stack resource kinds.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum ResourceKind {
+            $(#[serde(rename = $wire)] $kind),+
+        }
+
+        impl ResourceKind {
+            /// All closed variants in canonical order.
+            pub const ALL: [Self; [$($wire),+].len()] = [$(Self::$kind),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$kind => $wire),+ }
+            }
+
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw { $($wire => Some(Self::$kind),)+ _ => None }
+            }
+        }
+    };
+}
+
+resource_kinds! {
+    Bucket => "bucket",
+    BucketPolicy => "bucketPolicy",
+    Table => "table",
+    RdbDatabase => "rdbDatabase",
+    RdbRole => "rdbRole",
+    KvCluster => "kvCluster",
+    Queue => "queue",
+    Function => "function",
+    IamPolicy => "iamPolicy",
+    IamRole => "iamRole",
+    Trigger => "trigger",
+    AutoIndex => "autoIndex",
 }
 
 impl ResourceKind {
-    /// All closed variants in canonical order.
-    pub const ALL: [Self; 12] = [
-        Self::Bucket,
-        Self::BucketPolicy,
-        Self::Table,
-        Self::RdbDatabase,
-        Self::RdbRole,
-        Self::KvCluster,
-        Self::Queue,
-        Self::Function,
-        Self::IamPolicy,
-        Self::IamRole,
-        Self::Trigger,
-        Self::AutoIndex,
-    ];
-
-    /// Canonical camelCase string identifier matching serde serialization.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Bucket => "bucket",
-            Self::BucketPolicy => "bucketPolicy",
-            Self::Table => "table",
-            Self::RdbDatabase => "rdbDatabase",
-            Self::RdbRole => "rdbRole",
-            Self::KvCluster => "kvCluster",
-            Self::Queue => "queue",
-            Self::Function => "function",
-            Self::IamPolicy => "iamPolicy",
-            Self::IamRole => "iamRole",
-            Self::Trigger => "trigger",
-            Self::AutoIndex => "autoIndex",
-        }
-    }
-
-    /// Parses a canonical camelCase kind identifier.
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "bucket" => Some(Self::Bucket),
-            "bucketPolicy" => Some(Self::BucketPolicy),
-            "table" => Some(Self::Table),
-            "rdbDatabase" => Some(Self::RdbDatabase),
-            "rdbRole" => Some(Self::RdbRole),
-            "kvCluster" => Some(Self::KvCluster),
-            "queue" => Some(Self::Queue),
-            "function" => Some(Self::Function),
-            "iamPolicy" => Some(Self::IamPolicy),
-            "iamRole" => Some(Self::IamRole),
-            "trigger" => Some(Self::Trigger),
-            "autoIndex" => Some(Self::AutoIndex),
-            _ => None,
-        }
-    }
-
     /// Returns `true` for stateful data kinds whose immutable field changes fail planning
     /// rather than silently replacing stored data.
     pub const fn is_data_kind(self) -> bool {

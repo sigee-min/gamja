@@ -1267,6 +1267,7 @@
     "created_at_ms": 1794581700000
   },
   "shield_status_reply": {
+    "policy_revision": 0,
     "policy": {
       "enabled": true,
       "compression_ratio_floor": 0.96,

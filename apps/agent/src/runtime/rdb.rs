@@ -90,6 +90,7 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbE
     {
         config.idle_in_transaction_timeout_ms = ms;
     }
+    let branch_frame_format = deps.microstore_router.branch_frame_format().clone();
     let store_router: Arc<dyn RdbStoreRouter> = Arc::new(MicroStoreRdbRouter {
         router: deps.microstore_router,
     });
@@ -100,6 +101,7 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbE
         platform_tables,
         Some(deps.sqs),
         config,
+        branch_frame_format,
     );
     let ext = RdbRpcExtension::new(Arc::clone(&engine) as Arc<dyn RdbPort>);
     (ext, engine)

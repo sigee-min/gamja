@@ -506,6 +506,10 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
 
 struct GsiSink(Mutex<Vec<u64>>);
 impl GsiRecordSink for GsiSink {
+    fn resolver(&self) -> Arc<dyn table::engine::projection::GsiResolver> {
+        Arc::new(table::engine::projection::LocalGsiResolver)
+    }
+
     fn apply_batch(&self, _: &TableSchema, records: &[TableStreamRecord]) -> Result<()> {
         self.0.lock().extend(records.iter().map(|r| r.sequence));
         Ok(())
@@ -541,6 +545,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
         owner.runtime().clone(),
         cfg,
         sink.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let tid = TableId(902);
     tr.create_table(&base_schema(902, "workers-table", true))?;
@@ -626,6 +631,7 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
                 ))
             },
             None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
     };
     let (tbl_p, tbl_f1, tbl_f2) = (open_tr(&c.rt_p)?, open_tr(&c.rt_f1)?, open_tr(&c.rt_f2)?);
@@ -894,7 +900,11 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         Arc::clone(&local_slab) as Arc<dyn ShardTransport>,
     )?);
 
-    let engine = TableEngine::new(store.clone(), Arc::clone(&fabric) as Arc<dyn SlabPort>);
+    let engine = TableEngine::new(
+        store.clone(),
+        Arc::clone(&fabric) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let (t_dense, t_sp) = (TableId(950), TableId(961));
     engine.create_table(&hybrid_schema(950, "cold-dense", 16))?;
     let mut ds0 = Vec::new();
@@ -1003,35 +1013,41 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         )?)?
         .unwrap();
     let csm = ColdSparseManifest::decode(&decode_raw_or_slab(fabric.as_ref(), &raw_csm)?)?;
-    for fb in csm.buckets.values() {
-        let sparse_loc = fabric.directory().locate(fb.slab_id).unwrap();
+    assert!(!csm.buckets.is_empty());
+    assert!(csm.buckets.values().all(|chunks| !chunks.is_empty()));
+    for chunk in csm.buckets.values().flatten() {
+        let sparse_loc = fabric.directory().locate(chunk.slab_id).unwrap();
         let sparse_rec = fabric
             .directory()
-            .lookup_stripe(fb.slab_id, fb.byte_offset)?;
-        let sparse_rel = fb.byte_offset - sparse_rec.header.logical_offset;
+            .lookup_stripe(chunk.slab_id, chunk.byte_offset)?;
+        let sparse_rel = chunk.byte_offset - sparse_rec.header.logical_offset;
         let sparse_shard = (sparse_rel / sparse_rec.header.shard_bytes) as usize;
         let sparse_off = sparse_rec.shard_disk_offsets[sparse_shard].unwrap()
             + u64::from(sparse_rel % sparse_rec.header.shard_bytes);
-        let mut b = local_slab.read_range(
-            ReplicaId(sparse_loc.shards[sparse_shard].replica),
-            fb.slab_id,
-            sparse_shard as u8,
-            sparse_off,
-            1,
-        )?;
+        let replica = ReplicaId(sparse_loc.shards[sparse_shard].replica);
+        let mut b =
+            local_slab.read_range(replica, chunk.slab_id, sparse_shard as u8, sparse_off, 1)?;
         b[0] ^= 0xFF;
-        local_slab.repair_range(
-            ReplicaId(sparse_loc.shards[sparse_shard].replica),
-            fb.slab_id,
-            sparse_shard as u8,
-            sparse_off,
-            &b,
-        )?;
+        local_slab.repair_range(replica, chunk.slab_id, sparse_shard as u8, sparse_off, &b)?;
+        assert_eq!(
+            local_slab.read_range(replica, chunk.slab_id, sparse_shard as u8, sparse_off, 1)?,
+            b
+        );
     }
     let repairs_before_sparse = fabric.stats().reads.hedged_ec_repairs;
-    let q = TableEngine::new(store, Arc::clone(&fabric) as Arc<dyn SlabPort>).hybrid_query(
-        &hyb_req(t_sp, None, "bm25_idx", Some("quantum 서울역"), None, false),
-    )?;
+    let q = TableEngine::new(
+        store,
+        Arc::clone(&fabric) as Arc<dyn SlabPort>,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )
+    .hybrid_query(&hyb_req(
+        t_sp,
+        None,
+        "bm25_idx",
+        Some("quantum 서울역"),
+        None,
+        false,
+    ))?;
     assert_eq!(q.items[0].key.sk, Some(KeyScalar::Number("17".into())));
     assert!(fabric.stats().reads.hedged_ec_repairs > repairs_before_sparse);
     Ok(())
@@ -1050,7 +1066,12 @@ fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
         auto_rag_poll_interval: Duration::ZERO,
         ..TableRuntimeConfig::default()
     };
-    let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    let tr = TableRuntime::open(
+        owner.raw_store(),
+        owner.runtime().clone(),
+        cfg,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?;
     let tid = TableId(970);
     let schema: TableSchema = j(r#"{
         "id": 970,
@@ -1172,8 +1193,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         table::{
             AttributeType, DeleteItemReq, GlobalSecondaryIndex, KeyAttribute, KeyCondition,
             KeySchema, PartitionDirectorySnapshot, PartitionRange, Projection,
-            ProvisionedThroughput, QueryReq, StreamConsumerPort, UpdateExpr, UpdateItemReq,
-            gsi_partition_index,
+            ProvisionedThroughput, QueryReq, UpdateExpr, UpdateItemReq, gsi_partition_index,
         },
     };
     use gamja_agent::table_runtime::{GsiPartitionRouter, GsiPartitionTarget, RoutedGsiRecordSink};
@@ -1269,7 +1289,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             let client = self.peer_pool.table_client(addr, Duration::from_secs(5))?;
             Ok(GsiPartitionTarget::Remote {
                 partition_id: range.id,
-                client: Arc::new(client) as Arc<dyn StreamConsumerPort>,
+                client: Arc::new(client),
             })
         }
     }
@@ -1347,10 +1367,13 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         sparse_indexes: Vec::new(),
         payload_indexes: Vec::new(),
         multi_vector_indexes: Vec::new(),
-        ttl: None,
+        ttl: Some(contracts::table::TtlSpec {
+            attr_name: "until".into(),
+            enabled: true,
+        }),
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
+        incarnation: contracts::table::allocate_table_incarnation(),
         stream_specification: None,
         schema_version: 0,
     };
@@ -1388,6 +1411,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             }
         },
         None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let rt_b = TableRuntime::open_with_maintenance(
         owner_b.raw_store(),
@@ -1411,6 +1435,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             }
         },
         None,
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     rt_a.create_table(&schema)?;
     rt_b.create_table(&schema)?;
@@ -1540,6 +1565,8 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             ("pk".into(), AttributeValue::S("alpha".into())),
             ("sk".into(), AttributeValue::N("1".into())),
             ("tag".into(), AttributeValue::S(tag_for_b.clone())),
+            ("payload".into(), AttributeValue::S("p".repeat(5000))),
+            ("until".into(), AttributeValue::N("4102444800".into())),
         ]),
         condition: None,
         return_values: ReturnValues::None,
@@ -1550,6 +1577,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
             ("pk".into(), AttributeValue::S("zeta".into())),
             ("sk".into(), AttributeValue::N("2".into())),
             ("tag".into(), AttributeValue::S(tag_for_a.clone())),
+            ("until".into(), AttributeValue::N("4102444800".into())),
         ]),
         condition: None,
         return_values: ReturnValues::None,
@@ -1595,6 +1623,10 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
     // Query tag_for_b: MUST hit ONLY Partition B (0 new RPCs on A, 1 RPC on B!) and find "alpha"!
     let res_b = client.query(&mk_q(&tag_for_b))?;
     assert_eq!(res_b.items.len(), 1);
+    assert_eq!(
+        res_b.items[0].get("payload"),
+        Some(&AttributeValue::S("p".repeat(5000)))
+    );
     assert_eq!(
         res_b.items[0].get("pk"),
         Some(&AttributeValue::S("alpha".into()))

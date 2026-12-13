@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::table::{
-    AttributeValue, ConditionExpr, Item, PlatformTableClient, PutItemReq, ReturnValues, TableId,
-    TableKey, TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, Item, PlatformTableClient, PutItemReq, ReturnValues, TableKey,
+    TransactWriteAction, TransactWriteReq,
     platform_specs::{
         function_aliases_spec, function_event_invoke_configs_spec,
         function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
@@ -41,7 +41,7 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) event_source_mappings: RowTable,
     pub(super) event_source_mapping_claims: RowTable,
     pub(super) policies: RowTable,
-    pub(super) invocations_table_id: TableId,
+    pub(super) invocations: RowTable,
     pub(super) invocation_write_gate: Arc<InFlightBlockingGate>,
 }
 
@@ -60,9 +60,7 @@ impl PlatformFunctionMetadataStore {
             event_source_mappings: open(function_event_source_mappings_spec())?,
             event_source_mapping_claims: open(function_event_source_mapping_claims_spec())?,
             policies: open(function_policies_spec())?,
-            invocations_table_id: client
-                .ensure_table(&function_invocations_spec())
-                .map_err(service_error)?,
+            invocations: open(function_invocations_spec())?,
             invocation_write_gate: Arc::new(InFlightBlockingGate::default()),
             client,
         })

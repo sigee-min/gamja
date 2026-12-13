@@ -7,7 +7,9 @@ use super::{
     codec::{parse_json, parse_query, to_val},
 };
 use crate::branch_ops::parse_scope_query;
-use contracts::branch::{CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq};
+use contracts::branch::{
+    BranchOwner, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
+};
 use model::Error;
 
 impl AdminRouterState {
@@ -29,8 +31,11 @@ impl AdminRouterState {
                 Ok(serde_json::json!({ "branches": list }))
             }
             (false, true, "/console/api/admin/branches") => {
-                let req: CreateBranchReq = parse_json(body_bytes)?;
-                to_val(self.catalogs.create_owned_branch(&req, principal)?)
+                let mut req: CreateBranchReq = parse_json(body_bytes)?;
+                if req.owner.is_none() {
+                    req.owner = Some(BranchOwner::parse(principal)?);
+                }
+                to_val(branches.create_branch(&req)?)
             }
             (true, false, "/console/api/admin/branches/diff") => {
                 let params = parse_query(query);
@@ -57,7 +62,7 @@ impl AdminRouterState {
             }
             (false, true, "/console/api/admin/branches/delete") => {
                 let req: DeleteBranchReq = parse_json(body_bytes)?;
-                self.catalogs.delete_owned_branch(&req)?;
+                branches.delete_branch(&req)?;
                 Ok(serde_json::json!({
                     "deleted": true,
                     "branch_id": req.branch_id,

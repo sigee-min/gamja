@@ -90,6 +90,7 @@ wire_enum!(PlatformService {
     Function,
     Kvstore,
     Table,
+    Branch,
     System,
 });
 
@@ -296,14 +297,12 @@ impl From<contract::TableOwnership> for TableOwnership {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum StreamViewType {
+wire_enum!(StreamViewType {
     KeysOnly,
     NewImage,
     OldImage,
-    NewAndOldImages,
-}
+    NewAndOldImages
+});
 
 resource!(TableSpec, "DeletionPolicy::default", {
     #[serde(default)]
@@ -340,7 +339,7 @@ pub struct NamedTableSpec(pub String, pub TableSpec);
 
 impl From<NamedTableSpec> for contract::TableSpec {
     /// The logical map key supplies the effective name when no override exists.
-    /// Stream configuration is a separate public API, not part of the table contract.
+    /// Stream activation happens separately after table creation.
     fn from(NamedTableSpec(logical, spec): NamedTableSpec) -> Self {
         Self {
             name: spec.name.unwrap_or(logical),
@@ -389,7 +388,13 @@ impl From<contract::TableSpec> for TableSpec {
                 .map(Into::into)
                 .collect(),
             ttl: spec.ttl.map(Into::into),
-            stream: None,
+            // StackSpec carries only enabled intent. Disabled generations and absent
+            // metadata both have no requested view.
+            stream: spec
+                .stream_specification
+                .filter(|s| s.enabled)
+                .and_then(|s| s.view_type)
+                .map(Into::into),
             throughput: spec.throughput.into(),
             created_at_ms: spec.created_at_ms,
             incarnation: spec.incarnation,

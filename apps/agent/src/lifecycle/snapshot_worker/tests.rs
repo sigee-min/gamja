@@ -51,7 +51,10 @@ impl TestHarness {
             }
         }
         let uploads = Arc::new(NoUploads);
-        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+            owner.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )?);
         let catalog = Catalog::open(
             owner.clone(),
             Arc::clone(&router),

@@ -58,7 +58,7 @@ impl RowCandidate {
 }
 
 pub const MAX_DEPTH: usize = 64;
-pub const MAX_KEY_BYTES: usize = 8192;
+pub use model::MAX_TREE_KEY_BYTES as MAX_KEY_BYTES;
 pub const MAX_VALUE_BYTES: usize = 65536;
 /// Maximum value byte length stored inline inside a 4 KiB B+Tree leaf page (`GAMJAT02`).
 ///

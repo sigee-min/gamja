@@ -1,6 +1,6 @@
 //! Local Docker Compose bootstrap (`gamja up`, `gamja down`, `gamja status`).
 //!
-//! Wraps the canonical `deploy/docker/compose*.yaml` definitions with automatic join-token
+//! Wraps the canonical `tools/deploy/docker/compose*.yaml` definitions with automatic join-token
 //! issuance (`gamja-controller join-token issue`, TTL 900s, single use), idempotent restarts,
 //! ownership-bound resource labels, and strict secret redaction.
 

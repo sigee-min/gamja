@@ -16,6 +16,7 @@ use crate::{
 };
 use contracts::{
     BlobPort, OperationAllocator,
+    branch::BranchFrameFormatSource,
     files::FilesError,
     storage::KvDurabilityPort,
     unified_view::{
@@ -32,6 +33,7 @@ use volume::{KvOp, Store};
 pub(in crate::projection) struct OverlayStoreContext<'a> {
     pub(in crate::projection) store: &'a Arc<Store>,
     pub(in crate::projection) durability: &'a Arc<dyn KvDurabilityPort>,
+    pub(in crate::projection) frame_format: &'a BranchFrameFormatSource,
 }
 
 /// Borrowed backend dependencies for writing bytes into a projection overlay.
@@ -41,6 +43,20 @@ pub(in crate::projection) struct OverlayWriteContext<'a> {
     pub(in crate::projection) durability: &'a Arc<dyn KvDurabilityPort>,
     pub(in crate::projection) blob: &'a dyn BlobPort,
     pub(in crate::projection) allocator: &'a dyn OperationAllocator,
+    pub(in crate::projection) frame_format: &'a BranchFrameFormatSource,
+}
+
+fn open_overlay_view(
+    store: &Arc<Store>,
+    durability: &Arc<dyn KvDurabilityPort>,
+    frame_format: &BranchFrameFormatSource,
+    mode: &ProjectionMode,
+) -> Result<BranchOverlayView> {
+    let bid = require_cow_branch(mode)?;
+    Ok(
+        BranchOverlayView::open(Arc::clone(store), bid, None, frame_format.clone())?
+            .with_bridge(Arc::clone(durability)),
+    )
 }
 
 /// Source and destination directory/entry coordinates for an overlay rename.
@@ -62,9 +78,7 @@ pub(in crate::projection) fn write_file_overlay(
 ) -> Result<u64> {
     let record = &mounted.record;
     let inc = mounted.incarnation;
-    let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
-        .with_bridge(Arc::clone(ctx.durability));
+    let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
     let ikey = keys::proj_inode_key(&record.projection_id, inc, inode_id);
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
@@ -131,9 +145,7 @@ pub(in crate::projection) fn create_entry_overlay(
     validate_entry_name(name)?;
     let record = &mounted.record;
     let inc = mounted.incarnation;
-    let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
-        .with_bridge(Arc::clone(ctx.durability));
+    let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
     let parent = load_dir_inode(&view, &record.projection_id, inc, parent_inode, None)?;
 
@@ -185,9 +197,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
     validate_entry_name(name)?;
     let record = &mounted.record;
     let inc = mounted.incarnation;
-    let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
-        .with_bridge(Arc::clone(ctx.durability));
+    let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
     load_dir_inode(&view, &record.projection_id, inc, parent_inode, None)?;
 
@@ -234,9 +244,7 @@ pub(in crate::projection) fn rename_entry_overlay(
     validate_entry_name(dst_name)?;
     let record = &mounted.record;
     let inc = mounted.incarnation;
-    let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
-        .with_bridge(Arc::clone(ctx.durability));
+    let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
 
     load_dir_inode(&view, &record.projection_id, inc, src_parent, None)?;
@@ -551,8 +559,13 @@ pub(in crate::projection) fn resume_receipt_retirements(
         if !ctx.store.snapshot()?.may_contain_prefix(&local_prefix) {
             return Ok(());
         }
-        let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
-            .with_bridge(Arc::clone(ctx.durability));
+        let view = BranchOverlayView::open(
+            Arc::clone(ctx.store),
+            branch_id,
+            None,
+            ctx.frame_format.clone(),
+        )?
+        .with_bridge(Arc::clone(ctx.durability));
         if view.scan_merged(&prefix, None, 1)?.is_empty() {
             return Ok(());
         }
