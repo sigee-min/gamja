@@ -353,6 +353,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_list_reads_only_unowned_candidates_and_rechecks_migration() -> Result<()> {
+        let branches = Arc::new(InMemoryBranchBackend::default());
+        let owners = Arc::new(InMemoryOwnerStateBackend::default());
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        let (alice, _, admin) = setup_roles(&ops)?;
+        for i in 0..4096 {
+            owners.save_legacy_branch_owner(&format!("unrelated-{i}"), b"alice")?;
+        }
+        for id in ["adopted", "legacy", "missing", "other"] {
+            seed_branch(&branches, id)?;
+        }
+        owners.save_legacy_branch_owner("legacy", b"alice")?;
+        owners.save_legacy_branch_owner("adopted", b"alice")?;
+        owners.save_legacy_branch_owner("other", b"alice")?;
+        branches.adopt_legacy_owner(&BranchId::parse("other")?, &BranchOwner::parse("bob")?)?;
+        branches.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse("outside")?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("outside-bucket".into()),
+            as_of: None,
+            owner: None,
+        })?;
+
+        // Publish and retire between list_branches and the first consistent point read.
+        let retire = Arc::downgrade(&owners);
+        *owners.before_legacy_read.lock() = Some(Box::new(move || {
+            branches
+                .adopt_legacy_owner(
+                    &BranchId::parse("adopted").unwrap(),
+                    &BranchOwner::parse("alice").unwrap(),
+                )
+                .unwrap();
+            retire
+                .upgrade()
+                .unwrap()
+                .remove_legacy_branch_owner("adopted")
+                .unwrap();
+        }));
+        let scope = BranchScope::Bucket("shared-bucket".into());
+        let listed = ops.user_list_branches(&alice, Some(&scope)).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|b| b.branch_id.as_str())
+                .collect::<Vec<_>>(),
+            ["adopted", "legacy"]
+        );
+        assert_eq!(
+            *owners.legacy_reads.lock(),
+            ["adopted", "legacy", "missing"]
+        );
+        assert_eq!(
+            ops.user_list_branches(&admin, Some(&scope))
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(owners.legacy_reads.lock().len(), 3);
+        for id in ["adopted", "legacy", "missing", "other"] {
+            assert_eq!(
+                ops.validate_user_branch_selector(&alice, Some(id))
+                    .await
+                    .is_ok(),
+                listed.iter().any(|b| b.branch_id.as_str() == id)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn migration_crosses_short_pages_after_restart_with_unresolved_prefix() -> Result<()> {
         use crate::shared::owner_state::{
             TableOwnerStateBackend, tests::test_paginated_owner_tables,

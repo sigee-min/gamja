@@ -112,7 +112,7 @@ impl fmt::Display for AuthorityTerm {
     }
 }
 
-pub(crate) fn valid_domain_id(id: &str) -> bool {
+pub fn valid_domain_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id

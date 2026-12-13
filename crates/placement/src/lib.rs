@@ -153,13 +153,7 @@ impl UnitId {
     }
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
+pub(crate) use contracts::replication::valid_domain_id as valid_id;
 
 pub(crate) fn pool_id(id: &str) -> Result<[u8; 16]> {
     model::hex::parse_nonzero_u128_lower(id)

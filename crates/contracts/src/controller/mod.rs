@@ -9,6 +9,8 @@ pub mod binary_codec;
 mod consensus;
 mod delta_wire;
 mod pki;
+mod placement;
+pub use placement::{FailureDomain, MediaClass, PlacementConstraints};
 mod topology;
 mod tree;
 
