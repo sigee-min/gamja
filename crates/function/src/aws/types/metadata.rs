@@ -3,7 +3,7 @@ use super::Architecture;
 use crate::aws::validation as limits;
 use serde::{
     Deserialize, Deserializer,
-    de::{Error, MapAccess, Visitor},
+    de::{DeserializeSeed, EnumAccess, Error, MapAccess, VariantAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::BTreeMap, fmt};
@@ -54,6 +54,45 @@ fn decode<'a, E: Error>(
     Ok(text)
 }
 
+// serde_json checks for a quote before deserializing an enum tag, both
+// for a bare string and for the first key of an externally tagged object.
+// Thus RawValue only ever scans a string, never an arbitrary nested value.
+struct StringToken;
+
+impl<'de> DeserializeSeed<'de> for StringToken {
+    type Value = &'de RawValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_enum("metadata string", &[], self)
+    }
+}
+
+impl<'de> Visitor<'de> for StringToken {
+    type Value = &'de RawValue;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a metadata string")
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
+        let (raw, variant) = access.variant::<&RawValue>()?;
+        // Only objects supply a payload. Probe without consuming it, since
+        // unit_variant would also accept an object with a null payload.
+        if variant.newtype_variant::<PayloadPresent>().is_ok() {
+            return Err(A::Error::custom("expected a metadata string"));
+        }
+        Ok(raw)
+    }
+}
+
+struct PayloadPresent;
+
+impl<'de> Deserialize<'de> for PayloadPresent {
+    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Ok(Self)
+    }
+}
+
 enum Metadata {
     Tags,
     Variables,
@@ -96,7 +135,7 @@ impl<'de> Visitor<'de> for Metadata {
             if fields.contains_key(key.as_ref()) {
                 return Err(A::Error::custom("duplicate metadata key"));
             }
-            let raw = map.next_value::<&RawValue>()?;
+            let raw = map.next_value_seed(StringToken)?;
             let value = match self {
                 Self::Tags => {
                     let value = decode(
@@ -127,6 +166,34 @@ impl<'de> Visitor<'de> for Metadata {
 #[cfg(test)]
 mod tests {
     use super::super::{Environment, TagResourceRequest};
+
+    #[test]
+    fn non_string_values_fail_before_reading_nested_contents() {
+        fn check<T: serde::de::DeserializeOwned>(prefix: &str, suffix: &str) {
+            let body = format!("{prefix}{suffix}");
+            let err = serde_json::from_slice::<T>(body.as_bytes()).err().unwrap();
+            // Allow the first object key, colon and closing delimiter only.
+            let bound = prefix.len() + r#"{"x":}"#.len();
+            assert!((prefix.len()..=bound).contains(&err.column()), "{err}");
+        }
+
+        let check_both = |suffix: &str| {
+            check::<TagResourceRequest>(r#"{"Tags":{"AA": "#, suffix);
+            check::<Environment>(r#"{"Variables":{"AA": "#, suffix);
+        };
+        let end = "}}";
+        for value in ["null", "false", "1", r#"{"x":null}"#, r#"{"x":}"#] {
+            check_both(&format!("{value}{end}"));
+        }
+
+        for depth in [16, 100_000] {
+            let arrays = "[".repeat(depth);
+            check_both(&arrays);
+            check_both(&format!("{arrays}0{}{end}", "]".repeat(depth)));
+            let objects = r#"{"x":"#.repeat(depth);
+            check_both(&format!("{objects}0{}{end}", "}".repeat(depth)));
+        }
+    }
 
     #[test]
     fn oversized_tokens_are_rejected_before_unescaping() {
