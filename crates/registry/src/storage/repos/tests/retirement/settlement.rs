@@ -380,3 +380,55 @@ fn concurrent_hot_stripe_refills() {
     assert!(debits > 1);
     assert_eq!(completed, (WRITERS * APPENDS) as u64);
 }
+
+#[test]
+fn grant_between_quota_partitions() {
+    use crate::{
+        console::tests::CountingTables,
+        server::{Config, PersistentState, init_state},
+    };
+    use contracts::table::{KeyScalar, TablePort};
+
+    for counters_first in [false, true] {
+        let tables = Arc::new(CountingTables::default());
+        let backing = PersistentState::new(
+            Arc::new(contracts::test_support::MemObjects::new()),
+            tables.client(),
+        );
+        let start = || {
+            let mut config = Config::stateless(model::DatasetId(1));
+            config.max_spool_bytes = 65536;
+            config.max_blob_bytes = config.max_spool_bytes;
+            config.max_patch_bytes = config.max_blob_bytes;
+            init_state(backing.clone(), config, None, true).unwrap()
+        };
+        let writer = start();
+        let id = upload::create(&writer, REPO, "writer").unwrap().binding.id;
+        let (value, rev) = upload::get(&writer, REPO, &id, "writer").unwrap();
+        let reader = writer.clone();
+        *tables.next_batch.lock() = Some(Box::new(move |inner, req| {
+            // Model two independently routed BatchGet partitions. Commit a
+            // 2048-byte grant with 1984 bytes free between their reads.
+            let mut first = req.clone();
+            let mut second = req.clone();
+            (first.tables[0].keys, second.tables[0].keys) =
+                req.tables[0].keys.iter().cloned().partition(|key| {
+                    matches!(&key.pk, KeyScalar::String(pk) if pk.starts_with("quota#"))
+                        == counters_first
+                });
+            let mut result = inner.batch_get(&first)?;
+            upload::append_inline(&writer, &id, value, rev, &[1; 64], false).unwrap();
+            result.tables[0]
+                .items
+                .append(&mut inner.batch_get(&second)?.tables[0].items);
+            Ok(result)
+        }));
+        if counters_first {
+            // Old counter minus new balance would underflow during startup.
+            assert_eq!(start().durable_spool_counters().unwrap(), (1, 64));
+        } else {
+            // New counter minus old balance would silently report 2048.
+            assert_eq!(reader.durable_spool_counters().unwrap(), (1, 64));
+        }
+    }
+}

@@ -96,6 +96,7 @@ fn snapshot(tables: &RegistryTables, uploads_id: TableId) -> Result<Snapshot> {
         }],
     })?;
     let mut leases = Vec::new();
+    let mut revisions = [0; QUOTA_STRIPES];
     let mut stripes = [(0u64, 0u64); QUOTA_STRIPES];
     for entry in resp.tables {
         if !entry.unprocessed_keys.is_empty() {
@@ -110,21 +111,57 @@ fn snapshot(tables: &RegistryTables, uploads_id: TableId) -> Result<Snapshot> {
                 leases.push((format!("{pk}/balance"), lease, rev));
                 continue;
             };
+            revisions[idx] = read_u64(&item, "quota_revision");
             stripes[idx] = (read_u64(&item, "uploads"), read_u64(&item, "bytes"));
         }
     }
-    Ok(Snapshot { stripes, leases })
+    leases.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(Snapshot {
+        stripes,
+        revisions,
+        leases,
+    })
 }
+
+#[derive(PartialEq)]
 struct Snapshot {
+    revisions: [u64; QUOTA_STRIPES],
     stripes: [(u64, u64); QUOTA_STRIPES],
     leases: Vec<(String, leases::Lease, model::ChunkId)>,
+}
+
+// BatchGet is consistent per partition only. Two equal outer reads fence
+// the middle read with monotonic stripe revisions and unique lease epochs.
+// Check the middle too: an absent lease can be granted before the first
+// stripe read and reclaimed after the last, missing both outer lease reads.
+// Only aggregate readers need this validation. Writers guard their plans
+// with per-row conditions in the transaction.
+fn stable_snapshot(tables: &RegistryTables, tid: TableId) -> Result<Snapshot> {
+    const MAX_READS: usize = 6;
+    let mut previous = snapshot(tables, tid)?;
+    let mut matches = 1;
+    for _ in 1..MAX_READS {
+        let current = snapshot(tables, tid)?;
+        if current == previous {
+            matches += 1;
+            if matches == 3 {
+                return Ok(current);
+            }
+        } else {
+            matches = 1;
+        }
+        previous = current;
+    }
+    Err(Error::busy())
 }
 
 pub(crate) fn load_counters(tables: &RegistryTables) -> Result<Counters> {
     let Some(uploads_id) = tables.uploads_opt().map_err(map_table_err)? else {
         return Ok(Counters::default());
     };
-    let Snapshot { stripes, leases } = snapshot(tables, uploads_id)?;
+    let Snapshot {
+        stripes, leases, ..
+    } = stable_snapshot(tables, uploads_id)?;
     let spare = leases
         .iter()
         .try_fold(0u64, |sum, (_, lease, _)| sum.checked_add(lease.free))
@@ -140,6 +177,18 @@ pub(crate) fn load_counters(tables: &RegistryTables) -> Result<Counters> {
     })
 }
 
+// Advance the stripe revision even when later credits undo this delta.
+fn stripe_update(field: &str, delta: impl ToString) -> UpdateExpr {
+    UpdateExpr {
+        expression: format!("ADD {field} :delta, quota_revision :one"),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([
+            (":delta".to_owned(), AttributeValue::N(delta.to_string())),
+            (":one".to_owned(), AttributeValue::N("1".into())),
+        ]),
+    }
+}
+
 pub(super) fn upload_inc_action(
     uploads_id: TableId,
     stripe: usize,
@@ -148,11 +197,7 @@ pub(super) fn upload_inc_action(
     TransactWriteAction::Update {
         table_id: uploads_id,
         key: quota_stripe_key(stripe),
-        update: UpdateExpr {
-            expression: "ADD uploads :one".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":one".to_owned(), AttributeValue::N("1".into()))]),
-        },
+        update: stripe_update("uploads", 1),
         condition: Some(ConditionExpr {
             expression: "attribute_not_exists(uploads) OR uploads < :max".to_owned(),
             expr_attr_names: BTreeMap::new(),
@@ -168,11 +213,7 @@ pub(super) fn upload_dec_action(uploads_id: TableId, stripe: usize) -> TransactW
     TransactWriteAction::Update {
         table_id: uploads_id,
         key: quota_stripe_key(stripe),
-        update: UpdateExpr {
-            expression: "ADD uploads :neg".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":neg".to_owned(), AttributeValue::N("-1".into()))]),
-        },
+        update: stripe_update("uploads", -1),
         condition: Some(ConditionExpr {
             expression: "uploads >= :one".to_owned(),
             expr_attr_names: BTreeMap::new(),
@@ -255,14 +296,7 @@ pub(super) fn transact_with_upload_slot_dec(
 
 fn byte_add_update(grant: u64, max_pre: u64) -> (UpdateExpr, ConditionExpr) {
     (
-        UpdateExpr {
-            expression: "ADD bytes :grant".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":grant".to_owned(),
-                AttributeValue::N(grant.to_string()),
-            )]),
-        },
+        stripe_update("bytes", grant),
         ConditionExpr {
             expression: "attribute_not_exists(bytes) OR bytes <= :cap".to_owned(),
             expr_attr_names: BTreeMap::new(),
@@ -276,14 +310,7 @@ fn byte_add_update(grant: u64, max_pre: u64) -> (UpdateExpr, ConditionExpr) {
 
 fn byte_sub_update(returned: u64) -> (UpdateExpr, ConditionExpr) {
     (
-        UpdateExpr {
-            expression: "ADD bytes :neg".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":neg".to_owned(),
-                AttributeValue::N(format!("-{returned}")),
-            )]),
-        },
+        stripe_update("bytes", format!("-{returned}")),
         ConditionExpr {
             expression: "bytes >= :min".to_owned(),
             expr_attr_names: BTreeMap::new(),

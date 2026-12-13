@@ -15,7 +15,7 @@ const BATCH: u64 = 4 * 1024 * 1024;
 const _: () = assert!(COUNT + QUOTA_STRIPES <= contracts::table::MAX_BATCH_GET_ITEMS);
 const _: () = assert!(QUOTA_STRIPES + 8 <= contracts::table::MAX_TRANSACT_WRITE_ITEMS);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 pub(super) struct Lease {
     epoch: String,
     stripe: usize,

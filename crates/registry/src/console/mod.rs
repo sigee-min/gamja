@@ -322,8 +322,11 @@ pub(crate) mod tests {
         ResourceExhausted,
     }
 
+    type BatchRead = Box<dyn FnOnce(&MemTable, &BatchGetReq) -> Result<BatchGetResp> + Send>;
+
     #[derive(Default)]
     pub(crate) struct CountingTables {
+        pub(crate) next_batch: Mutex<Option<BatchRead>>,
         inner: MemTable,
         pub(crate) fail_write_after: Mutex<Option<usize>>,
         pub(crate) get_calls: Mutex<Vec<String>>,
@@ -391,6 +394,10 @@ pub(crate) mod tests {
             self.batch_keys
                 .lock()
                 .extend(req.tables.iter().flat_map(|t| t.keys.iter().cloned()));
+            let read = self.next_batch.lock().take();
+            if let Some(read) = read {
+                return read(&self.inner, req);
+            }
             let mut fault = self.batch_fault.lock();
             match &mut *fault {
                 BatchGetFault::None => self.inner.batch_get(req),
