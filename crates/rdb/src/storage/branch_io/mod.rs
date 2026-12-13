@@ -2,32 +2,35 @@
 //! unified onto canonical `crates/branch` (`BranchView`, `View`, `BranchSelector`,
 //! `pin_cache_for_store`, `\x82branch*` / `\x82br/`) with branch-safe TOAST lifecycle.
 
+mod adapter;
+mod delta;
+mod merge;
+pub use adapter::RdbBranchAdapter;
 mod commit_lock;
 mod ops;
 
 pub use commit_lock::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
-pub(crate) use ops::superseded_intra_tx_toast;
 pub use ops::{
     BranchCommitRequest, CommitOutcome, LogicalMutation, RangeScanSpec,
     commit_branch_mutations_locked, read_key, scan_prefix_all, visit_prefix_stream,
     visit_range_stream,
 };
+pub(crate) use ops::{commit_at, superseded_intra_tx_toast};
 
 use super::{
     keys::{RDB_NS_PREFIX, is_rdb_row_key},
     tuple::collect_toast_ptrs_raw,
 };
-use branch::{
-    codec::{State, decode_ref, encode_branch_ref},
-    keys as bkeys, pin_cache_for_store,
-};
+use crate::storage::commit_rdb_kv_ops_durable;
+use branch::{codec::State, keys as bkeys, pin_cache_for_store};
+use contracts::storage::{KvDurabilityPort, NoopKvDurabilityPort};
 use contracts::{
-    branch::{BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus},
+    branch::BranchId,
     slab::{ExtentPtr, SlabPort},
 };
 use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store};
+use volume::{KvOp, Snapshot, Store};
 
 /// Persisted monotonic MVCC commit sequence key stored inside each shard [`Store`].
 pub const RDB_COMMIT_SEQ_KEY: &[u8] = b"\x83rdb_sys/commit_seq";
@@ -66,108 +69,14 @@ pub(super) fn read_branch_state_snap(snap: &Snapshot, branch_id: &BranchId) -> R
         .map(|opt| opt.unwrap_or_default())
 }
 
-pub(super) fn has_active_child_branch(snap: &Snapshot, parent_id: &BranchId) -> Result<bool> {
-    if !snap.may_contain_prefix(bkeys::META) {
-        return Ok(false);
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(bkeys::META, cursor.as_deref(), volume::tree::MAX_SCAN)?;
-        if page.entries.is_empty() {
-            return Ok(false);
-        }
-        let len = page.entries.len();
-        cursor = page.entries.last().map(|(k, _)| k.clone());
-        for (_, val) in &page.entries {
-            let meta = decode_ref(val)?;
-            if meta.status == BranchStatus::Active && meta.parent_branch.as_ref() == Some(parent_id)
-            {
-                return Ok(true);
-            }
-        }
-        if len < volume::tree::MAX_SCAN {
-            return Ok(false);
-        }
-    }
-}
-
-/// Create a `0ms` COW branch record + generation pin in `store` for
-/// `CREATE DATABASE <target> TEMPLATE <source>` using canonical `crates/branch` keys.
-pub fn create_cow_branch(
-    store: &Arc<Store>,
-    branch_name: &str,
-    parent_branch: Option<&str>,
-    scope_name: &str,
-    base_commit_seq: u64,
-    frame_format: BranchFrameFormat,
-) -> Result<BranchRef> {
-    let branch_id = BranchId::parse(branch_name)?;
-    let parent_id = parent_branch.map(BranchId::parse).transpose()?;
-    let store_lock = store_commit_lock(store);
-    let _store_guard = store_lock.lock();
-    let now = now_ms();
-    let pre_snap = store.snapshot()?;
-    let base_main_write_gen = read_main_last_gen_snap(&pre_snap)?.max(base_commit_seq);
-    let base_target_overlay_gen = match parent_id.as_ref().filter(|p| !p.is_main()) {
-        Some(pid) => read_branch_state_snap(&pre_snap, pid)?.last_overlay_gen,
-        None => 0,
-    };
-    let stamp_marker = branch::should_stamp_ready_marker(&pre_snap)?;
-    drop(pre_snap);
-
-    let meta = BranchRef {
-        branch_id: branch_id.clone(),
-        parent_branch: parent_id,
-        scope: BranchScope::Namespace(scope_name.to_owned()),
-        base_generation: base_commit_seq,
-        base_timestamp_ms: now,
-        created_at_ms: now,
-        overlay_key_count: 0,
-        status: BranchStatus::Active,
-        owner: None,
-    };
-    let state = State {
-        base_main_write_gen,
-        base_target_overlay_gen,
-        last_overlay_gen: 0,
-    };
-    let meta_key = bkeys::branch_meta_key(&branch_id);
-    let encoded_meta = encode_branch_ref(&meta, frame_format)?;
-    let pin_key = bkeys::branch_pin_key(base_commit_seq, &branch_id);
-    let state_key = bkeys::branch_state_key(&branch_id);
-    let encoded_state = state.encode();
-    let ts_key = bkeys::branch_ts_key(now, base_commit_seq);
-    let base_be = base_commit_seq.to_be_bytes();
-    let main_last_be = base_main_write_gen.to_be_bytes();
-
-    // Fail-closed: mark pin cache PRESENT before committing the pin key so no concurrent
-    // main-trunk write can skip pre-image capture.
-    let pin_cache = pin_cache_for_store(store.id());
-    pin_cache.note_pin_created();
-    let mut ops = vec![
-        KvOp::Put(&meta_key, &encoded_meta),
-        KvOp::Put(&pin_key, &encoded_state),
-        KvOp::Put(&state_key, &encoded_state),
-        KvOp::Put(&ts_key, &base_be),
-        KvOp::Put(bkeys::MAIN_LAST_GEN, &main_last_be),
-    ];
-    if stamp_marker {
-        ops.push(KvOp::Put(
-            bkeys::HIST_GEN_MARKER,
-            &bkeys::HIST_GEN_MARKER_VALUE,
-        ));
-    }
-    let res = store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT);
-    if let Err(err) = res {
-        pin_cache.note_pin_deleted();
-        return Err(err);
-    }
-    Ok(meta)
-}
-
 /// Pin an explicit `AS OF SYSTEM TIME` generation in `store` via canonical `\x82branch_pin/`
 /// so subsequent mutations on `main` retain pre-images until unpinned.
-pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64) -> Result<()> {
+pub(crate) fn pin_time_travel_point(
+    store: &Arc<Store>,
+    durability: &dyn KvDurabilityPort,
+    pin_name: &str,
+    commit_seq: u64,
+) -> Result<()> {
     let bid = BranchId::parse(pin_name)?;
     let store_lock = store_commit_lock(store);
     let _store_guard = store_lock.lock();
@@ -201,7 +110,7 @@ pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64
             &bkeys::HIST_GEN_MARKER_VALUE,
         ));
     }
-    let res = store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT);
+    let res = commit_rdb_kv_ops_durable(store, durability, 0, &ops);
     if let Err(err) = res {
         pin_cache.note_pin_deleted();
         return Err(err);
@@ -211,7 +120,8 @@ pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64
 
 /// Release an explicit time-travel pin created by [`pin_time_travel_point`] and prune any
 /// unreferenced RDB history entries + their pinned TOAST extents.
-pub fn unpin_time_travel_point(
+pub(crate) fn unpin_time_travel_point(
+    durability: &dyn KvDurabilityPort,
     store: &Arc<Store>,
     pin_name: &str,
     commit_seq: u64,
@@ -219,72 +129,15 @@ pub fn unpin_time_travel_point(
 ) -> Result<usize> {
     let bid = BranchId::parse(pin_name)?;
     let pin_key = bkeys::branch_pin_key(commit_seq, &bid);
-    store.commit_kv_ops(&[KvOp::Delete(&pin_key)], DEFAULT_KV_COMMIT_TIMEOUT)?;
+    let lock = store_commit_lock(store);
+    let _guard = lock.lock();
+    commit_rdb_kv_ops_durable(store, durability, 0, &[KvOp::Delete(&pin_key)])?;
     pin_cache_for_store(store.id()).note_pin_deleted();
-    prune_unpinned_rdb_history(store, slab)
-}
-
-/// Delete a COW branch overlay (`\x82br/<id>\0*`), overlay history (`\x82branch_ohist/<id>\0*`),
-/// pin, and metadata from `store`, releasing branch-owned TOAST extents and pruning any
-/// newly-unpinned `\x82branch_hist/\x83rdb/*` pre-images + their retained TOAST extents.
-pub fn delete_cow_branch(
-    store: &Arc<Store>,
-    branch_name: &str,
-    slab: &dyn SlabPort,
-) -> Result<usize> {
-    let bid = BranchId::parse(branch_name)?;
-    let meta_key = bkeys::branch_meta_key(&bid);
-    let snap = store.snapshot()?;
-    let meta = snap.get_with(&meta_key, decode_ref)?;
-    drop(snap);
-
-    let overlay_pfx = bkeys::branch_overlay_prefix(&bid);
-    let mut removed = delete_overlay_prefix_with_toast(store, &overlay_pfx, false, slab)?;
-    let ohist_pfx = bkeys::branch_ohist_branch_prefix(&bid);
-    removed += delete_overlay_prefix_with_toast(store, &ohist_pfx, true, slab)?;
-
-    let state_key = bkeys::branch_state_key(&bid);
-    let mut del_keys = vec![meta_key, state_key];
-    if let Some(m) = meta {
-        del_keys.push(bkeys::branch_pin_key(m.base_generation, &bid));
-    } else {
-        // Fallback sweep in case metadata was absent: locate any pin key belonging to `bid`.
-        let snap = store.snapshot()?;
-        if snap.may_contain_prefix(bkeys::PIN) {
-            let mut cursor: Option<Vec<u8>> = None;
-            loop {
-                let page =
-                    snap.scan_prefix(bkeys::PIN, cursor.as_deref(), volume::tree::MAX_SCAN)?;
-                if page.entries.is_empty() {
-                    break;
-                }
-                let len = page.entries.len();
-                cursor = page.entries.last().map(|(k, _)| k.clone());
-                for (k, _) in &page.entries {
-                    if let Ok((_, pid)) = bkeys::decode_branch_pin_key(k)
-                        && pid == bid
-                    {
-                        del_keys.push(k.clone());
-                    }
-                }
-                if len < volume::tree::MAX_SCAN {
-                    break;
-                }
-            }
-        }
-    }
-    let ops: Vec<KvOp<'_>> = del_keys
-        .iter()
-        .map(|k| KvOp::Delete(k.as_slice()))
-        .collect();
-    store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
-    pin_cache_for_store(store.id()).note_pin_deleted();
-
-    removed += prune_unpinned_rdb_history(store, slab)?;
-    Ok(removed)
+    prune_unpinned_rdb_history_durable(store, slab, durability)
 }
 
 fn delete_overlay_prefix_with_toast(
+    durability: &dyn contracts::storage::KvDurabilityPort,
     store: &Store,
     prefix: &[u8],
     is_ohist: bool,
@@ -296,7 +149,11 @@ fn delete_overlay_prefix_with_toast(
         if !snap.may_contain_prefix(prefix) {
             break;
         }
-        let page = snap.scan_prefix(prefix, None, DELETE_BATCH_LIMIT)?;
+        let page = snap.scan_prefix(
+            prefix,
+            None,
+            DELETE_BATCH_LIMIT.min(store.limits().max_write_operations.saturating_sub(1).max(1)),
+        )?;
         if page.entries.is_empty() {
             break;
         }
@@ -336,9 +193,9 @@ fn delete_overlay_prefix_with_toast(
         if let Some((ref ik, ref iv)) = intent {
             ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
         }
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+        crate::storage::commit_rdb_kv_ops_durable(store, durability, 0, &ops)?;
         if intent.is_some() {
-            let _ = drain_rdb_release_intents(store, slab)?;
+            let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
         }
         total_deleted += keys_to_del.len();
     }
@@ -356,6 +213,14 @@ pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
 /// deleting their intent keys so interrupted branch purges or history prunes never leak orphan
 /// TOAST references.
 pub fn drain_rdb_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
+    drain_rdb_release_intents_durable(store, slab, &NoopKvDurabilityPort)
+}
+
+pub(crate) fn drain_rdb_release_intents_durable(
+    store: &Store,
+    slab: &dyn SlabPort,
+    durability: &dyn KvDurabilityPort,
+) -> Result<usize> {
     use contracts::slab::release_intent::{RELEASE_INTENT_PREFIX, decode_release_intent_items};
     const INTENT_DRAIN_BATCH: usize = 64;
     let mut released_total = 0usize;
@@ -385,7 +250,7 @@ pub fn drain_rdb_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<u
             .iter()
             .map(|k| KvOp::Delete(k.as_slice()))
             .collect();
-        store.commit_kv_ops(&del_ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+        commit_rdb_kv_ops_durable(store, durability, 0, &del_ops)?;
     }
     Ok(released_total)
 }
@@ -396,7 +261,15 @@ pub fn drain_rdb_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<u
 /// Serialized per-store with `branch::history_maintenance_lock` so concurrent history-index
 /// backfill cannot re-index a pre-image deleted by RDB GC.
 pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
-    let _ = drain_rdb_release_intents(store, slab)?;
+    prune_unpinned_rdb_history_durable(store, slab, &NoopKvDurabilityPort)
+}
+
+pub(crate) fn prune_unpinned_rdb_history_durable(
+    store: &Store,
+    slab: &dyn SlabPort,
+    durability: &dyn KvDurabilityPort,
+) -> Result<usize> {
+    let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
     let mut rdb_hist_prefix = Vec::with_capacity(bkeys::HIST.len() + RDB_NS_PREFIX.len());
     rdb_hist_prefix.extend_from_slice(bkeys::HIST);
     rdb_hist_prefix.extend_from_slice(RDB_NS_PREFIX);
@@ -414,7 +287,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
             drop(snap);
             drop(hist_guard);
             if min_pin.is_none() {
-                prune_branch_ts_if_no_history(store)?;
+                prune_branch_ts_if_no_history(store, durability)?;
             }
             break;
         }
@@ -424,7 +297,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
             drop(snap);
             drop(hist_guard);
             if min_pin.is_none() {
-                prune_branch_ts_if_no_history(store)?;
+                prune_branch_ts_if_no_history(store, durability)?;
             }
             break;
         }
@@ -473,17 +346,17 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
             if let Some((ref ik, ref iv)) = intent {
                 ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
             }
-            store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+            commit_rdb_kv_ops_durable(store, durability, 0, &ops)?;
             total_pruned += pruned_in_page;
         }
         drop(hist_guard);
         if has_intent {
-            let _ = drain_rdb_release_intents(store, slab)?;
+            let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
         }
         cursor = next_cursor;
         if page_len < page_limit {
             if min_pin.is_none() {
-                prune_branch_ts_if_no_history(store)?;
+                prune_branch_ts_if_no_history(store, durability)?;
             }
             break;
         }
@@ -491,7 +364,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
     Ok(total_pruned)
 }
 
-fn prune_branch_ts_if_no_history(store: &Store) -> Result<()> {
+fn prune_branch_ts_if_no_history(store: &Store, durability: &dyn KvDurabilityPort) -> Result<()> {
     let hist_lock = branch::history_maintenance_lock(store);
     loop {
         let _hist_guard = hist_lock.lock();
@@ -515,7 +388,7 @@ fn prune_branch_ts_if_no_history(store: &Store) -> Result<()> {
         drop(page);
         drop(snap);
         let ops: Vec<KvOp<'_>> = keys.iter().map(|k| KvOp::Delete(k.as_slice())).collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+        commit_rdb_kv_ops_durable(store, durability, 0, &ops)?;
     }
     Ok(())
 }

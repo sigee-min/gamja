@@ -7,7 +7,7 @@ use branch::{
     keys,
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
-use contracts::branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus};
+use contracts::branch::{AsOfPoint, BranchId, BranchRef, BranchScope};
 use model::{Error, Result};
 use volume::Snapshot;
 
@@ -21,7 +21,7 @@ impl BranchStore {
     /// List all branches in the catalog, optionally filtered by [`BranchScope`].
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         let snap = self.store.snapshot()?;
-        list_branches_from_snapshot(&snap, scope)
+        branch::view::list_branches_from_snapshot(&snap, scope)
     }
 
     /// Resolve an [`AsOfPoint`] into an exact store generation.
@@ -50,22 +50,6 @@ pub(crate) fn has_scoped_branch_snap(
         Ok(())
     })?;
     Ok(found)
-}
-
-pub(super) fn list_branches_from_snapshot(
-    snap: &Snapshot,
-    scope: Option<&BranchScope>,
-) -> Result<Vec<BranchRef>> {
-    let mut out = Vec::new();
-    crate::scan_prefix_paged(snap, keys::META).visit(|_, value| {
-        let item = decode_ref(value)?;
-        if item.status != BranchStatus::Deleted && scope.is_none_or(|wanted| &item.scope == wanted)
-        {
-            out.push(item);
-        }
-        Ok(())
-    })?;
-    Ok(out)
 }
 
 pub(in crate::branch) fn read_internal_state_snap(

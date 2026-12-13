@@ -31,6 +31,24 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
 mod as_of;
 pub use as_of::resolve_as_of_snapshot;
 
+pub fn list_branches_from_snapshot(
+    snap: &Snapshot,
+    scope: Option<&BranchScope>,
+) -> Result<Vec<BranchRef>> {
+    let mut out = Vec::new();
+    snap.scan_prefix_iter(keys::META, volume::tree::MAX_SCAN)
+        .visit_until(|_, value| {
+            let item = crate::codec::decode_ref(value)?;
+            if item.status != BranchStatus::Deleted
+                && scope.is_none_or(|wanted| &item.scope == wanted)
+            {
+                out.push(item);
+            }
+            Ok(std::ops::ControlFlow::<()>::Continue(()))
+        })?;
+    Ok(out)
+}
+
 /// Fetch branch metadata from a snapshot (`"main"` synthesizes a live trunk descriptor).
 pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result<BranchRef> {
     if branch_id.is_main() {
@@ -65,7 +83,10 @@ pub fn has_live_child(snap: &Snapshot, parent: &BranchId) -> Result<bool> {
         .scan_prefix_iter(keys::META, volume::tree::MAX_SCAN)
         .visit_until(|_, raw| {
             let entry = crate::codec::decode_ref(raw)?;
-            if entry.status != BranchStatus::Deleted && entry.parent_branch.as_ref() == Some(parent)
+            // A fenced RDB reference may still own a pending SQL clone.
+            if (entry.status != BranchStatus::Deleted
+                || matches!(entry.scope, BranchScope::Database(_)))
+                && entry.parent_branch.as_ref() == Some(parent)
             {
                 Ok(std::ops::ControlFlow::Break(()))
             } else {

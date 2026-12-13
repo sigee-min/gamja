@@ -50,7 +50,7 @@ impl RdbCatalog {
         Ok(())
     }
 
-    pub(super) fn put_database_if_absent(&self, db: &DatabaseMeta) -> RdbResult<bool> {
+    pub(crate) fn put_database_if_absent(&self, db: &DatabaseMeta) -> RdbResult<bool> {
         let tables = self.ensure_tables()?;
         let item = build_database_item(db)?;
         let cond = ConditionExpr {

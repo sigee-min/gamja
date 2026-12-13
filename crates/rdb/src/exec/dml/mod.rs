@@ -3,6 +3,7 @@
 
 mod constraints;
 mod copy;
+mod merge;
 
 use super::{
     RdbEngine, eval_projection_row,
@@ -45,6 +46,29 @@ pub(super) struct ReplaceRowInput<'a> {
 }
 
 impl RdbEngine {
+    fn stage_insert(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        row_key: &[u8],
+        pk_bytes: &[u8],
+        values: &[RdbValue],
+    ) -> RdbResult<()> {
+        let enc = encode_tuple(
+            dctx.tbl.schema_version,
+            dctx.col_types,
+            values,
+            self.slab.as_ref(),
+        )
+        .map_err(RdbError::from_model_error)?;
+        self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
+            tx.stage_put(row_key.to_vec(), enc.bytes);
+            tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
+            Ok(())
+        })?;
+        self.write_index_entries_in_tx(dctx, pk_bytes, values)?;
+        Ok(())
+    }
+
     pub(super) async fn exec_insert(
         &self,
         session: &StatementSession<'_>,
@@ -208,19 +232,7 @@ impl RdbEngine {
                 }
             }
 
-            let enc = encode_tuple(
-                dctx.tbl.schema_version,
-                dctx.col_types,
-                &values,
-                self.slab.as_ref(),
-            )
-            .map_err(RdbError::from_model_error)?;
-            self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-                tx.stage_put(row_key.clone(), enc.bytes.clone());
-                tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
-                Ok(())
-            })?;
-            self.write_index_entries_in_tx(dctx, &pk_bytes, &values)?;
+            self.stage_insert(dctx, &row_key, &pk_bytes, &values)?;
             affected += 1;
             if !stmt.returning.is_empty() {
                 let (cols, row) = eval_projection_row(

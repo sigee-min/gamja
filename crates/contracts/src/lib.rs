@@ -81,6 +81,8 @@ mod shared_ids;
 #[cfg(feature = "control")]
 pub mod shield;
 #[cfg(feature = "object")]
+mod sql_value;
+#[cfg(feature = "object")]
 pub mod upload;
 #[cfg(feature = "control")]
 pub use shield::types as security_shield;

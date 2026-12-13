@@ -420,6 +420,29 @@ impl TxManager {
         outbox: Option<&OutboxDelivery>,
         vector_indexes: &VectorIndexRegistry,
     ) -> RdbResult<u64> {
+        let (new_seq, tx, outbox_kv) = self.commit_local(tx_id, slab, outbox, vector_indexes)?;
+        // Commit fast path: hand the just-committed entries to the single claim-gated delivery
+        // authority. The commit is already durable, so a delivery failure leaves the entries
+        // `pending` for the periodic drain instead of failing `COMMIT`.
+        if let Some(delivery) = outbox
+            && !outbox_kv.is_empty()
+        {
+            let keys: Vec<Vec<u8>> = outbox_kv.into_iter().map(|(key, _)| key).collect();
+            let _ = delivery
+                .claim_and_dispatch(&tx.store, tx.durability.as_ref(), &keys)
+                .await;
+        }
+        Ok(new_seq)
+    }
+
+    /// Synchronous publication boundary shared by SQL and branch merge.
+    pub(crate) fn commit_local(
+        &self,
+        tx_id: RdbTxId,
+        slab: &dyn SlabPort,
+        outbox: Option<&OutboxDelivery>,
+        vector_indexes: &VectorIndexRegistry,
+    ) -> RdbResult<(u64, TxState, conflicts::OutboxKvRecords)> {
         // Peek the target store before acquiring the per-store commit lock so we always follow
         // canonical lock order: `StoreCommitGuard` (Level 1) -> `TxManager::inner` (Level 2)
         // -> `Store` / `KvDurabilityPort` (Level 3).
@@ -472,7 +495,8 @@ impl TxManager {
                     return Err(conflict);
                 }
 
-                let new_seq = if tx.writes.is_empty() && tx.outbox.is_empty() {
+                let new_seq = if tx.merge.is_none() && tx.writes.is_empty() && tx.outbox.is_empty()
+                {
                     self.commit_seq.load(Ordering::Acquire)
                 } else {
                     self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1
@@ -499,7 +523,7 @@ impl TxManager {
                 (tx, new_seq, reservation_guard)
             };
 
-            let publish_res = publish_tx_locked(&store_guard, &tx, new_seq);
+            let publish_res = publish_tx_locked(&store_guard, &tx, new_seq, self.clock.now_ms());
             drop(store_guard);
             // Durable KV commit completed (or failed): release unique-key reservations now.
             drop(reservation_guard);
@@ -533,18 +557,7 @@ impl TxManager {
             }
         }
 
-        // Commit fast path: hand the just-committed entries to the single claim-gated delivery
-        // authority. The commit is already durable, so a delivery failure leaves the entries
-        // `pending` for the periodic drain instead of failing `COMMIT`.
-        if let Some(delivery) = outbox
-            && !outbox_kv.is_empty()
-        {
-            let keys: Vec<Vec<u8>> = outbox_kv.into_iter().map(|(key, _)| key).collect();
-            let _ = delivery
-                .claim_and_dispatch(&tx.store, tx.durability.as_ref(), &keys)
-                .await;
-        }
-        Ok(new_seq)
+        Ok((new_seq, tx, outbox_kv))
     }
 
     /// Roll back `tx_id`, discarding buffered writes & outbox messages, releasing row locks and

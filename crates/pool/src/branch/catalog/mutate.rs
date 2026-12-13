@@ -21,8 +21,8 @@ use branch::{
 };
 use contracts::{
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchStatus, CreateBranchReq,
-        DeleteBranchReq,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus,
+        CreateBranchReq, DeleteBranchReq,
     },
     branch_cow::pins::HistoryPinKind,
     storage::tkv1_put_batch_bytes,
@@ -137,6 +137,11 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
+        if matches!(req.scope, BranchScope::Database(_)) {
+            return Err(Error::InvalidArgument(
+                "database branches require the RDB owner".into(),
+            ));
+        }
         let frame_format = self.branch_create_format()?;
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
@@ -290,6 +295,11 @@ impl BranchStore {
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         drop(snap_check);
+        if matches!(branch_ref.scope, BranchScope::Database(_)) {
+            return Err(Error::InvalidArgument(
+                "database branches require the RDB owner".into(),
+            ));
+        }
         if branch_ref.status == BranchStatus::Merging {
             return Err(Error::Conflict(
                 "cannot delete a branch with an unfinished merge".into(),
@@ -343,7 +353,9 @@ impl BranchStore {
         let mut pending = Vec::new();
         crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
             let item = decode_ref(value)?;
-            if item.status == BranchStatus::Deleted {
+            if item.status == BranchStatus::Deleted
+                && !matches!(item.scope, BranchScope::Database(_))
+            {
                 pending.push(item);
             }
             Ok(())

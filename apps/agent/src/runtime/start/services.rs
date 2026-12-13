@@ -185,6 +185,7 @@ pub(super) fn init_data_services(
             catalog.clone(),
             Arc::clone(&table_router),
         )
+        .with_rdb(Arc::clone(&rdb_engine))
         .with_s3_merge_pipeline(user_objects.clone()),
     );
     let stack_branch = Arc::new(StackBranchService::new(StackBranchDeps {

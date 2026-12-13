@@ -11,8 +11,9 @@ use crate::{
         scram::hash_scram_sha256,
     },
     sql::ast::{AlterTableAction, Statement},
-    storage::branch_io::create_cow_branch,
+    storage::branch_io::RdbBranchAdapter,
 };
+use contracts::branch::{BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq};
 use contracts::rdb::{
     RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult, RdbSessionContext,
 };
@@ -28,6 +29,7 @@ impl RdbEngine {
         let cluster = &session.cluster;
         self.catalog.ensure_bootstrap(cluster)?;
         session.check_timeout()?;
+        let _schema = self.schema_guard.lock();
         match stmt {
             Statement::CreateDatabase {
                 name,
@@ -44,7 +46,13 @@ impl RdbEngine {
                         format!("database \"{name}\" does not exist"),
                     ));
                 };
-                if db.branch_id.is_none() {
+                if let Some(id) = &db.branch_id {
+                    RdbBranchAdapter::new(self, session).delete_branch(&DeleteBranchReq {
+                        branch_id: BranchId::parse(id)?,
+                    })?;
+                    return Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id));
+                }
+                {
                     let active_child = self
                         .catalog
                         .list_databases(cluster)?
@@ -353,7 +361,12 @@ impl RdbEngine {
         template: Option<&str>,
     ) -> RdbResult<RdbQueryResult> {
         let cluster = &session.cluster;
-        if self.catalog.get_database(cluster, name)?.is_some() {
+        if let Some(existing) = self.catalog.get_database(cluster, name)?
+            && !(template.is_some()
+                && existing.branch_id.as_deref() == Some(&format!("rdb/{name}"))
+                && RdbBranchAdapter::new(self, session)
+                    .pending_clone(&BranchId::parse(format!("rdb/{name}"))?)?)
+        {
             if if_not_exists {
                 return Ok(empty_result(RdbCommandTag::CreateDatabase, session.tx_id));
             }
@@ -363,36 +376,17 @@ impl RdbEngine {
             ));
         }
 
-        let db_id = self.catalog.alloc_oid(cluster)?;
         if let Some(src_name) = template {
             let src = self.catalog.require_database(cluster, src_name)?;
-            let root_db_id = src.parent_db_id.unwrap_or(src.db_id);
-            let branch_name = format!("rdb/{name}");
-            let store = self.pin_store_for_database(root_db_id)?;
-            let base_seq = self.tx_manager.current_commit_seq();
-            let _ = create_cow_branch(
-                &store,
-                &branch_name,
-                src.branch_id.as_deref(),
-                name,
-                base_seq,
-                self.branch_frame_format.current(),
-            )
-            .map_err(RdbError::from_model_error)?;
-            let dst = DatabaseMeta {
-                db_id,
-                cluster_id: cluster.clone(),
-                name: name.to_owned(),
-                owner: session.user.clone(),
-                parent_db_id: Some(root_db_id),
-                branch_id: Some(branch_name),
-                base_snapshot_seq: base_seq,
-                extensions: src.extensions.clone(),
-                created_at_ms: now_ms(),
-            };
-            self.catalog.put_database(&dst)?;
-            self.catalog.clone_database_metadata(cluster, &src, &dst)?;
+            RdbBranchAdapter::new(self, session).create_branch(&CreateBranchReq {
+                branch_id: BranchId::parse(format!("rdb/{name}"))?,
+                parent_branch: src.branch_id.as_deref().map(BranchId::parse).transpose()?,
+                scope: BranchScope::Database(src.name),
+                as_of: session.as_of,
+                owner: None,
+            })?;
         } else {
+            let db_id = self.catalog.alloc_oid(cluster)?;
             let db = DatabaseMeta {
                 db_id,
                 cluster_id: cluster.clone(),

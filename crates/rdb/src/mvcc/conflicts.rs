@@ -5,8 +5,7 @@ use super::{
     outbox::{encode_outbox_key, encode_outbox_record},
 };
 use crate::storage::branch_io::{
-    BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard,
-    commit_branch_mutations_locked,
+    BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard, commit_at,
 };
 use contracts::rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,8 +16,9 @@ pub(super) fn publish_tx_locked(
     store_guard: &StoreCommitGuard<'_>,
     tx: &TxState,
     new_seq: u64,
+    now_ms: u64,
 ) -> RdbResult<(OutboxKvRecords, CommitOutcome)> {
-    if tx.writes.is_empty() && tx.outbox.is_empty() {
+    if tx.merge.is_none() && tx.writes.is_empty() && tx.outbox.is_empty() {
         return Ok((Vec::new(), CommitOutcome::default()));
     }
     let mutations: Vec<LogicalMutation> = tx
@@ -37,7 +37,24 @@ pub(super) fn publish_tx_locked(
         outbox_kv.push((key, encoded));
     }
 
-    let outcome = commit_branch_mutations_locked(
+    // Validate the exact diff cut under the same store guard as publication.
+    // The checkpoint is metadata, never an overlay write or an outbox message.
+    let mut records = Vec::new();
+    if let Some((expected, progress)) = &tx.merge {
+        if !outbox_kv.is_empty() {
+            return Err(RdbError::internal("merge cannot send messages"));
+        }
+        if crate::storage::branch_io::read_persisted_commit_seq(&tx.store)? != *expected {
+            return Err(RdbError::serialization_failure("RDB merge cut changed"));
+        }
+        let mut progress = progress.clone();
+        progress.committed_generation = Some(new_seq);
+        records.push((
+            branch::keys::branch_merge_key(&progress.merge_id)?,
+            branch::codec::encode_merge_progress(&progress)?,
+        ));
+    }
+    let outcome = commit_at(
         store_guard,
         BranchCommitRequest {
             store: &tx.store,
@@ -46,8 +63,13 @@ pub(super) fn publish_tx_locked(
             branch_name: tx.branch.as_deref(),
             commit_seq: new_seq,
             mutations: &mutations,
-            outbox_records: &outbox_kv,
+            outbox_records: if records.is_empty() {
+                &outbox_kv
+            } else {
+                &records
+            },
         },
+        now_ms,
     )
     .map_err(RdbError::from_model_error)?;
     Ok((outbox_kv, outcome))

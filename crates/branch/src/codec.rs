@@ -47,6 +47,7 @@ fn write_common_fields(w: &mut BinaryWriter, version: u16, meta: &BranchRef) -> 
         BranchScope::Table(_) => 1u8,
         BranchScope::Volume(_) => 2u8,
         BranchScope::Namespace(_) => 3u8,
+        BranchScope::Database(_) => 4u8,
     };
     w.write_u8(scope_tag);
     w.write_str_u16(
@@ -136,6 +137,7 @@ fn read_common_fields(r: &mut BinaryReader<'_>, expected_version: u16) -> Result
         1 => BranchScope::Table(target),
         2 => BranchScope::Volume(target),
         3 => BranchScope::Namespace(target),
+        4 => BranchScope::Database(target),
         other => {
             return Err(Error::Corruption(
                 format!("corrupt BranchRef: unknown scope tag {other}").into(),

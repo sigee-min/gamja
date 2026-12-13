@@ -1,0 +1,197 @@
+//! Each bounded page, including its retry checkpoint, is one SQL transaction.
+use super::{RdbBranchAdapter, delta::Delta};
+use crate::mvcc::BeginTxParams;
+use branch::{
+    codec::{MergeProgress, decode_merge_progress},
+    keys,
+};
+use contracts::{
+    branch::*,
+    rdb::{RdbIsolationLevel, RdbSessionContext},
+};
+use model::{Error, Result, hex, time::now_ms};
+
+fn report(p: MergeProgress, conflicts: Vec<BranchDiffEntry>) -> MergeReport {
+    MergeReport {
+        merge_id: p.merge_id,
+        source_branch: p.source_branch,
+        target_branch: p.target_branch,
+        strategy: p.strategy,
+        applied: p.applied,
+        skipped: p.skipped,
+        conflicts,
+        committed_generation: p.committed_generation,
+        merged_at_ms: p.merged_at_ms,
+    }
+}
+
+fn conflict(e: &BranchDiffEntry) -> bool {
+    e.main_etag != e.base_etag && e.main_etag != e.branch_etag
+}
+
+impl RdbBranchAdapter<'_> {
+    pub(super) fn merge(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        req.validate()?;
+        if self.session.read_only {
+            return Err(Error::Unauthorized);
+        }
+        let _schema = self.engine.schema_guard.lock();
+        let meta = self.get_branch(&req.source_branch)?;
+        let BranchScope::Database(name) = &meta.scope else {
+            return Err(Error::InvalidArgument("expected database scope".into()));
+        };
+        let db = self.database(name)?;
+        let id = req.merge_id.clone().unwrap_or_else(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(req.source_branch.as_bytes());
+            hash.update(&meta.created_at_ms.to_be_bytes());
+            hash.finalize().to_hex().to_string()
+        });
+        let _merge = keys::lock_merge(&id);
+        let key = keys::branch_merge_key(&id)?;
+        let mut progress = MergeProgress {
+            merge_id: id,
+            source_branch: req.source_branch.clone(),
+            target_branch: req.target_branch.clone(),
+            strategy: req.strategy,
+            next_cursor: None,
+            applied: 0,
+            skipped: 0,
+            completed: false,
+            committed_generation: None,
+            merged_at_ms: 0,
+        };
+        let store = self
+            .engine
+            .pin_store_for_database(db.db_id)
+            .map_err(Error::backend)?;
+        for shard in self.engine.store_router.all_stores() {
+            if let Some(prior) = shard.snapshot()?.get_with(&key, decode_merge_progress)? {
+                if shard.id() != store.id()
+                    || prior.source_branch != req.source_branch
+                    || prior.target_branch != req.target_branch
+                    || prior.strategy != req.strategy
+                    || prior.merge_id != progress.merge_id
+                    || prior.merged_at_ms < meta.created_at_ms
+                {
+                    return Err(Error::conflict("merge_id already bound"));
+                }
+                if prior.completed {
+                    return Ok(report(prior, vec![]));
+                }
+                progress = prior;
+            }
+        }
+        loop {
+            let delta = self.delta(&DiffBranchReq {
+                source_branch: req.source_branch.clone(),
+                target_branch: req.target_branch.clone(),
+                cursor: progress.next_cursor.as_deref().map(hex::encode),
+                limit: None,
+            })?;
+            if delta
+                .page
+                .entries
+                .iter()
+                .any(|e| matches!(e.key, DiffKey::RdbSchema { .. }))
+            {
+                return Err(Error::conflict("RdbSchemaDrift"));
+            }
+            if req.strategy == MergeStrategy::FailOnConflict {
+                let conflicts = delta
+                    .page
+                    .entries
+                    .iter()
+                    .filter(|e| conflict(e))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !conflicts.is_empty() {
+                    return Ok(report(progress, conflicts));
+                }
+            }
+            progress.next_cursor = delta
+                .page
+                .next_cursor
+                .as_deref()
+                .map(hex::decode_vec)
+                .transpose()?;
+            progress.completed = progress.next_cursor.is_none();
+            progress.merged_at_ms = now_ms();
+            self.apply_page(&db, &delta, &mut progress)?;
+            if progress.completed {
+                return Ok(report(progress, vec![]));
+            }
+        }
+    }
+
+    fn apply_page(
+        &self,
+        db: &crate::catalog::DatabaseMeta,
+        delta: &Delta,
+        progress: &mut MergeProgress,
+    ) -> Result<()> {
+        let manager = &self.engine.tx_manager;
+        let tx_id = manager
+            .begin(BeginTxParams {
+                database: db.name.clone(),
+                branch: None,
+                isolation: RdbIsolationLevel::Serializable,
+                read_only: false,
+                store: delta.store.clone(),
+                slab: self.engine.slab.clone(),
+                durability: self
+                    .engine
+                    .store_router
+                    .durability_for_store(&delta.store)?,
+            })
+            .map_err(Error::backend)?;
+        let session = RdbSessionContext {
+            database: db.name.clone(),
+            branch: None,
+            as_of: None,
+            tx_id: Some(tx_id),
+            ..self.session.clone()
+        };
+        let staged = (|| -> Result<()> {
+            for (entry, (oid, row)) in delta.page.entries.iter().zip(&delta.rows) {
+                if entry.main_etag == entry.branch_etag
+                    || (progress.strategy == MergeStrategy::PreferMain && conflict(entry))
+                {
+                    progress.skipped += 1;
+                    continue;
+                }
+                let DiffKey::Rdb { pk, .. } = &entry.key else {
+                    return Err(Error::conflict("RdbSchemaDrift"));
+                };
+                let table = delta
+                    .tables
+                    .get(oid)
+                    .ok_or_else(|| Error::conflict("RdbSchemaDrift"))?;
+                self.engine
+                    .stage_merge_row(&session, db, table, pk, row.as_deref())
+                    .map_err(Error::backend)?;
+                progress.applied += 1;
+            }
+            manager
+                .with_tx_mut(tx_id, |tx| {
+                    tx.merge = Some((delta.seq, progress.clone()));
+                    Ok(())
+                })
+                .map_err(Error::backend)
+        })();
+        if let Err(err) = staged {
+            let _ = manager.rollback(tx_id);
+            return Err(err);
+        }
+        let (seq, _, _) = manager
+            .commit_local(
+                tx_id,
+                self.engine.slab.as_ref(),
+                None,
+                &self.engine.vector_indexes,
+            )
+            .map_err(Error::backend)?;
+        progress.committed_generation = Some(seq);
+        Ok(())
+    }
+}

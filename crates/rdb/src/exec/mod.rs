@@ -80,6 +80,7 @@ pub struct RdbEngine {
     pub(crate) outbox: Option<OutboxDelivery>,
     pub(crate) config: RdbConfig,
     pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
+    pub(crate) schema_guard: parking_lot::ReentrantMutex<()>,
     pub(crate) rows_scanned: AtomicU64,
 }
 
@@ -140,6 +141,7 @@ impl RdbEngine {
             outbox,
             config,
             branch_frame_format,
+            schema_guard: Default::default(),
             rows_scanned: AtomicU64::new(0),
         })
     }
@@ -163,8 +165,13 @@ impl RdbEngine {
     pub fn pin_time_travel(&self, pin_name: &str) -> RdbResult<u64> {
         let seq = self.current_commit_seq();
         for store in self.store_router.all_stores() {
-            crate::storage::branch_io::pin_time_travel_point(&store, pin_name, seq)
-                .map_err(RdbError::from_model_error)?;
+            crate::storage::branch_io::pin_time_travel_point(
+                &store,
+                self.store_router.durability_for_store(&store)?.as_ref(),
+                pin_name,
+                seq,
+            )
+            .map_err(RdbError::from_model_error)?;
         }
         Ok(seq)
     }
@@ -175,6 +182,7 @@ impl RdbEngine {
         let mut pruned = 0usize;
         for store in self.store_router.all_stores() {
             pruned += crate::storage::branch_io::unpin_time_travel_point(
+                self.store_router.durability_for_store(&store)?.as_ref(),
                 &store,
                 pin_name,
                 commit_seq,
