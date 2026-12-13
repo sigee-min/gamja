@@ -138,8 +138,10 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
 pub(crate) struct StoredJwkKey {
     pub(crate) kid: String,
     retired_at_ms: Option<u64>,
-    #[serde(default)]
-    retirement_pending: bool,
+    // Older writers stamped retired_at_ms before the pointer transaction.
+    // Only this post-commit observation bounds the last possible issuance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retirement_confirmed_at_ms: Option<u64>,
     pub(crate) pkcs8_sealed_b64: String,
     pub(crate) x_b64: String,
     pub(crate) y_b64: String,
@@ -171,7 +173,7 @@ fn pointed_key(store: &VaultStore, ptr: &Pointer) -> Result<(StoredJwkKey, Strin
     if key.kid != ptr.kid
         || ptr.generation == 0
         || key.retired_at_ms.is_some()
-        || key.retirement_pending
+        || key.retirement_confirmed_at_ms.is_some()
     {
         return Err(Error::corruption("invalid JWKS pointer"));
     }
@@ -275,7 +277,7 @@ fn generate(keys: &KeyHierarchy) -> Result<(StoredJwkKey, Zeroizing<Vec<u8>>)> {
     let rec = StoredJwkKey {
         kid,
         retired_at_ms: None,
-        retirement_pending: false,
+        retirement_confirmed_at_ms: None,
         pkcs8_sealed_b64: STANDARD.encode(&sealed),
         x_b64: URL_SAFE_NO_PAD.encode(&pub_sec1[1..33]),
         y_b64: URL_SAFE_NO_PAD.encode(&pub_sec1[33..65]),
@@ -325,7 +327,7 @@ fn publish(
             let (key, der) = generate(keys)?;
             if let Some((mut old, raw)) = outgoing {
                 old.retired_at_ms = Some(now_ms());
-                old.retirement_pending = true;
+                old.retirement_confirmed_at_ms = None;
                 items.push(put(store, &old.kid, &old, Some(&raw))?);
                 retired = Some(old);
             }
@@ -371,8 +373,7 @@ fn publish(
 
 fn confirm_retirement(store: &VaultStore, mut old: StoredJwkKey) -> Result<()> {
     let previous = serde_json::to_string(&old).map_err(Error::backend)?;
-    old.retired_at_ms = Some(now_ms().max(old.retired_at_ms.unwrap_or_default()));
-    old.retirement_pending = false;
+    old.retirement_confirmed_at_ms = Some(now_ms().max(old.retired_at_ms.unwrap_or_default()));
     store.put_json_if(
         store.ids.idp_tokens,
         PK_JWKS_PREFIX,
@@ -395,8 +396,7 @@ fn verification_keys(store: &VaultStore, active: &str, now: u64) -> Result<serde
     visit_keys(store, |_, k| {
         // Unknown retirement (including legacy keys) has no safe expiry.
         // JWT validation accepts equality at exp + leeway.
-        if !k.retirement_pending
-            && let Some(ms) = k.retired_at_ms
+        if let Some(ms) = k.retirement_confirmed_at_ms
             && now
                 > (ms / 1000)
                     .saturating_add(DEFAULT_TOKEN_TTL_SECS)

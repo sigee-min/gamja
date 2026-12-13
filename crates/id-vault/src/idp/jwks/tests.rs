@@ -131,8 +131,7 @@ async fn discovery_bounds_retention_without_losing_the_signer() -> Result<()> {
     let (mut old, _) = store
         .get_json_with_raw::<StoredJwkKey>(store.ids.idp_tokens, PK_JWKS_PREFIX, &first)?
         .unwrap();
-    assert!(!old.retirement_pending);
-    let last = old.retired_at_ms.unwrap() / 1000
+    let last = old.retirement_confirmed_at_ms.unwrap() / 1000
         + DEFAULT_TOKEN_TTL_SECS
         + Validation::new(Algorithm::ES256).leeway;
     let contains = |now| -> Result<bool> {
@@ -146,6 +145,26 @@ async fn discovery_bounds_retention_without_losing_the_signer() -> Result<()> {
     assert!(contains(last - 1)?);
     assert!(contains(last)?);
     assert!(!contains(last + 1)?);
+    // Pre-upgrade rotations recorded only the pre-transaction timestamp.
+    let mut legacy = serde_json::to_value(&old).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("retirement_confirmed_at_ms");
+    assert!(legacy.get("retirement_pending").is_none());
+    let provisional = old.retired_at_ms.unwrap() / 1000
+        + DEFAULT_TOKEN_TTL_SECS
+        + Validation::new(Algorithm::ES256).leeway;
+    store.put_json(
+        store.ids.idp_tokens,
+        PK_JWKS_PREFIX,
+        &first,
+        &legacy,
+        |_| {},
+    )?;
+    assert!(contains(provisional + 1)?);
+    store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, &first, &old, |_| {})?;
+
     // Force the winner below the old descending query limit, regardless of RNG.
     for i in 0..17 {
         old.kid = format!("z-{i}");
@@ -156,7 +175,7 @@ async fn discovery_bounds_retention_without_losing_the_signer() -> Result<()> {
         assert_eq!(doc["keys"].as_array().unwrap().len(), 36);
         assert!(ensure_signing_key(store, keys)? == winner);
     }
-    old.retirement_pending = true;
+    old.retirement_confirmed_at_ms = None;
     store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, &old.kid, &old, |_| {})?;
     let doc = verification_keys(store, &winner.0, u64::MAX)?;
     let remaining = doc["keys"].as_array().unwrap();
