@@ -545,7 +545,8 @@ impl contracts::branch::TableMergePort for TableEngine {
                         "source branch merge fence is not held".into(),
                     ));
                 }
-                let current = tx.get(&row_key)?.as_deref().map(branch::codec::row_etag);
+                tx.retain_merge_preimage(row_key.clone())?;
+                let current = tx.with_value(&row_key, |raw| Ok(branch::codec::row_etag(raw)))?;
                 let conflict = current.as_deref() != base_etag;
                 let report = if conflict && merge.strategy == MergeStrategy::FailOnConflict {
                     return Ok(ApplyOutcome::Conflict {

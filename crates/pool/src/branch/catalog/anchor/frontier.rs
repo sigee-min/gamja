@@ -122,8 +122,13 @@ impl BranchStore {
         sample: &StackCutSample,
         timestamp_ms: u64,
     ) -> Result<StackShardCut> {
-        let _catalog = lock_catalog();
         let proof = sample.proof;
+        // Role changes take this fence exclusively before the quorum lock. Keep
+        // standalone authority stable from resampling through commit without
+        // nesting the quorum lock inside the volume writer (or vice versa).
+        let _role = (proof.leadership_term == 0 && self.runtime.is_some())
+            .then(crate::WormRetentionFence::enter);
+        let _catalog = lock_catalog();
         if self
             .sample_stack_cut(&sample.stack_id, proof.sampling_epoch)?
             .as_ref()
@@ -162,9 +167,8 @@ impl BranchStore {
                     return Err(stale());
                 }
                 if let Some(rt) = &self.runtime {
-                    rt.require_writable()?;
-                    if rt.quorum().is_some()
-                        || rt.visible_sequences() != proof.approval_sequences
+                    rt.require_healthy()?;
+                    if rt.visible_sequences() != proof.approval_sequences
                         || rt.last_order() != proof.approval_order
                     {
                         return Err(stale());

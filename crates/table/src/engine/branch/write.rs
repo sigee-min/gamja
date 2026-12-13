@@ -331,10 +331,7 @@ impl TableEngine {
         let stamp_marker = branch::should_stamp_ready_marker(snap)?;
         let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>, HistoryChangeKind)> = Vec::new();
         for (key, is_put) in wtx.staged_table_ops() {
-            let encoded = match snap.get(key)? {
-                Some(v) => Some(encode_live_value(&v)?),
-                None => None,
-            };
+            let encoded = wtx.with_snapshot_value(key, encode_live_value)?;
             let change = if is_put {
                 HistoryChangeKind::Put
             } else {
@@ -349,7 +346,8 @@ impl TableEngine {
         let current = self.store.snapshot()?;
         let write_gen = contracts::branch_cow::next_history_generation(
             branch::view::effective_latest_gen(&current)?,
-            branch::view::effective_latest_gen(snap)?,
+            // The current snapshot already includes the monotonic history watermark.
+            snap.generation(),
         )?;
         drop(current);
         wtx.put_branch_kv(branch::keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;

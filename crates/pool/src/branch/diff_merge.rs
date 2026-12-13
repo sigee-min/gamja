@@ -313,7 +313,9 @@ pub(super) fn merge_branch_with_page_size(
 
         // Execute in raw-key order; service appliers advance this exact cursor in the same
         // transaction as their effect. No checkpoint can leap over an uncommitted operation.
-        for change in page.changes {
+        let mut verify_final_effect = false;
+        let mut changes = page.changes.into_iter();
+        while let Some(change) = changes.next() {
             let service = change.typed.entry.service;
             let ctx = MergeCtx {
                 merge_id: merge_id.clone(),
@@ -383,6 +385,12 @@ pub(super) fn merge_branch_with_page_size(
             };
             progress.advance(&ctx, result)?;
             if service == MemberService::Table || result.applied == 1 {
+                // Completion verifies the final checkpoint under the catalog and overlay
+                // locks before publishing the merge. No subsequent effect needs this read.
+                if !page.has_more && changes.len() == 0 {
+                    verify_final_effect = true;
+                    break;
+                }
                 let durable = store
                     .snapshot()?
                     .get_with(&merge_key, decode_merge_progress)?;
@@ -413,9 +421,15 @@ pub(super) fn merge_branch_with_page_size(
         let _source = keys::lock_overlay(&req.source_branch);
         let snap = store.snapshot()?;
         let (mut source_ref, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
+        let durable = snap.get_with(&merge_key, decode_merge_progress)?;
+        if verify_final_effect && durable.as_ref() != Some(&progress) {
+            return Err(Error::Corruption(
+                "service merge effect did not atomically advance its checkpoint".into(),
+            ));
+        }
         if source_ref.status != BranchStatus::Merging
             || snap.get(&binding_key)?.as_deref() != Some(merge_id.as_bytes())
-            || snap.get_with(&merge_key, decode_merge_progress)?.as_ref() != Some(&progress)
+            || durable.as_ref() != Some(&progress)
         {
             return Err(Error::Conflict(
                 "source lifecycle or merge checkpoint changed during merge".into(),

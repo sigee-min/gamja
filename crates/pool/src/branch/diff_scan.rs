@@ -132,13 +132,18 @@ pub(super) fn scan_typed_page(
         forward: true,
     };
     let source_view = View::open_branch(ctx.snap, &ctx.source_ref.branch_id, None)?;
-    let target_view = View::open_branch(ctx.snap, target_branch, None)?;
+    // Main is read directly from the page snapshot. Only a branch target needs
+    // overlay resolution and a historical generation.
+    let target_view = target_ref
+        .as_ref()
+        .map(|_| View::open_branch(ctx.snap, target_branch, None))
+        .transpose()?;
     let mut src_iter = RangeScanner::new(ctx.snap, &ctx.source_ref.branch_id, range)?;
     let mut dst_iter = RangeScanner::new(ctx.snap, target_branch, range)?;
     let mut extra = Vec::new();
     let table_end = keys::prefix_end(TABLE_KEY_PREFIX);
     if !ctx.merge_candidates
-        && !target_branch.is_main()
+        && let Some(target_view) = &target_view
         && matches!(
             scope,
             BranchScope::Table(_) | BranchScope::Namespace(_) | BranchScope::Bucket(_)
@@ -155,7 +160,7 @@ pub(super) fn scan_typed_page(
         };
         // Distinct historical bases can differ without a top-level overlay. Enumerate the
         // ancestor overlays and history candidates, not the whole live table.
-        for view in [&source_view, &target_view] {
+        for view in [&source_view, target_view] {
             for (id, cutoff) in view.chain.iter().zip(&view.overlay_cutoffs).skip(1) {
                 extra.push(ExtraScanner::Overlay(Box::new(RangeScanner::new_at(
                     ctx.snap,
@@ -223,8 +228,7 @@ pub(super) fn scan_typed_page(
             src_val.as_ref(),
             dst_val.as_ref(),
             &inherited,
-            &target_view,
-            target_branch.is_main(),
+            target_view.as_ref(),
         )?
         else {
             continue;
@@ -300,8 +304,7 @@ fn classify_typed_change(
     src_val: Option<&OverlayVal>,
     dst_val: Option<&OverlayVal>,
     inherited: &View,
-    target_view: &View,
-    target_main: bool,
+    target_view: Option<&View>,
 ) -> Result<Option<(TypedChange, bool)>> {
     if let Some((dataset_id, obj_key)) = parse_dataset_obj_key(user_key) {
         let main = match ctx.registry.s3_objects() {
@@ -318,25 +321,16 @@ fn classify_typed_change(
         let base = inherited.get_key(snap, user_key)?.map(|v| v.to_vec());
         let history_changed = ctx.merge_candidates
             && branch::view::read_base_at(snap, None, inherited.as_of_gen, user_key)?.is_some();
-        let target = if target_main {
-            None
-        } else {
-            target_view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
+        let target = match target_view {
+            Some(view) => view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec()),
+            None => None,
         };
         return classify_s3_change(ctx, dataset_id, obj_key, src_val, base, target, main)
             .map(|change| change.map(|typed| (typed, history_changed)));
     }
     if user_key.starts_with(TABLE_KEY_PREFIX) {
-        return classify_table_change(
-            ctx,
-            user_key,
-            src_val,
-            dst_val,
-            inherited,
-            target_view,
-            target_main,
-        )
-        .map(|change| change.map(|typed| (typed, false)));
+        return classify_table_change(ctx, user_key, src_val, dst_val, inherited, target_view)
+            .map(|change| change.map(|typed| (typed, false)));
     }
     Err(Error::InvalidArgument(
         "untyped raw branch key cannot be diffed or merged; only typed service keys are supported"
@@ -464,8 +458,7 @@ fn classify_table_change(
     src_val: Option<&OverlayVal>,
     dst_val: Option<&OverlayVal>,
     inherited: &View,
-    target_view: &View,
-    target_main: bool,
+    target_view: Option<&View>,
 ) -> Result<Option<TypedChange>> {
     let decoder = table_decoder(ctx)?;
     let Some(mut decoded) = decoder.decode_row(ctx.snap, user_key, None)? else {
@@ -478,12 +471,10 @@ fn classify_table_change(
         inherited.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
     };
     let branch = src_val.cloned().unwrap_or_else(|| base.clone());
-    let target = if target_main {
-        current.as_deref().map(<[u8]>::to_vec)
-    } else if let Some(overlay) = dst_val {
-        overlay.clone()
-    } else {
-        target_view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec())
+    let target = match (target_view, dst_val) {
+        (None, _) => current.as_deref().map(<[u8]>::to_vec),
+        (Some(_), Some(overlay)) => overlay.clone(),
+        (Some(view), None) => view.get_key(ctx.snap, user_key)?.map(|v| v.to_vec()),
     };
     let main_etag = current.as_deref().map(branch::codec::row_etag);
     let base_etag = base.as_deref().map(branch::codec::row_etag);
@@ -517,7 +508,11 @@ fn classify_table_change(
         change,
         base_etag,
         branch_etag,
-        main_etag: if target_main { main_etag } else { target_etag },
+        main_etag: if target_view.is_none() {
+            main_etag
+        } else {
+            target_etag
+        },
     };
     Ok(Some(TypedChange {
         entry,
