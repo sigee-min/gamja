@@ -3068,6 +3068,250 @@ paths:
       responses:
         '200':
           description: Deletion confirmation
+  /console/api/user/functions/list:
+    post:
+      tags: [User Space]
+      summary: List functions
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                marker: {type: string}
+                max_items: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Function configurations and an optional NextMarker
+  /console/api/user/functions/invocations/list:
+    post:
+      tags: [User Space]
+      summary: List invocation history for a function
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [function]
+              properties:
+                function: {type: string}
+                since_ms: {type: integer, minimum: 0}
+                until_ms: {type: integer, minimum: 0}
+                status: {type: string}
+                page: {type: string}
+                page_size: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Invocation summaries and an optional next_page token
+  /console/api/user/functions/invocations/get:
+    post:
+      tags: [User Space]
+      summary: Get one invocation summary
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [function, started_ms, request_id]
+              properties:
+                function: {type: string}
+                started_ms: {type: integer, minimum: 0}
+                request_id: {type: string}
+      responses:
+        '200':
+          description: Invocation summary
+  /console/api/user/functions/triggers/list:
+    post:
+      tags: [User Space]
+      summary: List event source mappings
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                marker: {type: string}
+                max_items: {type: integer, minimum: 0}
+                function_name: {type: string}
+                event_source_arn: {type: string}
+      responses:
+        '200':
+          description: Event source mappings and an optional NextMarker
+  /console/api/user/functions/triggers/create:
+    post:
+      tags: [User Space]
+      summary: Create an event source mapping
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [EventSourceArn, FunctionName]
+              properties:
+                EventSourceArn: {type: string}
+                FunctionName: {type: string}
+                Enabled: {type: boolean}
+                BatchSize: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Created event source mapping
+  /console/api/user/functions/triggers/enable:
+    post:
+      tags: [User Space]
+      summary: Enable an event source mapping
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uuid]
+              properties:
+                uuid: {type: string}
+      responses:
+        '200':
+          description: Event source mapping configuration
+  /console/api/user/functions/triggers/disable:
+    post:
+      tags: [User Space]
+      summary: Disable an event source mapping
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uuid]
+              properties:
+                uuid: {type: string}
+      responses:
+        '200':
+          description: Event source mapping configuration
+  /console/api/user/functions/triggers/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an event source mapping
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uuid]
+              properties:
+                uuid: {type: string}
+      responses:
+        '200':
+          description: Event source mapping configuration
+  /console/api/user/functions/triggers/s3:
+    post:
+      tags: [User Space]
+      summary: List function notifications for a bucket
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bucket]
+              properties:
+                bucket: {type: string}
+      responses:
+        '200':
+          description: Function notification configurations
+  /console/api/user/functions/dead-letters/list:
+    post:
+      tags: [User Space]
+      summary: List dead letters in the account queue (lambda:ListDeadLetters)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                function: {type: string}
+                page: {type: string}
+                page_size: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        '200':
+          description: Dead-letter summaries and an optional continuation token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dead_letters]
+                properties:
+                  dead_letters:
+                    type: array
+                    items:
+                      type: object
+                      required: [message_id, request_id, function_name, enqueued_at_ms]
+                      properties:
+                        message_id: {type: string}
+                        request_id: {type: string}
+                        function_name: {type: string}
+                        qualifier: {type: string}
+                        enqueued_at_ms: {type: integer, minimum: 0}
+                        failure: {type: object}
+                  next_page:
+                    type: string
+                    description: Pass as page to continue listing.
+  /console/api/user/functions/dead-letters/redrive:
+    post:
+      tags: [User Space]
+      summary: Redrive dead letters from the account queue
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                function: {type: string}
+                page: {type: string}
+                max_messages: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Move task handle or redriven count and optional next_page token
   /console/api/user/events/stream:
     get:
       tags: [User Space]
