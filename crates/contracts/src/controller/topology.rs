@@ -125,6 +125,20 @@ pub struct ReplicaGroupRecord {
 }
 
 impl ReplicaGroupRecord {
+    /// Structural eligibility only. The controller also verifies each live
+    /// voter against the committed role, peer set and term.
+    pub fn is_quorum_group(&self) -> bool {
+        self.validate().is_ok()
+            && self.erasure.is_none()
+            && !self.sub_quorum_fail_closed
+            && self
+                .members
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.members.len()
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.group_id.validate()?;
         self.leader_replica.validate()?;

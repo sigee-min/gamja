@@ -39,11 +39,7 @@ fn current_authority(original: &ReplicaGroupRecord, current: &ReplicaGroupRecord
 }
 
 pub(crate) fn eligible(group: &ReplicaGroupRecord) -> bool {
-    group.validate().is_ok()
-        && group.members.len() >= 2
-        && group.erasure.is_none()
-        && !group.sub_quorum_fail_closed
-        && group.members.iter().collect::<BTreeSet<_>>().len() == group.members.len()
+    group.members.len() >= 2 && group.is_quorum_group()
 }
 
 pub(crate) fn registered(group: &ReplicaGroupRecord, id: ReplicaId, a: &AgentRecord) -> bool {
@@ -79,10 +75,21 @@ pub(crate) fn overlaps_other(
 
 pub(crate) fn live(
     group: &ReplicaGroupRecord,
+    agent: impl FnMut(ReplicaId) -> Result<Arc<AgentRecord>>,
+    status: impl FnMut(&AgentRecord) -> Result<AgentStatus>,
+) -> Result<()> {
+    if group.members.len() < 2 {
+        return Err(Error::conflict("invalid split quorum group"));
+    }
+    live_quorum(group, agent, status)
+}
+
+pub(crate) fn live_quorum(
+    group: &ReplicaGroupRecord,
     mut agent: impl FnMut(ReplicaId) -> Result<Arc<AgentRecord>>,
     mut status: impl FnMut(&AgentRecord) -> Result<AgentStatus>,
 ) -> Result<()> {
-    if !eligible(group) {
+    if !group.is_quorum_group() {
         return Err(Error::conflict("invalid split quorum group"));
     }
     let mut nodes = BTreeSet::new();

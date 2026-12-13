@@ -2,7 +2,7 @@
 
 use super::{
     CTRL_WIRE_VERSION, WIRE_ENDIAN,
-    agent_status::{read_reconcile_report, write_reconcile_report},
+    agent_status::{read_peers, read_reconcile_report, write_peers, write_reconcile_report},
     check_decode_frame_size, check_encoded_frame_size, map_validation_as_corruption, read_labels,
     read_node_state, read_opt_u8, read_replica_group_id, read_replica_id, read_replica_role,
     write_labels, write_node_state, write_opt_u8, write_replica_group_id, write_replica_id,
@@ -21,6 +21,7 @@ use model::{
     binary::{BinaryReader, BinaryWriter, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
+pub(super) const HEARTBEAT_REQUEST_VERSION: u16 = 2;
 const NODE_DESCRIPTOR_HASH_DOMAIN: &[u8] = b"gamja-node-descriptor-v1:";
 
 fn write_node_descriptor(writer: &mut BinaryWriter, desc: &NodeDescriptor) -> Result<()> {
@@ -153,6 +154,12 @@ fn write_heartbeat_item(writer: &mut BinaryWriter, item: &HeartbeatItem) -> Resu
     writer.write_u32(item.activity_write_waiters, WIRE_ENDIAN);
     writer.write_u32(item.activity_journal_waiters, WIRE_ENDIAN);
     writer.write_u64(item.s3_fifo_hits_total, WIRE_ENDIAN);
+    writer.write_bool(item.quorum.is_some());
+    if let Some(q) = &item.quorum {
+        writer.write_bool(q.fenced);
+        writer.write_bool(q.draining);
+        write_peers(writer, &q.peers)?;
+    }
     match &item.reconcile_report {
         None => writer.write_u8(0),
         Some(report) => {
@@ -197,6 +204,15 @@ fn read_heartbeat_item(reader: &mut BinaryReader<'_>) -> Result<HeartbeatItem> {
     let activity_write_waiters = reader.read_u32(WIRE_ENDIAN)?;
     let activity_journal_waiters = reader.read_u32(WIRE_ENDIAN)?;
     let s3_fifo_hits_total = reader.read_u64(WIRE_ENDIAN)?;
+    let quorum = if reader.read_bool()? {
+        Some(crate::controller::HeartbeatQuorum {
+            fenced: reader.read_bool()?,
+            draining: reader.read_bool()?,
+            peers: read_peers(reader)?,
+        })
+    } else {
+        None
+    };
     let reconcile_report = match reader.read_u8()? {
         0 => None,
         1 => Some(read_reconcile_report(reader)?),
@@ -224,6 +240,7 @@ fn read_heartbeat_item(reader: &mut BinaryReader<'_>) -> Result<HeartbeatItem> {
         activity_write_waiters,
         activity_journal_waiters,
         s3_fifo_hits_total,
+        quorum,
         reconcile_report,
     };
     item.validate()
@@ -257,7 +274,7 @@ pub fn encode_heartbeat_batch_request(req: &HeartbeatBatchRequest) -> Result<Vec
     let hint = 16usize.saturating_add(req.entries.len().saturating_mul(96));
     let frame = seal_versioned_frame(
         Magic::CtrlHeartbeatBatchReq.as_bytes(),
-        CTRL_WIRE_VERSION,
+        HEARTBEAT_REQUEST_VERSION,
         WIRE_ENDIAN,
         hint,
         |writer| {
@@ -283,7 +300,7 @@ pub fn decode_heartbeat_batch_request(bytes: &[u8]) -> Result<HeartbeatBatchRequ
     let mut reader = open_sealed_frame(
         bytes,
         Magic::CtrlHeartbeatBatchReq.as_bytes(),
-        CTRL_WIRE_VERSION,
+        HEARTBEAT_REQUEST_VERSION,
         WIRE_ENDIAN,
         "HeartbeatBatchRequest",
     )?;

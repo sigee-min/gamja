@@ -421,6 +421,7 @@ impl ApiCaller {
                 activity_journal_waiters: u32::try_from(req.status.activity.journal_waiters)
                     .unwrap_or(u32::MAX),
                 s3_fifo_hits_total: req.status.memory.s3_fifo_hits_total,
+                quorum: contracts::controller::HeartbeatQuorum::from_status(&req.status),
                 reconcile_report,
             }],
         };

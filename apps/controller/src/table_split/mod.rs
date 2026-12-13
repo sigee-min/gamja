@@ -74,7 +74,7 @@ pub(crate) fn initial_committed_group<'a>(
     mut agent: impl FnMut(ReplicaId) -> Result<Option<Arc<AgentRecord>>>,
 ) -> Result<Option<&'a ReplicaGroupRecord>> {
     for group in groups {
-        if group.erasure.is_some() || group.members.len() < 2 || group.sub_quorum_fail_closed {
+        if !group.is_quorum_group() {
             continue;
         }
         if let Some(leader) = agent(group.leader_replica)?

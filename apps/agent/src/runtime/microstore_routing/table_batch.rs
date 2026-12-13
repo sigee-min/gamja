@@ -263,7 +263,6 @@ pub(super) struct DecisionRoutes {
     leader_term: OnceLock<Box<dyn Fn() -> Result<AuthorityTerm> + Send + Sync>>,
     decision_table: OnceLock<TableId>,
     peer: OnceLock<Box<DecisionPeer>>,
-    standalone_owner: OnceLock<Box<dyn Fn(ReplicaGroupId) -> bool + Send + Sync>>,
 }
 
 impl DecisionRoutes {
@@ -350,25 +349,9 @@ impl MicroStoreTableRouter {
             .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
     }
 
-    pub(crate) fn attach_standalone_owner(
-        &self,
-        owns: impl Fn(ReplicaGroupId) -> bool + Send + Sync + 'static,
-    ) -> Result<()> {
-        self.decision_routes
-            .standalone_owner
-            .set(Box::new(owns))
-            .map_err(|_| Error::invalid_input("cluster", "duplicate standalone group resolver"))
-    }
-
     fn owns_participant_group(&self, group: ReplicaGroupId) -> bool {
-        // An enrolled standalone agent has no configured replica group. Its
-        // runtime default is not evidence of ownership of a controller route.
         if self.config.enrolled && self.decision_routes.leader_term.get().is_none() {
-            return self
-                .decision_routes
-                .standalone_owner
-                .get()
-                .is_some_and(|owns| owns(group));
+            return false;
         }
         self.config.group_id == group
     }

@@ -53,6 +53,7 @@ fn make_batch_item(idx: u8, attach_descriptor: bool) -> HeartbeatItem {
         activity_write_waiters: 1,
         activity_journal_waiters: 0,
         s3_fifo_hits_total: 500 + u64::from(idx),
+        quorum: None,
         reconcile_report: Some(ReconcileReport {
             stripes_healthy: 32,
             ..ReconcileReport::default()

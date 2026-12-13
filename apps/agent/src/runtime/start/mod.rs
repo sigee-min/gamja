@@ -31,10 +31,23 @@ impl AgentNode {
     }
 
     fn start_internal(
-        config: AgentConfig,
+        mut config: AgentConfig,
         prebound_listener: Option<PreboundListener>,
     ) -> Result<Self> {
         let mut storage = storage::open_storage_plane(&config)?;
+        // Enrolled agents always install real per-shard quorum lanes before
+        // advertising a Primary. The durable replica identity survives restart.
+        if storage.bootstrap_handle.is_some() && config.replication.is_none() {
+            let replica = storage.slab_plane.local_replica();
+            let device = config.datasets.devices.first().ok_or_else(|| {
+                model::Error::invalid_input("devices", "missing primary storage device")
+            })?;
+            config.replication = Some(crate::config::ReplicationConfig::single_member(
+                replica,
+                device.with_file_name(format!("gamja-catchup-{}", replica.to_hex())),
+            ));
+            config.validate()?;
+        }
         let id_vault_client = config
             .network
             .id_vault_url

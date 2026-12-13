@@ -189,6 +189,33 @@ pub(super) fn read_reconcile_report(reader: &mut BinaryReader<'_>) -> Result<Rec
     })
 }
 
+pub(super) fn write_peers(writer: &mut BinaryWriter, peers: &[PeerStatus]) -> Result<()> {
+    writer.write_len_u8(peers.len(), MAX_REPLICAS_PER_GROUP, "peers")?;
+    for peer in peers {
+        write_replica_id(writer, peer.replica);
+        writer.write_str_u16(&peer.node, MAX_NODE_ID_BYTES, "peer_node", WIRE_ENDIAN)?;
+        writer.write_bool(peer.reachable);
+        writer.write_u64(peer.durable_order, WIRE_ENDIAN);
+    }
+    Ok(())
+}
+
+pub(super) fn read_peers(reader: &mut BinaryReader<'_>) -> Result<Vec<PeerStatus>> {
+    let peer_count = reader.read_len_u8(MAX_REPLICAS_PER_GROUP, "peers")?;
+    let mut peers = Vec::with_capacity(peer_count);
+    for _ in 0..peer_count {
+        peers.push(PeerStatus {
+            replica: read_replica_id(reader)?,
+            node: reader
+                .read_str_u16(MAX_NODE_ID_BYTES, "peer_node", WIRE_ENDIAN)?
+                .to_owned(),
+            reachable: reader.read_bool()?,
+            durable_order: reader.read_u64(WIRE_ENDIAN)?,
+        });
+    }
+    Ok(peers)
+}
+
 fn write_replication_status(writer: &mut BinaryWriter, rep: &ReplicationStatus) -> Result<()> {
     write_replica_role(writer, rep.role);
     write_replica_group_id(writer, rep.group);
@@ -197,13 +224,7 @@ fn write_replication_status(writer: &mut BinaryWriter, rep: &ReplicationStatus) 
     writer.write_u64(rep.committed_order, WIRE_ENDIAN);
     writer.write_u64(rep.applied_order, WIRE_ENDIAN);
     writer.write_bool(rep.fenced);
-    writer.write_len_u8(rep.peers.len(), MAX_REPLICAS_PER_GROUP, "peers")?;
-    for peer in &rep.peers {
-        write_replica_id(writer, peer.replica);
-        writer.write_str_u16(&peer.node, MAX_NODE_ID_BYTES, "peer_node", WIRE_ENDIAN)?;
-        writer.write_bool(peer.reachable);
-        writer.write_u64(peer.durable_order, WIRE_ENDIAN);
-    }
+    write_peers(writer, &rep.peers)?;
     writer.write_u64(rep.local_shards, WIRE_ENDIAN);
     writer.write_u64(rep.local_shard_bytes, WIRE_ENDIAN);
     writer.write_u64(rep.stripe_manifests, WIRE_ENDIAN);
@@ -238,18 +259,7 @@ fn read_replication_status(reader: &mut BinaryReader<'_>) -> Result<ReplicationS
     let committed_order = reader.read_u64(WIRE_ENDIAN)?;
     let applied_order = reader.read_u64(WIRE_ENDIAN)?;
     let fenced = reader.read_bool()?;
-    let peer_count = reader.read_len_u8(MAX_REPLICAS_PER_GROUP, "peers")?;
-    let mut peers = Vec::with_capacity(peer_count);
-    for _ in 0..peer_count {
-        peers.push(PeerStatus {
-            replica: read_replica_id(reader)?,
-            node: reader
-                .read_str_u16(MAX_NODE_ID_BYTES, "peer_node", WIRE_ENDIAN)?
-                .to_owned(),
-            reachable: reader.read_bool()?,
-            durable_order: reader.read_u64(WIRE_ENDIAN)?,
-        });
-    }
+    let peers = read_peers(reader)?;
     let local_shards = reader.read_u64(WIRE_ENDIAN)?;
     let local_shard_bytes = reader.read_u64(WIRE_ENDIAN)?;
     let stripe_manifests = reader.read_u64(WIRE_ENDIAN)?;

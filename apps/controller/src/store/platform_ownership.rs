@@ -14,7 +14,7 @@ pub(super) fn verify_group(
     group: &ReplicaGroupRecord,
     mut member: impl FnMut(ReplicaId) -> Result<Option<Arc<AgentRecord>>>,
 ) -> Result<()> {
-    binding::live(
+    binding::live_quorum(
         group,
         |id| member(id)?.ok_or_else(unavailable),
         |a| a.last_status.clone().ok_or_else(unavailable),

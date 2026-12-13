@@ -311,7 +311,13 @@ pub(super) fn handle_agent_heartbeat_batch(
             expected_role,
             entry.effective_state,
         );
-        if durable_changed || group_needs_upsert {
+        if durable_changed
+            || group_needs_upsert
+            || super::heartbeat_state::quorum_changed(
+                entry.existing.as_ref().and_then(|a| a.last_status.as_ref()),
+                &entry.status,
+            )
+        {
             let record = build_agent_record(
                 entry.descriptor.clone(),
                 entry.status.clone(),
@@ -561,6 +567,7 @@ mod tests {
             activity_write_waiters: 0,
             activity_journal_waiters: 0,
             s3_fifo_hits_total: 0,
+            quorum: None,
             reconcile_report: None,
         };
         HeartbeatBatchRequest {

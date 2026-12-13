@@ -31,7 +31,7 @@ impl ControllerLoopContext<'_> {
 
 pub(super) fn perform_initial_controller_sync(
     ctx: &ControllerLoopContext<'_>,
-) -> InitialControllerSync {
+) -> Result<InitialControllerSync> {
     let topology = sync_topology_from_cluster_map(
         &ctx.controller,
         ctx.cluster_map,
@@ -40,20 +40,12 @@ pub(super) fn perform_initial_controller_sync(
         ctx.table_router,
     );
     ctx.feature_watch().apply();
-    let revs = if let Ok(status) = ctx.admin.status() {
-        let req = ctx.admin.build_heartbeat_request(status);
-        match ctx.controller.heartbeat(&req) {
-            Ok(reply) => {
-                if let Some(desired) = reply.desired_state {
-                    ctx.admin.sync_desired_state(desired);
-                }
-                reply.domain_revisions
-            }
-            Err(_) => ControlDomainRevisions::default(),
-        }
-    } else {
-        ControlDomainRevisions::default()
-    };
+    let req = ctx.admin.build_heartbeat_request(ctx.admin.status()?);
+    let reply = ctx.controller.heartbeat(&req)?;
+    if let Some(desired) = reply.desired_state {
+        ctx.admin.sync_desired_state(desired);
+    }
+    let revs = reply.domain_revisions;
     let quota = ctx.quota.sync_from_controller(&ctx.controller);
     let shield = ctx.shield.sync_from_controller(&ctx.controller);
     let policy = sync_placement_policy(&ctx.controller, ctx.admin);
@@ -69,7 +61,7 @@ pub(super) fn perform_initial_controller_sync(
         shield,
     };
     let (mailbox, applied) = ControlSyncMailbox::after_bootstrap(revs, init);
-    InitialControllerSync { mailbox, applied }
+    Ok(InitialControllerSync { mailbox, applied })
 }
 
 pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>) -> Result<()> {
