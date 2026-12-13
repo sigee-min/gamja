@@ -1307,14 +1307,19 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
     let mut second = vec![0.0; DIM];
     second[1] = 1.0;
     let query = vec_req(tid, "vec-idx", first.clone(), 2);
-    let check = |engine: &TableEngine| -> Result<()> {
+    const DELETE_SHARD: usize = 3;
+    let b = tkey("b", Some(2));
+    let map = keys::spfresh_map_key(tid, vidx_id, &b.encode_composite_key()?)?;
+    let delta = keys::vec_delta_key(tid, vidx_id, &b)?;
+    let check = |engine: &TableEngine, shard: usize| -> Result<()> {
         let result = engine.vector_query(&query)?;
         assert!(result.probed_lists > 0);
         let hits: Vec<_> = result.hits.into_iter().map(|h| (h.key, h.score)).collect();
-        assert_eq!(
-            hits,
-            vec![(tkey("a", Some(1)), 0.0), (tkey("b", Some(2)), 1.0)]
-        );
+        let mut expected = vec![(tkey("a", Some(1)), 0.0)];
+        if shard != DELETE_SHARD {
+            expected.push((b.clone(), 1.0));
+        }
+        assert_eq!(hits, expected);
         Ok(())
     };
     if let Some(root) = std::env::var_os(ROOT) {
@@ -1324,12 +1329,28 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
             if shard % 2 == 1 {
                 engine.activate_vector_directory_format()?;
             }
-            check(engine)?;
+            check(engine, shard)?;
+            let deleted_id = if shard == DELETE_SHARD {
+                let snap = engine.store().snapshot()?;
+                let entry = crate::engine::codec::SpfreshMapEntry::decode(
+                    &snap.get(&map)?.expect("replayed map"),
+                )?;
+                Some(keys::spfresh_id_key(tid, vidx_id, entry.record_id)?)
+            } else {
+                None
+            };
             let report = SpfreshMaintainer::new(engine).maintain_once(tid, "vec-idx")?;
-            assert_eq!(report.compacted_vectors, 2);
+            assert_eq!(
+                report.compacted_vectors,
+                if deleted_id.is_some() { 1 } else { 2 }
+            );
             for replica in [engine, &cluster.follower_engines[shard]] {
-                check(replica)?;
+                check(replica, shard)?;
                 let snap = replica.store().snapshot()?;
+                if let Some(id) = &deleted_id {
+                    assert!(snap.get(&map)?.is_none());
+                    assert!(snap.get(id)?.is_none());
+                }
                 assert!(snap.get(&keys::lire_commit_key(tid)?)?.is_none());
                 for prefix in [
                     keys::LireKeys::new(tid, vidx_id)?.prefix,
@@ -1428,6 +1449,17 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
             old.dir.entries[0].list_id,
         )?;
         assert_eq!(live.len(), 1);
+        if shard == DELETE_SHARD {
+            let staged = keys::LireKeys::new(tid, vidx_id)?.staged(&map)?;
+            assert!(snap.get(&staged)?.is_some() && snap.get(&map)?.is_none());
+            drop(snap);
+            // Keep the row visible so a stale posting would still be a hit.
+            put(engine, tid, make_item("b", 2, 2, "c", "t", None, None))?;
+            assert_eq!(
+                engine.store().snapshot()?.get(&delta)?.as_deref(),
+                Some(crate::engine::codec::encode_vec_delta_tombstone().as_slice())
+            );
+        }
     }
     let dir = cluster._owned_dir.take().unwrap();
     drop(cluster);

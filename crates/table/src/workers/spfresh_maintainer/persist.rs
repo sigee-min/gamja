@@ -353,7 +353,10 @@ pub(super) fn stage_tx_batch(
     if invalidated_now || removed_deleted_bytes > 0 {
         stage_manifest(tx, plan, state)?;
     }
-    if del_budget_hit {
+    // A staged map is invisible to projection until drain_lire installs it.
+    // Keep the delta through the directory commit so a concurrent removal
+    // writes a tombstone. The next batch clears only unchanged deltas.
+    if del_budget_hit || (invalidated_now && state.deferred) {
         return Ok(invalidated_now);
     }
     stage_delta_clears(tx, plan, state)?;
