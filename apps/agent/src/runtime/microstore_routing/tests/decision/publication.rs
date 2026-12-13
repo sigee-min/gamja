@@ -1,4 +1,5 @@
 //! Real four-store votes plus a separate owner slot. No sleeps or wall-time races.
+mod queue;
 use super::*;
 use crate::{StackPublicationService, catalog::stack_deploy::Service};
 use contracts::{

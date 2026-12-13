@@ -224,6 +224,7 @@ fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> Queue
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     }
 }
 

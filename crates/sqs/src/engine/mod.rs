@@ -232,6 +232,7 @@ impl SqsEngine {
         {
             let guard = self.runtimes.lock();
             if let Some(rt) = guard.get(&queue.pk)
+                && rt.generation == queue.generation
                 && !rt.is_fenced()
             {
                 return Ok(Arc::clone(rt));
@@ -245,6 +246,7 @@ impl SqsEngine {
         {
             let guard = self.runtimes.lock();
             if let Some(rt) = guard.get(&queue.pk)
+                && rt.generation == queue.generation
                 && !rt.is_fenced()
             {
                 return Ok(Arc::clone(rt));
@@ -255,7 +257,26 @@ impl SqsEngine {
         let active = self
             .catalog
             .get_queue_by_pk_uncached_active(&queue.pk)?
+            .filter(|row| row.generation == queue.generation)
             .ok_or_else(SqsError::non_existent_queue)?;
+        // A peer may have deleted and recreated this URL. Detach the old
+        // runtime only after verifying the new generation, without purging
+        // the replacement's messages.
+        let stale = {
+            let mut runtimes = self.runtimes.lock();
+            if runtimes
+                .get(&active.pk)
+                .is_some_and(|rt| rt.generation != active.generation)
+            {
+                runtimes.remove(&active.pk)
+            } else {
+                None
+            }
+        };
+        if let Some(rt) = stale {
+            rt.mark_fenced();
+            rt.cancel_all_timers();
+        }
         let (store, durability) = self
             .store_router
             .open_queue_handles(active.pk.as_bytes())
@@ -301,7 +322,36 @@ impl SqsEngine {
     pub(crate) fn delete_queue_fenced(&self, queue_url: &str) -> SqsResult<()> {
         let (ns, name) = contracts::sqs::parse_queue_url_parts(queue_url, "root")?;
         let pk = SqsCatalog::queue_pk(&ns, &name);
-        let lifecycle = self.queue_lifecycle_lock(&pk);
+        self.delete_under_gate(&pk, || {
+            self.catalog
+                .mark_queue_deleting_by_url(queue_url, "root")
+                .map(Some)
+        })
+    }
+
+    /// Continue only the committed tombstone. A late replay must never
+    /// initiate another delete using a reusable URL.
+    pub fn finish_queue_delete(&self, pk: &str, generation: u64, revision: u64) -> SqsResult<()> {
+        self.delete_under_gate(pk, || {
+            let Some(row) = self.catalog.get_queue_by_pk_uncached_raw(pk)? else {
+                return Ok(None);
+            };
+            if row.generation != generation {
+                return Ok(None);
+            }
+            if !row.deleting || row.revision != revision {
+                return Err(SqsError::internal("queue tombstone mismatch"));
+            }
+            Ok(Some(row))
+        })
+    }
+
+    fn delete_under_gate(
+        &self,
+        pk: &str,
+        tombstone: impl FnOnce() -> SqsResult<Option<QueueRecord>>,
+    ) -> SqsResult<()> {
+        let lifecycle = self.queue_lifecycle_lock(pk);
         let _del_guard = lifecycle.delete_serial.lock();
 
         // 1. Persist durable `deleting = true` tombstone and detach/fence any resident runtime
@@ -312,12 +362,14 @@ impl SqsEngine {
             if !self
                 .queue_locks
                 .lock()
-                .get(&pk)
+                .get(pk)
                 .is_some_and(|cur| Arc::ptr_eq(cur, &lifecycle))
             {
                 return Err(SqsError::non_existent_queue());
             }
-            let queue = self.catalog.mark_queue_deleting_by_url(queue_url, "root")?;
+            let Some(queue) = tombstone()? else {
+                return Ok(());
+            };
             *lc_guard = QueueLifecycle::Deleting;
             let resident = self.runtimes.lock().remove(&queue.pk);
             if let Some(ref rt) = resident {
@@ -346,8 +398,7 @@ impl SqsEngine {
             .map_err(SqsError::from_model_error)?;
 
         // 4. Remove the durable catalog tombstone last so retries remain possible on error.
-        self.catalog
-            .delete_queue_tombstone(&queue.pk, queue.generation)?;
+        self.catalog.delete_queue_tombstone(&queue)?;
 
         // Detach the lifecycle gate entry while leaving `*lifecycle.state == Deleting` on this Arc
         // so any concurrent opener waiting on the old Arc wakes up to `Deleting` and fails closed.

@@ -305,6 +305,7 @@ fn make_queue(name: &str, fifo: bool, now_ms: u64) -> QueueRecord {
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     }
 }
 

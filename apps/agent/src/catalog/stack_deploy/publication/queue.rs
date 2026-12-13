@@ -1,0 +1,167 @@
+//! Trusted SQS owner entry points. Callers check ordinary queue permissions
+//! on every request and pass the same engine as the agent's SQS extension.
+use super::*;
+use contracts::table::platform_specs::{SQS_QUEUES_TABLE, sqs_queues_spec};
+use sqs::{
+    SqsEngine,
+    catalog::{QueueChange, QueueRecord, SqsCatalog},
+};
+use stack::{engine::ResourceKind, publication::PendingPage};
+
+// All durable work belongs to Table. There is no separate resource vote,
+// projection or recovery index. An absent action is valid only on replay.
+struct QueueParticipant(Option<Action>);
+
+impl PublicationParticipant for QueueParticipant {
+    fn actions(&self, _: &Descriptor) -> model::Result<Vec<Action>> {
+        self.0
+            .clone()
+            .map(|action| vec![action])
+            .ok_or_else(|| model::Error::outcome_unknown("missing queue receipt"))
+    }
+    fn prepare(&self, _: &Preparation) -> model::Result<()> {
+        Ok(())
+    }
+    fn finalize(&self, _: &Preparation, _: Outcome) -> model::Result<()> {
+        Ok(())
+    }
+    fn pending(&self, _: Option<&[u8]>, _: usize) -> model::Result<PendingPage> {
+        Ok(PendingPage {
+            entries: vec![],
+            next: None,
+        })
+    }
+    fn released(&self, _: &Descriptor, _: DecisionId) -> model::Result<bool> {
+        Ok(true)
+    }
+}
+
+fn queue_scope(engine: &SqsEngine, scope: &Scope<'_>, intent: &Intent) -> Result<String> {
+    intent.validate(scope).map_err(storage)?;
+    if intent.address.kind != ResourceKind::Queue {
+        return Err(storage("expected queue intent"));
+    }
+    engine
+        .publication_arn(scope.region, &intent.target.account, intent.name.as_str())
+        .map_err(storage)
+}
+
+fn incarnation(arn: &str, generation: u64) -> PhysicalId {
+    PhysicalId::from(format!("{arn}/{generation}"))
+}
+
+impl Publications {
+    pub(crate) fn queue_plan(
+        &self,
+        engine: &SqsEngine,
+        scope: &Scope<'_>,
+        intent: &Intent,
+        change: &QueueChange,
+    ) -> Result<(Descriptor, impl PublicationParticipant + use<>)> {
+        let arn = queue_scope(engine, scope, intent)?;
+        if !matches!(
+            (&intent.mutation, change),
+            (Mutation::Create, QueueChange::Create { .. })
+                | (Mutation::Update(_), QueueChange::Attributes { .. })
+                | (Mutation::Delete(_), QueueChange::Delete { .. })
+        ) {
+            return Err(storage("queue mutation mismatch"));
+        }
+        // Bind the typed request, including its expected revision. Server
+        // timestamps and the candidate generation must not change a replay.
+        let owner_digest =
+            model::hex::decode_array_lower::<32>(digest(change)?.as_str(), "invalid queue digest")
+                .map_err(storage)?;
+        let (id, action) = match self.lookup(scope, intent)? {
+            Some(original) => (original, None),
+            None => {
+                let (row, action) = engine
+                    .queue_action(&intent.target.account, intent.name.as_str(), change)
+                    .map_err(storage)?;
+                let schema = self
+                    .0
+                    .router
+                    .get_table_schema(action.table_id())
+                    .map_err(storage)?;
+                if !sqs_queues_spec().matches_existing(&schema) {
+                    return Err(storage("queue schema mismatch"));
+                }
+                (incarnation(&arn, row.generation), Some(action))
+            }
+        };
+        Ok((
+            Descriptor {
+                intent: intent.clone(),
+                region: scope.region.to_owned(),
+                incarnation: id,
+                owner_digest,
+            },
+            QueueParticipant(action),
+        ))
+    }
+
+    /// The locked lease revision, receipt and conditional queue image share
+    /// one deadline-guarded decision. Delete publishes a durable tombstone,
+    /// then resumes generation-specific cleanup even after a lost reply.
+    pub fn publish_queue(
+        &self,
+        engine: &SqsEngine,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        change: &QueueChange,
+    ) -> Result<PhysicalId> {
+        let (descriptor, participant) = self.queue_plan(engine, scope, intent, change)?;
+        let id = self.publish(scope, lease, &descriptor, &participant)?;
+        if let QueueChange::Delete { revision } = change {
+            let pk = SqsCatalog::queue_pk(&intent.target.account, intent.name.as_str());
+            let generation = id
+                .as_str()
+                .rsplit_once('/')
+                .and_then(|(_, n)| n.parse().ok())
+                .ok_or_else(|| storage("invalid queue incarnation"))?;
+            engine
+                .finish_queue_delete(
+                    &pk,
+                    generation,
+                    revision
+                        .checked_add(1)
+                        .ok_or_else(|| storage("invalid queue revision"))?,
+                )
+                .map_err(storage)?;
+        }
+        Ok(id)
+    }
+
+    /// Read-only, including after promotion. A retained receipt never
+    /// supplies the URL, attributes or dependency bindings of a replacement.
+    pub fn recover_queue_create(
+        &self,
+        engine: &SqsEngine,
+        scope: &Scope<'_>,
+        intent: &Intent,
+    ) -> Result<Option<(PhysicalId, QueueRecord)>> {
+        let arn = queue_scope(engine, scope, intent)?;
+        if intent.mutation != Mutation::Create {
+            return Err(storage("expected queue create"));
+        }
+        let Some(id) = self.lookup(scope, intent)? else {
+            return Ok(None);
+        };
+        let name = TableName::parse(SQS_QUEUES_TABLE).map_err(storage)?;
+        let schema = self
+            .0
+            .router
+            .get_table_schema_by_name(&name)
+            .map_err(storage)?;
+        if !sqs_queues_spec().matches_existing(&schema) {
+            return Err(storage("queue schema mismatch"));
+        }
+        let row = engine
+            .published_queue(schema.id, &intent.target.account, intent.name.as_str())
+            .map_err(storage)?;
+        Ok(row
+            .filter(|r| !r.deleting && r.queue_arn == arn && incarnation(&arn, r.generation) == id)
+            .map(|r| (id, r)))
+    }
+}

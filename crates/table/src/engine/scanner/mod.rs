@@ -155,6 +155,17 @@ impl TableEngine {
         self.with_table_io_class(&prepared.schema, || {
             let snap = self.store.snapshot()?;
             self.validate_plan(&snap, &prepared.schema)?;
+            // An invisible prepared create has no index entry to check. Probe
+            // the base locks on this snapshot, including for sparse DLQ GSIs.
+            if prepared.schema.name == contracts::table::platform_specs::SQS_QUEUES_TABLE {
+                let rows = match prepared.index() {
+                    ResolvedIndex::Primary => {
+                        keys::row_pk_prefix(req.table_id, &prepared.parsed.pk)?
+                    }
+                    _ => keys::row_prefix(req.table_id)?,
+                };
+                Self::ensure_settled_prefix(&snap, &rows)?;
+            }
             let slab = self.slab_port().as_ref();
             let resp = match prepared.index() {
                 ResolvedIndex::Primary => {

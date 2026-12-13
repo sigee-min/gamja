@@ -1246,6 +1246,7 @@ async fn check_legacy_sqs_upgrade(composite: bool) {
             last_purge_ms: 0,
             deleting: false,
             generation: 0,
+            revision: 1,
         };
         let rt = sqs::cell::QueueRuntime::open_with_resident_cap(
             &queue,
@@ -2412,6 +2413,7 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     };
 
     // 1. Standard queue with 120 messages and resident cap = 2 per cell (max 32 resident).

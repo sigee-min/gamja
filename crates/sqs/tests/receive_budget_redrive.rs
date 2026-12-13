@@ -518,6 +518,7 @@ fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
         last_purge_ms: 0,
         deleting: false,
         generation: 1,
+        revision: 1,
     };
 
     const CAP: usize = 2;

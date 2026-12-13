@@ -179,6 +179,7 @@ impl Drop for TentativePopGuard<'_> {
 
 /// Sharded in-memory + durable cell runtime for a single SQS queue.
 pub struct QueueRuntime {
+    pub(crate) generation: u64,
     pub pk: String,
     pub qhash: [u8; 8],
     pub(crate) durable: CellDurableStore,
