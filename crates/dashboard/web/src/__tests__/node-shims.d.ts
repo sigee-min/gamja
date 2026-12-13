@@ -35,6 +35,10 @@ declare module 'node:child_process' {
   ): ChildProcess;
 }
 
+declare module 'node:events' {
+  export function once(emitter: import('node:child_process').ChildProcess, event: 'spawn'): Promise<[]>;
+}
+
 declare module 'node:path' {
   export function resolve(...paths: string[]): string;
   export function join(...paths: string[]): string;
