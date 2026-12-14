@@ -157,124 +157,127 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
     assert!(other.get(b"unpublished").unwrap().is_none());
 }
 
-#[test]
-fn native_hook_errors_fault_fencing_and_snapshot_isolation() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("err.img");
-    let (db, st) = raw(&path);
-    let tx = db.begin_native_write().unwrap();
-    tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
-    tx.commit().unwrap();
-    let g = st.generation().unwrap();
+mod durability {
+    use super::*;
+    #[test]
+    fn native_hook_errors_fault_fencing_and_snapshot_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("err.img");
+        let (db, st) = raw(&path);
+        let tx = db.begin_native_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+        tx.commit().unwrap();
+        let g = st.generation().unwrap();
 
-    // Participant error and caught panic both poison and roll back.
-    let tx = db.begin_native_write().unwrap();
-    tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
-    assert!(
-        tx.with_native(|r| {
-            r.put(b"\x80pool/blob/v1/unpublished", b"no")?;
-            Err::<(), _>(Error::Conflict("fail".into()))
-        })
-        .is_err()
-    );
-    assert!(
-        tx.commit().is_err()
-            && st.generation().unwrap() == g
-            && st.get(b"\x80pool/blob/v1/unpublished").unwrap().is_none()
-    );
-    assert_eq!(get_val(&db, "key"), 1);
-
-    let tx = db.begin_native_write().unwrap();
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _: kv::Result<()> = tx.with_native(|r| {
-                r.put(b"\x80pool/blob/v1/panicked", b"no")?;
-                panic!("boom")
-            });
-        }))
-        .is_err()
-    );
-    assert!(
-        tx.commit().is_err()
-            && st.generation().unwrap() == g
-            && st.get(b"\x80pool/blob/v1/panicked").unwrap().is_none()
-    );
-
-    // Ambiguous publication fences writer and resolves on reopen.
-    let tx = db.begin_native_write().unwrap();
-    tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
-    tx.with_native(|r| {
-        r.inject_fault(Some(FaultInjection {
-            event: 5,
-            action: FaultAction::FailAfter,
-        }))
-    })
-    .unwrap();
-    assert!(matches!(tx.commit(), Err(Error::OutcomeUnknown(_))) && st.is_fenced());
-    drop((db, st));
-    let st = Arc::new(
-        Store::new(
-            Group::open(std::slice::from_ref(&path)).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    );
-    let db = Database::raw(st, b"native").unwrap();
-    assert_eq!(get_val(&db, "key"), 2);
-
-    // Supplied/consumed snapshots preserve isolation, reject foreign store, survive drain.
-    let spath = dir.path().join("snap.img");
-    let (db, st) = raw(&spath);
-    let tx = db.begin_write().unwrap();
-    tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
-    tx.commit().unwrap();
-    let snap = st.snapshot().unwrap();
-    let sg = snap.generation();
-    let rd = db.begin_read_at(snap).unwrap();
-    assert_eq!(st.activity().read_views, 1);
-    let tbl = rd.open_table(TABLE).unwrap();
-    assert_eq!(tbl.get("key").unwrap().unwrap().value(), 1);
-    assert!(matches!(rd.into_snapshot(), Err(Error::Conflict(_))));
-    drop(tbl);
-    assert_eq!(st.activity().read_views, 0);
-    let snap2 = db
-        .begin_read_at(st.snapshot().unwrap())
-        .unwrap()
-        .into_snapshot()
-        .unwrap();
-    assert_eq!(snap2.generation(), sg);
-    drop(snap2);
-
-    let clone = dir.path().join("snap-same-uuid.img");
-    std::fs::copy(&spath, &clone).unwrap();
-    let other = Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap();
-    let foreign = other.snapshot().unwrap();
-    assert!(st.id() == other.id() && !foreign.belongs_to(&st));
-    assert!(matches!(
-        db.begin_read_at(foreign),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert_eq!(other.activity().read_views, 0);
-
-    let src = st.snapshot().unwrap();
-    let tx = db.begin_write().unwrap();
-    tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
-    tx.commit().unwrap();
-    assert!(st.drain(std::time::Duration::from_millis(1)).is_err() && db.begin_read().is_err());
-    let srx = Database::read_from_snapshot(src, b"native").unwrap();
-    assert_eq!(
-        srx.open_table(TABLE)
-            .unwrap()
-            .get("key")
-            .unwrap()
-            .unwrap()
-            .value(),
-        1
-    );
-    assert!(
-        srx.open_table(TableDefinition::<&str, &[u8]>::new("table"))
+        // Participant error and caught panic both poison and roll back.
+        let tx = db.begin_native_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
+        assert!(
+            tx.with_native(|r| {
+                r.put(b"\x80pool/blob/v1/unpublished", b"no")?;
+                Err::<(), _>(Error::Conflict("fail".into()))
+            })
             .is_err()
-    );
+        );
+        assert!(
+            tx.commit().is_err()
+                && st.generation().unwrap() == g
+                && st.get(b"\x80pool/blob/v1/unpublished").unwrap().is_none()
+        );
+        assert_eq!(get_val(&db, "key"), 1);
+
+        let tx = db.begin_native_write().unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: kv::Result<()> = tx.with_native(|r| {
+                    r.put(b"\x80pool/blob/v1/panicked", b"no")?;
+                    panic!("boom")
+                });
+            }))
+            .is_err()
+        );
+        assert!(
+            tx.commit().is_err()
+                && st.generation().unwrap() == g
+                && st.get(b"\x80pool/blob/v1/panicked").unwrap().is_none()
+        );
+
+        // Ambiguous publication fences writer and resolves on reopen.
+        let tx = db.begin_native_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
+        tx.with_native(|r| {
+            r.inject_fault(Some(FaultInjection {
+                event: 5,
+                action: FaultAction::FailAfter,
+            }))
+        })
+        .unwrap();
+        assert!(matches!(tx.commit(), Err(Error::OutcomeUnknown(_))) && st.is_fenced());
+        drop((db, st));
+        let st = Arc::new(
+            Store::new(
+                Group::open(std::slice::from_ref(&path)).unwrap(),
+                Limits::default(),
+            )
+            .unwrap(),
+        );
+        let db = Database::raw(st, b"native").unwrap();
+        assert_eq!(get_val(&db, "key"), 2);
+
+        // Supplied/consumed snapshots preserve isolation, reject foreign store, survive drain.
+        let spath = dir.path().join("snap.img");
+        let (db, st) = raw(&spath);
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+        tx.commit().unwrap();
+        let snap = st.snapshot().unwrap();
+        let sg = snap.generation();
+        let rd = db.begin_read_at(snap).unwrap();
+        assert_eq!(st.activity().read_views, 1);
+        let tbl = rd.open_table(TABLE).unwrap();
+        assert_eq!(tbl.get("key").unwrap().unwrap().value(), 1);
+        assert!(matches!(rd.into_snapshot(), Err(Error::Conflict(_))));
+        drop(tbl);
+        assert_eq!(st.activity().read_views, 0);
+        let snap2 = db
+            .begin_read_at(st.snapshot().unwrap())
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+        assert_eq!(snap2.generation(), sg);
+        drop(snap2);
+
+        let clone = dir.path().join("snap-same-uuid.img");
+        std::fs::copy(&spath, &clone).unwrap();
+        let other = Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap();
+        let foreign = other.snapshot().unwrap();
+        assert!(st.id() == other.id() && !foreign.belongs_to(&st));
+        assert!(matches!(
+            db.begin_read_at(foreign),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(other.activity().read_views, 0);
+
+        let src = st.snapshot().unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
+        tx.commit().unwrap();
+        assert!(st.drain(std::time::Duration::from_millis(1)).is_err() && db.begin_read().is_err());
+        let srx = Database::read_from_snapshot(src, b"native").unwrap();
+        assert_eq!(
+            srx.open_table(TABLE)
+                .unwrap()
+                .get("key")
+                .unwrap()
+                .unwrap()
+                .value(),
+            1
+        );
+        assert!(
+            srx.open_table(TableDefinition::<&str, &[u8]>::new("table"))
+                .is_err()
+        );
+    }
 }
 
 #[test]

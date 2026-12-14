@@ -371,36 +371,9 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
         multivec_calls: AtomicUsize,
     }
 
-    impl TablePort for SearchPart {
-        fn put_item(&self, _: &PutItemReq) -> model::Result<PutItemResp> {
-            Err(model::Error::NotFound)
-        }
-        fn get_item(&self, _: &GetItemReq) -> model::Result<GetItemResp> {
-            Err(model::Error::NotFound)
-        }
-        fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-            Err(model::Error::NotFound)
-        }
-        fn delete_item(&self, _: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-            Err(model::Error::NotFound)
-        }
-        fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
-            Err(model::Error::NotFound)
-        }
-        fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
-            Err(model::Error::NotFound)
-        }
-        fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-            Err(model::Error::NotFound)
-        }
-        fn transact_write(&self, _: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-            Err(model::Error::NotFound)
-        }
-        fn prepare_transact_item(
-            &self,
-            _: &PrepareTransactReq,
-        ) -> model::Result<PrepareTransactResp> {
-            Err(model::Error::NotFound)
+    impl contracts::test_support::TestTablePort for SearchPart {
+        fn unexpected_call(&self) -> model::Error {
+            model::Error::NotFound
         }
         fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
             Ok(())
@@ -412,6 +385,7 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
             Err(model::Error::NotFound)
         }
     }
+    contracts::test_support::impl_table_port!(SearchPart);
 
     impl VectorSearchPort for SearchPart {
         fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {

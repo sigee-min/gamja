@@ -21,9 +21,9 @@ pub(super) fn append_outbox_event_in_tx(
     delta: &mut SnapshotDelta,
     event: CloudEvent,
     created_at_ms: u64,
-) -> Result<Option<OutboxEventRecord>> {
+) -> Result<()> {
     if event.validate().is_err() {
-        return Ok(None);
+        return Ok(());
     }
     meta.outbox_head_seq = meta.outbox_head_seq.saturating_add(1).max(1);
     let record = OutboxEventRecord {
@@ -53,8 +53,8 @@ pub(super) fn append_outbox_event_in_tx(
             let _ = tbl.remove(key.as_slice())?;
         }
     }
-    delta.ops.outbox_events.push(record.clone());
-    Ok(Some(record))
+    delta.ops.outbox_events.push(record);
+    Ok(())
 }
 
 /// Append an audit log entry, advance `meta.revision`, and package an [`ApplyResult`].
@@ -102,7 +102,7 @@ pub(super) fn apply_ops_command(
             created_at_ms,
         } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
         ControllerCommand::PinHookBatch { first } => progress::pin(tx, meta, first, ctx),
-        ControllerCommand::SetOutboxDispatchCursor { seq } => progress::advance(tx, meta, seq),
+        ControllerCommand::SetOutboxDispatchCursor { seq } => progress::advance(tx, meta, seq, ctx),
         ControllerCommand::UpsertHook { hook, audit } => {
             catalog::apply_upsert_hook(tx, meta, *hook, *audit, ctx)
         }
@@ -113,10 +113,10 @@ pub(super) fn apply_ops_command(
             progress::complete(tx, meta, *target, entry, ctx)
         }
         ControllerCommand::UpsertHookDlq { entry } => {
-            catalog::apply_upsert_hook_dlq(tx, meta, *entry)
+            catalog::apply_upsert_hook_dlq(ctx, tx, meta, *entry)
         }
         ControllerCommand::RemoveHookDlq { entry_id } => {
-            catalog::apply_remove_hook_dlq(tx, meta, entry_id)
+            catalog::apply_remove_hook_dlq(ctx, tx, meta, entry_id)
         }
         ControllerCommand::UpsertTenantQuota { quota, audit } => {
             catalog::apply_upsert_tenant_quota(tx, meta, *quota, *audit)

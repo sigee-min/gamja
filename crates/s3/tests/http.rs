@@ -31,14 +31,13 @@ use bytes::Bytes;
 use contracts::{
     ObjectPublication, ObjectService,
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, ConditionExpr, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyCondition, KeyScalar,
-        MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+        AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, ConditionExpr,
+        DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+        GetItemReq, GetItemResp, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
         PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableKey,
-        TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema,
-        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        TableName, TablePort, TableScanPort, TableSchema, TransactWriteAction, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
     test_support::MemTable,
@@ -347,7 +346,10 @@ impl PoolTables {
     }
 }
 
-impl TablePort for PoolTables {
+impl contracts::test_support::TestTablePort for PoolTables {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.inner)
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         let _g = self.flush_lock.lock().unwrap();
         let res = self.inner.put_item(req)?;
@@ -357,29 +359,6 @@ impl TablePort for PoolTables {
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.get_item(req)
-    }
-    fn batch_get_snapshot(
-        &self,
-        entry: &contracts::table::BatchGetTableKeys,
-    ) -> Result<BatchGetResp> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let response = self.inner.batch_get_snapshot(entry)?;
-        if response
-            .tables
-            .iter()
-            .flat_map(|table| &table.items)
-            .any(|row| {
-                matches!(row.get("val"), Some(AttributeValue::B(raw))
-                if serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok())
-            })
-        {
-            let pause = self.policy_pause.lock().unwrap().take();
-            if let Some(pause) = pause {
-                pause.started.send(()).unwrap();
-                pause.resume.recv().unwrap();
-            }
-        }
-        Ok(response)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         let _g = self.flush_lock.lock().unwrap();
@@ -413,17 +392,31 @@ impl TablePort for PoolTables {
         self.flush();
         Ok(res)
     }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
+}
+impl TablePort for PoolTables {
+    contracts::test_support::impl_table_port!();
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let response = self.inner.batch_get_snapshot(entry)?;
+        if response
+            .tables
+            .iter()
+            .flat_map(|table| &table.items)
+            .any(|row| {
+                matches!(row.get("val"), Some(AttributeValue::B(raw))
+                if serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok())
+            })
+        {
+            let pause = self.policy_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.started.send(()).unwrap();
+                pause.resume.recv().unwrap();
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -684,27 +677,9 @@ struct FailTable {
     armed: AtomicBool,
 }
 
-impl TablePort for FailTable {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
+impl contracts::test_support::TestTablePort for FailTable {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(self.inner.as_ref())
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         let target_id = self.inner.get_table_schema_by_name(&self.target_table)?.id;
@@ -721,21 +696,10 @@ impl TablePort for FailTable {
         if hit && self.armed.swap(false, Ordering::AcqRel) {
             return Err(Error::Io(std::io::Error::other("injected state failure")));
         }
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
+        TablePort::transact_write(self.inner.as_ref(), req)
     }
 }
+contracts::test_support::impl_table_port!(FailTable);
 
 impl PartitionDirectoryPort for FailTable {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {

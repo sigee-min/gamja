@@ -324,7 +324,7 @@ mod tests {
             Ok(BatchGetResp { tables })
         }
     }
-    impl_table_port!(LargeWinners);
+    impl_table_port!(LargeWinners, scan);
 
     #[test]
     fn large_hydration_pages_exhaust_shared_result_budget() {
@@ -389,7 +389,7 @@ mod tests {
             })
         }
     }
-    impl_table_port!(MockHydratePort);
+    impl_table_port!(MockHydratePort, scan);
 
     fn mk_item(pk: &str) -> Item {
         BTreeMap::from([

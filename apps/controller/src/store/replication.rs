@@ -58,7 +58,8 @@ impl ControllerStore {
         let order = prev_order.checked_add(1).ok_or(Error::ResourceExhausted(
             "controller log order overflow".into(),
         ))?;
-        let payload = Bytes::from(LoggedCommand::CODEC.encode(&command.logged())?);
+        let payload =
+            Bytes::from(LoggedCommand::CODEC.encode(&command.logged(guard.allow_loopback_hooks))?);
         let payload_hash = ChunkId::from_bytes(&payload);
         let batch = ReplicatedBatch {
             group: self.group_id,

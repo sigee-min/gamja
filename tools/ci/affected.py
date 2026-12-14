@@ -88,45 +88,39 @@ NON_RUST_PACKAGE_INPUTS = {
     ".agents/": InputOwner(),
     "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
     "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
-    # crates/contracts/tests/architecture/ssot_guards.rs::wave7f_track2_k8s_enroll_and_deploy_guards
-    # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     # crates/id-vault/src/tests_verify_email.rs::emailed_confirmation_flow_passes_public_ingress_routing_boundary
-    "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("contracts", "id-vault")),
-    **{c["helmChart"] + "/": InputOwner(units=("helm",), runtime_tests=("contracts",))
+    "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("id-vault",)),
+    **{c["helmChart"] + "/": InputOwner(units=("helm",))
        for c in MANIFEST["components"]},
     **dict.fromkeys(("tools/ci/deploy_helm.py", "tools/ci/install-helm.sh", "tools/ci/package-helm.sh"),
-                    InputOwner(units=("helm", "pipeline_tests"), runtime_tests=("contracts",))),
+                    InputOwner(units=("helm", "pipeline_tests"))),
     **dict.fromkeys(("tools/ci/deploy_compose.py", ".dockerignore"),
-                    InputOwner(units=("docker", "pipeline_tests"), runtime_tests=("contracts",))),
+                    InputOwner(units=("docker", "pipeline_tests"))),
     "tools/ci/web.py": InputOwner(units=("web", "pipeline_tests"), runtime_tests=("dashboard",)),
     "tools/ci/setup-function-sandbox.sh": InputOwner(units=("sandbox",)),
-    "tools/deploy/seccomp/": InputOwner(units=("deploy",), runtime_tests=("contracts",)),
-    "tools/deploy/docker/": InputOwner(units=("docker",), runtime_tests=("contracts",)),
-    "tools/deploy/observability/": InputOwner(runtime_tests=("contracts",)),
-    # Both deploy scripts feed crates/contracts/tests/architecture/ssot_guards.rs::
-    # edge_deployment_env_keys_are_registered_in_model.
+    "tools/deploy/seccomp/": InputOwner(units=("deploy",)),
+    "tools/deploy/docker/": InputOwner(units=("docker",)),
+    "tools/deploy/observability/": InputOwner(),
     # The deployment manifest and its shared parser feed both renderers.
     **dict.fromkeys(("tools/ci/deploy.py", "tools/ci/components.py", "tools/deploy/components.json"), InputOwner(
-        units=("deploy", "workflow", "affected_tests"), runtime_tests=("contracts",),
+        units=("deploy", "workflow", "affected_tests"),
     )),
-    "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",)),
+    "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests")),
     **dict.fromkeys(("tools/ci/deploy_release.py", "tools/ci/release.py"),
-                    InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",))),
+                    InputOwner(units=("deploy", "pipeline_tests"))),
     **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py",
                      "tools/ci/test_metrics.py"), InputOwner(units=("metrics_tests",))),
     "tools/ci/evidence.py": InputOwner(units=("pipeline_tests",)),
     **dict.fromkeys(("tools/ci/sticky_comment.cjs", "tools/ci/test_sticky_comment.mjs"),
                     InputOwner(units=("sticky_tests",))),
     "tools/ci/seccomp_profile.py": InputOwner(units=("deploy",)),
-    # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
-    "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests"), runtime_tests=("contracts",)),
+    "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests")),
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web", "workflow")),
     "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("docker",)),
     "apps/website/content/docs/tables-vector-rag.mdx": InputOwner(
-        runtime_tests=("contracts", "gamja", "gamja-gw-table", "table"),
+        runtime_tests=("gamja", "gamja-gw-table", "table"),
     ),
     "apps/website/tests/rag-guide.json": InputOwner(runtime_tests=("gamja", "gamja-gw-table", "table")),
-    "apps/website/content/docs/": InputOwner(runtime_tests=("contracts",)),
     "apps/website/": InputOwner(),
     "apps/csi/drivers/": InputOwner(packages=("gamja-csi",)),
     "docs/examples/": InputOwner(),
@@ -249,7 +243,43 @@ def resolve_edges(metadata: dict) -> None:
             raise ValueError("unresolved dependency")
     for pkg in workspace_packages(metadata):
         deps = nodes[pkg["id"]]["dependencies"]
-        pkg["dependencies"] = [{"name": names[key]} for key in deps if key in members]
+        pkg["workspace_deps"] = {names[key] for key in deps if key in members}
+
+
+def fixture_consumers(graph):
+    """Follow feature forwarding and normal dependencies. Dev edges end at the test owner."""
+    packages = workspace_packages(graph)
+    if not any(pkg["name"] == "contracts" and "test-support" in pkg["features"] for pkg in packages):
+        return None
+    users = {"contracts"}
+    active = {("contracts", "test-support")}
+    while True:
+        before = len(active)
+        for pkg in packages:
+            name = pkg["name"]
+            deps = pkg["dependencies"]
+            if "workspace_deps" in pkg and pkg["workspace_deps"] - {d["name"] for d in deps}:
+                return None
+            aliases = {d.get("rename") or d["name"]: d["name"] for d in deps}
+            for feature, refs in pkg["features"].items():
+                for ref in refs:
+                    alias, sep, key = ref.partition("/")
+                    edge = (aliases[alias.rstrip("?")], key) if sep else (name, ref)
+                    if edge in active:
+                        active.add((name, feature))
+            for dep in deps:
+                target = dep["name"]
+                features = [*dep["features"], None]
+                if dep["uses_default_features"]:
+                    features.append("default")
+                if any((target, feature) in active for feature in features):
+                    users.add(name)
+                    if dep["kind"] != "dev":
+                        active.add((name, None))
+            if (name, "default") in active:
+                users.add(name)
+        if len(active) == before:
+            return users if len(users) > 1 else None
 
 
 def select(paths, graphs, *, local=False, changed_only=False):
@@ -267,10 +297,25 @@ def select(paths, graphs, *, local=False, changed_only=False):
             name = pkg["name"]
             folder = Path(pkg["manifest_path"]).parent.relative_to(root).as_posix() + "/"
             folders[folder] = name
-            for dep in pkg["dependencies"]:
-                reverse.setdefault(dep["name"], set()).add(name)
+            for dep in pkg.get("workspace_deps", (d["name"] for d in pkg["dependencies"])):
+                reverse.setdefault(dep, set()).add(name)
+
+    shared = set()
+    fixture_paths = {path for path in paths if path.startswith("crates/contracts/src/test_support/")}
+    if fixture_paths:
+        for graph in graphs:
+            try:
+                users = fixture_consumers(graph)
+            except (KeyError, TypeError):
+                users = None
+            if not users:
+                shared.clear()
+                break
+            shared.update(users)
 
     for path in paths:
+        if shared and path in fixture_paths:
+            continue
         owner = input_owner(path)
         if owner:
             runtime.update(owner.runtime_tests)
@@ -304,6 +349,11 @@ def select(paths, graphs, *, local=False, changed_only=False):
                     reasons[dependent] = f"depends on {current}"
                     if local:
                         queue.append(dependent)
+    # Treat these as test roots only after production reverse expansion.
+    if shared:
+        for name in ({"contracts"} if changed_only else shared):
+            direct.add(name)
+            reasons.setdefault(name, "contracts test support")
     return direct, reasons, tests, runtime, unknown
 
 

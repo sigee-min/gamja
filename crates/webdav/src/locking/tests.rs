@@ -3,14 +3,12 @@ use super::*;
 use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
 use contracts::{
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ScanReq, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableScanPort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp, platform_specs::webdav_locks_spec,
+        AttributeValue, DeleteItemReq, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+        GetItemReq, GetItemResp, MAX_QUERY_LIMIT, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+        PutItemReq, QueryReq, QueryResp, ScanReq, TableId, TableName, TablePort, TableScanPort,
+        TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+        platform_specs::webdav_locks_spec,
     },
     test_support::MemTable,
 };
@@ -239,19 +237,13 @@ impl Records {
     }
 }
 
-impl TablePort for Records {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
+impl contracts::test_support::TestTablePort for Records {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.inner)
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.get_item_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         let probe = self.query_probe.lock().clone();
@@ -261,12 +253,6 @@ impl TablePort for Records {
             return probe.query(&self.inner, req);
         }
         self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         self.transact_write_calls.fetch_add(1, Ordering::AcqRel);
@@ -303,19 +289,8 @@ impl TablePort for Records {
         }
         self.inner.transact_write(req)
     }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(Records);
 
 impl PartitionDirectoryPort for Records {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {

@@ -1,11 +1,10 @@
 use contracts::{
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PlatformTableClient,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AbortTransactReq, BatchWriteReq, BatchWriteResp, CommitTransactReq, DeleteItemReq,
+        DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+        PutItemReq, PutItemResp, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp,
     },
     test_support::MemTable,
 };
@@ -22,24 +21,18 @@ impl PlatformTableEnsurePort for FailingWriteTable {
     }
 }
 
-impl TablePort for FailingWriteTable {
+impl contracts::test_support::TestTablePort for FailingWriteTable {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.0)
+    }
     fn put_item(&self, _req: &PutItemReq) -> Result<PutItemResp> {
         Err(Error::Io(std::io::Error::other("injected write failure")))
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.0.get_item(req)
     }
     fn update_item(&self, _req: &UpdateItemReq) -> Result<UpdateItemResp> {
         Err(Error::Io(std::io::Error::other("injected write failure")))
     }
     fn delete_item(&self, _req: &DeleteItemReq) -> Result<DeleteItemResp> {
         Err(Error::Io(std::io::Error::other("injected write failure")))
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.0.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.0.batch_get(req)
     }
     fn batch_write(&self, _req: &BatchWriteReq) -> Result<BatchWriteResp> {
         Err(Error::Io(std::io::Error::other("injected write failure")))
@@ -56,10 +49,8 @@ impl TablePort for FailingWriteTable {
     fn abort_transact(&self, _req: &AbortTransactReq) -> Result<()> {
         Err(Error::Io(std::io::Error::other("injected write failure")))
     }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.0.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(FailingWriteTable);
 
 pub(super) fn test_failing_write_tables() -> PlatformTableClient {
     let inner = Arc::new(FailingWriteTable(MemTable::new()));

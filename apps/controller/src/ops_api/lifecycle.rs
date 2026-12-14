@@ -160,8 +160,12 @@ pub(super) async fn handle_hooks_routes(
             if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
                 return resp;
             }
-            match consensus.store().list_hook_dlq() {
-                Ok(entries) => ok_json_arcs(&entries),
+            let query = match transport::http_json::parse_json_body(&req.body) {
+                Ok(q) => q,
+                Err(err) => return error_response(err),
+            };
+            match consensus.store().list_hook_dlq(query) {
+                Ok(page) => ok_json(&page),
                 Err(err) => error_response(err),
             }
         }

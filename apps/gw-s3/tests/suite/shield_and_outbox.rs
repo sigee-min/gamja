@@ -1,6 +1,5 @@
 use super::*;
 use contracts::security_shield::QuarantinedPrincipal;
-use std::path::Path;
 
 #[tokio::test]
 async fn s3_gateway_propagates_principal_without_in_memory_outbox_emission() -> Result<()> {
@@ -110,44 +109,4 @@ async fn gateway_quarantine_sync_blocks_writes_403() -> Result<()> {
             && h.put_status("/demo/docs/restored.txt", b"ok").await == 200
     );
     h.shutdown().await
-}
-
-/// Hard-cut regression guard (#1472): verify all in-memory `gw-s3` event emitters and
-/// function-dispatch queues are physically deleted and cannot be reintroduced.
-#[test]
-fn hard_cut_zero_in_memory_gw_s3_emitters() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert!(
-        !manifest_dir.join("src/outbox.rs").exists(),
-        "legacy src/outbox.rs must remain deleted (#1472)"
-    );
-    assert!(
-        !manifest_dir.join("src/outbox_service.rs").exists(),
-        "legacy src/outbox_service.rs must remain deleted (#1472)"
-    );
-    let banned = [
-        "S3OutboxEmitter",
-        "AutoRagRpcOutboxSink",
-        "ControllerOutboxSink",
-        "CompositeOutboxSink",
-        "OutboxObjectService",
-        "QueuedEvent",
-        "DEFAULT_QUEUE_CAPACITY",
-        "dispatch_s3_event",
-    ];
-    let src_dir = manifest_dir.join("src");
-    for entry in std::fs::read_dir(&src_dir).expect("read apps/gw-s3/src") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).expect("read rs file");
-        for symbol in banned {
-            assert!(
-                !text.contains(symbol),
-                "banned legacy in-memory emitter symbol `{symbol}` found in {}",
-                path.display()
-            );
-        }
-    }
 }

@@ -12,11 +12,8 @@ use common::{
     generate_kvstore_auth_token, mint_akia_key_in_ns,
 };
 use contracts::table::{
-    AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, CommitTransactReq,
-    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp, platform_specs::kvstore_pubsub_spec,
+    PutItemReq, PutItemResp, TableId, TableMetricsSnapshot, TablePort,
+    platform_specs::kvstore_pubsub_spec,
 };
 use gamja_gw_kvstore::{
     KvGatewayConfig,
@@ -921,7 +918,10 @@ struct GatedPublishTable {
     entered: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 }
 
-impl TablePort for GatedPublishTable {
+impl contracts::test_support::TestTablePort for GatedPublishTable {
+    fn unexpected_call(&self) -> model::Error {
+        unreachable!()
+    }
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
         let (release, wait) = tokio::sync::oneshot::channel();
         let gate_closed = || model::Error::backend_message("publish test gate closed");
@@ -930,50 +930,11 @@ impl TablePort for GatedPublishTable {
         self.inner.put_item(req)
     }
 
-    fn get_item(&self, _: &GetItemReq) -> model::Result<GetItemResp> {
-        unreachable!()
-    }
-
-    fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-        unreachable!()
-    }
-
-    fn delete_item(&self, _: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-        unreachable!()
-    }
-
-    fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
-        unreachable!()
-    }
-
-    fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
-        unreachable!()
-    }
-
-    fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-        unreachable!()
-    }
-
-    fn transact_write(&self, _: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-        unreachable!()
-    }
-
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> model::Result<PrepareTransactResp> {
-        unreachable!()
-    }
-
-    fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
-        unreachable!()
-    }
-
-    fn abort_transact(&self, _: &AbortTransactReq) -> model::Result<()> {
-        unreachable!()
-    }
-
     fn table_metrics(&self, _: TableId) -> model::Result<TableMetricsSnapshot> {
         unreachable!()
     }
 }
+contracts::test_support::impl_table_port!(GatedPublishTable);
 
 #[test]
 fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {

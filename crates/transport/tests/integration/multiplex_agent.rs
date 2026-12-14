@@ -11,13 +11,10 @@ use contracts::{
     replication::*,
     routing::{OwnerEpoch, ShardId},
     table::{
-        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-        BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-        Item, KeyAttribute, KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot,
-        PartitionRange, PlatformService, PrepareTransactReq, PrepareTransactResp,
-        ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, TableId,
-        TableMetricsSnapshot, TableName, TableOwnership, TablePort, TableSchema, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AttributeType, AttributeValue, Item, KeyAttribute, KeySchema, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformService, ProvisionedThroughput,
+        PutItemReq, PutItemResp, ReturnValues, TableId, TableMetricsSnapshot, TableName,
+        TableOwnership, TablePort, TableSchema,
     },
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
@@ -796,40 +793,10 @@ struct LoopbackTable {
     calls: AtomicUsize,
 }
 
-impl TablePort for LoopbackTable {
+impl contracts::test_support::TestTablePort for LoopbackTable {
     fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(PutItemResp { attributes: None })
-    }
-    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-        Err(Error::InvalidArgument("unused".into()))
     }
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         Ok(TableMetricsSnapshot {
@@ -838,6 +805,7 @@ impl TablePort for LoopbackTable {
         })
     }
 }
+contracts::test_support::impl_table_port!(LoopbackTable);
 
 impl LoopbackTable {
     fn schema(&self) -> TableSchema {

@@ -4,8 +4,8 @@
 use super::{controller_unavailable, now_ms, proxy_transport::ProxyTransport};
 use ::hooks::{HookDispatcherConfig, HookEngine};
 use contracts::events::{
-    CloudEvent, EventSeverity, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
-    HookUpsertRequest,
+    CloudEvent, EventSeverity, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqPage,
+    HookDlqQuery, HookUpsertRequest,
 };
 use model::{Error, Result};
 use serde::Deserialize;
@@ -37,7 +37,7 @@ pub trait OpsHooksBackend: Send + Sync {
         hook_id: &'a str,
         event: CloudEvent,
     ) -> HooksFuture<'a, HookDeliveryRecord>;
-    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>>;
+    fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage>;
     fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord>;
     fn record_synthetic_event(&self, event: CloudEvent);
 }
@@ -77,8 +77,8 @@ impl OpsHooksBackend for ControllerHooksBackend {
         })
     }
 
-    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        self.controller.list_hook_dlq()
+    fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
+        self.controller.list_hook_dlq(query)
     }
 
     fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {
@@ -119,7 +119,7 @@ impl OpsHooksBackend for UnavailableHooksBackend {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
-    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
+    fn list_hook_dlq(&self, _query: HookDlqQuery) -> Result<HookDlqPage> {
         Err(controller_unavailable())
     }
 
@@ -225,8 +225,8 @@ impl HooksClient {
         }))
     }
 
-    pub fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        self.backend.list_hook_dlq()
+    pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
+        self.backend.list_hook_dlq(query)
     }
 
     pub async fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
@@ -284,7 +284,7 @@ mod tests {
         fn delete_hook(&self, _: &str) -> Result<()> {
             unreachable!()
         }
-        fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
+        fn list_hook_dlq(&self, _: HookDlqQuery) -> Result<HookDlqPage> {
             unreachable!()
         }
         fn replay_hook_dlq<'a>(&'a self, _: &'a str) -> HooksFuture<'a, HookDeliveryRecord> {

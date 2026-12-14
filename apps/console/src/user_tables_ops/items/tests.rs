@@ -4,7 +4,7 @@ use super::{
 };
 use crate::user_table_codec::decode_cursor;
 use contracts::table::{
-    Item, KeyScalar, MAX_PARTITION_KEY_BYTES, TableKey, TablePort, TableScanPort, TableSchema,
+    Item, KeyScalar, MAX_PARTITION_KEY_BYTES, TableKey, TableScanPort, TableSchema,
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -42,16 +42,12 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         controller::ReplicaGroupRecord,
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
         table::{
-            AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
-            BatchWriteReq, BatchWriteResp, CommitTransactReq, CompactVectorsReq,
-            CompactVectorsResp, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-            HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq,
-            MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-            PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
-            ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-            StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TransactWriteReq,
-            TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
-            VectorSearchPort,
+            AbortTransactReq, AttributeType, AttributeValue, CommitTransactReq, CompactVectorsReq,
+            CompactVectorsResp, HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema,
+            MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
+            PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
+            ProvisionedThroughput, ScanReq, ScanResp, StreamConsumerPort, TableId,
+            TableMetricsSnapshot, TableName, VectorQueryReq, VectorQueryResp, VectorSearchPort,
         },
     };
     use std::{
@@ -75,33 +71,9 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
             Self { rows }
         }
     }
-    impl TablePort for SplitScanPort {
-        fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-            Err(Error::NotFound)
-        }
-        fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-            Err(Error::NotFound)
-        }
-        fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-            Err(Error::NotFound)
-        }
-        fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-            Err(Error::NotFound)
-        }
-        fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            Err(Error::NotFound)
+    impl contracts::test_support::TestTablePort for SplitScanPort {
+        fn unexpected_call(&self) -> model::Error {
+            Error::NotFound
         }
         fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
             Ok(())
@@ -113,6 +85,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
             Err(Error::NotFound)
         }
     }
+    contracts::test_support::impl_table_port!(SplitScanPort);
     impl TableScanPort for SplitScanPort {
         fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
             let start = req.exclusive_start_key.as_ref().and_then(|k| match &k.pk {

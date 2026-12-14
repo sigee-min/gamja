@@ -1304,53 +1304,56 @@ async fn d5a_timeout_aborts_fk_validation_and_index_preparation() {
 // Manual benchmark, not a timing assertion in the fast test profile. For the paired
 // baseline, compile this same benchmark with only check_timeout temporarily elided.
 // Use CARGO_PROFILE_DEV_OPT_LEVEL=3 (the test-fast-sync dev dependency forbids release builds).
-#[tokio::test]
-#[ignore = "manual paired optimized full-scan benchmark"]
-async fn d5a_full_scan_timeout_unset_benchmark() {
-    let cluster = K4RdbCluster::new(RdbConfig::default());
-    let session = K4RdbCluster::session("postgres");
-    let engine = &cluster.engine;
-    engine
-        .execute_statement(
-            &session,
-            "CREATE TABLE scan_rows (id INT PRIMARY KEY, value INT)",
-            &[],
-        )
-        .await
-        .unwrap();
-    for start in (0..20_000).step_by(500) {
-        let values = (start..start + 500)
-            .map(|i| format!("({i},{i})"))
-            .collect::<Vec<_>>()
-            .join(",");
+mod manual {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "manual paired optimized full-scan benchmark"]
+    async fn d5a_full_scan_timeout_unset_benchmark() {
+        let cluster = K4RdbCluster::new(RdbConfig::default());
+        let session = K4RdbCluster::session("postgres");
+        let engine = &cluster.engine;
         engine
             .execute_statement(
                 &session,
-                &format!("INSERT INTO scan_rows VALUES {values}"),
+                "CREATE TABLE scan_rows (id INT PRIMARY KEY, value INT)",
                 &[],
             )
             .await
             .unwrap();
-    }
-    let query = "SELECT id, value FROM scan_rows";
-    let mut samples = Vec::new();
-    for i in 0..55 {
-        let t0 = std::time::Instant::now();
-        let result = engine
-            .execute_statement(&session, query, &[])
-            .await
-            .unwrap();
-        let elapsed = t0.elapsed();
-        assert_eq!(result.rows.len(), 20_000);
-        std::hint::black_box(result);
-        if i >= 5 {
-            samples.push(elapsed.as_nanos());
+        for start in (0..20_000).step_by(500) {
+            let values = (start..start + 500)
+                .map(|i| format!("({i},{i})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            engine
+                .execute_statement(
+                    &session,
+                    &format!("INSERT INTO scan_rows VALUES {values}"),
+                    &[],
+                )
+                .await
+                .unwrap();
         }
+        let query = "SELECT id, value FROM scan_rows";
+        let mut samples = Vec::new();
+        for i in 0..55 {
+            let t0 = std::time::Instant::now();
+            let result = engine
+                .execute_statement(&session, query, &[])
+                .await
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(result.rows.len(), 20_000);
+            std::hint::black_box(result);
+            if i >= 5 {
+                samples.push(elapsed.as_nanos());
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "full scan median: {} ns; {} samples, 20000 rows each",
+            samples[samples.len() / 2],
+            samples.len()
+        );
     }
-    samples.sort_unstable();
-    println!(
-        "full scan median: {} ns; {} samples, 20000 rows each",
-        samples[samples.len() / 2],
-        samples.len()
-    );
 }

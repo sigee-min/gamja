@@ -1979,7 +1979,10 @@ mod aws_compat {
         release: Mutex<mpsc::Receiver<()>>,
     }
 
-    impl TablePort for AuditGate {
+    impl contracts::test_support::TestTablePort for AuditGate {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(self.inner.as_ref())
+        }
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
             // Fail immediately on the old inline path instead of deadlocking the test.
             if thread::current().id() == self.reactor {
@@ -1995,40 +1998,8 @@ mod aws_compat {
                 .unwrap();
             self.inner.put_item(req)
         }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.inner.get_item(req)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.inner.query(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            self.inner.delete_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            self.inner.transact_write(req)
-        }
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
-            self.inner.table_metrics(id)
-        }
     }
+    contracts::test_support::impl_table_port!(AuditGate);
 
     #[tokio::test(flavor = "current_thread")]
     async fn signed_kms_waits_for_audit_without_holding_the_reactor() -> Result<()> {

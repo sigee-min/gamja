@@ -1320,15 +1320,18 @@ fn delta_overlay_concurrent_group_commit_zero_copy_and_soft_watermark_lease_accu
     }
 }
 
-#[test]
-fn delta_overlay_bg_flush_drop_join_and_rpo0_recovery() {
-    sustained_flush_recovery(1_200, 16 * 1024);
-}
+mod scale {
+    use super::*;
+    #[test]
+    fn delta_overlay_bg_flush_drop_join_and_rpo0_recovery() {
+        sustained_flush_recovery(1_200, 16 * 1024);
+    }
 
-#[test]
-#[ignore = "heavy: real-fsync WAL soak"]
-fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
-    sustained_flush_recovery(20_000, 256 * 1024);
+    #[test]
+    #[ignore = "heavy: real-fsync WAL soak"]
+    fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
+        sustained_flush_recovery(20_000, 256 * 1024);
+    }
 }
 
 fn sustained_flush_recovery(total_ops: u32, threshold: usize) {

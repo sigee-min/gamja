@@ -469,165 +469,168 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
     node.shutdown()
 }
 
-#[test]
-fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let img = dir.path().join("online-gc.img");
-    drop(pool::Pool::create_image(
-        &img,
-        768 << 20,
-        volume::Limits::default(),
-    )?);
-    let (pki, is) = (test_pki(), img.to_str().unwrap());
-    let cfg = env_cfg(&[
-        ("GAMJA_NODE_ID", "agent-gc-1"),
-        ("GAMJA_DEVICES", is),
-        ("GAMJA_AGENT_BIND", "127.0.0.1:0"),
-        ("GAMJA_METRICS_BIND", "127.0.0.1:0"),
-        ("GAMJA_TLS_DIR", pki.tls_dir_str()),
-        ("GAMJA_AGENT_ALLOW_CONSOLE_ADMIN", "true"),
-        ("GAMJA_GC_INTERVAL_SECS", "300"),
-        ("GAMJA_GC_BANDWIDTH_MIB_S", "32"),
-        ("GAMJA_GC_SNAPSHOT_PIN_TTL_SECS", "900"),
-        ("GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS", "120"),
-    ])?;
-    assert_eq!(
-        (
-            cfg.gc.interval_secs,
-            cfg.gc.bandwidth_mib_s,
-            cfg.gc.snapshot_pin_ttl_secs,
-            cfg.gc.high_pressure_pin_ttl_secs
-        ),
-        (300, 32, 900, 120)
-    );
-    assert!(env_cfg(&[("GAMJA_DEVICE", is), ("GAMJA_TLS_DIR", pki.tls_dir_str())]).is_err());
-    assert!(
-        env_cfg(&[
+mod online_gc {
+    use super::*;
+    #[test]
+    fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("online-gc.img");
+        drop(pool::Pool::create_image(
+            &img,
+            768 << 20,
+            volume::Limits::default(),
+        )?);
+        let (pki, is) = (test_pki(), img.to_str().unwrap());
+        let cfg = env_cfg(&[
+            ("GAMJA_NODE_ID", "agent-gc-1"),
             ("GAMJA_DEVICES", is),
+            ("GAMJA_AGENT_BIND", "127.0.0.1:0"),
+            ("GAMJA_METRICS_BIND", "127.0.0.1:0"),
             ("GAMJA_TLS_DIR", pki.tls_dir_str()),
-            ("GAMJA_GC_SNAPSHOT_PIN_TTL_SECS", "60"),
-            ("GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS", "120")
-        ])
-        .is_err()
-    );
+            ("GAMJA_AGENT_ALLOW_CONSOLE_ADMIN", "true"),
+            ("GAMJA_GC_INTERVAL_SECS", "300"),
+            ("GAMJA_GC_BANDWIDTH_MIB_S", "32"),
+            ("GAMJA_GC_SNAPSHOT_PIN_TTL_SECS", "900"),
+            ("GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS", "120"),
+        ])?;
+        assert_eq!(
+            (
+                cfg.gc.interval_secs,
+                cfg.gc.bandwidth_mib_s,
+                cfg.gc.snapshot_pin_ttl_secs,
+                cfg.gc.high_pressure_pin_ttl_secs
+            ),
+            (300, 32, 900, 120)
+        );
+        assert!(env_cfg(&[("GAMJA_DEVICE", is), ("GAMJA_TLS_DIR", pki.tls_dir_str())]).is_err());
+        assert!(
+            env_cfg(&[
+                ("GAMJA_DEVICES", is),
+                ("GAMJA_TLS_DIR", pki.tls_dir_str()),
+                ("GAMJA_GC_SNAPSHOT_PIN_TTL_SECS", "60"),
+                ("GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS", "120")
+            ])
+            .is_err()
+        );
 
-    let node = AgentNode::start(cfg)?;
-    let (rpc, metrics, store) = (
-        node.rpc_addr(),
-        node.metrics_addr().unwrap(),
-        node.microstore_router().primary_shard().raw_store(),
-    );
-    let data_ds = DatasetId(
-        pki.catalog(rpc)?
-            .create(Create {
-                kind: ContainerKind::Bucket,
-                name: "data".into(),
-                read_only: false,
-                uid: None,
-                gid: None,
-                mode: None,
-                creation_token: None,
-            })?
-            .dataset,
-    );
-    let objs = pki.objects(rpc, 1, "user")?;
-    let adm = pki.admin(rpc)?;
+        let node = AgentNode::start(cfg)?;
+        let (rpc, metrics, store) = (
+            node.rpc_addr(),
+            node.metrics_addr().unwrap(),
+            node.microstore_router().primary_shard().raw_store(),
+        );
+        let data_ds = DatasetId(
+            pki.catalog(rpc)?
+                .create(Create {
+                    kind: ContainerKind::Bucket,
+                    name: "data".into(),
+                    read_only: false,
+                    uid: None,
+                    gid: None,
+                    mode: None,
+                    creation_token: None,
+                })?
+                .dataset,
+        );
+        let objs = pki.objects(rpc, 1, "user")?;
+        let adm = pki.admin(rpc)?;
 
-    let (mut dead, mut s) = (vec![0u8; 1_500_000], 0x1234_5678_9abc_def0u64);
-    for b in &mut dead {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        *b = s as u8;
-    }
-    let live = vec![0x42u8; 256 * 1024];
-    let dead_row_keys: Vec<Vec<u8>> = (0..dead.chunks(64 * 1024).count())
-        .map(|i| format!("test/gc-dead-seg/{i:02}").into_bytes())
-        .collect();
-    store.transaction(|tx| {
-        for (k, chunk) in dead_row_keys.iter().zip(dead.chunks(64 * 1024)) {
-            tx.put(k, chunk)?;
+        let (mut dead, mut s) = (vec![0u8; 1_500_000], 0x1234_5678_9abc_def0u64);
+        for b in &mut dead {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = s as u8;
         }
-        tx.append_bytes(&dead).map(|_| ())
-    })?;
-    objs.put_object(
-        data_ds,
-        "dead",
-        &mut std::io::Cursor::new(&dead),
-        ObjectCondition::Missing,
-        &[],
-    )?
-    .into_info();
-    let linfo = objs
-        .put_object_bytes(data_ds, "live", &live, ObjectCondition::Missing, &[])?
+        let live = vec![0x42u8; 256 * 1024];
+        let dead_row_keys: Vec<Vec<u8>> = (0..dead.chunks(64 * 1024).count())
+            .map(|i| format!("test/gc-dead-seg/{i:02}").into_bytes())
+            .collect();
+        store.transaction(|tx| {
+            for (k, chunk) in dead_row_keys.iter().zip(dead.chunks(64 * 1024)) {
+                tx.put(k, chunk)?;
+            }
+            tx.append_bytes(&dead).map(|_| ())
+        })?;
+        objs.put_object(
+            data_ds,
+            "dead",
+            &mut std::io::Cursor::new(&dead),
+            ObjectCondition::Missing,
+            &[],
+        )?
         .into_info();
-    let pinned = store.snapshot()?;
-    objs.delete_object(data_ds, "dead", ObjectCondition::Any)?;
-    store.transaction(|tx| {
-        for k in &dead_row_keys {
-            tx.delete(k)?;
-        }
-        Ok(())
-    })?;
-    let prt = node.pool_runtime().unwrap();
-    while prt.checkpoint(prt.checkpoint_batch_limit())? != 0 {}
-    drop(prt);
-    store.seal_active_data_segments()?;
-    let dry = adm.trigger_online_gc(OnlineGcRequest {
-        mark_timeout_ms: 10_000,
-        dry_run: true,
-    })?;
-    assert!(!dry.ran && dry.detail.contains("dry_run"));
-    let r1 = adm.trigger_online_gc(OnlineGcRequest {
-        mark_timeout_ms: 30_000,
-        dry_run: false,
-    })?;
-    assert!(
-        r1.ran
-            && r1.detail.contains("reclaimed_segments=0")
-            && store.queued_pending_free_segments() >= 1,
-        "{r1:?}"
-    );
-    let (c1, p1) = http_get(metrics, "/metrics")?;
-    assert!(
-        c1 == 200
-            && [
-                "gamja_gc_runs_total 1",
-                "gamja_gc_pending_free_segments ",
-                "gamja_gc_oldest_pinned_snapshot_age_seconds ",
-                "gamja_gc_adaptive_threshold_percent 50"
-            ]
-            .iter()
-            .all(|k| p1.contains(k))
-    );
+        let linfo = objs
+            .put_object_bytes(data_ds, "live", &live, ObjectCondition::Missing, &[])?
+            .into_info();
+        let pinned = store.snapshot()?;
+        objs.delete_object(data_ds, "dead", ObjectCondition::Any)?;
+        store.transaction(|tx| {
+            for k in &dead_row_keys {
+                tx.delete(k)?;
+            }
+            Ok(())
+        })?;
+        let prt = node.pool_runtime().unwrap();
+        while prt.checkpoint(prt.checkpoint_batch_limit())? != 0 {}
+        drop(prt);
+        store.seal_active_data_segments()?;
+        let dry = adm.trigger_online_gc(OnlineGcRequest {
+            mark_timeout_ms: 10_000,
+            dry_run: true,
+        })?;
+        assert!(!dry.ran && dry.detail.contains("dry_run"));
+        let r1 = adm.trigger_online_gc(OnlineGcRequest {
+            mark_timeout_ms: 30_000,
+            dry_run: false,
+        })?;
+        assert!(
+            r1.ran
+                && r1.detail.contains("reclaimed_segments=0")
+                && store.queued_pending_free_segments() >= 1,
+            "{r1:?}"
+        );
+        let (c1, p1) = http_get(metrics, "/metrics")?;
+        assert!(
+            c1 == 200
+                && [
+                    "gamja_gc_runs_total 1",
+                    "gamja_gc_pending_free_segments ",
+                    "gamja_gc_oldest_pinned_snapshot_age_seconds ",
+                    "gamja_gc_adaptive_threshold_percent 50"
+                ]
+                .iter()
+                .all(|k| p1.contains(k))
+        );
 
-    drop(pinned);
-    let r2 = adm.trigger_online_gc(OnlineGcRequest {
-        mark_timeout_ms: 30_000,
-        dry_run: false,
-    })?;
-    let st = adm.status()?;
-    assert!(
-        r2.ran
-            && r2.reclaimed_bytes >= volume::SEGMENT_BYTES
-            && st.disk.gc_runs_total == 2
-            && st.disk.gc_reclaimed_bytes_total >= volume::SEGMENT_BYTES
-            && st.disk.gc_adaptive_threshold_percent == 50
-    );
-    let (c2, p2) = http_get(metrics, "/metrics")?;
-    assert!(
-        c2 == 200
-            && p2.contains("gamja_gc_runs_total 2")
-            && p2.contains(&format!(
-                "gamja_gc_reclaimed_bytes_total {}",
-                st.disk.gc_reclaimed_bytes_total
-            ))
-            && p2.contains("gamja_gc_oldest_pinned_snapshot_age_seconds 0")
-    );
+        drop(pinned);
+        let r2 = adm.trigger_online_gc(OnlineGcRequest {
+            mark_timeout_ms: 30_000,
+            dry_run: false,
+        })?;
+        let st = adm.status()?;
+        assert!(
+            r2.ran
+                && r2.reclaimed_bytes >= volume::SEGMENT_BYTES
+                && st.disk.gc_runs_total == 2
+                && st.disk.gc_reclaimed_bytes_total >= volume::SEGMENT_BYTES
+                && st.disk.gc_adaptive_threshold_percent == 50
+        );
+        let (c2, p2) = http_get(metrics, "/metrics")?;
+        assert!(
+            c2 == 200
+                && p2.contains("gamja_gc_runs_total 2")
+                && p2.contains(&format!(
+                    "gamja_gc_reclaimed_bytes_total {}",
+                    st.disk.gc_reclaimed_bytes_total
+                ))
+                && p2.contains("gamja_gc_oldest_pinned_snapshot_age_seconds 0")
+        );
 
-    let mut got = Vec::new();
-    objs.get_range(&linfo, 0, linfo.size, &mut got)?;
-    assert_eq!(got, live);
-    drop(store);
-    node.shutdown()
+        let mut got = Vec::new();
+        objs.get_range(&linfo, 0, linfo.size, &mut got)?;
+        assert_eq!(got, live);
+        drop(store);
+        node.shutdown()
+    }
 }

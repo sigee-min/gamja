@@ -10,6 +10,12 @@ mod mem_files;
 mod mem_objects;
 #[cfg(feature = "table")]
 mod mem_table;
+#[cfg(feature = "table")]
+mod table_port;
+#[cfg(feature = "table")]
+pub use crate::impl_table_port;
+#[cfg(feature = "table")]
+pub use table_port::{HookedTable, TestTablePort};
 pub mod prop;
 #[cfg(feature = "control")]
 mod watch_delta;

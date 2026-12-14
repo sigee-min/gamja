@@ -122,7 +122,7 @@ impl HookEngine {
         validate_resolved_secret(req)?;
         Ok(RegisteredHook {
             incarnation,
-            config: req.to_masked_config(),
+            config: Arc::new(req.to_masked_config()),
             secret: req.secret.clone(),
             circuit: CircuitBreaker::new(self.config.circuit_breaker),
         })
@@ -140,7 +140,8 @@ impl HookEngine {
             // reuse the deleted registration's identity on a new upsert.
             hook.incarnation = getrandom::u64().map_err(|e| HookError::Internal(e.to_string()))?;
         }
-        let config = hook.config.clone();
+        let config = (*hook.config).clone();
+        state.enabled = None;
         state.hooks.insert(req.id.clone(), hook);
         Ok(config)
     }
@@ -163,6 +164,7 @@ impl HookEngine {
 
     pub fn remove_hook(&self, hook_id: &str) -> Result<bool> {
         let mut state = self.lock_state();
+        state.enabled = None;
         state.forget_hook(hook_id);
         Ok(state.hooks.remove(hook_id).is_some())
     }
@@ -172,7 +174,7 @@ impl HookEngine {
             .lock()
             .hooks
             .get(hook_id)
-            .map(|h| h.config.clone())
+            .map(|h| (*h.config).clone())
     }
 
     pub fn list_hooks(&self) -> Vec<HookConfig> {
@@ -180,7 +182,7 @@ impl HookEngine {
             .lock()
             .hooks
             .values()
-            .map(|h| h.config.clone())
+            .map(|h| (*h.config).clone())
             .collect()
     }
 
@@ -227,36 +229,63 @@ impl HookEngine {
         now_ms: u64,
         progress: P,
     ) -> Result<Vec<HookDispatchReport>> {
+        let mut reports = Vec::new();
+        self.fanout(event, now_ms, progress, Some(&mut reports))
+            .await?;
+        Ok(reports.into_iter().flatten().collect())
+    }
+
+    /// The outbox owns durable progress, so it need not retain an O(hooks)
+    /// report list while waiting for the last target.
+    pub async fn dispatch_outbox<P: DeliveryProgress>(
+        &self,
+        event: &CloudEvent,
+        now_ms: u64,
+        progress: P,
+    ) -> Result<()> {
+        self.fanout(event, now_ms, progress, None).await
+    }
+
+    async fn fanout<P: DeliveryProgress>(
+        &self,
+        event: &CloudEvent,
+        now_ms: u64,
+        progress: P,
+        mut ordered: Option<&mut Vec<Option<HookDispatchReport>>>,
+    ) -> Result<()> {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        // Snapshot registry order only. The delivery gate checks the current
-        // filter, dedup state and circuit when a slot becomes available.
-        let hook_ids: Vec<_> = self
-            .lock_state()
-            .hooks
-            .iter()
-            .filter(|(_, hook)| hook.config.enabled)
-            .map(|(id, hook)| (id.clone(), hook.incarnation))
-            .collect();
-        if hook_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
+        // Take one immutable registry image. Filter outside the lock and
+        // reserve only matches; the live gate still rechecks before sending.
+        let enabled = self.lock_state().enabled();
+        let mut pending = enabled.iter().enumerate();
         let mut failure = None;
-        let mut ordered = vec![None; hook_ids.len()];
-        let mut pending = hook_ids.into_iter().enumerate();
         let mut cancelled = false;
         let mut join_set = tokio::task::JoinSet::new();
-        let shared_event = Arc::new(event.clone());
+        let shared_event = std::cell::OnceCell::new();
 
         loop {
-            let available = if cancelled {
+            let mut available = if cancelled {
                 0
             } else {
                 MAX_CONCURRENT_FANOUT - join_set.len()
             };
-            for (idx, (hook_id, incarnation)) in pending.by_ref().take(available) {
+            while available > 0
+                && let Some((idx, (cfg, incarnation))) = pending.next()
+            {
+                if !Self::matches_hook(cfg, event) {
+                    if let Some(reports) = &mut ordered {
+                        reports.push(Some(HookDispatchReport::skipped_filter(&cfg.id)));
+                    }
+                    continue;
+                }
+                available -= 1;
+                if let Some(reports) = &mut ordered {
+                    reports.push(None);
+                }
+                let hook_id = cfg.id.clone();
+                let incarnation = *incarnation;
                 if let Err(err) = progress.check_active() {
                     failure.get_or_insert(err);
                     // Drain already admitted work without scheduling another target.
@@ -265,7 +294,7 @@ impl HookEngine {
                 }
                 let progress = progress.clone();
                 let engine = self.clone();
-                let event = Arc::clone(&shared_event);
+                let event = Arc::clone(shared_event.get_or_init(|| Arc::new(event.clone())));
                 join_set.spawn(async move {
                     engine
                         .dispatch_reserved(&hook_id, incarnation, &event, now_ms, progress)
@@ -279,7 +308,11 @@ impl HookEngine {
             match res.unwrap_or_else(|e| {
                 Err(HookError::Internal(format!("hook fanout task failed: {e}")))
             }) {
-                Ok((idx, report)) => ordered[idx] = Some(report),
+                Ok((idx, report)) => {
+                    if let Some(reports) = &mut ordered {
+                        reports[idx] = Some(report);
+                    }
+                }
                 Err(err) => {
                     failure.get_or_insert(err);
                 }
@@ -289,7 +322,7 @@ impl HookEngine {
         if let Some(err) = failure {
             return Err(err);
         }
-        Ok(ordered.into_iter().flatten().collect())
+        Ok(())
     }
 
     /// Deliver a test or targeted event to a specific hook, bypassing filter & dedup checks.

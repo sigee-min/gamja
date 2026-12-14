@@ -6,11 +6,8 @@ use contracts::{
     sqs::{CreateQueueReq, SqsPort},
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PlatformTableEnsurePort, QueryReq,
+        QueryResp, TablePort,
     },
 };
 use model::{Error, Result, cdc::Sketch};
@@ -301,13 +298,21 @@ impl BarrierTablePort {
     }
 }
 
+impl contracts::test_support::TestTablePort for BarrierTablePort {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(self.inner.as_ref())
+    }
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        let pause = self.before_delete.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.wait();
+            release.wait();
+        }
+        self.inner.delete_item(req)
+    }
+}
 impl TablePort for BarrierTablePort {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
+    contracts::test_support::impl_table_port!();
     fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
         self.inner.query_settled(req)
     }
@@ -328,41 +333,6 @@ impl TablePort for BarrierTablePort {
             }
         }
         Ok(resp)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        let pause = self.before_delete.lock().take();
-        if let Some((entered, release)) = pause {
-            entered.wait();
-            release.wait();
-        }
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
     }
 }
 

@@ -103,6 +103,18 @@ pub(crate) fn _validate_origin_url(origin: &str) -> bool {
     url::Url::parse(origin).is_ok()
 }
 
+pub(super) fn dlq_query(query: &str) -> model::Result<contracts::events::HookDlqQuery> {
+    let params = parse_query(query)?;
+    Ok(contracts::events::HookDlqQuery {
+        cursor: query_param(&params, "cursor").map(str::to_owned),
+        limit: query_param(&params, "limit")
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| model::Error::InvalidArgument("invalid DLQ limit".into()))?,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

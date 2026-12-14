@@ -48,22 +48,7 @@ export function FunctionSelect({
 
 export const rowStyle = 'flex flex-wrap items-center gap-3 border-b border-line px-3 py-3 text-xs';
 
-export function Pager({
-  page,
-  next,
-  go,
-}: {
-  page?: string;
-  next?: string;
-  go: (value?: string) => void;
-}) {
-  return page || next ? (
-    <div className="flex gap-2">
-      {page && <Button onClick={() => go()}>{t('pagination.first')}</Button>}
-      {next && <Button onClick={() => go(next)}>{t('pagination.next')}</Button>}
-    </div>
-  ) : null;
-}
+export { Pager } from '@/components/shared/CursorPager';
 
 export function Detail({
   api,

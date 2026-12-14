@@ -107,7 +107,7 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
         "/v1/ctrl/hooks/test",
         &json!({"hook_id": "ops-slack", "event": evt}),
     );
-    let dlq = admin.list_hook_dlq()?;
+    let dlq = admin.list_hook_dlq(Default::default())?.entries;
     code.store(200, Ordering::SeqCst);
     assert!(
         tr.status == 200
@@ -117,7 +117,7 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
                 == HookDeliveryStatus::DeadLetter
             && dlq.len() == 1
             && admin.replay_hook_dlq(&dlq[0].entry_id)?.status == HookDeliveryStatus::Delivered
-            && admin.list_hook_dlq()?.is_empty()
+            && admin.list_hook_dlq(Default::default())?.entries.is_empty()
     );
 
     admin.upsert_tenant_quota(&de(r#"{"tenant_id":"acme","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000000,"warn_at_pct":80}"#))?;

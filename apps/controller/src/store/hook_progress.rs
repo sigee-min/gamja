@@ -120,6 +120,10 @@ impl ControllerStore {
 pub(super) struct LoggedCommand<C> {
     #[serde(default, skip_serializing_if = "is_unversioned")]
     pub hook_identity_version: u8,
+    // Only the leader can authorize a development URL at staging. Historical
+    // entries without an explicit exception retain the strict policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_admitted: bool,
     #[serde(flatten)]
     pub command: C,
 }
@@ -133,18 +137,24 @@ impl<C> LoggedCommand<C> {
 }
 
 impl ControllerCommand {
-    pub(super) fn logged(&self) -> LoggedCommand<&Self> {
+    pub(super) fn logged(&self, allow_loopback: bool) -> LoggedCommand<&Self> {
         LoggedCommand {
             command: self,
-            hook_identity_version: u8::from(self.registers_hooks()),
+            hook_identity_version: u8::from(self.has_hook(&|_| true)),
+            loopback_admitted: allow_loopback
+                && self.has_hook(&|hook| {
+                    contracts::events::validate_hook_url(&hook.url).is_err()
+                        && contracts::events::validate_hook_url_with_loopback(&hook.url, true)
+                            .is_ok()
+                }),
         }
     }
 
-    fn registers_hooks(&self) -> bool {
+    fn has_hook(&self, matches: &impl Fn(&HookUpsertRequest) -> bool) -> bool {
         match self {
-            Self::UpsertHook { .. } => true,
-            Self::Batch { commands } => commands.iter().any(Self::registers_hooks),
-            Self::Deduplicated(d) => d.command.registers_hooks(),
+            Self::UpsertHook { hook, .. } => matches(hook),
+            Self::Batch { commands } => commands.iter().any(|command| command.has_hook(matches)),
+            Self::Deduplicated(d) => d.command.has_hook(matches),
             _ => false,
         }
     }

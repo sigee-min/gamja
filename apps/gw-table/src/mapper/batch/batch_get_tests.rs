@@ -122,7 +122,7 @@ impl TestTablePort for Port {
         Ok(result)
     }
 }
-impl_table_port!(Port);
+impl_table_port!(Port, scan);
 
 fn cluster(count: usize) -> (Arc<MapCluster<Port>>, Arc<Probe>) {
     let schema = make_schema(79, NAME, false, 0, 0);

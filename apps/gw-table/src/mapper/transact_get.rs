@@ -406,7 +406,7 @@ mod tests {
             Some(Arc::new(self.clone()))
         }
     }
-    impl_table_port!(MockGetPort);
+    impl_table_port!(MockGetPort, scan);
 
     impl VectorSearchPort for MockGetPort {
         fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {

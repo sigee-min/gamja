@@ -13,11 +13,8 @@ use contracts::{
     audit::HashChain,
     authz::LAMBDA_SERVICE_PRINCIPAL,
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp,
+        AttributeValue, DeleteItemReq, DeleteItemResp, PutItemReq, PutItemResp, QueryReq,
+        QueryResp, TableId, TablePort, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result, hex::encode as hex_encode, time::now_ms};
@@ -73,7 +70,10 @@ impl FailingTable {
     }
 }
 
-impl TablePort for FailingTable {
+impl contracts::test_support::TestTablePort for FailingTable {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(self.inner.as_ref())
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         self.check(req.table_id)?;
         if req.table_id == self.table {
@@ -84,9 +84,6 @@ impl TablePort for FailingTable {
             self.pause_once(PauseAt::AfterPut);
         }
         result
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         self.check(req.table_id)?;
@@ -108,28 +105,8 @@ impl TablePort for FailingTable {
         }
         self.inner.query(req)
     }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(FailingTable);
 
 struct Replicas {
     a: TestVaultHandle,

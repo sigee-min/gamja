@@ -63,7 +63,7 @@ impl TestTablePort for MockPart {
         Some(Arc::new(self.clone()))
     }
 }
-impl_table_port!(MockPart);
+impl_table_port!(MockPart, scan);
 
 impl VectorSearchPort for MockPart {
     fn vector_query(&self, r: &VectorQueryReq) -> Result<VectorQueryResp> {
@@ -541,7 +541,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
             Some(Arc::new(self.clone()))
         }
     }
-    impl_table_port!(SlowPort);
+    impl_table_port!(SlowPort, scan);
 
     impl VectorSearchPort for SlowPort {
         fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {

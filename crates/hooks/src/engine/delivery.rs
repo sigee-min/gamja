@@ -22,7 +22,7 @@ pub(super) enum Mode {
 }
 
 enum HookGateOutcome {
-    Deliver(Box<HookConfig>, Option<SecretString>, u64),
+    Deliver(std::sync::Arc<HookConfig>, Option<SecretString>, u64),
     SkippedFilter,
     SuppressedDedup,
     SkippedCircuitOpen(u64),
@@ -174,7 +174,7 @@ impl HookEngine {
             return Ok(HookGateOutcome::SkippedCircuitOpen(hook_mut.incarnation));
         }
         Ok(HookGateOutcome::Deliver(
-            Box::new(hook_mut.config.clone()),
+            hook_mut.config.clone(),
             hook_mut.secret.clone(),
             hook_mut.incarnation,
         ))

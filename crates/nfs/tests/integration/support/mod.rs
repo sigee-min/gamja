@@ -5,14 +5,11 @@ use contracts::{
         DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
     },
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
+        AttributeValue, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_QUERY_LIMIT,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableMetricsSnapshot, TableName,
-        TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, platform_specs::nfs_leases_spec,
+        PlatformTableEnsurePort, PutItemReq, PutItemResp, ReturnValues, ScanReq, TableId,
+        TableName, TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp,
+        platform_specs::nfs_leases_spec,
     },
     test_support::MemTable,
 };
@@ -111,31 +108,16 @@ impl MemoryTableStore {
     }
 }
 
-impl TablePort for MemoryTableStore {
+impl contracts::test_support::TestTablePort for MemoryTableStore {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.inner)
+    }
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
         let resp = self.inner.put_item(req)?;
         if self.fail_after_apply.swap(false, Ordering::SeqCst) {
             return Err(model::Error::OutcomeUnknown("lost reply".into()));
         }
         Ok(resp)
-    }
-    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-        self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
         let resp = self.inner.transact_write(req)?;
@@ -144,22 +126,8 @@ impl TablePort for MemoryTableStore {
         }
         Ok(resp)
     }
-    fn prepare_transact_item(
-        &self,
-        req: &PrepareTransactReq,
-    ) -> model::Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(MemoryTableStore);
 
 impl PartitionDirectoryPort for MemoryTableStore {
     fn get_table_schema(&self, table_id: TableId) -> model::Result<TableSchema> {

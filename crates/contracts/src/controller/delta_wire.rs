@@ -301,8 +301,7 @@ impl SnapshotResyncCursor {
 /// `1..=MAX_HEARTBEAT_BATCH` for future rack/zone relays).
 ///
 /// The v1 wire contract intentionally omits any self-reported sender identity field and binds
-/// reporter identity strictly to the authenticated mTLS SPIFFE peer (`PeerPrincipal`) per the
-/// WP4a security invariant (`ssot_guards.rs`) and issue #684 v1 contract alignment.
+/// reporter identity to the authenticated mTLS SPIFFE peer (`PeerPrincipal`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatBatchRequest {

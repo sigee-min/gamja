@@ -396,15 +396,18 @@ fn encode_five_million_row(schema_version: u64, id: i64, body: &[u8]) -> Vec<u8>
     .unwrap()
 }
 
-#[tokio::test]
-async fn data_api_max_rows_and_max_bytes_cap() {
-    result_cap::<100_000>().await;
-}
+mod scale {
+    use super::*;
+    #[tokio::test]
+    async fn data_api_max_rows_and_max_bytes_cap() {
+        result_cap::<100_000>().await;
+    }
 
-#[tokio::test]
-#[ignore = "heavy: five million rows"]
-async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
-    result_cap::<5_000_000>().await;
+    #[tokio::test]
+    #[ignore = "heavy: five million rows"]
+    async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
+        result_cap::<5_000_000>().await;
+    }
 }
 
 async fn result_cap<const TOTAL_ROWS: usize>() {

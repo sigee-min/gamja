@@ -109,7 +109,7 @@ impl TestTablePort for MockHybrid {
         }))
     }
 }
-impl_table_port!(MockHybrid);
+impl_table_port!(MockHybrid, scan);
 
 impl VectorSearchPort for MockHybrid {
     fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {

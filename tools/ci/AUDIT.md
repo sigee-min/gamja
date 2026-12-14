@@ -105,7 +105,7 @@ Compared with fc8e15c94 on main, which has four workflows, 790 lines in CI and 2
 | seccomp_profile.py | check_compose_seccomp, fetch_upstream, main, render |
 | smoke_edge.sh | assert_admin_login_and_mutation, assert_control_and_isolation, assert_edge_metric, assert_gamja_up_lifecycle, assert_kvstore_tls_route, assert_pgwire_tls_route, assert_plaintext_rejected, assert_public_tls_hostname, assert_routes, assert_stack_running, build_images, check_images, cleanup, compose, dump_diagnostics, dump_unhealthy_probes, edge_counter, export_edge_bundles, fail, init_run, internal_http_get, log, main, route, set_env, start_stack, via_edge_control, write_env |
 | targets.py | archive_path, binary_ids, cargo_groups, consumer_targets, fast_targets, fixture_targets, inventory, needs_sandbox, shard_units |
-| tiers.py | budgets, cases, check_heavy, executed, heavy_cases, validate_inventory |
+| tiers.py | budgets, cases, executed, modules, validate_inventory |
 | timing.py | _phase_sum, checked_seconds, cmd_measure, cmd_seed_timings, load_timings, measure_timings, parse_job_log, parse_junit_stats, profile_costs, scoped_timings, seed_packages, validate_timings, write_timings |
 | web.py | build, execute |
 | workflow_checks.py | _action_steps, _block_lines, expanded_job_counts, job_blocks, validate_archive_config, validate_compiler_cache, validate_metrics_partition, validate_workflow_ssot, workflow_env, workflow_steps |

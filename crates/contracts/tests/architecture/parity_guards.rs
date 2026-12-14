@@ -2,7 +2,7 @@
 //! 1. Web <-> Rust `x-gamja-*` HTTP header parity (`crates/dashboard/web/src` <-> `crates/contracts/src/headers.rs`)
 //! 2. `.config/nextest.toml` `profile.fast` <-> `profile.durability` exact complement & scheduling invariants
 
-use super::{MAX_SOURCE_BYTES, extract_production_lines, strip_rust_comments, workspace_root};
+use super::{MAX_SOURCE_BYTES, workspace_root};
 use std::{
     collections::BTreeSet,
     fs,
@@ -20,18 +20,10 @@ const NEXTEST_DUR_END: &str = "# END GENERATED: durability.default-filter";
 
 /// Parse every `pub const ...: &str = "x-gamja-...";` value from `crates/contracts/src/headers.rs`.
 fn parse_canonical_gamja_headers(headers_src: &str) -> BTreeSet<String> {
-    let prod = extract_production_lines(headers_src);
-    let cleaned = strip_rust_comments(&prod);
-    let joined: String = cleaned
-        .iter()
-        .map(|(_, l)| l.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let mut out = BTreeSet::new();
-    for stmt in joined.split(';') {
+    for stmt in headers_src.lines() {
         let s = stmt.trim();
-        if !s.contains("pub const ") || !s.contains("&str") {
+        if !s.starts_with("pub const ") || !s.contains("&str") {
             continue;
         }
         let Some((_, rhs)) = s.split_once('=') else {

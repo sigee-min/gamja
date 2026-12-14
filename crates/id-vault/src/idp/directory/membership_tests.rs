@@ -7,72 +7,26 @@ use contracts::{
     test_support::MemTable,
 };
 
-struct ShortPages {
-    rows: MemTable,
-    page_size: usize,
-    fail_after_first: bool,
-}
-
-impl TablePort for ShortPages {
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        if req.index_name.is_some() {
-            return self.rows.query(req);
-        }
-        assert!(req.consistent_read && req.scan_index_forward);
-        if self.fail_after_first && req.exclusive_start_key.is_some() {
-            return Err(Error::backend_message("injected continuation failure"));
-        }
-        self.rows.query(&QueryReq {
-            limit: req.limit.min(self.page_size),
-            ..req.clone()
-        })
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.rows.get_item(req)
-    }
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.rows.put_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.rows.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.rows.delete_item(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.rows.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.rows.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.rows.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.rows.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.rows.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.rows.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.rows.table_metrics(table_id)
-    }
-}
-
 async fn directory(page_size: usize, fail_after_first: bool) -> Result<DirectoryService> {
     let fixture = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([9; 32]))).await?;
     let mut dir = fixture.svc.dir.clone();
     let rows = MemTable::new();
     rows.create_table(&idp_directory_spec().to_table_schema(dir.store.ids.idp_directory, 1)?)?;
-    dir.store.table = Arc::new(ShortPages {
-        rows,
-        page_size,
-        fail_after_first,
-    });
+    dir.store.table = Arc::new(
+        contracts::test_support::HookedTable::new(Arc::new(rows)).on_query(move |rows, req| {
+            if req.index_name.is_some() {
+                return rows.query(req);
+            }
+            assert!(req.consistent_read && req.scan_index_forward);
+            if fail_after_first && req.exclusive_start_key.is_some() {
+                return Err(Error::backend_message("injected continuation failure"));
+            }
+            rows.query(&QueryReq {
+                limit: req.limit.min(page_size),
+                ..req.clone()
+            })
+        }),
+    );
     for user in ["u", "v"] {
         let input =
             serde_json::json!({"tenant":"t","user_id":user,"email":format!("{user}@example.com")});

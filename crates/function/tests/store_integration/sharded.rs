@@ -147,17 +147,16 @@ impl PlatformTableEnsurePort for ShardedTables {
     }
 }
 
-impl TablePort for ShardedTables {
+impl contracts::test_support::TestTablePort for ShardedTables {
+    fn unexpected_call(&self) -> model::Error {
+        unreachable!()
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         self.engine(req.table_id).put_item(req)
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.engine(req.table_id).get_item(req)
-    }
-
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        unreachable!()
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
@@ -186,10 +185,6 @@ impl TablePort for ShardedTables {
             );
         }
         Ok(BatchGetResp { tables })
-    }
-
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        unreachable!()
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -264,22 +259,11 @@ impl TablePort for ShardedTables {
         })
     }
 
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        unreachable!()
-    }
-
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        unreachable!()
-    }
-
-    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-        unreachable!()
-    }
-
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.engine(table_id).table_metrics(table_id)
     }
 }
+contracts::test_support::impl_table_port!(ShardedTables);
 
 fn service(
     tables: Arc<ShardedTables>,

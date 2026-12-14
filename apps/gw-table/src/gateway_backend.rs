@@ -591,7 +591,7 @@ mod tests {
     }
 
     impl TestTablePort for SchemaProbePort {}
-    impl_table_port!(SchemaProbePort);
+    impl_table_port!(SchemaProbePort, scan);
 
     impl VectorSearchPort for SchemaProbePort {
         fn vector_query(&self, req: &VectorQueryReq) -> model::Result<VectorQueryResp> {
@@ -817,7 +817,7 @@ mod tests {
                 })
             }
         }
-        impl_table_port!(ClusterPort);
+        impl_table_port!(ClusterPort, scan);
 
         impl VectorSearchPort for ClusterPort {
             fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
@@ -1170,7 +1170,7 @@ mod tests {
         }
 
         impl TestTablePort for DirectDdlPort {}
-        impl_table_port!(DirectDdlPort);
+        impl_table_port!(DirectDdlPort, scan);
 
         impl VectorSearchPort for DirectDdlPort {
             fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
@@ -1391,7 +1391,7 @@ mod tests {
                 }
             }
         }
-        impl_table_port!(GroupScopedPort);
+        impl_table_port!(GroupScopedPort, scan);
         impl VectorSearchPort for GroupScopedPort {
             fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
                 Err(Error::NotFound)

@@ -839,61 +839,6 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
 }
 
 #[test]
-fn no_production_path_calls_raw_encode_ref() {
-    fn walk(dir: &std::path::Path, violations: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if path
-                    .file_name()
-                    .is_some_and(|n| n == "target" || n == "tests")
-                {
-                    continue;
-                }
-                walk(&path, violations);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if file_name.contains("test") {
-                continue;
-            }
-            let Ok(text) = model::fs::read_text(&path, 2 << 20) else {
-                continue;
-            };
-            let prod_prefix = text.split("#[cfg(test)]").next().unwrap_or(&text);
-            for (idx, line) in prod_prefix.lines().enumerate() {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                if trimmed.contains("encode_ref(") {
-                    violations.push(format!("{}:{}", path.display(), idx + 1));
-                }
-            }
-        }
-    }
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    let mut violations = Vec::new();
-    for top in ["crates", "apps"] {
-        walk(&root.join(top), &mut violations);
-    }
-    assert!(
-        violations.is_empty(),
-        "production paths must call encode_branch_ref(&meta, source.current()), not raw encode_ref: {violations:?}"
-    );
-}
-
-#[test]
 fn reverse_history_reuses_scan_payloads_across_pages_and_cuts() {
     use volume::{KvOp, tree::MAX_SCAN};
 

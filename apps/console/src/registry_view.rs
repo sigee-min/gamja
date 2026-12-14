@@ -287,12 +287,8 @@ mod tests {
     use super::*;
     use contracts::{
         table::{
-            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
-            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort,
-            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            AttributeValue, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+            PlatformTableEnsurePort, QueryReq, QueryResp, TablePort,
         },
         test_support::MemTable,
     };
@@ -371,18 +367,9 @@ mod tests {
         }
     }
 
-    impl TablePort for StubTables {
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            self.inner.put_item(req)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.inner.get_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            self.inner.delete_item(req)
+    impl contracts::test_support::TestTablePort for StubTables {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(&self.inner)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
             if req.index_name.is_none()
@@ -408,28 +395,8 @@ mod tests {
             }
             self.inner.query(req)
         }
-        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            self.inner.transact_write(req)
-        }
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
     }
+    contracts::test_support::impl_table_port!(StubTables);
 
     #[test]
     fn collect_usage_parallel_preserves_order_and_partial_errors() -> Result<()> {

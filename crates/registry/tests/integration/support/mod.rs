@@ -2,14 +2,12 @@ use bytes::Bytes;
 use contracts::{
     ObjectCloning, ObjectService,
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, MAX_QUERY_LIMIT,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableKey, TableMetricsSnapshot,
-        TableName, TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp,
+        AttributeValue, BatchWriteReq, BatchWriteResp, DeleteItemReq, DeleteItemResp,
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, KeyScalar,
+        MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+        PlatformTableClient, PlatformTableEnsurePort, PutItemReq, PutItemResp, QueryReq,
+        ReturnValues, ScanReq, TableId, TableKey, TableName, TablePort, TableScanPort, TableSchema,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{
             registry_gc_spec, registry_manifests_spec, registry_repos_spec, registry_tags_spec,
             registry_uploads_spec,
@@ -339,15 +337,15 @@ impl PoolTables {
     }
 }
 
-impl TablePort for PoolTables {
+impl contracts::test_support::TestTablePort for PoolTables {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.inner)
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         let _g = self.flush_lock.lock();
         let res = self.inner.put_item(req)?;
         self.flush();
         Ok(res)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         let _g = self.flush_lock.lock();
@@ -361,12 +359,6 @@ impl TablePort for PoolTables {
         self.flush();
         Ok(res)
     }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
         let _g = self.flush_lock.lock();
         let res = self.inner.batch_write(req)?;
@@ -379,19 +371,8 @@ impl TablePort for PoolTables {
         self.flush();
         Ok(res)
     }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(PoolTables);
 
 impl PartitionDirectoryPort for PoolTables {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {

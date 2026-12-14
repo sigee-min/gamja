@@ -1201,9 +1201,9 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
     use contracts::{
         replication::ReplicaGroupId,
         table::{
-            AttributeType, DeleteItemReq, GlobalSecondaryIndex, KeyAttribute, KeyCondition,
-            KeySchema, PartitionDirectorySnapshot, PartitionRange, Projection,
-            ProvisionedThroughput, QueryReq, UpdateExpr, UpdateItemReq, gsi_partition_index,
+            AttributeType, GlobalSecondaryIndex, KeyAttribute, KeyCondition, KeySchema,
+            PartitionDirectorySnapshot, PartitionRange, Projection, ProvisionedThroughput,
+            QueryReq, UpdateExpr, UpdateItemReq, gsi_partition_index,
         },
     };
     use gamja_agent::table_runtime::{GsiPartitionRouter, GsiPartitionTarget, RoutedGsiRecordSink};
@@ -1221,60 +1221,16 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         query_calls: Arc<AtomicUsize>,
     }
 
-    impl TablePort for CountingTablePort {
-        fn put_item(&self, req: &PutItemReq) -> Result<contracts::table::PutItemResp> {
-            self.inner.put_item(req)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<contracts::table::GetItemResp> {
-            self.inner.get_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<contracts::table::UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<contracts::table::DeleteItemResp> {
-            self.inner.delete_item(req)
+    impl contracts::test_support::TestTablePort for CountingTablePort {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(self.inner.as_ref())
         }
         fn query(&self, req: &QueryReq) -> Result<contracts::table::QueryResp> {
             self.query_calls.fetch_add(1, Ordering::AcqRel);
             self.inner.query(req)
         }
-        fn batch_get(
-            &self,
-            req: &contracts::table::BatchGetReq,
-        ) -> Result<contracts::table::BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(
-            &self,
-            req: &contracts::table::BatchWriteReq,
-        ) -> Result<contracts::table::BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(
-            &self,
-            req: &contracts::table::TransactWriteReq,
-        ) -> Result<contracts::table::TransactWriteResp> {
-            self.inner.transact_write(req)
-        }
-        fn prepare_transact_item(
-            &self,
-            req: &contracts::table::PrepareTransactReq,
-        ) -> Result<contracts::table::PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(
-            &self,
-            table_id: TableId,
-        ) -> Result<contracts::table::TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
     }
+    contracts::test_support::impl_table_port!(CountingTablePort);
 
     struct TwoNodeGsiRouter {
         local_group: ReplicaGroupId,

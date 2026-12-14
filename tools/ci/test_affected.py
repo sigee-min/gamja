@@ -170,8 +170,8 @@ class CiScopeTest(unittest.TestCase):
 
     def test_declared_runtime_and_package_owners(self):
         for path, owners in (
-            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
-            ("tools/deploy/docker/compose.yaml", ["contracts"]),
+            ("tools/deploy/helm/templates/ingress.yaml", ["id-vault"]),
+            ("tools/deploy/docker/compose.yaml", []),
             ("apps/csi/drivers/block/Makefile", ["gamja-csi"]),
             ("crates/dashboard/web/src/App.tsx", ["dashboard"]),
         ):
@@ -183,12 +183,13 @@ class CiScopeTest(unittest.TestCase):
 
     def test_missing_runtime_test_owner_fails_closed(self) -> None:
         for missing_pkg, path in (
-            ("contracts", "tools/deploy/docker/compose.yaml"),
+            ("dashboard", "crates/dashboard/web/src/App.tsx"),
             ("id-vault", "tools/deploy/helm/templates/ingress.yaml"),
-            ("contracts", "tools/ci/deploy.py"),
-            ("contracts", "tools/ci/smoke_edge.sh"),
+            ("gamja", "apps/website/content/docs/tables-vector-rag.mdx"),
+            ("gamja-gw-table", "apps/website/tests/rag-guide.json"),
         ):
-            metadata = _metadata()
+            metadata = affected.load_workspace_metadata()
+            self.assertFalse(affected.ci_scope([path], metadata)["fallback"])
             metadata["packages"] = [p for p in metadata["packages"] if p["name"] != missing_pkg]
             metadata["workspace_members"] = [p["id"] for p in metadata["packages"]]
             scope = affected.ci_scope([path], metadata)
@@ -196,9 +197,9 @@ class CiScopeTest(unittest.TestCase):
 
     def test_local_non_ci_deploy_and_smoke_select_runtime_tests_without_reverse_closure(self) -> None:
         for path, expected in (
-            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
-            ("tools/ci/deploy.py", ["contracts"]),
-            ("tools/ci/smoke_edge.sh", ["contracts"]),
+            ("tools/deploy/helm/templates/ingress.yaml", ["id-vault"]),
+            ("tools/ci/deploy.py", []),
+            ("tools/ci/smoke_edge.sh", []),
             ("tools/ci/seccomp_profile.py", []),
         ):
             fallback, direct, affected_pkgs, _all_names = affected.compute_affected(
@@ -228,6 +229,36 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.metadata = affected.load_workspace_metadata()
+
+    def test_shared_contract_fixtures(self):
+        fixture = "crates/contracts/src/test_support/table_port.rs"
+        packages = affected.workspace_packages(self.metadata)
+        direct = {p["name"] for p in packages if any(
+            d["name"] == "contracts" and "test-support" in d["features"] for d in p["dependencies"]
+        )}
+        # gw-rdb reaches contracts/test-support via gateway-kit. Bench runs on main.
+        expected = (direct | {"contracts", "gamja-gw-rdb"}) - {targets.METRICS_PACKAGE}
+        for path in (fixture, "crates/contracts/src/test_support/deleted.rs"):
+            scope = affected.ci_scope([path], self.metadata)
+            self.assertEqual(set(scope["test_packages"]), expected)
+            self.assertIn("lib", scope["targets"]["contracts"])
+            self.assertIn("test:integration", scope["targets"]["gamja-agent"])
+            self.assertFalse(scope["fallback"])
+
+        old = json.loads(json.dumps(self.metadata))
+        hooks = next(p for p in old["packages"] if p["name"] == "hooks")
+        hooks["dependencies"].append(dict(name="contracts", kind="dev", features=["test-support"],
+                                          uses_default_features=False))
+        mixed = affected.ci_scope([fixture, "crates/hooks/tests/only.rs"], self.metadata, base_metadata=old)
+        self.assertEqual(set(mixed["test_packages"]), expected | {"hooks"})
+
+        production = "crates/contracts/src/lib.rs"
+        broad = set(affected.ci_scope([production], self.metadata)["test_packages"])
+        self.assertTrue(broad - expected)
+        mixed = affected.ci_scope([fixture, production], self.metadata)
+        self.assertTrue(broad | expected <= set(mixed["test_packages"]))
+        del hooks["dependencies"][-1]["features"]
+        self.assertEqual(set(affected.ci_scope([fixture], old)["test_packages"]), broad)
 
     def test_directory_entry_point_owns_its_sibling_modules(self):
         scope = affected.ci_scope(["crates/sqs/tests/catalog_delete_race/support.rs"], self.metadata)
@@ -259,6 +290,29 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                 self.assertNotIn("--bin", flags)
             else:
                 self.assertEqual(packages, ["volume"])
+
+    def test_deployment_and_website_owners(self):
+        for path, units, packages in (
+            ("tools/deploy/helm/templates/ingress.yaml", ("helm",), ("id-vault",)),
+            ("tools/deploy/helm/values.yaml", ("helm",), ()),
+            ("tools/ci/deploy_helm.py", ("helm", "pipeline_tests"), ()),
+            ("tools/ci/deploy_compose.py", ("docker", "pipeline_tests"), ()),
+            ("tools/deploy/seccomp/profile.json", ("deploy",), ()),
+            ("tools/deploy/docker/compose.yaml", ("docker",), ()),
+            ("tools/deploy/observability/metrics.yaml", (), ()),
+            ("tools/deploy/components.json", ("deploy", "workflow", "affected_tests"), ()),
+            ("tools/ci/deploy_edge.py", ("deploy", "pipeline_tests"), ()),
+            ("tools/ci/deploy_release.py", ("deploy", "pipeline_tests"), ()),
+            ("tools/ci/smoke_edge.sh", ("docker", "workflow", "affected_tests"), ()),
+            ("apps/website/content/docs/guide.mdx", (), ()),
+            ("apps/website/content/docs/tables-vector-rag.mdx", (), ("gamja", "gamja-gw-table", "table")),
+        ):
+            with self.subTest(path=path):
+                owner = affected.input_owner(path)
+                self.assertEqual(owner.units, units)
+                scope = affected.ci_scope([path], self.metadata)
+                self.assertFalse(scope["fallback"])
+                self.assertEqual(scope["test_packages"], list(packages))
 
     def test_tool_owners_and_shard_outputs(self):
         for path, tools in (
@@ -312,7 +366,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("apps/gw-s3/tests/suite/edge.rs", ["lib"]),
             ("crates/stack/tests/fixtures/shop.toml", ["test:spec"]),
             ("crates/function/tests/support/esm_tables.rs", ["test:esm_hardening", "test:esm_integration"]),
-            ("crates/contracts/tests/architecture/ssot_guards.rs", ["test:architecture"]),
+            ("crates/contracts/tests/architecture/parity_guards.rs", ["test:architecture"]),
         ):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual(list(scope["targets"].values()), [expected])
@@ -784,8 +838,8 @@ class PlanGoldenTest(unittest.TestCase):
             (["docs/howto.md"], set()),
             (["apps/leaf/src/old.rs", "crates/tool/src/new.rs"], {"leaf", "tool"}),
             (["crates/dashboard/web/src/index.ts", "apps/leaf/src/main.rs"], {"leaf", "dashboard"}),
-            (["tools/deploy/helm/values.yaml"], {"contracts", "deploy"}),
-            (["tools/deploy/docker/compose.yaml"], {"contracts", "deploy"}),
+            (["tools/deploy/helm/values.yaml"], {"deploy"}),
+            (["tools/deploy/docker/compose.yaml"], {"deploy"}),
         ]
         for paths, expected in cases:
             with self.subTest(paths=paths):
