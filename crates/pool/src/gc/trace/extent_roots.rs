@@ -156,7 +156,7 @@ fn visit_branch_owned_extent_roots(
     crate::branch::visit_branch_owned_receipts(source, pinned, &mut |root| {
         emit_receipt_extents(source, ExtentRootDomain::Branch, root, sink)
     })?;
-    // Also trace cold block frame ExtentPtrs residing inside `\x82br/`, `\x82branch_hist/`, `\x82branch_ohist/`.
+    // Also trace cold block frame ExtentPtrs residing inside `\x82br/`, `\x82branch_hi2/`, `\x82branch_oh2/`.
     scan_prefix_paged(source, bkeys::OVERLAY).visit(|key, val| {
         if let Ok((_, uk)) = bkeys::decode_branch_overlay_key(key)
             && let OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
@@ -173,7 +173,7 @@ fn visit_branch_owned_extent_roots(
     scan_prefix_paged(source, bkeys::HIST).visit(|key, val| {
         if let Ok((uk, _)) = bkeys::decode_branch_hist_key(key)
             && let OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
-            && let Some(ptr) = crate::block::tier::decode_cold_frame_ptr(uk, raw)?
+            && let Some(ptr) = crate::block::tier::decode_cold_frame_ptr(&uk, raw)?
         {
             ptr.validate()?;
             sink.visit_extent(TracedExtentRoot {
@@ -186,7 +186,7 @@ fn visit_branch_owned_extent_roots(
     scan_prefix_paged(source, bkeys::OHIST).visit(|key, val| {
         if let Ok((_, uk, _)) = bkeys::decode_branch_ohist_key(key)
             && let OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
-            && let Some(ptr) = crate::block::tier::decode_cold_frame_ptr(uk, raw)?
+            && let Some(ptr) = crate::block::tier::decode_cold_frame_ptr(&uk, raw)?
         {
             ptr.validate()?;
             sink.visit_extent(TracedExtentRoot {

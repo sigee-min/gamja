@@ -31,6 +31,7 @@ pub(super) fn retained(snap: &Snapshot, generation: u64) -> Result<u64> {
 
 /// Resolve an [`AsOfPoint`] against a `volume::Snapshot` into a store generation.
 pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> {
+    crate::require_ordered_history(snap)?;
     as_of.validate()?;
     let current_gen = effective_latest_gen(snap)?;
     match as_of {

@@ -39,7 +39,7 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
 mod as_of;
 pub use as_of::{catalog_timestamp, effective_latest_gen, resolve_as_of_snapshot};
 
-/// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
+/// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hi2/`.
 pub fn read_base_at(
     snap: &Snapshot,
     base_snapshot: Option<&Snapshot>,
@@ -74,25 +74,19 @@ fn first_change_after<T>(
     key: &[u8],
     project: impl Fn(&[u8]) -> Result<T>,
 ) -> Result<Option<T>> {
+    crate::require_ordered_history(snap)?;
     if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;
         let after = keys::branch_hist_key(key, as_of_gen)?;
-        // Binary keys may contain the separator, so a prefix hit can belong
-        // to a longer key. Only interpret the matching preimage's value.
-        return volume::PageCursorIter::from_fetcher(
-            &hist_pfx,
-            8,
-            |cursor: Option<&[u8]>, limit| {
-                snap.scan_prefix(&hist_pfx, cursor.or(Some(&after)), limit)
-            },
-        )
-        .visit_until(|candidate, value| {
-            let (user_key, generation) = keys::decode_branch_hist_key(candidate)?;
-            if user_key != key || generation <= as_of_gen {
-                return Ok(std::ops::ControlFlow::Continue(()));
-            }
-            Ok(std::ops::ControlFlow::Break(project(value)?))
-        });
+        let page = snap.scan_prefix(&hist_pfx, Some(&after), 1)?;
+        return page
+            .entries
+            .first()
+            .map(|(candidate, value)| {
+                keys::decode_branch_hist_key(candidate)?;
+                project(value)
+            })
+            .transpose();
     }
     Ok(None)
 }
@@ -112,27 +106,14 @@ fn read_branch_overlay_at(
     {
         let ohist_pfx = keys::branch_ohist_prefix(branch_id, user_key)?;
         let initial_after = keys::branch_ohist_key(branch_id, user_key, cutoff_gen)?;
-        let found = volume::PageCursorIter::from_fetcher(
-            &ohist_pfx,
-            8,
-            |after: Option<&[u8]>, limit: usize| {
-                snap.scan_prefix(&ohist_pfx, after.or(Some(&initial_after)), limit)
-            },
-        )
-        .visit_until(|hkey, hval| {
-            let (_, hk_user, _) = keys::decode_branch_ohist_key(hkey)?;
-            if hk_user == user_key {
-                let resolved = match keys::decode_overlay_history_value(hval)? {
-                    OverlayHistoryEntry::Live(bytes) => Some(Some(Bytes::copy_from_slice(bytes))),
-                    OverlayHistoryEntry::Tombstone => Some(None),
-                    OverlayHistoryEntry::Absent => None,
-                };
-                return Ok(std::ops::ControlFlow::Break(resolved));
-            }
-            Ok(std::ops::ControlFlow::Continue(()))
-        })?;
-        if let Some(resolved) = found {
-            return Ok(resolved);
+        let page = snap.scan_prefix(&ohist_pfx, Some(&initial_after), 1)?;
+        if let Some((candidate, value)) = page.entries.first() {
+            keys::decode_branch_ohist_key(candidate)?;
+            return Ok(match keys::decode_overlay_history_value(value)? {
+                OverlayHistoryEntry::Live(bytes) => Some(Some(Bytes::copy_from_slice(bytes))),
+                OverlayHistoryEntry::Tombstone => Some(None),
+                OverlayHistoryEntry::Absent => None,
+            });
         }
     }
     let okey = keys::branch_overlay_key(branch_id, user_key)?;
@@ -179,6 +160,7 @@ impl View {
         branch_id: &BranchId,
         as_of: Option<AsOfPoint>,
     ) -> Result<Self> {
+        crate::require_ordered_history(snap)?;
         if branch_id.is_main() {
             let as_of_gen = match as_of {
                 Some(point) => resolve_as_of_snapshot(snap, point)?,

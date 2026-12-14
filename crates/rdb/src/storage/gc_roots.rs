@@ -3,7 +3,7 @@
 //! Traces 100% of live `SlabFabric` [`ExtentPtr`]s owned by RDB across every shard store:
 //! - Live primary row TOAST pointers (`\x83rdb/r*`)
 //! - COW branch overlay live row TOAST pointers (`\x82br/<id>\0\x83rdb/r*`)
-//! - Pinned branch history live row TOAST pointers (`\x82branch_hist/\x83rdb/r*` and `\x82branch_ohist/<id>\0\x83rdb/r*`)
+//! - Pinned branch history live row TOAST pointers (`\x82branch_hi2/\x83rdb/r*` and `\x82branch_oh2/<id>\0\x83rdb/r*`)
 //! - Persisted `pgvector` HNSW/SPFresh centroid directory extents (`\x83rdb/v*m`)
 
 use super::{RdbStoreRouter, keys::is_rdb_row_key, tuple::collect_toast_ptrs_raw};
@@ -52,6 +52,7 @@ impl ExtentRootVisitor for RdbExtentRootVisitor {
 
 /// Trace all live RDB TOAST and vector-index `ExtentPtr` roots directly from `snap`.
 pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
+    branch::require_ordered_history(snap)?;
     // 1. Live main-trunk RDB primary rows (`\x83rdb/r*`).
     scan_prefix(snap, RDB_ROW_PREFIX, |_, val| {
         for ptr in collect_toast_ptrs_raw(val)? {
@@ -84,10 +85,8 @@ pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink
         Ok(())
     })?;
 
-    // 4. Pinned COW history pre-images (`\x82branch_hist/\x83rdb/r*` and `\x82branch_ohist/`).
-    let mut rdb_hist_row_pfx = Vec::with_capacity(bkeys::HIST.len() + RDB_ROW_PREFIX.len());
-    rdb_hist_row_pfx.extend_from_slice(bkeys::HIST);
-    rdb_hist_row_pfx.extend_from_slice(RDB_ROW_PREFIX);
+    // 4. Pinned COW history pre-images (`\x82branch_hi2/\x83rdb/r*` and `\x82branch_oh2/`).
+    let rdb_hist_row_pfx = bkeys::history_namespace(RDB_ROW_PREFIX);
     scan_prefix(snap, &rdb_hist_row_pfx, |_, val| {
         if let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)? {
             for ptr in collect_toast_ptrs_raw(raw)? {
@@ -99,7 +98,7 @@ pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink
 
     scan_prefix(snap, bkeys::OHIST, |key, val| {
         if let Ok((_, uk, _)) = bkeys::decode_branch_ohist_key(key)
-            && is_rdb_row_key(uk)
+            && is_rdb_row_key(&uk)
             && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
         {
             for ptr in collect_toast_ptrs_raw(raw)? {

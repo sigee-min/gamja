@@ -72,6 +72,7 @@ pub(crate) fn visit_branch_owned_receipts(
     pinned: bool,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
+    branch::require_ordered_history(source)?;
     visit_overlay_receipts(source, keys::OVERLAY, None, emit)?;
     if let Some(base) =
         branch::change_index::min_retained_history_generation(source, model::time::now_ms())?
@@ -111,7 +112,7 @@ fn visit_overlay_receipts(
             return Ok(());
         };
         let user_key = match prefix {
-            keys::OVERLAY => keys::decode_branch_overlay_key(key)?.1,
+            keys::OVERLAY => keys::decode_branch_overlay_key(key)?.1.to_vec(),
             keys::HIST => {
                 let (user_key, generation) = keys::decode_branch_hist_key(key)?;
                 if base.is_some_and(|base| generation <= base) {
@@ -122,7 +123,7 @@ fn visit_overlay_receipts(
             keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
             _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
         };
-        match super::keys::receipt_domain(user_key)? {
+        match super::keys::receipt_domain(&user_key)? {
             super::keys::ReceiptDomain::Inode => {
                 // The atomic namespace mutation changes reachability immediately. A pending
                 // retirement intent may leave receipt index rows behind, but those rows are never

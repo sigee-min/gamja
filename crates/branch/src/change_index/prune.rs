@@ -24,7 +24,7 @@ pub fn is_rdb_owned_history_key(user_key: &[u8]) -> bool {
 
 /// Non-RDB history owner eligible for index-driven atomic `_hist` + `hist_gen/` pruning.
 ///
-/// RDB history is intentionally unrepresentable here: `crates/rdb` prunes `\x82branch_hist/\x83rdb/`
+/// RDB history is intentionally unrepresentable here: `crates/rdb` prunes `\x82branch_hi2/\x83rdb/`
 /// directly so each deleted pre-image's TOAST `ExtentPtr`s are recorded in a durable release intent
 /// inside the same atomic batch as its `\x82branch_hgen/` deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub const DEFAULT_PRUNE_BATCH: usize = 256;
 
 /// One bounded atomic GC deletion batch computed by [`plan_prune_history_batch`].
 ///
-/// Every pruned history entry always contributes both its `\x82branch_hist/` key and its matching
+/// Every pruned history entry always contributes both its `\x82branch_hi2/` key and its matching
 /// `\x82branch_hgen/` key to `delete_keys` so the two prefixes are pruned atomically together.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrunePlan {
@@ -64,7 +64,7 @@ pub struct PrunePlan {
     pub has_more: bool,
 }
 
-/// Plan one bounded atomic GC deletion batch removing both `\x82branch_hist/` and `\x82branch_hgen/`
+/// Plan one bounded atomic GC deletion batch removing both `\x82branch_hi2/` and `\x82branch_hgen/`
 /// entries owned by `owner` with `write_gen <= max_gen_inclusive` (or all retained entries for
 /// `owner` when `None`).
 ///

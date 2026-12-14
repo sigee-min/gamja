@@ -201,9 +201,9 @@ impl RdbBranchAdapter<'_> {
                     let raw = if pass.restore_cut().is_some() {
                         keys::decode_branch_hist_key(&key)?.0
                     } else {
-                        keys::decode_branch_overlay_key(&key)?.1
+                        keys::decode_branch_overlay_key(&key)?.1.to_vec()
                     };
-                    Ok(raw.to_vec())
+                    Ok(raw)
                 })
                 .transpose()?;
             let mut following = phase;

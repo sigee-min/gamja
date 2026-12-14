@@ -155,7 +155,7 @@ fn keyspace_round_trips_and_internal_key_classification() {
     assert!(hkey.starts_with(&keys::branch_hist_prefix(b"app/k\x00v").unwrap()));
     assert_eq!(
         keys::decode_branch_hist_key(&hkey).unwrap(),
-        (b"app/k\x00v".as_slice(), 123)
+        (b"app/k\x00v".to_vec(), 123)
     );
     assert!(matches!(
         keys::decode_branch_hist_key(b"\x82branch_hist/short"),

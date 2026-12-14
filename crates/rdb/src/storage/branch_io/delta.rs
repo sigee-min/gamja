@@ -171,7 +171,7 @@ impl RdbBranchAdapter<'_> {
             restore_cut,
             original,
             prefix: if restore_cut.is_some() {
-                [keys::HIST, &db_row_prefix(main.db_id)].concat()
+                keys::history_namespace(&db_row_prefix(main.db_id))
             } else {
                 keys::branch_overlay_key(&req.source_branch, &db_row_prefix(main.db_id))?
             },
@@ -207,6 +207,7 @@ impl RdbBranchAdapter<'_> {
     ) -> Result<Delta> {
         let mut delta = Delta::default();
         let prefix = &cut.prefix;
+        let db_len = db_row_prefix(0).len();
         let mut cursor = cursor.map(model::hex::decode_vec).transpose()?;
         if cursor.as_ref().is_some_and(|k| !k.starts_with(prefix)) {
             return Err(Error::InvalidArgument("invalid RDB cursor".into()));
@@ -220,6 +221,7 @@ impl RdbBranchAdapter<'_> {
                 break;
             }
             for (key, value) in &page.entries {
+                let decoded;
                 let (raw, value) = if cut.restore_cut.is_some() {
                     let (raw, seq) = keys::decode_branch_hist_key(key)?;
                     if seq <= cut.meta.base_generation {
@@ -231,11 +233,12 @@ impl RdbBranchAdapter<'_> {
                     }
                     if cut.original.is_none()
                         && let Some(safety) = cut.restore_cut
-                        && branch::view::changed_after(&cut.snap, safety, raw)?
+                        && branch::view::changed_after(&cut.snap, safety, &raw)?
                     {
                         return Err(Error::conflict("SQL row changed after safety cut"));
                     }
-                    (raw, None)
+                    decoded = raw;
+                    (decoded.as_slice(), None)
                 } else {
                     (
                         keys::decode_branch_overlay_key(key)?.1,
@@ -243,7 +246,7 @@ impl RdbBranchAdapter<'_> {
                     )
                 };
                 let oid = model::binary::read_u32_be(
-                    key.get(prefix.len()..prefix.len() + 4)
+                    raw.get(db_len..db_len + 4)
                         .ok_or_else(|| Error::corruption("short RDB overlay key"))?,
                 )?;
                 let t = cut

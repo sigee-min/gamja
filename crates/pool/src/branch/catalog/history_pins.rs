@@ -169,6 +169,7 @@ impl BranchStore {
     ) -> Result<bool> {
         let _catalog = lock_catalog();
         let snap = self.store.snapshot()?;
+        branch::require_ordered_history(&snap)?;
         let fence = pins::retire_fence_key(dataset, kind);
         let cursor = snap
             .get(&fence)?
@@ -177,17 +178,25 @@ impl BranchStore {
             return Ok(false);
         }
         let dataset_prefix = branch_obj_prefix(dataset);
-        let history = [keys::HIST, dataset_prefix.as_slice()].concat();
+        let history = keys::history_namespace(&dataset_prefix);
         let phases = [history.as_slice(), keys::OVERLAY, keys::OHIST];
+        // The upgrade changes key ordering. Restart an interrupted v1
+        // drain under the original fence CAS rather than translating its position.
+        let resume =
+            if cursor.starts_with(keys::LEGACY_HIST) || cursor.starts_with(keys::LEGACY_OHIST) {
+                &[][..]
+            } else {
+                cursor.as_slice()
+            };
         let start = phases
             .iter()
-            .position(|prefix| cursor.is_empty() || cursor.starts_with(prefix))
+            .position(|prefix| resume.is_empty() || resume.starts_with(prefix))
             .ok_or_else(|| Error::corruption("invalid retirement cursor"))?;
         let mut deletes = Vec::new();
         let mut next = HISTORY_DRAINED.to_vec();
         let mut remaining = RETIRE_HISTORY_BATCH;
         for &prefix in &phases[start..] {
-            let after = cursor.starts_with(prefix).then_some(cursor.as_slice());
+            let after = resume.starts_with(prefix).then_some(resume);
             // Each main-history preimage owns a second, generation-ordered index entry.
             let limit = if prefix == history {
                 remaining / 2
@@ -198,14 +207,14 @@ impl BranchStore {
             for (key, _) in &page.entries {
                 if prefix == history {
                     let (user_key, generation) = keys::decode_branch_hist_key(key)?;
-                    let (preimage, index) = branch_hist_pair_keys(user_key, generation)?;
+                    let (preimage, index) = branch_hist_pair_keys(&user_key, generation)?;
                     deletes.extend([preimage, index]);
                     remaining -= 2;
                 } else {
                     let user_key = if prefix == keys::OVERLAY {
                         keys::decode_branch_overlay_key(key)?.1
                     } else {
-                        keys::decode_branch_ohist_key(key)?.1
+                        &keys::decode_branch_ohist_key(key)?.1[..]
                     };
                     if user_key.starts_with(&dataset_prefix) {
                         deletes.push(key.clone());
@@ -279,7 +288,7 @@ impl BranchStore {
         )
     }
 
-    /// Atomically expire lapsed `\x82branch_ts_pin/` rows and prune Pool-owned `\x82branch_hist/`
+    /// Atomically expire lapsed `\x82branch_ts_pin/` rows and prune Pool-owned `\x82branch_hi2/`
     /// and `\x82branch_hgen/` entries below both the active pin floor and the recorded
     /// `\x82branch_ts/` timestamp floor.
     ///

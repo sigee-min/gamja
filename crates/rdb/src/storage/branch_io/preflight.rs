@@ -43,7 +43,7 @@ pub(super) fn overlay(snap: &Snapshot, prefix: &[u8], history: bool) -> Result<(
 
 pub(super) fn overlay_ptrs(k: &[u8], v: &[u8], history: bool) -> Result<Vec<ExtentPtr>> {
     let key = if history {
-        bkeys::decode_branch_ohist_key(k)?.1
+        &bkeys::decode_branch_ohist_key(k)?.1[..]
     } else {
         bkeys::decode_branch_overlay_key(k)?.1
     };
@@ -56,10 +56,11 @@ pub(super) fn overlay_ptrs(k: &[u8], v: &[u8], history: bool) -> Result<Vec<Exte
 }
 
 pub(crate) fn history(snap: &Snapshot, floor: Option<u64>) -> Result<()> {
-    visit(snap, &[bkeys::HIST, RDB_NS_PREFIX].concat(), |k, v| {
+    branch::require_ordered_history(snap)?;
+    visit(snap, &bkeys::history_namespace(RDB_NS_PREFIX), |k, v| {
         let (key, generation) = bkeys::decode_branch_hist_key(k)?;
         if floor.is_none_or(|min| generation <= min)
-            && is_rdb_row_key(key)
+            && is_rdb_row_key(&key)
             && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(v)?
         {
             embedded_ptrs(raw)?;

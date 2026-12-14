@@ -482,7 +482,7 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
         RdbValue::Text(main_new_1.clone())
     );
 
-    // Dropping `dev` must delete branch overlay + pin + prune `\x82branch_hist/` and release
+    // Dropping `dev` must delete branch overlay + pin + prune `\x82branch_hi2/` and release
     // ALL branch-owned and pinned pre-image TOAST extents!
     f.engine
         .execute_statement(&main_sess, "DROP DATABASE dev", &[])
@@ -1394,7 +1394,7 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
             .entries
             .iter()
             .find(|(k, _)| {
-                rdb::storage::keys::is_rdb_row_key(bkeys::decode_branch_hist_key(k).unwrap().0)
+                rdb::storage::keys::is_rdb_row_key(&bkeys::decode_branch_hist_key(k).unwrap().0)
             })
             .cloned()
             .unwrap()
@@ -1426,8 +1426,8 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
     let branch = contracts::branch::BranchId::parse("rdb/dev").unwrap();
     let row_key = bkeys::decode_branch_hist_key(&key).unwrap().0;
     for overlay in [
-        bkeys::branch_overlay_key(&branch, row_key).unwrap(),
-        bkeys::branch_ohist_key(&branch, row_key, 1).unwrap(),
+        bkeys::branch_overlay_key(&branch, &row_key).unwrap(),
+        bkeys::branch_ohist_key(&branch, &row_key, 1).unwrap(),
     ] {
         assert!(store.snapshot().unwrap().get(&overlay).unwrap().is_none());
         replace(&overlay, &bkeys::encode_live_value(&legacy.bytes).unwrap());

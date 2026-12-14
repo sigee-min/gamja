@@ -45,7 +45,7 @@ fn stored_row(key: &[u8]) -> Result<Option<bool>> {
     let Some(inner) = br::versioned_user_key(key)? else {
         return Ok(crate::keys::is_stored_row(key).then_some(false));
     };
-    Ok(crate::keys::is_stored_row(inner).then_some(true))
+    Ok(crate::keys::is_stored_row(&inner).then_some(true))
 }
 
 fn payload(nested: bool, raw: &[u8]) -> Result<&[u8]> {

@@ -286,7 +286,7 @@ pub(crate) fn drain_rdb_release_intents_durable(
     Ok(released_total)
 }
 
-/// Prune unreferenced `\x82branch_hist/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
+/// Prune unreferenced `\x82branch_hi2/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
 /// (or all RDB history entries when zero branch pins remain) and release their retained TOAST extents.
 ///
 /// Serialized per-store with `branch::history_maintenance_lock` so concurrent history-index
@@ -312,10 +312,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
         return Err(Error::conflict("wrong history store guard"));
     }
     let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
-    let mut rdb_hist_prefix = Vec::with_capacity(bkeys::HIST.len() + RDB_NS_PREFIX.len());
-    rdb_hist_prefix.extend_from_slice(bkeys::HIST);
-    rdb_hist_prefix.extend_from_slice(RDB_NS_PREFIX);
-
+    let rdb_hist_prefix = bkeys::history_namespace(RDB_NS_PREFIX);
     let page_limit =
         (store.limits().max_write_operations.saturating_sub(2) / 2).clamp(1, DELETE_BATCH_LIMIT);
     let hist_lock = branch::history_maintenance_lock(store);
@@ -324,6 +321,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
     loop {
         let hist_guard = hist_lock.lock();
         let snap = store.snapshot()?;
+        branch::require_ordered_history(&snap)?;
         // Never expand eligibility beyond the preflight cut if a lease expires.
         let min_pin = floor
             .into_iter()
@@ -360,13 +358,13 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
                 Some(min_gen) => write_gen <= min_gen,
             };
             if is_unneeded {
-                if is_rdb_row_key(user_key)
+                if is_rdb_row_key(&user_key)
                     && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
                 {
                     freed_toast.extend(embedded_ptrs(raw)?);
                 }
                 del_keys.push(hk.clone());
-                del_keys.push(bkeys::branch_hist_gen_key(write_gen, user_key)?);
+                del_keys.push(bkeys::branch_hist_gen_key(write_gen, &user_key)?);
                 removed_through = removed_through.max(write_gen);
                 pruned_in_page += 1;
             }
@@ -387,7 +385,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
             };
             has_intent = intent.is_some();
             let mut ops: Vec<KvOp<'_>> =
-                Vec::with_capacity(del_keys.len() + usize::from(has_intent));
+                Vec::with_capacity(del_keys.len() + 1 + usize::from(has_intent));
             let watermark = removed_through.to_be_bytes();
             ops.push(KvOp::Put(bkeys::RDB_FLOOR, &watermark));
             for k in &del_keys {
