@@ -51,6 +51,77 @@ fn conflict_report_accepts_exact_limits_and_rejects_the_next_key() -> Result<()>
 
 const DATASET: DatasetId = DatasetId(77);
 
+#[test]
+fn paged_object_diffs_keep_the_effective_bucket_in_both_directions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool =
+        crate::Pool::create_image(dir.path().join("diff.img"), 128 << 20, Limits::default())?;
+    let objects = pool.user_objects();
+    let registry = MergeApplierRegistry::new().with_s3_objects(objects.clone());
+    let branches = BranchStore::new(pool.raw_store(), BranchFrameFormatSource::new_gjbr02())
+        .with_merge_registry(Arc::new(registry));
+    let keys = ["a", "b", "c"];
+    for key in keys {
+        objects.put_object_bytes(DATASET, key, b"base", ObjectCondition::Any, &[])?;
+    }
+
+    for (name, scope, expected) in [
+        ("album", BranchScope::Bucket("photos".into()), "photos"),
+        (
+            "archive",
+            BranchScope::Bucket("family-photos".into()),
+            "family-photos",
+        ),
+        ("project", BranchScope::Namespace("team".into()), "77"),
+    ] {
+        let branch = BranchId::parse(name)?;
+        let create = CreateBranchReq {
+            branch_id: branch.clone(),
+            parent_branch: None,
+            scope,
+            as_of: None,
+            owner: None,
+        };
+        if matches!(create.scope, BranchScope::Bucket(_)) {
+            branches.create_branch_for_dataset(&create, DATASET)?;
+        } else {
+            branches.create_branch(&create)?;
+        }
+        let view = branches.open_view(&branch, None)?;
+        let deleted = contracts::branch_cow::encode_deleted_object_entry();
+        for key in keys {
+            view.put(&branch_obj_key(DATASET, key)?, &deleted)?;
+        }
+
+        for (source_branch, target_branch, change) in [
+            (BranchId::main(), branch.clone(), BranchDiffKind::Added),
+            (branch.clone(), BranchId::main(), BranchDiffKind::Deleted),
+        ] {
+            let mut request = DiffBranchReq {
+                source_branch,
+                target_branch,
+                cursor: None,
+                limit: Some(1),
+            };
+            for (index, expected_key) in keys.iter().enumerate() {
+                let page = branches.diff_branches(&request)?;
+                let [entry] = page.entries.as_slice() else {
+                    panic!("expected one diff entry per page");
+                };
+                let DiffKey::S3 { bucket, key, .. } = &entry.key else {
+                    panic!("expected S3 key");
+                };
+                assert_eq!(bucket, expected);
+                assert_eq!(key, expected_key);
+                assert_eq!(entry.change, change);
+                assert_eq!(page.next_cursor.is_some(), index + 1 < keys.len());
+                request.cursor = page.next_cursor;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct RaceOnApply(Arc<dyn ObjectService>);
 
 impl BranchMergeApplier for RaceOnApply {
