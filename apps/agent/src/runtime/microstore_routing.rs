@@ -6,6 +6,7 @@ mod object;
 mod platform_ids;
 mod platform_ownership;
 mod platform_tx;
+pub(crate) use platform_tx::PlatformTx;
 mod table;
 mod table_batch;
 mod table_data_ports;

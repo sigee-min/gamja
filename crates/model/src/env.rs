@@ -46,6 +46,7 @@ pub const AUTOPILOT_BIND: &str = "GAMJA_AUTOPILOT_BIND";
 pub const AUTOPILOT_URL: &str = "GAMJA_AUTOPILOT_URL";
 pub const CONSOLE_BIND: &str = "GAMJA_CONSOLE_BIND";
 pub const CONSOLE_PASSWORD: &str = "GAMJA_CONSOLE_PASSWORD";
+pub const S3_REGION: &str = "GAMJA_S3_REGION";
 pub const S3_BIND: &str = "GAMJA_S3_BIND";
 pub const S3_FUNCTION_ENDPOINT: &str = "GAMJA_S3_FUNCTION_ENDPOINT";
 pub const NFS_BIND: &str = "GAMJA_NFS_BIND";

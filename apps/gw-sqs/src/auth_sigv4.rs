@@ -61,7 +61,7 @@ pub struct SqsAuthContext {
 
 /// Thin SQS SigV4 verifier & IAM Authorizer wrapper over [`GatewaySigV4Authorizer`].
 pub struct SigV4Verifier {
-    inner: GatewaySigV4Authorizer,
+    pub(crate) inner: GatewaySigV4Authorizer,
 }
 
 impl SigV4Verifier {
@@ -78,6 +78,11 @@ impl SigV4Verifier {
                 authority,
             ),
         })
+    }
+
+    pub(crate) fn with_stack_pool(mut self, pool: transport::AgentPool) -> Self {
+        self.inner.stack_pool = Some(pool);
+        self
     }
 
     pub fn with_sync_tracker(mut self, tracker: Arc<SecuritySyncTracker>) -> Self {

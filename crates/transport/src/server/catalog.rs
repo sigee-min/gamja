@@ -85,6 +85,10 @@ pub(super) async fn handle(
         let Some(cat_cfg) = &state_c.services.data.catalog else {
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
+        if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
+            rbac::authorize_catalog_mutation(role, contracts::containers::Kind::Bucket)?;
+            return state_c.services.publication(role, cat_wire::PATH, bytes);
+        }
         dispatch(
             cat_cfg.directory.as_ref(),
             cat_cfg.upload_activity.as_deref(),

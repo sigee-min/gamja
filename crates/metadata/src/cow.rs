@@ -122,13 +122,16 @@ impl MetadataStore {
         &self,
         dataset: DatasetId,
     ) -> Result<(kv::WriteTransaction<'_>, bool)> {
-        if !has_branch_history_demand_snapshot(&self.database.raw_store().snapshot()?)? {
-            let tx = self.database.begin_write_for(dataset.0)?;
-            if !tx.with_raw_kv(has_branch_history_demand_raw)? {
-                Self::check_active(&tx, dataset)?;
-                return Ok((tx, false));
-            }
+        // Check once under the overlay guard. A pre-lock snapshot would require
+        // probing every history prefix again to exclude a concurrent pin.
+        let (tx, history) = self
+            .database
+            .begin_write_for_with_snapshot(dataset.0, has_branch_history_demand_snapshot)?;
+        if !history {
+            Self::check_active(&tx, dataset)?;
+            return Ok((tx, false));
         }
+        drop(tx);
         let tx = self.database.begin_native_write()?;
         Self::check_active(&tx, dataset)?;
         Ok((tx, true))

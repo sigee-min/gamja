@@ -74,7 +74,10 @@ impl Publications {
             model::hex::decode_array_lower::<32>(digest(change)?.as_str(), "invalid queue digest")
                 .map_err(storage)?;
         let (id, action) = match self.lookup(scope, intent)? {
-            Some(original) => (original, None),
+            Some(original) => {
+                self.queue_row(engine, intent)?;
+                (original, None)
+            }
             None => {
                 let (row, action) = engine
                     .queue_action(&intent.target.account, intent.name.as_str(), change)
@@ -144,13 +147,28 @@ impl Publications {
         scope: &Scope<'_>,
         intent: &Intent,
     ) -> Result<Option<(PhysicalId, QueueRecord)>> {
+        self.recorded_queue(engine, scope, intent, self.lookup(scope, intent)?)
+    }
+
+    pub(super) fn recorded_queue(
+        &self,
+        engine: &SqsEngine,
+        scope: &Scope<'_>,
+        intent: &Intent,
+        recorded: Option<PhysicalId>,
+    ) -> Result<Option<(PhysicalId, QueueRecord)>> {
         let arn = queue_scope(engine, scope, intent)?;
         if intent.mutation != Mutation::Create {
             return Err(storage("expected queue create"));
         }
-        let Some(id) = self.lookup(scope, intent)? else {
-            return Ok(None);
-        };
+        let Some(id) = recorded else { return Ok(None) };
+        Ok(self
+            .queue_row(engine, intent)?
+            .filter(|r| !r.deleting && r.queue_arn == arn && incarnation(&arn, r.generation) == id)
+            .map(|r| (id, r)))
+    }
+
+    fn queue_row(&self, engine: &SqsEngine, intent: &Intent) -> Result<Option<QueueRecord>> {
         let name = TableName::parse(SQS_QUEUES_TABLE).map_err(storage)?;
         let schema = self
             .0
@@ -163,9 +181,10 @@ impl Publications {
         let row = engine
             .published_queue(schema.id, &intent.target.account, intent.name.as_str())
             .map_err(storage)?;
-        Ok(row
-            .filter(|r| !r.deleting && r.queue_arn == arn && incarnation(&arn, r.generation) == id)
-            .map(|r| (id, r)))
+        if row.as_ref().is_some_and(|r| r.policy.is_some()) {
+            return Err(storage("queue policy cannot be fenced"));
+        }
+        Ok(row)
     }
 }
 

@@ -12,7 +12,7 @@ use sqs::{
     cell::store::{msg_prefix, queue_hash},
 };
 
-fn engine(t: &MicroStoreTableRouter) -> Arc<SqsEngine> {
+pub(super) fn engine(t: &MicroStoreTableRouter) -> Arc<SqsEngine> {
     engine_with_slab(t, t.slab.clone())
 }
 
@@ -509,8 +509,9 @@ fn queue_ordinary_create_attribute_race_and_reused_url() -> Result<()> {
     let id = svc.publish_queue(&e, &s, &lease, &i, &create()).unwrap();
     let original = c.get_queue_by_pk(PK).unwrap();
     let wrong_region = Scope {
-        principal: &user,
+        principal: (&user).into(),
         region: "west",
+        ..scope(&user)
     };
     assert!(svc.recover_queue_create(&e, &wrong_region, &i).is_err());
     let mut wrong = i.clone();
@@ -589,5 +590,159 @@ fn queue_ordinary_create_attribute_race_and_reused_url() -> Result<()> {
             .is_err()
     );
     assert_eq!(c.get_queue_by_pk(PK).unwrap(), replacement);
+    Ok(())
+}
+
+#[test]
+fn forwarded_queue_guards_and_recovery_across_takeover() -> Result<()> {
+    use contracts::stack_rpc::mutation::{Effect, EpochGuards, Kind, ServiceReply};
+    let call = |t: &MicroStoreTableRouter,
+                lease: &Lease,
+                policy,
+                resource,
+                recover: bool,
+                payload: u8|
+     -> Result<ServiceReply> {
+        let mut e = evaluation(lease, Kind::Queue);
+        e.context.payload = [payload; 32];
+        e.guards = EpochGuards::new(policy, resource, None, None, u64::MAX)?;
+        if recover {
+            recover_create(t, e)
+        } else {
+            forward(
+                t,
+                e,
+                Effect::CreateQueue {
+                    attributes: BTreeMap::new(),
+                    tags: BTreeMap::new(),
+                },
+            )
+        }
+    };
+    with_promotion(
+        |t| {
+            let lease = acquire(t, "first");
+            let mut epochs = [None, None];
+            for (index, spec) in [
+                platform_specs::auth_policies_spec(),
+                platform_specs::auth_resource_policies_spec(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bytes = 1u64.to_be_bytes();
+                let table_id = t
+                    .get_table_schema_by_name(&TableName::parse(&spec.name)?)?
+                    .id;
+                t.put_item(&PutItemReq {
+                    table_id,
+                    item: BTreeMap::from([
+                        ("pk".into(), AttributeValue::S("meta".into())),
+                        ("sk".into(), AttributeValue::S("epoch".into())),
+                        ("val".into(), AttributeValue::B(bytes.to_vec())),
+                        (
+                            "rev".into(),
+                            AttributeValue::B(model::ChunkId::from_bytes(&bytes).0.to_vec()),
+                        ),
+                    ]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })?;
+                assert!(call(t, &lease, epochs[0], epochs[1], false, 1).is_err());
+                epochs[index] = Some(1);
+                assert!(matches!(
+                    call(t, &lease, epochs[0], epochs[1], true, 1)?,
+                    ServiceReply::Missing
+                ));
+                assert!(
+                    catalog(t)
+                        .get_queue_by_pk_uncached_active(PK)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let ServiceReply::Published(id) = call(t, &lease, Some(1), Some(1), false, 1)? else {
+                panic!("expected publication")
+            };
+            let row = catalog(t).get_queue_by_pk(PK).unwrap();
+            Ok((lease, id, row))
+        },
+        |t, state| {
+            assert!(call(t, &state.0, Some(1), Some(1), true, 1).is_err());
+            Ok(state)
+        },
+        |t, (lease, id, row)| {
+            assert!(release(t, &lease));
+            let next = acquire(t, "next");
+            let publish = |l| call(t, l, Some(1), Some(1), false, 1);
+            assert!(publish(&lease).is_err());
+            assert!(matches!(publish(&next)?,ServiceReply::Published(retry) if retry==id));
+            assert!(
+                matches!(call(t,&next,Some(1),Some(1),true,1)?,ServiceReply::Recovered{incarnation,revision,binding:contracts::stack_rpc::mutation::LiveBinding::Queue{url,arn}} if incarnation==id && revision==row.revision && url==row.queue_url && arn==row.queue_arn)
+            );
+            assert!(call(t, &next, Some(1), Some(1), false, 2).is_err());
+            assert_eq!(catalog(t).get_queue_by_pk(PK).unwrap(), row);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn competing_queue_plans_cannot_adopt_or_publish_through_a_policy() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let lease = acquire(&t, "first");
+    let e = engine(&t);
+    let user = principal();
+    let scope = scope(&user);
+    let winner = intent();
+    let mut delayed = winner.clone();
+    delayed.operation_id = canonical_json_digest(&"second").unwrap();
+    // Both plans observed absence. Commit the winner while the second plan is paused.
+    let (d, participant) = svc.queue_plan(&e, &scope, &delayed, &create()).unwrap();
+    let id = svc
+        .publish_queue(&e, &scope, &lease, &winner, &create())
+        .unwrap();
+    assert!(svc.publish(&scope, &lease, &d, &participant).is_err());
+    assert!(svc.lookup(&scope, &delayed).unwrap().is_none());
+    assert_eq!(
+        svc.publish_queue(&e, &scope, &lease, &winner, &create())
+            .unwrap(),
+        id
+    );
+    let c = catalog(&t);
+    let before = c.get_queue_by_pk(PK).unwrap();
+    let policy = BTreeMap::from([("Policy".into(), "{}".into())]);
+    delayed.mutation = Mutation::Update(id.clone());
+    let attrs = QueueChange::Attributes {
+        revision: before.revision,
+        attributes: policy.clone(),
+    };
+    assert!(
+        svc.publish_queue(&e, &scope, &lease, &delayed, &attrs)
+            .is_err()
+    );
+    assert_eq!(c.get_queue_by_pk(PK).unwrap(), before);
+    c.set_queue_attributes(PK, &policy).unwrap();
+    let protected = c.get_queue_by_pk(PK).unwrap();
+    assert!(protected.policy.is_some());
+    assert!(svc.recover_queue_create(&e, &scope, &winner).is_err());
+    delayed.mutation = Mutation::Delete(id);
+    assert!(
+        svc.publish_queue(
+            &e,
+            &scope,
+            &lease,
+            &delayed,
+            &QueueChange::Delete {
+                revision: protected.revision
+            }
+        )
+        .is_err()
+    );
+    assert!(svc.lookup(&scope, &delayed).unwrap().is_none());
+    assert_eq!(c.get_queue_by_pk(PK).unwrap(), protected);
     Ok(())
 }

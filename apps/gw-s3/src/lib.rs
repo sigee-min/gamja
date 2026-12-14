@@ -11,6 +11,7 @@ mod gateway;
 pub mod kms;
 mod notification;
 mod shield_auth;
+mod stack;
 
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;

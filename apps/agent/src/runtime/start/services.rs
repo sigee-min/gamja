@@ -183,6 +183,11 @@ pub(super) fn init_data_services(
     let live_events_ring = Arc::clone(live_events_rpc.ring());
 
     let services = MultiplexServices::default()
+        .with_publications(Arc::new(crate::catalog::stack_deploy::Owners {
+            catalog: catalog.clone(),
+            registry: crate::catalog::stack_deploy::Publications::new(table_router.clone()),
+            queues: sqs_extension.engine().clone(),
+        }))
         .with_files(files_services)
         .with_catalog(catalog_services)
         .with_table(opened_tables.services)

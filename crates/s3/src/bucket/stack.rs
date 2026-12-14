@@ -1,0 +1,100 @@
+//! Stack requests never fall through to ordinary S3 execution.
+use crate::{
+    auto_index::{extract_bucket_from_path, read_bounded_body},
+    server::{ClientTransportMeta, State, static_xml_error, storage_task},
+};
+use auth::{SigV4Request, authz::AuthzRequest};
+use contracts::{
+    RequestId, authz::Arn, containers::BucketLifecycle, iam_actions::s3,
+    validation::MAX_CONFIG_BYTES,
+};
+use http::{Method, Request, Response, StatusCode};
+use model::{Error, Result};
+use s3s::Body;
+
+#[async_trait::async_trait]
+pub trait StackPort: Send + Sync {
+    async fn publish(&self, request: SigV4Request<'_>, check: AuthzRequest<'_>) -> Result<Vec<u8>>;
+}
+
+pub(crate) async fn dispatch(
+    request: Request<hyper::body::Incoming>,
+    state: &State,
+    transport: ClientTransportMeta,
+    id: RequestId,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let body = match read_bounded_body(body, MAX_CONFIG_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(reply) => return *reply,
+    };
+    let result = async {
+        let security = &state.config.security;
+        let port = security.stack.as_ref().ok_or(Error::Unauthorized)?;
+        let path = parts.uri.path();
+        let query = parts.uri.query().unwrap_or("");
+        let name = extract_bucket_from_path(path)?;
+        let action = match (&parts.method, query) {
+            (&Method::PUT, "") => s3::CREATE_BUCKET,
+            (&Method::DELETE, "") => s3::DELETE_BUCKET,
+            (&Method::GET, "location" | "location=") => s3::GET_BUCKET_LOCATION,
+            (&Method::PUT, "policy" | "policy=") => s3::PUT_BUCKET_POLICY,
+            (&Method::DELETE, "policy" | "policy=") => s3::DELETE_BUCKET_POLICY,
+            (&Method::GET, "policy" | "policy=") => s3::GET_BUCKET_POLICY,
+            _ => return Err(Error::Unauthorized),
+        };
+        if action != s3::PUT_BUCKET_POLICY && !body.is_empty() {
+            return Err(Error::Unauthorized);
+        }
+        let arn = Arn::s3_bucket(&name).to_gamja_arn();
+        let mut check = AuthzRequest::new(action, &arn);
+        check.source_ip = transport.source_ip;
+        check.secure_transport = transport.secure_transport;
+        check.request_id = Some(id);
+        if action != s3::CREATE_BUCKET {
+            let dir = security.bucket_directory.clone();
+            check.bucket_instance = match storage_task(move || dir.bucket_lifecycle(&name))
+                .await
+                .map_err(Error::backend)??
+            {
+                BucketLifecycle::Active(bucket) => Some(bucket.bucket_instance()),
+                BucketLifecycle::Absent { .. }
+                    if matches!(action, s3::GET_BUCKET_LOCATION | s3::DELETE_BUCKET) =>
+                {
+                    None
+                }
+                _ => return Err(Error::Unauthorized),
+            };
+        }
+        port.publish(
+            SigV4Request {
+                method: parts.method.as_str(),
+                path,
+                query,
+                headers: &parts.headers,
+                body: &body,
+            },
+            check,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(bytes) => Response::new(Body::from(bytes::Bytes::from(bytes))),
+        Err(Error::Unauthorized) => {
+            static_xml_error(StatusCode::FORBIDDEN, "AccessDenied", None, id)
+        }
+        Err(Error::InvalidArgument(_)) => {
+            static_xml_error(StatusCode::BAD_REQUEST, "InvalidArgument", None, id)
+        }
+        Err(Error::Conflict(_)) => {
+            static_xml_error(StatusCode::CONFLICT, "OperationAborted", None, id)
+        }
+        Err(_) => static_xml_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            None,
+            id,
+        ),
+    }
+}

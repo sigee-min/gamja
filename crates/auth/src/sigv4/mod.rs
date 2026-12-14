@@ -4,6 +4,7 @@ mod canonical;
 mod crypto;
 mod presign;
 mod sign;
+pub mod stack;
 #[cfg(test)]
 mod tests;
 

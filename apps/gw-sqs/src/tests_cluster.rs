@@ -122,3 +122,41 @@ async fn cluster_h2_listener_contract() {
     let _ = stop_tx.send(true);
     let _ = server.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stack_create_reauthorizes_at_each_attempt() -> model::Result<()> {
+    gateway_kit::http::test_support::stack::exercise_json_gateway(
+        PeerRole::GatewaySqs,
+        [(
+            contracts::stack_rpc::mutation::Action::Create,
+            "AmazonSQS.CreateQueue",
+            br#"{"QueueName":"orders"}"#,
+        )],
+        |authority, pool| {
+            let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+            let verifier = Arc::new(
+                SigV4Verifier::new("us-east-1", 300, Some(authority))
+                    .unwrap()
+                    .with_stack_pool(pool),
+            );
+            let plane = gateway_kit::PlaneIsolation::new(
+                gateway_kit::PlaneIsolationLimits::default_for_max_active(8),
+            )
+            .unwrap();
+            let app = SqsGatewayApp::new(
+                backend,
+                verifier,
+                plane,
+                SqsGatewayLimits {
+                    max_body_bytes: 64 * 1024,
+                    max_inflight_body_bytes: 1024 * 1024,
+                    max_inflight_response_bytes: default_max_inflight_response_bytes(),
+                    body_read_timeout: Duration::from_secs(5),
+                    request_timeout: Duration::from_secs(10),
+                },
+            );
+            move |request| app.clone().handle_http_body(request)
+        },
+    )
+    .await
+}

@@ -26,24 +26,19 @@ fn current_shard() -> usize {
 
 type FreeShard = CachePadded<Mutex<Vec<Option<Vec<u8>>>>>;
 
-struct LifetimeState {
-    producer_done: bool,
-    lifetime: Option<Box<dyn Send>>,
-}
-
 pub(crate) struct Pool {
     free_shards: [FreeShard; POOL_SHARDS],
     free_mask: CachePadded<AtomicU16>,
     closed: CachePadded<AtomicBool>,
-    outstanding: CachePadded<AtomicUsize>,
     waiters: CachePadded<AtomicUsize>,
     wait_lock: CachePadded<Mutex<()>>,
     available: Condvar,
-    lifetime: CachePadded<Mutex<LifetimeState>>,
     buffer_bytes: usize,
     count: usize,
     // The lease must be Sync behind this mutex, although its owner need only be Send.
     _reservation: Mutex<Option<Box<dyn Send>>>,
+    // Drop last. Releasing admission wakes quiesce, which must observe the budget returned.
+    lifetime: Mutex<Option<Box<dyn Send>>>,
 }
 pub(crate) struct Buffer {
     pub(crate) data: Option<Vec<u8>>,
@@ -90,41 +85,24 @@ impl Pool {
             free_shards: buckets.map(|bucket| CachePadded::new(Mutex::new(bucket))),
             free_mask: CachePadded::new(AtomicU16::new(initial_mask)),
             closed: CachePadded::new(AtomicBool::new(false)),
-            outstanding: CachePadded::new(AtomicUsize::new(0)),
             waiters: CachePadded::new(AtomicUsize::new(0)),
             wait_lock: CachePadded::new(Mutex::new(())),
             available: Condvar::new(),
-            lifetime: CachePadded::new(Mutex::new(LifetimeState {
-                producer_done: false,
-                lifetime: None,
-            })),
             buffer_bytes: config.buffer_bytes,
             count: config.buffer_count,
             _reservation: Mutex::new(reservation),
+            lifetime: Mutex::new(None),
         }))
     }
     pub fn retain(&self, lease: Box<dyn Send>) -> Result<()> {
-        let mut state = self.lifetime.lock();
-        if state.lifetime.is_some() || state.producer_done {
+        let mut lifetime = self.lifetime.lock();
+        if lifetime.is_some() {
             return Err(Error::InvalidArgument(
-                "stream lifetime already attached or finished".into(),
+                "stream lifetime already attached".into(),
             ));
         }
-        state.lifetime = Some(lease);
+        *lifetime = Some(lease);
         Ok(())
-    }
-    pub fn producer_done(&self) {
-        let lease = {
-            let mut state = self.lifetime.lock();
-            state.producer_done = true;
-            if self.outstanding.load(Ordering::SeqCst) == 0 {
-                state.lifetime.take()
-            } else {
-                None
-            }
-        };
-        // Semaphore wakeups/destructors never run while holding the lifetime mutex.
-        drop(lease);
     }
     pub fn size(&self) -> usize {
         self.buffer_bytes
@@ -154,19 +132,6 @@ impl Pool {
             self.free_mask.fetch_and(!(1u16 << idx), Ordering::AcqRel);
         }
     }
-    fn release_outstanding(&self) {
-        if self.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let lease = {
-                let mut state = self.lifetime.lock();
-                if state.producer_done && self.outstanding.load(Ordering::SeqCst) == 0 {
-                    state.lifetime.take()
-                } else {
-                    None
-                }
-            };
-            drop(lease);
-        }
-    }
     pub fn acquire(self: &Arc<Self>) -> io::Result<Buffer> {
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -176,10 +141,8 @@ impl Pool {
                 ));
             }
             if let Some(data) = self.pop_free() {
-                self.outstanding.fetch_add(1, Ordering::SeqCst);
                 if self.closed.load(Ordering::Acquire) {
                     drop(data);
-                    self.release_outstanding();
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "stream consumer closed",
@@ -274,7 +237,6 @@ impl Drop for Buffer {
         } else {
             drop(data);
         }
-        self.pool.release_outstanding();
     }
 }
 
@@ -310,15 +272,13 @@ mod tests {
                 let bytes = buf.copy(&[i as u8; 64]).unwrap();
                 tx.send(bytes).unwrap();
             }
-            p_prod.producer_done();
         });
-        let p_cons = Arc::clone(&pool);
         let consumer = thread::spawn(move || {
             for bytes in rx {
                 assert_eq!(bytes.len(), 64);
                 drop(bytes);
             }
-            drop(p_cons);
+            drop(pool);
         });
         producer.join().unwrap();
         consumer.join().unwrap();

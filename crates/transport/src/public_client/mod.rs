@@ -99,6 +99,27 @@ impl PublicClient {
         self.send(service, request, false).await
     }
 
+    /// Install the same intent before signing each attempt, including retries.
+    pub async fn stack_resource(
+        &self,
+        context: &contracts::stack_rpc::mutation::MutationContext,
+        mut request: Request<Bytes>,
+    ) -> Result<HttpResponse, PublicApiError> {
+        use contracts::headers::STACK_MUTATION;
+        let invalid = PublicApiError::InvalidRequest("invalid stack mutation");
+        if request.headers().contains_key(STACK_MUTATION) {
+            return Err(invalid);
+        }
+        let mut value = context
+            .encode(request.body())
+            .ok()
+            .and_then(|v| HeaderValue::from_str(&v).ok())
+            .ok_or(invalid)?;
+        value.set_sensitive(true);
+        request.headers_mut().insert(STACK_MUTATION, value);
+        self.call(context.service(), request).await
+    }
+
     /// Registry replies include typed StackError frames on non-success statuses.
     pub async fn stack_call(&self, body: Bytes) -> Result<HttpResponse, PublicApiError> {
         let nonce = contracts::request_id::Ulid::try_new().map_err(|_| PublicApiError::Signing)?;
@@ -257,6 +278,10 @@ mod tests {
             assert_eq!(region, "us-east-1");
             assert_eq!(service, ServiceId::DynamoDb.sigv4_name());
             assert!(request.headers().contains_key(HOST));
+            if let Some(header) = request.headers().get(contracts::headers::STACK_MUTATION) {
+                assert!(header.is_sensitive());
+                assert!(!format!("{:?}", request.headers()).contains(header.to_str().unwrap()));
+            }
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -271,8 +296,17 @@ mod tests {
         let server_calls = calls.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = streaming::net::accept_resilient(&listener).await;
-            let service = service_fn(move |_request: Request<Incoming>| {
+            let service = service_fn(move |request: Request<Incoming>| {
                 let call = server_calls.fetch_add(1, Ordering::SeqCst);
+                if call >= 5 {
+                    let header = request.headers()[contracts::headers::STACK_MUTATION]
+                        .to_str()
+                        .unwrap();
+                    let c = contracts::stack_rpc::mutation::MutationContext::decode(header, b"")
+                        .unwrap();
+                    assert_eq!(c.lease.token, "private-attempt");
+                    assert_eq!(c.operation_id, "ab".repeat(32));
+                }
                 async move {
                     let (status, body) = match call {
                         0 => (StatusCode::BAD_GATEWAY, ""),
@@ -280,7 +314,8 @@ mod tests {
                             StatusCode::BAD_REQUEST,
                             r#"{"__type":"aws#ThrottlingException","message":"test-token"}"#,
                         ),
-                        2 => (StatusCode::OK, "{}"),
+                        2 | 6 => (StatusCode::OK, "{}"),
+                        5 => (StatusCode::BAD_GATEWAY, ""),
                         3 => (StatusCode::SERVICE_UNAVAILABLE, ""),
                         _ => (
                             StatusCode::CONFLICT,
@@ -357,7 +392,44 @@ mod tests {
             Err(PublicApiError::InvalidRequest(_))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+        use contracts::stack_rpc::{
+            Lease, StackTarget,
+            mutation::{Action, Kind, MutationContext},
+        };
+        let c = MutationContext {
+            target: StackTarget::new("root", "app", "main"),
+            lease: Lease {
+                holder: "worker".into(),
+                token: "private-attempt".into(),
+                expires_at_ms: u64::MAX,
+            },
+            name: "orders".into(),
+            logical: "orders".into(),
+            action: Action::Recover,
+            kind: Kind::Table,
+            expected_revision: None,
+            operation_id: "ab".repeat(32),
+            dependencies: Default::default(),
+            payload: [7; 32],
+        };
+        let mut read = request(Method::GET);
+        read.headers_mut().insert(
+            amz::TARGET,
+            ServiceId::DynamoDb
+                .amz_target("DescribeTable")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            client.stack_resource(&c, read).await.unwrap().status,
+            StatusCode::OK
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(signer.0.load(Ordering::SeqCst), 7);
         let logs = log_capture.snapshot();
+        assert!(!logs.contains("private-attempt"));
+        assert!(!logs.contains(&c.encode(b"").unwrap()));
         assert!(logs.contains("sending signed public API request"), "{logs}");
         assert!(logs.contains("public API request failed"), "{logs}");
         assert!(!logs.contains("test-key"), "secret key leaked in logs");

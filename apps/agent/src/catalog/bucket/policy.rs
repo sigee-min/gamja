@@ -3,7 +3,7 @@
 use super::*;
 use contracts::{
     authz::AuthMethod,
-    containers::ownership::{BucketPolicy, PolicyPlan, PolicyWrite},
+    containers::ownership::{BucketPolicy, ExistingPolicyTables, PolicyPlan, PolicyWrite},
     iam_actions::s3,
 };
 use stack::engine::canonical_json_digest;
@@ -20,50 +20,59 @@ impl Catalog {
     ) -> std::result::Result<Option<PhysicalId>, StateError> {
         use crate::catalog::stack_deploy::storage;
         let svc = Publications::new(tables.clone());
-        let mut failed_close = None;
-        loop {
-            let parent = self
-                .policy_parent(scope, intent, write, adapter, lease.is_none())
-                .map_err(storage)?;
-            let receipt = match lease {
-                Some(lease) => svc.replay(scope, lease, intent)?,
-                None => svc.lookup(scope, intent)?,
-            };
-            if receipt
-                .as_ref()
-                .is_some_and(|id| id.as_str() != write.parent_id)
-            {
-                return Err(storage("policy receipt parent conflict"));
+        let parent = self
+            .policy_parent(scope, intent, write, adapter, lease.is_none())
+            .map_err(storage)?;
+        let receipt = match lease {
+            Some(lease) => svc.replay(scope, lease, intent)?.map(|r| r.incarnation),
+            None => svc.lookup(scope, intent)?,
+        };
+        if receipt
+            .as_ref()
+            .is_some_and(|id| id.as_str() != write.parent_id)
+        {
+            return Err(storage("policy receipt parent conflict"));
+        }
+        let Some(lease) = lease.filter(|_| receipt.is_none()) else {
+            return Ok(receipt);
+        };
+        let bucket = &parent.1.container;
+        let plan = adapter
+            .actions(
+                owner_source(&tables),
+                bucket,
+                scope.principal.local().map_err(storage)?,
+                write,
+            )
+            .map_err(storage)?;
+        self.commit_policy(tables, scope, lease, intent, parent, plan)
+    }
+
+    pub(in crate::catalog) fn commit_policy(
+        &self,
+        tables: Arc<MicroStoreTableRouter>,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        parent: (u64, ContainerRecord),
+        plan: PolicyPlan,
+    ) -> std::result::Result<Option<PhysicalId>, StateError> {
+        use crate::catalog::stack_deploy::storage;
+        let svc = Publications::new(tables.clone());
+        let bucket = &parent.1.container;
+        let pending = || storage(contracts::containers::ownership::publication_pending());
+        match plan {
+            PolicyPlan::Draining => Err(pending()),
+            PolicyPlan::Close(close) => {
+                // A lost reply requires a new live authorization and plan.
+                svc.close_policy(scope, lease, intent, bucket, *close)?;
+                Err(pending())
             }
-            let Some(lease) = lease.filter(|_| receipt.is_none()) else {
-                return Ok(receipt);
-            };
-            let bucket = &parent.1.container;
-            let pending = || storage(contracts::containers::ownership::publication_pending());
-            match adapter
-                .actions(owner_source(&tables), bucket, scope.principal, write)
-                .map_err(storage)?
-            {
-                PolicyPlan::Draining => return Err(pending()),
-                PolicyPlan::Close(close) => {
-                    if let Some(error) = failed_close {
-                        return Err(error);
-                    }
-                    match svc.close_policy(scope, lease, intent, bucket, *close) {
-                        Ok(()) => return Err(pending()),
-                        // A conflicting or lost reply is not evidence of a close.
-                        // Recheck settled state once, including scope and receipt.
-                        Err(error) => failed_close = Some(error),
-                    }
-                }
-                PolicyPlan::Publish(actions) => {
-                    let owner =
-                        Buckets::policy(self, tables, scope, intent, write, actions, parent)
-                            .map_err(storage)?;
-                    return svc
-                        .publish(scope, lease, owner.descriptor().map_err(storage)?, &owner)
-                        .map(Some);
-                }
+            PolicyPlan::Publish(actions) => {
+                let owner = Buckets::policy(self, tables, scope, intent, actions, parent)
+                    .map_err(storage)?;
+                svc.publish(scope, lease, owner.descriptor().map_err(storage)?, &owner)
+                    .map(Some)
             }
         }
     }
@@ -77,7 +86,7 @@ impl Catalog {
         lookup: bool,
     ) -> Result<(u64, ContainerRecord)> {
         intent.validate(scope)?;
-        if scope.principal.auth_method() != AuthMethod::SigV4
+        if scope.principal.local()?.auth_method() != AuthMethod::SigV4
             || intent.address.kind != ResourceKind::BucketPolicy
             || canonical_json_digest(write).map_err(|_| changed())? != intent.digest
         {
@@ -97,6 +106,29 @@ impl Catalog {
             }
             _ => return Err(changed()),
         };
+        let (epoch, record) = self.bound_parent(scope, intent, &write.parent_id)?;
+        adapter.authorize(
+            scope.principal.local()?,
+            &record.container,
+            if lookup {
+                s3::GET_BUCKET_POLICY
+            } else {
+                action
+            },
+        )?;
+        Ok((epoch, record))
+    }
+
+    pub(in crate::catalog) fn bound_parent(
+        &self,
+        scope: &Scope<'_>,
+        intent: &Intent,
+        parent_id: &str,
+    ) -> Result<(u64, ContainerRecord)> {
+        intent.validate(scope)?;
+        if self.is_follower() {
+            return Err(Error::Unauthorized);
+        }
         let name = intent.name.as_str();
         contracts::validation::validate_bucket_name(name)?;
         let (epoch, record) = {
@@ -115,66 +147,20 @@ impl Catalog {
                 .reserve(Some(record.phase))
                 .ok_or(Error::Unauthorized)?;
             if !record.matches_identity(Kind::Bucket, name)
-                || c.bucket_instance_id() != write.parent_id
+                || c.bucket_instance_id() != parent_id
                 || c.creation_token.as_deref().is_none_or(str::is_empty)
                 || self.records.load(&binding_key(name))?
                     != Some(encode(&(
                         &intent.target.account,
                         scope.region,
-                        PhysicalId(write.parent_id.clone()),
+                        PhysicalId(parent_id.to_owned()),
                     ))?)
             {
                 return Err(Error::Unauthorized);
             }
             (control.epoch, record)
         };
-        adapter.authorize(
-            scope.principal,
-            &record.container,
-            if lookup {
-                s3::GET_BUCKET_POLICY
-            } else {
-                action
-            },
-        )?;
         Ok((epoch, record))
-    }
-}
-
-// Auth table resolution normally allows provisioning or migration. A stack
-// policy plan may only inspect the existing tables, even on its first read.
-struct ExistingPolicyTables(Arc<MicroStoreTableRouter>);
-
-impl contracts::table::PlatformTableEnsurePort for ExistingPolicyTables {
-    fn ensure_platform_tables(
-        &self,
-        req: &contracts::table::EnsurePlatformTablesRequest,
-    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
-        use contracts::table::{
-            EnsurePlatformTablesReply, EnsuredPlatformTable, TableName,
-            platform_specs::auth_policies_spec,
-        };
-        req.validate()?;
-        let [spec] = req.tables.as_slice() else {
-            return Err(changed());
-        };
-        if spec != &auth_resource_policies_spec() && spec != &auth_policies_spec() {
-            return Err(Error::Unauthorized);
-        }
-        let schema = self
-            .0
-            .get_table_schema_by_name(&TableName::parse(&spec.name)?)?;
-        if !spec.matches_existing(&schema) {
-            return Err(changed());
-        }
-        Ok(EnsurePlatformTablesReply {
-            tables: vec![EnsuredPlatformTable {
-                table_id: schema.id,
-                name: schema.name,
-                service: spec.service,
-                created: false,
-            }],
-        })
     }
 }
 
@@ -205,20 +191,19 @@ impl<'a> Buckets<'a> {
         let PolicyPlan::Publish(actions) = adapter.actions(
             owner_source(&tables),
             &parent.1.container,
-            scope.principal,
+            scope.principal.local()?,
             write,
         )?
         else {
             return Err(changed());
         };
-        Self::policy(catalog, tables, scope, intent, write, actions, parent)
+        Self::policy(catalog, tables, scope, intent, actions, parent)
     }
     fn policy(
         catalog: &'a Catalog,
         tables: Arc<MicroStoreTableRouter>,
         scope: &Scope<'_>,
         intent: &Intent,
-        write: &PolicyWrite,
         actions: Vec<Action>,
         parent: (u64, ContainerRecord),
     ) -> Result<Self> {
@@ -240,7 +225,7 @@ impl<'a> Buckets<'a> {
         if !auth_resource_policies_spec().matches_existing(&tables.get_table_schema(*table_id)?)
             || actions.iter().any(|a| a.table_id() != *table_id)
             || !matches!(
-                (mutation, write.document.is_some()),
+                (mutation, !matches!(intent.mutation, Mutation::Delete(_))),
                 (
                     Action::Put {
                         condition: Some(_),
@@ -261,7 +246,7 @@ impl<'a> Buckets<'a> {
         let descriptor = Descriptor {
             intent: intent.clone(),
             region: scope.region.into(),
-            incarnation: PhysicalId(write.parent_id.clone()),
+            incarnation: PhysicalId(record.container.bucket_instance_id()),
             owner_digest: ChunkId::from_bytes(&encode(&(epoch, &record, &actions))?).0,
         };
         Ok(Self {

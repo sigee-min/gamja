@@ -429,14 +429,32 @@ fn rpc_fixture(
     transport::ServerHandle,
     impl Fn() -> Result<transport::ServerHandle>,
 )> {
+    rpc_services(role, decision_services(tables))
+}
+
+fn decision_services(tables: Arc<MicroStoreTableRouter>) -> transport::MultiplexServices {
+    use transport::{MultiplexServices, TableServices};
+    MultiplexServices::default().with_table(
+        TableServices::new(tables.clone())
+            .with_directory(tables.clone())
+            .with_platform_ensure(tables.clone())
+            .with_gateway_decisions(tables.clone()),
+    )
+}
+
+fn rpc_services(
+    role: pki::PeerRole,
+    services: transport::MultiplexServices,
+) -> Result<(
+    transport::AgentPool,
+    transport::ServerHandle,
+    impl Fn() -> Result<transport::ServerHandle>,
+)> {
     use pki::{
         CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use transport::{
-        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex_tls,
-    };
+    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig, ServerConfig, start_multiplex_tls};
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("decision-test", now)?;
     let leaf = |serial, role, node_id| -> Result<_> {
@@ -463,12 +481,7 @@ fn rpc_fixture(
     let start = move || {
         start_multiplex_tls(
             ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            MultiplexServices::default().with_table(
-                TableServices::new(tables.clone())
-                    .with_directory(tables.clone())
-                    .with_platform_ensure(tables.clone())
-                    .with_gateway_decisions(tables.clone()),
-            ),
+            services.clone(),
             cert.as_bytes(),
             key.as_bytes(),
             ca.cert_pem().as_bytes(),

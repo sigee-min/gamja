@@ -42,9 +42,26 @@ fn principal() -> Principal {
 }
 fn scope(p: &Principal) -> Scope<'_> {
     Scope {
-        principal: p,
+        principal: p.into(),
         region: "east",
+        guards: contracts::stack_rpc::mutation::EpochGuards::new(None, None, None, None, u64::MAX)
+            .unwrap(),
     }
+}
+// The fixture starts with both epoch rows absent. Each attempt models a
+// mismatched preimage for exactly one authority while keeping the lease live.
+fn stale_scopes(p: &Principal) -> [Scope<'_>; 2] {
+    [(Some(1), None), (None, Some(1))].map(|(policy, resource)| Scope {
+        guards: contracts::stack_rpc::mutation::EpochGuards::new(
+            policy,
+            resource,
+            None,
+            None,
+            u64::MAX,
+        )
+        .unwrap(),
+        ..scope(p)
+    })
 }
 fn descriptor() -> Descriptor {
     Descriptor {
@@ -61,7 +78,19 @@ fn descriptor() -> Descriptor {
         owner_digest: [8; 32],
     }
 }
+fn guard_tables() -> [contracts::table::EnsurePlatformTableSpec; 4] {
+    [
+        platform_specs::auth_policies_spec(),
+        platform_specs::auth_resource_policies_spec(),
+        platform_specs::auth_sessions_spec(),
+        platform_specs::shield_quarantine_spec(),
+    ]
+}
 fn acquire(t: &MicroStoreTableRouter, holder: &str) -> Lease {
+    for spec in guard_tables() {
+        t.ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![spec] })
+            .unwrap();
+    }
     let Response::Lease(l) = Service::new(Arc::new(t.clone()))
         .handle(Request {
             target: descriptor().intent.target,
@@ -133,6 +162,32 @@ impl<'a> Owner<'a> {
             ids,
             fault,
         })
+    }
+    fn recover_votes(&self, r: &Reservation) -> Result<()> {
+        // Four owner rows, registry header and receipt, plus one vote for
+        // each distinct authorization preimage. Verify the entire multiset.
+        let mut expected = self.ids.clone();
+        let id = |name: &str| -> Result<_> {
+            Ok(self
+                .tables
+                .get_table_schema_by_name(&TableName::parse(name)?)?
+                .id)
+        };
+        expected.extend([id(platform_specs::STACK_REGISTRY_TABLE)?; 2]);
+        assert_eq!(expected.len(), 6);
+        for spec in guard_tables() {
+            expected.push(id(&spec.name)?);
+        }
+        let mut actual: Vec<_> = r.participants.iter().map(|p| p.table).collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+        let mut cursor = DecisionCursor {
+            bucket: r.id.bucket(),
+            after: None,
+        };
+        assert_eq!(self.tables.recover_decisions(&mut cursor)?, expected.len());
+        Ok(())
     }
     fn service(&self) -> StackPublicationService {
         StackPublicationService::new(Arc::new(self.tables.clone()))
@@ -395,11 +450,7 @@ fn recover(t: &MicroStoreTableRouter, state: (Vec<TableId>, Preparation, Lease))
         authority.decision(&decide(&r.reservation, Outcome::Abort))?,
         DecisionReply::Rejected
     );
-    let mut cursor = DecisionCursor {
-        bucket: prep.decision.bucket(),
-        after: None,
-    };
-    assert_eq!(t.recover_decisions(&mut cursor)?, 6);
+    owner.recover_votes(&r.reservation)?;
     assert!(record(authority.decision(&lookup)?).settled());
     assert!(owner.visible().is_err());
     assert!(release(t, &lease));
@@ -432,8 +483,10 @@ fn recover(t: &MicroStoreTableRouter, state: (Vec<TableId>, Preparation, Lease))
     wrong.intent.target.account = "other".into();
     assert!(service.lookup(&scope, &wrong.intent).is_err());
     let other = Scope {
-        principal: &principal,
+        principal: (&principal).into(),
         region: "west",
+        guards: contracts::stack_rpc::mutation::EpochGuards::new(None, None, None, None, u64::MAX)
+            .unwrap(),
     };
     assert!(service.publish(&other, &next, d, &owner).is_err());
     assert_eq!(service.lookup(&other, &d.intent).unwrap(), None);
@@ -514,13 +567,7 @@ fn undecided_survives_restart_until_abort_cas() -> Result<()> {
     let authority = MicroStoreTx2pcResolver(&t);
     let lookup = DecisionRequest::Lookup(prep.decision);
     let r = record(authority.decision(&lookup)?);
-    assert_eq!(
-        t.recover_decisions(&mut DecisionCursor {
-            bucket: prep.decision.bucket(),
-            after: None
-        })?,
-        6
-    );
+    owner.recover_votes(&r.reservation)?;
     assert_eq!(
         authority.decision(&decide(&r.reservation, Outcome::Commit))?,
         DecisionReply::Rejected
@@ -540,6 +587,69 @@ fn undecided_survives_restart_until_abort_cas() -> Result<()> {
         prep.descriptor.incarnation
     );
     owner.check(true)
+}
+
+use contracts::stack_rpc::mutation as wire;
+
+fn evaluation(lease: &Lease, kind: wire::Kind) -> wire::Evaluated {
+    let i = descriptor().intent;
+    wire::Evaluated {
+        account: i.target.account.clone(),
+        arn: principal().arn().into(),
+        userid: "worker".into(),
+        region: "east".into(),
+        context: wire::MutationContext {
+            target: i.target,
+            lease: lease.clone(),
+            kind,
+            logical: "orders".into(),
+            name: "orders".into(),
+            action: wire::Action::Create,
+            expected_revision: None,
+            operation_id: i.operation_id.0,
+            dependencies: BTreeMap::new(),
+            payload: [1; 32],
+        },
+        guards: scope(&principal()).guards,
+    }
+}
+fn forwarded_intent(lease: &Lease, kind: wire::Kind, mut intent: Intent) -> Result<Intent> {
+    intent.digest = stack::engine::Digest(model::hex::encode(
+        &evaluation(lease, kind).context.intent_digest()?,
+    ));
+    Ok(intent)
+}
+fn forward(
+    t: &MicroStoreTableRouter,
+    evaluation: wire::Evaluated,
+    effect: wire::Effect,
+) -> Result<wire::ServiceReply> {
+    use pki::PeerRole;
+    let role = match evaluation.context.kind {
+        wire::Kind::Bucket | wire::Kind::BucketPolicy => PeerRole::GatewayS3,
+        wire::Kind::Table => PeerRole::GatewayTable,
+        wire::Kind::Queue => PeerRole::GatewaySqs,
+    };
+    let tables = Arc::new(t.clone());
+    let catalog = bucket::catalog(t)?;
+    let queues = queue::engine(t);
+    let services = decision_services(tables.clone())
+        .with_catalog(transport::CatalogServices::new(catalog.clone()))
+        .with_extension(&sqs::SqsRpcExtension::new(queues.clone()))?
+        .with_publications(Arc::new(crate::catalog::stack_deploy::Owners {
+            catalog,
+            queues,
+            registry: StackPublicationService::new(tables),
+        }));
+    let (pool, _server, _) = rpc_services(role, services)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(pool.publish_stack_resource(&wire::ServiceCall { evaluation, effect }))
+}
+fn recover_create(t: &MicroStoreTableRouter, mut e: wire::Evaluated) -> Result<wire::ServiceReply> {
+    e.context.action = wire::Action::Recover;
+    forward(t, e, wire::Effect::Recover)
 }
 
 mod bucket;
@@ -651,7 +761,11 @@ mod table_ddl {
             transition_ms: 100,
         })
     }
-    fn pause(t: &MicroStoreTableRouter, commit: Option<bool>) -> Result<(Plan, Lease)> {
+    fn pause(
+        t: &MicroStoreTableRouter,
+        commit: Option<bool>,
+        epochs: std::ops::Range<usize>,
+    ) -> Result<(Plan, Lease)> {
         let lease = acquire(t, "first");
         let plan = create(t)?;
         let runtime = t.engine_for_table(plan.schema.id)?;
@@ -665,7 +779,25 @@ mod table_ddl {
             fault: commit.map_or_else(|| Fault::Equality(lease.clone()), Fault::Crash),
         };
         let svc = StackPublicationService::new(Arc::new(t.clone()));
-        let d = bind(descriptor().intent, "east", &plan, &())?;
+        let d = bind(
+            forwarded_intent(&lease, wire::Kind::Table, descriptor().intent)?,
+            "east",
+            &plan,
+            &(),
+        )?;
+        for revoked in &stale_scopes(&principal())[epochs] {
+            assert!(svc.publish(revoked, &lease, &d, &owner.owner).is_err());
+            assert!(
+                svc.lookup(&scope(&principal()), &d.intent)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(owner.pending(None, 1)?.entries.is_empty());
+            assert!(matches!(
+                runtime.get_table_schema(plan.schema.id),
+                Err(Error::NotFound)
+            ));
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             svc.publish(&scope(&principal()), &lease, &d, &owner)
         }));
@@ -683,7 +815,11 @@ mod table_ddl {
         }
         Ok((plan, lease))
     }
-    fn resume(t: &MicroStoreTableRouter, (plan, lease): (Plan, Lease)) -> Result<()> {
+    fn resume(
+        t: &MicroStoreTableRouter,
+        (plan, lease): (Plan, Lease),
+        epochs: std::ops::Range<usize>,
+    ) -> Result<()> {
         let runtime = t.engine_for_table(plan.schema.id)?;
         let embedded = t.embedded_publication(plan.schema.id)?;
         let owner = DirectTables {
@@ -717,6 +853,10 @@ mod table_ddl {
         let principal = principal();
         let scope = scope(&principal);
         let d = &p.descriptor;
+        let recover = || recover_create(t, evaluation(&lease, wire::Kind::Table));
+        assert!(
+            matches!(recover()?,wire::ServiceReply::Recovered{incarnation,revision,binding:wire::LiveBinding::Table(schema)} if incarnation==d.incarnation.0 && revision==plan.schema.schema_version && *schema==plan.schema)
+        );
         assert_eq!(
             svc.publish(&scope, &lease, d, &owner).unwrap(),
             d.incarnation
@@ -753,16 +893,43 @@ mod table_ddl {
                 change,
                 transition_ms: 120,
             };
+            let mut call = evaluation(&lease, wire::Kind::Table);
+            call.context.operation_id.clone_from(&intent.operation_id.0);
+            call.context.expected_revision = Some(next.schema.schema_version);
+            let id = d.incarnation.0.clone();
+            let (action, effect) = match &next.change {
+                Change::Stream(update) => (
+                    wire::Action::Update(id),
+                    wire::Effect::Stream(update.clone()),
+                ),
+                Change::Delete => (wire::Action::Delete(id), wire::Effect::Delete),
+                _ => unreachable!(),
+            };
+            call.context.action = action;
+            intent.digest =
+                stack::engine::Digest(model::hex::encode(&call.context.intent_digest()?));
             let bound = bind(intent, "east", &next, &())?;
             let change_owner = DirectTables {
                 store: &embedded,
                 plan: &next,
             };
+            if op != "stale" {
+                for revoked in &stale_scopes(&principal)[epochs.clone()] {
+                    assert!(svc.publish(revoked, &lease, &bound, &change_owner).is_err());
+                    assert!(svc.lookup(&scope, &bound.intent).unwrap().is_none());
+                    assert_eq!(runtime.get_table_schema(plan.schema.id)?, next.schema);
+                }
+            }
             let result = svc.publish(&scope, &lease, &bound, &change_owner);
             if op == "stale" {
                 assert!(result.is_err());
             } else {
                 result.unwrap();
+                // The reply was lost. Replay through the gateway's mTLS route
+                // after the schema changed or the table disappeared.
+                assert!(
+                    matches!(forward(t, call, effect)?, wire::ServiceReply::Published(id) if id == d.incarnation.0)
+                );
             }
             if op != "delete" {
                 assert_eq!(runtime.get_table_schema(plan.schema.id)?.schema_version, 1);
@@ -775,6 +942,7 @@ mod table_ddl {
         empty(t, plan.schema.id)?;
         let replacement = t.create_table(&plan.schema.clone().into())?;
         assert_ne!(replacement.id, plan.schema.id);
+        assert!(recover().is_err());
         owner.finalize(&p, Outcome::Commit)?;
         assert_eq!(
             t.get_table_schema_by_name(&plan.schema.table_name()?)?,
@@ -788,24 +956,36 @@ mod table_ddl {
         let dir = TempDir::new()?;
         let node = Node::open(dir.path())?;
         let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        let (plan, _) = pause(&t, None)?;
+        let (plan, _) = pause(&t, None, 0..2)?;
         empty(&t, plan.schema.id)?;
         zero_extents(&node);
         Ok(())
     }
     #[test]
     fn promote_before_ack() -> Result<()> {
-        with_promotion(|t| pause(t, Some(true)), |_, state| Ok(state), resume)
+        // Isolate each authority in a fresh replicated journal.
+        for epoch in 0..2 {
+            with_promotion(
+                |t| pause(t, Some(true), epoch..epoch + 1),
+                |_, state| Ok(state),
+                |t, state| resume(t, state, epoch..epoch + 1),
+            )?;
+        }
+        Ok(())
     }
     #[test]
     fn restart_before_ack() -> Result<()> {
         let dir = TempDir::new()?;
         let state = {
             let node = Node::open(dir.path())?;
-            pause(&node.tables(Arc::new(EmbeddedTableIdCatalog)), Some(true))?
+            pause(
+                &node.tables(Arc::new(EmbeddedTableIdCatalog)),
+                Some(true),
+                0..2,
+            )?
         };
         let node = Node::open(dir.path())?;
-        resume(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)?;
+        resume(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state, 0..2)?;
         zero_extents(&node);
         Ok(())
     }
@@ -814,7 +994,11 @@ mod table_ddl {
         let dir = TempDir::new()?;
         let (plan, _) = {
             let node = Node::open(dir.path())?;
-            pause(&node.tables(Arc::new(EmbeddedTableIdCatalog)), Some(false))?
+            pause(
+                &node.tables(Arc::new(EmbeddedTableIdCatalog)),
+                Some(false),
+                0..2,
+            )?
         };
         let node = Node::open(dir.path())?;
         let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));

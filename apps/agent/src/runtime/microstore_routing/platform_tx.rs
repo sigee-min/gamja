@@ -12,7 +12,7 @@ use std::{
 };
 use transport::table_2pc::{ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver};
 
-struct PlatformTx<'a>(&'a MicroStoreTableRouter);
+pub(crate) struct PlatformTx<'a>(pub(crate) &'a MicroStoreTableRouter);
 
 impl MicroStoreTableRouter {
     // Authorization needs the actual schema even for tables installed only
@@ -146,6 +146,9 @@ impl Tx2pcResolver for PlatformTx<'_> {
         &self,
         req: &TransactWriteReq,
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+        if !self.0.config.enrolled {
+            return MicroStoreTx2pcResolver(self.0).resolve_actions(req);
+        }
         let mut tables = BTreeMap::new();
         let mut ports = BTreeMap::new();
         let mut keys = BTreeSet::new();

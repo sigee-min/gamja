@@ -415,11 +415,12 @@ impl contracts::ObjectPublication for PrincipalRecordingObjects {
 }
 
 fn start_agent_with_tables(
-    buckets: &[&str],
+    catalog: Arc<MemCatalog>,
     tables: Arc<MemTable>,
     outbox: Arc<MemAutoRag>,
     objects: Arc<PrincipalRecordingObjects>,
     mtls: &TestMtls,
+    boundary: Arc<gateway_kit::http::test_support::stack::Boundary>,
 ) -> Result<ServerHandle> {
     let objs = ObjectServices::scoped()
         .with_scope("user", objects as Arc<dyn contracts::ObjectService>)
@@ -428,10 +429,11 @@ fn start_agent_with_tables(
     table_svc.directory = Some(Arc::clone(&tables) as Arc<dyn PartitionDirectoryPort>);
     table_svc.platform_ensure = Some(Arc::clone(&tables) as Arc<dyn PlatformTableEnsurePort>);
     let svc = MultiplexServices::default()
+        .with_publications(boundary)
         .with_objects(objs)
         .with_table(table_svc)
         .with_extension(&AutoRagRpcExtension::new(outbox))?
-        .with_catalog(CatalogServices::new(MemCatalog::buckets(buckets)));
+        .with_catalog(CatalogServices::new(catalog));
     start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svc,
@@ -444,8 +446,10 @@ fn start_agent_with_tables(
 struct Harness {
     _dir: tempfile::TempDir,
     agent: ServerHandle,
+    catalog: Arc<MemCatalog>,
     gw: S3GatewayNode,
     seed_auth: Arc<auth::Authority>,
+    boundary: Arc<gateway_kit::http::test_support::stack::Boundary>,
     console_tables: PlatformTableClient,
     client: transport::http_client::HttpClient,
     edge_tls: gateway_kit::http::ClusterTlsSlot,
@@ -492,12 +496,18 @@ impl Harness {
         )
         .await;
         let mtls = test_mtls_bundle(dir.path())?;
+        let boundary = gateway_kit::http::test_support::stack::Boundary::new(
+            seed_auth.clone(),
+            PlatformTableClient::from_unified(tables.clone()),
+        );
+        let catalog = MemCatalog::buckets(buckets);
         let agent = start_agent_with_tables(
-            buckets,
+            catalog.clone(),
             Arc::clone(&tables),
             Arc::clone(&outbox),
             Arc::clone(&objects),
             &mtls,
+            boundary.clone(),
         )?;
         let mut cfg = base_cfg(
             &dir.path().join("spool"),
@@ -514,9 +524,11 @@ impl Harness {
         let principal = format!("static:{ak}");
         Ok(Self {
             _dir: dir,
+            catalog,
             agent,
             gw,
             seed_auth,
+            boundary,
             console_tables,
             client: mtls.edge_client(),
             edge_tls: mtls.edge_slot(),
@@ -694,5 +706,242 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
         let res = go("GET", b"", hdrs, r).await;
         assert_eq!((res.status.as_u16(), res.body.as_ref()), (200, want));
     }
+    h.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
+    use contracts::{
+        headers::STACK_MUTATION,
+        stack_rpc::mutation::{Action, Kind},
+    };
+    use gateway_kit::http::test_support::{
+        SignedCall, h2_send, signed_h2_request,
+        stack::{Change, context},
+    };
+    use std::sync::atomic::Ordering::SeqCst;
+    let h = Harness::start(&["orders"], Duration::ZERO, |_| {}).await?;
+    h.boundary.prepare()?;
+    let session = h
+        .seed_auth
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()),
+        )
+        .await?;
+    let creds = h
+        .seed_auth
+        .issue_user_sts(auth::sts::IssueUserStsRequest {
+            cookie: &session.cookie,
+            csrf: &session.csrf_token,
+            duration_seconds: 900,
+            scope: auth::sts::UserStsScope::S3,
+            role_session_name: Some("stack-test"),
+        })
+        .await?
+        .credentials;
+    let policy=serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":contracts::iam_actions::s3::GET_OBJECT,"Resource":"arn:aws:s3:::orders/*","Principal":"*"}]}).to_string();
+    for (index, (kind, path, body)) in [
+        (Kind::Bucket, "/orders", b"".as_slice()),
+        (Kind::BucketPolicy, "/orders?policy", policy.as_bytes()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut c = context(kind, Action::Create, body);
+        c.operation_id = format!("{:064x}", index + 1);
+        if kind == Kind::BucketPolicy {
+            c.dependencies.insert("bucket".into(), "10:1".into());
+        }
+        let header = c.encode(body)?;
+        let signed = SignedCall {
+            method: http::Method::PUT,
+            path,
+            service: "s3",
+            region: "us-east-1",
+            headers: &[
+                (STACK_MUTATION, &header),
+                ("x-amz-security-token", &creds.session_token),
+            ],
+            body,
+        };
+        let sign = |call: &SignedCall<'_>| {
+            signed_h2_request(
+                h.gw.s3_addr().port(),
+                &creds.access_key_id,
+                creds.secret_access_key.expose_secret(),
+                call,
+            )
+        };
+        let send = || h2_send(&h.edge_tls, h.gw.s3_addr(), sign(&signed));
+        let wrong_region = sign(&SignedCall {
+            method: signed.method.clone(),
+            region: "eu-west-1",
+            ..signed
+        });
+        assert_eq!(
+            h2_send(&h.edge_tls, h.gw.s3_addr(), wrong_region)
+                .await
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
+        c.target.account = "other".into();
+        let foreign = c.encode(body)?;
+        let mut tampered = sign(&signed);
+        tampered
+            .headers_mut()
+            .insert(STACK_MUTATION, foreign.parse().unwrap());
+        assert!(
+            !h2_send(&h.edge_tls, h.gw.s3_addr(), tampered)
+                .await
+                .status()
+                .is_success()
+        );
+        let denied = sign(&SignedCall {
+            headers: &[
+                (STACK_MUTATION, &foreign),
+                ("x-amz-security-token", &creds.session_token),
+            ],
+            method: http::Method::PUT,
+            path,
+            service: "s3",
+            region: "us-east-1",
+            body,
+        });
+        assert!(
+            !h2_send(&h.edge_tls, h.gw.s3_addr(), denied)
+                .await
+                .status()
+                .is_success()
+        );
+        assert_eq!(h.boundary.attempts.load(SeqCst), index * 3);
+        h.boundary.arm(Change::Policy);
+        let response = send().await;
+        assert!(!response.status().is_success(), "{response:?}");
+        assert_eq!(
+            h.boundary.attempts.load(SeqCst),
+            index * 3 + 1,
+            "{response:?}"
+        );
+        assert_eq!(send().await.status(), http::StatusCode::FORBIDDEN);
+        assert_eq!(h.boundary.attempts.load(SeqCst), index * 3 + 1);
+        h.boundary.deny(false)?;
+        h.boundary.arm(Change::Resource);
+        let response = send().await;
+        assert!(!response.status().is_success(), "{response:?}");
+        assert_eq!(
+            h.boundary.attempts.load(SeqCst),
+            index * 3 + 2,
+            "{response:?}"
+        );
+        assert_eq!(h.boundary.committed.load(SeqCst), index);
+        let store = h.seed_auth.authz_store();
+        if index == 0 {
+            assert!(store.get_bucket_owner("orders")?.is_none());
+        }
+        assert!(store.get_resource_policy("orders")?.is_none());
+        let response = send().await;
+        assert!(response.status().is_success(), "{response:?}");
+        assert_eq!(h.boundary.committed.load(SeqCst), index + 1);
+        assert_eq!(
+            store
+                .get_bucket_owner("orders")?
+                .unwrap()
+                .bucket_id
+                .as_deref(),
+            Some("10:1")
+        );
+        assert_eq!(store.get_resource_policy("orders")?.is_some(), index == 1);
+        c.target.account = "root".into();
+        c.action = Action::Recover;
+        let read_header = c.encode(b"")?;
+        let read = |path: &str| {
+            sign(&SignedCall {
+                method: http::Method::GET,
+                path,
+                body: b"",
+                service: "s3",
+                region: "us-east-1",
+                headers: &[
+                    (STACK_MUTATION, &read_header),
+                    ("x-amz-security-token", &creds.session_token),
+                ],
+            })
+        };
+        let path = if index == 0 {
+            "/orders?location"
+        } else {
+            "/orders?policy"
+        };
+        let response = h2_send(&h.edge_tls, h.gw.s3_addr(), read(path)).await;
+        assert!(response.status().is_success(), "{response:?}");
+        assert!(
+            matches!(contracts::stack_rpc::decode::<contracts::stack_rpc::mutation::ServiceReply>(response.body())?,contracts::stack_rpc::mutation::ServiceReply::Recovered{incarnation,..} if incarnation=="10:1")
+        );
+        assert!(
+            !h2_send(&h.edge_tls, h.gw.s3_addr(), read("/orders?acl"))
+                .await
+                .status()
+                .is_success()
+        );
+        h.boundary.deny(true)?;
+        assert!(
+            !h2_send(&h.edge_tls, h.gw.s3_addr(), read(path))
+                .await
+                .status()
+                .is_success()
+        );
+        h.boundary.deny(false)?;
+        assert_eq!(h.boundary.committed.load(SeqCst), index + 1);
+    }
+    // Lose the successful delete response. Only the matching receipt may be
+    // replayed after retirement or recreation, never a new delete attempt.
+    let delete = |id: &str, op: u8| {
+        let mut c = context(Kind::Bucket, Action::Delete(id.into()), b"");
+        c.operation_id = format!("{op:064x}");
+        let header = c.encode(b"").unwrap();
+        let req = signed_h2_request(
+            h.gw.s3_addr().port(),
+            &creds.access_key_id,
+            creds.secret_access_key.expose_secret(),
+            &SignedCall {
+                method: http::Method::DELETE,
+                path: "/orders",
+                service: "s3",
+                region: "us-east-1",
+                headers: &[
+                    (STACK_MUTATION, &header),
+                    ("x-amz-security-token", &creds.session_token),
+                ],
+                body: b"",
+            },
+        );
+        h2_send(&h.edge_tls, h.gw.s3_addr(), req)
+    };
+    assert_eq!(
+        delete("11:1", 4).await.status(),
+        http::StatusCode::FORBIDDEN
+    );
+    let committed = delete("10:1", 3).await;
+    assert!(committed.status().is_success(), "{committed:?}");
+    assert_eq!(h.boundary.committed.load(SeqCst), 3);
+    h.catalog.delete(ContainerKind::Bucket, "orders", 1)?;
+    for recreated in [false, true] {
+        if recreated {
+            let mut bucket = MemCatalog::buckets(&["orders"]).0.lock().unwrap()[0].clone();
+            bucket.dataset = 11;
+            h.catalog.0.lock().unwrap().push(bucket);
+        }
+        let replay = delete("10:1", 3).await;
+        assert!(replay.status().is_success(), "{replay:?}");
+        assert_eq!(replay.body(), committed.body());
+        assert_eq!(
+            delete("10:1", 4).await.status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(h.boundary.committed.load(SeqCst), 3);
+    }
+    assert_eq!(h.catalog.bucket("orders")?, DatasetId(11));
     h.shutdown().await
 }

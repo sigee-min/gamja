@@ -13,9 +13,50 @@ use contracts::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+pub enum Caller<'a> {
+    Local(&'a Principal),
+    Gateway {
+        account: &'a str,
+        arn: &'a str,
+        userid: &'a str,
+    },
+}
+
+impl<'a> From<&'a Principal> for Caller<'a> {
+    fn from(p: &'a Principal) -> Self {
+        Self::Local(p)
+    }
+}
+
+impl<'a> Caller<'a> {
+    pub fn local(&self) -> Result<&'a Principal> {
+        match self {
+            Self::Local(p) => Ok(p),
+            _ => Err(Error::Unauthorized),
+        }
+    }
+
+    fn account(&self) -> Result<&str> {
+        match self {
+            Self::Local(p) if p.is_authenticated() => Ok(p.namespace()),
+            Self::Gateway {
+                account,
+                arn,
+                userid,
+            } if !userid.is_empty()
+                && contracts::authz::parse_arn(arn).is_ok_and(|a| a.namespace == *account) =>
+            {
+                Ok(account)
+            }
+            _ => Err(Error::Unauthorized),
+        }
+    }
+}
+
 pub struct Scope<'a> {
-    pub principal: &'a Principal,
+    pub principal: Caller<'a>,
     pub region: &'a str,
+    pub guards: contracts::stack_rpc::mutation::EpochGuards,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,8 +80,7 @@ pub struct Intent {
 
 impl Intent {
     pub fn validate(&self, scope: &Scope<'_>) -> Result<()> {
-        if !scope.principal.is_authenticated() || scope.principal.namespace() != self.target.account
-        {
+        if scope.principal.account()? != self.target.account {
             return Err(Error::Unauthorized);
         }
         contracts::validation::validate_segment_id(scope.region)?;

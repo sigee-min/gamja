@@ -38,6 +38,14 @@ pub struct SigningSession {
 }
 
 impl SigningSession {
+    /// External directory and issuer changes need their own publication fence.
+    pub(crate) fn local_stack_identity(&self) -> bool {
+        self.payload
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.provider == crate::identity::IdentityProvider::Local)
+    }
+
     pub fn role_arn(&self) -> &str {
         &self.payload.role_arn
     }

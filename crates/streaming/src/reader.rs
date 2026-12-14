@@ -2,13 +2,14 @@ use crate::pool::Pool;
 use bytes::Bytes;
 use std::{
     io::{self, Read},
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll, ready},
 };
 
 pub struct Receiver {
     receiver: tokio::sync::mpsc::Receiver<io::Result<Bytes>>,
-    pool: Arc<Pool>,
+    // Cancellation needs access only while a producer or a frame still owns the pool.
+    pool: Weak<Pool>,
     remaining: u64,
     terminal: bool,
 }
@@ -20,7 +21,7 @@ impl Receiver {
     ) -> Self {
         Self {
             receiver,
-            pool,
+            pool: Arc::downgrade(&pool),
             remaining,
             terminal: false,
         }
@@ -79,7 +80,9 @@ impl Receiver {
     }
     fn close(&mut self) {
         self.terminal = true;
-        self.pool.close();
+        if let Some(pool) = self.pool.upgrade() {
+            pool.close();
+        }
         self.receiver.close();
     }
 }

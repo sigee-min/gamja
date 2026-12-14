@@ -191,6 +191,60 @@ impl SqsGatewayApp {
                 gateway_kit::http::verified_peer(&parts.extensions),
                 &parts.headers,
             );
+            if parts
+                .headers
+                .contains_key(contracts::headers::STACK_MUTATION)
+            {
+                let _permit = match preauth.handoff(plane_class) {
+                    Ok(permit) => permit,
+                    Err(rej) => return plane_rejection_response(rej, fmt, &req_id),
+                };
+                let result = async {
+                    use contracts::{
+                        sqs::{parse_queue_url_parts, queue_gamja_arn},
+                        stack_rpc::mutation::Effect,
+                    };
+                    let ((namespace, name), effect) = match final_req {
+                        SqsRpcRequest::CreateQueue(r) => (
+                            (r.namespace, r.queue_name),
+                            Effect::CreateQueue {
+                                attributes: r.attributes,
+                                tags: r.tags,
+                            },
+                        ),
+                        SqsRpcRequest::SetQueueAttributes(r) => (
+                            parse_queue_url_parts(&r.queue_url, "root")?,
+                            Effect::SetQueueAttributes(r.attributes),
+                        ),
+                        SqsRpcRequest::DeleteQueue(r) => {
+                            (parse_queue_url_parts(&r.queue_url, "root")?, Effect::Delete)
+                        }
+                        SqsRpcRequest::GetQueueAttributes(r) => (
+                            parse_queue_url_parts(&r.queue_url, "root")?,
+                            Effect::Recover,
+                        ),
+                        _ => return Err(SqsError::access_denied("unsupported stack operation")),
+                    };
+                    if Some(namespace.as_str()) != caller.namespace() {
+                        return Err(SqsError::access_denied("queue namespace mismatch"));
+                    }
+                    let arn = queue_gamja_arn(self.verifier.region(), &namespace, &name);
+                    let mut check = auth::authz::AuthzRequest::new(action, &arn);
+                    check.request_id = Some(req_id_val);
+                    check.source_ip = transport.source_ip;
+                    check.secure_transport = transport.secure_transport;
+                    self.verifier
+                        .inner
+                        .publish_stack(sig_req, check, effect)
+                        .await
+                        .map_err(SqsError::from_model_error)
+                }
+                .await;
+                return match result {
+                    Ok(reply) => Response::new(Full::new(Bytes::from(reply))),
+                    Err(err) => to_http_error(&err, fmt, &req_id),
+                };
+            }
             let authorized = match authz_context(
                 self.backend.as_ref(),
                 self.verifier.region(),

@@ -17,20 +17,15 @@ impl AsRef<[u8]> for OwnedFrame {
 /// Keep this guard in the actual blocking job until source work and its cleanup are finished.
 #[must_use = "keep the producer completion guard until the actual blocking job ends"]
 pub struct ProducerCompletion {
-    pool: Arc<Pool>,
-}
-impl Drop for ProducerCompletion {
-    fn drop(&mut self) {
-        self.pool.producer_done();
-    }
+    _pool: Arc<Pool>,
 }
 
 pub struct FrameWriter {
     sender: tokio::sync::mpsc::Sender<io::Result<Bytes>>,
-    pool: Arc<Pool>,
     remaining: u64,
     last: Option<Bytes>,
     copy_pool: Option<Arc<Pool>>,
+    pool: Arc<Pool>,
     reserve: Option<Arc<crate::MemoryReserve>>,
 }
 impl FrameWriter {
@@ -54,7 +49,7 @@ impl FrameWriter {
     pub fn hold_until_last_frame(&mut self, lease: Box<dyn Send>) -> Result<ProducerCompletion> {
         self.pool.retain(lease)?;
         Ok(ProducerCompletion {
-            pool: self.pool.clone(),
+            _pool: self.pool.clone(),
         })
     }
 

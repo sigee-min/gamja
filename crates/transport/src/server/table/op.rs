@@ -45,6 +45,11 @@ pub(in crate::server) async fn op(
         let Some(services) = &state_c.services.data.table else {
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
+        if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
+            return state_c
+                .services
+                .publication(role, crate::wire::table::PATH_OP, &bytes);
+        }
         dispatch_op(services, role, &bytes, &state_c.rpc_metrics, wire_version)
     })
     .await
