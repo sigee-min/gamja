@@ -1864,8 +1864,87 @@ pub(super) fn measure_write(item: &Item) {
 }
 
 #[test]
+fn typed_pin_targets_round_trip_each_service_and_reject_invalid_plans() {
+    use super::cut::{PlanIndex, ResolvedMember, ResourceId};
+    use MemberService::*;
+    use contracts::branch_stack::{StackMember, StackShardCut, stack_member_branch_id};
+    let cuts = [StackShardCut {
+        latest: false,
+        proof: None,
+        shard_id: 7,
+        anchored: false,
+        base_generation: 1,
+        base_timestamp_ms: 42,
+    }];
+    let rows = [
+        (
+            S3,
+            ResourceId::Dataset(DatasetId(u64::MAX)),
+            "dataset:18446744073709551615",
+        ),
+        (
+            Table,
+            ResourceId::Table(contracts::table::TableId(42)),
+            "table:42",
+        ),
+        (
+            Vector,
+            ResourceId::Table(contracts::table::TableId(8)),
+            "table:8",
+        ),
+        (Rdb, ResourceId::Database(u32::MAX), "database:4294967295"),
+        (S3, ResourceId::Dataset(DatasetId(1)), "dataset:1"),
+    ];
+    let initial = PlanIndex::placements(
+        rows.iter().map(|&(_, resource_id, _)| {
+            Ok(ResolvedMember {
+                shard_id: 7,
+                resource_id,
+            })
+        }),
+        &cuts,
+    )
+    .unwrap();
+    let mut members: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(service, id, text))| {
+            assert_eq!(id.to_string(), text);
+            StackMember {
+                service,
+                resource: "r".into(),
+                resource_id: text.into(),
+                shard_id: 7,
+                branch_id: stack_member_branch_id("test", service, i).unwrap(),
+                base_generation: 0,
+                base_timestamp_ms: 42,
+            }
+        })
+        .collect();
+    let recovered = PlanIndex::build(&members, &cuts).unwrap();
+    assert_eq!(initial.identities, recovered.identities);
+    assert_eq!(initial.targets, recovered.targets);
+    assert_eq!(
+        initial.targets[0].datasets,
+        [DatasetId(1), DatasetId(u64::MAX)]
+    );
+    assert!(initial.targets[0].non_dataset);
+    for (kind, id) in [
+        (S3, "dataset:01"),
+        (Table, "dataset:42"),
+        (Vector, "table:x"),
+        (Rdb, "database:4294967296"),
+        (Kv, "table:1"),
+    ] {
+        members[0].service = kind;
+        members[0].resource_id = id.into();
+        assert!(PlanIndex::build(&members, &cuts).is_err());
+    }
+}
+
+#[test]
 fn indexed_targets_match_ordered_traversal_for_shared_and_distinct_shards() {
-    use super::cut::{PlanIndex, member_dataset};
+    use super::cut::PlanIndex;
     use contracts::branch_stack::{StackMember, StackShardCut, stack_member_branch_id};
     for size in [1, 8, 64] {
         for shards in [1, size] {
@@ -1909,7 +1988,11 @@ fn indexed_targets_match_ordered_traversal_for_shared_and_distinct_shards() {
                     let ids: BTreeSet<_> = members
                         .iter()
                         .filter(|m| m.shard_id == cut.shard_id)
-                        .map(|m| member_dataset(m).unwrap())
+                        .map(|m| {
+                            m.resource_id
+                                .strip_prefix("dataset:")
+                                .map(|raw| DatasetId(raw.parse().unwrap()))
+                        })
                         .collect();
                     assert_eq!(targets.non_dataset, ids.contains(&None));
                     assert_eq!(
@@ -1995,6 +2078,8 @@ fn compact_checkpoints_survive_reopen_and_replay_without_plan_writes() {
         let reg = &fx.stack.registry;
         let ready = reg.get(&ctx, name).unwrap().unwrap();
         assert_eq!(ready.stack.state, StackState::Ready);
+        assert_eq!(ready.index.targets, stale.index.targets);
+        assert_eq!(ready.index.identities, stale.index.identities);
         assert_eq!(ready.stack.members.len(), size);
         assert_eq!(ready.shard_cuts, stale.shard_cuts);
         for (i, m) in ready.stack.members.iter().enumerate() {

@@ -8,15 +8,63 @@ use contracts::{
         MemberService, MemberSpec, StackBranchError, StackBranchResult, StackMember, StackShardCut,
     },
     containers::Directory,
-    table::TableName,
+    table::{TableId, TableName},
 };
 use model::{DatasetId, Error};
 use std::collections::{BTreeSet, HashMap};
 
-/// Resolved pre-flight placement and stable resource identity for a stack member.
+/// The registry is the only text boundary for pin identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResourceId {
+    Dataset(DatasetId),
+    Table(TableId),
+    Database(u32),
+}
+
+impl ResourceId {
+    pub(super) fn dataset(self) -> Option<DatasetId> {
+        match self {
+            Self::Dataset(id) => Some(id),
+            Self::Table(_) | Self::Database(_) => None,
+        }
+    }
+
+    fn decode(service: MemberService, text: &str) -> StackBranchResult<Self> {
+        let invalid = || StackBranchError::Internal(format!("invalid {service} identity"));
+        let parse = |prefix: &str| text.strip_prefix(prefix).ok_or_else(invalid);
+        let id = match service {
+            MemberService::S3 => Self::Dataset(DatasetId(
+                parse("dataset:")?.parse().map_err(|_| invalid())?,
+            )),
+            MemberService::Table | MemberService::Vector => {
+                Self::Table(TableId(parse("table:")?.parse().map_err(|_| invalid())?))
+            }
+            MemberService::Rdb => {
+                Self::Database(parse("database:")?.parse().map_err(|_| invalid())?)
+            }
+            MemberService::Kv => return Err(StackBranchError::UnsupportedService(service)),
+        };
+        if id.to_string() != text {
+            return Err(invalid());
+        }
+        Ok(id)
+    }
+}
+
+impl std::fmt::Display for ResourceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dataset(id) => write!(f, "dataset:{}", id.0),
+            Self::Table(id) => write!(f, "table:{}", id.0),
+            Self::Database(id) => write!(f, "database:{id}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ResolvedMember {
     pub(super) shard_id: u32,
-    pub(super) resource_id: String,
+    pub(super) resource_id: ResourceId,
 }
 
 impl StackBranchService {
@@ -207,7 +255,7 @@ impl StackBranchService {
                     .map_err(|e| StackBranchError::Internal(format!("bucket shard: {e}")))?;
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
-                    resource_id: format!("dataset:{}", dataset.0),
+                    resource_id: ResourceId::Dataset(dataset),
                 })
             }
             MemberService::Table | MemberService::Vector => {
@@ -239,7 +287,7 @@ impl StackBranchService {
                     .map_err(|e| StackBranchError::Internal(format!("table shard: {e}")))?;
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
-                    resource_id: format!("table:{}", schema.id.0),
+                    resource_id: ResourceId::Table(schema.id),
                 })
             }
             MemberService::Rdb => {
@@ -258,10 +306,10 @@ impl StackBranchService {
                     .ok_or_else(|| StackBranchError::Internal("database not mounted".into()))?;
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
-                    resource_id: format!("database:{oid}"),
+                    resource_id: ResourceId::Database(oid),
                 })
             }
-            other => Err(StackBranchError::UnsupportedService(other)),
+            MemberService::Kv => Err(StackBranchError::UnsupportedService(spec.service)),
         }
     }
 }
@@ -274,12 +322,13 @@ fn cut_error(err: Error) -> StackBranchError {
 #[derive(Clone, Debug)]
 pub(super) struct PlanIndex {
     pub(super) targets: Vec<PinTargets>,
+    pub(super) identities: Vec<ResourceId>,
     pub(super) member_cuts: Vec<usize>,
     #[cfg(test)]
     pub(super) visits: (usize, usize),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PinTargets {
     pub(super) datasets: Vec<DatasetId>,
     pub(super) non_dataset: bool,
@@ -290,11 +339,27 @@ impl PlanIndex {
         members: &[StackMember],
         cuts: &[StackShardCut],
     ) -> StackBranchResult<Self> {
+        Self::placements(
+            members.iter().map(|m| {
+                Ok(ResolvedMember {
+                    shard_id: m.shard_id,
+                    resource_id: ResourceId::decode(m.service, &m.resource_id)?,
+                })
+            }),
+            cuts,
+        )
+    }
+
+    pub(super) fn placements(
+        members: impl ExactSizeIterator<Item = StackBranchResult<ResolvedMember>>,
+        cuts: &[StackShardCut],
+    ) -> StackBranchResult<Self> {
         #[cfg(test)]
         super::tests::INDEX_BUILDS.set(super::tests::INDEX_BUILDS.get() + 1);
         let mut positions = HashMap::with_capacity(cuts.len());
         let mut index = Self {
             targets: vec![PinTargets::default(); cuts.len()],
+            identities: Vec::with_capacity(members.len()),
             member_cuts: Vec::with_capacity(members.len()),
             #[cfg(test)]
             visits: (0, 0),
@@ -311,6 +376,8 @@ impl PlanIndex {
             }
         }
         for member in members {
+            let member = member?;
+            index.identities.push(member.resource_id);
             #[cfg(test)]
             {
                 index.visits.1 += 1;
@@ -320,7 +387,7 @@ impl PlanIndex {
             })?;
             index.member_cuts.push(pos);
             let targets = &mut index.targets[pos];
-            match member_dataset(member).map_err(StackBranchError::Internal)? {
+            match member.resource_id.dataset() {
                 Some(dataset) => targets.datasets.push(dataset),
                 None => targets.non_dataset = true,
             }
@@ -331,16 +398,4 @@ impl PlanIndex {
         }
         Ok(index)
     }
-}
-
-pub(super) fn member_dataset(member: &StackMember) -> Result<Option<DatasetId>, String> {
-    if member.service != MemberService::S3 {
-        return Ok(None);
-    }
-    member
-        .resource_id
-        .strip_prefix("dataset:")
-        .and_then(|id| id.parse().ok())
-        .map(|id| Some(DatasetId(id)))
-        .ok_or_else(|| format!("invalid dataset identity for member '{}'", member.resource))
 }

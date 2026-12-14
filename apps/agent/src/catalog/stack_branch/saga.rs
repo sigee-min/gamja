@@ -2,12 +2,7 @@
 //! Point-in-time create saga, immutable shard snapshot anchoring, incarnation fencing,
 //! durable retryable compensation, crash resume, and idempotent delete saga.
 
-use super::{
-    Recovery, StackBranchService,
-    cut::{PlanIndex, member_dataset},
-    lease_expired,
-    registry::StackRow,
-};
+use super::{Recovery, StackBranchService, cut::PlanIndex, lease_expired, registry::StackRow};
 use contracts::{
     branch::{AsOfPoint, BranchOwner, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
@@ -58,6 +53,7 @@ impl StackBranchService {
         let now_ms = self.now_ms();
 
         let stack_id = generate_stack_ulid(now_ms)?;
+        let index = PlanIndex::placements(resolved.iter().copied().map(Ok), &shard_cuts)?;
         let mut members = Vec::with_capacity(sorted_specs.len());
         for (idx, (spec, res)) in sorted_specs.into_iter().zip(resolved).enumerate() {
             let branch_id = stack_member_branch_id(&stack_id, spec.service, idx)?;
@@ -65,7 +61,7 @@ impl StackBranchService {
                 service: spec.service,
                 resource: spec.resource,
                 shard_id: res.shard_id,
-                resource_id: res.resource_id,
+                resource_id: res.resource_id.to_string(),
                 branch_id,
                 base_timestamp_ms: initial_as_of_ms,
                 base_generation: 0,
@@ -90,7 +86,7 @@ impl StackBranchService {
 
         let mut row = StackRow {
             operation: None,
-            index: PlanIndex::build(&stack.members, &shard_cuts)?,
+            index,
             anchored_count: 0,
             cuts_published: req.as_of != AsOfPoint::Latest,
             stack,
@@ -300,6 +296,7 @@ impl StackBranchService {
 
             match self.create_member_branch_fenced(
                 &member,
+                row.index.identities[idx].dataset(),
                 &row.stack.stack_id,
                 row.lease_epoch,
                 point,
@@ -511,6 +508,7 @@ impl StackBranchService {
     fn create_member_branch_fenced(
         &self,
         member: &StackMember,
+        dataset: Option<model::DatasetId>,
         stack_id: &str,
         lease_epoch: u64,
         point: AsOfPoint,
@@ -550,7 +548,6 @@ impl StackBranchService {
             .map_err(|e| MemberMutationErr::Failed(e.to_string()))?;
             return Ok((created.base_generation, created.base_timestamp_ms));
         }
-        let dataset = member_dataset(member).map_err(MemberMutationErr::Failed)?;
         let _admission = dataset
             .map(|dataset| self.catalog.enter(dataset))
             .transpose()
@@ -636,7 +633,7 @@ impl StackBranchService {
         let current = self
             .resolve_existing_member(&spec)
             .map_err(|e| format!("verify member '{}': {e}", member.resource))?;
-        if current.resource_id != member.resource_id {
+        if current.resource_id.to_string() != member.resource_id {
             return Err(format!(
                 "member '{}' identity changed (planned '{}', current '{}')",
                 member.resource, member.resource_id, current.resource_id
