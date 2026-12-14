@@ -1970,6 +1970,11 @@ mod round2_tests {
             .authority
             .revoke_ambiguous_local_idp_sessions(&svc.dir.issuer)?;
         assert_eq!(revoked_count, 3);
+        assert_eq!(
+            svc.authority
+                .revoke_ambiguous_local_idp_sessions(&svc.dir.issuer)?,
+            0
+        );
         for access in [ambiguous_ak, scoped_ambiguous_ak] {
             let ambiguous_row = h
                 .platform_tables

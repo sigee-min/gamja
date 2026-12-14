@@ -376,81 +376,66 @@ impl Authority {
         // record (status + `revocation_gen`) in `_gamja.idp.directory`.
         self.bump_revocation_epoch()?;
 
-        let res =
-            self.revoke_matching_user_sts_rows(expected_issuer, tenant, user_id, min_valid_gen);
+        let res = self.revoke_matching_sts_rows(
+            "user suspension STS revocation CAS contention",
+            |issued| {
+                let id = &issued.identity;
+                id.provider == IdentityProvider::Oidc
+                    && id.issuer.trim_end_matches('/') == expected_issuer
+                    && id.subject == user_id
+                    && !id.is_local_idp_client()
+                    && id.tenant.as_deref().is_none_or(|value| value == tenant)
+                    && min_valid_gen.is_none_or(|min| issued.user_revocation_gen.unwrap_or(0) < min)
+            },
+        );
         self.apply_local_invalidation(LocalInvalidation::All);
         res
     }
 
-    fn revoke_matching_user_sts_rows(
+    /// Re-evaluate the policy on each CAS attempt, including after replacement.
+    pub(super) fn revoke_matching_sts_rows(
         &self,
-        expected_issuer: &str,
-        tenant: &str,
-        user_id: &str,
-        min_valid_gen: Option<u64>,
+        contention: &'static str,
+        eligible: impl Fn(&Issued) -> bool,
     ) -> Result<usize> {
-        let max_items = self.config.limits.max_credentials as usize;
+        let mut remaining = self.config.limits.max_credentials as usize;
         let mut cursor = None;
-        let mut scanned = 0usize;
-        let mut revoked_count = 0usize;
-
-        loop {
+        let mut revoked_count = 0;
+        while remaining > 0 {
             let page = self
                 .records
                 .list(CREDENTIAL_PREFIX, cursor.as_deref(), 128)?;
-            for key in page.keys {
-                if scanned >= max_items {
-                    break;
-                }
-                scanned += 1;
-                let bumped = cas_mutate(
-                    &self.records,
-                    DEFAULT_CAS_RETRIES,
-                    "user suspension STS revocation CAS contention",
-                    || {
-                        let Some(raw) = self.records.load(&key)? else {
-                            return Ok(CasStep::Done(None));
-                        };
-                        let mut issued: Issued = records::decode(&raw)?;
-                        let same_issuer_and_subject = issued.identity.provider
-                            == IdentityProvider::Oidc
-                            && issued.identity.issuer.trim_end_matches('/') == expected_issuer
-                            && issued.identity.subject == user_id
-                            && !issued.identity.is_local_idp_client();
-                        let matches_tenant = issued.identity.tenant.as_deref() == Some(tenant)
-                            || issued.identity.tenant.is_none();
-                        let below_gen = min_valid_gen.is_none_or(|min_gen| {
-                            issued.user_revocation_gen.unwrap_or(0) < min_gen
-                        });
-                        if issued.revoked
-                            || !same_issuer_and_subject
-                            || !matches_tenant
-                            || !below_gen
-                        {
-                            return Ok(CasStep::Done(None));
-                        }
-                        issued.normalize_loaded_role()?;
-                        issued.revoked = true;
-                        let local = self.local_revocation_epoch.load(Ordering::Acquire);
-                        let mut changes = vec![AuthRecordMutation::put(
-                            key.clone(),
-                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                            records::encode(&issued)?,
-                        )];
-                        let next = append_epoch_bump(&self.records, local, &mut changes)?;
-                        Ok(CasStep::Apply {
-                            changes,
-                            output: Some(next),
-                        })
-                    },
-                )?;
+            for key in page.keys.into_iter().take(remaining) {
+                remaining -= 1;
+                let bumped = cas_mutate(&self.records, DEFAULT_CAS_RETRIES, contention, || {
+                    let Some(raw) = self.records.load(&key)? else {
+                        return Ok(CasStep::Done(None));
+                    };
+                    let mut issued: Issued = records::decode(&raw)?;
+                    if issued.revoked || !eligible(&issued) {
+                        return Ok(CasStep::Done(None));
+                    }
+                    issued.normalize_loaded_role()?;
+                    issued.revoked = true;
+                    let local = self.local_revocation_epoch.load(Ordering::Acquire);
+                    let mut changes = vec![AuthRecordMutation::put(
+                        key.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        records::encode(&issued)?,
+                    )];
+                    let next = append_epoch_bump(&self.records, local, &mut changes)?;
+                    Ok(CasStep::Apply {
+                        changes,
+                        output: Some(next),
+                    })
+                })?;
                 if let Some(next) = bumped {
                     self.local_revocation_epoch
                         .fetch_max(next, Ordering::AcqRel);
                     revoked_count += 1;
                 }
             }
-            if page.next_cursor.is_none() || scanned >= max_items {
+            if page.next_cursor.is_none() {
                 break;
             }
             cursor = page.next_cursor;
