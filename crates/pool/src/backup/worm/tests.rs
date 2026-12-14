@@ -1013,3 +1013,96 @@ fn fallback_capture_concurrent_workers_share_store_memory_budget_and_release_cle
     );
     Ok(())
 }
+
+#[test]
+fn member_retention_index_is_exact_across_backfill_restart_and_expiry() -> Result<()> {
+    use crate::branch::{AnchorPhase, BranchStore};
+    use contracts::branch::{
+        BranchFrameFormatSource, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("branch-index");
+    let pool = Pool::create_image(&path, 128 << 20, Limits::default())?;
+    let store = pool.raw_store();
+    let branches = BranchStore::new(store.clone(), BranchFrameFormatSource::new_gjbr02());
+    let worm = pool.worm_lock_store();
+    let id = BranchId::parse("stk/index/s3/00")?;
+    branches.anchor_snapshot_cut("index", contracts::branch::AsOfPoint::Latest, None, 1)?;
+    branches.fenced_create_branch(
+        &CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace("ns".into()),
+            as_of: None,
+            owner: None,
+        },
+        "index",
+        1,
+    )?;
+    let delete = DeleteBranchReq {
+        branch_id: id.clone(),
+    };
+    let mut req = sample_seal_req("first", store.generation()?, 1000);
+    req.target.branch_id = Some(id.to_string());
+    let first = worm.seal_worm_snapshot(&req)?;
+    req.lock_id = "second".into();
+    req.target.snapshot_id = "second-snapshot".into();
+    worm.seal_worm_snapshot(&req)?;
+    req.sealed_at_ms += 1;
+    worm.seal_worm_snapshot(&req)?;
+    // Interrupted legacy initialization: one applicable edge is missing.
+    store.delete_kv(roots::READY)?;
+    store.delete_kv(&roots::branch_edge(&first).unwrap())?;
+    assert!(is_branch_worm_locked(&store.snapshot()?, id.as_str()).is_err());
+    let phase = AnchorPhase::Compensating;
+    branches.fence_snapshot_anchor("index", 2, phase)?;
+    assert!(matches!(
+        branches.fenced_delete_branch(&delete, "index", 2, phase),
+        Err(Error::Unauthorized)
+    ));
+    let measure = |count| -> Result<u64> {
+        let snap = store.snapshot()?;
+        let before = store.logical_key_reads();
+        for i in 0..count {
+            assert_eq!(
+                is_branch_worm_locked(&snap, &format!("stk/index/s3/{i:02}"))?,
+                i == 0
+            );
+        }
+        Ok(store.logical_key_reads() - before)
+    };
+    let baseline = [measure(1)?, measure(64)?];
+    for i in 0..128 {
+        worm.seal_worm_snapshot(&sample_seal_req(
+            &format!("other-{i}"),
+            store.generation()?,
+            1000,
+        ))?;
+    }
+    assert_eq!(baseline, [measure(1)?, measure(64)?]);
+    for i in 1..64 {
+        branches.fenced_delete_branch(
+            &DeleteBranchReq {
+                branch_id: BranchId::parse(format!("stk/index/s3/{i:02}"))?,
+            },
+            "index",
+            2,
+            phase,
+        )?;
+    }
+    store.flush_delta_overlay()?;
+    drop((branches, worm, store, pool));
+    let pool = Pool::open(&[path], Limits::default())?;
+    let branches = BranchStore::new(pool.raw_store(), BranchFrameFormatSource::new_gjbr02());
+    let worm = pool.worm_lock_store();
+    worm.delete_or_expire_worm_lock("second", u64::MAX)?;
+    assert!(matches!(
+        branches.fenced_delete_branch(&delete, "index", 2, phase),
+        Err(Error::Unauthorized)
+    ));
+    worm.delete_or_expire_worm_lock("first", u64::MAX)?;
+    branches.fenced_delete_branch(&delete, "index", 2, phase)?;
+    branches.release_snapshot_anchor("index", 2)?;
+    assert!(!is_branch_worm_locked(&worm.snapshot()?, id.as_str())?);
+    Ok(())
+}

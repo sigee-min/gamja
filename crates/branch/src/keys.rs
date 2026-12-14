@@ -483,3 +483,64 @@ pub fn versioned_user_key(key: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
 }
+
+/// Ordinary catalog operations cannot allocate or retire stack slots.
+pub fn require_unmanaged(id: &BranchId) -> Result<()> {
+    if id.as_str().starts_with("stk/") {
+        return Err(Error::conflict("reserved stack member"));
+    }
+    Ok(())
+}
+
+/// A managed member binds its incarnation in the reverse pin row.
+pub fn member_key(meta: &BranchRef) -> Vec<u8> {
+    use contracts::branch_cow::pins::{HistoryPinKind, owner_key};
+    owner_key(
+        meta.base_generation,
+        HistoryPinKind::Branch,
+        &meta.branch_id,
+    )
+}
+
+const MEMBER_TAG: &[u8] = b"MEM1";
+
+/// Ordinary scoped branches own one dataset. Managed branches also carry
+/// a tagged digest, including SQL and global members with no dataset.
+pub fn branch_pin_datasets(raw: &[u8]) -> Result<&[u8]> {
+    if raw.len() == 8 {
+        return Ok(raw);
+    }
+    if let Some(body) = raw.strip_prefix(MEMBER_TAG)
+        && matches!(body.len(), 32 | 40)
+    {
+        return Ok(&body[32..]);
+    }
+    Err(Error::corruption("invalid dataset pin ownership"))
+}
+
+/// Bind immutable creation facts. Status, overlay size and legacy owner
+/// adoption can change without replacing the underlying incarnation.
+pub fn member_identity(stack: &str, meta: &BranchRef, datasets: &[u8]) -> Result<Vec<u8>> {
+    let mut initial = meta.clone();
+    initial.status = contracts::branch::BranchStatus::Active;
+    initial.overlay_key_count = 0;
+    initial.owner = None;
+    let encoded =
+        crate::codec::encode_branch_ref(&initial, contracts::branch::BranchFrameFormat::Gjbr02)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(stack.as_bytes())
+        .update(b"\0")
+        .update(&encoded)
+        .update(datasets);
+    Ok([MEMBER_TAG, hash.finalize().as_bytes(), datasets].concat())
+}
+
+pub fn verify_member(snap: &volume::Snapshot, stack: &str, meta: &BranchRef) -> Result<()> {
+    if snap.get_with(&member_key(meta), |raw| {
+        Ok(raw == member_identity(stack, meta, branch_pin_datasets(raw)?)?)
+    })? != Some(true)
+    {
+        return Err(Error::conflict("stack member incarnation mismatch"));
+    }
+    Ok(())
+}

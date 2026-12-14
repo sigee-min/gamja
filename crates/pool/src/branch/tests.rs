@@ -3115,9 +3115,23 @@ fn anchor_snapshot_cut_retains_gc_roots_before_member_creation_and_releases_clea
     // Release anchor (simulating Ready), then fence+delete member -> exact zero residual.
     branches.release_snapshot_anchor(stack_id, 1)?;
     assert!(branches.get_snapshot_anchor(stack_id)?.is_none());
-    branches.delete_branch(&DeleteBranchReq {
+    let delete = DeleteBranchReq {
         branch_id: member_id,
-    })?;
+    };
+    assert!(matches!(
+        branches.delete_branch(&delete),
+        Err(model::Error::Conflict(_))
+    ));
+    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 1);
+    branches.fence_snapshot_anchor(stack_id, 2, AnchorPhase::Deleting)?;
+    branches.fenced_delete_branch(&delete, stack_id, 2, AnchorPhase::Deleting)?;
+    branches.release_snapshot_anchor(stack_id, 2)?;
+    assert!(branches.get_snapshot_anchor(stack_id)?.is_none());
+    assert!(
+        pool.raw_store()
+            .get(&branch::keys::member_key(&created))?
+            .is_none()
+    );
     assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 0);
     assert!(branches.list_branches(None)?.is_empty());
     Ok(())

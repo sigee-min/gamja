@@ -114,7 +114,7 @@ impl BranchStore {
 
     /// Create a new branch in a single atomic metadata transaction (`O(1)`, 0 data bytes copied).
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
-        self.create_branch_inner(req, None, || self.now_ms())
+        self.create_branch_inner(req, None, None, || self.now_ms())
     }
 
     pub fn create_branch_for_dataset(
@@ -122,7 +122,7 @@ impl BranchStore {
         req: &CreateBranchReq,
         dataset: DatasetId,
     ) -> Result<BranchRef> {
-        self.create_branch_inner(req, Some(dataset), || self.now_ms())
+        self.create_branch_inner(req, Some(dataset), None, || self.now_ms())
     }
 
     /// One coordinator timestamp identifies the fork across local generations.
@@ -130,7 +130,7 @@ impl BranchStore {
         if !matches!(req.scope, BranchScope::Table(_)) {
             return Err(Error::InvalidArgument("expected table scope".into()));
         }
-        self.create_branch_inner(req, None, || created_ms)
+        self.create_branch_inner(req, None, None, || created_ms)
     }
 
     /// A latest fork is publishable only if no owner advanced between its
@@ -170,13 +170,30 @@ impl BranchStore {
         }
     }
 
+    /// Temporary rollback pins share the durable member identity, but
+    /// resolve an explicit historical generation after anchor release.
+    pub fn create_restore_pin(
+        &self,
+        req: &CreateBranchReq,
+        dataset: Option<DatasetId>,
+        stack: &str,
+    ) -> Result<BranchRef> {
+        self.create_branch_inner(req, dataset, Some(stack), || self.now_ms())
+    }
+
+    pub fn verify_restore_pin(&self, stack: &str, meta: &BranchRef) -> Result<()> {
+        keys::verify_member(&self.store.snapshot()?, stack, meta)
+    }
+
     fn create_branch_inner(
         &self,
         req: &CreateBranchReq,
         dataset: Option<DatasetId>,
+        stack: Option<&str>,
         timestamp: impl FnOnce() -> u64,
     ) -> Result<BranchRef> {
         req.validate()?;
+        keys::require_unmanaged(&req.branch_id)?;
         if matches!(req.scope, BranchScope::Database(_)) {
             return Err(Error::InvalidArgument(
                 "database branches require the RDB owner".into(),
@@ -309,7 +326,8 @@ impl BranchStore {
             HistoryPinKind::Branch,
             dataset.as_slice(),
             dataset.is_none().then(|| encoded_state.clone()),
-        );
+            stack.map(|stack| (stack, &branch_ref)),
+        )?;
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
@@ -345,7 +363,7 @@ impl BranchStore {
     ///    resumable on retry or restart via [`Self::resume_pending_deletions`]).
     /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
-        self.delete_catalog_branch(req, None)
+        self.delete_catalog_branch(req, None, None)
     }
 
     pub fn release_table_fork(
@@ -354,23 +372,40 @@ impl BranchStore {
         table: &str,
         created_ms: u64,
     ) -> Result<()> {
-        self.delete_catalog_branch(req, Some((table, created_ms)))
+        self.delete_catalog_branch(req, Some((table, created_ms)), None)
+    }
+
+    pub fn release_restore_pin(&self, req: &DeleteBranchReq, stack: &str) -> Result<()> {
+        self.delete_catalog_branch(req, None, Some(stack))
     }
 
     fn delete_catalog_branch(
         &self,
         req: &DeleteBranchReq,
         expected: Option<(&str, u64)>,
+        stack: Option<&str>,
     ) -> Result<()> {
         req.validate()?;
+        keys::require_unmanaged(&req.branch_id)?;
         let _catalog_guard = lock_catalog();
         let _overlay_guard = lock_overlay(&req.branch_id);
-        let snap_check = self.store.snapshot()?;
-        if crate::backup::is_branch_worm_locked(&snap_check, req.branch_id.as_str())? {
-            return Err(Error::Unauthorized);
-        }
+        let snap_check = crate::backup::worm::roots::unlocked_snapshot(
+            &self.store,
+            self.bridge(),
+            req.branch_id.as_str(),
+        )?;
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
+        if let Some(stack) = stack {
+            keys::verify_member(&snap_check, stack, &branch_ref)?;
+        } else if snap_check
+            .get_with(&keys::member_key(&branch_ref), |raw| {
+                Ok(keys::branch_pin_datasets(raw)?.len() != raw.len())
+            })?
+            .unwrap_or(false)
+        {
+            return Err(Error::conflict("managed branch"));
+        }
         if let Some((table, created)) = expected
             && (branch_ref.created_at_ms != created
                 || !matches!(&branch_ref.scope, BranchScope::Table(name) if name==table))
@@ -462,10 +497,11 @@ impl BranchStore {
     }
 
     pub(super) fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
-        let snap_check = self.store.snapshot()?;
-        if crate::backup::is_branch_worm_locked(&snap_check, branch_ref.branch_id.as_str())? {
-            return Err(Error::Unauthorized);
-        }
+        let snap_check = crate::backup::worm::roots::unlocked_snapshot(
+            &self.store,
+            self.bridge(),
+            branch_ref.branch_id.as_str(),
+        )?;
         drop(snap_check);
 
         self.cleanup_fork_writes()?;
@@ -482,11 +518,8 @@ impl BranchStore {
         // Atomically drop pin marker, fenced catalog tombstone, and state marker.
         let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
         let snap = self.store.snapshot()?;
-        let generation = snap
-            .get_with(&meta_key, decode_ref)?
-            .map_or(branch_ref.base_generation, |current| {
-                current.base_generation
-            });
+        // The catalog lock spans the fence and drain, including startup replay.
+        // Release exactly the generation of the member we fenced.
         let mut final_ops = vec![
             OwnedKvOp::Delete(meta_key),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
@@ -495,7 +528,7 @@ impl BranchStore {
         release_pins(
             &snap,
             &mut final_ops,
-            generation,
+            branch_ref.base_generation,
             &branch_ref.branch_id,
             HistoryPinKind::Branch,
         )?;

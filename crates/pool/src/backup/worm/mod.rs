@@ -290,6 +290,8 @@ impl WormLockStore {
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
         let snap = self.store.snapshot()?;
+        let initialize_index =
+            snap.get_with(roots::READY, |_| Ok(()))?.is_none() && !roots::pending(&snap)?;
         let mut staging_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut pinned_receipts = self.collect_worm_receipts(req, record.target.base_generation)?;
         for receipt in &pinned_receipts {
@@ -344,6 +346,13 @@ impl WormLockStore {
             }
         };
         seal_writes.push((lock_key.clone(), encoded_lock));
+        if let Some(edge) = roots::branch_edge(&record) {
+            seal_writes.push((edge, Vec::new()));
+        }
+        // The first seal on a fresh store publishes a complete index.
+        if initialize_index {
+            seal_writes.push((roots::READY.to_vec(), vec![1]));
+        }
 
         // Purge any unsealed staging leftovers for `lock_id` from an interrupted earlier attempt
         // before either fast-path single-batch commit or multi-batch staging.
@@ -524,15 +533,20 @@ impl WormLockStore {
             let inline_extents_to_release = self.collect_inline_extents_for_lock(lock_id)?;
             let pin_key = worm_pin_key(record.target.base_generation, lock_id);
             let snap_key = worm_snap_key(lock_id);
+            let edge = roots::branch_edge(&record);
+            let mut ops = vec![
+                KvOp::Delete(&lock_key),
+                KvOp::Delete(&pin_key),
+                KvOp::Delete(&snap_key),
+            ];
+            if let Some(key) = &edge {
+                ops.push(KvOp::Delete(key));
+            }
             let committed = commit::commit_conditional_kv_ops_replicated(
                 &self.store,
                 &*self.durability,
                 &[KvGuard::Equal(&lock_key, raw.as_slice())],
-                &[
-                    KvOp::Delete(&lock_key),
-                    KvOp::Delete(&pin_key),
-                    KvOp::Delete(&snap_key),
-                ],
+                &ops,
             )?;
             if !committed {
                 continue;

@@ -259,7 +259,8 @@ impl BranchStore {
             HistoryPinKind::PitSaga,
             datasets,
             pin_non_dataset_members.then(|| pin_state.encode().to_vec()),
-        );
+            None,
+        )?;
         drop(snap);
         if stamp_marker {
             ops.push(OwnedKvOp::Put(

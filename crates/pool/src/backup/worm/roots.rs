@@ -81,15 +81,84 @@ pub(crate) fn visit_worm_lock_receipts(
     Ok(())
 }
 
-/// Check if `branch_id` is currently protected by any active WORM lock record in `source`.
-pub fn is_branch_worm_locked(source: &Snapshot, branch_id: &str) -> Result<bool> {
-    if !source.may_contain_prefix(WORM_LOCK_PREFIX) {
+pub(super) const READY: &[u8] = b"\x82worm_branch_ready";
+
+fn branch_prefix(id: &str) -> Vec<u8> {
+    [b"\x82worm_branch/".as_slice(), id.as_bytes(), b"\0"].concat()
+}
+
+pub(super) fn branch_edge(record: &WormLockRecord) -> Option<Vec<u8>> {
+    let mut key = branch_prefix(record.target.branch_id.as_deref()?);
+    key.extend_from_slice(record.lock_id.as_bytes());
+    Some(key)
+}
+
+pub(super) fn pending(snap: &Snapshot) -> Result<bool> {
+    if !snap.may_contain_prefix(WORM_LOCK_PREFIX) {
         return Ok(false);
     }
-    let locks = list_worm_locks_from_snapshot(source)?;
-    Ok(locks
-        .iter()
-        .any(|lock| lock.target.branch_id.as_deref() == Some(branch_id)))
+    match snap.get_with(READY, |v| Ok(v == [1]))? {
+        Some(true) => Ok(false),
+        Some(false) => Err(Error::Corruption("invalid WORM branch index marker".into())),
+        None => Ok(!snap
+            .scan_prefix(WORM_LOCK_PREFIX, None, 1)?
+            .entries
+            .is_empty()),
+    }
+}
+
+/// The caller holds the catalog lock, excluding new branch seals. Guard each
+/// legacy edge against concurrent expiry. Crashes before READY leave an
+/// idempotently replayable prefix and cannot authorize an unlocked read.
+pub(crate) fn unlocked_snapshot(
+    store: &volume::Store,
+    port: &dyn contracts::storage::KvDurabilityPort,
+    id: &str,
+) -> Result<Snapshot> {
+    use volume::{KvGuard, KvOp};
+    let mut snap = store.snapshot()?;
+    if pending(&snap)? {
+        scan_prefix_paged(&snap, WORM_LOCK_PREFIX).visit(|key, raw| {
+            let record = super::codec::decode_worm_lock(raw)?;
+            if key != worm_lock_key(&record.lock_id) {
+                return Err(Error::Corruption("WORM lock identity mismatch".into()));
+            }
+            if let Some(edge) = branch_edge(&record)
+                && !super::commit::commit_conditional_kv_ops_replicated(
+                    store,
+                    port,
+                    &[KvGuard::Equal(key, raw)],
+                    &[KvOp::Put(&edge, &[])],
+                )?
+            {
+                return Err(Error::conflict("WORM lock changed during indexing"));
+            }
+            Ok(())
+        })?;
+        drop(snap);
+        super::commit::commit_kv_ops_replicated(store, port, &[KvOp::Put(READY, &[1])])?;
+        snap = store.snapshot()?;
+    }
+    if has_edge(&snap, id)? {
+        return Err(Error::Unauthorized);
+    }
+    Ok(snap)
+}
+
+fn has_edge(snap: &Snapshot, id: &str) -> Result<bool> {
+    Ok(snap.may_contain_prefix(WORM_LOCK_PREFIX)
+        && !snap
+            .scan_prefix(&branch_prefix(id), None, 1)?
+            .entries
+            .is_empty())
+}
+
+/// A snapshot taken before index publication cannot prove absence.
+pub fn is_branch_worm_locked(source: &Snapshot, branch_id: &str) -> Result<bool> {
+    if pending(source)? {
+        return Err(Error::conflict("WORM branch index pending"));
+    }
+    has_edge(source, branch_id)
 }
 
 pub(super) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormLockRecord>> {
