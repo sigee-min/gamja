@@ -62,38 +62,31 @@ impl LireState {
         Ok(id)
     }
 
-    pub(super) fn load_mut<S: PostingStorage>(
+    pub(super) fn apply_removals<S: PostingStorage, E: From<Error>>(
         &mut self,
         storage: &mut S,
-        list_id: PostingListId,
-    ) -> Result<&mut PostingList> {
-        load_list_mut(&mut self.lists, storage, list_id)
-    }
-
-    pub(super) fn remove_batch_from_list<S: PostingStorage>(
-        &mut self,
-        storage: &mut S,
-        list_id: PostingListId,
-        record_ids: &[VectorRecordId],
-    ) -> Result<()> {
-        if record_ids.is_empty() || self.dir.entry(list_id).is_none() {
+        removals: &BTreeMap<PostingListId, Vec<VectorRecordId>>,
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if removals.is_empty() {
             return Ok(());
         }
-        let (removed, new_count, new_ver) = {
-            let list = self.load_mut(storage, list_id)?;
-            let removed = list.remove_records_batch(record_ids);
-            (
-                removed,
-                model::binary::checked_u32_len(list.len(), "posting list count")?,
-                list.version,
-            )
-        };
-        if removed > 0 {
-            self.sync_dir_entry(list_id, new_count, new_ver);
-            self.touched.insert(list_id);
-            self.dirty.insert(list_id);
-            for id in record_ids {
-                self.moved.remove(id);
+        // Walk the directory once. Missing list IDs are stale tombstones.
+        // This stage precedes all appends, so there are no moves to undo.
+        for entry in &mut self.dir.entries {
+            check()?;
+            #[cfg(test)]
+            super::tests::STAGING_VISITS.update(|n| n + 1);
+            let id = entry.list_id;
+            let Some(records) = removals.get(&id) else {
+                continue;
+            };
+            let list = load_list_mut(&mut self.lists, storage, id)?;
+            if list.remove_records_batch(records) > 0 {
+                entry.count = model::binary::checked_u32_len(list.len(), "posting list count")?;
+                entry.version = list.version;
+                self.touched.insert(id);
+                self.dirty.insert(id);
             }
         }
         Ok(())
