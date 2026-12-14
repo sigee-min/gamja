@@ -131,7 +131,15 @@ impl TableEngine {
                 cold_changes.push((key.clone(), bytes));
             }
         }
-        if !wtx.pending_slab_releases.is_empty() {
+        if ctx.kind == WriteOpKind::VectorCompact {
+            wtx.retire_migrated_postings(table_id)?;
+        }
+        wtx.bind_manifest_pins()?;
+        let retire = ctx.kind != WriteOpKind::DeleteTable
+            && wtx.staged_table_ops().any(|(key, put)| {
+                put && contracts::slab::release_intent::manifest_release_suffix(key).is_some()
+            });
+        if !wtx.pending_slab_releases.is_empty() || wtx.manifest.is_some() {
             wtx.staged_extents.open()?;
         }
         let barrier = self.publication_barrier();
@@ -184,11 +192,28 @@ impl TableEngine {
         wtx.drop_snapshot();
         let encoded = wtx.encode_tkv1()?;
         let generation = (|| {
+            if let Some(write) = &wtx.manifest {
+                if wtx.guarded.is_some() {
+                    return Err(Error::Conflict(
+                        "unexpected deadline on vector manifest".into(),
+                    ));
+                }
+                if write.has_references() {
+                    return write
+                        .publish(
+                            &encoded,
+                            &mut wtx.staged_extents.groups,
+                            &mut wtx.pending_slab_releases,
+                        )
+                        .map(Some);
+                }
+                write.abandon()?;
+            }
             if let Some((first, imports)) = wtx.staged_extents.groups.split_first_mut() {
                 let deadline = wtx.guarded.as_ref().map(|g| g.deadline);
                 return match first.publish(
                     table_id.0,
-                    &encoded,
+                    contracts::slab::acquisition::TableBatch::Owner(&encoded),
                     deadline,
                     &wtx.pending_slab_releases,
                     imports,
@@ -290,6 +315,10 @@ impl TableEngine {
             self.cold_runtime
                 .perf()
                 .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
+        }
+        drop(_branch_preimage_guard);
+        if retire {
+            self.drain_manifest_releases(ctx)?;
         }
         Ok(PendingSlabRelease {
             slab,

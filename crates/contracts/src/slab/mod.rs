@@ -14,6 +14,7 @@ use std::{fmt, io::Write};
 pub mod acquisition;
 pub mod guard;
 mod port;
+pub mod publication;
 pub mod release_intent;
 pub mod roots;
 

@@ -7,7 +7,7 @@ use crate::{
         TableEngine, WriteContext,
         codec::{
             SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key, encode_spfresh_table_key,
-            encode_vec_delta_live, encode_vec_delta_tombstone, pk_hash_u64, release_slab_blob_tx,
+            encode_vec_delta_live, encode_vec_delta_tombstone, pk_hash_u64,
             stored_raw_or_slab_bytes,
         },
         store_io,
@@ -494,9 +494,11 @@ fn stage_directory(
 
     if let Some(cold_m) = state.updated_cold_manifest.take() {
         persist_cold_manifest(tx, target, &cold_m)?;
-        for ptr in state.removed_cold_ptrs.drain(..) {
-            tx.schedule_slab_release(ptr);
-        }
+        tx.retire_manifest(
+            target.table_id,
+            &ColdVectorManifest::meta_key(target.table_id, target.vidx_id)?,
+            std::mem::take(&mut state.removed_cold_ptrs),
+        )?;
         state.inventory.cold_extent_bytes = cold_m.total_logical_bytes();
     }
 
@@ -536,11 +538,16 @@ fn persist_cold_manifest(
     let cold_key = ColdVectorManifest::meta_key(target.table_id, target.vidx_id)?;
     if cold_m.lists.is_empty() {
         if let Some(old_raw) = tx.get(&cold_key)? {
-            release_slab_blob_tx(tx, Some(&old_raw))?;
+            tx.retire_blob(target.table_id, &cold_key, &old_raw)?;
             tx.delete(&cold_key)?;
         }
     } else {
-        tx.put_cold_manifest(cold_key, cold_m.encode()?, cold_m.total_logical_bytes())?;
+        tx.put_cold_manifest(
+            target.table_id,
+            cold_key,
+            cold_m.encode()?,
+            cold_m.total_logical_bytes(),
+        )?;
     }
     Ok(())
 }

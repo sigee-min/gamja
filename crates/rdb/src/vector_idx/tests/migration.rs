@@ -42,6 +42,27 @@ struct TestDurability {
 }
 
 impl KvDurabilityPort for TestDurability {
+    fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
+        self.before_write(0)?;
+        Ok(Default::default())
+    }
+    fn approve_acquisition(&self, d: &contracts::slab::publication::Decision<'_>) -> Result<u64> {
+        use contracts::slab::publication::AcquisitionStore;
+        self.before_write(0)?;
+        if d.publishing() && matches!(self.fault, Fault::UnappliedUnknown) {
+            return Err(Error::OutcomeUnknown("rewrite did not apply".into()));
+        }
+        let generation = self.stores[0].project_local(d)?;
+        self.stores[1].project_local(d)?;
+        if d.publishing() {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if matches!(self.fault, Fault::AppliedUnknown) {
+                return Err(Error::OutcomeUnknown("rewrite applied".into()));
+            }
+        }
+        Ok(generation)
+    }
+
     fn before_write(&self, _: u64) -> Result<()> {
         if !self.writable {
             return Err(Error::Conflict("replica is fenced".into()));
@@ -134,6 +155,7 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
         Fault::UnappliedUnknown,
         Fault::BeforeDrain,
         Fault::BeforeIntentDelete,
+        Fault::UnappliedUnknown,
     ]
     .into_iter()
     .enumerate()
@@ -173,6 +195,7 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
             // A separate reference exposes any second decrement when the intent is replayed.
             slab.pin(&legacy_ptr).unwrap();
             manifest.dir_extent_ptr = Some(legacy_ptr);
+            manifest.acquisition = None;
             let durability = registry.durability_for(&primary).unwrap();
             let mut ops = vec![
                 (manifest_key(key), Some(encode_manifest(&manifest).unwrap())),
@@ -243,7 +266,7 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
             assert!(fenced.hydrate_index(key, &follower, &slab).is_err());
         }
 
-        let (owner, replica) = if shard % 2 == 1 {
+        let (owner, replica) = if shard % 2 == 0 {
             (reopen(&dir, &p_name), reopen(&dir, &f_name))
         } else {
             (reopen(&dir, &f_name), reopen(&dir, &p_name))
@@ -274,15 +297,75 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
         assert_eq!(slab.released_tokens.lock().len(), 1);
         assert_eq!(slab.live.lock()[&legacy_ptr.byte_offset].1, 1);
         slab.release(&legacy_ptr).unwrap();
-        let residual = usize::from(matches!(fault, Fault::UnappliedUnknown));
-        assert_eq!(slab.live_extents(), 1 + residual);
-        assert_eq!(slab.live_refcounts(), 1 + residual);
+
+        let expected_ptr = read_manifest(&owner, key)
+            .unwrap()
+            .unwrap()
+            .dir_extent_ptr
+            .unwrap();
+        assert_eq!(slab.get(&expected_ptr).unwrap(), original);
+        assert_eq!(slab.live.lock()[&expected_ptr.byte_offset].1, 1);
+        assert_eq!(slab.live_extents(), 1);
+        assert_eq!(slab.live_refcounts(), 1);
         promoted.drop_index(key, &owner, &slab).unwrap();
         for store in [owner, replica] {
             assert_eq!(rdb_kv_count(&store), 0);
         }
-        // #1612 covers the staged reference from an unapplied uncertain rewrite.
-        assert_eq!(slab.live_extents(), residual);
-        assert_eq!(slab.live_refcounts(), residual);
+        assert_eq!(slab.live_extents(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
     }
+}
+
+#[test]
+fn concurrent_duplicates_and_lost_pin_ack_have_one_effect() {
+    use contracts::slab::publication::Journal;
+    let dir = tempfile::tempdir().unwrap();
+    let slab = CountingSlab::default();
+    let store = open_test_store(&dir, "receipt.img");
+    let owner = manifest_key((1, 2));
+    let raw = b"same logical directory";
+    {
+        let j = Journal {
+            store: &store,
+            durability: &contracts::storage::NoopKvDurabilityPort,
+            slab: &slab,
+            scope: 0,
+        };
+        let mut initial = j.begin(&owner).unwrap();
+        initial.put(&j, raw).unwrap();
+        // Lose the response and destroy the entire caller before publication.
+    }
+    drop(store);
+    let reopened = reopen(&dir, "receipt.img");
+    let j = Journal {
+        store: reopened.as_ref(),
+        durability: &contracts::storage::NoopKvDurabilityPort,
+        slab: &slab,
+        scope: 0,
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let retry = || {
+            let mut write = j.begin(&owner).unwrap();
+            barrier.wait();
+            write.put(&j, raw).unwrap()
+        };
+        let a = s.spawn(retry);
+        let b = s.spawn(retry);
+        assert_eq!(a.join().unwrap(), b.join().unwrap());
+    });
+    assert_eq!(slab.live_refcounts(), 1);
+    let mut stale = j.begin(&owner).unwrap();
+    assert!(stale.put(&j, b"different").is_err());
+    let ptr = stale.put(&j, raw).unwrap();
+    stale.put(&j, raw).unwrap();
+    assert_eq!(slab.live_refcounts(), 2);
+    j.begin(&owner).unwrap().abandon(&j).unwrap();
+    assert!(
+        stale
+            .publish(&j, &[KvBatchOp::Put(&owner, &ptr.encode().unwrap())])
+            .is_err()
+    );
+    assert_eq!(slab.live_extents(), 0);
+    assert_eq!(slab.live_refcounts(), 0);
 }

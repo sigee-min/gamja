@@ -83,6 +83,7 @@ impl PlatformTableEnsurePort for LocalEnsure {
 /// zero-ref extents with `Error::NotFound` so any Use-After-Free fails deterministically.
 #[derive(Default)]
 struct CompactingCountingSlab {
+    pins: contracts::test_support::TestPins,
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     dead: Mutex<BTreeMap<u32, Bytes>>,
     applied_tokens: Mutex<std::collections::HashSet<[u8; 32]>>,
@@ -105,6 +106,7 @@ impl CompactingCountingSlab {
 }
 
 impl SlabPort for CompactingCountingSlab {
+    contracts::test_slab_acquisitions!();
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
         let mut off_guard = self.next_off.lock();
         let off = *off_guard;

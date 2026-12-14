@@ -164,7 +164,15 @@ impl TableEngine {
                     let (live, extent) = keys.destination(key)?;
                     if committed {
                         if extent && let Some(old) = tx.get(&live)? {
-                            retired.extend(decode_slab_row_ptrs(&old)?);
+                            let prefix = keys::meta_key(
+                                table,
+                                contracts::slab::release_intent::MANIFEST_RELEASE_TAG,
+                            )?;
+                            for ptr in decode_slab_row_ptrs(&old)? {
+                                if !tx.retire_pin(table, &live, ptr, &prefix)? {
+                                    retired.push(ptr);
+                                }
+                            }
                         }
                         if value.is_empty() {
                             tx.delete_owned(live)?;

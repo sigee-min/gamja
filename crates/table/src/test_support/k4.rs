@@ -138,6 +138,15 @@ impl ReplicatedTableKvBridge {
 }
 
 impl KvDurabilityPort for ReplicatedTableKvBridge {
+    fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
+        self.before_write(0)?;
+        Ok(Default::default())
+    }
+    fn approve_acquisition(&self, d: &contracts::slab::publication::Decision<'_>) -> Result<u64> {
+        self.commit_kv_ops_with_generation(d.scope(), &d.encoded()?)?
+            .ok_or(model::Error::FeatureNotActive)
+    }
+
     fn before_write(&self, _scope_id: u64) -> Result<()> {
         if !self.is_primary {
             return Err(model::Error::Conflict(

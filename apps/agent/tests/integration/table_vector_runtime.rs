@@ -892,15 +892,18 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         Some(ErasureProfile::LRC_12_2_2)
     );
     let local_slab = Arc::new(BlockTransport::new());
+    let mut fabric_cfg = SlabConfig::new(targets);
     for i in 1..=16u8 {
-        local_slab.open_or_format_disk(
+        let ring = local_slab.open_or_format_disk(
             rid(i),
             dir.path().join(format!("lrc-disk-{i:02}.img")),
             volume::block_container::MIN_CONTAINER_CAPACITY,
             format!("lrc-disk-{i:02}"),
         )?;
+        if i == 1 {
+            fabric_cfg.meta_ring = Some(ring);
+        }
     }
-    let mut fabric_cfg = SlabConfig::new(targets);
     fabric_cfg.cache_budget_bytes = 0;
     let fabric = Arc::new(SlabFabric::new(
         fabric_cfg,

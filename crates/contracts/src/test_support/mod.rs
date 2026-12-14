@@ -28,3 +28,55 @@ pub use watch_delta::watch_delta_snapshot_body;
 
 #[cfg(all(test, feature = "object", feature = "files"))]
 mod tests;
+
+/// Test slabs allocate an extent when staging. Record the winning token
+/// without a second pin and roll back a losing concurrent allocation.
+#[derive(Default)]
+pub struct TestPins {
+    pub acquired: parking_lot::Mutex<std::collections::BTreeMap<[u8; 32], crate::slab::ExtentPtr>>,
+    pub released: parking_lot::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+}
+
+#[macro_export]
+macro_rules! test_slab_acquisitions {
+    () => {
+        fn stage_references(
+            &self,
+            raw: &[&[u8]],
+            approve: &mut dyn FnMut(&[ExtentPtr]) -> Result<Vec<ExtentPtr>>,
+        ) -> Result<Vec<ExtentPtr>> {
+            let ptrs = raw
+                .iter()
+                .map(|chunk| self.put(chunk))
+                .collect::<Result<Vec<_>>>()?;
+            let winners = approve(&ptrs)?;
+            for (ptr, winner) in ptrs.iter().zip(&winners) {
+                if winner != ptr {
+                    self.release(ptr)?;
+                }
+            }
+            Ok(winners)
+        }
+        fn apply_acquisition(&self, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
+            if *self.pins.acquired.lock().entry(token).or_insert(ptr) != ptr {
+                return Err(model::Error::corruption("conflicting test acquisition"));
+            }
+            Ok(())
+        }
+        fn lookup_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+            Ok(self.pins.acquired.lock().get(token).copied())
+        }
+    };
+    (release) => {
+        $crate::test_slab_acquisitions!();
+        fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+            let mut seen = self.pins.released.lock();
+            for &(token, ptr) in items {
+                if seen.insert(token) {
+                    self.release(&ptr)?;
+                }
+            }
+            Ok(())
+        }
+    };
+}

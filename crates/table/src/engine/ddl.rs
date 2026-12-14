@@ -250,9 +250,23 @@ impl TableEngine {
                 };
                 for spec in &schema.vector_indexes {
                     let index_id = keys::deterministic_index_id(&spec.name);
+                    for key in [
+                        keys::spfresh_dir_key(table_id, index_id)?,
+                        keys::spfresh_cold_meta_key(table_id, index_id)?,
+                    ] {
+                        self.abandon_pending_manifest(table_id, &key)?;
+                    }
                     let prefix = keys::spfresh_dir_release_prefix(table_id, index_id)?;
                     self.drain_vector_directory_release_locked(&migration, &prefix)?;
                 }
+                for spec in &schema.sparse_indexes {
+                    let key = keys::sparse_cold_meta_key(
+                        table_id,
+                        keys::deterministic_index_id(&spec.name),
+                    )?;
+                    self.abandon_pending_manifest(table_id, &key)?;
+                }
+                self.drain_manifest_releases(&migration)?;
                 let pending = self.delete_table_pages(&ctx, &plan)?;
                 let generation = self.store.generation()?;
                 self.schema_catalog.finish_delete(table_id, generation);
@@ -324,6 +338,7 @@ impl TableEngine {
             let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit)?;
             let mut tx = self.write_tx_from_snapshot(snap);
             let mut ptrs = Vec::new();
+            let mut pinned = false;
             let mut removed = 0u64;
             let mut more = page.next_cursor.is_some();
             for (key, raw) in &page.entries {
@@ -356,6 +371,9 @@ impl TableEngine {
                         more = true;
                         break;
                     }
+                    if key.starts_with(&extents[0]) {
+                        self.abandon_pending_manifest(id, key)?;
+                    }
                     if extents.iter().any(|p| key.starts_with(p)) {
                         removed =
                             removed.saturating_add(codec::stored_raw_or_slab_bytes(raw)? as u64);
@@ -375,7 +393,13 @@ impl TableEngine {
                     } else if !(keys::is_stored_row(key)
                         && contracts::slab::acquisition::row::owned(raw))
                     {
-                        ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
+                        for ptr in codec::decode_slab_row_ptrs(raw)? {
+                            if tx.retire_pin(id, key, ptr, &releases)? {
+                                pinned = true;
+                            } else {
+                                ptrs.push(ptr);
+                            }
+                        }
                     }
                     tx.delete(key)?;
                 }
@@ -391,7 +415,7 @@ impl TableEngine {
             drop(page);
             // A complete inline drop is its own fence. Publish no intermediate
             // state. Paged deletes and release replay require a durable marker.
-            if fresh && (more || !ptrs.is_empty()) {
+            if fresh && (more || pinned || !ptrs.is_empty()) {
                 drop(tx);
                 let snap = self.store.snapshot()?;
                 if plan.resume(&snap, &prefix)?.is_some() {
@@ -427,7 +451,7 @@ impl TableEngine {
                 return Ok(pending);
             }
             pending.flush();
-            if !ptrs.is_empty() {
+            if pinned || !ptrs.is_empty() {
                 self.drain_drop_releases(ctx, &releases)?;
             }
         }
@@ -490,7 +514,13 @@ impl TableEngine {
                 }
                 let mut tx =
                     write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
-                stage_release(&mut tx, releases, key, batch)?;
+                let mut ordinary = Vec::new();
+                for &ptr in batch {
+                    if !tx.retire_pin(ctx.table_id, key, ptr, releases)? {
+                        ordinary.push(ptr);
+                    }
+                }
+                stage_release(&mut tx, releases, key, &ordinary)?;
                 expected = next.map(checkpoint);
                 if let Some(saved) = &expected {
                     tx.put(progress, saved)?;
@@ -521,7 +551,18 @@ impl TableEngine {
             self.bridge.before_write(ctx)?;
             let (_, pending) = self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| {
                 if tx.value_equals(key, value)? {
-                    tx.drain_release_intent(&key[prefix.len()..], value)?;
+                    if let Some(intent) =
+                        contracts::slab::release_intent::manifest_release_suffix(key)
+                    {
+                        let items = contracts::slab::release_intent::directory_release_items(
+                            self.slab_port().as_ref(),
+                            intent,
+                            value,
+                        )?;
+                        tx.drain_intents(&items)?;
+                    } else {
+                        tx.drain_release_intent(&key[prefix.len()..], value)?;
+                    }
                     tx.delete(key)?;
                 }
                 Ok(())
@@ -539,7 +580,7 @@ impl TableEngine {
 }
 
 fn drop_release_prefix(id: TableId) -> Result<Vec<u8>> {
-    keys::meta_key(id, b"drop_release/")
+    keys::meta_key(id, contracts::slab::release_intent::DROP_RELEASE_TAG)
 }
 
 fn drop_digest(count: &[u8; 8], key: &[u8], raw: &[u8]) -> blake3::Hash {
@@ -1030,7 +1071,7 @@ mod tests {
                     table_id: id,
                     kind: WriteOpKind::BatchWrite,
                 },
-                |tx| tx.put_cold_manifest(key.clone(), encoded, u64::from(ptr.raw_len)),
+                |tx| tx.put_cold_manifest(id, key.clone(), encoded, u64::from(ptr.raw_len)),
             )?;
             let store = &cluster.primary_stores[s];
             let peer = TableEngine::with_bridge(
@@ -1355,6 +1396,7 @@ mod tests {
                 },
                 |tx| {
                     tx.put_cold_manifest(
+                        tid,
                         key.clone(),
                         encoded,
                         count as u64 * u64::from(ptr.raw_len),

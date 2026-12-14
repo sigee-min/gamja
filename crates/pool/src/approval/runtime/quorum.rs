@@ -254,6 +254,46 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         Some(self)
     }
 
+    fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
+        self.require_writable()?;
+        self.read_fence()?;
+        let term = match self.quorum_mode()? {
+            QuorumMode::Standalone => None,
+            QuorumMode::Primary(coord)
+                if coord.quorum_size() >= 2
+                    && !coord.is_stepped_down()
+                    && coord.term() == coord.current_term() =>
+            {
+                Some(coord.term().0)
+            }
+            _ => return Err(Error::Conflict("missing slab writer authority".into())),
+        };
+        Ok(contracts::slab::publication::Epoch {
+            shard: self.shard_id(),
+            term,
+        })
+    }
+
+    fn approve_acquisition(
+        &self,
+        decision: &contracts::slab::publication::Decision<'_>,
+    ) -> Result<u64> {
+        let epoch = self.acquisition_epoch()?;
+        if epoch != decision.epoch() {
+            return Err(Error::Conflict("stale acquisition epoch".into()));
+        }
+        let Some(term) = epoch.term else {
+            return decision.apply_local();
+        };
+        let batch = table_kv::ValidatedTableKvBatch::acquisition(
+            &self.pool().store,
+            decision.encoded()?.into(),
+            contracts::replication::AuthorityTerm(term),
+        )?;
+        self.submit_kv_batch(decision.scope(), batch)?
+            .ok_or_else(|| Error::Conflict("slab receipt condition failed".into()))
+    }
+
     fn tkv1_transfer_limit(&self) -> Option<usize> {
         Some(
             crate::approval::table_kv::tkv1_limits_for_store(&self.bound.pool.store)

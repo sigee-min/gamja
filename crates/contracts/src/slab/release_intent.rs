@@ -269,6 +269,65 @@ pub fn decode_acquisition_intent(key: &[u8], value: &[u8]) -> Result<Vec<Acquisi
     Ok(items)
 }
 
+pub const RDB_VECTOR_PREFIX: &[u8] = b"\x83rdb/v";
+
+/// Only the dedicated index retirement row may acknowledge a vector pin.
+/// The token suffix identifies the exact replicated reference, including
+/// when two indexes deduplicate to the same physical pointer.
+pub fn directory_release_suffix(key: &[u8]) -> Option<&[u8]> {
+    let suffix = key
+        .strip_prefix(RDB_VECTOR_PREFIX)?
+        .get(8..)?
+        .strip_prefix(b"r")?;
+    suffix.starts_with(RELEASE_INTENT_PREFIX).then_some(suffix)
+}
+
+pub const MANIFEST_RELEASE_TAG: &[u8] = b"manifest_release/";
+pub const DROP_RELEASE_TAG: &[u8] = b"drop_release/";
+
+/// Table drops can also contain ordinary, single-owner releases. Only
+/// token-bearing rows carry replicated acquisition pins.
+pub fn manifest_release_suffix(key: &[u8]) -> Option<&[u8]> {
+    let meta = key
+        .strip_prefix(crate::table::TABLE_KEY_PREFIX)?
+        .get(8..)?
+        .strip_prefix(b"/meta/")?;
+    let suffix = meta
+        .strip_prefix(MANIFEST_RELEASE_TAG)
+        .or_else(|| meta.strip_prefix(DROP_RELEASE_TAG))?;
+    (suffix.starts_with(RELEASE_INTENT_PREFIX) && suffix.len() == RELEASE_INTENT_KEY_LEN + 32)
+        .then_some(suffix)
+}
+
+pub fn directory_release_items(
+    slab: &dyn super::SlabPort,
+    suffix: &[u8],
+    value: &[u8],
+) -> Result<Vec<([u8; 32], ExtentPtr)>> {
+    let (intent, token) = suffix
+        .split_at_checked(RELEASE_INTENT_KEY_LEN)
+        .ok_or_else(|| Error::corruption("truncated directory retirement"))?;
+    let mut items = decode_release_intent_items(intent, value)?;
+    if token.is_empty() {
+        // Pre-acquisition rows were pinned only by the allocating replica.
+        if let Some(local) = slab.pin_owner() {
+            items.retain(|(_, ptr)| (ptr.slab_id.0 >> 32) as u32 == local);
+        }
+    } else {
+        let token: &[u8; 32] = token
+            .try_into()
+            .map_err(|_| Error::corruption("bad directory pin token"))?;
+        let [(release, ptr)] = items.as_mut_slice() else {
+            return Err(Error::corruption("expected one directory pin"));
+        };
+        *release = *token;
+        if slab.lookup_acquisition(token)? != Some(*ptr) {
+            return Err(Error::corruption("unowned directory retirement"));
+        }
+    }
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

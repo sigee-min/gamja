@@ -10,7 +10,7 @@
 use crate::catalog::IndexMethod;
 use contracts::{
     rdb::{RdbError, RdbResult},
-    slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
+    slab::{ExtentPtr, SlabPort},
     storage::KvDurabilityPort,
 };
 use model::binary::{ByteCursor, checked_u32_len};
@@ -23,7 +23,7 @@ use volume::{KvOp, Snapshot, Store};
 
 use super::VectorIndexKey;
 
-const VEC_IDX_PREFIX: &[u8] = b"\x83rdb/v";
+use contracts::slab::release_intent::RDB_VECTOR_PREFIX as VEC_IDX_PREFIX;
 const TAG_MANIFEST: u8 = b'm';
 const TAG_POSTING: u8 = b'p';
 const TAG_RECORD: u8 = b'k';
@@ -39,6 +39,7 @@ pub(super) struct VectorIndexManifest {
     pub(super) dim: usize,
     pub(super) next_id: u64,
     pub(super) generation: u64,
+    pub(super) acquisition: Option<[u8; 32]>,
     pub(super) dir_extent_ptr: Option<ExtentPtr>,
 }
 
@@ -171,9 +172,12 @@ pub(super) fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
             let encoded = ptr.encode().map_err(RdbError::from_model_error)?;
             let len = checked_u32_len(encoded.len(), "vector dir extent ptr")
                 .map_err(RdbError::from_model_error)?;
-            out.push(1);
+            out.push(if m.acquisition.is_some() { 2 } else { 1 });
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(&encoded);
+            if let Some(token) = m.acquisition {
+                out.extend_from_slice(&token);
+            }
         }
     }
     Ok(out)
@@ -199,7 +203,7 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
     let has_ptr = cur.read_u8().map_err(RdbError::from_model_error)?;
     let dir_extent_ptr = match has_ptr {
         0 => None,
-        1 => {
+        1 | 2 => {
             let len = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
             if len > MAX_EXTENT_PTR_BYTES {
                 return Err(RdbError::from_model_error(model::Error::corruption(
@@ -215,6 +219,11 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
             )));
         }
     };
+    let acquisition = if has_ptr == 2 {
+        Some(cur.read_bytes::<32>()?)
+    } else {
+        None
+    };
     if !cur.is_empty() {
         return Err(RdbError::from_model_error(model::Error::corruption(
             "trailing bytes in vector index manifest",
@@ -227,7 +236,14 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
         next_id,
         generation,
         dir_extent_ptr,
+        acquisition,
     })
+}
+
+pub(crate) fn directory_pointer(bytes: &[u8]) -> model::Result<Option<ExtentPtr>> {
+    decode_manifest(bytes)
+        .map(|m| m.dir_extent_ptr)
+        .map_err(|e| model::Error::corruption(e.message))
 }
 
 pub(super) fn encode_record(rec: &RecordMapping) -> RdbResult<Vec<u8>> {
@@ -315,8 +331,7 @@ pub(super) fn read_manifest_at(
 }
 
 /// Atomically persist a freshly built vector index (KV manifest + postings + records + `SlabFabric`
-/// centroid directory) and release any replaced `SlabFabric` extent on commit (or the newly
-/// allocated extent on failure).
+/// centroid directory) and retire the replaced reference through a durable intent.
 pub(super) fn persist_full_index(
     batch: &DurableBuildBatch<'_>,
     store: &Store,
@@ -327,23 +342,10 @@ pub(super) fn persist_full_index(
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let pfx = index_prefix(batch.key);
     let old_entries = scan_prefix_entries(&snap, &pfx)?;
-    let old_ptr = old_entries
-        .iter()
-        .find(|(k, _)| k.as_slice() == manifest_key(batch.key).as_slice())
-        .map(|(_, v)| decode_manifest(v))
-        .transpose()?
-        .and_then(|m| m.dir_extent_ptr);
-
     let dir_bytes = batch
         .directory
         .encode()
         .map_err(RdbError::from_model_error)?;
-    let (new_ptr, slab_guard) =
-        ScopedSlabWrite::put_staged(slab, &dir_bytes).map_err(RdbError::from_model_error)?;
-
-    let mut manifest = batch.manifest.clone();
-    manifest.dir_extent_ptr = Some(new_ptr);
-
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
         Vec::with_capacity(old_entries.len() + 2 * batch.lists.len() + batch.records.len() + 2);
     for (old_k, _) in old_entries {
@@ -356,28 +358,26 @@ pub(super) fn persist_full_index(
         let encoded = encode_record(rec)?;
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
-    let manifest_bytes = encode_manifest(&manifest)?;
-    owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
     owned_ops.push((
         directory_format_key(batch.key),
         Some(DIRECTORY_FORMAT_STAMP.to_vec()),
     ));
-
-    commit_owned_ops(store, durability, &owned_ops)?;
-    let _ = slab_guard.disarm_after_kv_commit();
-    if let Some(old) = old_ptr
-        && old != new_ptr
-    {
-        let _ = slab.release(&old);
-    }
-    Ok(Some(new_ptr))
+    super::migration::publish_directory(
+        store,
+        durability,
+        slab,
+        batch.key,
+        batch.manifest.clone(),
+        &dir_bytes,
+        owned_ops,
+    )
+    .map(Some)
 }
 
 /// Atomically persist incremental vector mutations (`upsert` / `delete`) and swap the
 /// `SlabFabric` centroid directory extent pointer with zero orphaned extents.
 pub(super) fn persist_delta(
     batch: &DurableDeltaBatch<'_>,
-    old_ptr: Option<&ExtentPtr>,
     store: &Store,
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
@@ -386,12 +386,6 @@ pub(super) fn persist_delta(
         .directory
         .encode()
         .map_err(RdbError::from_model_error)?;
-    let (new_ptr, slab_guard) =
-        ScopedSlabWrite::put_staged(slab, &dir_bytes).map_err(RdbError::from_model_error)?;
-
-    let mut manifest = batch.manifest.clone();
-    manifest.dir_extent_ptr = Some(new_ptr);
-
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
         2 * (batch.updated_lists.len() + batch.deleted_list_ids.len())
             + batch.put_records.len()
@@ -412,56 +406,49 @@ pub(super) fn persist_delta(
     for &rec_id in batch.delete_record_ids {
         owned_ops.push((record_key(batch.key, rec_id), None));
     }
-    let manifest_bytes = encode_manifest(&manifest)?;
-    owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
-
-    commit_owned_ops(store, durability, &owned_ops)?;
-    let _ = slab_guard.disarm_after_kv_commit();
-    if let Some(old) = old_ptr
-        && *old != new_ptr
-    {
-        let _ = slab.release(old);
-    }
-    Ok(Some(new_ptr))
+    super::migration::publish_directory(
+        store,
+        durability,
+        slab,
+        batch.key,
+        batch.manifest.clone(),
+        &dir_bytes,
+        owned_ops,
+    )
+    .map(Some)
 }
 
 /// Remove all persisted KV entries for `key` and release any `SlabFabric` centroid directory extent.
 pub(super) fn purge_persisted_index(
     key: VectorIndexKey,
-    in_mem_ptr: Option<ExtentPtr>,
     store: &Store,
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
     super::migration::drain_directory_release(key, store, durability, slab)?;
+    let journal = contracts::slab::publication::Journal {
+        store,
+        durability,
+        slab,
+        scope: 0,
+    };
+    journal.begin(&manifest_key(key))?.abandon(&journal)?;
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let pfx = index_prefix(key);
     let entries = scan_prefix_entries(&snap, &pfx)?;
     let mkey = manifest_key(key);
-    let disk_ptr = entries
+    let previous = entries
         .iter()
         .find(|(k, _)| k.as_slice() == mkey.as_slice())
-        .and_then(|(_, v)| decode_manifest(v).ok())
-        .and_then(|m| m.dir_extent_ptr);
+        .map(|(_, v)| decode_manifest(v))
+        .transpose()?;
 
     if !entries.is_empty() {
-        let owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+        let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
             entries.into_iter().map(|(k, _)| (k, None)).collect();
+        super::migration::stage_directory_release(key, previous, &mut owned_ops)?;
         commit_owned_ops(store, durability, &owned_ops)?;
-    }
-
-    match (in_mem_ptr, disk_ptr) {
-        (Some(a), Some(b)) if a == b => {
-            let _ = slab.release(&a);
-        }
-        (a, b) => {
-            if let Some(ptr) = a {
-                let _ = slab.release(&ptr);
-            }
-            if let Some(ptr) = b {
-                let _ = slab.release(&ptr);
-            }
-        }
+        super::migration::drain_directory_release(key, store, durability, slab)?;
     }
     Ok(())
 }

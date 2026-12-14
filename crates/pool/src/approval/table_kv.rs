@@ -358,11 +358,12 @@ fn apply_ops_to_store(
     };
     // A crash may have persisted the KV guard transition but not its
     // MetaWal side effect. Replay the winning row even on a CAS miss.
-    edits::project_receipts(store, slabs.pool, &kv_ops[..user_edits], first_receipt)?;
+    let edits = &kv_ops[..user_edits];
+    edits::project_receipts(store, slabs.pool, edits, first_receipt, applied.is_none())?;
     if applied.is_some()
         && let Some(observer) = observer
     {
-        observer(&kv_ops[..user_edits]);
+        observer(edits);
     }
     Ok(applied)
 }

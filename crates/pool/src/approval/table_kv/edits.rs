@@ -51,7 +51,7 @@ pub(super) fn replay(
     decoder: Tkv1Decoder<'_>,
 ) -> Result<()> {
     let edits = decode_edits(decoder, 0, approved_key)?;
-    project_receipts(store, pool, &edits.ops, edits.first_receipt)
+    project_receipts(store, pool, &edits.ops, edits.first_receipt, true)
 }
 
 pub(super) fn project_receipts(
@@ -59,6 +59,7 @@ pub(super) fn project_receipts(
     pool: Option<&crate::Pool>,
     ops: &[KvOp<'_>],
     first: Option<usize>,
+    may_have_lost_guard: bool,
 ) -> Result<()> {
     let Some(start) = first else { return Ok(()) };
     let fabric = pool.and_then(|p| p.blob.fabric().map(Arc::as_ref));
@@ -66,6 +67,9 @@ pub(super) fn project_receipts(
         if let KvOp::Put(k, _) = op
             && acquisition::ledger_key(k)
         {
+            if may_have_lost_guard && store.read_projection_value(k, |_| Ok(()))?.is_none() {
+                continue;
+            }
             acquisition::project(store, fabric, k)?;
         }
     }
