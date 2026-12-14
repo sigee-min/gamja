@@ -399,17 +399,224 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     Ok(())
 }
 
-// The preflight and apply scans each issue one HEAD for this single-key branch.
-struct PutOnApplyHead {
+#[test]
+fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
+    use contracts::{
+        admission::Credits, branch::BranchFrameFormatSource, branch_cow::branch_obj_key,
+    };
+    use model::io::Class;
+    let dir = tempfile::tempdir()?;
+    let open = || {
+        pool::MicroStoreRouter::open_with_image_capacity(
+            pool::MicroStoreConfig {
+                nvme_shards_per_disk: 4,
+                ..Default::default()
+            },
+            vec![pool::DiskSpec {
+                disk_id: "project".into(),
+                control_path: dir.path().join("project"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+            1 << 30,
+            BranchFrameFormatSource::new_gjbr02(),
+        )
+    };
+    let ds = DatasetId(88);
+    let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
+    let mut cases = Vec::new();
+    {
+        let stores = open()?;
+        assert_eq!(stores.shards().len(), 4);
+        let shard = stores.shard_for_dataset_healthy(ds)?;
+        let rt = shard.runtime();
+        let objs = shard.user_objects();
+        let store = replay_store(&shard);
+        for strategy in [MergeStrategy::FailOnConflict, MergeStrategy::PreferMain] {
+            for (body, meta) in [(b"B", b"".as_slice()), (b"A", b""), (b"A", b"new")] {
+                let key = format!("pending-{}", cases.len());
+                // Drive only dispatch. No checkpoint worker can close the projection window.
+                let project = |body: &'static [u8], meta: &[u8]| -> Result<_> {
+                    let _completion = rt
+                        .admit_put(
+                            ds,
+                            key.clone(),
+                            ObjectCondition::Any,
+                            meta.to_vec(),
+                            credits.acquire(Class::S3, 1, body.len())?,
+                        )?
+                        .submit(&bytes::Bytes::from_static(body), || Ok(1))?;
+                    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
+                    objs.head_object(ds, &key)
+                };
+                let a = project(b"A", b"")?;
+                let id = BranchId::parse(&key)?;
+                let source = store.create_branch_for_dataset(
+                    &CreateBranchReq {
+                        branch_id: id.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Bucket("photos".into()),
+                        as_of: None,
+                        owner: None,
+                    },
+                    ds,
+                )?;
+                let raw = branch_obj_key(ds, &key)?;
+                store.open_view(&id, None)?.delete(&raw)?;
+                let b = project(body, meta)?;
+                assert_ne!(b.version, a.version);
+                assert_eq!(b.application_metadata, meta);
+                assert!(
+                    store
+                        .changed_since(Some(&raw), source.base_generation, None, 1)?
+                        .keys
+                        .is_empty()
+                );
+                let req = MergeBranchReq {
+                    strategy,
+                    ..test_merge_req(&id, &key)
+                };
+                let report = store.merge_branch(&req)?;
+                assert_eq!(report.applied, 0);
+                if strategy == MergeStrategy::PreferMain {
+                    assert_eq!(report.skipped, 1);
+                    assert!(report.committed_generation.is_some());
+                } else {
+                    assert_eq!(report.conflicts.len(), 1);
+                    assert!(matches!(&report.conflicts[0].key,DiffKey::S3{key:k,..} if k==&key));
+                }
+                assert_eq!(
+                    store
+                        .changed_since(Some(&raw), source.base_generation, None, 1)?
+                        .keys
+                        .len(),
+                    1
+                );
+                cases.push((req, b, report));
+            }
+        }
+    }
+    let stores = open()?;
+    let shard = stores.shard_for_dataset_healthy(ds)?;
+    let objs = shard.user_objects();
+    let store = replay_store(&shard);
+    for (req, b, report) in cases {
+        let replay = store.merge_branch(&req)?;
+        if req.strategy == MergeStrategy::PreferMain {
+            assert_eq!(replay, report);
+        } else {
+            assert_eq!(replay.conflicts, report.conflicts);
+            assert_eq!(
+                (replay.applied, replay.skipped, replay.committed_generation),
+                (0, 0, None)
+            );
+        }
+        let current = objs.head_object(ds, &b.key)?;
+        assert_eq!(current.version, b.version);
+        assert_eq!(current.application_metadata, b.application_metadata);
+        store.delete_branch(&contracts::branch::DeleteBranchReq {
+            branch_id: req.source_branch,
+        })?;
+    }
+    let snap = store.store().snapshot()?;
+    assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+    assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+    Ok(())
+}
+
+#[test]
+fn settled_merge_preserves_main_across_promotion() -> Result<()> {
+    use super::replicated_pair::K4ReplicatedAgentPair;
+    let mut pair = K4ReplicatedAgentPair::start("main-history", 97)?;
+    let ds = DatasetId(98);
+    let mut cases = Vec::new();
+    {
+        let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
+        let objs = shard.user_objects();
+        let store = replay_store(&shard);
+        for (key, strategy) in [
+            ("same", MergeStrategy::FailOnConflict),
+            ("meta", MergeStrategy::PreferMain),
+        ] {
+            let a = objs
+                .put_object_bytes(ds, key, b"A", ObjectCondition::Any, b"")?
+                .into_info();
+            let id = BranchId::parse(key)?;
+            store.create_branch_for_dataset(
+                &CreateBranchReq {
+                    branch_id: id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("photos".into()),
+                    as_of: None,
+                    owner: None,
+                },
+                ds,
+            )?;
+            store
+                .open_view(&id, None)?
+                .delete(&contracts::branch_cow::branch_obj_key(ds, key)?)?;
+            let b = objs
+                .put_object_bytes(
+                    ds,
+                    key,
+                    b"A",
+                    ObjectCondition::Any,
+                    if key == "same" { b"" } else { b"new" },
+                )?
+                .into_info();
+            assert_ne!(a.version, b.version);
+            let req = MergeBranchReq {
+                strategy,
+                ..test_merge_req(&id, key)
+            };
+            let report = store.merge_branch(&req)?;
+            assert_eq!(report.applied, 0);
+            assert_eq!(
+                report.skipped,
+                u64::from(strategy == MergeStrategy::PreferMain)
+            );
+            assert_eq!(
+                report.conflicts.len(),
+                usize::from(strategy == MergeStrategy::FailOnConflict)
+            );
+            cases.push((req, b, report));
+        }
+        shard.runtime().read_fence()?;
+    }
+    pair.restart(true)?;
+    {
+        let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
+        let objs = shard.user_objects();
+        let store = replay_store(&shard);
+        for (req, b, report) in cases {
+            let replay = store.merge_branch(&req)?;
+            assert_eq!(replay.conflicts, report.conflicts);
+            if req.strategy == MergeStrategy::PreferMain {
+                assert_eq!(replay, report);
+            }
+            let current = objs.head_object(ds, &b.key)?;
+            assert_eq!(current.version, b.version);
+            assert_eq!(current.application_metadata, b.application_metadata);
+            store.delete_branch(&contracts::branch::DeleteBranchReq {
+                branch_id: req.source_branch,
+            })?;
+        }
+        let snap = store.store().snapshot()?;
+        assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+    }
+    pair.shutdown()
+}
+
+struct ObserveHead {
+    before: Box<dyn Fn(usize) -> Result<()> + Send + Sync>,
     objects: Arc<dyn ObjectService>,
     calls: std::sync::atomic::AtomicUsize,
 }
-impl ObjectService for PutOnApplyHead {
+impl ObjectService for ObserveHead {
     fn head_object(&self, ds: DatasetId, key: &str) -> Result<model::ObjectInfo> {
-        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            self.objects
-                .put_object_bytes(ds, key, b"B", ObjectCondition::Any, b"")?;
-        }
+        (self.before)(self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst))?;
         self.objects.head_object(ds, key)
     }
     fn put_object(
@@ -735,7 +942,14 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             ObjectCondition::Any,
             b"",
         )?;
-        let injected = Arc::new(PutOnApplyHead {
+        let writer = objs.clone();
+        let injected = Arc::new(ObserveHead {
+            before: Box::new(move |call| {
+                if call == 1 {
+                    writer.put_object_bytes(ds, key, b"B", ObjectCondition::Any, b"")?;
+                }
+                Ok(())
+            }),
             objects: objs.clone(),
             calls: 0.into(),
         });
@@ -1161,12 +1375,121 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
     assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
     drop(snap);
+    {
+        // Admission must not hold the catalog lock while calling HEAD. Replace
+        // the source mid-scan and verify the stale snapshot cannot fence it.
+        let stale = pin("stale-admission")?;
+        store
+            .open_view(&stale, None)?
+            .delete(&contracts::branch_cow::branch_obj_key(ds, "existing.txt")?)?;
+        let concurrent = store.clone();
+        let original = stale.clone();
+        let observed = Arc::new(ObserveHead {
+            objects: objs.clone(),
+            calls: 0.into(),
+            before: Box::new(move |_| {
+                concurrent.create_branch_for_dataset(
+                    &CreateBranchReq {
+                        branch_id: BranchId::parse("unrelated")?,
+                        parent_branch: None,
+                        scope: BranchScope::Bucket(bucket_name.into()),
+                        as_of: None,
+                        owner: None,
+                    },
+                    ds,
+                )?;
+                concurrent.delete_branch(&DeleteBranchReq {
+                    branch_id: original.clone(),
+                })?;
+                concurrent.create_branch_for_dataset(
+                    &CreateBranchReq {
+                        branch_id: original.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Bucket(bucket_name.into()),
+                        as_of: None,
+                        owner: None,
+                    },
+                    ds,
+                )?;
+                Ok(())
+            }),
+        });
+        let racing = store.clone().with_merge_registry(Arc::new(
+            store
+                .merge_registry()
+                .as_ref()
+                .clone()
+                .with_s3_objects(observed),
+        ));
+        assert!(matches!(
+            racing.merge_branch(&test_merge_req(&stale, "stale-id")),
+            Err(model::Error::Conflict(_))
+        ));
+        assert!(!store.has_merge_id("stale-id")?);
+        for branch_id in [stale, BranchId::parse("unrelated")?] {
+            store.delete_branch(&DeleteBranchReq { branch_id })?;
+        }
+
+        // Interrupt after every durable effect. One immutable scan and at most
+        // one lookahead per resumed key keep HEAD visits linear.
+        let id = pin("interrupted-admission")?;
+        let selector = BranchSelector {
+            branch_name: Some(id.to_string()),
+            as_of_ms: None,
+        };
+        const N: usize = 12;
+        for i in 0..N {
+            objs.put_object_bytes(
+                ds,
+                &selector.encode_envelope(&format!("effect-{i:02}"))?,
+                b"item",
+                ObjectCondition::Any,
+                b"",
+            )?;
+        }
+        let counter = Arc::new(ObserveHead {
+            objects: objs.clone(),
+            calls: 0.into(),
+            before: Box::new(|_| Ok(())),
+        });
+        let req = test_merge_req(&id, "admit-once");
+        for i in 1..=N {
+            let interrupted = store.clone().with_merge_registry(Arc::new(
+                store
+                    .merge_registry()
+                    .as_ref()
+                    .clone()
+                    .with_s3_objects(counter.clone())
+                    .with_applier(Arc::new(InterruptMerge {
+                        inner: applier.clone(),
+                        calls: 0.into(),
+                        fail_after: 1,
+                        before: None,
+                    })),
+            ));
+            assert!(matches!(
+                interrupted.merge_branch(&req),
+                Err(model::Error::OutcomeUnknown(_))
+            ));
+            assert_eq!(store.merge_progress("admit-once")?.applied, i as u64);
+        }
+        assert!(counter.calls.load(std::sync::atomic::Ordering::SeqCst) <= 4 * N);
+        assert_eq!(store.merge_branch(&req)?.applied, N as u64);
+        store.delete_branch(&DeleteBranchReq { branch_id: id })?;
+    }
     // Deterministic admission failures must not fence a branch or publish a prefix.
     let oversized = pin("oversized-branch")?;
     let selector = BranchSelector {
         branch_name: Some(oversized.to_string()),
         as_of_ms: None,
     };
+    objs.put_object_bytes(
+        ds,
+        &selector.encode_envelope("first-small")?,
+        b"x",
+        ObjectCondition::Any,
+        b"",
+    )?;
     objs.put_object_bytes(
         ds,
         &selector.encode_envelope("oversized")?,
@@ -1180,6 +1503,10 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     ));
     assert_eq!(store.get_branch(&oversized)?.status, BranchStatus::Active);
     assert!(!store.has_merge_id("oversized-merge")?);
+    assert!(matches!(
+        objs.head_object(ds, "first-small"),
+        Err(model::Error::NotFound)
+    ));
     assert!(matches!(
         objs.head_object(ds, "oversized"),
         Err(model::Error::NotFound)
@@ -1386,15 +1713,36 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         })?;
         assert_eq!(page.entries.len(), changed_rows as usize);
 
-        let (report, merge_stats) = bs.merge_branch_with_page_size(
-            &MergeBranchReq {
-                source_branch: br,
-                target_branch: BranchId::main(),
-                strategy: MergeStrategy::FailOnConflict,
-                merge_id: Some("ac6-merge".into()),
-            },
+        let request = MergeBranchReq {
+            source_branch: br,
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: Some("ac6-merge".into()),
+        };
+        // Check stops just before lifecycle locks. Apply reaches its first
+        // lease check just after revalidation, before writing the source fence.
+        // Measure that interval independently of the row and index work below.
+        use contracts::branch::MergePass;
+        let (_, check) =
+            bs.merge_branch_checked(&request, 100, MergePass::Check, |_| Ok(()), || Ok(()))?;
+        let before = store.logical_key_reads();
+        let admitted = std::cell::OnceCell::new();
+        let (report, merge_stats) = bs.merge_branch_checked(
+            &request,
             100,
+            MergePass::Apply,
+            |_| Ok(()),
+            || {
+                admitted.get_or_init(|| store.logical_key_reads() - before);
+                Ok(())
+            },
         )?;
+        // Unlocked preflight can race source replacement (live ref), overlay
+        // writes (live and snapshot state), rebinding (live binding) or a
+        // changed cursor (live and snapshot progress bytes). These six point
+        // reads occur once per admission, independent of table and delta size.
+        let admission_reads = admitted.into_inner().unwrap() - check.total_data_reads();
+        assert_eq!(admission_reads, 1 + 2 + 1 + 2);
         assert_eq!(report.applied, changed_rows as u64);
         // Each diff row checks visibility once. Merge checks it seven times:
         // preflight, key and payload decoding, merge validation, put preparation,
@@ -1411,7 +1759,7 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         let pin_reads = report.applied;
         assert_eq!(
             merge,
-            12 + 26 * changed_rows as u64 + 7 * marker_reads + pin_reads
+            12 + admission_reads + 26 * changed_rows as u64 + 7 * marker_reads + pin_reads
         );
         Ok((diff, merge))
     }
@@ -1463,6 +1811,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
     fn measure_for_pre_base_history(
         pre_base_rows: i64,
         delta_rows: i64,
+        widen: bool,
     ) -> Result<(u64, u64, u64, u64)> {
         let dir = tempfile::tempdir()?;
         let tid = TableId(507);
@@ -1585,6 +1934,12 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         })?;
         store.flush_delta_overlay()?;
 
+        if widen {
+            // Advance the physical generation without adding any history rows.
+            for i in 0..70u8 {
+                store.transaction(|tx| tx.put(b"independent", &[i]))?;
+            }
+        }
         let newer = BranchId::parse("hist/newer")?;
         let newer_ref = rt.create_branch(&CreateBranchReq {
             branch_id: newer.clone(),
@@ -1594,6 +1949,54 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             owner: None,
         })?;
         assert!(older_ref.base_generation < newer_ref.base_generation);
+        if widen {
+            assert!(newer_ref.base_generation - older_ref.base_generation > 64);
+        }
+        if widen || delta_rows > 64 {
+            let mut req = DiffBranchReq {
+                source_branch: older.clone(),
+                target_branch: newer.clone(),
+                cursor: None,
+                limit: Some(1),
+            };
+            let (page, stats) = rt.branch_store().diff_branches_with_stats(&req)?;
+            let first_reads = stats.total_data_reads();
+            let mut total_reads = first_reads;
+            let mut cold = stats.history_index_visits;
+            assert!(stats.peak_history_keys <= 1);
+            let mut ordered = page.entries;
+            req.cursor = page.next_cursor;
+            drop((rt, store, shard, stores));
+            let (_stores, _shard, store, rt) = open()?;
+            while req.cursor.is_some() {
+                let unrelated = format!("unrelated-{}", ordered.len());
+                write_batch_rows(&rt, tid, &unrelated, "outside", 1)?;
+                let (page, stats) = rt.branch_store().diff_branches_with_stats(&req)?;
+                assert!(stats.peak_history_keys <= 1);
+                assert_eq!(page.entries.len(), 1);
+                cold += stats.history_index_visits;
+                total_reads += stats.total_data_reads();
+                ordered.extend(page.entries);
+                assert!(ordered.len() <= delta_rows as usize);
+                req.cursor = page.next_cursor;
+            }
+            assert_eq!(ordered.len(), delta_rows as usize);
+            let expected = (0..delta_rows - 1)
+                .map(|i| format!("row-{i:06}"))
+                .chain(std::iter::once("row-added-delta".into()));
+            for (entry, key) in ordered.iter().zip(expected) {
+                assert!(
+                    matches!(&entry.key,DiffKey::Table{pk,..} if pk.get("pk")==Some(&AttributeValue::S(key)))
+                );
+            }
+            for branch_id in [anchor, older, newer] {
+                rt.delete_branch(&DeleteBranchReq { branch_id })?;
+            }
+            let snap = store.snapshot()?;
+            assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+            assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+            return Ok((first_reads, total_reads - first_reads, cold, total_reads));
+        }
 
         let bs = rt.branch_store();
         let (page, diff_stats) = bs.diff_branches_with_stats(&DiffBranchReq {
@@ -1700,11 +2103,24 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         ))
     }
 
-    let (diff_small, _, _, _) = measure_for_pre_base_history(25, 5)?;
-    let (diff_large, diff_after_post, _, _) = measure_for_pre_base_history(2_000, 5)?;
+    // After row-000003 the ordered scan must skip the entire retained
+    // pre-base tail to reach row-added-delta, including on a cold registry.
+    let narrow = measure_for_pre_base_history(25, 5, true)?;
+    let retained = measure_for_pre_base_history(2_000, 5, true)?;
+    assert_eq!(retained, narrow);
+    assert!(retained.2 <= 6 * 5, "wide cold visits {retained:?}");
+    let (_, _, cold, _) = measure_for_pre_base_history(80, 80, false)?;
+    let (_, _, double, _) = measure_for_pre_base_history(160, 160, false)?;
+    eprintln!("cold history visits {cold} -> {double}");
+    assert!(
+        double <= 2 * cold + 4 && double <= 6 * 160,
+        "cold history visits {cold} -> {double}"
+    );
+    let (diff_small, _, _, _) = measure_for_pre_base_history(25, 5, false)?;
+    let (diff_large, diff_after_post, _, _) = measure_for_pre_base_history(2_000, 5, false)?;
 
-    let (_, _, visits, reads) = measure_for_pre_base_history(64, 16)?;
-    let (_, _, twice_visits, twice_reads) = measure_for_pre_base_history(64, 32)?;
+    let (_, _, visits, reads) = measure_for_pre_base_history(64, 16, false)?;
+    let (_, _, twice_visits, twice_reads) = measure_for_pre_base_history(64, 32, false)?;
     assert!(twice_visits <= 2 * visits);
     assert!(
         twice_reads <= 2 * reads + 8,

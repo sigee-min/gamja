@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
-//! Resumable key order over a generation-ordered history window. A cold
-//! continuation reconstructs the same sorted keys from the retained pins.
+//! Small generation windows use a bounded probe. Spill larger windows and
+//! cold continuations in user-key order from the same generation index.
+mod ordered;
 use super::diff_scan::ScanCtx;
 use contracts::branch::BranchRef;
-use model::{Error, Result, cache::ShardedTtlClockCache};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use model::{Result, cache::ShardedTtlClockCache};
+use std::{sync::Arc, time::Duration};
 use volume::budget::MemoryLease;
 
 pub(super) type Binding = [u8; 32];
@@ -53,22 +54,33 @@ impl CandidateCache {
     fn get_or_collect(
         &self,
         window: Window,
-        collect: impl FnOnce() -> Result<Candidates>,
-    ) -> Result<Arc<Candidates>> {
+        collect: impl FnOnce() -> Result<Option<Candidates>>,
+    ) -> Result<Option<Arc<Candidates>>> {
         if let Some(keys) = self.0.get(&window) {
-            return Ok(keys);
+            return Ok(Some(keys));
         }
         // A different window can hold the entire budget. Drop expired cache
         // references before even fetching the first page. Readers retain theirs.
         self.0.purge_expired();
-        collect().map(Arc::new)
+        Ok(collect()?.map(Arc::new))
     }
 }
 
 pub(super) struct HistoryScan {
     window: Window,
-    sorted: Arc<Candidates>,
-    position: usize,
+    run: Run,
+}
+
+enum Run {
+    Small {
+        sorted: Arc<Candidates>,
+        position: usize,
+    },
+    Ordered {
+        run: Arc<parking_lot::Mutex<ordered::Run>>,
+        position: u64,
+        head: Option<Vec<u8>>,
+    },
 }
 
 impl HistoryScan {
@@ -90,81 +102,111 @@ impl HistoryScan {
             },
         };
         let cache = &ctx.registry.history;
-        let sorted = cache.get_or_collect(window, || collect(ctx, prefix, lower, upper))?;
-        let position = after.map_or(0, |key| {
-            sorted.keys.partition_point(|k| k.as_slice() <= key)
-        });
-        Ok(Self {
-            window,
-            sorted,
+        let sorted = cache.get_or_collect(window, || {
+            const PROBE: usize = 64;
+            if after.is_some() || window.upper.saturating_sub(lower) > PROBE as u64 {
+                if !branch::is_history_index_ready(ctx.snap)? {
+                    return Err(branch::branch_history_index_pending());
+                }
+                return Ok(None);
+            }
+            // Bound both unrelated records visited and distinct keys held.
+            // Stop at the upper generation even if later writes fill the tail.
+            let mut keys = Vec::new();
+            let mut cursor = None;
+            for _ in 0..3 {
+                let (page, stats) =
+                    branch::changed_since_counted(ctx.snap, None, lower, cursor.as_deref(), PROBE)?;
+                ctx.history_index_visits += stats.index_keys_read;
+                ctx.peak_history_keys = ctx.peak_history_keys.max(keys.len() + page.keys.len());
+                let finished = page.next_cursor.is_none()
+                    || page
+                        .keys
+                        .last()
+                        .is_some_and(|k| k.generation > window.upper);
+                keys.extend(
+                    page.keys
+                        .into_iter()
+                        .take_while(|k| k.generation <= window.upper)
+                        .filter(|k| k.key.starts_with(prefix))
+                        .map(|k| k.key),
+                );
+                keys.sort_unstable();
+                keys.dedup();
+                if keys.len() > PROBE {
+                    return Ok(None);
+                }
+                cursor = if finished { None } else { page.next_cursor };
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if cursor.is_some() {
+                return Ok(None);
+            }
+            let bytes = keys.capacity() * size_of::<Vec<u8>>()
+                + keys.iter().map(Vec::capacity).sum::<usize>();
+            Ok(Some(Candidates {
+                keys,
+                _memory: ctx.snap.reserve_memory(bytes)?,
+            }))
+        })?;
+        let run = if let Some(sorted) = sorted {
+            ctx.peak_history_keys = ctx.peak_history_keys.max(sorted.keys.len());
+            let position = after.map_or(0, |key| {
+                sorted.keys.partition_point(|k| k.as_slice() <= key)
+            });
+            Run::Small { sorted, position }
+        } else {
+            let run = ordered::open(ctx, window, prefix)?;
+            let position = run.lock().seek(after)?;
+            Run::Ordered {
+                run,
+                position,
+                head: None,
+            }
+        };
+        Ok(Self { window, run })
+    }
+
+    pub(super) fn ensure_buffered(&mut self, ctx: &mut ScanCtx<'_>) -> Result<()> {
+        if let Run::Ordered {
+            run,
             position,
-        })
+            head,
+        } = &mut self.run
+            && head.is_none()
+        {
+            *head = run.lock().next(position)?;
+            if head.is_some() {
+                ctx.peak_history_keys = ctx.peak_history_keys.max(1);
+            }
+        }
+        Ok(())
     }
     pub(super) fn head(&self) -> Option<&[u8]> {
-        self.sorted.keys.get(self.position).map(Vec::as_slice)
+        match &self.run {
+            Run::Small { sorted, position } => sorted.keys.get(*position).map(Vec::as_slice),
+            Run::Ordered { head, .. } => head.as_deref(),
+        }
     }
     pub(super) fn advance(&mut self) {
-        self.position += 1;
+        match &mut self.run {
+            Run::Small { position, .. } => *position += 1,
+            Run::Ordered { head, .. } => *head = None,
+        }
     }
     pub(super) fn finish(self, cache: &CandidateCache, more: bool) {
-        if more {
-            cache.0.insert(self.window, self.sorted);
-        } else {
-            cache.0.remove(&self.window);
+        if let Run::Small { sorted, .. } = self.run {
+            if more {
+                cache.0.insert(self.window, sorted);
+            } else {
+                cache.0.remove(&self.window);
+            }
+        } else if !more {
+            ordered::release(&self.window);
         }
     }
-}
-
-fn collect(
-    ctx: &mut ScanCtx<'_>,
-    prefix: &[u8],
-    lower: u64,
-    upper: Option<u64>,
-) -> Result<Candidates> {
-    let mut keys = BTreeSet::new();
-    let mut memory = ctx.snap.reserve_memory(0)?;
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut limit = 64usize.min(crate::SCAN_PAGE);
-    loop {
-        // Fetch raw pages so unrelated keys cannot hide the upper cut.
-        let (page, stats) =
-            branch::changed_since_counted(ctx.snap, None, lower, cursor.as_deref(), limit)?;
-        ctx.history_index_visits += stats.index_keys_read;
-        let mut done = false;
-        for entry in page.keys {
-            if upper.is_some_and(|max| entry.generation > max) {
-                done = true;
-                break;
-            }
-            if entry.key.starts_with(prefix) && !keys.contains(&entry.key) {
-                // Charge the key and scratch for both the tree and packed vector.
-                let bytes = entry.key.capacity() + 3 * size_of::<Vec<u8>>();
-                let next = memory.bytes().checked_add(bytes).ok_or_else(|| {
-                    Error::ResourceExhausted("diff candidate size overflow".into())
-                })?;
-                // A window may have expired during a long scan.
-                if let Err(err) = memory.resize(next) {
-                    if ctx.registry.history.0.purge_expired() == 0 {
-                        return Err(err);
-                    }
-                    memory.resize(next)?;
-                }
-                keys.insert(entry.key);
-            }
-        }
-        if done {
-            break;
-        }
-        let Some(next) = page.next_cursor else {
-            break;
-        };
-        cursor = Some(next);
-        limit = limit.saturating_mul(2).min(crate::SCAN_PAGE);
-    }
-    Ok(Candidates {
-        keys: keys.into_iter().collect(),
-        _memory: memory,
-    })
 }
 
 #[cfg(test)]

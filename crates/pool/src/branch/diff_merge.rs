@@ -5,10 +5,11 @@ mod conflicts;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use super::registry::MergeApplierRegistry;
 use super::{
     commit::{OwnedKvOp, commit_branch_ops},
     diff_scan::{ScanCtx, scan_typed_page},
-    registry::MergeApplierRegistry,
 };
 use branch::{
     codec::{MergeProgress, decode_merge_progress, encode_branch_rewrite, encode_merge_progress},
@@ -33,6 +34,8 @@ use volume::Store;
 pub struct DiffReadStats {
     pub logical_key_reads: u64,
     pub history_index_visits: u64,
+    /// Largest history candidate batch retained by the diff scanner.
+    pub peak_history_keys: usize,
 }
 
 impl DiffReadStats {
@@ -43,14 +46,14 @@ impl DiffReadStats {
 /// Scan the source overlay for main-target diffs, and effective historical table candidates
 /// for branch-to-branch diffs; return one bounded typed page.
 pub(super) fn diff_branches(
-    store: &Arc<Store>,
-    registry: &MergeApplierRegistry,
+    catalog: &super::BranchStore,
     req: &DiffBranchReq,
-) -> Result<(DiffPage, u64)> {
-    let snap = store.snapshot()?;
+) -> Result<(DiffPage, DiffReadStats)> {
+    let registry = catalog.merge_registry();
+    let snap = catalog.store().snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
     if req.source_branch == req.target_branch {
-        return Ok((DiffPage::default(), 0));
+        return Ok((DiffPage::default(), DiffReadStats::default()));
     }
     let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
     let limit = req
@@ -59,7 +62,8 @@ pub(super) fn diff_branches(
         .min(MAX_BRANCH_DIFF_LIMIT);
     let mut scan_ctx = ScanCtx {
         history_index_visits: 0,
-        store,
+        peak_history_keys: 0,
+        catalog,
         snap: &snap,
         registry,
         source_ref: &source_ref,
@@ -87,21 +91,26 @@ pub(super) fn diff_branches(
             entries,
             next_cursor,
         },
-        scan_ctx.history_index_visits,
+        DiffReadStats {
+            history_index_visits: scan_ctx.history_index_visits,
+            peak_history_keys: scan_ctx.peak_history_keys,
+            ..Default::default()
+        },
     ))
 }
 
 /// Resumable, three-way, per-service write-path branch merge.
 pub(super) fn merge_branch_with_page_size(
-    store: &Arc<Store>,
-    bridge: &dyn KvDurabilityPort,
-    registry: &MergeApplierRegistry,
+    catalog: &super::BranchStore,
     req: &MergeBranchReq,
     now_ms: u64,
     (page_size, pass, check_lease): (usize, contracts::branch::MergePass, impl Fn() -> Result<()>),
     check_identity: impl FnOnce(&str) -> Result<()>,
 ) -> Result<MergeReport> {
     use contracts::branch::MergePass;
+    let store = catalog.store();
+    let bridge = catalog.bridge();
+    let registry = catalog.merge_registry();
     bridge.before_write(0)?;
     let page_limit = page_size.clamp(1, MAX_BRANCH_DIFF_LIMIT);
     let binding_key = keys::branch_merge_binding_key(&req.source_branch);
@@ -119,8 +128,6 @@ pub(super) fn merge_branch_with_page_size(
     let merge_key = keys::branch_merge_key(&merge_id)?;
 
     let (source_ref, mut progress) = {
-        let _catalog = keys::lock_catalog();
-        let _source = keys::lock_overlay(&req.source_branch);
         let snap = store.snapshot()?;
         let (mut source, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
         let binding = snap.get(&binding_key)?;
@@ -181,16 +188,16 @@ pub(super) fn merge_branch_with_page_size(
             }
         };
 
-        // A fresh preflight (and the remaining suffix on resume) sees a single immutable
-        // snapshot. Table application also checks the pinned base at the owning writer so a
-        // concurrent main mutation cannot silently overwrite a conflict after this scan.
-        {
+        // The binding and Merging fence are committed only after admission.
+        // Check-only calls still need a live conflict report.
+        if source.status == BranchStatus::Active || pass == MergePass::Check {
             let mut conflicts = Conflicts::default();
             let mut cursor = progress.next_cursor.clone();
             let overflow = 'pages: loop {
                 let mut scan_ctx = ScanCtx {
                     history_index_visits: 0,
-                    store,
+                    peak_history_keys: 0,
+                    catalog,
                     snap: &snap,
                     registry,
                     source_ref: &source,
@@ -239,21 +246,6 @@ pub(super) fn merge_branch_with_page_size(
                 cursor = page.last_raw_key;
             };
             if overflow || !conflicts.entries.is_empty() {
-                if pass != MergePass::Check
-                    && source.status == BranchStatus::Merging
-                    && !matches!(source.scope, BranchScope::Table(_))
-                    && has_no_committed_effects(&progress)
-                {
-                    drop(snap);
-                    unfence_zero_effect_merge_locked(
-                        store,
-                        bridge,
-                        &mut source,
-                        format,
-                        &binding_key,
-                        &merge_key,
-                    )?;
-                }
                 if overflow {
                     return Err(Error::ResourceExhausted(
                         "merge conflict report exceeds entry or key byte limit".into(),
@@ -265,8 +257,21 @@ pub(super) fn merge_branch_with_page_size(
         if pass == MergePass::Check {
             return Ok(report(&progress, vec![]));
         }
+        // Do not serialize unrelated catalog operations behind the scan. Recheck
+        // the incarnation and overlay generation under the lifecycle lock order.
+        let _catalog = keys::lock_catalog();
+        let _source = keys::lock_overlay(&req.source_branch);
+        let live = store.snapshot()?;
+        let state = keys::branch_state_key(&req.source_branch);
+        if stored_branch_from_snapshot(&live, &req.source_branch)? != (source.clone(), format)
+            || live.get(&state)?.as_deref() != snap.get(&state)?.as_deref()
+            || live.get(&binding_key)?.as_deref() != binding.as_deref()
+            || live.get(&merge_key)?.as_deref() != snap.get(&merge_key)?.as_deref()
+        {
+            return Err(Error::conflict("merge source changed during admission"));
+        }
+        drop((live, snap));
         check_lease()?;
-        drop(snap);
         if recovering {
             // Persist the recovery policy before the writer consumes the existing cursor.
             progress.strategy = req.strategy;
@@ -300,12 +305,20 @@ pub(super) fn merge_branch_with_page_size(
         (source, progress)
     };
 
+    // Interrupted callers should not have to rebuild a full page to make
+    // one more durable step. Grow back to normal batches on forward progress.
+    let mut batch = if progress.next_cursor.is_some() {
+        1
+    } else {
+        page_limit
+    };
     loop {
         check_lease()?;
         let snap = store.snapshot()?;
         let mut scan_ctx = ScanCtx {
             history_index_visits: 0,
-            store,
+            peak_history_keys: 0,
+            catalog,
             snap: &snap,
             registry,
             source_ref: &source_ref,
@@ -317,8 +330,9 @@ pub(super) fn merge_branch_with_page_size(
             &mut scan_ctx,
             &req.target_branch,
             progress.next_cursor.as_deref(),
-            page_limit,
+            batch,
         )?;
+        batch = (batch * 2).min(page_limit);
         drop(snap);
 
         // Execute in raw-key order; service appliers advance this exact cursor in the same
