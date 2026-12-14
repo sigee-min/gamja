@@ -112,7 +112,7 @@ impl BranchStore {
         Ok(())
     }
 
-    fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
+    pub(super) fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
         branch::commit_backfill_ops_with(&self.store, ops, |guards, kv_ops| {
             commit_conditional_branch_ops(&self.store, self.bridge(), guards, kv_ops)
         })

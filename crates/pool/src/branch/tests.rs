@@ -347,6 +347,24 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
             branches.unpin_history(dataset, base, kind, &id)?;
         }
         assert_eq!(branches.prune_history_through(None)?, 1);
+        let expired = AsOfPoint::Generation(base);
+        assert!(matches!(
+            branches.open_view(&BranchId::main(), Some(expired)),
+            Err(model::Error::NotFound)
+        ));
+        assert!(matches!(
+            branches.create_branch(&CreateBranchReq {
+                branch_id: BranchId::parse("too-late")?,
+                parent_branch: None,
+                scope: BranchScope::Namespace("ns".into()),
+                as_of: Some(expired),
+                owner: None,
+            }),
+            Err(model::Error::NotFound)
+        ));
+        let boundary =
+            branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(latest)))?;
+        assert_eq!(boundary.get(b"k")?.as_deref(), Some(b"after".as_slice()));
         let snap = store.snapshot()?;
         for prefix in [
             pins::PREFIX,

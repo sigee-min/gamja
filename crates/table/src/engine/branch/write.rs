@@ -168,7 +168,7 @@ impl TableEngine {
             PruneOwner::Table,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
-            |keys| self.commit_branch_delete_keys(keys),
+            |keys| self.commit_branch_backfill_ops(keys),
         )
     }
 
@@ -180,7 +180,7 @@ impl TableEngine {
             &self.store,
             PruneOwner::Table,
             DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
-            |keys| self.commit_branch_delete_keys(keys),
+            |keys| self.commit_branch_backfill_ops(keys),
         )
     }
 
@@ -199,24 +199,6 @@ impl TableEngine {
                     BackfillOp::Put(k, v) => tx.put_branch_kv(k, v)?,
                     BackfillOp::Delete(k) => tx.delete_branch_kv(k)?,
                 }
-            }
-            Ok(())
-        })?;
-        self.bridge.after_commit(&ctx, self.store.generation()?)
-    }
-
-    fn commit_branch_delete_keys(&self, keys_to_delete: &[Vec<u8>]) -> Result<()> {
-        if keys_to_delete.is_empty() {
-            return Ok(());
-        }
-        let ctx = WriteContext {
-            table_id: TableId(0),
-            kind: WriteOpKind::BranchHistoryIndex,
-        };
-        self.bridge.before_write(&ctx)?;
-        self.execute_write_tx(TableId(0), &ctx, |tx| {
-            for key in keys_to_delete {
-                tx.delete_branch_kv(key)?;
             }
             Ok(())
         })?;

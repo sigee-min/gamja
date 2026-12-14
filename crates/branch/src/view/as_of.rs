@@ -20,6 +20,15 @@ pub fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
     Ok(latest)
 }
 
+pub(super) fn retained(snap: &Snapshot, generation: u64) -> Result<u64> {
+    for owner in [keys::POOL_FLOOR, keys::TABLE_FLOOR, keys::RDB_FLOOR] {
+        if generation < keys::history_floor(snap, owner)? {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(generation)
+}
+
 /// Resolve an [`AsOfPoint`] against a `volume::Snapshot` into a store generation.
 pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> {
     as_of.validate()?;
@@ -30,7 +39,7 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
             if g > current_gen {
                 return Err(Error::NotFound);
             }
-            Ok(g)
+            retained(snap, g)
         }
         AsOfPoint::TimestampMs(ts) => {
             // All indexes sort by (timestamp, generation). A live fork can
@@ -52,7 +61,8 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
             shared
                 .max(fork)
                 .max(write)
-                .map(|(_, generation)| generation)
+                .map(|(_, generation)| retained(snap, generation))
+                .transpose()?
                 .ok_or(Error::NotFound)
         }
     }

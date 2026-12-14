@@ -534,11 +534,9 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
         if batch_no == 2 {
             return Err(Error::OutcomeUnknown("injected GC crash".into()));
         }
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
+            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        })
     });
     assert!(matches!(partial_err, Err(Error::OutcomeUnknown(_))));
     assert_hist_and_hist_gen_exact_bijection(&store);
@@ -979,11 +977,9 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 
     // Pool GC with small batch size must prune ONLY the 10 Pool entries.
     let pruned_pool = prune_unpinned_history_with(&store, PruneOwner::Pool, 3, |del_keys| {
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
+            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        })
     })
     .unwrap();
     assert_eq!(pruned_pool, 10);
@@ -992,11 +988,9 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 
     // Table GC must prune ONLY the 10 Table entries, leaving all 75 RDB entries intact.
     let pruned_tbl = prune_unpinned_history_with(&store, PruneOwner::Table, 4, |del_keys| {
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
+            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        })
     })
     .unwrap();
     assert_eq!(pruned_tbl, 10);

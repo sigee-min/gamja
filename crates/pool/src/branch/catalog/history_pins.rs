@@ -275,7 +275,7 @@ impl BranchStore {
                 self.release_timestamps_through(snap, ceiling)?;
                 Ok(Some(ceiling))
             },
-            |keys| self.commit_delete_keys(keys),
+            |keys| self.commit_backfill_ops(keys),
         )
     }
 
@@ -294,19 +294,8 @@ impl BranchStore {
             PruneOwner::Pool,
             DEFAULT_PRUNE_BATCH,
             |snap| self.expire_history_pins(snap),
-            |keys| self.commit_delete_keys(keys),
+            |keys| self.commit_backfill_ops(keys),
         )
-    }
-
-    fn commit_delete_keys(&self, keys_to_del: &[Vec<u8>]) -> Result<()> {
-        if keys_to_del.is_empty() {
-            return Ok(());
-        }
-        let owned: Vec<OwnedKvOp> = keys_to_del
-            .iter()
-            .map(|k| OwnedKvOp::Delete(k.clone()))
-            .collect();
-        commit_branch_ops(&self.store, self.bridge(), &owned, false)
     }
 
     fn expire_history_pins(&self, snap: &Snapshot) -> Result<Option<u64>> {

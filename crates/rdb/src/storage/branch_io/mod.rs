@@ -351,6 +351,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
         let next_cursor = page.entries.last().map(|(k, _)| k.clone());
         let mut del_keys: Vec<Vec<u8>> = Vec::new();
         let mut pruned_in_page = 0usize;
+        let mut removed_through = bkeys::history_floor(&snap, bkeys::RDB_FLOOR)?;
         let mut freed_toast: Vec<ExtentPtr> = Vec::new();
         for (hk, hv) in &page.entries {
             let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
@@ -366,6 +367,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
                 }
                 del_keys.push(hk.clone());
                 del_keys.push(bkeys::branch_hist_gen_key(write_gen, user_key)?);
+                removed_through = removed_through.max(write_gen);
                 pruned_in_page += 1;
             }
         }
@@ -386,6 +388,8 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
             has_intent = intent.is_some();
             let mut ops: Vec<KvOp<'_>> =
                 Vec::with_capacity(del_keys.len() + usize::from(has_intent));
+            let watermark = removed_through.to_be_bytes();
+            ops.push(KvOp::Put(bkeys::RDB_FLOOR, &watermark));
             for k in &del_keys {
                 ops.push(KvOp::Delete(k.as_slice()));
             }

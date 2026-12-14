@@ -350,7 +350,7 @@ pub fn commit_backfill_ops_with(
     }
 }
 
-fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
+pub(crate) fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
     commit_backfill_ops_with(store, ops, |guards, kv_ops| {
         store.commit_kv_ops_checked(guards, kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
     })
