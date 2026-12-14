@@ -11,7 +11,6 @@ contracts = { path = "../contracts", features = ["sqs"] }
 futures-util.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true
-rawzip.workspace = true
 regex.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }

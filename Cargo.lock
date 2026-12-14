@@ -5944,7 +5944,6 @@ dependencies = [
  "futures-util",
  "model",
  "parking_lot 0.13.0",
- "rawzip",
  "regex",
  "schemars",
  "serde",
