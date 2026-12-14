@@ -3,7 +3,7 @@
 
 use super::{
     BranchStore,
-    history_pins::{matching_history_pin_keys, scoped_branch_pin},
+    history_pins::{release_pins, stage_pins},
     query::{read_internal_state_snap, read_main_last_write_gen_snap},
     record_main_preimage_ops,
 };
@@ -302,12 +302,14 @@ impl BranchStore {
             ops.push(OwnedKvOp::Put(edge, Vec::new()));
         }
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
-        ops.push(scoped_branch_pin(
+        stage_pins(
+            &mut ops,
             base_generation,
             &req.branch_id,
-            dataset,
-            encoded_state.clone(),
-        ));
+            HistoryPinKind::Branch,
+            dataset.as_slice(),
+            dataset.is_none().then(|| encoded_state.clone()),
+        );
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
@@ -485,19 +487,19 @@ impl BranchStore {
             .map_or(branch_ref.base_generation, |current| {
                 current.base_generation
             });
-        let scoped_pins = matching_history_pin_keys(
+        let mut final_ops = vec![
+            OwnedKvOp::Delete(meta_key),
+            OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
+            OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
+        ];
+        release_pins(
             &snap,
+            &mut final_ops,
             generation,
             &branch_ref.branch_id,
             HistoryPinKind::Branch,
         )?;
         drop(snap);
-        let mut final_ops = vec![
-            OwnedKvOp::Delete(keys::branch_pin_key(generation, &branch_ref.branch_id)),
-            OwnedKvOp::Delete(meta_key),
-            OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
-            OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
-        ];
         // Catalog lock excludes forks. Hold the parent stripe through removal
         // so a concurrent writer cannot repopulate history after the drain.
         // The child stripe is already held, and the two can alias.
@@ -523,7 +525,6 @@ impl BranchStore {
             }
             final_ops.push(OwnedKvOp::Delete(edge));
         }
-        final_ops.extend(scoped_pins.into_iter().map(OwnedKvOp::Delete));
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();
         Ok(())

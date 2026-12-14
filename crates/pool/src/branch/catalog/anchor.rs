@@ -8,7 +8,7 @@ mod capture;
 
 use super::{
     BranchStore,
-    history_pins::{matching_history_pin_keys, scoped_branch_pin},
+    history_pins::{release_pins, stage_pins},
     query::read_main_last_write_gen_snap,
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
@@ -106,7 +106,7 @@ impl BranchStore {
         lease_epoch: u64,
         phase: AnchorPhase,
     ) -> Result<Option<ShardSnapshotAnchor>> {
-        let _ = validate_stack_id(stack_id)?;
+        let anchor_id = validate_stack_id(stack_id)?;
         if !matches!(phase, AnchorPhase::Compensating | AnchorPhase::Deleting) || lease_epoch == 0 {
             return Err(Error::InvalidArgument(
                 "invalid anchor fence phase or epoch".into(),
@@ -136,7 +136,17 @@ impl BranchStore {
             lease_epoch,
             phase,
         };
-        let ops = [OwnedKvOp::Put(anchor_key, updated.encode().to_vec())];
+        let mut ops = vec![OwnedKvOp::Put(anchor_key, updated.encode().to_vec())];
+        if existing.is_none_or(|a| a.phase == AnchorPhase::Released) {
+            stage_pins(
+                &mut ops,
+                updated.base_generation,
+                &anchor_id,
+                HistoryPinKind::PitSaga,
+                &[],
+                None,
+            );
+        }
         commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
         Ok(Some(updated))
     }
@@ -246,16 +256,19 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
-        let mut ops = vec![
-            OwnedKvOp::Put(meta_key, encoded_ref),
-            scoped_branch_pin(
-                base_generation,
-                &req.branch_id,
-                dataset,
-                encoded_state.clone(),
-            ),
-            OwnedKvOp::Put(keys::branch_state_key(&req.branch_id), encoded_state),
-        ];
+        let mut ops = vec![OwnedKvOp::Put(meta_key, encoded_ref)];
+        stage_pins(
+            &mut ops,
+            base_generation,
+            &req.branch_id,
+            HistoryPinKind::Branch,
+            dataset.as_slice(),
+            dataset.is_none().then(|| encoded_state.clone()),
+        );
+        ops.push(OwnedKvOp::Put(
+            keys::branch_state_key(&req.branch_id),
+            encoded_state,
+        ));
         if initialize_children {
             ops.push(OwnedKvOp::Put(
                 branch::view::CHILD_READY.to_vec(),
@@ -412,20 +425,13 @@ impl BranchStore {
             OwnedKvOp::Delete(frontier::proof_key(stack_id)),
         ];
         if let Some(existing) = existing.filter(|anchor| anchor.phase != AnchorPhase::Released) {
-            ops.push(OwnedKvOp::Delete(keys::branch_pin_key(
+            release_pins(
+                &snap,
+                &mut ops,
                 existing.base_generation,
                 &anchor_branch_id,
-            )));
-            ops.extend(
-                matching_history_pin_keys(
-                    &snap,
-                    existing.base_generation,
-                    &anchor_branch_id,
-                    HistoryPinKind::PitSaga,
-                )?
-                .into_iter()
-                .map(OwnedKvOp::Delete),
-            );
+                HistoryPinKind::PitSaga,
+            )?;
         }
         drop(snap);
         commit_branch_ops(&self.store, self.bridge(), &ops, true)?;

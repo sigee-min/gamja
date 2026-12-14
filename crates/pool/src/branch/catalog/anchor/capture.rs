@@ -4,7 +4,7 @@ use super::{
     AnchorPhase, BranchStore, ShardSnapshotAnchor, read_main_last_write_gen_snap, validate_stack_id,
 };
 use crate::branch::{
-    catalog::history_pins::{history_pin_op, matching_history_pin_keys, scoped_branch_pin},
+    catalog::history_pins::{release_pins, stage_pins},
     commit::{OwnedKvOp, commit_branch_ops, lock_catalog},
 };
 use branch::{codec::State, keys, view::resolve_as_of_snapshot};
@@ -232,39 +232,25 @@ impl BranchStore {
         if phase == AnchorPhase::Sampling && existing.is_some() {
             ops.push(OwnedKvOp::Delete(super::frontier::proof_key(stack_id)));
         }
-        if pin_non_dataset_members {
-            ops.push(scoped_branch_pin(
-                base_generation,
-                &anchor_branch_id,
-                None,
-                pin_state.encode().to_vec(),
-            ));
-        }
-        ops.extend(datasets.iter().copied().map(|dataset| {
-            history_pin_op(
-                base_generation,
-                dataset,
-                HistoryPinKind::PitSaga,
-                &anchor_branch_id,
-            )
-        }));
-        if let Some(reserved) = existing.filter(|anchor| anchor.base_generation != base_generation)
-        {
-            ops.push(OwnedKvOp::Delete(keys::branch_pin_key(
+        // A replacement can change the retained datasets even at the same cut.
+        // Retire the previous set before publishing its successor in this batch.
+        if let Some(reserved) = existing {
+            release_pins(
+                &snap,
+                &mut ops,
                 reserved.base_generation,
                 &anchor_branch_id,
-            )));
-            ops.extend(
-                matching_history_pin_keys(
-                    &snap,
-                    reserved.base_generation,
-                    &anchor_branch_id,
-                    HistoryPinKind::PitSaga,
-                )?
-                .into_iter()
-                .map(OwnedKvOp::Delete),
-            );
+                HistoryPinKind::PitSaga,
+            )?;
         }
+        stage_pins(
+            &mut ops,
+            base_generation,
+            &anchor_branch_id,
+            HistoryPinKind::PitSaga,
+            datasets,
+            pin_non_dataset_members.then(|| pin_state.encode().to_vec()),
+        );
         drop(snap);
         if stamp_marker {
             ops.push(OwnedKvOp::Put(
