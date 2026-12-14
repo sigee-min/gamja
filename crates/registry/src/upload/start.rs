@@ -14,7 +14,7 @@ pub(crate) fn get(
     if value.binding.repo != repo
         || value.owner != owner
         || value.binding.id != id
-        || value.parts > 4096
+        || value.parts > preflight::MAX_PARTS
         || value.bytes > state.config.max_blob_bytes
         || value.expires < storage::now()
     {
@@ -40,7 +40,7 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
             owner: owner.into(),
             bytes: 0,
             parts: 0,
-            phase: "active".into(),
+            phase: UploadPhase::Active,
             expires: storage::now() + state.config.upload_ttl.as_secs(),
             digest: None,
             generation: None,
