@@ -464,7 +464,7 @@ fn bucket_expiry_aborts_without_receipt() -> Result<()> {
     Ok(())
 }
 
-/// Defer delivery at publication, then fail only the first projection in
+/// Defer delivery at publication, then keep failing the same bucket in
 /// recovery. Use the real catalog index with a small page for wraparound.
 struct Deferred<'a> {
     owner: Buckets<'a>,
@@ -495,6 +495,7 @@ impl PublicationParticipant for Deferred<'_> {
 #[test]
 fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Result<()> {
     let dir = TempDir::new()?;
+    let mut expected = BTreeMap::new();
     let node = Node::open(dir.path())?;
     let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
     let lease = acquire(&t, "first");
@@ -514,6 +515,7 @@ fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Re
             recovering: false,
         };
         let d = deferred.owner.descriptor()?;
+        expected.insert(name, d.incarnation.clone());
         assert!(svc.publish(&scope, &lease, d, &deferred).is_err());
         assert_eq!(svc.lookup(&scope, &i).unwrap(), Some(d.incarnation.clone()));
     }
@@ -521,6 +523,9 @@ fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Re
         owner: Buckets::recovery(&cat),
         recovering: true,
     };
+    let failed = recovery.pending(None, 1)?.entries;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].descriptor.incarnation, expected["alpha"]);
     let mut cursor = None;
     assert!(svc.reconcile(&recovery, &mut cursor).is_err());
     assert!(cursor.is_some());
@@ -530,9 +535,31 @@ fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Re
     assert_eq!(svc.reconcile(&recovery, &mut cursor).unwrap(), 1);
     assert!(cursor.is_none());
     cat.bucket("gamma")?;
-    assert_eq!(svc.reconcile(&recovery.owner, &mut cursor).unwrap(), 1);
-    cat.bucket("alpha")?;
-    assert!(recovery.pending(None, 2)?.entries.is_empty());
+    // A second failure after wraparound leaves only the original work.
+    assert!(svc.reconcile(&recovery, &mut cursor).is_err());
+    assert!(cursor.is_none());
+    assert_eq!(recovery.pending(None, 2)?.entries, failed);
+    drop((svc, cat, t, node));
+
+    // Lose the in-memory cursor, restore the owner, then reopen once more
+    // to prove delivery was durable and no other projection ran twice.
+    for remaining in [1, 0] {
+        let node = Node::open(dir.path())?;
+        let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+        let cat = catalog(&t)?;
+        let svc = StackPublicationService::new(t);
+        let owner = Buckets::recovery(&cat);
+        let pending = owner.pending(None, 2)?;
+        assert_eq!(pending.entries, failed[..remaining]);
+        assert!(pending.next.is_none());
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), remaining);
+        assert!(owner.pending(None, 2)?.entries.is_empty());
+        let active = cat.containers(Kind::Bucket)?;
+        assert_eq!(active.len(), expected.len());
+        for (name, id) in &expected {
+            assert_eq!(cat.bucket_instance(name)?.id(), id.as_str());
+        }
+    }
     Ok(())
 }
 
