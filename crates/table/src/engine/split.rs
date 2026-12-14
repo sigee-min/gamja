@@ -204,11 +204,6 @@ impl TableEngine {
         Ok(bytes)
     }
 
-    /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (local/test-only entry point).
-    pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, None, || Ok(()))
-    }
-
     /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
     /// binding target ownership before projecting rows + secondary indexes + reconciliation.
     pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
@@ -225,15 +220,6 @@ impl TableEngine {
         let op = NonZeroU64::new(op_id).ok_or_else(|| {
             Error::InvalidArgument("split import requires a nonzero op_id".into())
         })?;
-        self.import_range_snapshot_inner(header, Some(op), pin_route)
-    }
-
-    fn import_range_snapshot_inner(
-        &self,
-        header: SplitSnapshotHeader<'_>,
-        op: Option<NonZeroU64>,
-        pin_route: impl FnOnce() -> Result<()>,
-    ) -> Result<usize> {
         let mut page = decode_split_snapshot(header)?;
         let (window, rows) = SplitReconcileWindow::validate(&mut page, op)?;
         let parsed = window.page;
@@ -288,10 +274,8 @@ impl TableEngine {
         // B4: Reconcile any stale rows in this page's authoritative key window that were deleted
         // on the source between initial warm copy and final cutover, preventing row resurrection.
         self.reconcile_deleted_rows_in_window(&ctx, &window)?;
-        if op.is_some() {
-            self.execute_write_tx(table_id, &ctx, |tx| window.transition(tx, Phase::Finish))?;
-            self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        }
+        self.execute_write_tx(table_id, &ctx, |tx| window.transition(tx, Phase::Finish))?;
+        self.bridge.after_commit(&ctx, self.store.generation()?)?;
         Ok(total)
     }
 
@@ -470,18 +454,18 @@ impl TableEngine {
         let snap_fence = snap
             .get_with(&split_key, SplitFenceState::decode)?
             .unwrap_or_default();
-        let Some(keep) = check_split_purge_fence(&snap_fence, req)? else {
+        if !check_split_purge_fence(&snap_fence, req)? {
             return Ok(SplitPurgePage {
                 purged: 0,
                 next_cursor: None,
                 complete: true,
             });
-        };
+        }
         let batch = collect_split_purge_batch(
             &snap,
             table_id,
-            keep.start,
-            keep.end,
+            &snap_fence.start_pk,
+            snap_fence.end_pk.as_deref(),
             req.after_row_key.as_deref(),
             budget.max_rows,
         )?;
@@ -498,7 +482,7 @@ impl TableEngine {
         let now_ms = (self.now_ms)();
         let (purged_in_tx, processed) = self.execute_write_tx(table_id, &ctx, |tx| {
             let fence = load_split_state_tx(tx, table_id)?;
-            if check_split_purge_fence(&fence, req)?.is_none() {
+            if !check_split_purge_fence(&fence, req)? {
                 return Ok((0u64, batch.keys.len()));
             }
             self.delete_split_rows_tx(tx, table_id, &batch, &budget, now_ms)
@@ -513,31 +497,6 @@ impl TableEngine {
             complete: next_cursor.is_none(),
             next_cursor,
         })
-    }
-
-    /// Drains all out-of-range rows across bounded write-budget continuation pages.
-    pub fn purge_fenced_out_split_range_all(
-        &self,
-        table_id: TableId,
-        keep_start_pk: &[u8],
-        keep_end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        let mut total = 0u64;
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = self.purge_fenced_out_split_range(&SplitPurgeReq {
-                table_id,
-                keep_start_pk: keep_start_pk.to_vec(),
-                keep_end_pk: keep_end_pk.map(<[u8]>::to_vec),
-                after_row_key: cursor,
-                op_id: 0,
-            })?;
-            total = total.saturating_add(page.purged);
-            if page.complete {
-                return Ok(total);
-            }
-            cursor = page.next_cursor;
-        }
     }
 
     /// Advances the partition split epoch for `table_id`, optionally verifying the persisted

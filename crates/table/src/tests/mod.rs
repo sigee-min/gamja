@@ -643,15 +643,14 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     let med = src.find_median_split_key(tid, &[], None)?.unwrap();
     let dst = TableEngine::new_for_test(open_store(&dir.path().join("dst.img")));
     assert_eq!(
-        dst.import_range_snapshot(&src.export_range_snapshot(tid, &med, None)?)?,
+        dst.import_range_snapshot_for_op(&src.export_range_snapshot(tid, &med, None)?, 21)?,
         3
     );
     assert_eq!(
-        src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
-            tid,
-            vec![],
-            Some(med)
-        ))?,
+        src.seal_split_range(
+            &contracts::table::SplitSealReq::conditional(tid, vec![], Some(med), 0, 21)
+                .with_op_id(21)
+        )?,
         2
     );
     put_tag(&src, tid, "pk-01", 2, "ok", None, None)?;
@@ -1783,7 +1782,7 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
             src.export_range_snapshot_page(tid, &split_med, None, after_key.as_deref(), 64 * 1024)?;
         assert!(page.len() <= 8 * 1024 * 1024);
         pages += 1;
-        imported += dst.import_range_snapshot(&page)?;
+        imported += dst.import_range_snapshot_for_op(&page, 23)?;
         match next {
             Some(c) => after_key = Some(c),
             None => break,
@@ -1792,13 +1791,21 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
     assert!(pages >= 1 && imported == 3);
     assert_eq!(dst.scan(&scan_req(tid, 16))?.items.len(), 3);
 
-    src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
-        tid,
-        vec![],
-        Some(split_med.clone()),
-    ))?;
-    let purged = src.purge_fenced_out_split_range_all(tid, &[], Some(&split_med))?;
-    assert_eq!(purged, 3);
+    src.seal_split_range(
+        &contracts::table::SplitSealReq::conditional(tid, vec![], Some(split_med.clone()), 0, 23)
+            .with_op_id(23),
+    )?;
+    let page = src.purge_fenced_out_split_range(&contracts::table::SplitPurgeReq {
+        table_id: tid,
+        keep_start_pk: vec![],
+        keep_end_pk: Some(split_med),
+        after_row_key: None,
+        op_id: 23,
+    })?;
+    assert_eq!(
+        (page.purged, page.complete, page.next_cursor),
+        (3, true, None)
+    );
     assert_eq!(src.scan(&scan_req(tid, 16))?.items.len(), 3);
     assert_eq!(src.table_metrics(tid)?.item_count, 3);
     assert_eq!(src.table_metrics(tid)?.cdc_events_pending, 0);

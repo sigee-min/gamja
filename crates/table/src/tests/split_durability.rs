@@ -51,7 +51,7 @@ fn split_delete_during_warm_copy_never_resurrects() -> Result<()> {
     let (warm_page, warm_next) =
         src.export_range_snapshot_page(tid, &split_med, None, None, 4 * 1024 * 1024)?;
     assert!(warm_next.is_none());
-    dst.import_range_snapshot(&warm_page)?;
+    assert_eq!(dst.import_range_snapshot_for_op(&warm_page, 101)?, 5);
     assert_eq!(dst.scan(&scan_req(tid, 32))?.items.len(), 5);
 
     // 2. Concurrent mutations on source BEFORE fencing:
@@ -64,16 +64,13 @@ fn split_delete_during_warm_copy_never_resurrects() -> Result<()> {
     put_tagged(&src, tid, "pk-10", 10, "v1-new")?;
 
     // 3. Fence source to lower half [ "", split_med ) with conditional owner token.
-    src.seal_split_range(&SplitSealReq::conditional(
-        tid,
-        vec![],
-        Some(split_med.clone()),
-        0,
-        101,
-    ))?;
+    src.seal_split_range(
+        &SplitSealReq::conditional(tid, vec![], Some(split_med.clone()), 0, 101).with_op_id(101),
+    )?;
 
     // 4. Post-fence authoritative catch-up stream to target.
     let mut cursor = None;
+    let mut copied = 0;
     loop {
         let (page, next) = src.export_range_snapshot_page(
             tid,
@@ -82,13 +79,14 @@ fn split_delete_during_warm_copy_never_resurrects() -> Result<()> {
             cursor.as_deref(),
             4 * 1024 * 1024,
         )?;
-        dst.import_range_snapshot(&page)?;
+        copied += dst.import_range_snapshot_for_op(&page, 101)?;
         match next {
             Some(c) => cursor = Some(c),
             None => break,
         }
     }
 
+    assert_eq!(copied, 4);
     // Deleted rows MUST NOT resurrect on target.
     assert!(get(&dst, tid, tkey("pk-06", Some(6)), false)?.is_none());
     assert!(get(&dst, tid, tkey("pk-09", Some(9)), false)?.is_none());
@@ -125,16 +123,24 @@ fn split_delete_during_warm_copy_never_resurrects() -> Result<()> {
         put_tagged(&src2, tid, &format!("pk-{i:02}"), i, "v1")?;
     }
     let med2 = src2.find_median_split_key(tid, &[], None)?.unwrap();
-    let (p, _) = src2.export_range_snapshot_page(tid, &med2, None, None, 4 * 1024 * 1024)?;
-    dst2.import_range_snapshot(&p)?;
+    let (p, next) = src2.export_range_snapshot_page(tid, &med2, None, None, 4 * 1024 * 1024)?;
+    assert!(next.is_none());
+    assert_eq!(dst2.import_range_snapshot_for_op(&p, 102)?, 3);
     assert_eq!(dst2.scan(&scan_req(tid, 16))?.items.len(), 3);
     for i in 3..6 {
         del(&src2, tid, tkey(&format!("pk-{i:02}"), Some(i)))?;
     }
+    src2.seal_split_range(
+        &SplitSealReq::conditional(tid, vec![], Some(med2.clone()), 0, 102).with_op_id(102),
+    )?;
     let (empty_final, next) =
         src2.export_range_snapshot_page(tid, &med2, None, None, 4 * 1024 * 1024)?;
     assert!(next.is_none());
-    dst2.import_range_snapshot(&empty_final)?;
+    assert_eq!(dst2.import_range_snapshot_for_op(&empty_final, 102)?, 0);
+    let generation = dst2.store().generation()?;
+    assert_eq!(dst2.import_range_snapshot_for_op(&empty_final, 102)?, 0);
+    assert!(dst2.import_range_snapshot_for_op(&p, 102).is_err());
+    assert_eq!(generation, dst2.store().generation()?);
     assert_eq!(dst2.scan(&scan_req(tid, 16))?.items.len(), 0);
     assert_eq!(dst2.table_metrics(tid)?.item_count, 0);
     Ok(())
@@ -229,11 +235,9 @@ fn split_purge_write_budget_continuation_drains_full_suffix() -> Result<()> {
         put_tagged(&eng, tid, &format!("pk-{i:02}"), i, "payload")?;
     }
     let split_med = KeyScalar::String("pk-12".into()).encode_order_key()?;
-    eng.seal_split_range(&SplitSealReq::unconditional(
-        tid,
-        vec![],
-        Some(split_med.clone()),
-    ))?;
+    eng.seal_split_range(
+        &SplitSealReq::conditional(tid, vec![], Some(split_med.clone()), 0, 51).with_op_id(51),
+    )?;
 
     let mut pages = 0usize;
     let mut total_purged = 0u64;
@@ -244,7 +248,7 @@ fn split_purge_write_budget_continuation_drains_full_suffix() -> Result<()> {
             keep_start_pk: vec![],
             keep_end_pk: Some(split_med.clone()),
             after_row_key: cursor,
-            op_id: 0,
+            op_id: 51,
         })?;
         pages += 1;
         total_purged += page.purged;
@@ -529,11 +533,9 @@ fn split_purge_skips_retained_rows_and_bounds_retry_scans() -> Result<()> {
             put_tagged(&eng, tid, &format!("k-retire-{i:04}"), i as i64, "retire")?;
         }
         let split_med = KeyScalar::String("k-retire-0000".into()).encode_order_key()?;
-        eng.seal_split_range(&SplitSealReq::unconditional(
-            tid,
-            vec![],
-            Some(split_med.clone()),
-        ))?;
+        eng.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], Some(split_med.clone()), 0, 51).with_op_id(51),
+        )?;
 
         // Initial batch scan must skip the entire retained lower half.
         let snap = store.snapshot()?;
@@ -551,7 +553,7 @@ fn split_purge_skips_retained_rows_and_bounds_retry_scans() -> Result<()> {
                 keep_start_pk: vec![],
                 keep_end_pk: Some(split_med.clone()),
                 after_row_key: cursor,
-                op_id: 0,
+                op_id: 51,
             })?;
             total_purged += page.purged;
             if page.complete {
@@ -586,7 +588,7 @@ fn split_purge_skips_retained_rows_and_bounds_retry_scans() -> Result<()> {
             keep_start_pk: vec![],
             keep_end_pk: Some(split_med),
             after_row_key: None,
-            op_id: 0,
+            op_id: 51,
         })?;
         assert_eq!(retry_page.purged, 0);
         assert!(retry_page.next_cursor.is_none());
@@ -648,11 +650,10 @@ fn split_purge_cursor_continuation_spans_both_out_of_range_segments() -> Result<
     }
     let keep_start = KeyScalar::String("pk-08".into()).encode_order_key()?;
     let keep_end = KeyScalar::String("pk-16".into()).encode_order_key()?;
-    eng.seal_split_range(&SplitSealReq::unconditional(
-        tid,
-        keep_start.clone(),
-        Some(keep_end.clone()),
-    ))?;
+    eng.seal_split_range(
+        &SplitSealReq::conditional(tid, keep_start.clone(), Some(keep_end.clone()), 0, 51)
+            .with_op_id(51),
+    )?;
 
     // Cursor starting inside the retained range must skip lower segment and remaining retained
     // rows, resuming directly at the upper out-of-range segment (`pk-16`).
@@ -700,7 +701,7 @@ fn split_purge_cursor_continuation_spans_both_out_of_range_segments() -> Result<
             keep_start_pk: keep_start.clone(),
             keep_end_pk: Some(keep_end.clone()),
             after_row_key: cursor,
-            op_id: 0,
+            op_id: 51,
         })?;
         pages += 1;
         total_purged += page.purged;
@@ -751,7 +752,7 @@ fn split_purge_cursor_continuation_spans_both_out_of_range_segments() -> Result<
         keep_start_pk: keep_start,
         keep_end_pk: Some(keep_end),
         after_row_key: None,
-        op_id: 0,
+        op_id: 51,
     })?;
     assert_eq!(retry_page.purged, 0);
     assert!(retry_page.next_cursor.is_none());
@@ -890,11 +891,10 @@ fn split_purge_preserves_semantics_for_suffix_byte_boundaries() -> Result<()> {
     let mut keep_end = KeyScalar::String("pk-03".into()).encode_order_key()?;
     keep_end.push(0x00);
 
-    eng.seal_split_range(&SplitSealReq::unconditional(
-        tid,
-        keep_start.clone(),
-        Some(keep_end.clone()),
-    ))?;
+    eng.seal_split_range(
+        &SplitSealReq::conditional(tid, keep_start.clone(), Some(keep_end.clone()), 0, 51)
+            .with_op_id(51),
+    )?;
 
     // Batch scan must include all 3 rows of `pk-01` and all 3 rows of `pk-04`,
     // without visiting or fetching any retained sort-key row of `pk-02` or `pk-03`.
@@ -914,7 +914,7 @@ fn split_purge_preserves_semantics_for_suffix_byte_boundaries() -> Result<()> {
             keep_start_pk: keep_start.clone(),
             keep_end_pk: Some(keep_end.clone()),
             after_row_key: cursor,
-            op_id: 0,
+            op_id: 51,
         })?;
         total_purged += page.purged;
         if page.complete {
@@ -956,13 +956,28 @@ fn split_purge_preserves_semantics_for_suffix_byte_boundaries() -> Result<()> {
     narrow_start.push(0x00);
     let mut narrow_end = KeyScalar::String("pk-02".into()).encode_order_key()?;
     narrow_end.push(0x01);
-    eng.seal_split_range(&SplitSealReq::unconditional(
+    eng.seal_split_range(&SplitSealReq::source_release(
         tid,
-        narrow_start.clone(),
-        Some(narrow_end.clone()),
+        keep_start,
+        Some(keep_end),
+        51,
+        51,
     ))?;
-    let purged_all = eng.purge_fenced_out_split_range_all(tid, &narrow_start, Some(&narrow_end))?;
-    assert_eq!(purged_all, 6);
+    eng.seal_split_range(
+        &SplitSealReq::conditional(tid, narrow_start.clone(), Some(narrow_end.clone()), 0, 52)
+            .with_op_id(52),
+    )?;
+    let page = eng.purge_fenced_out_split_range(&SplitPurgeReq {
+        table_id: tid,
+        keep_start_pk: narrow_start,
+        keep_end_pk: Some(narrow_end),
+        after_row_key: None,
+        op_id: 52,
+    })?;
+    assert_eq!(
+        (page.purged, page.complete, page.next_cursor),
+        (6, true, None)
+    );
     assert_eq!(eng.table_metrics(tid)?.item_count, 0);
 
     let snap = store.snapshot()?;

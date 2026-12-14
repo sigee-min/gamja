@@ -70,6 +70,7 @@ pub(super) fn traced_engine(
 fn exercise_shard(cluster: &K4TableCluster, shard: usize, round: u64) -> Result<()> {
     let store = cluster.primary_stores[shard].clone();
     let (engine, trace) = traced_engine(cluster, shard, false);
+    let empty = engine.export_range_snapshot(TID, &[], None)?;
     for pk in ["a", "b", "c"] {
         let mut item = make_item(pk, 1, 1, "tag", "split", None, None);
         item.insert(
@@ -131,7 +132,7 @@ fn exercise_shard(cluster: &K4TableCluster, shard: usize, round: u64) -> Result<
         assert_eq!((deleted, processed), (1, 2));
         assert_eq!(cursor, Some(keys::row_key(TID, &tkey("b", Some(1)))?));
         assert!(get(&engine, TID, tkey("c", Some(1)), true)?.is_some());
-        resume_suffix(&engine, &trace, shard, cursor, end)?;
+        resume_suffix(&engine, &trace, shard, cursor, &empty, round)?;
     }
     assert_empty(&engine, round)
 }
@@ -141,7 +142,8 @@ fn resume_suffix(
     trace: &Trace,
     shard: usize,
     cursor: Option<Vec<u8>>,
-    end: Vec<u8>,
+    empty: &[u8],
+    op: u64,
 ) -> Result<()> {
     trace.events.lock().clear();
     if shard == 1 {
@@ -151,7 +153,7 @@ fn resume_suffix(
         )?;
         page.after_row_key = cursor;
         page.rows.clear();
-        let (mut window, _) = SplitReconcileWindow::validate(&mut page, NonZeroU64::new(19))?;
+        let (window, _) = SplitReconcileWindow::validate(&mut page, NonZeroU64::new(19).unwrap())?;
         let import = WriteContext {
             table_id: TID,
             kind: WriteOpKind::SplitImport,
@@ -163,23 +165,40 @@ fn resume_suffix(
                 .is_err()
         );
         assert_eq!(*trace.events.lock(), ["approved"]);
-        window.op = None;
-        engine.reconcile_deleted_rows_in_window(&import, &window)?;
+        trace.events.lock().clear();
+        assert_eq!(engine.import_range_snapshot_for_op(empty, op)?, 0);
+        assert_eq!(
+            *trace.events.lock(),
+            [
+                "approved",
+                "replicated",
+                "replicated",
+                "after",
+                "replicated",
+                "after"
+            ]
+        );
+        engine.seal_split_range(&SplitSealReq::target_seal(TID, vec![], None, op))?;
     } else {
-        let req = SplitPurgeReq {
+        let end = Some(vec![0]);
+        engine.seal_split_range(
+            &SplitSealReq::conditional(TID, vec![], end.clone(), 0, op).with_op_id(op),
+        )?;
+        trace.events.lock().clear();
+        let page = engine.purge_fenced_out_split_range(&SplitPurgeReq {
             table_id: TID,
-            keep_start_pk: end,
-            keep_end_pk: None,
+            keep_start_pk: vec![],
+            keep_end_pk: end,
             after_row_key: cursor,
-            op_id: 0,
-        };
-        let page = engine.purge_fenced_out_split_range(&req)?;
+            op_id: op,
+        })?;
         assert_eq!(
             (page.purged, page.complete, page.next_cursor),
             (1, true, None)
         );
+        assert_eq!(*trace.events.lock(), ["approved", "replicated", "after"]);
+        engine.seal_split_range(&SplitSealReq::source_abort(TID, vec![], None, op, op))?;
     }
-    assert_eq!(*trace.events.lock(), ["approved", "replicated", "after"]);
     Ok(())
 }
 
@@ -252,7 +271,7 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
     put(&source, TID, plum)?;
     let warm = source.export_range_snapshot(TID, &start, None)?;
     let mut parsed = decode_split_snapshot(SplitSnapshotHeader::read(&warm)?)?;
-    let (delayed, _) = SplitReconcileWindow::validate(&mut parsed, NonZeroU64::new(47))?;
+    let (delayed, _) = SplitReconcileWindow::validate(&mut parsed, NonZeroU64::new(47).unwrap())?;
     let ctx = WriteContext {
         table_id: TID,
         kind: WriteOpKind::SplitImport,

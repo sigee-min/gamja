@@ -73,28 +73,14 @@ impl SplitReconcileWindow<'_> {
         let page = self.page;
         let id = page.schema.id;
         let key = keys::meta_key(id, b"split_state")?;
-        let stored = tx.with_value(&key, SplitFenceState::decode)?;
-        let missing = stored.is_none();
-        let mut fence = stored.unwrap_or_default();
+        let mut fence = tx
+            .with_value(&key, SplitFenceState::decode)?
+            .unwrap_or_default();
         let writing = matches!(phase, Phase::Write | Phase::Finish);
         if writing && crate::engine::projection::load_schema_tx(tx, id)? != page.schema {
             return Err(conflict());
         }
-        let Some(op) = self.op else {
-            if fence.owner_token != 0 {
-                return Err(conflict());
-            }
-            if phase == Phase::Bind && (missing || fence.epoch < page.epoch) {
-                if fence.epoch < page.epoch {
-                    fence.epoch = page.epoch;
-                    fence.start_pk.clone_from(&page.start_pk);
-                    fence.end_pk.clone_from(&page.end_pk);
-                }
-                tx.put(&key, &fence.encode()?)?;
-            }
-            return Ok(Resume);
-        };
-        let op = op.get();
+        let op = self.op.get();
         let decision = self.routed(tx, op, &fence, writing)?;
         if phase == Phase::Bind && decision == Claim {
             if op != fence.owner_token {

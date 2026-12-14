@@ -285,16 +285,37 @@ fn split_purge_removes_watermark_before_slab_root_on_next_page() -> Result<()> {
         keep_start_pk: vec![0xff],
         keep_end_pk: None,
         after_row_key: None,
-        op_id: 0,
+        op_id: 39,
     };
+    engine.seal_split_range(
+        &contracts::table::SplitSealReq::conditional(
+            id,
+            req.keep_start_pk.clone(),
+            None,
+            0,
+            req.op_id,
+        )
+        .with_op_id(req.op_id),
+    )?;
     let page = engine.purge_fenced_out_split_range(&req)?;
     assert_eq!(page.purged, page_rows as u64);
     assert_eq!(
         page.next_cursor,
         Some(keys::row_key(id, &slot(&pk, WATERMARK_SK))?)
     );
-    assert!(get(engine, id, slot(&pk, WATERMARK_SK), false)?.is_none());
-    assert!(get(engine, id, slot(&pk, META_SK), false)?.is_some());
+    assert!(!page.complete);
+    // Routing excludes these rows after sealing. Inspect the durable page boundary.
+    for replica in [engine, &cluster.follower_engines[0]] {
+        let snap = replica.store().snapshot()?;
+        assert!(
+            snap.get(&keys::row_key(id, &slot(&pk, WATERMARK_SK))?)?
+                .is_none()
+        );
+        assert!(
+            snap.get(&keys::row_key(id, &slot(&pk, META_SK))?)?
+                .is_some()
+        );
+    }
     req.after_row_key = page.next_cursor;
     let page = engine.purge_fenced_out_split_range(&req)?;
     assert!(page.complete);
@@ -365,7 +386,7 @@ fn foreign_split_pin_releases_once_on_importer_across_ack_replay() -> Result<()>
     config.primary_hint = Some(ReplicaId([2; 16]));
     let slab = Arc::new(SlabFabric::new(config, cluster.slab.transport().clone())?);
     let (target, fault) = fault_engine(&cluster, slab.clone());
-    target.import_range_snapshot(&snapshot)?;
+    assert_eq!(target.import_range_snapshot_for_op(&snapshot, 40)?, 2);
     let ptr = delete_and_share(&target, id)?;
     assert_eq!(
         ptr.slab_id.0 >> 32,

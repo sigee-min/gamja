@@ -254,7 +254,7 @@ pub struct SplitSealReq {
     pub expected_owner_token: Option<u64>,
     /// Owner token to persist on the fence (`0` = steady-state unowned, `> 0` = active split op).
     pub owner_token: u64,
-    /// Monotonic split operation identity (`0` = local/test-only unguarded seal, `> 0` = RPC/controller op).
+    /// Nonzero monotonic split operation identity.
     pub op_id: u64,
 }
 
