@@ -27,8 +27,11 @@ def check_dist(*, probe=False):
     ]
     if probe:
         ready = os.environ.get("CACHE_HIT") == "true" and not missing
-        # The immutable UI cache key hashes the entire frontend tree.
-        if ready and any(not (Path(d) / ".gamja-inputs").exists() for d in UI_DIST_DIRS):
+        # Artifact-only probes have no Cargo build script or frontend inputs.
+        # In a checkout, an exact UI cache hit can seed legacy bundle stamps.
+        dashboard = Path("crates/dashboard")
+        if (ready and (dashboard / "build.rs").is_file() and (dashboard / "web").is_dir()
+                and any(not (Path(d) / ".gamja-inputs").exists() for d in UI_DIST_DIRS)):
             subprocess.run(["bash", "-ec", STAMP_DIST, "--stamp-restored"], check=True)
         print(f"ready={str(ready).lower()}")
     elif missing:
