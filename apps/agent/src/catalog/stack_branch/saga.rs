@@ -131,19 +131,30 @@ impl StackBranchService {
         }
     }
 
-    pub(super) fn ensure_lease_active(&self, row: &StackRow) -> StackBranchResult<()> {
-        if lease_expired(row.stack.updated_at_ms, self.now_ms()) {
+    pub(super) fn ensure_lease_active(&self, row: &StackRow) -> StackBranchResult<u64> {
+        let now = self.now_ms();
+        if lease_expired(row.stack.updated_at_ms, now) {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,
             });
+        }
+        Ok(now)
+    }
+
+    // Bound checkpoint writes during replay, where no member progress is
+    // persisted. The same epoch, etag and stack ID must still own the row.
+    pub(super) fn heartbeat(&self, row: &mut StackRow) -> StackBranchResult<()> {
+        let now = self.ensure_lease_active(row)?;
+        if now.saturating_sub(row.stack.updated_at_ms) >= super::STACK_SAGA_LEASE_MS / 2 {
+            row.stack.updated_at_ms = now;
+            row.row_etag = self.registry.cas_update(row, row.row_etag)?;
         }
         Ok(())
     }
 
     pub(super) fn advance(&self, row: &mut StackRow, idx: usize) -> StackBranchResult<()> {
-        self.ensure_lease_active(row)?;
+        row.stack.updated_at_ms = self.ensure_lease_active(row)?;
         row.stack.step = (idx + 1) as u32;
-        row.stack.updated_at_ms = self.now_ms();
         row.row_etag = self.registry.cas_update(row, row.row_etag)?;
         Ok(())
     }
@@ -171,7 +182,7 @@ impl StackBranchService {
         // shard snapshot cuts for every owning shard BEFORE creating any member branches.
         if start < total {
             for cut_idx in 0..row.shard_cuts.len() {
-                self.ensure_lease_active(&row)?;
+                self.heartbeat(&mut row)?;
                 let shard_id = row.shard_cuts[cut_idx].shard_id;
 
                 #[cfg(test)]
@@ -230,6 +241,7 @@ impl StackBranchService {
                         // Each activation is durable and replay re-fences every shard.
                         // Checkpoint the completed phase once before creating members.
                         if !was_anchored && cut_idx + 1 == row.shard_cuts.len() {
+                            self.ensure_lease_active(&row)?;
                             row.anchored_count = cut_idx + 1;
                             row.stack.updated_at_ms = self.now_ms();
                             row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
@@ -254,7 +266,7 @@ impl StackBranchService {
         // Phase 2: Create each member branch fenced by `(stack_id, lease_epoch)` at its shard's
         // immutable anchored generation, verifying stable `(resource_id, shard_id)` identity.
         for idx in start..total {
-            self.ensure_lease_active(&row)?;
+            self.heartbeat(&mut row)?;
 
             #[cfg(test)]
             if let Some(hook) = &self.fault_hook {
@@ -325,8 +337,7 @@ impl StackBranchService {
 
         // Phase 3: All member branches now hold their own `\x82branch_pin/` entries.
         // Release shard anchors idempotently, then transition `Creating -> Ready`.
-        self.ensure_lease_active(&row)?;
-        self.release_all_anchors(&row)?;
+        self.transition_anchors(&mut row, AnchorPhase::Released)?;
         #[cfg(test)]
         self.crash_at(super::SagaFaultPoint::Released)?;
         row.stack.state = StackState::Ready;
@@ -344,7 +355,8 @@ impl StackBranchService {
     ) -> StackBranchResult<StackRef> {
         row.stack.state = StackState::Compensating;
         row.stack.error = Some(format!("{member}: {message}"));
-        self.registry.takeover(&mut row, self.now_ms())?;
+        let now = self.ensure_lease_active(&row)?;
+        self.registry.takeover(&mut row, now)?;
 
         self.drive_compensate_saga(row)?;
         Err(StackBranchError::MemberCreateFailed {
@@ -354,43 +366,7 @@ impl StackBranchService {
     }
 
     fn drive_compensate_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
-        // Fence all shard anchors to `Compensating` at `row.lease_epoch` BEFORE deleting member
-        // branches so any slow in-flight `Creating` worker is rejected atomically.
-        self.fence_all_anchors(&row, AnchorPhase::Compensating)?;
-
-        for idx in (0..row.stack.members.len()).rev() {
-            self.ensure_lease_active(&row)?;
-            let member = &row.stack.members[idx];
-
-            #[cfg(test)]
-            if let Some(hook) = &self.fault_hook {
-                match hook(super::SagaFaultPoint::CompensateDelete(idx, member)) {
-                    super::SagaFaultAction::Continue => {}
-                    super::SagaFaultAction::Fail(msg) => {
-                        return Err(StackBranchError::Internal(format!(
-                            "compensation delete '{}': {msg}",
-                            member.branch_id
-                        )));
-                    }
-                    super::SagaFaultAction::SimulateCrash => {
-                        return Err(StackBranchError::Internal(
-                            "simulated process crash during stack compensation".into(),
-                        ));
-                    }
-                }
-            }
-
-            self.delete_member_branch_fenced(
-                member,
-                &row.stack.stack_id,
-                row.lease_epoch,
-                AnchorPhase::Compensating,
-            )?;
-        }
-
-        // Release shard anchors only after every member branch deletion is confirmed.
-        self.release_all_anchors(&row)?;
-
+        self.cleanup_members(&mut row, AnchorPhase::Compensating)?;
         // Transition `Compensating -> Failed` only after all cleanup succeeded.
         row.stack.state = StackState::Failed;
         row.stack.updated_at_ms = self.now_ms();
@@ -426,18 +402,29 @@ impl StackBranchService {
         self.drive_delete_saga(row)
     }
 
-    pub(super) fn drive_delete_saga(&self, row: StackRow) -> StackBranchResult<()> {
-        self.fence_all_anchors(&row, AnchorPhase::Deleting)?;
-        self.delete_restore_pins(&row)?;
+    pub(super) fn drive_delete_saga(&self, mut row: StackRow) -> StackBranchResult<()> {
+        self.cleanup_members(&mut row, AnchorPhase::Deleting)?;
+        self.registry.cas_delete(&row)
+    }
 
-        for (idx, member) in row.stack.members.iter().enumerate().rev() {
-            #[cfg(not(test))]
-            let _ = idx;
-            self.ensure_lease_active(&row)?;
-
+    fn cleanup_members(&self, row: &mut StackRow, phase: AnchorPhase) -> StackBranchResult<()> {
+        // Fence every creating worker before retiring any member. Keep the
+        // anchors until every reverse-order removal has succeeded.
+        self.transition_anchors(row, phase)?;
+        if phase == AnchorPhase::Deleting {
+            self.delete_restore_pins(row)?;
+        }
+        for idx in (0..row.stack.members.len()).rev() {
+            self.heartbeat(row)?;
+            let member = &row.stack.members[idx];
             #[cfg(test)]
             if let Some(hook) = &self.fault_hook {
-                match hook(super::SagaFaultPoint::DeleteMember(idx, member)) {
+                let point = if phase == AnchorPhase::Deleting {
+                    super::SagaFaultPoint::DeleteMember(idx, member)
+                } else {
+                    super::SagaFaultPoint::CompensateDelete(idx, member)
+                };
+                match hook(point) {
                     super::SagaFaultAction::Continue => {}
                     super::SagaFaultAction::Fail(msg) => {
                         return Err(StackBranchError::Internal(format!(
@@ -447,62 +434,44 @@ impl StackBranchService {
                     }
                     super::SagaFaultAction::SimulateCrash => {
                         return Err(StackBranchError::Internal(
-                            "simulated process crash during stack delete saga".into(),
+                            "simulated process crash during member cleanup".into(),
                         ));
                     }
                 }
             }
-
-            self.delete_member_branch_fenced(
-                member,
-                &row.stack.stack_id,
-                row.lease_epoch,
-                AnchorPhase::Deleting,
-            )?;
+            self.delete_member_branch_fenced(member, &row.stack.stack_id, row.lease_epoch, phase)?;
         }
-
-        self.release_all_anchors(&row)?;
-        self.registry.cas_delete(&row)
+        self.transition_anchors(row, AnchorPhase::Released)
     }
 
-    fn fence_all_anchors(&self, row: &StackRow, phase: AnchorPhase) -> StackBranchResult<()> {
-        let map_anchor_err = |op: &str, shard_id: u32, err: Error| match err {
-            Error::Conflict(_) => StackBranchError::StackBusy {
-                state: row.stack.state,
-            },
-            other => StackBranchError::Internal(format!("{op} anchor shard {shard_id}: {other}")),
-        };
-        for cut in &row.shard_cuts {
-            let shard = self
-                .healthy_shard_by_id(cut.shard_id)
-                .map_err(StackBranchError::Internal)?;
-            shard
-                .branch_store()
-                .fence_snapshot_anchor(&row.stack.stack_id, row.lease_epoch, phase)
-                .map_err(|err| map_anchor_err("fence", cut.shard_id, err))?;
+    fn transition_anchors(&self, row: &mut StackRow, phase: AnchorPhase) -> StackBranchResult<()> {
+        for idx in 0..row.shard_cuts.len() {
+            self.heartbeat(row)?;
+            let shard_id = row.shard_cuts[idx].shard_id;
+            let store = self
+                .healthy_shard_by_id(shard_id)
+                .map_err(StackBranchError::Internal)?
+                .branch_store();
+            let stack = &row.stack.stack_id;
+            if phase == AnchorPhase::Released {
+                store.release_snapshot_anchor(stack, row.lease_epoch)
+            } else {
+                store
+                    .fence_snapshot_anchor(stack, row.lease_epoch, phase)
+                    .map(|_| ())
+            }
+            .map_err(|err| match err {
+                Error::Conflict(_) => StackBranchError::StackBusy {
+                    state: row.stack.state,
+                },
+                other => StackBranchError::Internal(format!(
+                    "{phase:?} anchor shard {shard_id}: {other}"
+                )),
+            })?;
+            #[cfg(test)]
+            self.crash_at(super::SagaFaultPoint::AnchorCommitted)?;
         }
-        Ok(())
-    }
-
-    fn release_all_anchors(&self, row: &StackRow) -> StackBranchResult<()> {
-        for cut in &row.shard_cuts {
-            let shard = self
-                .healthy_shard_by_id(cut.shard_id)
-                .map_err(StackBranchError::Internal)?;
-            shard
-                .branch_store()
-                .release_snapshot_anchor(&row.stack.stack_id, row.lease_epoch)
-                .map_err(|err| match err {
-                    Error::Conflict(_) => StackBranchError::StackBusy {
-                        state: row.stack.state,
-                    },
-                    other => StackBranchError::Internal(format!(
-                        "release anchor shard {}: {other}",
-                        cut.shard_id
-                    )),
-                })?;
-        }
-        Ok(())
+        self.ensure_lease_active(row).map(|_| ())
     }
 
     fn create_member_branch_fenced(

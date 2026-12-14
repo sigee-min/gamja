@@ -402,7 +402,9 @@ impl StackBranchService {
                         self.crash_at(super::SagaFaultPoint::SqlPage)
                             .map_err(model::Error::from)?;
                     }
-                    self.ensure_lease_active(row).map_err(model::Error::from)
+                    self.ensure_lease_active(row)
+                        .map(|_| ())
+                        .map_err(model::Error::from)
                 },
             )
             .map_err(internal)?;
@@ -478,7 +480,7 @@ impl StackBranchService {
         Ok((req, pin.is_some()))
     }
 
-    pub(super) fn delete_restore_pins(&self, row: &StackRow) -> StackBranchResult<()> {
+    pub(super) fn delete_restore_pins(&self, row: &mut StackRow) -> StackBranchResult<()> {
         let Some(raw) = &row.operation else {
             return Ok(());
         };
@@ -486,18 +488,12 @@ impl StackBranchService {
         if !op.restore {
             return Ok(());
         }
-        for (i, member) in row
-            .stack
-            .members
-            .iter()
-            .enumerate()
-            .take(row.stack.step as usize + 1)
-        {
-            if member.service == MemberService::Rdb {
+        for i in 0..row.stack.members.len().min(row.stack.step as usize + 1) {
+            if row.stack.members[i].service == MemberService::Rdb {
                 continue;
             }
-            self.ensure_lease_active(row)?;
-            let mut pin = member.clone();
+            self.heartbeat(row)?;
+            let mut pin = row.stack.members[i].clone();
             pin.branch_id = op.restore_pin(i)?;
             if !self.restore_pin_request(row, &pin)?.1 {
                 continue;
@@ -593,7 +589,7 @@ impl StackBranchService {
             self.advance(&mut row, i)?;
         }
         if op.restore {
-            self.delete_restore_pins(&row)?;
+            self.delete_restore_pins(&mut row)?;
             row.operation = None;
         }
         self.ensure_lease_active(&row)?;

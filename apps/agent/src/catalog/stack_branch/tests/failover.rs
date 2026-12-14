@@ -20,6 +20,22 @@ fn service(node: &AgentNode, clock: &Arc<FakeClock>) -> StackBranchService {
 
 use contracts::slab::{ContentId, TracedExtentRoot};
 
+fn slow_service(node: &AgentNode, clock: &Arc<FakeClock>) -> StackBranchService {
+    let time = clock.clone();
+    service(node, clock).with_fault_hook(Arc::new(move |point| {
+        if matches!(
+            point,
+            SagaFaultPoint::AnchorCommitted
+                | SagaFaultPoint::AnchorShard(_)
+                | SagaFaultPoint::CompensateDelete(..)
+                | SagaFaultPoint::DeleteMember(..)
+        ) {
+            time.advance(4_000);
+        }
+        SagaFaultAction::Continue
+    }))
+}
+
 fn plan_extents(node: &AgentNode) -> Result<Vec<ContentId>> {
     let mut ids = Vec::new();
     for shard in node.microstore_router().shards().iter() {
@@ -157,13 +173,39 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     let id = svc.registry.existing_table_id().unwrap().unwrap();
     drop(svc);
     pair.restart(true)?;
-    let svc = service(pair.primary(), &clock);
+    let svc = slow_service(pair.primary(), &clock);
     let promoted = svc.registry.get(&ctx, name).unwrap().unwrap();
     assert_eq!(promoted.row_etag, published.row_etag);
     assert_eq!(promoted.lease_epoch, published.lease_epoch);
     assert_eq!(promoted.stack, published.stack);
     assert_eq!(promoted.shard_cuts, published.shard_cuts);
     clock.advance(STACK_SAGA_LEASE_MS + 1);
+    // Die with all anchors durable so the next owner must re-fence all
+    // four without any new anchor progress to checkpoint.
+    let interrupted =
+        service(pair.primary(), &clock).with_fault_hook(Arc::new(|point| match point {
+            SagaFaultPoint::CreateMember(0, _) => SagaFaultAction::SimulateCrash,
+            _ => SagaFaultAction::Continue,
+        }));
+    assert!(matches!(
+        interrupted.recover(promoted),
+        Err(StackBranchError::Internal(_))
+    ));
+    drop(interrupted);
+    let mut stale = svc.registry.get(&ctx, name).unwrap().unwrap();
+    assert_eq!(stale.anchored_count, 4);
+    let mut owner = stale.clone();
+    svc.registry.takeover(&mut owner, clock.now_ms()).unwrap();
+    clock.advance(8_000);
+    assert!(matches!(
+        svc.heartbeat(&mut stale),
+        Err(StackBranchError::StackBusy { .. })
+    ));
+    assert_eq!(
+        svc.registry.get(&ctx, name).unwrap().unwrap().row_etag,
+        owner.row_etag
+    );
+    clock.advance(STACK_SAGA_LEASE_MS);
     assert_eq!(svc.reconcile_once().unwrap().resumed_creating, 1);
     let ready = svc.get(&ctx, name).unwrap();
     assert_eq!(ready.state, StackState::Ready, "{ready:?}");
@@ -234,7 +276,7 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     drop(svc);
     pair.restart(true)?;
     clock.advance(STACK_SAGA_LEASE_MS + 1);
-    let svc = service(pair.primary(), &clock);
+    let svc = slow_service(pair.primary(), &clock);
     assert_eq!(svc.reconcile_once().unwrap().resumed_compensating, 1);
     let failed = svc.get(&ctx, name).unwrap();
     assert_eq!(failed.stack_id, pending.stack_id);
