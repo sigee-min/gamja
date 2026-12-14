@@ -201,7 +201,14 @@ async fn observe(
             })
     };
     if let Some(item) = item {
-        match describe(&item.probe(node.addr.clone()), Some(&item.id)).await? {
+        let previous;
+        let exact = if node.physical == item.physical {
+            node
+        } else {
+            previous = item.probe(node.addr.clone());
+            &previous
+        };
+        match describe(exact, Some(&item.id)).await? {
             Live::Present { id, .. } if id != item.id => {
                 return Err(EngineError::Driver {
                     addr: node.addr.clone(),
