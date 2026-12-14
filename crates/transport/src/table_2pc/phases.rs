@@ -355,14 +355,20 @@ fn deliver(
                 if let Some(delay) = delay {
                     std::thread::park_timeout(delay);
                 }
-                let result = match outcome {
+                let result = catch_unwind(AssertUnwindSafe(|| match outcome {
                     Outcome::Commit => commit_entry(&job),
                     Outcome::Abort => abort_entry(&job),
-                };
+                }));
                 (job, result)
             },
         )?;
         for (job, result) in results {
+            // Only returned RPC errors can be retried. Leave a crashed worker's
+            // participant unacknowledged for recovery on a later request.
+            let Ok(result) = result else {
+                confirmed = false;
+                continue;
+            };
             if let Err(err) = result {
                 if (outcome == Outcome::Commit && is_retryable_commit_error(&err))
                     || (attempt == 0 && is_partition_moved_error(&err))
@@ -568,18 +574,14 @@ fn commit_entry(entry: &PreparedEntry) -> model::Result<()> {
         tx_id: entry.participant.action,
         partition_id: entry.participant.partition,
     };
-    catch_unwind(AssertUnwindSafe(|| entry.port.commit_transact(&req)))
-        .map_err(|_| model::Error::outcome_unknown("2PC commit worker panicked"))?
+    entry.port.commit_transact(&req)
 }
 
 fn abort_entry(entry: &PreparedEntry) -> model::Result<()> {
-    catch_unwind(AssertUnwindSafe(|| {
-        entry.port.abort_transact(&AbortTransactReq {
-            decision_id: entry.decision_id,
-            table_id: entry.participant.table,
-            tx_id: entry.participant.action,
-            partition_id: entry.participant.partition,
-        })
-    }))
-    .map_err(|_| model::Error::outcome_unknown("2PC abort worker panicked"))?
+    entry.port.abort_transact(&AbortTransactReq {
+        decision_id: entry.decision_id,
+        table_id: entry.participant.table,
+        tx_id: entry.participant.action,
+        partition_id: entry.participant.partition,
+    })
 }

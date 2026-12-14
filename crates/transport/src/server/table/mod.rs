@@ -2,6 +2,7 @@
 //! using strict `GJTB01` / `GJTBS1` binary framing bounded by `MemoryReserve`.
 
 mod admin;
+mod decision;
 mod op;
 mod platform;
 mod split;
