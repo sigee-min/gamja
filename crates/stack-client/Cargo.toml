@@ -29,7 +29,7 @@ gamja-edge = { path = "../../apps/edge", features = ["test-support"] }
 gamja-gw-s3 = { path = "../../apps/gw-s3" }
 gamja-gw-table = { path = "../../apps/gw-table" }
 gamja-gw-sqs = { path = "../../apps/gw-sqs" }
-gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
+gateway-kit = { path = "../gateway-kit", features = ["http-mtls"] }
 flate2.workspace = true
 tempfile.workspace = true
 toml.workspace = true
