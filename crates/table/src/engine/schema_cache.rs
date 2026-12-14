@@ -277,13 +277,16 @@ impl SchemaCatalog {
         snap.get_with(&keys::meta_key(table_id, b"schema")?, decode_table_schema)
     }
 
-    // Only an exact frame match proves user ownership across peer overlay writes.
-    pub(super) fn verified_user_schema(&self, id: TableId, digest: Option<blake3::Hash>) -> bool {
-        digest.is_some()
-            && self
-                .schemas
-                .get(&id)
-                .is_some_and(|entry| entry.digest == digest && !entry.schema.is_platform_managed())
+    // Only an exact frame match proves ownership and index configuration
+    // across peer overlay writes.
+    pub(super) fn verified_schema(
+        &self,
+        id: TableId,
+        digest: Option<blake3::Hash>,
+    ) -> Option<Arc<TableSchema>> {
+        let digest = digest?;
+        let entry = self.schemas.get(&id)?;
+        (entry.digest == Some(digest)).then_some(entry.schema)
     }
 
     fn lookup_schema(

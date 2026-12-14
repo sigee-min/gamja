@@ -276,9 +276,18 @@ impl TableEngine {
         let capture = |id| -> Result<_> {
             let key = keys::meta_key(id, b"schema")?;
             let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
-            let state = keys::meta_key(id, gsi::STATE)?;
-            let generation = before.get(&state)?;
-            Ok((id, key, digest, state, generation))
+            // The final digest comparison fences both decisions. Without an
+            // exact schema match, retain both lifecycle checks.
+            let schema = self.schema_catalog.verified_schema(id, digest);
+            let check_migration = schema.as_ref().is_none_or(|s| s.is_platform_managed());
+            let split = if schema.as_ref().is_none_or(|s| s.has_async_gsi()) {
+                let state = keys::meta_key(id, gsi::STATE)?;
+                let generation = before.get(&state)?;
+                Some((state, generation))
+            } else {
+                None
+            };
+            Ok((id, key, digest, check_migration, split))
         };
         let primary = (ctx.table_id.get() != 0)
             .then(|| capture(ctx.table_id))
@@ -321,17 +330,19 @@ impl TableEngine {
                 "split ownership changed before commit".into(),
             ));
         }
-        for (id, key, expected, state, generation) in primary.into_iter().chain(secondary) {
-            if now.get(&state)?.as_deref() != generation.as_deref() {
-                return Err(Error::conflict("GSI generation changed before commit"));
-            }
-            if ctx.kind == WriteOpKind::SplitSeal
-                && tx.staged_table_ops().any(|(key, _)| key == state)
-            {
-                Self::ensure_settled_prefix(&now, &keys::row_prefix(id)?)?;
-            }
-            if ctx.kind != WriteOpKind::SplitSeal && generation.is_some() {
-                gsi::check_write(&now, id)?;
+        for (id, key, expected, check_migration, split) in primary.into_iter().chain(secondary) {
+            if let Some((state, generation)) = split {
+                if now.get(&state)?.as_deref() != generation.as_deref() {
+                    return Err(Error::conflict("GSI generation changed before commit"));
+                }
+                if ctx.kind == WriteOpKind::SplitSeal
+                    && tx.staged_table_ops().any(|(key, _)| key == state)
+                {
+                    Self::ensure_settled_prefix(&now, &keys::row_prefix(id)?)?;
+                }
+                if ctx.kind != WriteOpKind::SplitSeal && generation.is_some() {
+                    gsi::check_write(&now, id)?;
+                }
             }
             if let Some(permit) = &migration {
                 check_drop(&now, id)?;
@@ -340,9 +351,7 @@ impl TableEngine {
                 if !settling || id != ctx.table_id {
                     check_drop(&now, id)?;
                 }
-                // The digest comparison below also fences the ownership decision.
-                // A missing or stale cache entry must still check the checkpoint.
-                if !self.schema_catalog.verified_user_schema(id, expected) {
+                if check_migration {
                     crate::engine::platform_migration::check_migration(&now, id, true)?;
                 }
             }
