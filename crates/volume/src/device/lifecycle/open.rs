@@ -34,9 +34,25 @@ impl Group {
         replica_id: [u8; 16],
         disk_id: impl Into<String>,
     ) -> Result<Self> {
-        let physical = Physical::create_image(path.as_ref(), capacity)?;
-        let group = Self::initialize_self_contained(physical, replica_id, disk_id.into())?;
-        io::parent_sync(path.as_ref())?;
+        Self::create_image_with_ids(path.as_ref(), capacity, replica_id, disk_id.into(), uuid()?)
+    }
+
+    /// Format an isolated benchmark image. Never reuse a pool ID for live stores.
+    #[cfg(feature = "bench-fixtures")]
+    pub fn create_bench_image(path: &Path, capacity: u64, pool_id: [u8; 16]) -> Result<Self> {
+        Self::create_image_with_ids(path, capacity, uuid()?, default_disk_id(path), pool_id)
+    }
+
+    fn create_image_with_ids(
+        path: &Path,
+        capacity: u64,
+        replica_id: [u8; 16],
+        disk_id: String,
+        pool_id: [u8; 16],
+    ) -> Result<Self> {
+        let physical = Physical::create_image(path, capacity)?;
+        let group = Self::initialize_self_contained(physical, replica_id, disk_id, pool_id)?;
+        io::parent_sync(path)?;
         Ok(group)
     }
     /// Destructive, explicit formatting of an existing Linux block device, never called by open.
@@ -60,7 +76,7 @@ impl Group {
                 "format_self_contained_raw requires a Linux block device".into(),
             ));
         }
-        Self::initialize_self_contained(physical, replica_id, disk_id.into())
+        Self::initialize_self_contained(physical, replica_id, disk_id.into(), uuid()?)
     }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
@@ -83,21 +99,21 @@ impl Group {
             ));
         }
         physical.require_blank()?;
-        Self::initialize_self_contained(physical, replica_id, disk_id.into())
+        Self::initialize_self_contained(physical, replica_id, disk_id.into(), uuid()?)
     }
     #[cfg(test)]
     fn initialize_if_blank(physical: Physical) -> Result<Self> {
         physical.require_blank()?;
         let replica_id = uuid()?;
         let disk_id = default_disk_id(&physical.path);
-        Self::initialize_self_contained(physical, replica_id, disk_id)
+        Self::initialize_self_contained(physical, replica_id, disk_id, uuid()?)
     }
     fn initialize_self_contained(
         physical: Physical,
         replica_id: [u8; 16],
         disk_id: String,
+        pool_id: [u8; 16],
     ) -> Result<Self> {
-        let pool_id = uuid()?;
         let container = Arc::new(crate::block_container::BlockContainer::format_physical(
             &physical,
             crate::block_container::BlockContainerFormat {

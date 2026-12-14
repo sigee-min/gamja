@@ -4,6 +4,8 @@ mod codec_and_volume;
 mod sqs_and_rdb;
 mod table_and_s3;
 
+pub use sqs_and_rdb::open_sqs_fixture;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct ScenarioDef {
@@ -95,21 +97,31 @@ impl DeterministicRng {
 }
 
 /// Single-threaded deterministic Tokio runtime (eliminates worker-thread scheduling noise).
-pub(crate) fn build_current_thread_rt() -> Result<tokio::runtime::Runtime> {
+pub fn build_current_thread_rt() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
         .build()?)
 }
 
-/// Opens a compact, sparse in-tempdir `volume::Store` with a fixed memory budget.
-pub(crate) fn open_temp_store(
-    dir: &std::path::Path,
-    image_name: &str,
-    capacity_bytes: u64,
-) -> Result<Arc<Store>> {
-    let group = Group::create_image(dir.join(image_name), capacity_bytes)?;
-    let mut limits = Limits::for_memory_budget(8 << 20)?;
-    limits.max_read_views = limits.max_read_views.max(32);
-    Ok(Arc::new(Store::new(group, limits)?))
+/// The process-wide branch pin registry allocates a B-tree root on first
+/// use of each shard. Random pool IDs made RDB and SQS sometimes reuse an
+/// earlier scenario's root. Keep IDs distinct and stable across filter orders.
+#[derive(Clone, Copy)]
+pub enum StoreFixture {
+    Volume = 1,
+    Table = 2,
+    Sqs = 3,
+    Rdb = 4,
+}
+
+impl StoreFixture {
+    /// Open one isolated image per scenario in a fresh temporary directory.
+    pub fn open(self, dir: &std::path::Path) -> Result<Arc<Store>> {
+        let pool_id = (self as u128).to_be_bytes();
+        let group = Group::create_bench_image(&dir.join("metrics.img"), 16 << 20, pool_id)?;
+        let mut limits = Limits::for_memory_budget(8 << 20)?;
+        limits.max_read_views = limits.max_read_views.max(32);
+        Ok(Arc::new(Store::new(group, limits)?))
+    }
 }

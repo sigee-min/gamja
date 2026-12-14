@@ -1,7 +1,7 @@
 //! Deterministic `sqs` (`sqs::SqsEngine`) and `rdb` (`rdb::sql::parse_sql` + `rdb::RdbEngine`)
 //! hot-path smoke scenarios.
 
-use super::{Result, build_current_thread_rt, open_temp_store};
+use super::{Result, StoreFixture, build_current_thread_rt};
 use contracts::{
     rdb::{RdbPort, RdbSessionContext, RdbValue},
     slab::SlabPort,
@@ -15,6 +15,7 @@ use std::{hint::black_box, sync::Arc};
 use table::engine::TableEngine;
 
 const SQS_MESSAGES: usize = 4;
+const FIXED_QUEUE_GENERATION: u64 = 1_234_567_890_123_456_789;
 /// Fixed non-trailing-zero timestamp (`1_700_000_001` secs) so `SqsCatalog`, `TimingWheel`,
 /// `QueueRuntime`, and `TableEngine` produce 100% deterministic allocations independent of
 /// wall-clock millisecond boundaries.
@@ -30,11 +31,12 @@ impl Clock for FixedClock {
     }
 }
 
-pub(super) fn run_sqs(
+/// Open the single-queue metrics fixture in a fresh directory.
+pub fn open_sqs_fixture(
+    dir: &std::path::Path,
     branch_frame_format: &contracts::branch::BranchFrameFormatSource,
-) -> Result<u64> {
-    let dir = tempfile::tempdir()?;
-    let store = open_temp_store(dir.path(), "sqs-metrics.img", 16 << 20)?;
+) -> Result<Arc<SqsEngine>> {
+    let store = StoreFixture::Sqs.open(dir)?;
     let slab: Arc<dyn SlabPort> = Arc::new(replication::slab::SlabFabric::open_embedded_container(
         store.block_container(),
         Some(Arc::clone(&store)),
@@ -50,8 +52,28 @@ pub(super) fn run_sqs(
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
     let clock: Arc<dyn Clock> = Arc::new(FixedClock(FIXED_CLOCK_MS));
-    let engine =
-        SqsEngine::open_with_clock(store, slab, table_port, ensure, SqsConfig::default(), clock);
+    // The catalog persists the random low 64 bits as a decimal number. Its width
+    // affects every queue read, even with the wall clock fixed.
+    let config = SqsConfig {
+        generation_id: || {
+            Ok(contracts::request_id::Ulid::from_parts(
+                FIXED_CLOCK_MS,
+                0,
+                FIXED_QUEUE_GENERATION,
+            ))
+        },
+        ..Default::default()
+    };
+    Ok(SqsEngine::open_with_clock(
+        store, slab, table_port, ensure, config, clock,
+    ))
+}
+
+pub(super) fn run_sqs(
+    branch_frame_format: &contracts::branch::BranchFrameFormatSource,
+) -> Result<u64> {
+    let dir = tempfile::tempdir()?;
+    let engine = open_sqs_fixture(dir.path(), branch_frame_format)?;
     let rt = build_current_thread_rt()?;
 
     rt.block_on(async {
@@ -118,7 +140,7 @@ pub(super) fn run_rdb(
     }
 
     let dir = tempfile::tempdir()?;
-    let store = open_temp_store(dir.path(), "rdb-metrics.img", 16 << 20)?;
+    let store = StoreFixture::Rdb.open(dir.path())?;
     let slab: Arc<dyn SlabPort> = Arc::new(replication::slab::SlabFabric::open_embedded_container(
         store.block_container(),
         Some(Arc::clone(&store)),

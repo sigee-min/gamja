@@ -1,6 +1,6 @@
 //! Deterministic `codec` (`model::binary`) and `volume` (`volume::Store`) hot-path scenarios.
 
-use super::{DeterministicRng, Result, open_temp_store};
+use super::{DeterministicRng, Result, StoreFixture};
 use model::binary::{
     BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, open_sealed_frame,
     seal_blake3_frame, seal_versioned_frame, verify_blake3_frame,
@@ -103,7 +103,7 @@ pub(super) fn run_volume(
     _branch_frame_format: &contracts::branch::BranchFrameFormatSource,
 ) -> Result<u64> {
     let dir = tempfile::tempdir()?;
-    let store = open_temp_store(dir.path(), "volume-metrics.img", 16 << 20)?;
+    let store = StoreFixture::Volume.open(dir.path())?;
     let mut rng = DeterministicRng::new(VOLUME_SEED);
     let value_template = rng.fill_bytes(VOLUME_VALUE_LEN);
     let timeout = Duration::from_secs(5);
