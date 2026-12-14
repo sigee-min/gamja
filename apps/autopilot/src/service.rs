@@ -252,8 +252,10 @@ impl AutopilotService {
 
     /// Run Plane 1 on-demand native decision evaluation (`POST /v1/autopilot/decide`).
     pub async fn decide(&self, req: DecideRequest) -> Result<serde_json::Value> {
-        self.require_leader().await?;
+        // A rejected outbox read can also suspend cursor initialization.
+        // Surface the snapshot error before checking the write gate.
         let alert = self.build_decide_alert(req).await?;
+        self.require_leader().await?;
         let maintenance = self.sync_maintenance_for(&alert.cluster).await?;
 
         // Phase 1 (Short Lock): evaluate Plane 1 rules, publish pending snapshot, release lock.
