@@ -18,6 +18,7 @@ pub use contracts::table::decision::TX_TOKEN_TTL_MS;
 pub const TX_DONE_TTL_MS: u64 = TX_TOKEN_TTL_MS;
 
 const DONE_MARKER_BYTES: usize = 9;
+const BOUND_MARKER_BYTES: usize = DONE_MARKER_BYTES + 8 + 32;
 const TOKEN_RECORD_BYTES: usize = 40;
 const GC_KIND_PREPARE: u8 = b'p';
 const GC_KIND_DONE: u8 = b'd';
@@ -31,9 +32,7 @@ pub(super) fn encode_done_marker(committed: bool, decided_at_ms: u64) -> [u8; DO
 }
 
 pub(super) fn decode_done_marker(done: &[u8]) -> Result<(bool, u64)> {
-    if done.len() != DONE_MARKER_BYTES
-        && done.len() != DONE_MARKER_BYTES + 16 + DecisionId::ENCODED_LEN
-    {
+    if done.len() != DONE_MARKER_BYTES && done.len() != BOUND_MARKER_BYTES {
         return Err(Error::corruption("invalid 2pc_done marker length"));
     }
     let committed = match done[0] {
@@ -123,9 +122,33 @@ pub(super) fn gc_token_key(expires_at_ms: u64, token: &str) -> Result<Vec<u8>> {
     build_gc_key(expires_at_ms, GC_KIND_TOKEN, token.as_bytes())
 }
 
-// A delivery may have lost its ACK before the table was retired. Replay its
-// immutable outcome without consulting or mutating the replacement. Admission
-// additionally requires the caller's current incarnation.
+// Retain the exact decision in the expiry index for recovery. The marker
+// only needs a fixed-size commitment for equality checks on the fast path.
+fn owner_digest(id: DecisionId, incarnation: u64) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(DecisionId::ENCODED_LEN + 8);
+    id.encode_into(&mut bytes);
+    bytes.extend_from_slice(&incarnation.to_be_bytes());
+    model::ChunkId::from_bytes(&bytes).0
+}
+
+// The table namespace and absent authority are implicit for local decisions.
+// All other decisions retain their full scope and authority. Legacy evidence
+// has the full decision but no incarnation. Each form has a distinct length.
+fn decode_owner(mut owner: model::binary::ByteCursor<'_>) -> Result<(DecisionId, Option<u64>)> {
+    let id = if owner.remaining().len() == 16 + 8 {
+        DecisionId::table(TransactId(owner.read_bytes()?))
+    } else {
+        DecisionId::decode_from(&mut owner)?
+    };
+    let incarnation = if owner.is_empty() {
+        None
+    } else {
+        Some(owner.read_u64_be()?)
+    };
+    owner.finish()?;
+    Ok((id, incarnation))
+}
+
 pub(super) fn replay(
     raw: &[u8],
     table: TableId,
@@ -133,25 +156,21 @@ pub(super) fn replay(
     incarnation: Option<u64>,
 ) -> Result<(bool, u64)> {
     let result = decode_done_marker(raw)?;
-    let mut owner = model::binary::ByteCursor::new(&raw[DONE_MARKER_BYTES..]);
-    if owner.is_empty() {
-        // Legacy markers have no binding and cannot admit a new prepare.
-        if incarnation.is_some() {
-            return Err(contracts::table::TableConflict::PreparedItemChanged.into());
-        }
-        return Ok(result);
-    }
-    if owner.read_u64_be()? != table.get()
-        || DecisionId::decode_from(&mut owner)? != id
-        || incarnation.is_some_and(|i| owner.remaining() != i.to_be_bytes())
-    {
+    let owner = &raw[DONE_MARKER_BYTES..];
+    let matches = match incarnation {
+        None => owner.is_empty(),
+        Some(i) => owner
+            .strip_prefix(&table.get().to_be_bytes())
+            .is_some_and(|digest| digest == owner_digest(id, i)),
+    };
+    if !matches {
         return Err(contracts::table::TableConflict::PreparedItemChanged.into());
     }
     Ok(result)
 }
 
-// The original owner survives retirement in the time index. Check both
-// copies from one snapshot, including for a delivery after a lost reply.
+// A delivery may have lost its ACK before the table was retired. Check both
+// records from one snapshot without consulting the replacement incarnation.
 pub(super) fn terminal_result(
     snap: &volume::Snapshot,
     id: DecisionId,
@@ -160,20 +179,18 @@ pub(super) fn terminal_result(
     let Some(raw) = snap.get(&tx_done_key(p.action, p.partition)?)? else {
         return Ok(None);
     };
-    let (committed, at) = decode_done_marker(&raw)?;
+    let (_, at) = decode_done_marker(&raw)?;
     let key = gc_done_key(at.saturating_add(TX_DONE_TTL_MS), p.action, p.partition)?;
     let owner = snap
         .get(&key)?
         .ok_or_else(|| Error::corruption("missing decision owner"))?;
     let mut evidence = model::binary::ByteCursor::new(&owner);
-    if evidence.read_u64_be()? != p.table.get()
-        || DecisionId::decode_from(&mut evidence)? != id
-        || !(evidence.is_empty() && raw.len() == DONE_MARKER_BYTES
-            || !evidence.is_empty() && &raw[DONE_MARKER_BYTES..] == owner.as_ref())
-    {
+    let table = TableId(evidence.read_u64_be()?);
+    let (stored, incarnation) = decode_owner(evidence)?;
+    if table != p.table || stored != id {
         return Err(contracts::table::TableConflict::PreparedItemChanged.into());
     }
-    Ok(Some(committed))
+    Ok(Some(replay(&raw, table, id, incarnation)?.0))
 }
 
 pub(super) fn write_done_marker_tx(
@@ -192,12 +209,20 @@ pub(super) fn write_done_marker_tx(
     let done_key = tx_done_key(action, partition)?;
     let expires_at_ms = decided_at_ms.saturating_add(TX_DONE_TTL_MS);
     let gc_key = gc_done_key(expires_at_ms, action, partition)?;
-    let mut marker = encode_done_marker(committed, decided_at_ms).to_vec();
+    let mut marker = Vec::with_capacity(BOUND_MARKER_BYTES);
+    marker.extend_from_slice(&encode_done_marker(committed, decided_at_ms));
     marker.extend_from_slice(&table.get().to_be_bytes());
-    decision_id.encode_into(&mut marker);
-    marker.extend_from_slice(&incarnation.to_be_bytes());
+    marker.extend_from_slice(&owner_digest(decision_id, incarnation));
     tx.put(&done_key, &marker)?;
-    tx.put(&gc_key, &marker[DONE_MARKER_BYTES..])
+    let mut evidence = Vec::with_capacity(16 + DecisionId::ENCODED_LEN);
+    evidence.extend_from_slice(&table.get().to_be_bytes());
+    if decision_id == DecisionId::table(decision_id.transaction) {
+        evidence.extend_from_slice(&decision_id.transaction.0);
+    } else {
+        decision_id.encode_into(&mut evidence);
+    }
+    evidence.extend_from_slice(&incarnation.to_be_bytes());
+    tx.put(&gc_key, &evidence)
 }
 
 enum GcEntry {
@@ -252,13 +277,7 @@ fn decode_gc_entry(prefix: &[u8], gc_key: &[u8], val: &[u8]) -> Result<GcEntry> 
                     table_id,
                 })
             } else {
-                let decision_id = DecisionId::decode_from(&mut value)?;
-                let incarnation = if value.is_empty() {
-                    None
-                } else {
-                    Some(value.read_u64_be()?)
-                };
-                value.finish()?;
+                let (decision_id, incarnation) = decode_owner(value)?;
                 Ok(GcEntry::Done {
                     incarnation,
                     decision_id,

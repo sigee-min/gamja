@@ -451,3 +451,53 @@ fn row_lock_is_a_sealed_bounded_header() {
         RowLock::decode,
     );
 }
+
+#[test]
+fn compact_terminal_evidence_preserves_scope_authority_and_incarnation() -> Result<()> {
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId};
+    let (_dir, store, engine) = crate::test_support::temp_engine("decision-owner")?;
+    let local = DecisionId::table(BLOCKED);
+    let routed = DecisionId {
+        authority: Some(DecisionAuthority {
+            group: ReplicaGroupId([7; 16]),
+            term: AuthorityTerm(2),
+        }),
+        ..local
+    };
+    let ids = [local, DecisionId::publication(BLOCKED), routed];
+    for (i, id) in ids.into_iter().enumerate() {
+        let p = Participant {
+            table: TABLE,
+            partition: PartitionId(i as u64 + 1),
+            action: BLOCKED,
+        };
+        let ctx = WriteContext {
+            table_id: TABLE,
+            kind: WriteOpKind::CommitTransact,
+        };
+        engine.execute_write_tx(TABLE, &ctx, |tx| {
+            write_done_marker_tx(tx, id, p, 42, true, 100)
+        })?;
+        let snap = store.snapshot()?;
+        let marker = snap.get(&tx_done_key(p.action, p.partition)?)?.unwrap();
+        let owner = snap
+            .get(&gc::gc_done_key(
+                100 + TX_DONE_TTL_MS,
+                p.action,
+                p.partition,
+            )?)?
+            .unwrap();
+        if id == local {
+            // The lock gains eight bytes. Together these values must still
+            // fit the original nine-byte marker and 80-byte expiry evidence.
+            assert_eq!(marker.len() + owner.len() + 8, 9 + 80);
+        }
+        assert_eq!(gc::terminal_result(&snap, id, p)?, Some(true));
+        assert!(gc::replay(&marker, TABLE, id, Some(43)).is_err());
+        for other in ids.into_iter().filter(|other| *other != id) {
+            assert!(gc::terminal_result(&snap, other, p).is_err());
+            assert!(gc::replay(&marker, TABLE, other, Some(42)).is_err());
+        }
+    }
+    Ok(())
+}
