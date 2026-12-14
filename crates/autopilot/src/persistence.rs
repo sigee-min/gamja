@@ -3,7 +3,9 @@
 
 mod acquisition;
 mod commit;
+mod records;
 pub use commit::{CommitFence, StateWrite};
+pub(crate) use records::CAPACITY;
 mod policy_fence;
 
 use crate::{
@@ -46,6 +48,10 @@ const DEFAULT_AUDIT_STREAM: &str = "default";
 pub struct PersistedEngineState {
     #[serde(default)]
     pub approval_window: Option<crate::decision::review::ApprovalWindow>,
+    #[serde(default)]
+    pub asks: std::collections::VecDeque<crate::engine::AskReceipt>,
+    #[serde(default)]
+    pub outbox: Option<crate::engine::outbox::Event>,
     pub cards: Vec<HumanApprovalCard>,
     pub next_card_seq: u64,
     #[serde(default)]
@@ -93,6 +99,41 @@ pub trait AutopilotDurabilityPort: Send + Sync {
         fence: &CommitFence,
         write: StateWrite<'_>,
     ) -> std::result::Result<u64, String>;
+    /// Ports without incremental storage can still consume an owned snapshot.
+    fn commit_engine(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<u64, String> {
+        let state = PersistedEngineState {
+            approval_window: Some(engine.circuit_breaker().window.clone()),
+            asks: engine.asks.clone(),
+            outbox: engine.outbox.clone(),
+            cards: engine.cards.iter().map(|c| c.as_ref().clone()).collect(),
+            next_card_seq: engine.next_card_seq,
+            prescriptions: engine.decision.list_prescriptions(),
+            audit_entries: engine.audit.entries().iter().cloned().collect(),
+            audit_checkpoint: engine.audit.checkpoint(),
+        };
+        self.commit(fence, StateWrite::Snapshot(&state))
+    }
+    /// Return the committed card count so the live engine can discard the
+    /// same oldest resolved cards only after the checkpoint CAS succeeds.
+    fn commit_engine_with_retention(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<(u64, usize), String> {
+        self.commit_engine(fence, engine)
+            .map(|revision| (revision, engine.cards.len()))
+    }
+    fn reserve_effect(
+        &self,
+        _fence: &CommitFence,
+        _event: &crate::engine::outbox::Event,
+    ) -> std::result::Result<u64, String> {
+        Err("durable effect reservations unavailable".into())
+    }
     fn verify_replica_fence(&self) -> std::result::Result<u64, String>;
 }
 
@@ -123,6 +164,7 @@ pub struct PlatformTableAutopilotStore {
     // A failed policy put may still arrive. Only a higher epoch can retire it.
     uncertain_policy_epoch: AtomicU64,
     audit_mirror: Mutex<AuditMirrorDiagnostics>,
+    cache: Mutex<records::Cache>,
 }
 
 impl PlatformTableAutopilotStore {
@@ -173,6 +215,7 @@ impl PlatformTableAutopilotStore {
             held_epoch: Mutex::default(),
             uncertain_policy_epoch: AtomicU64::new(0),
             audit_mirror: Mutex::default(),
+            cache: Mutex::default(),
         })
     }
 
@@ -308,8 +351,12 @@ impl PlatformTableAutopilotStore {
         *self.audit_mirror.lock()
     }
 
-    fn sync_audit_entries(&self, entries: &[AuditEntry]) {
-        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+    fn sync_audit_entries<'a>(
+        &self,
+        entries: impl DoubleEndedIterator<Item = &'a AuditEntry> + Clone,
+    ) {
+        let (Some(first), Some(last)) = (entries.clone().next(), entries.clone().next_back())
+        else {
             return;
         };
         // Serialize retries per store so an older save cannot regress progress.
@@ -395,13 +442,50 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         let Some(item) = self.read_state(ENGINE_STATE_KEY)? else {
             return Ok(None);
         };
-        let Some(AttributeValue::B(bytes)) = item.get("payload") else {
-            return Err("corrupt autopilot engine state: missing binary payload".to_owned());
-        };
         let revision = Self::revision(&item)?;
-        serde_json::from_slice(bytes)
+        self.restore_records(&item, revision)
             .map(|state| Some((revision, state)))
-            .map_err(|e| format!("corrupt autopilot engine state: {e}"))
+    }
+
+    fn commit_engine(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<u64, String> {
+        self.commit_engine_with_retention(fence, engine)
+            .map(|(revision, _)| revision)
+    }
+
+    fn commit_engine_with_retention(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<(u64, usize), String> {
+        self.publish_records(
+            fence,
+            (
+                engine.next_card_seq,
+                engine.audit.checkpoint(),
+                engine.outbox.clone(),
+                &engine.asks,
+                Some(engine.circuit_breaker().window.clone()),
+            ),
+            engine.cards.iter().map(records::Source::Shared),
+            engine
+                .decision
+                .prescriptions()
+                .iter()
+                .map(records::Source::Shared),
+            engine.audit.entries().iter(),
+        )
+    }
+
+    fn reserve_effect(
+        &self,
+        fence: &CommitFence,
+        event: &crate::engine::outbox::Event,
+    ) -> std::result::Result<u64, String> {
+        self.write_reservation(fence, event)
     }
 
     fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String> {
@@ -534,6 +618,7 @@ mod tests {
         tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
         decision_ms: AtomicU64,
+        deny_ask: std::sync::atomic::AtomicBool,
         lose_ack: std::sync::atomic::AtomicBool,
         fail_audit_once: AtomicU64,
         policy_fault: Mutex<Option<PolicyFault>>,
@@ -550,6 +635,7 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 items: Mutex::new(BTreeMap::new()),
                 decision_ms: AtomicU64::new(1),
+                deny_ask: Default::default(),
                 lose_ack: Default::default(),
                 fail_audit_once: AtomicU64::default(),
                 policy_fault: Mutex::default(),
@@ -699,6 +785,9 @@ mod tests {
                 if let Some(pause) = pause {
                     pause();
                 }
+            }
+            if self.deny_ask.swap(false, Ordering::AcqRel) {
+                return Err(Error::backend_message("rejected decision"));
             }
             deadline::decide(
                 &mut self.items.lock(),
@@ -993,7 +1082,7 @@ mod tests {
             }
         );
         commit_snapshot(&store, &state);
-        store.sync_audit_entries(&[]);
+        store.sync_audit_entries([].iter());
         commit_snapshot(&store, &audit_state(4, 6));
         assert_eq!(
             store.audit_mirror_diagnostics(),
@@ -1189,6 +1278,69 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn ask_response_and_cards_share_one_fenced_commit() {
+        use crate::{PreparedAsk, engine::AskOperation};
+        let key = |actor: &str, context: Option<&str>| {
+            AskOperation::new(Some(actor), Some("id"), "question", context).unwrap()
+        };
+        let op = key("a", None);
+        for assisted in [false, true] {
+            let table = MockCasPlatformTable::new();
+            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+            let t = u64::MAX - 10000;
+            a.try_become_leader(t).unwrap();
+            let mut engine = durable_engine(&a);
+            let run = |engine: &mut AutopilotEngine, op: AskOperation| {
+                engine.require_leader()?;
+                if assisted {
+                    let completed = engine.test_ask_completion(op);
+                    engine.commit_ask(completed)
+                } else {
+                    engine
+                        .prepare_request(op, "question", "dynamic", 1, |_, a| Ok(a))
+                        .map(|p| match p {
+                            PreparedAsk::Immediate(a) => a,
+                            _ => panic!(),
+                        })
+                }
+            };
+            table.deny_ask.store(true, Ordering::Release);
+            assert!(run(&mut engine, op.clone()).is_err());
+            assert!(engine.pending_cards().is_empty());
+            assert_eq!(engine.audit_log().head_seq(), None);
+            let duplicate = engine.test_ask_completion(op.clone());
+            let stale = engine.test_ask_completion(key("b", None));
+            table.lose_ack.store(true, Ordering::Release);
+            let answer = run(&mut engine, op.clone()).unwrap();
+            assert_eq!(answer.blocked_cards.len(), usize::from(assisted));
+            assert_eq!(engine.commit_ask(duplicate).unwrap(), answer);
+            assert!(engine.commit_ask(stale).is_err());
+            let mut restarted = durable_engine(&a);
+            assert_eq!(run(&mut restarted, op.clone()).unwrap(), answer);
+            assert!(run(&mut restarted, key("a", Some(""))).is_err());
+            let fence = restarted.test_ask_completion(key("b", None));
+            table.decision_ms.store(t + 1000, Ordering::Release);
+            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+            b.try_become_leader(t + 1000).unwrap();
+            assert!(restarted.commit_ask(fence).is_err());
+            assert!(run(&mut restarted, op.clone()).is_err());
+            let mut successor = durable_engine(&b);
+            assert_eq!(run(&mut successor, op.clone()).unwrap(), answer);
+            let seq = successor.audit_log().head_seq().unwrap();
+            run(&mut successor, key("b", None)).unwrap();
+            for _ in 0..2 {
+                run(
+                    &mut successor,
+                    AskOperation::new(None, None, "question", None).unwrap(),
+                )
+                .unwrap();
+            }
+            assert_eq!(successor.audit_log().head_seq(), Some(seq + 3));
+            assert_eq!(successor.pending_cards().len(), 4 * usize::from(assisted));
+        }
+    }
+
     fn incident() -> AlertEvent {
         AlertEvent {
             event_id: "fenced".into(),
@@ -1201,6 +1353,465 @@ mod tests {
             summary: "node degraded".into(),
             details: serde_json::json!({"offline_nodes":1}),
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Fault {
+        Reservation,
+        Reply,
+        Terminal,
+        Cursor,
+    }
+
+    struct InspectEffect {
+        store: Arc<PlatformTableAutopilotStore>,
+        table: Arc<MockCasPlatformTable>,
+        calls: AtomicUsize,
+        fault: Fault,
+    }
+
+    impl ClusterBackend for InspectEffect {
+        fn execute_tier0<'a>(
+            &'a self,
+            _: &'a Tier0Tool,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
+        }
+        fn execute_tier1<'a>(
+            &'a self,
+            action: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async move {
+                use crate::engine::outbox::Outcome;
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let event = self.store.load_engine_state()?.unwrap().1.outbox.unwrap();
+                let Outcome::InFlight(records) = event.outcome else {
+                    panic!()
+                };
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].id, "controller/43/0");
+                assert_eq!(&records[0].action, action);
+                match self.fault {
+                    Fault::Reply => return Err("reply lost".into()),
+                    Fault::Terminal => self
+                        .table
+                        .decision_ms
+                        .store(u64::MAX - 9000, Ordering::Release),
+                    _ => {}
+                }
+                Ok(serde_json::json!({}))
+            })
+        }
+        fn verify_tier1<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a crate::ClusterFeatureVector,
+        ) -> BoxFuture<'a, std::result::Result<crate::VerificationCheck, String>> {
+            Box::pin(async {
+                Ok(crate::VerificationCheck {
+                    passed: true,
+                    reason: "verified".into(),
+                })
+            })
+        }
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _: &'a Tier2Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            panic!()
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_reservation_survives_every_dispatch_boundary() {
+        use crate::engine::outbox::{Effect, Event, Outcome, ReceiptAuthority};
+        struct Authority(Vec<Effect>);
+        impl ReceiptAuthority for Authority {
+            fn confirmed(&self, actor: &str, _: &Event) -> Option<Vec<Effect>> {
+                (actor == "authorized").then(|| self.0.clone())
+            }
+        }
+        for fault in [
+            Fault::Reservation,
+            Fault::Reply,
+            Fault::Terminal,
+            Fault::Cursor,
+        ] {
+            let table = MockCasPlatformTable::new();
+            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+            let t = u64::MAX - 10000;
+            a.try_become_leader(t).unwrap();
+            a.commit(&a.capture_cursor(None).unwrap(), StateWrite::Cursor(42))
+                .unwrap();
+            let backend = Arc::new(InspectEffect {
+                store: a.clone(),
+                table: table.clone(),
+                calls: AtomicUsize::new(0),
+                fault,
+            });
+            let mut engine = AutopilotEngine::with_durability(
+                AutopilotConfig::default(),
+                backend.clone(),
+                a.clone(),
+            )
+            .unwrap();
+            let mut alert = incident();
+            alert.details = serde_json::json!({"scrub_lag_pct":90});
+            alert.event_type = "io.gamja.scrub".into();
+            table
+                .lose_ack
+                .store(fault == Fault::Reservation, Ordering::Release);
+            let result = engine.prepare_event(alert.clone(), Some((42, 43))).await;
+            assert_eq!(result.is_ok(), fault == Fault::Cursor, "{fault:?}");
+            if fault == Fault::Cursor {
+                table.decision_ms.store(t + 1000, Ordering::Release);
+                assert!(
+                    a.commit(&a.capture_cursor(Some(42)).unwrap(), StateWrite::Cursor(43))
+                        .is_err()
+                );
+            }
+            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+            b.try_become_leader(t + 1000).unwrap();
+            let mut successor = AutopilotEngine::with_durability(
+                AutopilotConfig::default(),
+                backend.clone(),
+                b.clone(),
+            )
+            .unwrap();
+            assert_eq!(b.load_outbox_cursor().unwrap(), Some(42));
+            assert!(successor.skip_outbox(42, 44, "filtered").is_err());
+            if fault != Fault::Cursor {
+                assert!(
+                    successor
+                        .prepare_event(alert, Some((42, 43)))
+                        .await
+                        .is_err()
+                );
+                let Outcome::InFlight(receipts) = successor.outbox_event().unwrap().outcome.clone()
+                else {
+                    panic!()
+                };
+                let proof = Authority(receipts);
+                assert!(successor.reconcile_outbox("unknown", &proof).is_err());
+                assert!(
+                    successor
+                        .reconcile_outbox("authorized", &Authority(vec![]))
+                        .is_err()
+                );
+                assert!(successor.outbox_replay(42, 43).is_err());
+                successor.reconcile_outbox("authorized", &proof).unwrap();
+                assert_eq!(successor.audit_log().last().unwrap().status, "reconciled");
+            }
+            assert!(durable_engine(&b).outbox_replay(42, 43).unwrap());
+            assert_eq!(
+                backend.calls.load(Ordering::Acquire),
+                usize::from(fault != Fault::Reservation)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_event_and_rejection_writes_do_not_suppress_redelivery() {
+        let table = MockCasPlatformTable::new();
+        let t = u64::MAX - 10000;
+        let mut last = String::new();
+        for (i, holder) in ["a", "b", "c"].iter().enumerate() {
+            let store = Arc::new(replica(&table, holder, Tier2ApprovalMode::ManualOnly));
+            let at = t + i as u64 * 1000;
+            store.try_become_leader(at).unwrap();
+            let mut engine = durable_engine(&store);
+            match i {
+                0 => {
+                    table.decision_ms.store(at + 1000, Ordering::Release);
+                    assert!(
+                        engine
+                            .prepare_event(incident(), Some((1, 2)))
+                            .await
+                            .is_err()
+                    );
+                    assert!(store.load_engine_state().unwrap().is_none());
+                }
+                1 => {
+                    engine
+                        .prepare_event(incident(), Some((1, 2)))
+                        .await
+                        .unwrap();
+                    last = engine.pending_cards()[0].card_id.clone();
+                    table.decision_ms.store(at + 1000, Ordering::Release);
+                    assert!(engine.reject_card(&last, "op", "no", 1).is_err());
+                }
+                _ => {
+                    assert!(engine.outbox_replay(1, 2).unwrap());
+                    assert_eq!(engine.pending_cards()[0].card_id, last);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_cards_restore_byte_capacity_oldest_first_across_restart() {
+        use ApprovalCardStatus::*;
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let mut template = durable_engine(&store)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0);
+        template.dossier = None;
+        template.evidence_summary.clear();
+        let mut state = PersistedEngineState {
+            next_card_seq: 6,
+            ..Default::default()
+        };
+        // Fill the byte budget with just five protected cards.
+        for i in 1..=5 {
+            let mut card = template.clone();
+            card.card_id = format!("card-{i:06}");
+            if i == 2 {
+                card.status = InFlight;
+            }
+            let overhead = serde_json::to_vec(&card).unwrap().len();
+            card.evidence_summary = "x".repeat(64 * 1024 * 1024 / 5 - overhead);
+            state.cards.push(card);
+        }
+        commit_snapshot(&store, &state);
+        drop(state);
+        let mut engine = durable_engine(&store);
+        assert!(
+            engine
+                .decide_now(incident())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(CAPACITY)
+        );
+        engine.reject_card("card-000003", "op", "no", 1).unwrap();
+        engine.reject_card("card-000004", "op", "no", 2).unwrap();
+        engine.decide_now(incident()).await.unwrap();
+        let expected = [
+            (1, Pending),
+            (2, InFlight),
+            (4, Rejected),
+            (5, Pending),
+            (6, Pending),
+        ];
+        for view in [&engine, &durable_engine(&store)] {
+            assert_eq!(view.approval_cards().len(), expected.len());
+            for (card, (id, status)) in view.approval_cards().iter().zip(&expected) {
+                assert_eq!(card.card_id, format!("card-{id:06}"));
+                assert_eq!(&card.status, status);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transitioned_card_using_reserve_allows_small_admission() {
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let mut card = durable_engine(&store)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0);
+        card.dossier = None;
+        card.evidence_summary.clear();
+        let limit = 15 * 1024 * 1024;
+        card.evidence_summary = "x".repeat(limit - serde_json::to_vec(&card).unwrap().len());
+        commit_snapshot(
+            &store,
+            &PersistedEngineState {
+                cards: vec![card],
+                next_card_seq: 2,
+                ..Default::default()
+            },
+        );
+        let mut engine = durable_engine(&store);
+        engine
+            .reject_card("card-000001", "op", "transition into reserve", 1)
+            .unwrap();
+        let bytes = serde_json::to_vec(&engine.approval_cards()[0])
+            .unwrap()
+            .len();
+        assert!(bytes > limit && bytes <= contracts::table::MAX_PLATFORM_ITEM_BYTES);
+        engine.decide_now(incident()).await.unwrap();
+        let recovered = durable_engine(&store);
+        assert_eq!(recovered.approval_cards().len(), 2);
+        assert_eq!(
+            recovered.approval_cards()[0].status,
+            ApprovalCardStatus::Rejected
+        );
+        assert_eq!(recovered.pending_cards()[0].card_id, "card-000002");
+    }
+
+    #[tokio::test]
+    async fn full_pending_backlog_rejects_admission_but_allows_resolution() {
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let mut state = PersistedEngineState::default();
+        let mut card = durable_engine(&store)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0);
+        card.dossier = None;
+        for i in 1..=crate::MAX_RETAINED_CARDS {
+            card.card_id = format!("card-{i:06}");
+            state.cards.push(card.clone());
+        }
+        state.next_card_seq = state.cards.len() as u64 + 1;
+        commit_snapshot(&store, &state);
+        let mut engine = durable_engine(&store);
+        let err = engine.decide_now(incident()).await.unwrap_err();
+        assert!(err.to_string().contains(CAPACITY));
+        assert_eq!(engine.pending_cards().len(), crate::MAX_RETAINED_CARDS);
+        engine
+            .reject_card("card-000001", "operator", "dismiss", 1)
+            .unwrap();
+        engine
+            .approve_card("card-000002", "operator", 2)
+            .await
+            .unwrap();
+        let mut recovered = durable_engine(&store);
+        assert_eq!(
+            recovered.pending_cards().len(),
+            crate::MAX_RETAINED_CARDS - 2
+        );
+        recovered.decide_now(incident()).await.unwrap();
+        assert_eq!(
+            recovered.pending_cards().len(),
+            crate::MAX_RETAINED_CARDS - 1
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_backlog_survives_migration_crash_takeover_and_resolution() {
+        let table = MockCasPlatformTable::new();
+        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        let t = u64::MAX - 10000;
+        a.try_become_leader(t).unwrap();
+        let template = durable_engine(&a)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0);
+        let mut legacy = PersistedEngineState {
+            cards: vec![template],
+            next_card_seq: 2,
+            ..Default::default()
+        };
+        legacy.cards[0].evidence_summary = "x".repeat(4 * 1024 * 1024);
+        let key = (a.state_table, ENGINE_STATE_KEY.to_owned());
+        table
+            .items
+            .lock()
+            .retain(|(_, k), _| !k.starts_with("record/") && k != "engine-staging");
+        table.items.lock().insert(
+            key.clone(),
+            BTreeMap::from([
+                (
+                    STATE_PK_ATTR.into(),
+                    AttributeValue::S(ENGINE_STATE_KEY.into()),
+                ),
+                ("revision".into(), AttributeValue::N("1".into())),
+                (
+                    "payload".into(),
+                    AttributeValue::B(serde_json::to_vec(&legacy).unwrap()),
+                ),
+            ]),
+        );
+        let stale = a.capture(1).unwrap();
+        table.lose_ack.store(true, Ordering::Release);
+        assert!(a.commit(&stale, StateWrite::Snapshot(&legacy)).is_err());
+        assert_eq!(a.load_engine_state().unwrap().unwrap().1, legacy);
+        assert!(
+            table
+                .items
+                .lock()
+                .keys()
+                .any(|(_, k)| k.starts_with("record/"))
+        );
+        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+        b.try_become_leader(t + 1000).unwrap();
+        assert!(a.commit(&stale, StateWrite::Snapshot(&legacy)).is_err());
+        let mut backlog = legacy;
+        backlog.cards[0].evidence_summary = "z".repeat(14 * 1024 * 1024);
+        let mut other = backlog.cards[0].clone();
+        other.card_id = "card-000002".into();
+        other.evidence_summary = "y".repeat(3 * 1024 * 1024);
+        backlog.cards.push(other);
+        backlog.next_card_seq = 3;
+        backlog.cards[1].evidence_summary = "y".repeat(15 * 1024 * 1024);
+        assert_eq!(
+            b.commit(&b.capture(1).unwrap(), StateWrite::Snapshot(&backlog))
+                .unwrap_err(),
+            CAPACITY
+        );
+        assert_eq!(b.load_engine_state().unwrap().unwrap().0, 1);
+        backlog.cards[1].evidence_summary.truncate(3 * 1024 * 1024);
+        assert!(
+            serde_json::to_vec(&backlog).unwrap().len() > contracts::table::MAX_PLATFORM_ITEM_BYTES
+        );
+        let initial = allocation_counter::measure(|| commit_snapshot(&b, &backlog));
+        assert_eq!(b.load_engine_state().unwrap().unwrap().1, backlog);
+        let c = Arc::new(replica(&table, "c", Tier2ApprovalMode::ManualOnly));
+        c.try_become_leader(t + 2000).unwrap();
+        let mut engine = durable_engine(&c);
+        // Measure the entire public mutation including its fence, checkpoint,
+        // transaction, cleanup, and audit mirror. Only the smaller card changes.
+        let changed = allocation_counter::measure(|| {
+            engine.reject_card("card-000002", "op", "no", 1).unwrap();
+        });
+        let revision = c.load_engine_state().unwrap().unwrap().0;
+        let unchanged = allocation_counter::measure(|| {
+            c.commit_engine(&c.capture(revision).unwrap(), &engine)
+                .unwrap();
+        });
+        eprintln!("whole save migration={initial:?} changed={changed:?} unchanged={unchanged:?}");
+        assert!(changed.bytes_total < 32 * 1024 * 1024, "{changed:?}");
+        assert!(changed.bytes_max < 16 * 1024 * 1024, "{changed:?}");
+        assert!(unchanged.bytes_total < 128 * 1024, "{unchanged:?}");
+        engine.reload_from_durability().unwrap();
+        engine.approve_card("card-000001", "op", 2).await.unwrap();
+        let restored = durable_engine(&c);
+        assert!(restored.pending_cards().is_empty());
+        assert_eq!(
+            restored.approval_cards()[0].status,
+            ApprovalCardStatus::Approved
+        );
+        assert_eq!(
+            restored.approval_cards()[1].status,
+            ApprovalCardStatus::Rejected
+        );
+        let mut rows = table.items.lock();
+        assert_eq!(
+            rows[&(c.state_table, "engine-staging".into())]["payload"],
+            AttributeValue::B(b"[]".to_vec())
+        );
+        let live = PlatformTableAutopilotStore::committed_keys(&rows[&key]).unwrap();
+        let actual = rows
+            .keys()
+            .filter(|(id, k)| *id == c.state_table && k.starts_with("record/"))
+            .map(|(_, k)| k.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(actual, live, "missing or orphaned chunks after takeover");
+        let row = rows
+            .keys()
+            .find(|(_, k)| k.starts_with("record/"))
+            .unwrap()
+            .clone();
+        rows.remove(&row);
+        drop(rows);
+        assert!(c.load_engine_state().is_err());
     }
 
     #[test]

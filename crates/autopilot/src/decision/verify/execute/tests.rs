@@ -101,6 +101,7 @@ async fn run_rule(
     rule.action = action;
     let mut audit = AuditLog::new();
     let ctx = RuleEvalContext {
+        dispatch: None,
         rule: &rule,
         alert: &AlertEvent {
             event_id: "alert".into(),

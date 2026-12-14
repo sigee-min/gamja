@@ -1692,6 +1692,7 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     let ask_task = tokio::spawn(async move {
         ask_svc
             .ask(AskRequest {
+                request_id: None,
                 question: "Why are node-01 and node-02 degraded?".to_owned(),
                 context: Some("cluster healthy except node-01".to_owned()),
             })

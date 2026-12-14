@@ -338,16 +338,22 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "autopilot"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "blake3",
  "contracts",
+ "gamja-agent",
  "getrandom 0.4.4",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml",
  "transport",
  "url",
+ "volume",
 ]
 
 [[package]]

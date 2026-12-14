@@ -137,6 +137,7 @@ pub struct EvaluateAlertContext<'a> {
 /// Shared evaluation envelope passed across matched-rule execution, Tier-1 verification,
 /// and Tier-2 approval card issuance.
 pub(super) struct RuleEvalContext<'a> {
+    pub dispatch: Option<&'a mut crate::engine::outbox::Dispatch>,
     pub rule: &'a DecisionRule,
     pub alert: &'a AlertEvent,
     pub incident_id: &'a str,

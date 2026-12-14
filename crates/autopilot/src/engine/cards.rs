@@ -4,9 +4,10 @@ use super::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError,
     tier2_review::format_review_audit_detail,
 };
+#[cfg(test)]
+use crate::PersistedEngineState;
 use crate::{
     audit::AuditLog,
-    persistence::PersistedEngineState,
     playbooks::ExecutionContext,
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, check_maintenance_gate},
 };
@@ -20,6 +21,19 @@ struct CardDecisionParams<'a> {
     audit_status: &'a str,
     audit_detail: Option<String>,
     now_ms: u64,
+}
+
+impl HumanApprovalCard {
+    pub(crate) fn sequence(&self) -> Option<u64> {
+        self.card_id.strip_prefix("card-")?.parse().ok()
+    }
+
+    pub(crate) fn is_resolved(&self) -> bool {
+        matches!(
+            self.status,
+            ApprovalCardStatus::Approved | ApprovalCardStatus::Rejected
+        )
+    }
 }
 
 impl AutopilotEngine {
@@ -41,6 +55,8 @@ impl AutopilotEngine {
             .unwrap_or_default();
         self.attempt = None;
         self.revision = revision;
+        self.asks = state.asks;
+        self.outbox = state.outbox;
         self.coalescer =
             crate::coalescer::IncidentCoalescer::new(self.config().coalesce_window_secs);
         let (restored, status) = AuditLog::from_persisted_with_status(
@@ -52,7 +68,7 @@ impl AutopilotEngine {
         let min_next_seq = state
             .cards
             .iter()
-            .filter_map(|c| c.card_id.strip_prefix("card-")?.parse::<u64>().ok())
+            .filter_map(HumanApprovalCard::sequence)
             .max()
             .unwrap_or(0)
             .saturating_add(1);
@@ -125,24 +141,16 @@ impl AutopilotEngine {
         };
         let fence = self
             .attempt
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| AutopilotError::Unavailable("missing commit fence".into()))?;
-        let state = PersistedEngineState {
-            approval_window: Some(self.circuit_breaker.window.clone()),
-            cards: self
-                .cards
-                .iter()
-                .map(|card| card.as_ref().clone())
-                .collect(),
-            next_card_seq: self.next_card_seq,
-            prescriptions: self.decision.list_prescriptions(),
-            audit_entries: self.audit.entries().iter().cloned().collect(),
-            audit_checkpoint: self.audit.checkpoint(),
-        };
-        match store.commit(fence, crate::StateWrite::Snapshot(&state)) {
-            Ok(revision) => {
+        match store.commit_engine_with_retention(fence, self) {
+            Ok((revision, retained)) => {
                 self.revision = revision;
-                fence.revision = revision;
+                self.attempt = Some(crate::CommitFence {
+                    revision,
+                    ..fence.clone()
+                });
+                self.prune_cards_with_limit(retained);
                 // A successful decision can outlive its caller, including
                 // while the idempotent audit mirror is catching up.
                 if let Err(err) = self.validate_attempt(&self.attempt) {
@@ -150,6 +158,12 @@ impl AutopilotEngine {
                     return Err(err);
                 }
                 Ok(())
+            }
+            Err(err) if err == crate::persistence::CAPACITY => {
+                // Admission failed before publication. Restore the committed view
+                // so operators can still resolve an existing card.
+                self.reload_from_durability()?;
+                Err(AutopilotError::Unavailable(err))
             }
             Err(err) => {
                 // The decision may have committed. Block further mutations until reload.
@@ -791,6 +805,8 @@ mod tests {
             audit_entries: legacy.entries().iter().cloned().collect(),
             audit_checkpoint: AuditCheckpoint::default(),
             approval_window: None,
+            asks: Default::default(),
+            outbox: None,
         };
         let store = Arc::new(StubDurability {
             state: Some(persisted),
@@ -858,6 +874,8 @@ mod tests {
                     audit_entries: Vec::new(),
                     audit_checkpoint: bad_checkpoint,
                     approval_window: None,
+                    asks: Default::default(),
+                    outbox: None,
                 }),
                 fail_save: false,
             });
