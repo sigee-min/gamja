@@ -312,6 +312,51 @@ fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
 }
 
 #[test]
+fn serialized_catalog_time_survives_reversed_arrival_and_reopen() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("serialized.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    {
+        let store = open_test_store(&path, 64 << 20);
+        let early = BranchStore::with_clock(store.clone(), Arc::new(|| 1000), format.clone());
+        let late = BranchStore::with_clock(store, Arc::new(|| 2000), format.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> model::Result<()> {
+            let paused = scope.spawn(move || {
+                tx.send(()).unwrap();
+                wait.recv().unwrap();
+                early.put_main(b"k", b"last")
+            });
+            rx.recv().unwrap();
+            late.put_main(b"k", b"first")?;
+            late.put_main(b"k", b"tie")?;
+            release.send(()).unwrap();
+            let last = paused.join().unwrap()?;
+            assert_eq!(late.resolve_as_of(AsOfPoint::TimestampMs(2000))?, last);
+            Ok(())
+        })?;
+    }
+    let branches = BranchStore::new(Arc::new(Store::open(&[path], Limits::default())?), format);
+    let cut = AsOfPoint::TimestampMs(2000);
+    let id = BranchId::parse("clock")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns".into()),
+        as_of: Some(cut),
+        owner: None,
+    })?;
+    for view in [
+        branches.open_view(&BranchId::main(), Some(cut))?,
+        branches.open_view(&id, None)?,
+    ] {
+        assert_eq!(view.get(b"k")?.as_deref(), Some(b"last".as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
 fn open_historical_handle_survives_delete_recreate_and_prune() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let clock = Arc::new(AtomicU64::new(1000));

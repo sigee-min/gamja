@@ -15,7 +15,7 @@ use branch::{
     MAX_BRANCH_DEPTH,
     codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys::{self, HistoryChangeKind},
-    view::{get_branch_from_snapshot, resolve_as_of_snapshot},
+    view::{catalog_timestamp, get_branch_from_snapshot, resolve_as_of_snapshot},
 };
 use contracts::{
     branch::{
@@ -73,10 +73,10 @@ impl BranchStore {
                 .into(),
             ));
         }
-        let now_ms = self.now_ms();
         let _catalog_guard = lock_catalog();
         let _frontier = self.pin_cache.history_writer();
         let snap = self.store.snapshot()?;
+        let now_ms = catalog_timestamp(&snap, self.now_ms())?;
         let write_gen = contracts::branch_cow::next_history_generation(
             snap.generation(),
             read_main_last_write_gen_snap(&snap)?,
@@ -191,7 +191,6 @@ impl BranchStore {
             self.pin_cache.note_pin_deleted();
             return Err(err);
         }
-        let now_ms = timestamp();
         let _catalog_guard = lock_catalog();
         let _parent_guard = req
             .parent_branch
@@ -205,6 +204,7 @@ impl BranchStore {
                 return Err(err);
             }
         };
+        let now_ms = timestamp();
         let resolved_as_of_gen = match req.as_of {
             Some(AsOfPoint::Generation(g)) => {
                 match resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g)) {
@@ -249,7 +249,7 @@ impl BranchStore {
         };
         let base_timestamp_ms = match req.as_of {
             Some(AsOfPoint::TimestampMs(ts)) => ts,
-            _ => now_ms,
+            _ => catalog_timestamp(&snap, now_ms)?,
         };
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;

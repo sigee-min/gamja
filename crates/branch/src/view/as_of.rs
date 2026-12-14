@@ -41,30 +41,10 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
             }
             retained(snap, g)
         }
-        AsOfPoint::TimestampMs(ts) => {
-            // All indexes sort by (timestamp, generation). A live fork can
-            // be newer than the last independently retained timestamp.
-            let shared = latest_cut(snap, keys::TS, ts, keys::decode_branch_ts_key)?;
-            let fork = latest_cut(snap, keys::FORK_TS, ts, keys::decode_fork_timestamp_key)?;
-            // A deletion fence makes temporary writes invisible immediately,
-            // even if bounded cleanup is interrupted before its first batch.
-            let write = if fork.is_some() {
-                latest_cut(
-                    snap,
-                    keys::FORK_WRITE_TS,
-                    ts,
-                    keys::decode_fork_write_timestamp_key,
-                )?
-            } else {
-                None
-            };
-            shared
-                .max(fork)
-                .max(write)
-                .map(|(_, generation)| retained(snap, generation))
-                .transpose()?
-                .ok_or(Error::NotFound)
-        }
+        AsOfPoint::TimestampMs(ts) => timestamp_cut(snap, ts)?
+            .map(|(_, generation)| retained(snap, generation))
+            .transpose()?
+            .ok_or(Error::NotFound),
     }
 }
 
@@ -84,4 +64,30 @@ fn latest_cut(
         .filter(|(key, _)| key.starts_with(prefix))
         .map(|(key, _)| decode(key))
         .transpose()
+}
+
+/// Clamp a serialized catalog write to the newest visible cut, including
+/// live fork timestamps. Generation breaks ties after clock regression.
+pub fn catalog_timestamp(snap: &Snapshot, sampled: u64) -> Result<u64> {
+    Ok(timestamp_cut(snap, u64::MAX)?.map_or(sampled, |(last, _)| last.max(sampled)))
+}
+
+fn timestamp_cut(snap: &Snapshot, ts: u64) -> Result<Option<(u64, u64)>> {
+    // All indexes sort by (timestamp, generation). A live fork can
+    // be newer than the last independently retained timestamp.
+    let shared = latest_cut(snap, keys::TS, ts, keys::decode_branch_ts_key)?;
+    let fork = latest_cut(snap, keys::FORK_TS, ts, keys::decode_fork_timestamp_key)?;
+    // A deletion fence makes temporary writes invisible immediately,
+    // even if bounded cleanup is interrupted before its first batch.
+    let write = if fork.is_some() {
+        latest_cut(
+            snap,
+            keys::FORK_WRITE_TS,
+            ts,
+            keys::decode_fork_write_timestamp_key,
+        )?
+    } else {
+        None
+    };
+    Ok(shared.max(fork).max(write))
 }
