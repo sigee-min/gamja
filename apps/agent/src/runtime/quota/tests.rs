@@ -1,6 +1,9 @@
 use super::{files_port::subtree_copy_bytes, *};
 use contracts::{
-    files::{FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort},
+    files::{
+        FileKind, FileSetAttributes, FilesError, FilesNamespaceReadPort, FilesNamespaceWritePort,
+        FilesWriteIoPort,
+    },
     test_support::MemFiles,
 };
 use pool::QuotaScope;

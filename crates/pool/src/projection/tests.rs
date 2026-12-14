@@ -869,7 +869,10 @@ fn projection_ref_binary_codec_roundtrips_and_rejects_corrupt_or_legacy_json() -
 #[test]
 fn projected_posix_outcomes_reach_files_port_as_typed_errors() -> Result<()> {
     use contracts::{
-        files::{FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort},
+        files::{
+            FileKind, FileSetAttributes, FilesError, FilesNamespaceReadPort,
+            FilesNamespaceWritePort, FilesReadIoPort, FilesWriteIoPort,
+        },
         unified_view::ProjectedFilesAdapter,
     };
 

@@ -4,8 +4,9 @@ use super::{base_cfg, test_pki};
 use contracts::{
     containers::{Create, Directory, Kind as ContainerKind},
     files::{
-        EntryCondition, FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort,
-        FilesTreePort, TreeEditKind, TreeEditRequest, TreeEntrySpec,
+        EntryCondition, FileKind, FileSetAttributes, FilesError, FilesNamespaceReadPort,
+        FilesNamespaceWritePort, FilesTreePort, FilesWriteIoPort, TreeEditKind, TreeEditRequest,
+        TreeEntrySpec,
     },
     ops::{QuotaRule, TenantQuota},
 };

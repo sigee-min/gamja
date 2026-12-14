@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
-//! [`FilesIoPort`] implementation for [`ProjectedFilesAdapter`].
+//! Read and write I/O implementation for [`ProjectedFilesAdapter`].
 
 use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES};
 use crate::{
     FileProperty,
     files::{
-        EntryCondition, FileAttributes, FileKind, FilesError, FilesIoPort, FilesMetaPort,
-        FilesResult, MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
+        EntryCondition, FileAttributes, FileKind, FilesError, FilesNamespaceReadPort,
+        FilesReadIoPort, FilesResult, FilesWriteIoPort, MAX_WRITE_GROUP_OPS, WriteGroupError,
+        WriteOp, WriteSlice,
     },
     unified_view::{ProjectedInodeKind, ProjectionActor},
 };
@@ -29,16 +30,7 @@ impl ProjectedFilesAdapter {
     }
 }
 
-impl FilesIoPort for ProjectedFilesAdapter {
-    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        self.ensure_writable()?;
-        let attrs = self.getattr(inode)?;
-        if attrs.kind != FileKind::File {
-            return Err(FilesError::IsDirectory);
-        }
-        Ok(())
-    }
-
+impl FilesReadIoPort for ProjectedFilesAdapter {
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
         let mut cursor = Cursor::new(output);
         let len = cursor.get_ref().len() as u64;
@@ -89,6 +81,17 @@ impl FilesIoPort for ProjectedFilesAdapter {
                 output,
             )
             .map_err(FilesError::from)
+    }
+}
+
+impl FilesWriteIoPort for ProjectedFilesAdapter {
+    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+        self.ensure_writable()?;
+        let attrs = self.getattr(inode)?;
+        if attrs.kind != FileKind::File {
+            return Err(FilesError::IsDirectory);
+        }
+        Ok(())
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {

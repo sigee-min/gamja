@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
-//! [`FilesMetaPort`] implementation for [`ProjectedFilesAdapter`].
+//! Namespace and handle implementation for [`ProjectedFilesAdapter`].
 
 use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES, helpers::to_file_attributes};
 use crate::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS, NameDirPage, ROOT_INODE,
+        FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
+        FilesResult, MAX_WRITE_GROUP_OPS, NameDirPage, ROOT_INODE,
     },
     unified_view::ProjectionActor,
 };
@@ -41,7 +42,7 @@ impl ProjectedFilesAdapter {
     }
 }
 
-impl FilesMetaPort for ProjectedFilesAdapter {
+impl FilesNamespaceReadPort for ProjectedFilesAdapter {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
             export_id: self.export_id,
@@ -99,6 +100,13 @@ impl FilesMetaPort for ProjectedFilesAdapter {
         self.readdir_by_names(directory, after_name, limit)
     }
 
+    fn readlink(&self, inode: u64) -> FilesResult<String> {
+        let _ = self.getattr(inode)?;
+        Err(FilesError::invalid("projected inode is not a symlink"))
+    }
+}
+
+impl FilesNamespaceWritePort for ProjectedFilesAdapter {
     fn create(
         &self,
         directory: u64,
@@ -246,11 +254,6 @@ impl FilesMetaPort for ProjectedFilesAdapter {
         Ok(())
     }
 
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        let _ = self.getattr(inode)?;
-        Err(FilesError::invalid("projected inode is not a symlink"))
-    }
-
     fn link(&self, inode: u64, _directory: u64, _name: &str) -> FilesResult<()> {
         self.ensure_writable()?;
         let _ = self.getattr(inode)?;
@@ -258,7 +261,9 @@ impl FilesMetaPort for ProjectedFilesAdapter {
             "hard links are not supported in projected overlays",
         ))
     }
+}
 
+impl FilesHandlePort for ProjectedFilesAdapter {
     fn open(&self, inode: u64) -> FilesResult<()> {
         let _ = self.getattr(inode)?;
         Ok(())

@@ -8,9 +8,11 @@ use contracts::{
     BlobPort, NamespacePort,
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
-        FilesTreePort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS, NameDirPage,
-        PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
+        FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
+        FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
+        FilesWriteIoPort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS,
+        NameDirPage, PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp,
+        WriteSlice,
     },
 };
 use std::{
@@ -18,7 +20,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort for FileSystem<M, B> {
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesNamespaceReadPort
+    for FileSystem<M, B>
+{
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
             export_id: self.export_id()?,
@@ -65,6 +69,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
             .map_err(FilesError::from)
     }
 
+    fn readlink(&self, inode: u64) -> FilesResult<String> {
+        self.readlink(inode).map_err(FilesError::from)
+    }
+}
+
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesNamespaceWritePort
+    for FileSystem<M, B>
+{
     fn create(
         &self,
         directory: u64,
@@ -126,14 +138,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         self.setattr(inode, attributes).map_err(FilesError::from)
     }
 
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        self.readlink(inode).map_err(FilesError::from)
-    }
-
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
         self.link(inode, directory, name).map_err(FilesError::from)
     }
+}
 
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesHandlePort
+    for FileSystem<M, B>
+{
     fn open(&self, inode: u64) -> FilesResult<()> {
         self.open_inode(inode).map_err(FilesError::from)
     }
@@ -143,11 +155,9 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
     }
 }
 
-impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for FileSystem<M, B> {
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.commit(inode, offset, count).map_err(FilesError::from)
-    }
-
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesReadIoPort
+    for FileSystem<M, B>
+{
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
         self.read(inode, offset, output).map_err(FilesError::from)
     }
@@ -162,6 +172,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
     ) -> FilesResult<usize> {
         self.read_version(inode, generation, change, offset, output)
             .map_err(FilesError::from)
+    }
+}
+
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesWriteIoPort
+    for FileSystem<M, B>
+{
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        self.commit(inode, offset, count).map_err(FilesError::from)
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {

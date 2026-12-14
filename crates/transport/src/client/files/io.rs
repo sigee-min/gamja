@@ -4,8 +4,8 @@ use super::{
 };
 use crate::wire::files as files_wire;
 use contracts::files::{
-    EntryCondition, FileAttributes, FileProperty, FilesError, FilesIoPort, FilesResult,
-    MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
+    EntryCondition, FileAttributes, FileProperty, FilesError, FilesReadIoPort, FilesResult,
+    FilesWriteIoPort, MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
 };
 use std::io::{Cursor, Read, Write};
 
@@ -29,18 +29,7 @@ impl FilesClient {
     }
 }
 
-impl FilesIoPort for FilesClient {
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.call_json(
-            files_wire::CMD_COMMIT,
-            &files_wire::CommitReq {
-                inode,
-                offset,
-                count,
-            },
-        )
-    }
-
+impl FilesReadIoPort for FilesClient {
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
         let mut cursor = Cursor::new(output);
         let copied = self.read_stream(
@@ -81,6 +70,19 @@ impl FilesIoPort for FilesClient {
         output: &mut dyn Write,
     ) -> FilesResult<u64> {
         read_files_stream(&self.connection, inode, version, offset, length, output)
+    }
+}
+
+impl FilesWriteIoPort for FilesClient {
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+        self.call_json(
+            files_wire::CMD_COMMIT,
+            &files_wire::CommitReq {
+                inode,
+                offset,
+                count,
+            },
+        )
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {

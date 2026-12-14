@@ -12,7 +12,10 @@ use contracts::{
     MAX_OBJECT_BATCH,
     agent::{PromotePeer, PromoteTermRequest},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort, ROOT_INODE},
+    files::{
+        FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
+        FilesWriteIoPort, ROOT_INODE,
+    },
     ops::{QuotaRule, TenantQuota, quota_dataset_bytes_key},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };

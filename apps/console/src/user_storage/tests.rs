@@ -163,7 +163,7 @@ struct StubFiles {
 fn attrs(inode: u64, kind: &str, size: u64, sec: i64) -> FileAttributes {
     serde_json::from_str(&format!(r#"{{"inode":{inode},"generation":1,"kind":"{kind}","size":{size},"mode":420,"uid":0,"gid":0,"nlink":1,"change":1,"atime":{{"seconds":0,"nanos":0}},"mtime":{{"seconds":{sec},"nanos":0}},"ctime":{{"seconds":0,"nanos":0}},"exclusive_verifier":null}}"#)).unwrap()
 }
-impl FilesMetaPort for StubFiles {
+impl FilesNamespaceReadPort for StubFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.export_calls.fetch_add(1, Ordering::AcqRel);
         if self.fail_export {
@@ -206,17 +206,28 @@ impl FilesMetaPort for StubFiles {
             eof: true,
         })
     }
+    stub_err! { FilesError::NotFound; fn lookup(u64, &str) -> FilesResult<u64>; fn parent(u64) -> FilesResult<u64>; fn readlink(u64) -> FilesResult<String>; }
+}
+
+impl FilesNamespaceWritePort for StubFiles {
+    stub_err! { FilesError::ReadOnly; fn create(u64, &str, FileKind, &FileSetAttributes, Option<[u8; 8]>) -> FilesResult<u64>; fn remove(u64, &str) -> FilesResult<()>; fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()>; fn rename(u64, &str, u64, &str) -> FilesResult<()>; fn rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> FilesResult<()>; fn setattr(u64, &FileSetAttributes) -> FilesResult<()>; fn link(u64, u64, &str) -> FilesResult<()>; }
+}
+
+impl FilesHandlePort for StubFiles {
     ret_stub! {
         fn open(u64) -> FilesResult<()> = (); fn close(u64) -> FilesResult<()> = ();
     }
-    stub_err! { FilesError::NotFound; fn lookup(u64, &str) -> FilesResult<u64>; fn parent(u64) -> FilesResult<u64>; fn readlink(u64) -> FilesResult<String>; }
-    stub_err! { FilesError::ReadOnly; fn create(u64, &str, FileKind, &FileSetAttributes, Option<[u8; 8]>) -> FilesResult<u64>; fn remove(u64, &str) -> FilesResult<()>; fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()>; fn rename(u64, &str, u64, &str) -> FilesResult<()>; fn rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> FilesResult<()>; fn setattr(u64, &FileSetAttributes) -> FilesResult<()>; fn link(u64, u64, &str) -> FilesResult<()>; }
 }
-impl FilesIoPort for StubFiles {
+
+impl FilesReadIoPort for StubFiles {
     stub_err! { FilesError::NotFound; fn read(u64, u64, &mut [u8]) -> FilesResult<usize>; fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize>; }
+}
+
+impl FilesWriteIoPort for StubFiles {
     stub_err! { FilesError::ReadOnly; fn commit(u64, u64, u32) -> FilesResult<()>; fn write(u64, u64, &[u8]) -> FilesResult<usize>; fn write_checked(u64, u64, u64, u64, &[u8]) -> FilesResult<usize>; fn replace_file(u64, &str, EntryCondition, &[u8], Option<&[contracts::FileProperty]>, &mut dyn Read) -> FilesResult<FileAttributes>; }
     stub_err! { WriteGroupError::Failed { error: FilesError::ReadOnly }; fn write_group(&[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError>; }
 }
+
 impl FilesPropertyPort for StubFiles {
     ret_stub! { fn properties_get(u64) -> FilesResult<Vec<contracts::FileProperty>> = vec![]; }
     stub_err! { FilesError::ReadOnly; fn properties_patch(u64, &str, EntryCondition, &[PropertyChange]) -> FilesResult<FileAttributes>; }

@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_types)]
 use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
-    files::{FileKind, FileSetAttributes, FilesMetaPort},
+    files::{FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort},
     security_shield::QuarantinedPrincipal,
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
@@ -1351,7 +1351,7 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
             None,
         )
         .unwrap();
-    contracts::files::FilesIoPort::write(&*root_files, existing_ino, 0, b"seed-data").unwrap();
+    contracts::files::FilesWriteIoPort::write(&*root_files, existing_ino, 0, b"seed-data").unwrap();
 
     let share = Container {
         kind: ContainerKind::Share,

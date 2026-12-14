@@ -2,12 +2,13 @@ use super::FilesClient;
 use crate::wire::files as files_wire;
 use contracts::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
-    MAX_DIR_PAGE_LIMIT, NameDirPage, PropertyChange, TreeEditRequest,
+    FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
+    FilesPropertyPort, FilesResult, FilesTreePort, MAX_DIR_PAGE_LIMIT, NameDirPage, PropertyChange,
+    TreeEditRequest,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
-impl FilesMetaPort for FilesClient {
+impl FilesNamespaceReadPort for FilesClient {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.call_empty(files_wire::CMD_EXPORT_INFO)
     }
@@ -79,6 +80,12 @@ impl FilesMetaPort for FilesClient {
         )
     }
 
+    fn readlink(&self, inode: u64) -> FilesResult<String> {
+        self.call_u64(files_wire::CMD_READLINK, inode)
+    }
+}
+
+impl FilesNamespaceWritePort for FilesClient {
     fn create(
         &self,
         directory: u64,
@@ -176,10 +183,6 @@ impl FilesMetaPort for FilesClient {
         )
     }
 
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        self.call_u64(files_wire::CMD_READLINK, inode)
-    }
-
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
         self.call_json(
             files_wire::CMD_LINK,
@@ -190,7 +193,9 @@ impl FilesMetaPort for FilesClient {
             },
         )
     }
+}
 
+impl FilesHandlePort for FilesClient {
     fn open(&self, inode: u64) -> FilesResult<()> {
         self.call_u64(files_wire::CMD_OPEN, inode)
     }

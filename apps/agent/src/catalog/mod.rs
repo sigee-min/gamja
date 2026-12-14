@@ -34,7 +34,7 @@ use arc_swap::ArcSwap;
 use contracts::{
     ObjectService,
     containers::{Container, Kind, UploadActivity},
-    files::{FilesError, FilesMetaPort, FilesPort},
+    files::{FilesError, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPort},
 };
 use kv_store::{CatalogKv, KvCondition, KvMutation};
 use model::{CachePadded, DatasetId, Error, Result};

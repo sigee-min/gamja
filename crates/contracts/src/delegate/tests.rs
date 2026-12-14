@@ -655,8 +655,9 @@ fn routed_delegation_dispatches_by_dataset() -> Result<()> {
 mod files_delegate_tests {
     use crate::files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-        FilesResult, FilesTreePort, NameDirPage, PropertyChange, TreeEditKind, TreeEditRequest,
+        FileTime, FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
+        FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
+        FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditKind, TreeEditRequest,
         TreeEntrySpec, WriteGroupError, WriteOp, WriteSlice,
     };
     use std::{
@@ -684,7 +685,7 @@ mod files_delegate_tests {
         }
     }
 
-    impl FilesMetaPort for DummyFiles {
+    impl FilesNamespaceReadPort for DummyFiles {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
             Ok(FilesExportInfo {
                 export_id: [7; 16],
@@ -728,6 +729,12 @@ mod files_delegate_tests {
                 eof: true,
             })
         }
+        fn readlink(&self, _inode: u64) -> FilesResult<String> {
+            Ok("target".into())
+        }
+    }
+
+    impl FilesNamespaceWritePort for DummyFiles {
         fn create(
             &self,
             _directory: u64,
@@ -772,12 +779,12 @@ mod files_delegate_tests {
         fn setattr(&self, _inode: u64, _attributes: &FileSetAttributes) -> FilesResult<()> {
             Ok(())
         }
-        fn readlink(&self, _inode: u64) -> FilesResult<String> {
-            Ok("target".into())
-        }
         fn link(&self, _inode: u64, _directory: u64, _name: &str) -> FilesResult<()> {
             Ok(())
         }
+    }
+
+    impl FilesHandlePort for DummyFiles {
         fn open(&self, _inode: u64) -> FilesResult<()> {
             Ok(())
         }
@@ -786,10 +793,7 @@ mod files_delegate_tests {
         }
     }
 
-    impl FilesIoPort for DummyFiles {
-        fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-            Ok(())
-        }
+    impl FilesReadIoPort for DummyFiles {
         fn read(&self, _inode: u64, _offset: u64, output: &mut [u8]) -> FilesResult<usize> {
             let n = output.len().min(2);
             output[..n].copy_from_slice(&b"ok"[..n]);
@@ -804,6 +808,12 @@ mod files_delegate_tests {
             output: &mut [u8],
         ) -> FilesResult<usize> {
             self.read(inode, offset, output)
+        }
+    }
+
+    impl FilesWriteIoPort for DummyFiles {
+        fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+            Ok(())
         }
         fn write(&self, _inode: u64, _offset: u64, input: &[u8]) -> FilesResult<usize> {
             Ok(input.len())
@@ -876,6 +886,11 @@ mod files_delegate_tests {
     }
 
     impl GuardedFiles {
+        fn backend(&self) -> &DummyFiles {
+            assert!(!self.blocked, "denied request reached the backend");
+            &self.inner
+        }
+
         fn check(&self) -> FilesResult<()> {
             if self.blocked {
                 Err(FilesError::Permission)
@@ -885,24 +900,37 @@ mod files_delegate_tests {
         }
     }
 
-    impl FilesMetaPort for GuardedFiles {
-        crate::delegate_files_meta_port!(self => self.inner; export_info, close);
-        crate::delegate_files_meta_port!(self => guard self.check() => self.inner;
-            getattr, lookup, parent, readdir, readdir_names, create, remove, remove_checked,
-            rename, rename_checked, setattr, readlink, link, open,
+    impl FilesNamespaceReadPort for GuardedFiles {
+        crate::delegate_files_namespace_read_port!(self => self.inner; export_info);
+        crate::delegate_files_namespace_read_port!(
+            self => guard self.check() => *self.backend();
+            getattr, lookup, parent, readdir, readdir_plus, readdir_names, readlink
         );
     }
 
-    impl FilesIoPort for GuardedFiles {
-        crate::delegate_files_io_port!(self => guard self.check() => self.inner; all);
+    impl FilesNamespaceWritePort for GuardedFiles {
+        crate::delegate_files_namespace_write_port!(self => guard self.check() => *self.backend(); all);
+    }
+
+    impl FilesHandlePort for GuardedFiles {
+        crate::delegate_files_handle_port!(self => self.inner; close);
+        crate::delegate_files_handle_port!(self => guard self.check() => *self.backend(); open);
+    }
+
+    impl FilesReadIoPort for GuardedFiles {
+        crate::delegate_files_read_io_port!(self => guard self.check() => *self.backend(); all);
+    }
+
+    impl FilesWriteIoPort for GuardedFiles {
+        crate::delegate_files_write_io_port!(self => guard self.check() => *self.backend(); all);
     }
 
     impl FilesPropertyPort for GuardedFiles {
-        crate::delegate_files_property_port!(self => guard self.check() => self.inner; all);
+        crate::delegate_files_property_port!(self => guard self.check() => *self.backend(); all);
     }
 
     impl FilesTreePort for GuardedFiles {
-        crate::delegate_files_tree_port!(self => guard self.check() => self.inner; all);
+        crate::delegate_files_tree_port!(self => guard self.check() => *self.backend(); all);
     }
 
     struct FallibleFiles {
@@ -915,12 +943,26 @@ mod files_delegate_tests {
         }
     }
 
-    impl FilesMetaPort for FallibleFiles {
-        crate::delegate_files_meta_port!(self => try self.current(); all);
+    impl FilesNamespaceReadPort for FallibleFiles {
+        crate::delegate_files_namespace_read_port!(self => try self.current(); all);
     }
-    impl FilesIoPort for FallibleFiles {
-        crate::delegate_files_io_port!(self => try self.current(); all);
+
+    impl FilesNamespaceWritePort for FallibleFiles {
+        crate::delegate_files_namespace_write_port!(self => try self.current(); all);
     }
+
+    impl FilesHandlePort for FallibleFiles {
+        crate::delegate_files_handle_port!(self => try self.current(); all);
+    }
+
+    impl FilesReadIoPort for FallibleFiles {
+        crate::delegate_files_read_io_port!(self => try self.current(); all);
+    }
+
+    impl FilesWriteIoPort for FallibleFiles {
+        crate::delegate_files_write_io_port!(self => try self.current(); all);
+    }
+
     impl FilesPropertyPort for FallibleFiles {
         crate::delegate_files_property_port!(self => try self.current(); all);
     }
@@ -993,6 +1035,12 @@ mod files_delegate_tests {
 
         let stale = FallibleFiles { inner: None };
         assert_eq!(stale.export_info(), Err(FilesError::Stale));
+        assert_eq!(
+            stale.write_group_slices(&[]),
+            Err(WriteGroupError::Failed {
+                error: FilesError::Stale
+            })
+        );
         assert_eq!(
             stale.write_group(&[]),
             Err(WriteGroupError::Failed {

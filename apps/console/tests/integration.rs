@@ -20,7 +20,7 @@ use contracts::{
     ObjectService,
     controller::{AuditListReply, verify_audit_chain},
     events::HookDlqEntry,
-    files::FilesMetaPort,
+    files::FilesNamespaceReadPort,
     security_shield::{ShieldPolicy, ShieldStatusReply},
     table::{
         AttributeValue, Item, PutItemReq, ReturnValues, TableTelemetrySummary,

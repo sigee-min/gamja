@@ -1,23 +1,14 @@
 #![forbid(unsafe_code)]
-//! Fine-grained Level-2 ISP capability sub-ports for [`super::FilesPort`].
+//! Independent capabilities composing [`super::FilesPort`].
+//! Wrapping a read-only provider does not grant write access.
 //!
-//! Further segregates [`super::FilesMetaPort`] (16 methods) and [`super::FilesIoPort`]
-//! (9 methods) into single-responsibility capability boundaries:
-//! - [`FilesNamespaceReadPort`]: export metadata, `getattr`, `lookup`, `parent`, `readdir`,
-//!   `readdir_names`, and `readlink`.
-//! - [`FilesNamespaceWritePort`]: `create`, `remove`, `remove_checked`, `rename`,
-//!   `rename_checked`, `setattr`, and `link`.
-//! - [`FilesHandlePort`]: open-handle reference tracking (`open`, `close`).
-//! - [`FilesReadIoPort`]: unversioned, version-checked, and streaming byte reads.
-//! - [`FilesWriteIoPort`]: `commit`, durable writes, version-checked writes, atomic streaming
-//!   file replacement, and atomic multi-inode write groups.
-//!
-//! Together with [`super::FilesPropertyPort`] and [`super::FilesTreePort`], every existing
-//! [`super::FilesMetaPort`] / [`super::FilesIoPort`] / [`super::FilesPort`] implementor
-//! automatically satisfies the corresponding fine-grained sub-ports via blanket
-//! implementations.
-
-mod blanket;
+//! ```compile_fail,E0277
+//! use contracts::files::{FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort};
+//! use std::sync::Arc;
+//! fn read_only<T: FilesNamespaceReadPort + FilesReadIoPort>(files: Arc<T>) {
+//!     FilesWriteIoPort::write(&files, 7, 0, b"data").unwrap();
+//! }
+//! ```
 
 use super::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
@@ -25,7 +16,7 @@ use super::{
 };
 use std::io::{Read, Write};
 
-pub(super) fn stream_read_chunks<F>(
+fn stream_read_chunks<F>(
     offset: u64,
     length: u64,
     output: &mut dyn Write,
@@ -51,7 +42,7 @@ where
     Ok(copied)
 }
 
-pub(super) fn write_slices_to_owned(ops: &[WriteSlice<'_>]) -> Vec<WriteOp> {
+fn write_slices_to_owned(ops: &[WriteSlice<'_>]) -> Vec<WriteOp> {
     ops.iter()
         .map(|op| WriteOp {
             inode: op.inode,

@@ -18,8 +18,9 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
-        FilesTreePort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+        FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
+        FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
+        FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
@@ -203,7 +204,7 @@ impl RecordingFiles {
     }
 }
 
-impl FilesMetaPort for RecordingFiles {
+impl FilesNamespaceReadPort for RecordingFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         Ok(FilesExportInfo {
@@ -236,6 +237,12 @@ impl FilesMetaPort for RecordingFiles {
     ) -> FilesResult<NameDirPage> {
         Err(FilesError::NotFound)
     }
+    fn readlink(&self, _inode: u64) -> FilesResult<String> {
+        Err(FilesError::NotFound)
+    }
+}
+
+impl FilesNamespaceWritePort for RecordingFiles {
     fn create(
         &self,
         _dir: u64,
@@ -269,12 +276,12 @@ impl FilesMetaPort for RecordingFiles {
     fn setattr(&self, _inode: u64, _attrs: &FileSetAttributes) -> FilesResult<()> {
         Err(FilesError::ReadOnly)
     }
-    fn readlink(&self, _inode: u64) -> FilesResult<String> {
-        Err(FilesError::NotFound)
-    }
     fn link(&self, _inode: u64, _dir: u64, _name: &str) -> FilesResult<()> {
         Err(FilesError::ReadOnly)
     }
+}
+
+impl FilesHandlePort for RecordingFiles {
     fn open(&self, _inode: u64) -> FilesResult<()> {
         Ok(())
     }
@@ -283,10 +290,7 @@ impl FilesMetaPort for RecordingFiles {
     }
 }
 
-impl FilesIoPort for RecordingFiles {
-    fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        Ok(())
-    }
+impl FilesReadIoPort for RecordingFiles {
     fn read(&self, _inode: u64, _offset: u64, _out: &mut [u8]) -> FilesResult<usize> {
         Ok(0)
     }
@@ -309,6 +313,12 @@ impl FilesIoPort for RecordingFiles {
         _out: &mut dyn Write,
     ) -> FilesResult<u64> {
         Ok(0)
+    }
+}
+
+impl FilesWriteIoPort for RecordingFiles {
+    fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+        Ok(())
     }
     fn write(&self, _inode: u64, _offset: u64, _input: &[u8]) -> FilesResult<usize> {
         Err(FilesError::ReadOnly)

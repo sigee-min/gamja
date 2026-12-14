@@ -5,8 +5,9 @@ use super::{AgentQuotaRuntime, QuotaCountingReader, signed_delta};
 use contracts::{
     FileProperty,
     files::{
-        EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesIoPort,
-        FilesMetaPort, FilesPort, FilesPropertyPort, FilesResult, FilesTreePort, TreeEditKind,
+        EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesHandlePort,
+        FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPort, FilesPropertyPort,
+        FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort, TreeEditKind,
         TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
@@ -198,12 +199,11 @@ impl QuotaFilesPort {
     }
 }
 
-impl FilesMetaPort for QuotaFilesPort {
-    contracts::delegate_files_meta_port!(self => self.inner;
-        namespace_read,
-        handle,
-    );
+impl FilesNamespaceReadPort for QuotaFilesPort {
+    contracts::delegate_files_namespace_read_port!(self => self.inner; all);
+}
 
+impl FilesNamespaceWritePort for QuotaFilesPort {
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
         let owner = self
@@ -344,12 +344,16 @@ impl FilesMetaPort for QuotaFilesPort {
     }
 }
 
-impl FilesIoPort for QuotaFilesPort {
-    contracts::delegate_files_io_port!(self => self.inner;
-        read_io,
-        commit,
-    );
+impl FilesHandlePort for QuotaFilesPort {
+    contracts::delegate_files_handle_port!(self => self.inner; all);
+}
 
+impl FilesReadIoPort for QuotaFilesPort {
+    contracts::delegate_files_read_io_port!(self => self.inner; all);
+}
+
+impl FilesWriteIoPort for QuotaFilesPort {
+    contracts::delegate_files_write_io_port!(self => self.inner; commit);
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
         self.admit_single_write(inode, offset, input.len(), || {
             self.inner.write(inode, offset, input)
