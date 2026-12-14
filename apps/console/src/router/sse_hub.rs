@@ -10,35 +10,22 @@
 //! gap (`after_seq`) and the next event's ID (`resume_seq`). The frame has no
 //! SSE ID of its own, so only an outbox record advances the client's cursor.
 
-use super::codec::{RouterBoxBody as BoxBody, apply_security_headers};
+use super::{codec::RouterBoxBody as BoxBody, sse};
 use crate::ops_proxy::ports::OpsEventsBackend;
 use bytes::Bytes;
 use contracts::events::OutboxEventRecord;
-use http::{HeaderValue, Response};
+use http::Response;
 use http_body_util::Full;
-use hyper::body::Frame;
-use model::{BoundedRing, Error, JitterSchedule, Result};
+use model::{BoundedRing, JitterSchedule, Result};
 use parking_lot::Mutex;
 use std::{
-    convert::Infallible,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{Notify, broadcast, mpsc, watch};
-
-/// Maximum concurrent Console SSE subscribers (strictly `<= 25%` of `MAX_CONSOLE_CONNS`
-/// so long-lived event streams can never starve REST/login API connections).
-pub(super) const MAX_SSE_SUBSCRIBERS: usize = 128;
-
-const _: () = assert!(
-    MAX_SSE_SUBSCRIBERS * 4 <= super::MAX_CONSOLE_CONNS,
-    "SSE subscriber cap must remain <= 25% of MAX_CONSOLE_CONNS"
-);
+use tokio::sync::{Notify, broadcast, watch};
 
 const BROADCAST_CAPACITY: usize = 256;
 const REPLAY_CAPACITY: usize = 128;
@@ -54,9 +41,9 @@ pub(super) struct OutboxSseHub {
     replay: Mutex<BoundedRing<Arc<OutboxEventRecord>>>,
     high_water_seq: AtomicU64,
     replay_evicted: AtomicBool,
-    active_subscribers: AtomicUsize,
+    active_subscribers: Arc<AtomicUsize>,
     poller_running: AtomicBool,
-    idle_notify: Notify,
+    idle_notify: Arc<Notify>,
     stopping: watch::Receiver<bool>,
     poll_interval: Duration,
     keepalive_interval: Duration,
@@ -85,9 +72,9 @@ impl OutboxSseHub {
             replay: Mutex::new(BoundedRing::with_preallocated(REPLAY_CAPACITY)),
             high_water_seq: AtomicU64::new(0),
             replay_evicted: AtomicBool::new(false),
-            active_subscribers: AtomicUsize::new(0),
+            active_subscribers: Arc::default(),
             poller_running: AtomicBool::new(false),
-            idle_notify: Notify::new(),
+            idle_notify: Arc::default(),
             stopping,
             poll_interval,
             keepalive_interval,
@@ -97,57 +84,42 @@ impl OutboxSseHub {
     /// Snapshot mode (`?once=1`): returns one immediate bounded batch and closes cleanly
     /// without starting the background poller.
     pub(super) async fn snapshot_once(&self, since_seq: u64) -> Result<Response<BoxBody>> {
-        if self.active_subscribers.load(Ordering::Acquire) >= MAX_SSE_SUBSCRIBERS {
-            return Err(subscriber_limit_error());
-        }
         let records = fetch_outbox_batch(&self.ops, since_seq, POLL_BATCH_LIMIT).await;
-        let mut payload = String::new();
-        if records.is_empty() {
-            payload.push_str(": connected\n\n");
-        } else {
-            for rec in &records {
-                if let Ok(json_line) = serde_json::to_string(rec) {
-                    payload.push_str(&format!(
-                        "id: {}\nevent: cloudevent\ndata: {}\n\n",
-                        rec.seq, json_line
-                    ));
-                }
-            }
-            if payload.is_empty() {
-                payload.push_str(": connected\n\n");
-            }
+        let mut payload = Vec::new();
+        for frame in records.iter().filter_map(format_sse_record) {
+            payload.extend_from_slice(&frame);
         }
-        Ok(sse_response(BoxBody::new(Full::new(Bytes::from(payload)))))
+        if payload.is_empty() {
+            payload.extend_from_slice(&sse::CONNECTED);
+        }
+        Ok(sse::response(BoxBody::new(Full::new(Bytes::from(payload)))))
     }
 
     /// Long-lived SSE subscription backed by the single shared on-demand poller.
     pub(super) fn subscribe(self: &Arc<Self>, since_seq: u64) -> Result<Response<BoxBody>> {
-        let guard = SubscriberGuard::try_acquire(Arc::clone(self))?;
+        let (frames, response) = sse::subscribe(
+            self.active_subscribers.clone(),
+            Some(self.idle_notify.clone()),
+            CLIENT_FRAME_CHANNEL_CAP,
+            self.stopping.clone(),
+        )?;
         // Subscribe to broadcast BEFORE reading the replay buffer to eliminate any gap
         // between replayed history and live pushed events.
         let rx = self.tx.subscribe();
         self.ensure_poller_running();
         let (needs_initial_catchup, replayed) = self.snapshot_replay(since_seq);
 
-        let (frame_tx, frame_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(
-            CLIENT_FRAME_CHANNEL_CAP,
-        );
         let forwarder = SubscriberForwarder {
             hub: Arc::clone(self),
             rx,
-            frame_tx,
-            stopping: self.stopping.clone(),
+            frames,
             since_seq,
             needs_initial_catchup,
             replayed,
         };
         tokio::spawn(forwarder.run());
 
-        let stream = ReceiverFrameStream {
-            rx: frame_rx,
-            _guard: Some(guard),
-        };
-        Ok(sse_response(BoxBody::new(stream)))
+        Ok(response)
     }
 
     fn snapshot_replay(&self, since_seq: u64) -> (bool, Vec<Arc<OutboxEventRecord>>) {
@@ -267,30 +239,6 @@ impl OutboxSseHub {
     }
 }
 
-struct SubscriberGuard {
-    hub: Arc<OutboxSseHub>,
-}
-
-impl SubscriberGuard {
-    fn try_acquire(hub: Arc<OutboxSseHub>) -> Result<Self> {
-        hub.active_subscribers
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < MAX_SSE_SUBSCRIBERS).then_some(current + 1)
-            })
-            .map_err(|_| subscriber_limit_error())?;
-        Ok(Self { hub })
-    }
-}
-
-impl Drop for SubscriberGuard {
-    fn drop(&mut self) {
-        let prev = self.hub.active_subscribers.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 {
-            self.hub.idle_notify.notify_one();
-        }
-    }
-}
-
 struct PollerGuard {
     hub: Arc<OutboxSseHub>,
     armed: bool,
@@ -321,8 +269,7 @@ impl Drop for PollerGuard {
 struct SubscriberForwarder {
     hub: Arc<OutboxSseHub>,
     rx: broadcast::Receiver<Arc<OutboxEventRecord>>,
-    frame_tx: mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
-    stopping: watch::Receiver<bool>,
+    frames: sse::Frames,
     since_seq: u64,
     needs_initial_catchup: bool,
     replayed: Vec<Arc<OutboxEventRecord>>,
@@ -330,13 +277,7 @@ struct SubscriberForwarder {
 
 impl SubscriberForwarder {
     async fn run(mut self) {
-        if !send_frame_or_stop(
-            &self.frame_tx,
-            &mut self.stopping,
-            Bytes::from_static(b": connected\n\n"),
-        )
-        .await
-        {
+        if !self.frames.send(sse::CONNECTED).await {
             return;
         }
 
@@ -353,7 +294,7 @@ impl SubscriberForwarder {
                     "event: resync\ndata: {{\"after_seq\":{cursor},\"resume_seq\":{}}}\n\n",
                     rec.seq
                 ));
-                if !send_frame_or_stop(&self.frame_tx, &mut self.stopping, frame).await {
+                if !self.frames.send(frame).await {
                     return;
                 }
             }
@@ -369,8 +310,7 @@ impl SubscriberForwarder {
         loop {
             tokio::select! {
                 biased;
-                _ = self.stopping.changed() => break,
-                _ = self.frame_tx.closed() => break,
+                _ = self.frames.closed() => break,
                 recv = self.rx.recv() => match recv {
                     Ok(rec) => {
                         if !self.emit_if_newer(&mut cursor, &rec).await {
@@ -388,13 +328,7 @@ impl SubscriberForwarder {
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = keepalive.tick() => {
-                    if !send_frame_or_stop(
-                        &self.frame_tx,
-                        &mut self.stopping,
-                        Bytes::from_static(b": keepalive\n\n"),
-                    )
-                    .await
-                    {
+                    if !self.frames.send(Bytes::from_static(b": keepalive\n\n")).await {
                         break;
                     }
                 }
@@ -410,30 +344,7 @@ impl SubscriberForwarder {
         let Some(frame) = format_sse_record(rec) else {
             return true;
         };
-        send_frame_or_stop(&self.frame_tx, &mut self.stopping, frame).await
-    }
-}
-
-struct ReceiverFrameStream {
-    rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
-    _guard: Option<SubscriberGuard>,
-}
-
-impl hyper::body::Body for ReceiverFrameStream {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(None) => {
-                self._guard = None;
-                Poll::Ready(None)
-            }
-            other => other,
-        }
+        self.frames.send(frame).await
     }
 }
 
@@ -450,21 +361,6 @@ async fn fetch_outbox_batch(
         .unwrap_or_default()
 }
 
-async fn send_frame_or_stop(
-    tx: &mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
-    stopping: &mut watch::Receiver<bool>,
-    data: Bytes,
-) -> bool {
-    if *stopping.borrow() {
-        return false;
-    }
-    tokio::select! {
-        biased;
-        _ = stopping.changed() => false,
-        res = tx.send(Ok(Frame::data(data))) => res.is_ok(),
-    }
-}
-
 fn format_sse_record(rec: &OutboxEventRecord) -> Option<Bytes> {
     serde_json::to_string(rec).ok().map(|json_line| {
         Bytes::from(format!(
@@ -474,31 +370,15 @@ fn format_sse_record(rec: &OutboxEventRecord) -> Option<Bytes> {
     })
 }
 
-fn sse_response(body: BoxBody) -> Response<BoxBody> {
-    let mut resp = Response::new(body);
-    resp.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    apply_security_headers(&mut resp);
-    resp
-}
-
-fn subscriber_limit_error() -> Error {
-    Error::ResourceExhausted(format!("SSE subscriber limit ({MAX_SSE_SUBSCRIBERS}) reached").into())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::sse::MAX_SSE_SUBSCRIBERS;
     use super::*;
     use crate::router::codec::map_error_response;
     use contracts::events::{CloudEvent, EventSeverity};
     use http::StatusCode;
     use http_body_util::BodyExt;
+    use model::Error;
 
     struct MockEventsBackend {
         events: Mutex<Vec<OutboxEventRecord>>,
@@ -724,11 +604,23 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
 
-        let once_err = hub
+        let snapshot = hub
             .snapshot_once(0)
             .await
-            .expect_err("snapshot must also respect subscriber cap");
-        assert!(matches!(once_err, Error::ResourceExhausted(_)));
+            .expect("snapshot needs no stream permit");
+        assert_eq!(snapshot.status(), StatusCode::OK);
+        for response in [&snapshot, &streams[0]] {
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/event-stream; charset=utf-8"
+            );
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        }
+        assert_eq!(
+            hub.active_subscribers.load(Ordering::SeqCst),
+            MAX_SSE_SUBSCRIBERS
+        );
 
         // Dropping one stream frees a slot synchronously.
         streams.pop();
@@ -878,6 +770,8 @@ mod tests {
         })
         .await
         .expect("streams must close promptly on shutdown");
+        assert_eq!(hub.active_subscribers.load(Ordering::SeqCst), 0);
+        drop((late, slow));
         assert_eq!(hub.active_subscribers.load(Ordering::SeqCst), 0);
         wait_for_poller_state(&hub, false).await;
     }
