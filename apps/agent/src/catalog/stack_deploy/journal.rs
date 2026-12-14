@@ -1,10 +1,8 @@
 use super::*;
-use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
-};
+use contracts::table::{AttributeValue, BatchGetReq, BatchGetTableKeys, TransactWriteAction};
 use stack::{
     engine::{JournalEntry, PhysicalId, ResourceAddr},
-    registry::{Changes, Key, Rows},
+    registry::{Changes, Key, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_PROBES, Rows},
 };
 use std::collections::BTreeSet;
 
@@ -86,15 +84,21 @@ impl Db<'_> {
             return Err(storage("empty journal"));
         }
         let mut keys = BTreeSet::new();
+        let mut writes = BTreeSet::new();
         for entry in &entries {
-            let a = entry.address();
-            Key::validate_address(self.t, a)?;
-            keys.insert(Key::Inventory(a.clone()));
-            for id in entry.identities() {
-                if id.as_str().is_empty() {
+            Key::validate_address(self.t, entry.address())?;
+            writes.extend(entry.mandatory_writes());
+            if writes.len() > MAX_JOURNAL_ACTIONS {
+                return Err(storage("journal exceeds transaction limit"));
+            }
+            for key in entry.probes() {
+                if matches!(&key, Key::Retirement(_, id) if id.as_str().is_empty()) {
                     return Err(storage("empty physical identity"));
                 }
-                keys.insert(Key::Retirement(a.clone(), id.clone()));
+                keys.insert(key);
+                if keys.len() > MAX_JOURNAL_PROBES {
+                    return Err(storage("journal exceeds probe limit"));
+                }
             }
         }
         // Only a settled lease needs a before-image to distinguish an
@@ -126,13 +130,12 @@ impl Db<'_> {
                     other => other,
                 });
             }
-            if changes.rows.len() + 1 > MAX_TRANSACT_WRITE_ITEMS {
+            if changes.rows.len() > MAX_JOURNAL_ACTIONS {
                 return Err(storage("journal exceeds transaction limit"));
             }
         }
-        let count = header
-            .blockers
-            .ok_or_else(|| storage("missing blocker count"))?;
+        // Defer legacy header initialization until the batch fits.
+        let count = header.blockers.map_or_else(|| self.count_blockers(), Ok)?;
         let pending = if count > before {
             self.pending_before(&changes)?
         } else {
