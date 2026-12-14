@@ -47,9 +47,6 @@ use std::{
 const SCIM_TENANT: &str = "root";
 const SK_META: &str = "META";
 const PK_SCIM_TOKEN: &str = "SCIM_TOKEN";
-const PK_SCIM_LOOKUP_EXT: &str = "SCIM_LOOKUP#EXT#";
-const PK_SCIM_LOOKUP_UNAME: &str = "SCIM_LOOKUP#UNAME#";
-const PK_SCIM_LOOKUP_EMAIL: &str = "SCIM_LOOKUP#EMAIL#";
 const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
 #[cfg(any(feature = "scim-admin", test))]
@@ -163,7 +160,7 @@ impl IdpDirectoryStore {
     #[cfg(any(feature = "scim-admin", test))]
     pub(crate) fn delete_group(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
         let tid = self.table_id()?;
-        let pk = format!("GROUP#{SCIM_TENANT}#{id}");
+        let pk = contracts::directory::primary_key("GROUP", SCIM_TENANT, id);
         self.delete_item(tid, &pk, SK_META, expected_rev.map(rev_condition))
     }
 
@@ -177,7 +174,7 @@ impl IdpDirectoryStore {
         let tid = self.table_id()?;
         let payload = serde_json::to_string(row).map_err(Error::backend)?;
         let rev = ChunkId::from_bytes(payload.as_bytes()).0.to_vec();
-        let pk = format!("GROUP#{}#{key_id}", row.tenant);
+        let pk = contracts::directory::primary_key("GROUP", &row.tenant, key_id);
         let item = BTreeMap::from([
             ("pk".to_owned(), AttributeValue::S(pk)),
             ("sk".to_owned(), AttributeValue::S(SK_META.to_owned())),
@@ -187,11 +184,14 @@ impl IdpDirectoryStore {
             ),
             (
                 "entity_sk".to_owned(),
-                AttributeValue::S(format!("{}#{key_id}", row.tenant)),
+                AttributeValue::S(contracts::directory::index_key(&row.tenant, key_id)),
             ),
             (
                 "gsi_tenant_group_pk".to_owned(),
-                AttributeValue::S(format!("{}#{}", row.tenant, row.group_name)),
+                AttributeValue::S(contracts::directory::index_key(
+                    &row.tenant,
+                    &row.group_name,
+                )),
             ),
             ("payload".to_owned(), AttributeValue::S(payload)),
             ("rev".to_owned(), AttributeValue::B(rev)),
@@ -307,7 +307,7 @@ impl IdpDirectoryStore {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
         };
-        let pk = format!("{kind}#{SCIM_TENANT}#{id}");
+        let pk = contracts::directory::primary_key(kind, SCIM_TENANT, id);
         let Some(item) = self.get_item(tid, &pk, SK_META)? else {
             return Ok(None);
         };

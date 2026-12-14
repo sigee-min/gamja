@@ -9,7 +9,7 @@ async fn group_create_preserves_populated_group_and_membership() -> Result<()> {
     .await?;
     let dir = &h.svc.dir;
     let table = dir.store.ids.idp_directory;
-    let pk = format!("{PK_GROUP_PREFIX}acme#ops");
+    let pk = "GROUP#acme#ops".to_owned();
     let original = GroupRecord {
         membership_id: Some(new_membership_id()?),
         tenant: "acme".into(),
@@ -17,6 +17,8 @@ async fn group_create_preserves_populated_group_and_membership() -> Result<()> {
         principal_tags: BTreeMap::from([("team".into(), "ops".into())]),
         created_at_ms: 100,
         updated_at_ms: 200,
+        extra: BTreeMap::new(),
+        scim_members: vec![],
         group_id: Some("g-42".into()),
         external_id: Some("external-42".into()),
     };
@@ -77,11 +79,161 @@ async fn group_create_concurrent_requests_store_only_the_winner() -> Result<()> 
         (Ok(group), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(group)) => group,
         other => panic!("expected one create and one conflict, got {other:?}"),
     };
-    let pk = format!("{PK_GROUP_PREFIX}acme#ops");
+    let pk = "GROUP#acme#ops".to_owned();
     assert_eq!(
         dir.store
             .get_json::<GroupRecord>(dir.store.ids.idp_directory, &pk, SK_META)?,
         Some(winner)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -> Result<()> {
+    use contracts::table::ConditionExpr;
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+
+    const TOKEN: &str = "shared-directory-regression-token";
+    let h = crate::tests::open_test_vault_with_auth(
+        Arc::new(crate::crypto::StaticAutoUnseal::from_bytes([23; 32])),
+        |cfg| {
+            cfg.providers.scim = auth::ScimConfig {
+                enabled: true,
+                static_bearer_token: Some(zeroize::Zeroizing::new(TOKEN.into())),
+                ..auth::ScimConfig::new()
+            }
+        },
+    )
+    .await?;
+    let dir = &h.svc.dir;
+    let table = dir.store.ids.idp_directory;
+    let group = "GROUP#root#ops";
+    let user = "USER#root#alice";
+    dir.store.put_json_if_absent(
+        table,
+        group,
+        SK_META,
+        &json!({
+            "tenant":"root", "group_name":"ops", "principal_tags":{"team":"green"},
+            "future_private":"opaque", "scim_members":[{"value":"alice"}]
+        }),
+        |_| {},
+    )?;
+    dir.store.put_json_if_absent(
+        table,
+        user,
+        SK_META,
+        &json!({
+            "user_id":"alice", "tenant":"root", "password_hash":"sensitive",
+            "future_private":"opaque", "email":"old@example.test", "email_verified":true
+        }),
+        |_| {},
+    )?;
+    let scim = async |path: &str, field: &str, value: Value| {
+        let request = hyper::Request::patch(format!("/scim/v2/{path}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/scim+json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                json!({
+                    "schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                    "Operations":[{"op":"replace","path":field,"value":value}]
+                })
+                .to_string(),
+            )))
+            .unwrap();
+        let response = h
+            .svc
+            .authority
+            .handle_buffered_http_request(
+                request,
+                auth::http::front_door::FrontDoorTransport::direct_plaintext(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                ),
+            )
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let view: Value = serde_json::from_slice(&body).unwrap();
+        for field in [
+            "membership_id",
+            "principal_tags",
+            "password_hash",
+            "future_private",
+        ] {
+            assert!(view.get(field).is_none());
+        }
+        view
+    };
+    assert!(dir.get_user("other", "alice")?.is_none());
+    assert_eq!(
+        scim("Users/alice", "displayName", json!("Alice")).await["active"],
+        true
+    );
+    let updated = dir.update_user_cas("root", "alice", |u| {
+        u.email = "next@example.test".into();
+        Ok(())
+    })?;
+    assert!(!updated.email_verified);
+    assert_eq!(updated.display_name.as_deref(), Some("Alice"));
+    assert!(
+        dir.store
+            .get_item(table, "SCIM_LOOKUP#EMAIL#old@example.test", "alice")?
+            .is_none()
+    );
+    assert!(
+        dir.store
+            .get_item(table, "SCIM_LOOKUP#EMAIL#next@example.test", "alice")?
+            .is_some()
+    );
+
+    scim(
+        "Groups/ops",
+        "members",
+        json!([{"value":"bob","display":"Bob"}]),
+    )
+    .await;
+    let before = dir.store.get_item(table, group, SK_META)?.unwrap();
+    dir.add_group_membership("root", "alice", "ops", None)?;
+    let bound = dir
+        .store
+        .get_json::<GroupRecord>(table, group, SK_META)?
+        .unwrap();
+    assert!(bound.membership_id.is_some());
+    assert_eq!(bound.scim_members[0].value, "bob");
+    assert_eq!(
+        dir.effective_groups_and_tags("root", "alice")?.1["team"],
+        "green"
+    );
+    let stale = ConditionExpr {
+        expression: "rev = :expected_rev".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":expected_rev".into(), before["rev"].clone())]),
+    };
+    assert!(matches!(
+        dir.store
+            .put_json_if(table, group, SK_META, &bound, stale, |_| {}),
+        Err(Error::Conflict(_))
+    ));
+    let view = scim("Groups/ops", "displayName", json!("renamed")).await;
+    assert_eq!(view["members"][0]["value"], "bob");
+    let item = dir.store.get_item(table, group, SK_META)?.unwrap();
+    assert_eq!(item["entity_sk"], AttributeValue::S("root#ops".into()));
+    assert_eq!(
+        item["gsi_tenant_group_pk"],
+        AttributeValue::S("root#renamed".into())
+    );
+    let edited: GroupRecord = decode_payload(&item)?;
+    assert_eq!(edited.membership_id, bound.membership_id);
+    assert_eq!(edited.extra["future_private"], "opaque");
+    assert_eq!(edited.principal_tags, bound.principal_tags);
+
+    scim("Users/alice", "active", json!(false)).await;
+    let row = dir.get_user("root", "alice")?.unwrap();
+    assert_eq!(row.revocation_gen, 1);
+    assert_eq!(row.status, UserStatus::Suspended);
+    assert_eq!(row.extra["future_private"], "opaque");
+    assert!(row.password_hash.as_deref() == Some("sensitive"));
+    assert!(row.membership_id.is_some());
     Ok(())
 }

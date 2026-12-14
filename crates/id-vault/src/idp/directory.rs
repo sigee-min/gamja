@@ -35,7 +35,6 @@ use std::{
 };
 
 const PK_TENANT_PREFIX: &str = "TENANT#";
-pub(super) const PK_USER_PREFIX: &str = "USER#";
 const PK_CLIENT_PREFIX: &str = "CLIENT#";
 const SK_META: &str = "META";
 use crate::tables::SYSTEM_TENANT;
@@ -62,18 +61,6 @@ pub struct DirectoryService {
     pub authority: Arc<Authority>,
     pub issuer: String,
     lookup_index_ready: Arc<AtomicBool>,
-}
-
-impl UserRecord {
-    fn directory_email(&mut self) -> contracts::directory::DirectoryEmail<'_> {
-        contracts::directory::DirectoryEmail {
-            address: &mut self.email,
-            verified: &mut self.email_verified,
-            verified_at_ms: &mut self.email_verified_at_ms,
-            pending: &mut self.pending_email,
-            challenge: &mut self.email_challenge,
-        }
-    }
 }
 
 impl DirectoryService {
@@ -177,6 +164,7 @@ impl DirectoryService {
             scim_groups: Vec::new(),
             scim_roles: Vec::new(),
             revocation_gen: 0,
+            extra: BTreeMap::new(),
         };
         self.put_user_if_absent(&user)?;
         Ok(user)
@@ -192,9 +180,10 @@ impl DirectoryService {
         validate_principal_tags(&user.principal_tags)?;
         self.ensure_lookup_index_ready()?;
         let tid = self.store.ids.idp_directory;
-        let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
-        let entity_sk = format!("{}#{}", user.tenant, user.user_id);
-        let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
+        let pk = contracts::directory::primary_key("USER", &user.tenant, &user.user_id);
+        let entity_sk = contracts::directory::index_key(&user.tenant, &user.user_id);
+        let gsi_email = (!user.email.is_empty())
+            .then(|| contracts::directory::index_key(&user.tenant, &user.email));
         let item = encode_json_item(&pk, SK_META, user, |item| {
             item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
             item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
@@ -259,7 +248,7 @@ impl DirectoryService {
         tenant: &str,
         user_id: &str,
     ) -> Result<(UserRecord, String)> {
-        let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
+        let pk = contracts::directory::primary_key("USER", tenant, user_id);
         self.store
             .get_json_with_raw::<UserRecord>(self.store.ids.idp_directory, &pk, SK_META)?
             .filter(|(u, _)| u.tenant == tenant && u.user_id == user_id)
@@ -267,7 +256,7 @@ impl DirectoryService {
     }
 
     pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
-        let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
+        let pk = contracts::directory::primary_key("USER", tenant, user_id);
         self.store
             .get_json(self.store.ids.idp_directory, &pk, SK_META)
     }
@@ -278,7 +267,7 @@ impl DirectoryService {
             self.store.ids.idp_directory,
             "gsi_email",
             "gsi_email_pk",
-            &format!("{tenant}#{canon}"),
+            &contracts::directory::index_key(tenant, &canon),
             1,
         )?;
         items.first().map(decode_payload).transpose()

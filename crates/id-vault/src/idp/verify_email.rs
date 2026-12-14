@@ -3,7 +3,7 @@
 use crate::{
     audit::{AuditInput, AuditLog},
     idp::{
-        directory::{DirectoryService, PK_USER_PREFIX, check_row, meta_key},
+        directory::{DirectoryService, check_row, meta_key},
         domain::{canonicalize_email, is_email_allowed},
         mail::{MailMessage, MailSender, load_email_settings, send_with_settings},
     },
@@ -207,7 +207,7 @@ impl EmailVerifier {
             return Err(Error::corruption("missing verification payload"));
         };
         let generation = auth::scim::user_row_condition(Some(payload));
-        let user_pk = format!("{PK_USER_PREFIX}{}#{}", req.tenant, req.user_id);
+        let user_pk = contracts::directory::primary_key("USER", &req.tenant, &req.user_id);
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,
             items: vec![
