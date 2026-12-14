@@ -38,9 +38,7 @@ impl TableEngine {
         let list = if let Some(manifest) = cold {
             self.load_cold_posting_list(table_id, vidx_id, manifest, list_id)?
         } else {
-            cached
-                .get_or_load_hot_entry(snap, self.slab_port().as_ref(), table_id, vidx_id, list_id)?
-                .list
+            cached.load_hot_list(snap, self.slab_port().as_ref(), table_id, vidx_id, list_id)?
         };
         let entries = &cached.directory.entries;
         let index = entries
