@@ -6,7 +6,7 @@ use bytes::Bytes;
 use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
 
 use super::schema::{
-    self, ATTR_MEMBER, ATTR_PK, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
+    self, ATTR_MEMBER, ATTR_PK, ATTR_SK, ERR_WRONGTYPE, KeyType, Keyspace, MAX_CMD_KEYS,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
@@ -126,99 +126,7 @@ fn sadd_atomic(
 
 /// `SREM key member [member ...]`
 pub fn cmd_srem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() < 2 {
-        return arity_err("SREM");
-    }
-    let members = &args[1..];
-    if members.len() > MAX_CMD_KEYS {
-        return RespValue::error(format!("ERR too many members (max {MAX_CMD_KEYS})"));
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-
-    let mut seen = HashSet::with_capacity(members.len());
-    let mut unique: Vec<&[u8]> = Vec::with_capacity(members.len());
-    for m in members {
-        if let Err(e) = schema::set_sk(0, m) {
-            return e;
-        }
-        if seen.insert(m.as_ref()) {
-            unique.push(m.as_ref());
-        }
-    }
-
-    match srem_atomic(engine, ks, &args[0], &pk, &unique) {
-        Ok(n) => RespValue::integer(n as i64),
-        Err(e) => e,
-    }
-}
-
-fn srem_atomic(
-    engine: &KvEngine,
-    ks: &Keyspace,
-    raw_key: &[u8],
-    pk: &str,
-    operands: &[&[u8]],
-) -> Result<u64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let Some(prev) = engine.get_live_meta(pk)? else {
-            return Ok(0);
-        };
-        if prev.kind != KeyType::Set {
-            return Err(RespValue::error(ERR_WRONGTYPE));
-        }
-
-        let mut keys = Vec::with_capacity(operands.len());
-        for &m in operands {
-            let sk = schema::set_sk(prev.version, m)?;
-            keys.push(schema::table_key(pk.to_owned(), sk));
-        }
-        let existing = engine.batch_get_chunked(&keys)?;
-        if existing.is_empty() {
-            if !engine.collection_unchanged(pk, Some(&prev))? {
-                continue;
-            }
-            return Ok(0);
-        }
-
-        let removed = existing.len() as u64;
-        let mut next = prev.clone();
-        next.len = next.len.saturating_sub(removed);
-        next.rev = KeyMeta::next_rev(Some(&prev));
-
-        let mut actions = Vec::with_capacity(existing.len() + 2);
-        for item in existing {
-            if let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) {
-                actions.push(TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: schema::table_key(pk.to_owned(), sk.clone()),
-                    condition: None,
-                });
-            }
-        }
-        if next.len == 0 {
-            let publication = engine.publication(pk, Some(&prev), false)?;
-            publication.retire(engine, pk, &mut actions);
-            let idx = schema::key_index_key(ks, raw_key)?;
-            actions.push(TransactWriteAction::Delete {
-                table_id: engine.table_id(),
-                key: idx,
-                condition: None,
-            });
-        } else {
-            let publication = engine.publication(pk, Some(&prev), false)?;
-            publication.publish(engine, pk, &mut next, &mut actions);
-        }
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(removed),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+    super::removal::SREM.remove(engine, ks, args)
 }
 
 /// `SMEMBERS key`

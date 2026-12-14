@@ -133,3 +133,51 @@ fn hash_overwrites_and_deletes_read_only_fences_length_and_field_keys() {
         RespValue::Array(vec![RespValue::bulk("final"), RespValue::Null])
     );
 }
+
+#[test]
+fn removal_projects_keys_through_chunks_and_unprocessed_retries() {
+    for cmd in ["HDEL", "SREM"] {
+        let (engine, table, _, mut session) = setup();
+        let mut run = |args: &[&str]| exec(&engine, &mut session, args);
+        let value = "v".repeat(16384);
+        let add: &[&str] = if cmd == "HDEL" {
+            &["HSET", "k", "first", &value, "last", &value, "keep", &value]
+        } else {
+            &["SADD", "k", "first", "last", "keep"]
+        };
+        assert_eq!(run(add), RespValue::integer(3));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        *table.read_observer.lock() = Some(Box::new(move |projection, items| {
+            if projection == Some("sk") {
+                observed.fetch_add(1, SeqCst);
+                assert!(
+                    items
+                        .iter()
+                        .all(|item| item.len() == 1 && item.contains_key("sk"))
+                );
+            } else {
+                assert_eq!(projection, Some("t,v,r,inc,exp_ms,len"));
+            }
+        }));
+        let misses: Vec<_> = (1..MAX_BATCH_GET_ITEMS).map(|i| i.to_string()).collect();
+        let mut args = vec![cmd, "k", "first", "first"];
+        args.extend(misses.iter().map(String::as_str));
+        args.push("last");
+        table.unprocessed_get_remaining.store(1, SeqCst);
+        assert_eq!(run(&args), RespValue::integer(2));
+        assert_eq!(calls.load(SeqCst), 3);
+        *table.read_observer.lock() = None;
+        if cmd == "HDEL" {
+            assert_eq!(
+                run(&["HGETALL", "k"]),
+                RespValue::Map(vec![(RespValue::bulk("keep"), RespValue::bulk(value))])
+            );
+        } else {
+            assert_eq!(
+                run(&["SMEMBERS", "k"]),
+                RespValue::Set(vec![RespValue::bulk("keep")])
+            );
+        }
+    }
+}

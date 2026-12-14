@@ -340,10 +340,9 @@ impl MicroStoreTableRouter {
             let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
-                let mut cursor = Default::default();
                 let mut ddl_cursor = (0, None);
                 run_sharded_loop(signal, interval, lease, || {
-                    let recovered = router.recover_decisions(&mut cursor);
+                    let recovered = router.recover_decision_tick();
                     // Visit one shard page per tick even if ordinary decision
                     // delivery stalls. A promotion starts with the same durable index.
                     let projected = router.recover_table_publications(&mut ddl_cursor);

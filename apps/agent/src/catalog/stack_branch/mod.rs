@@ -73,7 +73,6 @@ pub(crate) type SagaFaultHook = Arc<dyn Fn(SagaFaultPoint<'_>) -> SagaFaultActio
 pub struct StackBranchService {
     pub(super) branch_router: Arc<MicroStoreBranchRouter>,
     pub(super) catalog: Arc<Catalog>,
-    pub(super) table_router: Arc<MicroStoreTableRouter>,
     registry: StackRegistry,
     pub(super) clock: Arc<dyn Clock>,
     #[cfg(test)]
@@ -101,12 +100,7 @@ impl StackBranchService {
         Self {
             branch_router: deps.branch_router,
             catalog: deps.catalog,
-            registry: StackRegistry::new(
-                deps.table_port,
-                deps.ensure_port,
-                deps.table_router.clone(),
-            ),
-            table_router: deps.table_router,
+            registry: StackRegistry::new(deps.table_port, deps.ensure_port, deps.table_router),
             clock: Arc::new(SystemClock),
             #[cfg(test)]
             fault_hook: None,
@@ -153,6 +147,7 @@ impl StackBranchService {
         let Some(table_id) = self.registry.existing_table_id()? else {
             return Ok(report);
         };
+        let mut failure = None;
         for (state, counter) in [
             (StackState::Creating, &mut report.resumed_creating),
             (StackState::Compensating, &mut report.resumed_compensating),
@@ -160,10 +155,20 @@ impl StackBranchService {
             (StackState::Merging, &mut report.resumed_merging),
             (StackState::RollingBack, &mut report.resumed_rollback),
         ] {
-            for row in self
-                .registry
-                .query_expired_in_state(table_id, state, cutoff, BATCH_LIMIT)?
-            {
+            let rows = match self.registry.query_expired_in_state(
+                table_id,
+                state,
+                cutoff,
+                BATCH_LIMIT,
+                &mut report.errors,
+            ) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    failure.get_or_insert(err);
+                    continue;
+                }
+            };
+            for row in rows {
                 match self.recover(row) {
                     Ok(Recovery::Observed(_)) => {}
                     Ok(_) => *counter += 1,
@@ -171,15 +176,15 @@ impl StackBranchService {
                 }
             }
         }
-        for row in self
-            .registry
-            .expired_pins(table_id, self.now_ms(), BATCH_LIMIT)?
+        for row in
+            self.registry
+                .expired_pins(table_id, self.now_ms(), BATCH_LIMIT, &mut report.errors)?
         {
             match self.resume_deleting_row(row) {
                 Ok(()) => report.resumed_deleting += 1,
                 Err(_) => report.errors += 1,
             }
         }
-        Ok(report)
+        failure.map_or(Ok(report), Err)
     }
 }

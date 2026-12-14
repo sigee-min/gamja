@@ -79,7 +79,15 @@ pub(crate) fn bytes_response(
     content_type: HeaderValue,
     body: Bytes,
 ) -> Response<BoxBody> {
-    let mut resp = Response::new(BoxBody::new(Full::new(body)));
+    body_response(status, content_type, BoxBody::new(Full::new(body)))
+}
+
+pub(crate) fn body_response(
+    status: StatusCode,
+    content_type: HeaderValue,
+    body: BoxBody,
+) -> Response<BoxBody> {
+    let mut resp = Response::new(body);
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert(http::header::CONTENT_TYPE, content_type);

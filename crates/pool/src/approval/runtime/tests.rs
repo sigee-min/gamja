@@ -953,3 +953,119 @@ fn s3_outbox_promotion_incorporates_replicated_cursor_and_pending_event() -> Res
     promoted.shutdown();
     Ok(())
 }
+
+#[test]
+fn approved_put_stops_at_first_live_dataset_pin() -> Result<()> {
+    use contracts::{
+        branch::BranchId,
+        branch_cow::pins::{self, HistoryPinKind},
+    };
+    use volume::tree::MAX_SCAN;
+    let dir = tempfile::tempdir()?;
+    let owner = BranchId::parse("retained")?;
+    for expired_pages in [0, 1, 3] {
+        let (path, rt) = open_rt(
+            dir.path(),
+            &format!("pins-{expired_pages}"),
+            128 << 20,
+            Limits::default(),
+        )?;
+        for page in 0..3 {
+            let kind = HistoryPinKind::Retention {
+                expires_at_ms: if page < expired_pages { 0 } else { u64::MAX },
+            };
+            rt.pool().store.transaction(|tx| {
+                for i in 0..MAX_SCAN {
+                    let generation = (page * MAX_SCAN + i + 1) as u64;
+                    tx.put(
+                        &pins::key(generation, DatasetId(9), kind, &owner),
+                        &kind.value(),
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        drop(rt);
+        let rt = Runtime::open(&[path], Limits::default())?;
+        let store = &rt.pool().store;
+        let snap = store.snapshot()?;
+        let active = branch::min_active_pin_generation(&snap)?.is_some();
+        assert_eq!(active, expired_pages < 3);
+        let start = store.logical_key_reads();
+        assert_eq!(
+            branch::history_pins::has_active_dataset_pin(&snap, model::time::now_ms())?,
+            active
+        );
+        // Each page is full. The store charges one logical read per materialized row.
+        let reads = store.logical_key_reads() - start;
+        assert_eq!(reads, ((expired_pages + 1).min(3) * MAX_SCAN) as u64);
+        drop(snap);
+        let workers = DispatchWorkers::start(&rt, 1);
+        rt.user_objects().put_object_bytes(
+            DatasetId(7),
+            "unrelated",
+            b"payload",
+            ObjectCondition::Any,
+            &[],
+        )?;
+        assert_eq!(rt.pending_status()?.is_empty(), active);
+        workers.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn approved_put_stops_before_later_corruption_and_reports_earlier_corruption() -> Result<()> {
+    use contracts::{
+        branch::BranchId,
+        branch_cow::pins::{self, HistoryPinKind},
+    };
+    let dir = tempfile::tempdir()?;
+    let (_, rt) = open_rt(dir.path(), "corrupt-pins", 128 << 20, Limits::default())?;
+    let store = &rt.pool().store;
+    let owner = BranchId::parse("retained")?;
+    let live = HistoryPinKind::Retention {
+        expires_at_ms: u64::MAX,
+    };
+    let key = |generation| pins::key(generation, DatasetId(9), live, &owner);
+    store.transaction(|tx| {
+        tx.put(&key(1), &live.value())?;
+        tx.put(&key(2), b"bad")?;
+        Ok(())
+    })?;
+    let snap = store.snapshot()?;
+    assert!(branch::history_pins::has_active_dataset_pin(&snap, 0)?);
+    assert!(matches!(
+        branch::min_active_pin_generation(&snap),
+        Err(Error::Corruption(_))
+    ));
+    drop(snap);
+    let workers = DispatchWorkers::start(&rt, 1);
+    let put = |name| {
+        rt.user_objects().put_object_bytes(
+            DatasetId(7),
+            name,
+            b"payload",
+            ObjectCondition::Any,
+            &[],
+        )
+    };
+    put("first-live")?;
+    assert!(rt.pending_status()?.is_empty());
+    // At the exact expiry instant the first pin cannot hide the corrupt record.
+    store.transaction(|tx| {
+        tx.put(&key(1), &0u64.to_be_bytes())?;
+        Ok(())
+    })?;
+    assert!(matches!(
+        branch::history_pins::has_active_dataset_pin(&store.snapshot()?, 0),
+        Err(Error::Corruption(_))
+    ));
+    let outcome = put("expired-prefix");
+    assert!(
+        matches!(outcome, Err(Error::OutcomeUnknown(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(rt.pending_status()?.total, 1);
+    workers.shutdown()
+}

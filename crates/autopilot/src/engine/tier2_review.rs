@@ -19,6 +19,7 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(super) struct ReviewContext {
     pub(super) attempt: Option<crate::CommitFence>,
     mode: Tier2ApprovalMode,
@@ -61,6 +62,40 @@ pub(super) struct CompletedTier2Reviews {
     ctx: ReviewContext,
     reviews: Vec<CompletedCardReview>,
     stale: bool,
+}
+
+#[cfg(test)]
+impl super::PendingDecideReview {
+    pub(crate) fn approving_review(&self) -> super::CompletedDecideReview {
+        let plan = &self.review_plan;
+        let ctx = &plan.ctx;
+        super::CompletedDecideReview {
+            eval: self.eval.clone(),
+            completed_reviews: CompletedTier2Reviews {
+                ctx: ctx.clone(),
+                stale: false,
+                reviews: plan
+                    .jobs
+                    .iter()
+                    .map(|job| CompletedCardReview {
+                        card_index: job.card_index,
+                        card_id: job.card_id.clone(),
+                        evidence_hash: job.evidence_hash.clone(),
+                        result: Ok(Tier2AiReview {
+                            decision: ReviewVerdict::Approve,
+                            confidence_pct: 100,
+                            reasoning: "approved".into(),
+                            risk_checks: vec![],
+                            model: ctx.model.clone(),
+                            actor: ctx.actor.clone(),
+                            evidence_hash: job.evidence_hash.clone(),
+                            fallback_reason: None,
+                        }),
+                    })
+                    .collect(),
+            },
+        }
+    }
 }
 
 impl Tier2ReviewPlan {
@@ -419,12 +454,18 @@ impl AutopilotEngine {
         ctx: &ReviewContext,
     ) -> Result<(), super::AutopilotError> {
         let card_id = card.card_id.clone();
-        let breaker_now_ms = super::now_ms();
-        match self.circuit_breaker.try_acquire(breaker_now_ms) {
+        let mut reservation = self.circuit_breaker.clone();
+        match reservation.reserve(Some(&card_id), super::now_ms()) {
             Ok(_) => {
                 self.store_card_review(&card_id, review.clone());
                 match self
-                    .approve_card_with_actor(&card_id, &ctx.actor, &review.reasoning, ctx.now_ms)
+                    .approve_card_with_actor(
+                        &card_id,
+                        reservation,
+                        &ctx.actor,
+                        &review.reasoning,
+                        ctx.now_ms,
+                    )
                     .await
                 {
                     Ok(exec) => {

@@ -10,7 +10,8 @@ use super::UserHttpAuth;
 use crate::{
     router::{
         UserRouterState,
-        codec::{RouterBoxBody as BoxBody, apply_security_headers, parse_query, query_param},
+        codec::{RouterBoxBody as BoxBody, parse_query, query_param},
+        sse,
     },
     shared::auth_gate::{authorize_action, ensure_security_fresh, require_authorized},
     user_ops::{ApiResult, UserApiError},
@@ -24,22 +25,16 @@ use contracts::{
     iam_actions::lambda as lambda_actions,
 };
 use gateway_kit::security::SecuritySyncTracker;
-use http::{HeaderValue, Response};
-use hyper::body::Frame;
+use http::Response;
 use model::{Error, Result};
 use std::{
     collections::BTreeMap,
-    convert::Infallible,
     future::Future,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Poll},
+    sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use transport::LiveEventsClient;
 
 pub(crate) const USER_EVENTS_STREAM_PATH: &str = "/console/api/user/events/stream";
@@ -47,7 +42,6 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_BATCH_LIMIT: usize = 256;
 const SUBSCRIBER_CHANNEL_CAP: usize = 128;
-const MAX_USER_SSE_SUBSCRIBERS: usize = 128;
 const MAX_QUERY_PARAM_BYTES: usize = 256;
 const MAX_LAST_EVENT_ID_BYTES: usize = 8_000;
 const RESYNC_POSITION: &str = "resync";
@@ -147,55 +141,6 @@ pub(crate) struct StreamScope {
     pub(crate) types_glob: Option<String>,
     pub(crate) function_name: Option<String>,
     pub(crate) last_event_id: Option<String>,
-}
-
-struct SubscriberGuard {
-    active: Arc<AtomicUsize>,
-}
-
-impl SubscriberGuard {
-    fn try_acquire(active: Arc<AtomicUsize>) -> Result<Self> {
-        active
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                (cur < MAX_USER_SSE_SUBSCRIBERS).then_some(cur + 1)
-            })
-            .map_err(|_| {
-                Error::ResourceExhausted(
-                    format!("user SSE subscriber limit ({MAX_USER_SSE_SUBSCRIBERS}) reached")
-                        .into(),
-                )
-            })?;
-        Ok(Self { active })
-    }
-}
-
-impl Drop for SubscriberGuard {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-struct ReceiverFrameStream {
-    rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
-    _guard: Option<SubscriberGuard>,
-}
-
-impl hyper::body::Body for ReceiverFrameStream {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(None) => {
-                self._guard = None;
-                Poll::Ready(None)
-            }
-            other => other,
-        }
-    }
 }
 
 /// Extract optional `Last-Event-ID` header value with strict length and control-char validation.
@@ -338,21 +283,20 @@ pub(crate) async fn open_user_events_sse(
         ));
     }
 
-    let guard = SubscriberGuard::try_acquire(active_subscribers)?;
+    let (frames, response) =
+        sse::subscribe(active_subscribers, None, SUBSCRIBER_CHANNEL_CAP, stopping)?;
     let resume = scope.last_event_id.as_deref().and_then(decode_position);
     let invalid_position = scope.last_event_id.is_some() && resume.is_none();
     let req = scope.poll_request(resume.is_none());
     let cursors = resume.unwrap_or_default();
     let initial_replies = poll_source_blocking(Arc::clone(&source), req, cursors.clone()).await?;
 
-    let (tx, rx) = mpsc::channel(SUBSCRIBER_CHANNEL_CAP);
     tokio::spawn(run_stream_forwarder(StreamForwarder {
         caller,
         scope,
         source,
         authz,
-        tx,
-        stopping,
+        frames,
         cursors,
         initial_replies,
         invalid_position,
@@ -361,11 +305,7 @@ pub(crate) async fn open_user_events_sse(
         cfg,
     }));
 
-    let body = BoxBody::new(ReceiverFrameStream {
-        rx,
-        _guard: Some(guard),
-    });
-    Ok(sse_response(body))
+    Ok(response)
 }
 
 impl StreamScope {
@@ -423,8 +363,7 @@ struct StreamForwarder {
     scope: StreamScope,
     source: Arc<dyn UserEventsSource>,
     authz: Arc<dyn FunctionAuthzEvaluator>,
-    tx: mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
-    stopping: watch::Receiver<bool>,
+    frames: sse::Frames,
     cursors: ResumePosition,
     initial_replies: RingReplies,
     invalid_position: bool,
@@ -434,13 +373,7 @@ struct StreamForwarder {
 }
 
 async fn run_stream_forwarder(mut fwd: StreamForwarder) {
-    if !send_or_stop(
-        &fwd.tx,
-        &mut fwd.stopping,
-        Bytes::from_static(b": connected\n\n"),
-    )
-    .await
-    {
+    if !fwd.frames.send(sse::CONNECTED).await {
         return;
     }
     let initial = std::mem::take(&mut fwd.initial_replies);
@@ -450,9 +383,6 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
 
     let mut next_heartbeat = tokio::time::Instant::now() + fwd.cfg.heartbeat_interval;
     'stream: loop {
-        if *fwd.stopping.borrow() {
-            return;
-        }
         let source = Arc::clone(&fwd.source);
         let req = fwd.scope.poll_request(false);
         let cursors = fwd.cursors.clone();
@@ -465,10 +395,9 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
         let replies = loop {
             tokio::select! {
                 biased;
-                _ = fwd.stopping.changed() => return,
-                () = fwd.tx.closed() => return,
+                () = fwd.frames.closed() => return,
                 () = tokio::time::sleep_until(next_heartbeat) => {
-                    if !send_or_stop(&fwd.tx, &mut fwd.stopping, Bytes::from_static(b": heartbeat\n\n")).await {
+                    if !fwd.frames.send(Bytes::from_static(b": heartbeat\n\n")).await {
                         return;
                     }
                     next_heartbeat = tokio::time::Instant::now() + fwd.cfg.heartbeat_interval;
@@ -521,7 +450,7 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
     let before_prune = fwd.cursors.len();
     fwd.cursors.retain(|node, _| nodes.contains_key(node));
     if (std::mem::take(&mut fwd.invalid_position) || resume_gap || fwd.cursors.len() < before_prune)
-        && !send_or_stop(&fwd.tx, &mut fwd.stopping, RESUME_UNAVAILABLE_FRAME).await
+        && !fwd.frames.send(RESUME_UNAVAILABLE_FRAME).await
     {
         return false;
     }
@@ -563,9 +492,7 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
         };
         let before_evict = fwd.cursors.len();
         let position = encode_position(&mut fwd.cursors, &nodes);
-        if fwd.cursors.len() < before_evict
-            && !send_or_stop(&fwd.tx, &mut fwd.stopping, RESUME_UNAVAILABLE_FRAME).await
-        {
+        if fwd.cursors.len() < before_evict && !fwd.frames.send(RESUME_UNAVAILABLE_FRAME).await {
             return false;
         }
         let was_too_large = std::mem::replace(&mut fwd.position_too_large, position.is_none());
@@ -573,7 +500,7 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
             let frame = Bytes::from(format!(
                 "id: {RESYNC_POSITION}\nevent: resync\ndata: {{\"reason\":\"resume_position_too_large\"}}\n\n",
             ));
-            if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
+            if !fwd.frames.send(frame).await {
                 return false;
             }
         }
@@ -581,41 +508,12 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
         let frame = Bytes::from(format!(
             "id: {position}\nevent: cloudevent\ndata: {json_line}\n\n",
         ));
-        if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
+        if !fwd.frames.send(frame).await {
             return false;
         }
     }
     fwd.cursors.extend(next);
     true
-}
-
-async fn send_or_stop(
-    tx: &mpsc::Sender<std::result::Result<Frame<Bytes>, Infallible>>,
-    stopping: &mut watch::Receiver<bool>,
-    data: Bytes,
-) -> bool {
-    if *stopping.borrow() {
-        return false;
-    }
-    tokio::select! {
-        biased;
-        _ = stopping.changed() => false,
-        res = tx.send(Ok(Frame::data(data))) => res.is_ok(),
-    }
-}
-
-fn sse_response(body: BoxBody) -> Response<BoxBody> {
-    let mut resp = Response::new(body);
-    resp.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    apply_security_headers(&mut resp);
-    resp
 }
 
 #[cfg(test)]

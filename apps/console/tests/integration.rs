@@ -1213,6 +1213,9 @@ async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<(
         })];
         if can_create {
             grants.push(serde_json::json!({
+                "Effect":"Allow","Action":branch::LIST_BRANCHES,"Resource":stack_arn("", "root", "*")
+            }));
+            grants.push(serde_json::json!({
                 "Effect": "Allow", "Action": branch::CREATE_BRANCH,
                 "Resource": stack_arn("", "root", &req.name)
             }));
@@ -1274,6 +1277,47 @@ async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<(
                     .collect::<Vec<_>>(),
                 ["bucket-a", "bucket-b"]
             );
+            use contracts::branch_stack::{Page, StackBranchError, StackRef};
+            // Script an empty regional page followed by the matching stack.
+            // The agent tests exercise the actual binary GSI continuation.
+            const TOKEN: &str = "01HZKBM6KB0JKQJQRTW5YE1B8E";
+            let expected = created.clone();
+            *fx.h.branch_state.stack_list.lock().unwrap() = Some(Box::new(move |ctx, req| {
+                assert_eq!(ctx.account, expected.account);
+                assert_eq!(ctx.region, expected.region);
+                assert_eq!(req.page.limit, Some(1));
+                match (req.prefix.as_deref(), req.page.cursor.as_deref()) {
+                    (Some("iam-"), None) => Ok(Page {
+                        items: vec![],
+                        next_cursor: Some(TOKEN.into()),
+                    }),
+                    (Some("iam-"), Some(TOKEN)) => Ok(Page {
+                        items: vec![expected.clone()],
+                        next_cursor: None,
+                    }),
+                    _ => Err(StackBranchError::InvalidArgument(
+                        "invalid stack cursor".into(),
+                    )),
+                }
+            }));
+            let url = format!("{path}?limit=1&prefix=iam-");
+            let first = session.get(&url).await;
+            assert_eq!(first.status, 200, "{:?}", first.text());
+            let page: Page<StackRef> = first.json().unwrap();
+            assert!(page.items.is_empty());
+            let token = page.next_cursor.unwrap();
+            assert_eq!(token, TOKEN);
+            for invalid in [
+                format!("{url}&cursor=bad"),
+                format!("{path}?limit=1&prefix=other&cursor={token}"),
+            ] {
+                assert_eq!(session.get(&invalid).await.status, 400);
+            }
+            let last = session.get(&format!("{url}&cursor={token}")).await;
+            assert_eq!(last.status, 200);
+            let page: Page<StackRef> = last.json().unwrap();
+            assert_eq!(page.items, [created]);
+            assert!(page.next_cursor.is_none());
         }
     }
     fx.shutdown().await

@@ -496,6 +496,75 @@ fn reconcile_unprovisioned_registry_is_read_only() {
         Err(Error::NotFound)
     ));
     assert_eq!(fx.kv_key_set_across_all_shards(), before);
+    let reg = &fx.stack.registry;
+    let probes = || reg.discovery.lock().probes;
+    assert_eq!(probes(), 4);
+    for i in 1..=8 {
+        assert_eq!(
+            fx.stack.reconcile_once().unwrap(),
+            ReconcileReport::default()
+        );
+        assert_eq!(probes(), 4 + i);
+    }
+    assert_eq!(fx.kv_key_set_across_all_shards(), before);
+    // The next probe is shard zero. A failing lookup must not record a miss.
+    let key =
+        table::keys::global_meta_key(format!("table_names/{}", name.as_str()).as_bytes()).unwrap();
+    let shard = fx.router.primary_shard();
+    let write = |op| {
+        shard
+            .raw_store()
+            .commit_kv_ops(&[op], std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    write(volume::KvOp::Put(&key, b"bad"));
+    for _ in 0..2 {
+        assert!(matches!(
+            fx.stack.reconcile_once(),
+            Err(StackBranchError::Internal(_))
+        ));
+    }
+    write(volume::KvOp::Delete(&key));
+    assert_eq!(reg.existing_table_id().unwrap(), None);
+    let before = probes();
+    fx.router
+        .add_disk(DiskSpec {
+            disk_id: "more".into(),
+            control_path: fx.root.join("more"),
+            devices: Vec::new(),
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        })
+        .unwrap();
+    assert_eq!(reg.existing_table_id().unwrap(), None);
+    assert_eq!(probes(), before + 5);
+    assert_eq!(reg.existing_table_id().unwrap(), None);
+    assert_eq!(probes(), before + 6);
+}
+
+#[test]
+fn idle_registry_observes_external_provisioning_on_next_sweep() -> Result<()> {
+    use contracts::table::{
+        EnsurePlatformTablesRequest,
+        platform_specs::{BRANCH_STACKS_TABLE, branch_platform_table_specs},
+    };
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let reg = &fx.stack.registry;
+    assert_eq!(reg.existing_table_id()?, None);
+    let provisioned = fx
+        .table_router
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: branch_platform_table_specs(),
+        })?;
+    let id = provisioned
+        .tables
+        .iter()
+        .find(|t| t.name == BRANCH_STACKS_TABLE)
+        .unwrap()
+        .table_id;
+    assert_eq!(reg.existing_table_id()?, Some(id));
+    assert_eq!(fx.stack.reconcile_once()?, ReconcileReport::default());
+    Ok(())
 }
 
 #[test]
@@ -744,6 +813,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         .unwrap();
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].name, "snap-2");
+    assert!(page2.next_cursor.is_none());
 
     // Verify AgentBranchRpc::handle_stack_branch delegates cleanly.
     let rpc = AgentBranchRpc::new(
@@ -1296,6 +1366,159 @@ fn finding2_all_production_object_publication_paths_isolated_on_stack_branch() {
 }
 
 #[test]
+fn stack_selector_authority_rejects_external_generations_before_placement() {
+    let fx = K4Fixture::open_new(1_700_000_060_000);
+    for point in [
+        AsOfPoint::Latest,
+        AsOfPoint::TimestampMs(0),
+        AsOfPoint::TimestampMs(u64::MAX),
+        AsOfPoint::Generation(1),
+    ] {
+        let req = CreateStackReq {
+            as_of: point,
+            ..scoped_req("selector")
+        };
+        let plan = fx.stack.initial_shard_cuts(point, BTreeSet::new());
+        if let AsOfPoint::Generation(_) = point {
+            let error = req.validate().unwrap_err();
+            assert!(matches!(error, StackBranchError::InvalidArgument(_)));
+            assert_eq!(plan.unwrap_err(), error);
+            assert_eq!(fx.stack.create(&alice_ctx(), req).unwrap_err(), error);
+        } else {
+            req.validate().unwrap();
+            assert_eq!(
+                plan.unwrap().0,
+                if let AsOfPoint::TimestampMs(ts) = point {
+                    ts
+                } else {
+                    0
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn timestamp_recovery_rechecks_only_unpinned_shards() -> Result<()> {
+    let ctx = alice_ctx();
+    for anchored in [false, true] {
+        let mut fx = K4Fixture::open_new(1_700_000_060_000);
+        let mut members = BTreeMap::new();
+        for i in 0..64 {
+            let name = format!("history-{i}");
+            let id = fx.create_bucket(&name);
+            let shard = fx.router.shard_for_dataset_healthy(id)?;
+            members.insert(shard.shard_id, MemberSpec::new(MemberService::S3, &name));
+            if members.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(members.len(), 4);
+        let point = AsOfPoint::TimestampMs(1234);
+        let stamp = |shard: &pool::MicroStoreShard, generation| -> Result<()> {
+            shard.raw_store().commit_kv_ops(
+                &[volume::KvOp::Put(
+                    &contracts::branch_cow::branch_ts_key(1234, generation),
+                    &[],
+                )],
+                std::time::Duration::from_secs(5),
+            )?;
+            Ok(())
+        };
+        for shard in fx.router.shards().iter() {
+            stamp(
+                shard,
+                shard.branch_store().put_main(b"cut-key", b"original")?,
+            )?;
+        }
+        let svc = if anchored {
+            crash_service(&fx, |p| matches!(p, SagaFaultPoint::CreateMember(0, _)))
+        } else {
+            crash_service(&fx, |p| matches!(p, SagaFaultPoint::Claimed))
+        };
+        let name = "historical";
+        let result = svc.create(
+            &ctx,
+            CreateStackReq {
+                name: name.into(),
+                members: members.into_values().collect(),
+                as_of: point,
+            },
+        );
+        assert!(
+            matches!(result, Err(StackBranchError::Internal(_))),
+            "{result:?}"
+        );
+        drop(svc);
+        let row = fx.stack.registry.get(&ctx, name)?.unwrap();
+        assert_eq!(row.anchored_count, if anchored { 4 } else { 0 });
+        for cut in &row.shard_cuts {
+            let store = fx.router.shard_by_id(cut.shard_id).unwrap().branch_store();
+            let overwrite = store.put_main(b"cut-key", b"later")?;
+            if !anchored {
+                stamp(&fx.router.shard_by_id(cut.shard_id).unwrap(), overwrite)?;
+                // The same timestamp now points to another generation, even
+                // before pruning has raised the history floor.
+                assert!(matches!(
+                    store.activate_stack_cut(&row.stack.stack_id, cut, row.lease_epoch, &[], true),
+                    Err(Error::NotFound)
+                ));
+            }
+            store.prune_history_through(Some(overwrite))?;
+            assert_ne!(store.resolve_as_of(point).ok(), Some(cut.base_generation));
+        }
+        fx.reopen_clean();
+        fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+        fx.stack.reconcile_once()?;
+        let stack = fx.stack.get(&ctx, name)?;
+        assert_eq!(
+            stack.state,
+            if anchored {
+                StackState::Ready
+            } else {
+                StackState::Failed
+            }
+        );
+        if anchored {
+            for m in stack.members {
+                let store = fx.router.shard_by_id(m.shard_id).unwrap().branch_store();
+                assert_eq!(
+                    store
+                        .open_view(&m.branch_id, None)?
+                        .get(b"cut-key")?
+                        .as_deref(),
+                    Some(b"original".as_slice())
+                );
+            }
+        }
+        fx.stack.delete(&ctx, name)?;
+        for shard in fx.router.shards().iter() {
+            assert!(
+                shard
+                    .branch_store()
+                    .get_snapshot_anchor(&row.stack.stack_id)?
+                    .is_none()
+            );
+            for prefix in [
+                BRANCH_PIN_PREFIX,
+                contracts::branch_cow::pins::PREFIX,
+                BRANCH_META_PREFIX,
+            ] {
+                assert!(
+                    shard
+                        .raw_store()
+                        .snapshot()?
+                        .scan_prefix(prefix, None, 1)?
+                        .entries
+                        .is_empty()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_cut() {
     let mut fx = K4Fixture::open_new(1_700_000_060_000);
     let b_ds = fx.create_bucket("cut-bucket");
@@ -1622,7 +1845,7 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     let reg = super::registry::StackRegistry::new(
         Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-        Arc::clone(&fx.table_router) as Arc<dyn contracts::table::PartitionDirectoryPort>,
+        Arc::clone(&fx.table_router),
     );
     let current_row = reg.get(&ctx, "fenced-stack").unwrap().unwrap();
     let mut forged_old = current_row.clone();
@@ -1758,6 +1981,69 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
 }
 
 #[test]
+fn placement_uses_catalog_bindings_and_keeps_fallback_out_of_stack_plans() -> Result<()> {
+    use MemberService::*;
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("photos");
+    let old = fx.create_kv_table("orders");
+    fx.create_vector_table("vectors");
+    let check = |kind, name: &str| -> Result<()> {
+        let member = fx
+            .stack
+            .resolve_existing_member(&MemberSpec::new(kind, name))?;
+        let scope = super::saga::member_scope(kind, name);
+        assert_eq!(
+            member.shard_id,
+            fx.branch_router.shard_for_scope(&scope)?.shard_id
+        );
+        Ok(())
+    };
+    check(S3, "photos")?;
+    check(Table, "orders")?;
+    check(Vector, "vectors")?;
+    fx.table_router.delete_table(old)?;
+    for (service, name) in [(S3, "dataset-123"), (Table, "orders"), (Vector, "missing")] {
+        let scope = super::saga::member_scope(service, name);
+        fx.branch_router.shard_for_scope(&scope)?;
+        assert!(matches!(
+            fx.stack
+                .resolve_existing_member(&MemberSpec::new(service, name)),
+            Err(StackBranchError::MemberNotFound { .. })
+        ));
+    }
+    assert_ne!(fx.create_kv_table("orders"), old);
+    check(Table, "orders")?;
+    assert!(matches!(
+        fx.stack
+            .resolve_existing_member(&MemberSpec::new(Kv, "unknown")),
+        Err(StackBranchError::UnsupportedService(Kv))
+    ));
+    let (stack, _db) = operations::sql_stack(
+        fx.router.clone(),
+        fx.slab.clone(),
+        fx.tables(),
+        fx.catalog.clone(),
+        &fx.clock,
+    );
+    let session = contracts::rdb::RdbSessionContext::default();
+    let (_, owner) = stack
+        .branch_router
+        .database_port(&session)?
+        .stack_identity(&session.database)?;
+    let sql = stack.resolve_existing_member(&MemberSpec::new(Rdb, &session.database))?;
+    assert_eq!(
+        fx.router.shard_by_id(sql.shard_id).unwrap().store_id(),
+        owner
+    );
+    assert!(
+        stack
+            .resolve_existing_member(&MemberSpec::new(Rdb, "missing"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn finding8_member_identity_persisted_and_verified_across_recovery() {
     let mut fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("id-photos");
@@ -1832,6 +2118,58 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
     );
 }
 
+#[test]
+fn historical_stack_cut_requires_retained_history_and_preserves_read_errors() -> Result<()> {
+    use contracts::branch_cow::{BRANCH_MAIN_LAST_GEN, branch_ts_key};
+    use std::time::Duration;
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    let dataset = fx.create_bucket("scope-photos");
+    let shard = fx.router.shard_for_dataset_healthy(dataset)?;
+    let store = shard.raw_store();
+    let ctx = alice_ctx();
+    let create = |ts| {
+        fx.stack.create(
+            &ctx,
+            CreateStackReq {
+                as_of: AsOfPoint::TimestampMs(ts),
+                ..scoped_req("at-cut")
+            },
+        )
+    };
+    let unavailable = |ts| {
+        StackBranchError::InvalidArgument(format!(
+            "stack history unavailable at timestamp {ts} on shard {}",
+            shard.shard_id
+        ))
+    };
+    let ts = 1234;
+    assert_eq!(create(ts).unwrap_err(), unavailable(ts));
+    let generation = store.snapshot()?.generation();
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&branch_ts_key(ts, generation), &[])],
+        Duration::from_secs(5),
+    )?;
+    assert_eq!(create(ts - 1).unwrap_err(), unavailable(ts - 1));
+    let (_, cuts) = fx
+        .stack
+        .initial_shard_cuts(AsOfPoint::TimestampMs(ts), [shard.shard_id].into())?;
+    assert_eq!(cuts[0].base_generation, generation);
+    assert_eq!(cuts[0].base_timestamp_ms, ts);
+    assert!(!cuts[0].latest);
+    let stack = create(ts)?;
+    assert_eq!(stack.members[0].base_generation, generation);
+    fx.stack.delete(&ctx, "at-cut")?;
+    // Force the storage reader through the corrupt generation path.
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(BRANCH_MAIN_LAST_GEN, b"bad")],
+        Duration::from_secs(5),
+    )?;
+    assert!(
+        matches!(create(ts),Err(StackBranchError::Internal(msg)) if msg.contains("last_write_gen"))
+    );
+    Ok(())
+}
+
 fn scoped_req(name: &str) -> CreateStackReq {
     CreateStackReq {
         name: name.into(),
@@ -1864,8 +2202,87 @@ pub(super) fn measure_write(item: &Item) {
 }
 
 #[test]
+fn typed_pin_targets_round_trip_each_service_and_reject_invalid_plans() {
+    use super::cut::{PlanIndex, ResolvedMember, ResourceId};
+    use MemberService::*;
+    use contracts::branch_stack::{StackMember, StackShardCut, stack_member_branch_id};
+    let cuts = [StackShardCut {
+        latest: false,
+        proof: None,
+        shard_id: 7,
+        anchored: false,
+        base_generation: 1,
+        base_timestamp_ms: 42,
+    }];
+    let rows = [
+        (
+            S3,
+            ResourceId::Dataset(DatasetId(u64::MAX)),
+            "dataset:18446744073709551615",
+        ),
+        (
+            Table,
+            ResourceId::Table(contracts::table::TableId(42)),
+            "table:42",
+        ),
+        (
+            Vector,
+            ResourceId::Table(contracts::table::TableId(8)),
+            "table:8",
+        ),
+        (Rdb, ResourceId::Database(u32::MAX), "database:4294967295"),
+        (S3, ResourceId::Dataset(DatasetId(1)), "dataset:1"),
+    ];
+    let initial = PlanIndex::placements(
+        rows.iter().map(|&(_, resource_id, _)| {
+            Ok(ResolvedMember {
+                shard_id: 7,
+                resource_id,
+            })
+        }),
+        &cuts,
+    )
+    .unwrap();
+    let mut members: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(service, id, text))| {
+            assert_eq!(id.to_string(), text);
+            StackMember {
+                service,
+                resource: "r".into(),
+                resource_id: text.into(),
+                shard_id: 7,
+                branch_id: stack_member_branch_id("test", service, i).unwrap(),
+                base_generation: 0,
+                base_timestamp_ms: 42,
+            }
+        })
+        .collect();
+    let recovered = PlanIndex::build(&members, &cuts).unwrap();
+    assert_eq!(initial.identities, recovered.identities);
+    assert_eq!(initial.targets, recovered.targets);
+    assert_eq!(
+        initial.targets[0].datasets,
+        [DatasetId(1), DatasetId(u64::MAX)]
+    );
+    assert!(initial.targets[0].non_dataset);
+    for (kind, id) in [
+        (S3, "dataset:01"),
+        (Table, "dataset:42"),
+        (Vector, "table:x"),
+        (Rdb, "database:4294967296"),
+        (Kv, "table:1"),
+    ] {
+        members[0].service = kind;
+        members[0].resource_id = id.into();
+        assert!(PlanIndex::build(&members, &cuts).is_err());
+    }
+}
+
+#[test]
 fn indexed_targets_match_ordered_traversal_for_shared_and_distinct_shards() {
-    use super::cut::{PlanIndex, member_dataset};
+    use super::cut::PlanIndex;
     use contracts::branch_stack::{StackMember, StackShardCut, stack_member_branch_id};
     for size in [1, 8, 64] {
         for shards in [1, size] {
@@ -1909,7 +2326,11 @@ fn indexed_targets_match_ordered_traversal_for_shared_and_distinct_shards() {
                     let ids: BTreeSet<_> = members
                         .iter()
                         .filter(|m| m.shard_id == cut.shard_id)
-                        .map(|m| member_dataset(m).unwrap())
+                        .map(|m| {
+                            m.resource_id
+                                .strip_prefix("dataset:")
+                                .map(|raw| DatasetId(raw.parse().unwrap()))
+                        })
                         .collect();
                     assert_eq!(targets.non_dataset, ids.contains(&None));
                     assert_eq!(
@@ -1995,6 +2416,8 @@ fn compact_checkpoints_survive_reopen_and_replay_without_plan_writes() {
         let reg = &fx.stack.registry;
         let ready = reg.get(&ctx, name).unwrap().unwrap();
         assert_eq!(ready.stack.state, StackState::Ready);
+        assert_eq!(ready.index.targets, stale.index.targets);
+        assert_eq!(ready.index.identities, stale.index.identities);
         assert_eq!(ready.stack.members.len(), size);
         assert_eq!(ready.shard_cuts, stale.shard_cuts);
         for (i, m) in ready.stack.members.iter().enumerate() {
@@ -2447,6 +2870,12 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
             },
         )
     };
+    for bad in ["", "??", "00000000000000000000000000", &"x".repeat(4096)] {
+        assert!(matches!(
+            list(&east, "snap-", Some(bad.into())),
+            Err(StackBranchError::InvalidArgument(_))
+        ));
+    }
     let leading = list(&east, "snap-", None).unwrap();
     assert!(leading.items.is_empty());
     assert!(leading.next_cursor.is_some());
@@ -2659,7 +3088,56 @@ fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
 }
 
 #[test]
+fn recovery_preserves_query_failure_and_services_later_states() -> Result<()> {
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let ctx = alice_ctx();
+    fx.stack.create(&ctx, scoped_req("remove"))?;
+    crash_service(&fx, |p| matches!(p, SagaFaultPoint::DeleteMember(..)))
+        .delete(&ctx, "remove")
+        .unwrap_err();
+    crashing_stack(&fx)
+        .create(&ctx, scoped_req("resume"))
+        .unwrap_err();
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = calls.clone();
+    let port = contracts::test_support::HookedTable::new(fx.tables()).on_query(move |port, req| {
+        assert_eq!(req.limit, 64);
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(Error::backend_message("transport unavailable"));
+        }
+        port.query(req)
+    });
+    let svc = StackBranchService::new(StackBranchDeps {
+        branch_router: fx.branch_router.clone(),
+        catalog: fx.catalog.clone(),
+        table_router: fx.tables(),
+        table_port: Arc::new(port),
+        ensure_port: fx.tables(),
+    })
+    .with_clock(fx.clock.clone());
+    assert!(
+        matches!(svc.reconcile_once(), Err(StackBranchError::Internal(msg)) if msg.contains("transport unavailable"))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert!(fx.stack.registry.get(&ctx, "remove")?.is_none());
+    assert_eq!(svc.reconcile_once()?.resumed_creating, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 12);
+    Ok(())
+}
+
+#[test]
 fn reconcile_resumes_after_a_full_batch_without_regions() {
+    malformed_pages(false);
+}
+
+#[test]
+fn reconcile_resumes_after_invalid_and_mixed_pages() {
+    malformed_pages(true);
+}
+
+fn malformed_pages(mixed: bool) {
     use contracts::table::platform_specs::{branch_stack_attrs as attrs, branch_stack_pk};
     let fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("scope-photos");
@@ -2687,18 +3165,29 @@ fn reconcile_resumes_after_a_full_batch_without_regions() {
             .unwrap()
     };
     let mut template = read(branch_stack_pk(&ctx.account, name));
-    template.remove(attrs::REGION);
+
     template.insert(
         attrs::UPDATED_AT_MS.into(),
         AttributeValue::N((fx.clock.now_ms() - 1).to_string()),
     );
     let mut malformed = Vec::new();
-    for i in 0..64 {
+    for i in 0..(64 + usize::from(mixed)) {
         let bad_name = format!("bad-{i:02}");
         let pk = branch_stack_pk(&ctx.account, &bad_name);
         let mut item = template.clone();
         item.insert(attrs::PK.into(), AttributeValue::S(pk.clone()));
         item.insert(attrs::STACK_NAME.into(), AttributeValue::S(bad_name));
+        match if mixed { i % 4 } else { 1 } {
+            0 => item.remove(attrs::ROW_ETAG),
+            1 => item.remove(attrs::REGION),
+            2 => item.remove(attrs::CUTS_PUBLISHED),
+            _ => item.insert(
+                attrs::STACK_ID.into(),
+                AttributeValue::S(
+                    contracts::branch_stack::generate_stack_ulid(fx.clock.now_ms()).unwrap(),
+                ),
+            ),
+        };
         fx.table_router
             .put_item(&PutItemReq {
                 table_id,
@@ -2712,7 +3201,10 @@ fn reconcile_resumes_after_a_full_batch_without_regions() {
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
     assert_eq!(
         fx.stack.reconcile_once().unwrap(),
-        ReconcileReport::default()
+        ReconcileReport {
+            errors: 64,
+            ..Default::default()
+        }
     );
     assert_eq!(
         reg.get(&ctx, name).unwrap().unwrap().stack.state,
@@ -2722,6 +3214,7 @@ fn reconcile_resumes_after_a_full_batch_without_regions() {
         fx.stack.reconcile_once().unwrap(),
         ReconcileReport {
             resumed_creating: 1,
+            errors: usize::from(mixed),
             ..Default::default()
         }
     );
@@ -2766,6 +3259,7 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
                 StackState::Creating,
                 cutoff,
                 1,
+                &mut 0,
             )
             .unwrap();
         assert_eq!(candidates.len(), usize::from(expired));

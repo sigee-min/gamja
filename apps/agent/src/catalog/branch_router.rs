@@ -14,7 +14,9 @@ use contracts::{
         MergeReport, TableMergePort,
     },
     containers::{Directory, Kind as ContainerKind, RetireKind},
-    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
+    table::{
+        BranchRpcError, BranchTableRpcResp, TableBranchContext, TableId, TableName, TableSchema,
+    },
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{
@@ -113,25 +115,50 @@ impl MicroStoreBranchRouter {
         &self.router
     }
 
+    /// A missing binding is distinct from a failed route. Only ordinary
+    /// scope routing may fall back to a literal ID or a scope hash.
+    pub(super) fn bucket_placement(
+        &self,
+        name: &str,
+    ) -> Result<Option<(DatasetId, Arc<MicroStoreShard>)>> {
+        lookup_or_missing(self.catalog.bucket(name))?
+            .map(|id| Ok((id, self.router.shard_for_dataset_healthy(id)?)))
+            .transpose()
+    }
+
+    pub(super) fn table_placement(
+        &self,
+        name: &TableName,
+    ) -> Result<Option<(TableId, Arc<MicroStoreShard>)>> {
+        lookup_or_missing(self.table_router.get_table_schema_by_name(name))?
+            .map(|schema| {
+                Ok((
+                    schema.id,
+                    self.router
+                        .shard_for_key_healthy(&schema.id.0.to_be_bytes())?,
+                ))
+            })
+            .transpose()
+    }
+
     /// Deterministically resolve the owning healthy [`MicroStoreShard`] for `scope`, matching
     /// `BranchObjectRouter`, `MicroStoreTableRouter`, and `MicroStoreBlockRouter` shard placement.
     pub fn shard_for_scope(&self, scope: &BranchScope) -> Result<Arc<MicroStoreShard>> {
         scope.validate()?;
         match scope {
             BranchScope::Bucket(name) => {
-                let dataset = lookup_or_missing(self.catalog.bucket(name))?;
-                if let Some(ds) = dataset.or_else(|| parse_dataset_name(name)) {
+                if let Some((_, shard)) = self.bucket_placement(name)? {
+                    return Ok(shard);
+                }
+                if let Some(ds) = parse_dataset_name(name) {
                     return self.router.shard_for_dataset_healthy(ds);
                 }
             }
             BranchScope::Table(name) => {
                 if let Ok(table_name) = TableName::parse(name)
-                    && let Some(schema) =
-                        lookup_or_missing(self.table_router.get_table_schema_by_name(&table_name))?
+                    && let Some((_, shard)) = self.table_placement(&table_name)?
                 {
-                    return self
-                        .router
-                        .shard_for_key_healthy(&schema.id.0.to_be_bytes());
+                    return Ok(shard);
                 }
                 if let Ok(raw_id) = name.parse::<u64>() {
                     return self.router.shard_for_key_healthy(&raw_id.to_be_bytes());

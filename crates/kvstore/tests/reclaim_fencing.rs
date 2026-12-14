@@ -148,61 +148,73 @@ fn same_type_recreation_after_root_removal_fences_stale_mutation() {
         old_meta.incarnation, new_meta.incarnation,
         "recreated key lifetime must allocate a distinct incarnation identifier"
     );
+}
 
-    // Case 2: Stale `HDEL` of the sole field in lifetime 1 (planning to delete `R`) must not
-    // pass the fence and delete Session 2's recreated hash.
-    let pk2 = schema::data_pk(&ks, b"h_aba_del").unwrap();
-    assert_eq!(
-        exec(
-            &engine,
-            &mut sess1,
-            &["HSET", "h_aba_del", "old_f", "old_v"]
-        ),
-        RespValue::integer(1)
-    );
-    let interleaved2 = Arc::new(AtomicBool::new(false));
-    let interleaved2_cb = interleaved2.clone();
-    let engine_cb2 = engine.clone();
-    let table_cb2 = table.clone();
-    let pk2_cb = pk2.clone();
-    table.set_before_write_hook(Box::new(move || {
-        let mut sess2 = SessionState::new(2, "ns", "cl", false);
-        assert_eq!(
-            exec(&engine_cb2, &mut sess2, &["DEL", "h_aba_del"]),
-            RespValue::integer(1)
-        );
-        assert_eq!(table_cb2.rows_for_pk(&pk2_cb).len(), 2);
-        assert_eq!(
-            exec(
-                &engine_cb2,
-                &mut sess2,
-                &["HSET", "h_aba_del", "fresh_f", "fresh_v"]
-            ),
-            RespValue::integer(1)
-        );
-        interleaved2_cb.store(true, Ordering::SeqCst);
-    }));
-
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HDEL", "h_aba_del", "old_f"]),
-        RespValue::integer(0)
-    );
-    assert!(interleaved2.load(Ordering::SeqCst));
-    let new_meta2 = schema::parse_meta(
-        table
-            .rows_for_pk(&pk2)
-            .into_iter()
-            .find(|(sk, _)| sk == schema::META_SK)
-            .map(|(_, item)| item)
-            .expect("recreated h_aba_del meta"),
-    )
-    .unwrap();
-    assert_eq!(new_meta2.kind, schema::KeyType::Hash);
-    assert_eq!(new_meta2.len, 1);
-    assert_eq!(
-        exec(&engine, &mut sess1, &["HGET", "h_aba_del", "fresh_f"]),
-        RespValue::bulk("fresh_v")
-    );
+#[test]
+fn last_row_removal_cannot_retire_a_recreated_collection() {
+    for (add, remove, kind) in [
+        ("HSET", "HDEL", schema::KeyType::Hash),
+        ("SADD", "SREM", schema::KeyType::Set),
+    ] {
+        let (engine, table, _) = make_engine(10_000);
+        let mut client = SessionState::new(1, "ns", "cl", false);
+        let ks = client.keyspace();
+        let pk = schema::data_pk(&ks, b"key").unwrap();
+        let stripe = schema::stripe_pk(&ks, schema::key_stripe(b"key")).unwrap();
+        let index = || table.get_raw_row(&stripe, &schema::encode_key_bytes(b"key"));
+        let create = move |field| {
+            let mut args = vec![add, "key", field];
+            if add == "HSET" {
+                args.push("value");
+            }
+            args
+        };
+        let mut run = |args: &[&str]| exec(&engine, &mut client, args);
+        assert_eq!(run(&create("old")), RespValue::integer(1));
+        let peer = engine.clone();
+        let data = table.clone();
+        let partition = pk.clone();
+        table.set_before_write_hook(Box::new(move || {
+            let mut other = SessionState::new(2, "ns", "cl", false);
+            assert_eq!(
+                exec(&peer, &mut other, &["DEL", "key"]),
+                RespValue::integer(1)
+            );
+            assert_eq!(data.rows_for_pk(&partition).len(), 2);
+            assert_eq!(
+                exec(&peer, &mut other, &create("fresh")),
+                RespValue::integer(1)
+            );
+        }));
+        assert_eq!(run(&[remove, "key", "old"]), RespValue::integer(0));
+        let meta = schema::parse_meta(table.get_raw_row(&pk, schema::META_SK).unwrap()).unwrap();
+        assert_eq!((meta.kind, meta.len, meta.version), (kind, 1, 2));
+        if add == "HSET" {
+            assert_eq!(run(&["HGET", "key", "fresh"]), RespValue::bulk("value"));
+        } else {
+            assert_eq!(run(&["SISMEMBER", "key", "fresh"]), RespValue::integer(1));
+        }
+        let before = table.rows_for_pk(&pk);
+        let entry = index().unwrap();
+        *table.on_prepare.lock() = Some(Box::new(|i, _| {
+            if i == 2 {
+                Err(model::Error::InvalidArgument("abort".into()))
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(matches!(
+            run(&[remove, "key", "fresh"]),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.rows_for_pk(&pk), before);
+        assert_eq!(index(), Some(entry));
+        *table.on_prepare.lock() = None;
+        assert_eq!(run(&[remove, "key", "fresh"]), RespValue::integer(1));
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+        assert!(index().is_none());
+        assert_eq!(watermark(&table, &pk), 2);
+    }
 }
 
 fn seed(table: &InMemoryTablePort, pk: &str, sk: String) {

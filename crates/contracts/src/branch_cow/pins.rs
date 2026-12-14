@@ -37,6 +37,19 @@ impl HistoryPinKind {
     }
 }
 
+/// Reverse lookup for pins acquired by a catalog owner. NUL cannot start a
+/// branch ID, so neither state nor a child edge can alias this row.
+pub fn owner_key(generation: u64, kind: HistoryPinKind, id: &BranchId) -> Vec<u8> {
+    [
+        super::BRANCH_STATE_PREFIX,
+        b"\0pins/",
+        &[kind.tag()],
+        &generation.to_be_bytes(),
+        id.as_bytes(),
+    ]
+    .concat()
+}
+
 pub fn generation_prefix(generation: u64) -> Vec<u8> {
     [PREFIX, &generation.to_be_bytes()].concat()
 }

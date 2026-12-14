@@ -350,7 +350,10 @@ async fn multi_instance_scim_sa_and_sts_revocation_propagates_via_epoch() -> Res
     Ok(())
 }
 
+type BeforeCredential = (String, Box<dyn FnOnce() + Send>);
+
 struct ConflictInjectingTable {
+    before_credential: parking_lot::Mutex<Option<BeforeCredential>>,
     inner: MemTable,
     conflicts_remaining: AtomicUsize,
 }
@@ -360,6 +363,7 @@ impl ConflictInjectingTable {
         Self {
             inner: MemTable::new(),
             conflicts_remaining: AtomicUsize::new(conflicts),
+            before_credential: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -396,6 +400,21 @@ impl TablePort for ConflictInjectingTable {
             }
             _ => false,
         });
+        for action in &req.items {
+            if let TransactWriteAction::Put { item, .. } = action.as_ref()
+                && let Some(contracts::table::AttributeValue::S(key)) = item.get("full_key")
+                && key.starts_with(crate::sts::CREDENTIAL_PREFIX)
+            {
+                assert!(touches_epoch, "credential and epoch must commit together");
+                let hook = self
+                    .before_credential
+                    .lock()
+                    .take_if(|(target, _)| target == key);
+                if let Some((_, run)) = hook {
+                    run();
+                }
+            }
+        }
         if touches_epoch {
             let prev = self.conflicts_remaining.load(Ordering::Acquire);
             if prev > 0
@@ -1786,4 +1805,206 @@ async fn revocation_sync_retries_registry_failure_at_the_same_epoch() -> Result<
     assert!(reader.sts_cache.epoch() > cache_epoch);
     assert!(!reader.sync_revocation_epoch()?);
     Ok(())
+}
+
+mod bulk {
+    use super::*;
+    use crate::{records, sts};
+
+    const ISSUER: &str = "https://issuer.example.test";
+
+    fn key(i: usize) -> String {
+        sts::key(&format!("ASIA{i:016X}")).unwrap()
+    }
+
+    fn session() -> serde_json::Value {
+        serde_json::json!({
+            "identity": {"issuer": format!("{ISSUER}/"), "subject": "alice"},
+            "role_arn": ROLE, "session_name": "legacy", "expires": 4_000_000_000u64,
+            "revoked": false
+        })
+    }
+
+    fn revoked(auth: &Authority, i: usize) -> Result<bool> {
+        Ok(records::decode::<sts::Issued>(&auth.records.load(&key(i))?.unwrap())?.revoked)
+    }
+
+    #[tokio::test]
+    async fn suspension_counts_only_stale_rows_across_pages_and_honors_cap() -> Result<()> {
+        let mut cfg = Config::new(ISSUER)?;
+        cfg.limits.max_credentials = 129;
+        let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let auth = Authority::new(client, cfg).await?;
+        for i in 1..=130 {
+            let mut row = session();
+            match i {
+                1 => row["revoked"] = true.into(),
+                2 => row["identity"]["provider"] = "local".into(),
+                3 => row["identity"]["issuer"] = "other".into(),
+                4 => row["identity"]["subject"] = "bob".into(),
+                5 => row["identity"]["tenant"] = "other".into(),
+                128 => {}
+                129 | 130 => {
+                    row["identity"]["tenant"] = "acme".into();
+                    row["user_revocation_gen"] = 4.into();
+                }
+                _ => row["user_revocation_gen"] = 5.into(),
+            }
+            auth.records.save(&key(i), &records::encode(&row)?)?;
+        }
+        let epoch = auth.local_revocation_epoch();
+        let revoke = || auth.revoke_stale_sts_sessions_for_user(ISSUER, "acme", "alice", 5);
+        assert_eq!(revoke()?, 2);
+        assert_eq!(auth.local_revocation_epoch(), epoch + 3);
+        assert_eq!(revoke()?, 0);
+        assert_eq!(auth.local_revocation_epoch(), epoch + 4);
+        for i in 1..=130 {
+            assert_eq!(revoked(&auth, i)?, matches!(i, 1 | 128 | 129), "slot {i}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn suspension_invalidates_before_and_after_partial_failure() -> Result<()> {
+        let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let auth = Authority::new(client, Config::new(ISSUER)?).await?;
+        let raw = records::encode(&session())?;
+        auth.records.save(&key(1), &raw)?;
+        auth.records.save(&key(2), b"{")?;
+        let epoch = auth.local_revocation_epoch();
+        let cache = auth.sts_cache.epoch();
+        let suspend = || auth.revoke_sts_sessions_for_user(ISSUER, "acme", "alice");
+        assert!(matches!(suspend(), Err(Error::Corruption(_))));
+        assert_eq!(auth.sts_cache.epoch(), cache + 2);
+        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 2);
+        assert!(revoked(&auth, 1)?);
+        auth.records.save(&key(2), &raw)?;
+        assert_eq!(suspend()?, 1);
+        assert_eq!(suspend()?, 0);
+        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revision_conflicts_recheck_generation_issuer_and_missing_rows() -> Result<()> {
+        let table = Arc::new(ConflictInjectingTable::new(0));
+        let client = PlatformTableClient::from_unified(table.clone());
+        let auth = Authority::new(client, Config::new(ISSUER)?).await?;
+        let original = records::encode(&session())?;
+        let epoch = auth.local_revocation_epoch();
+        for case in 0..3 {
+            auth.records.save(&key(1), &original)?;
+            let store = auth.records.clone();
+            let revision = ChunkId::from_bytes(&original);
+            *table.before_credential.lock() = Some((
+                key(1),
+                Box::new(move || {
+                    let mut row = session();
+                    match case {
+                        0 => row["user_revocation_gen"] = 5.into(),
+                        1 => row["identity"]["issuer"] = "other".into(),
+                        _ => {
+                            store
+                                .apply(&[AuthRecordMutation::delete(
+                                    key(1),
+                                    RecordCondition::Revision(revision),
+                                )])
+                                .unwrap();
+                            return;
+                        }
+                    }
+                    store
+                        .save(&key(1), &records::encode(&row).unwrap())
+                        .unwrap();
+                }),
+            ));
+            let count = match case {
+                0 => auth.revoke_stale_sts_sessions_for_user(ISSUER, "acme", "alice", 5)?,
+                1 => auth.revoke_ambiguous_local_idp_sessions(ISSUER)?,
+                _ => auth.revoke_sts_sessions_for_user(ISSUER, "acme", "alice")?,
+            };
+            assert_eq!(count, 0);
+            assert!(table.before_credential.lock().is_none());
+            if case == 2 {
+                assert!(auth.records.load(&key(1))?.is_none());
+            } else {
+                assert!(!revoked(&auth, 1)?);
+            }
+        }
+        // Only the two suspension barriers advanced the epoch.
+        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn activation_publishes_completion_only_after_resuming_partial_revocation() -> Result<()>
+    {
+        let table = Arc::new(ConflictInjectingTable::new(0));
+        let client = PlatformTableClient::from_unified(table.clone());
+        let writer = Authority::new(client.clone(), Config::new(ISSUER)?).await?;
+        let reader = Authority::new(client, Config::new(ISSUER)?).await?;
+        let epoch = reader.local_revocation_epoch();
+        for i in 1..=3 {
+            writer
+                .records
+                .save(&key(i), &records::encode(&session())?)?;
+        }
+        let mut service = session();
+        service["identity"]["provider"] = "local".into();
+        writer.records.save(&key(4), &records::encode(&service)?)?;
+        let weak = Arc::downgrade(&table);
+        let peer = reader.clone();
+        *table.before_credential.lock() = Some((
+            key(2),
+            Box::new(move || {
+                assert!(peer.sync_revocation_epoch().unwrap());
+                assert_eq!(peer.local_revocation_epoch(), epoch + 2);
+                assert!(peer.trusted_local_issuers.read().contains(ISSUER));
+                assert!(revoked(&peer, 1).unwrap());
+                assert!(!revoked(&peer, 2).unwrap());
+                weak.upgrade()
+                    .unwrap()
+                    .conflicts_remaining
+                    .store(DEFAULT_CAS_RETRIES, Ordering::Release);
+            }),
+        ));
+        let marker = || -> Result<serde_json::Value> {
+            records::decode(
+                &reader
+                    .records
+                    .load(super::local_idp::LOCAL_IDP_ISSUERS_KEY)?
+                    .unwrap(),
+            )
+        };
+        assert!(
+            matches!(writer.activate_local_idp_issuer(&format!(" {ISSUER}/ ")),
+            Err(Error::ResourceExhausted(msg)) if msg == "ambiguous local IdP STS revocation CAS contention")
+        );
+        assert_eq!(table.conflicts_remaining.load(Ordering::Acquire), 0);
+        assert_eq!(marker()?["migrated_issuers"], serde_json::json!([]));
+        assert_eq!(writer.local_revocation_epoch(), epoch + 2);
+        assert_eq!(load_remote_epoch(&reader.records)?, epoch + 2);
+        assert!(!revoked(&reader, 2)?);
+        assert!(!revoked(&reader, 3)?);
+        assert_eq!(reader.activate_local_idp_issuer(ISSUER)?, 2);
+        assert_eq!(marker()?["migrated_issuers"], serde_json::json!([ISSUER]));
+        assert!(writer.sync_revocation_epoch()?);
+        assert_eq!(writer.local_revocation_epoch(), epoch + 4);
+        for i in 1..=3 {
+            assert!(revoked(&writer, i)?);
+        }
+        assert!(!revoked(&writer, 4)?);
+        let normalized: serde_json::Value =
+            records::decode(&writer.records.load(&key(1))?.unwrap())?;
+        assert!(
+            normalized["role_arn"]
+                .as_str()
+                .unwrap()
+                .starts_with("arn:gamja:")
+        );
+        assert_eq!(normalized["wire_role"]["partition"], "aws");
+        assert_eq!(writer.activate_local_idp_issuer(ISSUER)?, 0);
+        assert_eq!(load_remote_epoch(&reader.records)?, epoch + 4);
+        Ok(())
+    }
 }

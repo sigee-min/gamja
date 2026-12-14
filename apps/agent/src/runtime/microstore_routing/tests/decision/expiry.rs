@@ -339,27 +339,8 @@ fn restart_before_first_prepare_expires_or_loses_to_live_commit() -> Result<()> 
             let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
             tables.decision_clock = Arc::new(Clock::default());
             let req = counters(&tables, None)?;
-            let digest = hash_transact_write_req(&req)?;
             let id = DecisionId::table(transport::table_2pc::base_tx_for_request(&req).unwrap());
-            let mut participants: Vec<_> = req
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, a)| Participant {
-                    table: a.table_id(),
-                    partition: tables.config.partition_id,
-                    action: id.action(1, i),
-                })
-                .collect();
-            participants.sort_unstable();
-            let r = Reservation {
-                commit_before_ms: None,
-                groups: vec![],
-                id,
-                digest,
-                attempt: 1,
-                participants,
-            };
+            let r = unprepared(&tables, &req, id)?;
             let saved = record(
                 MicroStoreTx2pcResolver(&tables).decision(&DecisionRequest::Reserve(r.clone()))?,
             );
@@ -682,5 +663,160 @@ fn autopilot_guarded_transaction_via_platform_rpc() -> Result<()> {
     assert!(saved.settled());
     assert_eq!(saved.reservation.commit_before_ms, Some(u64::MAX));
     assert_eq!(saved.reservation.participants.len(), 2);
+    Ok(())
+}
+
+fn unprepared(
+    tables: &MicroStoreTableRouter,
+    req: &TransactWriteReq,
+    id: DecisionId,
+) -> Result<Reservation> {
+    let digest = hash_transact_write_req(req)?;
+    let mut participants: Vec<_> = req
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, a)| Participant {
+            table: a.table_id(),
+            partition: tables.config.partition_id,
+            action: id.action(1, i),
+        })
+        .collect();
+    participants.sort_unstable();
+    let r = Reservation {
+        commit_before_ms: None,
+        groups: vec![],
+        id,
+        digest,
+        attempt: 1,
+        participants,
+    };
+    Ok(r)
+}
+
+fn in_bucket(bucket: u8) -> impl Iterator<Item = DecisionId> {
+    (1..100_000u128)
+        .map(|n| DecisionId::table(TransactId(n.to_be_bytes())))
+        .filter(move |id| id.bucket() == bucket)
+}
+
+#[test]
+fn recovery_tick_restarts_before_sweep_and_reaches_last_bucket() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut ids = in_bucket(255);
+    let expired = ids.next().unwrap();
+    let live = ids.next().unwrap();
+    let current = {
+        let node = Node::open(dir.path())?;
+        let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let clock = Arc::new(Clock::default());
+        tables.decision_clock = clock.clone();
+        let req = counters(&tables, None)?;
+        let reserve = |id| -> Result<_> {
+            Ok(record(tables.decision(&DecisionRequest::Reserve(
+                unprepared(&tables, &req, id)?,
+            ))?))
+        };
+        reserve(expired)?;
+        clock.0.store(RESERVATION_TTL_MS - 1, Ordering::SeqCst);
+        reserve(live)?
+    };
+    let key = ::table::keys::global_meta_key(b"2pc_recovery")?;
+    for pass in 0..4 {
+        let node = Node::open(dir.path())?;
+        let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        tables.decision_clock = Arc::new(Clock(AtomicU64::new(RESERVATION_TTL_MS)));
+        for step in 1..=8 {
+            let tick = pass * 8 + step;
+            assert_eq!(
+                tables.recover_decision_tick()?,
+                if tick == 32 { 4 } else { 0 }
+            );
+            let saved = tables.router.primary_shard().snapshot()?.get(&key)?;
+            assert_eq!(
+                saved.as_deref(),
+                (tick < 32)
+                    .then_some([(tick * 8) as u8])
+                    .as_ref()
+                    .map(|a| a.as_slice())
+            );
+        }
+        let r = record(tables.decision(&DecisionRequest::Lookup(expired))?);
+        assert_eq!(r.decision, (pass == 3).then_some(Outcome::Abort));
+        assert_eq!(r.settled(), pass == 3);
+        assert_eq!(
+            record(tables.decision(&DecisionRequest::Lookup(live))?),
+            current
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_tick_resumes_on_promotion_after_lost_abort_reply() -> Result<()> {
+    with_promotion(
+        |before| {
+            let req = counters(before, None)?;
+            let r = unprepared(before, &req, in_bucket(15).next().unwrap())?;
+            let r = record(before.decision(&DecisionRequest::Reserve(r))?).reservation;
+            let winner = record(before.decision(&decide(&r, Outcome::Abort))?);
+            let p = r.participants[0];
+            before.abort_transact(&AbortTransactReq {
+                decision_id: r.id,
+                table_id: p.table,
+                tx_id: p.action,
+                partition_id: p.partition,
+            })?;
+            // Lose the reply before recording the acknowledgement.
+            assert_eq!(before.recover_decision_tick()?, 0);
+            Ok(winner)
+        },
+        |old, winner| {
+            assert!(old.recover_decision_tick().is_err());
+            Ok(winner)
+        },
+        |after, winner| {
+            let lookup = DecisionRequest::Lookup(winner.reservation.id);
+            assert_eq!(record(after.decision(&lookup)?), winner);
+            assert_eq!(after.recover_decision_tick()?, 4);
+            let r = record(after.decision(&lookup)?);
+            assert!(r.settled());
+            assert_eq!(r.decision, Some(Outcome::Abort));
+            assert_eq!(r.revision, winner.revision + 4);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn recovery_tick_persists_an_exclusive_page_boundary() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut ids: Vec<_> = in_bucket(0).take(MAX_DECISION_PAGE + 1).collect();
+    ids.sort_by(|a, b| a.logical_key().cmp(&b.logical_key()));
+    let last = *ids.last().unwrap();
+    {
+        let node = Node::open(dir.path())?;
+        let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let clock = Arc::new(Clock::default());
+        tables.decision_clock = clock.clone();
+        let req = counters(&tables, None)?;
+        // Only the last record expires. A worker that revisits page one
+        // after a restart would leave that reservation undecided.
+        for &id in ids.iter().rev() {
+            record(tables.decision(&DecisionRequest::Reserve(unprepared(&tables, &req, id)?))?);
+            clock.0.store(1, Ordering::SeqCst);
+        }
+        clock.0.store(RESERVATION_TTL_MS, Ordering::SeqCst);
+        assert_eq!(tables.recover_decision_tick()?, 0);
+        assert_eq!(
+            record(tables.decision(&DecisionRequest::Lookup(last))?).decision,
+            None
+        );
+    }
+    let node = Node::open(dir.path())?;
+    let mut tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    tables.decision_clock = Arc::new(Clock(AtomicU64::new(RESERVATION_TTL_MS)));
+    assert_eq!(tables.recover_decision_tick()?, 4);
+    assert!(record(tables.decision(&DecisionRequest::Lookup(last))?).settled());
     Ok(())
 }

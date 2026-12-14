@@ -325,8 +325,10 @@ pub(super) fn spawn_background_workers(
         "gamja-stack-branch-reconcile",
         Duration::from_secs(5),
         move || {
-            let _ = stack_reconcile.reconcile_once();
-            Ok(())
+            stack_reconcile
+                .reconcile_once()
+                .map(|_| ())
+                .map_err(model::Error::from)
         },
     )?;
 

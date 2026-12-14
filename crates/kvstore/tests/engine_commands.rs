@@ -1300,3 +1300,107 @@ fn collection_noops_replan_when_membership_moves_between_batches() {
         assert_eq!(table.row_count(), 1 + deferred);
     }
 }
+
+#[test]
+fn removal_validates_raw_operands_preserves_expiry_and_bounds_conflicts() {
+    use bytes::Bytes;
+    use kvstore::engine::schema::MAX_CMD_KEYS;
+    for (cmd, noun) in [("HDEL", "fields"), ("SREM", "members")] {
+        let (engine, table, clock) = make_engine(1000, None);
+        let mut session = SessionState::new(1, "ns", "cl", false);
+        let mut run = |args: &[&str]| exec(&engine, &mut session, args);
+        assert_eq!(
+            run(&[cmd, "key"]),
+            RespValue::error(format!("ERR wrong number of arguments for '{cmd}' command"))
+        );
+        let mut many = vec![cmd, "key"];
+        many.resize(MAX_CMD_KEYS + 3, "duplicate");
+        assert_eq!(
+            run(&many),
+            RespValue::error(format!("ERR too many {noun} (max {MAX_CMD_KEYS})"))
+        );
+        assert!(matches!(
+            run(&[cmd, "key", "ok", "ok", &"x".repeat(MAX_FIELD_BYTES + 1)]),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(run(&["SET", "other", "payload"]), RespValue::ok());
+        assert_eq!(run(&[cmd, "other", "x"]), RespValue::error(ERR_WRONGTYPE));
+        let field = Bytes::from_static(b"\0\xff");
+        let key = Bytes::from_static(b"k\xff");
+        let add = if cmd == "HDEL" {
+            vec![
+                "HSET".into(),
+                key.clone(),
+                field.clone(),
+                "a".into(),
+                "keep".into(),
+                "b".into(),
+            ]
+        } else {
+            vec!["SADD".into(), key.clone(), field.clone(), "keep".into()]
+        };
+        let mut execute = |args: &[Bytes]| engine.execute(&mut session, args);
+        assert_eq!(execute(&add), RespValue::integer(2));
+        assert_eq!(
+            execute(&["PEXPIRE".into(), key.clone(), "12".into()]),
+            RespValue::integer(1)
+        );
+        let request = [cmd.into(), key.clone(), field.clone(), "miss".into(), field];
+        let writes = table.transact_write_calls.load(SeqCst);
+        *table.on_prepare.lock() = Some(Box::new(|_, _| Err(model::Error::conflict("busy"))));
+        assert_eq!(
+            execute(&request),
+            RespValue::error("ERR concurrent modification conflict; retry command")
+        );
+        assert_eq!(table.transact_write_calls.load(SeqCst), writes + 8);
+        *table.on_prepare.lock() = None;
+        assert_eq!(execute(&request), RespValue::integer(1));
+        clock.advance_ms(11);
+        assert_eq!(
+            execute(&["PTTL".into(), key.clone()]),
+            RespValue::integer(1)
+        );
+        clock.advance_ms(1);
+        let writes = table.transact_write_calls.load(SeqCst);
+        assert_eq!(
+            execute(&[cmd.into(), key, "keep".into()]),
+            RespValue::integer(0)
+        );
+        assert_eq!(table.transact_write_calls.load(SeqCst), writes);
+    }
+}
+
+#[test]
+fn removal_fills_exact_transaction_budget_for_live_and_retired_roots() {
+    for (add, remove) in [("HSET", "HDEL"), ("SADD", "SREM")] {
+        for retire in [true, false] {
+            let (engine, table, _) = make_engine(1000, None);
+            let mut session = SessionState::new(1, "ns", "cl", false);
+            let count = MAX_TRANSACT_WRITE_ITEMS - 1 - usize::from(retire);
+            let members: Vec<_> = (0..count + usize::from(!retire))
+                .map(|i| i.to_string())
+                .collect();
+            for chunk in members.chunks(MAX_TRANSACT_WRITE_ITEMS - 3) {
+                assert_eq!(
+                    run_args(&engine, &mut session, &membership_args(add, chunk)),
+                    RespValue::integer(chunk.len() as i64)
+                );
+            }
+            let erase = membership_args(remove, &members[..count]);
+            let pk = data_pk(&session.keyspace(), b"members").unwrap();
+            assert_prepare_abort(
+                &engine,
+                &table,
+                &mut session,
+                &erase,
+                &pk,
+                MAX_TRANSACT_WRITE_ITEMS,
+            );
+            assert_eq!(
+                run_args(&engine, &mut session, &erase),
+                RespValue::integer(count as i64)
+            );
+            assert_eq!(table.row_count(), if retire { 1 } else { 4 });
+        }
+    }
+}

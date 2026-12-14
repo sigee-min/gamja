@@ -465,6 +465,18 @@ impl Tree {
     pub fn get<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_reserved(reader, key, |_| Ok(()))
     }
+    pub(crate) fn value_len<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        key: &[u8],
+    ) -> Result<Option<usize>> {
+        validate_key(key)?;
+        let Some(root) = self.root else {
+            return Ok(None);
+        };
+        super::point::with_value(reader, root, key, |value| Ok(value.len()))
+    }
+
     pub(crate) fn get_reserved<R: PageRead + ?Sized>(
         &self,
         reader: &R,

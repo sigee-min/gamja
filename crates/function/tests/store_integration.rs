@@ -1349,6 +1349,38 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         "recreated function must get a fresh instance_id"
     );
 
+    let mut queued = function::record::AsyncInvocationEnvelope {
+        namespace: NS.into(),
+        function_name: "recreated-fn".into(),
+        function_instance_id: Some(gen1_id.clone()),
+        request_id: "queued".into(),
+        qualifier: None,
+        payload: "{}".into(),
+        enqueued_at_ms: 1,
+        attempt: 1,
+        first_attempt_ms: Some(1),
+        failure: None,
+    };
+    assert!(matches!(
+        replica_a.resolve_async_target(&queued).await,
+        Err(FunctionError::ResourceNotFound(_))
+    ));
+    assert!(matches!(
+        replica_a.execute_async_envelope(&queued).await,
+        Err(FunctionError::ResourceNotFound(_))
+    ));
+    // Explicit redrive intentionally clears the old identity.
+    queued.function_instance_id = None;
+    assert_eq!(
+        replica_a
+            .execute_async_envelope(&queued)
+            .await
+            .unwrap()
+            .target
+            .function_instance_id,
+        gen2_id
+    );
+
     // Stale write from Replica A carrying gen1_id MUST fail closed with ResourceNotFound!
     let stale_err = store
         .put_invocation_record(InvocationRecord {

@@ -16,7 +16,7 @@ ahash = { version = "0.8.16", features = ["compile-time-rng", "const-random", "g
 aho-corasick = { version = "1.1.5", default-features = false, features = ["perf-literal", "std"] }
 allocator-api2 = { version = "0.2.22", default-features = false, features = ["alloc"] }
 anstyle = { version = "1.0.15", features = ["std"] }
-arrayvec = { version = "0.7.8", features = ["std"] }
+arrayvec = { version = "0.7.9", features = ["std"] }
 base64ct = { version = "1.8.3", default-features = false, features = ["alloc"] }
 bitflags = { version = "2.13.2", default-features = false, features = ["std"] }
 block-buffer = { version = "0.12.1", default-features = false, features = ["zeroize"] }
@@ -50,7 +50,7 @@ futures-task = { version = "0.3.34", default-features = false, features = ["allo
 futures-util = { version = "0.3.34", features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
 generic-array = { version = "0.14.7", default-features = false, features = ["more_lengths"] }
 getrandom-0-2 = { package = "getrandom", version = "0.2.17", default-features = false, features = ["std"] }
-getrandom-0-4 = { package = "getrandom", version = "0.4.3", default-features = false, features = ["std", "sys_rng"] }
+getrandom-0-4 = { package = "getrandom", version = "0.4.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.17.2", features = ["allocator-api2", "default-hasher", "equivalent", "inline-more", "raw-entry"] }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 http = { version = "1.5.0", features = ["std"] }
@@ -69,7 +69,7 @@ libc = { version = "0.2.191", features = ["extra_traits", "std"] }
 libzstd-rs-sys = { version = "0.0.1-prerelease.2", features = ["export-symbols", "rust-allocator"] }
 litemap = { version = "0.8.3", default-features = false, features = ["alloc"] }
 lock_api = { version = "0.4.14", features = ["arc_lock", "atomic_usize"] }
-memchr = { version = "2.8.3", features = ["alloc", "std"] }
+memchr = { version = "2.8.4", features = ["alloc", "std"] }
 miniz_oxide = { version = "0.9.1", features = ["simd", "simd-adler32", "with-alloc"] }
 mio = { version = "1.2.5", default-features = false, features = ["net", "os-ext", "os-poll"] }
 num-traits = { version = "0.2.19", features = ["i128", "std"] }
@@ -116,9 +116,9 @@ zerofrom = { version = "0.1.8", default-features = false, features = ["alloc", "
 zeroize = { version = "1.9.2", features = ["alloc", "derive", "zeroize_derive"] }
 zerotrie = { version = "0.2.5", features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11.9", default-features = false, features = ["alloc", "derive", "yoke"] }
-zstd = { version = "0.14.4", features = ["arrays", "legacy", "rust-backend", "zdict_builder"] }
-zstd-safe = { version = "8.3.0", features = ["alloc", "arrays", "legacy", "rust-backend", "std", "zdict_builder"] }
-zstd-sys = { version = "2.1.3", default-features = false, features = ["legacy", "rust-backend", "std", "zdict_builder"] }
+zstd = { version = "0.14.5", features = ["arrays", "legacy", "rust-backend", "zdict_builder"] }
+zstd-safe = { version = "8.4.0", features = ["alloc", "arrays", "legacy", "rust-backend", "std", "zdict_builder"] }
+zstd-sys = { version = "2.2.0", default-features = false, features = ["legacy", "rust-backend", "std", "zdict_builder"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
@@ -133,7 +133,7 @@ cc = { version = "1.11.2", default-features = false, features = ["parallel"] }
 displaydoc = { version = "0.2.7", features = ["std"] }
 either = { version = "1.19.0", features = ["std", "use_std"] }
 libc = { version = "0.2.191", features = ["std"] }
-memchr = { version = "2.8.3", features = ["alloc", "std"] }
+memchr = { version = "2.8.4", features = ["alloc", "std"] }
 prettyplease = { version = "0.2.37", default-features = false, features = ["verbatim"] }
 proc-macro2 = { version = "1.0.107", features = ["proc-macro", "span-locations"] }
 quote = { version = "1.0.47", features = ["proc-macro"] }

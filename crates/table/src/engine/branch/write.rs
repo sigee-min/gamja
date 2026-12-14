@@ -39,6 +39,27 @@ use volume::{PAGE_BYTES, Snapshot, tree::BulkEstimate};
 const HISTORY_OPS_PER_KEY: usize = 2;
 const WRITE_BYTE_LIMIT_ERROR: &str = "table write exceeds the raw byte limit";
 
+type HistorySizes = BTreeMap<Vec<u8>, [(usize, usize); 2]>;
+
+fn history_sizes(key: &[u8], length: Option<usize>, put: bool) -> Result<[(usize, usize); 2]> {
+    let (preimage, change_key) = branch_hist_pair_keys(key, 0)?;
+    let preimage_len = match length {
+        Some(len) => {
+            contracts::branch_cow::live_overlay_value_len(len, volume::tree::MAX_VALUE_BYTES)?
+        }
+        None => [OVERLAY_TOMBSTONE].len(),
+    };
+    let change = if put {
+        HistoryChangeKind::Put
+    } else {
+        HistoryChangeKind::Delete
+    };
+    Ok([
+        (preimage.len(), preimage_len),
+        (change_key.len(), change.encode().len()),
+    ])
+}
+
 fn main_history_active(snap: &Snapshot) -> Result<bool> {
     // A Bloom false positive would emit a timestamp and keep history active
     // on subsequent writes. Confirm a live key in the same snapshot first.
@@ -234,12 +255,27 @@ impl TableEngine {
         matches!(error, Error::InvalidArgument(message) if message.as_ref() == WRITE_BYTE_LIMIT_ERROR)
     }
 
+    pub(in crate::engine) fn prepare_history_sizes(
+        &self,
+        tx: &TableWriteTx,
+    ) -> Result<HistorySizes> {
+        let mut sizes = HistorySizes::new();
+        if main_history_active(tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?)? {
+            for (key, value) in &tx.staged {
+                if let StagedValue::Put { bytes, .. } = value {
+                    sizes.insert(key.clone(), history_sizes(key, Some(bytes.len()), false)?);
+                }
+            }
+        }
+        Ok(sizes)
+    }
+
     /// Check the raw byte charge of the current batch overlay, including history added at commit.
     /// Preimage costs are reusable across savepoints and probes on the same snapshot.
     pub(crate) fn validate_batch_write_bytes(
         &self,
         tx: &TableWriteTx,
-        preimage_sizes: &mut BTreeMap<Vec<u8>, [(usize, usize); 2]>,
+        preimage_sizes: &mut HistorySizes,
         can_split: bool,
     ) -> Result<()> {
         let snap = tx
@@ -278,19 +314,7 @@ impl TableEngine {
                 let sizes = if let Some(&sizes) = preimage_sizes.get(key) {
                     sizes
                 } else {
-                    let (preimage, change_key) = branch_hist_pair_keys(key, 0)?;
-                    let preimage_len = snap
-                        .get_with(key, |raw| Ok(encode_live_value(raw)?.len()))?
-                        .unwrap_or([OVERLAY_TOMBSTONE].len());
-                    let change = if change_is_put {
-                        HistoryChangeKind::Put
-                    } else {
-                        HistoryChangeKind::Delete
-                    };
-                    let sizes = [
-                        (preimage.len(), preimage_len),
-                        (change_key.len(), change.encode().len()),
-                    ];
+                    let sizes = history_sizes(key, snap.value_len(key)?, change_is_put)?;
                     preimage_sizes.insert(key.to_vec(), sizes);
                     sizes
                 };

@@ -16,7 +16,7 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "serde",
  "version_check",
@@ -180,9 +180,9 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "asn1-rs"
@@ -307,7 +307,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
@@ -340,7 +340,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "contracts",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "model",
  "parking_lot 0.13.0",
  "serde",
@@ -1036,7 +1036,7 @@ version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "tiny-keccak",
 ]
 
@@ -1055,7 +1055,7 @@ dependencies = [
  "blake3",
  "bytes",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "model",
  "parking_lot 0.13.0",
  "serde",
@@ -1178,7 +1178,7 @@ checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 dependencies = [
  "cpubits",
  "ctutils",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -1203,7 +1203,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -1718,7 +1718,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "contracts",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "kv",
  "metadata",
  "model",
@@ -1808,7 +1808,7 @@ dependencies = [
  "bytes",
  "contracts",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "jiff",
  "model",
@@ -2030,7 +2030,7 @@ dependencies = [
  "gamja-edge",
  "gamja-gw-function",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "hooks",
  "http",
@@ -2069,7 +2069,7 @@ dependencies = [
  "bytes",
  "contracts",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hooks",
  "jsonwebtoken",
  "kv",
@@ -2194,7 +2194,7 @@ dependencies = [
  "contracts",
  "gamja-agent",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "http",
  "http-body-util",
@@ -2259,7 +2259,7 @@ dependencies = [
  "gamja-agent",
  "gamja-console",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "http",
  "http-body-util",
@@ -2476,7 +2476,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "id-vault",
@@ -2551,9 +2551,9 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
@@ -2754,7 +2754,7 @@ name = "hooks"
 version = "0.1.0"
 dependencies = [
  "contracts",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "model",
  "parking_lot 0.13.0",
  "serde_json",
@@ -3076,7 +3076,7 @@ dependencies = [
  "flate2",
  "gamja-agent",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "http",
  "http-body-util",
@@ -3158,9 +3158,9 @@ dependencies = [
 
 [[package]]
 name = "io-uring"
-version = "0.7.16"
+version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -3320,7 +3320,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -3378,7 +3378,7 @@ checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "js-sys",
  "p256",
@@ -3657,9 +3657,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memoffset"
@@ -3738,7 +3738,7 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "parking_lot 0.13.0",
  "rustix 1.1.6",
@@ -3766,7 +3766,7 @@ dependencies = [
  "blake3",
  "bytes",
  "contracts",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "model",
  "nfs-v4",
  "onc-xdr",
@@ -4089,7 +4089,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "phc",
 ]
 
@@ -4206,7 +4206,7 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -4512,7 +4512,7 @@ dependencies = [
  "contracts",
  "der",
  "ed25519-dalek",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "jsonwebtoken",
  "model",
  "pem-rfc7468",
@@ -4548,7 +4548,7 @@ dependencies = [
  "contracts",
  "fastcdc",
  "filesystem",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "kv",
  "metadata",
  "model",
@@ -4858,7 +4858,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.4",
  "rand_pcg",
@@ -4898,9 +4898,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -4920,7 +4920,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -4973,7 +4973,7 @@ dependencies = [
  "branch",
  "bytes",
  "contracts",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "model",
  "parking_lot 0.13.0",
@@ -5068,7 +5068,7 @@ dependencies = [
  "contracts",
  "futures-util",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
@@ -5099,7 +5099,7 @@ dependencies = [
  "bytes",
  "contracts",
  "erasure",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "model",
  "parking_lot 0.13.0",
  "placement",
@@ -5368,7 +5368,7 @@ dependencies = [
  "gamja-agent",
  "gamja-gw-s3",
  "gateway-kit",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hmac",
  "http",
  "http-body-util",
@@ -6130,6 +6130,7 @@ dependencies = [
 name = "table"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "arc-swap",
  "blake3",
  "branch",
@@ -6154,7 +6155,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -6729,7 +6730,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
 ]
@@ -6775,7 +6776,7 @@ dependencies = [
  "arc-swap",
  "blake3",
  "contracts",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "io-uring",
  "libc",
  "model",
@@ -6879,7 +6880,7 @@ dependencies = [
  "contracts",
  "dav-server",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
@@ -7173,7 +7174,7 @@ dependencies = [
  "futures-util",
  "generic-array",
  "getrandom 0.2.17",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hashbrown 0.17.2",
  "hmac",
  "http",
@@ -7453,27 +7454,27 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5020ab8f27bfc0024ad0a07aed6bf022a16208f479686fbed4fdd0c85eb0b3"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.3.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9ea9cc2576c2fcc104e9cec04f46e3ede564f4fbc206831e4ef7e859a4140d"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "libzstd-rs-sys",

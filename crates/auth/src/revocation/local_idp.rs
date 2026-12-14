@@ -14,8 +14,6 @@ use crate::{
     Authority,
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
     identity::Identity,
-    records,
-    sts::{CREDENTIAL_PREFIX, Issued},
     table_store::{AuthRecordMutation, AuthTable, RecordCondition},
 };
 use model::{ChunkId, Error, Result};
@@ -217,64 +215,16 @@ impl Authority {
             ));
         }
 
-        let max_items = self.config.limits.max_credentials as usize;
-        let mut cursor = None;
-        let mut scanned = 0usize;
-        let mut revoked_count = 0usize;
-
-        loop {
-            let page = self
-                .records
-                .list(CREDENTIAL_PREFIX, cursor.as_deref(), 128)?;
-            for key in page.keys {
-                if scanned >= max_items {
-                    break;
-                }
-                scanned += 1;
-                let bumped = cas_mutate(
-                    &self.records,
-                    DEFAULT_CAS_RETRIES,
-                    "ambiguous local IdP STS revocation CAS contention",
-                    || {
-                        let Some(raw) = self.records.load(&key)? else {
-                            return Ok(CasStep::Done(None));
-                        };
-                        let mut issued: Issued = records::decode(&raw)?;
-                        let is_ambiguous_legacy_identity =
-                            issued.identity.is_ambiguous_local_idp_identity()
-                                && issued.identity.issuer.trim_end_matches('/') == expected_issuer;
-                        if issued.revoked || !is_ambiguous_legacy_identity {
-                            return Ok(CasStep::Done(None));
-                        }
-                        issued.normalize_loaded_role()?;
-                        issued.revoked = true;
-                        let local = self.local_revocation_epoch.load(Ordering::Acquire);
-                        let mut changes = vec![AuthRecordMutation::put(
-                            key.clone(),
-                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                            records::encode(&issued)?,
-                        )];
-                        let next = append_epoch_bump(&self.records, local, &mut changes)?;
-                        Ok(CasStep::Apply {
-                            changes,
-                            output: Some(next),
-                        })
-                    },
-                )?;
-                if let Some(next) = bumped {
-                    self.local_revocation_epoch
-                        .fetch_max(next, Ordering::AcqRel);
-                    revoked_count += 1;
-                }
-            }
-            if page.next_cursor.is_none() || scanned >= max_items {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-        if revoked_count > 0 {
+        let result = self.revoke_matching_sts_rows(
+            "ambiguous local IdP STS revocation CAS contention",
+            |issued| {
+                issued.identity.is_ambiguous_local_idp_identity()
+                    && issued.identity.issuer.trim_end_matches('/') == expected_issuer
+            },
+        );
+        if !matches!(result, Ok(0)) {
             self.apply_local_invalidation(LocalInvalidation::All);
         }
-        Ok(revoked_count)
+        result
     }
 }

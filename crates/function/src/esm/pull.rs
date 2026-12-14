@@ -6,12 +6,11 @@ use crate::{
     ports::{InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InternalService},
 };
 use auth::TemporaryCredentials;
-use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
+use bytes::{BufMut, Bytes};
+use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
-const X_AMZ_TARGET: HeaderName = HeaderName::from_static("x-amz-target");
 const JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/x-amz-json-1.0");
 
 pub(super) async fn json_call(
@@ -25,7 +24,7 @@ pub(super) async fn json_call(
 ) -> FunctionResult<InternalCallResponse> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, JSON_CONTENT_TYPE);
-    headers.insert(X_AMZ_TARGET, target);
+    headers.insert(contracts::headers::amz::TARGET, target);
     let req = InternalCallRequest {
         service,
         method: Method::POST,
@@ -133,6 +132,42 @@ pub async fn dispatch_sqs_destination<R: super::SqsPollerRuntime>(
         );
         return false;
     };
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct SendMessage<'a> {
+        queue_url: String,
+        message_body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_group_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_deduplication_id: Option<&'a str>,
+    }
+    if payload.len() > contracts::sqs::EXTENDED_MAX_MESSAGE_SIZE {
+        return false;
+    }
+    let fifo = group.filter(|_| dest_queue.ends_with(".fifo"));
+    let message = SendMessage {
+        queue_url: format!("/{dest_ns}/{dest_queue}"),
+        message_body: payload,
+        message_group_id: fifo,
+        message_deduplication_id: fifo.map(|_| envelope.request_id.as_str()),
+    };
+    let mut body = Vec::with_capacity(payload.len() + 128);
+    if serde_json::to_writer(
+        (&mut body)
+            .limit(contracts::sqs::MAX_SQS_WIRE_FRAME_BYTES)
+            .writer(),
+        &message,
+    )
+    .is_err()
+    {
+        model::log::warn(
+            COMPONENT,
+            "oversized SQS destination request",
+            &[model::log::Field::str("request_id", &envelope.request_id)],
+        );
+        return false;
+    }
     let credentials = match runtime
         .assume_execution_credentials(
             &envelope.namespace,
@@ -156,21 +191,11 @@ pub async fn dispatch_sqs_destination<R: super::SqsPollerRuntime>(
         }
     };
 
-    let mut body = serde_json::json!({
-        "QueueUrl": format!("/{dest_ns}/{dest_queue}"),
-        "MessageBody": payload,
-    });
-    if dest_queue.ends_with(".fifo")
-        && let Some(group) = group
-    {
-        body["MessageGroupId"] = Value::String(group.to_owned());
-        body["MessageDeduplicationId"] = Value::String(envelope.request_id.clone());
-    }
     match json_call(
         runtime.internal_bridge().as_ref(),
         InternalService::Sqs,
         HeaderValue::from_static("AmazonSQS.SendMessage"),
-        body.to_string().into(),
+        body.into(),
         &credentials,
         Duration::from_secs(10),
         &CancellationToken::new(),

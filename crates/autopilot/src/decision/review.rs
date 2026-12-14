@@ -3,7 +3,7 @@
 use super::dossier::Tier2EvidenceDossier;
 use crate::{policy::Tier2Action, provider::ChatMessage, scrubber::scrub_outbound};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fmt};
+use std::fmt;
 
 /// Sliding window duration for [`HourlyCircuitBreaker`] (3600 seconds in milliseconds).
 pub const CIRCUIT_BREAKER_WINDOW_MS: u64 = 3_600_000;
@@ -58,18 +58,38 @@ pub struct CircuitBreakerStatus {
     pub tripped: bool,
 }
 
+/// Only consumption is durable. Each leader applies its configured limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalWindow {
+    reservations: Vec<(Option<String>, u64)>,
+    unknown_since_ms: Option<u64>,
+}
+
+impl ApprovalWindow {
+    fn live(now_ms: u64) -> impl Fn(u64) -> bool {
+        move |ts| now_ms.saturating_sub(ts) < CIRCUIT_BREAKER_WINDOW_MS
+    }
+
+    pub(crate) fn unknown(now_ms: u64) -> Self {
+        Self {
+            reservations: Vec::new(),
+            unknown_since_ms: Some(now_ms),
+        }
+    }
+}
+
 /// Sliding 3600s circuit breaker bounding Decision AI automatic Tier-2 approvals per hour.
 #[derive(Clone, Debug, Default)]
 pub struct HourlyCircuitBreaker {
     limit: u32,
-    approval_timestamps_ms: VecDeque<u64>,
+    pub(crate) window: ApprovalWindow,
 }
 
 impl HourlyCircuitBreaker {
     pub fn new(limit: u32) -> Self {
         Self {
             limit,
-            approval_timestamps_ms: VecDeque::new(),
+            window: ApprovalWindow::default(),
         }
     }
 
@@ -79,22 +99,24 @@ impl HourlyCircuitBreaker {
 
     /// Prune approval timestamps outside the sliding 3600s window ending at `now_ms`.
     pub fn prune(&mut self, now_ms: u64) {
-        while let Some(&front) = self.approval_timestamps_ms.front() {
-            if now_ms.saturating_sub(front) >= CIRCUIT_BREAKER_WINDOW_MS {
-                self.approval_timestamps_ms.pop_front();
-            } else {
-                break;
-            }
-        }
+        // Epoch samples can arrive out of order after a clock correction.
+        let live = ApprovalWindow::live(now_ms);
+        self.window.reservations.retain(|(_, ts)| live(*ts));
+        self.window.unknown_since_ms = self.window.unknown_since_ms.filter(|ts| live(*ts));
     }
 
-    /// Compute non-mutating circuit breaker status at `now_ms`.
+    /// Compute non-mutating circuit breaker status.
     pub fn status(&self, now_ms: u64) -> CircuitBreakerStatus {
-        let count = self
-            .approval_timestamps_ms
-            .iter()
-            .filter(|&&ts| now_ms.saturating_sub(ts) < CIRCUIT_BREAKER_WINDOW_MS)
-            .count() as u32;
+        let live = ApprovalWindow::live(now_ms);
+        let count = if self.window.unknown_since_ms.is_some_and(&live) {
+            self.limit
+        } else {
+            self.window
+                .reservations
+                .iter()
+                .filter(|(_, ts)| live(*ts))
+                .count() as u32
+        };
         let remaining = self.limit.saturating_sub(count);
         CircuitBreakerStatus {
             count,
@@ -109,12 +131,29 @@ impl HourlyCircuitBreaker {
         &mut self,
         now_ms: u64,
     ) -> Result<CircuitBreakerStatus, CircuitBreakerStatus> {
+        self.reserve(None, now_ms)
+    }
+
+    pub(crate) fn reserve(
+        &mut self,
+        card: Option<&str>,
+        now_ms: u64,
+    ) -> Result<CircuitBreakerStatus, CircuitBreakerStatus> {
         self.prune(now_ms);
         let current = self.status(now_ms);
-        if current.tripped {
+        if current.tripped
+            || (card.is_some()
+                && self
+                    .window
+                    .reservations
+                    .iter()
+                    .any(|(id, _)| id.as_deref() == card))
+        {
             return Err(current);
         }
-        self.approval_timestamps_ms.push_back(now_ms);
+        self.window
+            .reservations
+            .push((card.map(str::to_owned), now_ms));
         Ok(self.status(now_ms))
     }
 }
@@ -220,6 +259,25 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_reservations_expire_individually_even_after_clock_rollback() {
+        let mut breaker = HourlyCircuitBreaker::new(2);
+        breaker.reserve(Some("card-1"), 200).unwrap();
+        assert!(breaker.reserve(Some("card-1"), 200).is_err());
+        breaker.reserve(Some("card-2"), 100).unwrap();
+        let encoded = serde_json::to_vec(&breaker.window).unwrap();
+        let mut restored = HourlyCircuitBreaker::new(2);
+        restored.window = serde_json::from_slice(&encoded).unwrap();
+        assert!(restored.status(0).tripped);
+        let expiry = 100 + CIRCUIT_BREAKER_WINDOW_MS;
+        assert!(restored.reserve(Some("card-3"), expiry - 1).is_err());
+        assert!(restored.reserve(Some("card-3"), expiry).unwrap().tripped);
+        assert_eq!(restored.window.reservations.len(), 2);
+        assert_eq!(restored.status(expiry + 100).remaining, 1);
+        restored.prune(expiry + CIRCUIT_BREAKER_WINDOW_MS);
+        assert_eq!(restored.window, ApprovalWindow::default());
+    }
 
     #[test]
     fn hourly_circuit_breaker_sliding_window_enforces_limit_and_expires() {

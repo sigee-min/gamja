@@ -34,6 +34,14 @@ impl PreboundListener {
         self.addr
     }
 
+    #[cfg(test)]
+    pub(crate) fn duplicate_sockets(&self) -> Result<(TcpListener, Option<UdpSocket>)> {
+        Ok((
+            self.tcp.try_clone()?,
+            self.udp.as_ref().map(UdpSocket::try_clone).transpose()?,
+        ))
+    }
+
     pub(super) fn into_parts(self) -> (TcpListener, SocketAddr, Option<UdpSocket>) {
         (self.tcp, self.addr, self.udp)
     }

@@ -279,7 +279,7 @@ fn check_sk(sk: String) -> Result<String, RespValue> {
     Ok(sk)
 }
 
-fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
+pub(super) fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
     if raw.len() > MAX_FIELD_BYTES {
         return Err(RespValue::error(format!(
             "ERR field/member length {} exceeds maximum {MAX_FIELD_BYTES} bytes",

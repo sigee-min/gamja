@@ -360,25 +360,52 @@ impl BranchStore {
     }
 }
 
-pub(super) fn scoped_branch_pin(
+/// Publish the owner and its exact dataset identities in the pin batch.
+/// An empty anchor list distinguishes a non-dataset cut from an older cut.
+pub(super) fn stage_pins(
+    ops: &mut Vec<OwnedKvOp>,
     generation: u64,
     id: &BranchId,
-    dataset: Option<DatasetId>,
-    state: Vec<u8>,
-) -> OwnedKvOp {
-    match dataset {
-        Some(dataset) => history_pin_op(generation, dataset, HistoryPinKind::Branch, id),
-        None => OwnedKvOp::Put(keys::branch_pin_key(generation, id), state),
+    kind: HistoryPinKind,
+    datasets: &[DatasetId],
+    legacy: Option<Vec<u8>>,
+) {
+    if let Some(state) = legacy {
+        ops.push(OwnedKvOp::Put(keys::branch_pin_key(generation, id), state));
     }
+    if datasets.is_empty() && kind == HistoryPinKind::Branch {
+        return;
+    }
+    let mut owned = Vec::with_capacity(datasets.len() * 8);
+    for &dataset in datasets {
+        owned.extend_from_slice(&dataset.0.to_be_bytes());
+        ops.push(OwnedKvOp::Put(
+            pins::key(generation, dataset, kind, id),
+            kind.value(),
+        ));
+    }
+    ops.push(OwnedKvOp::Put(pins::owner_key(generation, kind, id), owned));
 }
 
-pub(super) fn history_pin_op(
+pub(super) fn release_pins(
+    snap: &Snapshot,
+    ops: &mut Vec<OwnedKvOp>,
     generation: u64,
-    dataset: DatasetId,
-    kind: HistoryPinKind,
     id: &BranchId,
-) -> OwnedKvOp {
-    OwnedKvOp::Put(pins::key(generation, dataset, kind, id), kind.value())
+    kind: HistoryPinKind,
+) -> Result<()> {
+    let legacy = keys::branch_pin_key(generation, id);
+    let legacy_only = kind == HistoryPinKind::Branch && snap.get(&legacy)?.is_some();
+    ops.push(OwnedKvOp::Delete(legacy));
+    if !legacy_only {
+        ops.extend(
+            matching_history_pin_keys(snap, generation, id, kind)?
+                .into_iter()
+                .map(OwnedKvOp::Delete),
+        );
+        ops.push(OwnedKvOp::Delete(pins::owner_key(generation, kind, id)));
+    }
+    Ok(())
 }
 
 pub(in crate::branch) fn matching_history_pin_keys(
@@ -388,6 +415,24 @@ pub(in crate::branch) fn matching_history_pin_keys(
     kind: HistoryPinKind,
 ) -> Result<Vec<Vec<u8>>> {
     let mut matches = Vec::new();
+    if let Some(owned) = snap.get(&pins::owner_key(generation, kind, branch))? {
+        let (datasets, rest) = owned.as_chunks::<8>();
+        if !rest.is_empty() || (kind == HistoryPinKind::Branch && datasets.len() != 1) {
+            return Err(Error::corruption("invalid dataset pin ownership"));
+        }
+        for raw in datasets {
+            let dataset = DatasetId(u64::from_be_bytes(*raw));
+            let key = pins::key(generation, dataset, kind, branch);
+            // Retirement may already have removed this exact pin.
+            if let Some(value) = snap.get(&key)? {
+                pins::decode(&key, &value)?;
+                matches.push(key);
+            }
+        }
+        return Ok(matches);
+    }
+    // Pre-index owners did not persist dataset IDs. Only these records
+    // require discovery by generation, until they shift or are released.
     crate::scan_prefix_paged(snap, &pins::generation_prefix(generation)).visit(|key, value| {
         let pin = pins::decode(key, value)?;
         if pin.kind == kind && pin.id == branch.as_str() {

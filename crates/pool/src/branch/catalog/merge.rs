@@ -8,6 +8,17 @@ use contracts::branch::{
 use model::Result;
 
 impl BranchStore {
+    pub(in crate::branch) fn merge_snapshot(
+        &self,
+        dataset: model::DatasetId,
+        key: &str,
+    ) -> Result<volume::Snapshot> {
+        if let Some(runtime) = &self.runtime {
+            return runtime.settled_object_snapshot(dataset, key);
+        }
+        self.store.snapshot()
+    }
+
     /// Compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         Ok(self.diff_branches_with_stats(req)?.0)
@@ -20,15 +31,9 @@ impl BranchStore {
     ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
         let before = self.store.logical_key_reads();
-        let (page, history_index_visits) =
-            diff_merge::diff_branches(&self.store, &self.registry, req)?;
-        Ok((
-            page,
-            DiffReadStats {
-                history_index_visits,
-                logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
-            },
-        ))
+        let (page, mut stats) = diff_merge::diff_branches(self, req)?;
+        stats.logical_key_reads = self.store.logical_key_reads().saturating_sub(before);
+        Ok((page, stats))
     }
 
     /// Merge `source_branch` into `target_branch` through registered per-service write-path appliers.
@@ -66,9 +71,7 @@ impl BranchStore {
         req.validate()?;
         let before = self.store.logical_key_reads();
         let report = diff_merge::merge_branch_with_page_size(
-            &self.store,
-            self.bridge(),
-            &self.registry,
+            self,
             req,
             self.now_ms(),
             (page_size, pass, check_lease),
@@ -78,6 +81,7 @@ impl BranchStore {
             report,
             DiffReadStats {
                 history_index_visits: 0,
+                peak_history_keys: 0,
                 logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
             },
         ))

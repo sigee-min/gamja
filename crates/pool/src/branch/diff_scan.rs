@@ -37,7 +37,8 @@ pub(super) struct ScannedChange {
 
 pub(super) struct ScanCtx<'a> {
     pub(super) history_index_visits: u64,
-    pub(super) store: &'a volume::Store,
+    pub(super) peak_history_keys: usize,
+    pub(super) catalog: &'a super::BranchStore,
     pub(super) snap: &'a Snapshot,
     pub(super) registry: &'a MergeApplierRegistry,
     pub(super) source_ref: &'a BranchRef,
@@ -228,7 +229,7 @@ pub(super) fn scan_typed_page(
         src_iter.ensure_buffered()?;
         dst_iter.ensure_buffered()?;
         for iter in &mut extra {
-            iter.ensure_buffered()?;
+            iter.ensure_buffered(ctx)?;
         }
         let Some(user_key) = src_iter
             .head_key()
@@ -352,10 +353,10 @@ impl ExtraScanner<'_> {
             }
         }
     }
-    fn ensure_buffered(&mut self) -> Result<()> {
+    fn ensure_buffered(&mut self, ctx: &mut ScanCtx<'_>) -> Result<()> {
         match self {
             Self::Overlay(i) => i.ensure_buffered(),
-            Self::Changed(_) => Ok(()),
+            Self::Changed(keys) => keys.ensure_buffered(ctx),
         }
     }
 }
@@ -378,8 +379,11 @@ fn classify_typed_change(
         // The overlay is fenced during apply. Revalidate history *after* HEAD so
         // a PUT since the page snapshot cannot become its own inferred base.
         // Later changes are guarded by this HEAD's version in merge_object.
-        let fresh = (ctx.merge_candidates && ctx.decode_payload)
-            .then(|| ctx.store.snapshot())
+        // HEAD can expose a projected PUT. Drain that key under its approval
+        // barrier before relying on absence of a pinned preimage, even in preflight.
+        let fresh = ctx
+            .merge_candidates
+            .then(|| ctx.catalog.merge_snapshot(dataset_id, obj_key))
             .transpose()?;
         let snap = fresh.as_ref().unwrap_or(ctx.snap);
         if let Some(cut) = ctx.restore_cut

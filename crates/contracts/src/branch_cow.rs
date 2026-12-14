@@ -213,14 +213,19 @@ pub fn branch_anchor_key(stack_id: &str) -> Vec<u8> {
     out
 }
 
-/// Encode a live overlay value (`0x01 || payload`) bounded by `max_value_bytes`.
-pub fn encode_live_overlay_value(payload: &[u8], max_value_bytes: usize) -> Result<Vec<u8>> {
-    let total = 1usize
-        .checked_add(payload.len())
+/// Size the live tag and borrowed payload without materializing the overlay.
+pub fn live_overlay_value_len(payload_len: usize, max_value_bytes: usize) -> Result<usize> {
+    1usize
+        .checked_add(payload_len)
         .filter(|&len| len <= max_value_bytes)
         .ok_or_else(|| {
             Error::InvalidArgument("branch overlay value exceeds tree value limit".into())
-        })?;
+        })
+}
+
+/// Encode a live overlay value (`0x01 || payload`) bounded by `max_value_bytes`.
+pub fn encode_live_overlay_value(payload: &[u8], max_value_bytes: usize) -> Result<Vec<u8>> {
+    let total = live_overlay_value_len(payload.len(), max_value_bytes)?;
     let mut out = Vec::with_capacity(total);
     out.push(OVERLAY_LIVE);
     out.extend_from_slice(payload);
