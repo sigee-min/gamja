@@ -340,6 +340,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "contracts",
+ "getrandom 0.4.3",
  "model",
  "parking_lot 0.13.0",
  "serde",

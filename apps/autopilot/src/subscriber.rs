@@ -1,7 +1,9 @@
 //! Background Event Bus outbox subscriber feeding anomaly CloudEvents into Plane 1 DecisionEngine.
 
 use crate::service::{AutopilotService, alert_from_cloud_event};
-use autopilot::{LeaseAcquireOutcome, PlatformTableAutopilotStore, now_ms};
+use autopilot::{
+    AutopilotDurabilityPort, LeaseAcquireOutcome, PlatformTableAutopilotStore, StateWrite, now_ms,
+};
 use contracts::events::{CloudEvent, EventSeverity, OutboxEventRecord};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -96,7 +98,8 @@ impl EventSubscriberHandle {
             OutboxQuery::Newest => ctrl.list_newest_outbox_events(1),
             OutboxQuery::After(since) => ctrl.list_outbox_events(since, OUTBOX_BATCH_LIMIT),
         };
-        let mut state = initialize_subscriber_state(&state_store, fetch_batch.clone()).await;
+        let mut state = SubscriberState::default();
+        refresh_leadership(&mut state, &service, &state_store, fetch_batch.clone()).await;
 
         let mut schedule = model::JitterSchedule::new_default(poll_base_interval(poll_interval));
         let task = tokio::spawn(async move {
@@ -133,7 +136,7 @@ pub(crate) async fn wait_for_policy(
     store: &Arc<PlatformTableAutopilotStore>,
     poll_interval: Duration,
     clock: Arc<dyn model::time::Clock>,
-) -> model::Result<()> {
+) -> model::Result<LeaseAcquireOutcome> {
     let retry = poll_base_interval(poll_interval).min(Duration::from_millis(250));
     loop {
         let replica = Arc::clone(store);
@@ -147,12 +150,13 @@ pub(crate) async fn wait_for_policy(
         match outcome {
             LeaseAcquireOutcome::PendingPolicy => tokio::time::sleep(retry).await,
             LeaseAcquireOutcome::Leader { .. } | LeaseAcquireOutcome::Standby { .. } => {
-                return Ok(());
+                return Ok(outcome);
             }
         }
     }
 }
 
+#[cfg(test)]
 async fn initialize_subscriber_state<F>(
     state_store: &Arc<PlatformTableAutopilotStore>,
     fetch_batch: F,
@@ -194,9 +198,14 @@ where
         }
         Ok(Ok(None)) => {
             if state.initialized_cursor {
-                state.was_leader = true;
-                return true;
+                state.was_leader = false;
+                return false;
             }
+            let s = Arc::clone(state_store);
+            let Ok(Ok(fence)) = tokio::task::spawn_blocking(move || s.capture_cursor(None)).await
+            else {
+                return false;
+            };
             let tail = match state.pending_initial_cursor {
                 Some(cutoff) => cutoff,
                 None => {
@@ -215,8 +224,9 @@ where
             };
             let s = Arc::clone(state_store);
             let saved =
-                tokio::task::spawn_blocking(move || s.save_outbox_cursor(tail, now_ms())).await;
-            if !matches!(saved, Ok(Ok(()))) {
+                tokio::task::spawn_blocking(move || s.commit(&fence, StateWrite::Cursor(tail)))
+                    .await;
+            if !matches!(saved, Ok(Ok(_))) {
                 state.was_leader = false;
                 return false;
             }
@@ -233,6 +243,44 @@ where
     }
 }
 
+async fn refresh_leadership<F>(
+    state: &mut SubscriberState,
+    service: &AutopilotService,
+    state_store: &Arc<PlatformTableAutopilotStore>,
+    fetch_batch: F,
+) -> bool
+where
+    F: Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
+{
+    let s = Arc::clone(state_store);
+    let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
+    match outcome {
+        Ok(Ok(LeaseAcquireOutcome::Leader { fence_epoch })) => {
+            // Another replica may have led and released between two polls.
+            if !state.was_leader || service.engine_lock().await.policy_epoch() != Some(fence_epoch)
+            {
+                state.was_leader = false;
+                let Ok(mut engine) = service.reload_state_snapshot().await else {
+                    return false;
+                };
+                if !sync_cursor_for_leader(state, state_store, fetch_batch).await {
+                    engine.suspend_writes();
+                    return false;
+                }
+                service.sync_after_card_decision(&engine);
+                true
+            } else {
+                true
+            }
+        }
+        _ => {
+            service.engine_lock().await.suspend_writes();
+            state.was_leader = false;
+            false
+        }
+    }
+}
+
 async fn poll_subscriber_once<F>(
     state: &mut SubscriberState,
     service: &AutopilotService,
@@ -241,29 +289,7 @@ async fn poll_subscriber_once<F>(
 ) where
     F: Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
 {
-    let s = Arc::clone(state_store);
-    let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
-    let can_poll = match outcome {
-        Ok(Ok(LeaseAcquireOutcome::Leader { fence_epoch })) => {
-            // Another replica may have led and released between two polls.
-            if !state.was_leader || service.engine_lock().await.policy_epoch() != Some(fence_epoch)
-            {
-                state.was_leader = false;
-                if service.reload_state_snapshot().await.is_err() {
-                    false
-                } else {
-                    sync_cursor_for_leader(state, state_store, fetch_batch.clone()).await
-                }
-            } else {
-                true
-            }
-        }
-        _ => {
-            state.was_leader = false;
-            false
-        }
-    };
-
+    let can_poll = refresh_leadership(state, service, state_store, fetch_batch.clone()).await;
     if !can_poll {
         return;
     }
@@ -290,26 +316,26 @@ async fn process_outbox_batch(
             continue;
         }
         let s = Arc::clone(state_store);
-        let verified = tokio::task::spawn_blocking(move || s.verify_lease_at(now_ms()))
-            .await
-            .ok()
-            .is_some_and(|r| r.is_ok());
-        if !verified {
+        let expected = *last_seq;
+        let Ok(Ok(fence)) =
+            tokio::task::spawn_blocking(move || s.capture_cursor(Some(expected))).await
+        else {
             return false;
-        }
-        match ingest_outbox_record(rec, service).await {
-            Ok(()) => {}
+        };
+        let consumed = match ingest_outbox_record(rec, service).await {
+            Ok(()) => true,
             Err(OutboxIngestError::InvalidRecord(reason)) => {
                 eprintln!(
                     "gamja-autopilot: skipping permanently invalid outbox event seq={} type={}: {reason}",
                     rec.seq, rec.event.event_type
                 );
+                false
             }
             Err(OutboxIngestError::Downstream) => return false,
-        }
+        };
         let s = Arc::clone(state_store);
         let seq = rec.seq;
-        let saved = tokio::task::spawn_blocking(move || s.save_outbox_cursor(seq, now_ms()))
+        let saved = tokio::task::spawn_blocking(move || s.commit(&fence, StateWrite::Cursor(seq)))
             .await
             .ok()
             .is_some_and(|r| r.is_ok());
@@ -317,6 +343,12 @@ async fn process_outbox_batch(
             return false;
         }
         *last_seq = seq;
+        if consumed {
+            service
+                .metrics()
+                .subscriber_events_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
     true
 }
@@ -339,10 +371,6 @@ async fn ingest_outbox_record(
             .await
             .map_err(|_| OutboxIngestError::Downstream)?;
     }
-    service
-        .metrics()
-        .subscriber_events_total
-        .fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 

@@ -101,6 +101,9 @@ impl ApiState {
         let actor = format!("{}:{}", peer.role.as_str(), peer.node_id);
         match self.dispatch(req, &actor).await {
             Ok(resp) => resp,
+            Err(err @ Error::ResourceExhausted(_)) => {
+                text_response(err.kind().rpc_status(), "autopilot unavailable")
+            }
             Err(err) => gateway_error_response(&err),
         }
     }

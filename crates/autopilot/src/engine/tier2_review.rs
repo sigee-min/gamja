@@ -20,7 +20,7 @@ use crate::{
 use std::sync::Arc;
 
 pub(super) struct ReviewContext {
-    policy_epoch: Option<u64>,
+    pub(super) attempt: Option<crate::CommitFence>,
     mode: Tier2ApprovalMode,
     model: String,
     actor: String,
@@ -44,7 +44,8 @@ struct Tier2ReviewJob {
 /// Owned Phase 2 plan for unlocked Tier-2 Decision AI LLM review calls.
 pub(super) struct Tier2ReviewPlan {
     client: Arc<LlmClient>,
-    ctx: ReviewContext,
+    store: Option<Arc<dyn crate::AutopilotDurabilityPort>>,
+    pub(super) ctx: ReviewContext,
     jobs: Vec<Tier2ReviewJob>,
 }
 
@@ -59,6 +60,7 @@ struct CompletedCardReview {
 pub(super) struct CompletedTier2Reviews {
     ctx: ReviewContext,
     reviews: Vec<CompletedCardReview>,
+    stale: bool,
 }
 
 impl Tier2ReviewPlan {
@@ -66,6 +68,21 @@ impl Tier2ReviewPlan {
     pub(super) async fn execute(self) -> CompletedTier2Reviews {
         let mut reviews = Vec::with_capacity(self.jobs.len());
         for job in self.jobs {
+            if let Some(store) = &self.store {
+                let store = Arc::clone(store);
+                let attempt = self.ctx.attempt.clone();
+                let valid = tokio::task::spawn_blocking(move || {
+                    attempt.is_some_and(|expected| store.capture(expected.revision) == Ok(expected))
+                })
+                .await;
+                if !matches!(valid, Ok(true)) {
+                    return CompletedTier2Reviews {
+                        ctx: self.ctx,
+                        reviews: Vec::new(),
+                        stale: true,
+                    };
+                }
+            }
             let result =
                 fetch_and_parse_review(&self.client, &job.messages, &job.evidence_hash, &self.ctx)
                     .await;
@@ -79,6 +96,7 @@ impl Tier2ReviewPlan {
         CompletedTier2Reviews {
             ctx: self.ctx,
             reviews,
+            stale: false,
         }
     }
 }
@@ -131,28 +149,10 @@ async fn fetch_and_parse_review(
 impl AutopilotEngine {
     pub(super) fn require_loaded_policy(&self) -> Result<(), super::AutopilotError> {
         if let Some(store) = &self.durability
-            && let Some(epoch) = store.held_epoch()
-            && self.policy_epoch != Some(epoch)
+            && (self.policy_epoch.is_none() || self.policy_epoch != store.held_epoch())
         {
-            return Err(super::AutopilotError::Backend(
+            return Err(super::AutopilotError::Unavailable(
                 "autopilot policy reload pending".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    // Standbys can materialize pending cards, but cannot submit or commit reviews.
-    pub(super) async fn verify_policy_fence(&self) -> Result<(), super::AutopilotError> {
-        let Some(store) = self.durability.clone() else {
-            return Ok(());
-        };
-        let epoch = tokio::task::spawn_blocking(move || store.verify_replica_fence())
-            .await
-            .map_err(|e| super::AutopilotError::Backend(e.to_string()))?
-            .map_err(super::AutopilotError::Backend)?;
-        if self.policy_epoch != Some(epoch) {
-            return Err(super::AutopilotError::Backend(
-                "autopilot policy epoch changed".into(),
             ));
         }
         Ok(())
@@ -167,14 +167,13 @@ impl AutopilotEngine {
     ) -> Option<Tier2ReviewPlan> {
         if eval.blocked_cards.is_empty()
             || self.tier2_approval_mode == Tier2ApprovalMode::ManualOnly
-            || self.verify_policy_fence().await.is_err()
         {
             return None;
         }
 
         let cfg = self.client.config().clone();
         let ctx = ReviewContext {
-            policy_epoch: self.policy_epoch,
+            attempt: self.attempt.clone(),
             mode: self.tier2_approval_mode,
             model: cfg.deep_model.clone(),
             actor: AuditLog::decision_ai_actor(cfg.provider, &cfg.deep_model),
@@ -231,6 +230,7 @@ impl AutopilotEngine {
 
         Some(Tier2ReviewPlan {
             client: Arc::clone(&self.client),
+            store: self.durability.clone(),
             ctx,
             jobs,
         })
@@ -242,21 +242,26 @@ impl AutopilotEngine {
         &mut self,
         eval: &mut DecisionEvalResult,
         completed: CompletedTier2Reviews,
-    ) {
+    ) -> Result<(), super::AutopilotError> {
+        if completed.stale {
+            return Err(super::AutopilotError::Unavailable(
+                "stale Tier-2 work".into(),
+            ));
+        }
+        self.validate_attempt(&completed.ctx.attempt)?;
+        self.attempt = completed.ctx.attempt.clone();
         let current_mode = self.tier2_approval_mode;
-        if current_mode == Tier2ApprovalMode::ManualOnly
-            || completed.ctx.policy_epoch != self.policy_epoch
-            || self.verify_policy_fence().await.is_err()
-        {
+        if current_mode == Tier2ApprovalMode::ManualOnly {
             self.sync_eval_from_stored_state(eval);
             self.prune_cards();
-            return;
+            return Ok(());
         }
 
         let mut ctx = completed.ctx;
         ctx.mode = current_mode;
 
         for item in completed.reviews {
+            self.validate_attempt(&self.attempt)?;
             let Some(card) = eval.blocked_cards.get_mut(item.card_index) else {
                 continue;
             };
@@ -311,10 +316,11 @@ impl AutopilotEngine {
                 &item.evidence_hash,
                 &ctx,
             )
-            .await;
+            .await?;
         }
 
         self.prune_cards();
+        Ok(())
     }
 
     fn is_card_still_pending(&self, card_id: &str) -> bool {
@@ -352,11 +358,11 @@ impl AutopilotEngine {
         mut review: Tier2AiReview,
         evidence_hash: &str,
         ctx: &ReviewContext,
-    ) {
+    ) -> Result<(), super::AutopilotError> {
         match review.decision {
             ReviewVerdict::Approve if review.confidence_pct >= ctx.min_confidence => {
                 self.try_auto_approve_card(card, prescription, review, evidence_hash, ctx)
-                    .await;
+                    .await?;
             }
             ReviewVerdict::Approve => {
                 let reason = format!(
@@ -390,15 +396,18 @@ impl AutopilotEngine {
             ReviewVerdict::Reject => {
                 let card_id = card.card_id.clone();
                 self.store_card_review(&card_id, review.clone());
-                if let Ok(rejected_card) =
-                    self.reject_card_with_actor(&card_id, &ctx.actor, &review.reasoning, ctx.now_ms)
-                {
-                    *card = rejected_card;
-                    prescription.status = PrescriptionStatus::Rejected;
-                    prescription.ai_review = Some(review);
-                }
+                let rejected_card = self.reject_card_with_actor(
+                    &card_id,
+                    &ctx.actor,
+                    &review.reasoning,
+                    ctx.now_ms,
+                )?;
+                *card = rejected_card;
+                prescription.status = PrescriptionStatus::Rejected;
+                prescription.ai_review = Some(review);
             }
         }
+        Ok(())
     }
 
     async fn try_auto_approve_card(
@@ -408,7 +417,7 @@ impl AutopilotEngine {
         mut review: Tier2AiReview,
         evidence_hash: &str,
         ctx: &ReviewContext,
-    ) {
+    ) -> Result<(), super::AutopilotError> {
         let card_id = card.card_id.clone();
         let breaker_now_ms = super::now_ms();
         match self.circuit_breaker.try_acquire(breaker_now_ms) {
@@ -423,6 +432,7 @@ impl AutopilotEngine {
                         prescription.status = PrescriptionStatus::Approved;
                         prescription.ai_review = Some(review);
                     }
+                    Err(err @ super::AutopilotError::Unavailable(_)) => return Err(err),
                     Err(err) => {
                         let clean_err = scrub_outbound(&err.to_string()).sanitized;
                         review.fallback_reason = Some(format!("backend_error:{clean_err}"));
@@ -463,6 +473,7 @@ impl AutopilotEngine {
                 );
             }
         }
+        Ok(())
     }
 
     fn attach_review_and_audit(

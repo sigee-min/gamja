@@ -243,6 +243,7 @@ async fn start_mock_llm(
 
 #[derive(Default)]
 struct MockPlatformTableAgent {
+    expire_snapshot: AtomicBool,
     schemas:
         Mutex<std::collections::BTreeMap<contracts::table::TableId, contracts::table::TableSchema>>,
     next_id: AtomicU64,
@@ -254,6 +255,7 @@ struct MockPlatformTableAgent {
 impl MockPlatformTableAgent {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            expire_snapshot: AtomicBool::new(false),
             schemas: Mutex::new(std::collections::BTreeMap::new()),
             next_id: AtomicU64::new(1),
             items: Mutex::new(std::collections::BTreeMap::new()),
@@ -297,29 +299,7 @@ impl MockPlatformTableAgent {
             return ex.get("holder_id") == cond.expr_attr_values.get(":me")
                 && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
         }
-        if matches!(
-            expr,
-            "fence_epoch = :epoch" | "fence_epoch = :epoch AND mode = :previous"
-        ) {
-            return existing.is_some_and(|ex| {
-                ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch")
-                    && (expr == "fence_epoch = :epoch"
-                        || ex.get("mode") == cond.expr_attr_values.get(":previous"))
-            });
-        }
-        if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
-            let Some(ex) = existing else { return true };
-            let ex_ep = match ex.get("fence_epoch") {
-                Some(contracts::table::AttributeValue::N(s)) => s.parse::<u64>().unwrap_or(0),
-                _ => 0,
-            };
-            let req_ep = match cond.expr_attr_values.get(":epoch") {
-                Some(contracts::table::AttributeValue::N(s)) => s.parse::<u64>().unwrap_or(0),
-                _ => 0,
-            };
-            return ex_ep <= req_ep;
-        }
-        false
+        deadline::condition(cond, existing)
     }
 }
 
@@ -410,6 +390,9 @@ impl contracts::table::PartitionDirectoryPort for MockPlatformTableAgent {
     }
 }
 
+#[path = "../../../crates/autopilot/tests/support/deadline.rs"]
+mod deadline;
+
 impl contracts::table::TablePort for MockPlatformTableAgent {
     fn put_item(
         &self,
@@ -472,6 +455,30 @@ impl contracts::table::TablePort for MockPlatformTableAgent {
         Err(model::Error::NotFound)
     }
 
+    fn transact_write_before(
+        &self,
+        req: &contracts::table::TransactWriteReq,
+        before: u64,
+    ) -> model::Result<()> {
+        // Advance the decision clock only after the RPC has crossed the wire
+        // with the original deadline and both predicates already frozen.
+        let mut decision_ms = model::time::now_ms();
+        if matches!(req.items.last().map(Arc::as_ref),Some(contracts::table::TransactWriteAction::Put{item,..}) if Self::key_str(item)=="engine-state")
+            && self.expire_snapshot.swap(false, Ordering::AcqRel)
+        {
+            assert!(decision_ms < before);
+            decision_ms = before;
+        }
+        deadline::decide(
+            &mut self.items.lock().unwrap(),
+            req,
+            before,
+            decision_ms,
+            Self::key_str,
+            Self::eval_cond,
+        )?;
+        Ok(())
+    }
     fn transact_write(
         &self,
         _: &contracts::table::TransactWriteReq,
@@ -530,6 +537,7 @@ struct CtrlState {
     restored_worms: Vec<String>,
 }
 struct MockCtrl {
+    table_agent: Arc<MockPlatformTableAgent>,
     ca_pem: String,
     pki_dir: Option<tempfile::TempDir>,
     console_http: HttpClient,
@@ -650,6 +658,7 @@ fn start_mock_controller(
     );
     let term = grp_rec.term;
     let st = Arc::new(MockCtrl {
+        table_agent,
         ca_pem: ca_arc.cert_pem().into(),
         pki_dir: Some(pki_dir),
         console_http,
@@ -1766,13 +1775,10 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
         !ask_task.is_finished(),
         "concurrent operations should finish while ask() LLM call is still in-flight"
     );
-    let ask_val = ask_task.await.unwrap()?;
-    assert!(
-        ask_val["answer"]
-            .as_str()
-            .unwrap()
-            .contains("Slow LLM answer")
-    );
+    assert!(matches!(
+        ask_task.await.unwrap(),
+        Err(model::Error::ResourceExhausted(_))
+    ));
     assert!(svc.status().await?.chain_valid);
 
     // 2. Launch slow ingest_alert() Tier-2 LLM review (500ms) and verify concurrent ops < 50ms
@@ -1857,16 +1863,14 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
         !ingest_task.is_finished(),
         "concurrent operations should finish while ingest_alert() LLM review is still in-flight"
     );
-    let ingest_val = ingest_task.await.unwrap()?;
-    assert_eq!(ingest_val["tier2_approval_mode"], "manual_only");
-    assert_eq!(
-        ingest_val["circuit_breaker"]["count"], 0,
-        "Phase 3 must re-validate ManualOnly mode and not auto-approve"
-    );
-    assert_eq!(
-        ingest_val["outcome"]["Completed"]["blocked_cards"][0]["status"],
-        "pending"
-    );
+    assert!(matches!(
+        ingest_task.await.unwrap(),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    let after = svc.status().await?;
+    assert_eq!(after.tier2_approval_mode, Tier2ApprovalMode::ManualOnly);
+    assert_eq!(after.circuit_breaker.count, 0);
+    assert_eq!(after.pending_count, 1);
 
     // 3. Human decision on the in-flight card wins cleanly without overwriting or tripping breaker.
     svc.set_mode(SetModeRequest {
@@ -1898,19 +1902,19 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     );
     assert!(!ingest_task2.is_finished());
 
-    let race_val = ingest_task2.await.unwrap()?;
-    assert_eq!(
-        race_val["outcome"]["Completed"]["blocked_cards"][0]["status"],
-        "rejected"
-    );
-    assert_eq!(
-        race_val["outcome"]["Completed"]["blocked_cards"][0]["decided_by"],
-        "sre-eve"
-    );
-    assert_eq!(
-        race_val["circuit_breaker"]["count"], 0,
-        "already human-decided card must not consume circuit breaker"
-    );
+    assert!(matches!(
+        ingest_task2.await.unwrap(),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    let after = svc.status().await?;
+    let winner = after
+        .cards
+        .iter()
+        .find(|c| c.card_id == race_card_id)
+        .unwrap();
+    assert_eq!(winner.status, ApprovalCardStatus::Rejected);
+    assert_eq!(winner.decided_by.as_deref(), Some("sre-eve"));
+    assert_eq!(after.circuit_breaker.count, 0);
     assert!(svc.status().await?.chain_valid);
 
     llm_h.abort();
@@ -2099,6 +2103,52 @@ async fn autopilot_enforces_mtls_peer_roles_and_rejects_actor_spoofing() -> Resu
 }
 
 #[tokio::test]
+async fn delayed_snapshot_rpc_expires_without_publishing_rejection() -> Result<()> {
+    let (origin, _, _, server, st) = start_mock_controller(false);
+    let node = start_ctrl_node(
+        &origin,
+        &st,
+        AutopilotConfig {
+            tier2_approval_mode: Tier2ApprovalMode::ManualOnly,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let service = node.service();
+    service
+        .ingest_alert(autopilot::AlertEvent {
+            event_id: "deadline".into(),
+            cluster: "prod-kr".into(),
+            zone: "az-a".into(),
+            subject: "node-01".into(),
+            event_type: "io.gamja.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: now_ms(),
+            summary: "node degraded".into(),
+            details: json!({"offline_nodes":1}),
+        })
+        .await?;
+    let before = service.status().await?;
+    let rows = st.table_agent.items.lock().unwrap().clone();
+    st.table_agent
+        .expire_snapshot
+        .store(true, Ordering::Release);
+    assert!(matches!(
+        service
+            .reject_card(&before.cards[0].card_id, "operator", "expired")
+            .await,
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert!(!st.table_agent.expire_snapshot.load(Ordering::Acquire));
+    let after = service.status().await?;
+    assert_eq!(after.cards, before.cards);
+    assert_eq!(after.audit_head_hash, before.audit_head_hash);
+    assert_eq!(*st.table_agent.items.lock().unwrap(), rows);
+    node.shutdown().await?;
+    server.shutdown()
+}
+
+#[tokio::test]
 async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_split_brain()
 -> Result<()> {
     let (ctrl_origin, _, _, ctrl_srv, st) = start_mock_controller(true);
@@ -2142,7 +2192,8 @@ async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_sp
     // Replica 2 starts against the same state_dir while Replica 1 holds the lease: must stay standby
     // (does not process seq=4) and must fail closed on Tier-2 execution.
     let rep2 = AutopilotNode::start(mk_cfg()).await?;
-    let card_on_rep2 = rep2
+    let before = rep2.service().status().await?;
+    let rejected = rep2
         .service()
         .ingest_alert(autopilot::AlertEvent {
             event_id: "evt-standby-fence".into(),
@@ -2155,21 +2206,19 @@ async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_sp
             summary: "standby test".into(),
             details: json!({"offline_nodes": 1}),
         })
-        .await?["outcome"]["Completed"]["blocked_cards"][0]["card_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let fence_err = rep2
-        .service()
-        .approve_card(&card_on_rep2, "sre-bob")
-        .await
-        .unwrap_err();
-    assert!(
-        fence_err
-            .to_string()
-            .contains("does not hold the active leader lease"),
-        "expected standby replica to be fenced: {fence_err}"
-    );
+        .await;
+    assert!(matches!(rejected, Err(model::Error::ResourceExhausted(_))));
+    assert!(matches!(
+        rep2.service().approve_card("card-1", "sre-bob").await,
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        rep2.service()
+            .reject_card("card-1", "sre-bob", "test")
+            .await,
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(rep2.service().status().await?.cards, before.cards);
     assert!(
         !st.s
             .lock()

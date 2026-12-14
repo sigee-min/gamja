@@ -2,6 +2,8 @@
 //! and CAS-fenced multi-replica active-passive leader election for Autopilot.
 
 mod acquisition;
+mod commit;
+pub use commit::{CommitFence, StateWrite};
 mod policy_fence;
 
 use crate::{
@@ -81,8 +83,14 @@ pub trait AutopilotDurabilityPort: Send + Sync {
     fn held_epoch(&self) -> Option<u64>;
     fn load_mode(&self) -> std::result::Result<Option<Tier2ApprovalMode>, String>;
     fn save_mode(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String>;
-    fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String>;
-    fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String>;
+    fn load_engine_state(&self)
+    -> std::result::Result<Option<(u64, PersistedEngineState)>, String>;
+    fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String>;
+    fn commit(
+        &self,
+        fence: &CommitFence,
+        write: StateWrite<'_>,
+    ) -> std::result::Result<u64, String>;
     fn verify_replica_fence(&self) -> std::result::Result<u64, String>;
 }
 
@@ -109,7 +117,7 @@ pub struct PlatformTableAutopilotStore {
     holder_id: String,
     lease_ttl_ms: u64,
     bootstrap_mode: Tier2ApprovalMode,
-    held_epoch: AtomicU64,
+    held_epoch: Mutex<Option<std::num::NonZeroU64>>,
     // A failed policy put may still arrive. Only a higher epoch can retire it.
     uncertain_policy_epoch: AtomicU64,
     audit_mirror: Mutex<AuditMirrorDiagnostics>,
@@ -160,7 +168,7 @@ impl PlatformTableAutopilotStore {
             holder_id: holder,
             lease_ttl_ms,
             bootstrap_mode: Tier2ApprovalMode::default(),
-            held_epoch: AtomicU64::new(0),
+            held_epoch: Mutex::default(),
             uncertain_policy_epoch: AtomicU64::new(0),
             audit_mirror: Mutex::default(),
         })
@@ -177,8 +185,7 @@ impl PlatformTableAutopilotStore {
     }
 
     pub fn held_epoch(&self) -> Option<u64> {
-        let epoch = self.held_epoch.load(Ordering::Acquire);
-        (epoch > 0).then_some(epoch)
+        self.held_epoch.lock().map(std::num::NonZeroU64::get)
     }
 
     // Keep the held epoch visible for release and for the engine's reload
@@ -226,41 +233,28 @@ impl PlatformTableAutopilotStore {
         }
     }
 
-    /// Atomically verify and renew this replica's leader lease at `at_ms` via CAS.
+    /// Verification never renews an expired lease or extends a pending attempt.
     pub fn verify_lease_at(&self, at_ms: u64) -> std::result::Result<u64, String> {
-        let Some(my_epoch) = self.usable_epoch() else {
-            return Err(format!(
-                "autopilot replica '{}' does not hold the active leader lease",
-                self.holder_id
-            ));
-        };
-        let Some(rec) = self.read_lease()? else {
-            self.held_epoch.store(0, Ordering::Release);
-            return Err(format!(
-                "autopilot replica '{}' lease missing; fenced",
-                self.holder_id
-            ));
-        };
-        if rec.holder_id != self.holder_id || rec.fence_epoch != my_epoch {
-            self.held_epoch.store(0, Ordering::Release);
-            return Err(format!(
-                "autopilot replica '{}' fenced (held epoch {}, active holder '{}' epoch {})",
-                self.holder_id, my_epoch, rec.holder_id, rec.fence_epoch
-            ));
+        self.active_lease(at_ms).map(|lease| lease.fence_epoch)
+    }
+
+    fn active_lease(&self, at_ms: u64) -> std::result::Result<ReplicaLeaseRecord, String> {
+        let epoch = self
+            .usable_epoch()
+            .ok_or("autopilot does not hold the active leader lease")?;
+        if let Some(rec) = self.read_lease()?
+            && rec.holder_id == self.holder_id
+            && rec.fence_epoch == epoch
+            && rec.expires_at_ms > at_ms
+            && rec.policy_init_epoch != 0
+        {
+            return Ok(rec);
         }
-        let renewed = ReplicaLeaseRecord {
-            expires_at_ms: at_ms.saturating_add(self.lease_ttl_ms),
-            ..rec
-        };
-        let cond = self.owned_lease_condition(my_epoch);
-        if !self.put_lease_cas(&renewed, cond)? {
-            self.held_epoch.store(0, Ordering::Release);
-            return Err(format!(
-                "autopilot replica '{}' fenced during lease renewal (held epoch {})",
-                self.holder_id, my_epoch
-            ));
+        let mut held = self.held_epoch.lock();
+        if held.is_some_and(|value| value.get() == epoch) {
+            *held = None;
         }
-        Ok(my_epoch)
+        Err("autopilot lease expired or fenced".into())
     }
 
     /// Release the lease cleanly during graceful shutdown when still owned by this replica.
@@ -274,16 +268,19 @@ impl PlatformTableAutopilotStore {
         {
             rec.expires_at_ms = 0;
             let cond = self.owned_lease_condition(my_epoch);
-            let _ = self.put_lease_cas(&rec, cond)?;
+            self.put_lease_cas(&rec, cond)?;
         }
-        self.held_epoch.store(0, Ordering::Release);
+        *self.held_epoch.lock() = None;
         Ok(())
     }
 
     /// Load the last durably persisted outbox sequence cursor from `_gamja.autopilot.state`.
     pub fn load_outbox_cursor(&self) -> std::result::Result<Option<u64>, String> {
         self.read_state(CURSOR_STATE_KEY)?
-            .map(|item| parse_u64_attr(&item, "last_seq"))
+            .map(|item| {
+                Self::revision(&item)?;
+                parse_u64_attr(&item, "last_seq")
+            })
             .transpose()
     }
 
@@ -303,67 +300,6 @@ impl PlatformTableAutopilotStore {
             })
             .map_err(|e| format!("failed to read autopilot {key}: {e}"))?;
         Ok(resp.item)
-    }
-
-    /// Durably persist `last_seq` in `_gamja.autopilot.state` only while holding the active CAS fence.
-    pub fn save_outbox_cursor(&self, last_seq: u64, at_ms: u64) -> std::result::Result<(), String> {
-        self.write_fenced_state(
-            CURSOR_STATE_KEY,
-            "last_seq",
-            AttributeValue::N(last_seq.to_string()),
-            at_ms,
-        )
-    }
-
-    fn write_fenced_state(
-        &self,
-        key: &str,
-        field: &str,
-        value: AttributeValue,
-        at_ms: u64,
-    ) -> std::result::Result<(), String> {
-        let fence_epoch = self.verify_lease_at(at_ms)?;
-        self.put_state(key, field, value, at_ms, Some(fence_epoch))
-    }
-
-    fn put_state(
-        &self,
-        key: &str,
-        field: &str,
-        value: AttributeValue,
-        at_ms: u64,
-        epoch: Option<u64>,
-    ) -> std::result::Result<(), String> {
-        let item = BTreeMap::from([
-            (STATE_PK_ATTR.to_owned(), AttributeValue::S(key.to_owned())),
-            (field.to_owned(), value),
-            (
-                "fence_epoch".to_owned(),
-                AttributeValue::N(epoch.unwrap_or_default().to_string()),
-            ),
-            (
-                "updated_at_ms".to_owned(),
-                AttributeValue::N(at_ms.to_string()),
-            ),
-        ]);
-        let condition = epoch.map(|fence_epoch| ConditionExpr {
-            expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":epoch".to_owned(),
-                AttributeValue::N(fence_epoch.to_string()),
-            )]),
-        });
-        self.client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: self.state_table,
-                item,
-                condition,
-                return_values: ReturnValues::None,
-            })
-            .map(|_| ())
-            .map_err(|e| format!("failed to persist autopilot {key}: {e}"))
     }
 
     pub fn audit_mirror_diagnostics(&self) -> AuditMirrorDiagnostics {
@@ -416,8 +352,15 @@ impl PlatformTableAutopilotStore {
                 .tables()
                 .put_item(&PutItemReq {
                     table_id: self.audit_table,
+                    condition: Some(ConditionExpr {
+                        expression: "attribute_not_exists(stream_key) OR payload = :payload".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":payload".into(),
+                            item["payload"].clone(),
+                        )]),
+                    }),
                     item,
-                    condition: None,
                     return_values: ReturnValues::None,
                 })
                 .is_err()
@@ -444,30 +387,54 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         self.save_policy(mode)
     }
 
-    fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
+    fn load_engine_state(
+        &self,
+    ) -> std::result::Result<Option<(u64, PersistedEngineState)>, String> {
         let Some(item) = self.read_state(ENGINE_STATE_KEY)? else {
             return Ok(None);
         };
         let Some(AttributeValue::B(bytes)) = item.get("payload") else {
             return Err("corrupt autopilot engine state: missing binary payload".to_owned());
         };
+        let revision = Self::revision(&item)?;
         serde_json::from_slice(bytes)
-            .map(Some)
+            .map(|state| Some((revision, state)))
             .map_err(|e| format!("corrupt autopilot engine state: {e}"))
     }
 
-    fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String> {
-        let bytes = serde_json::to_vec(state)
-            .map_err(|e| format!("failed to encode autopilot engine state: {e}"))?;
-        self.put_state(
-            ENGINE_STATE_KEY,
-            "payload",
-            AttributeValue::B(bytes),
-            now_ms(),
-            self.held_epoch(),
-        )?;
-        self.sync_audit_entries(&state.audit_entries);
-        Ok(())
+    fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String> {
+        let lease = self.active_lease(now_ms())?;
+        let current = self
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: self.state_table,
+                key: TableKey {
+                    pk: KeyScalar::String(ENGINE_STATE_KEY.into()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: Some("revision".into()),
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(|err| err.to_string())?
+            .item
+            .as_ref()
+            .map(Self::revision)
+            .transpose()?
+            .unwrap_or(0);
+        if current != revision {
+            return Err("stale autopilot revision".into());
+        }
+        CommitFence::new(lease, revision)
+    }
+
+    fn commit(
+        &self,
+        fence: &CommitFence,
+        write: StateWrite<'_>,
+    ) -> std::result::Result<u64, String> {
+        self.commit_state(fence, write)
     }
 
     fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
@@ -528,6 +495,10 @@ fn parse_u64_attr(item: &Item, attr: &str) -> std::result::Result<u64, String> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/deadline.rs"]
+mod deadline;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -560,10 +531,12 @@ mod tests {
     struct MockCasPlatformTable {
         tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
+        decision_ms: AtomicU64,
+        lose_ack: std::sync::atomic::AtomicBool,
         fail_audit_once: AtomicU64,
         policy_fault: Mutex<Option<PolicyFault>>,
-        delayed_policy: Mutex<Option<PutItemReq>>,
-        before_lease_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        delayed_policy: Mutex<Option<(TransactWriteReq, u64)>>,
+        before_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         before_policy_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         items: Mutex<BTreeMap<(TableId, String), Item>>,
     }
@@ -574,10 +547,12 @@ mod tests {
                 tables: Mutex::new(BTreeMap::new()),
                 next_id: AtomicU64::new(1),
                 items: Mutex::new(BTreeMap::new()),
+                decision_ms: AtomicU64::new(1),
+                lose_ack: Default::default(),
                 fail_audit_once: AtomicU64::default(),
                 policy_fault: Mutex::default(),
                 delayed_policy: Mutex::default(),
-                before_lease_put: Mutex::default(),
+                before_decision: Mutex::default(),
                 before_policy_put: Mutex::default(),
             })
         }
@@ -623,26 +598,7 @@ mod tests {
                 return ex.get("holder_id") == cond.expr_attr_values.get(":me")
                     && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
             }
-            if matches!(
-                expr,
-                "fence_epoch = :epoch" | "fence_epoch = :epoch AND mode = :previous"
-            ) {
-                return existing.is_some_and(|ex| {
-                    ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch")
-                        && (expr == "fence_epoch = :epoch"
-                            || ex.get("mode") == cond.expr_attr_values.get(":previous"))
-                });
-            }
-            if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
-                let Some(ex) = existing else { return true };
-                let ex_ep = parse_u64_attr(ex, "fence_epoch").unwrap_or(0);
-                let req_ep = match cond.expr_attr_values.get(":epoch") {
-                    Some(AttributeValue::N(s)) => s.parse::<u64>().unwrap_or(0),
-                    _ => 0,
-                };
-                return ex_ep <= req_ep;
-            }
-            false
+            deadline::condition(cond, existing)
         }
     }
 
@@ -674,25 +630,6 @@ mod tests {
 
     impl TablePort for MockCasPlatformTable {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            if req.item.contains_key(LEASE_PK_ATTR) {
-                let pause = self.before_lease_put.lock().take();
-                if let Some(pause) = pause {
-                    pause();
-                }
-            }
-            let mut lose_reply = false;
-            if req.item.contains_key("mode") {
-                let fault = self.policy_fault.lock().take();
-                lose_reply = matches!(fault, Some(PolicyFault::LoseReply));
-                if matches!(fault, Some(PolicyFault::Delay)) {
-                    *self.delayed_policy.lock() = Some(req.clone());
-                    return Err(Error::backend_message("interrupted policy write"));
-                }
-                let pause = self.before_policy_put.lock().take();
-                if let Some(pause) = pause {
-                    pause();
-                }
-            }
             if let Ok(seq) = parse_u64_attr(&req.item, AUDIT_SK_ATTR)
                 && self
                     .fail_audit_once
@@ -709,9 +646,6 @@ mod tests {
                 return Err(Error::Conflict("ConditionalCheckFailedException".into()));
             }
             guard.insert(k, req.item.clone());
-            if lose_reply {
-                return Err(Error::backend_message("policy reply lost"));
-            }
             Ok(PutItemResp { attributes: None })
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -736,6 +670,49 @@ mod tests {
         }
         fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
             Err(Error::NotFound)
+        }
+        fn transact_write_before(
+            &self,
+            req: &contracts::table::TransactWriteReq,
+            before: u64,
+        ) -> model::Result<()> {
+            let contracts::table::TransactWriteAction::Put { item, .. } =
+                req.items.last().unwrap().as_ref()
+            else {
+                panic!()
+            };
+            let pause = self.before_decision.lock().take();
+            if let Some(pause) = pause {
+                pause()
+            }
+            let mut lose_reply = false;
+            if item.contains_key("mode") {
+                let fault = self.policy_fault.lock().take();
+                lose_reply = matches!(fault, Some(PolicyFault::LoseReply));
+                if matches!(fault, Some(PolicyFault::Delay)) {
+                    *self.delayed_policy.lock() = Some((req.clone(), before));
+                    return Err(Error::backend_message("interrupted policy write"));
+                }
+                let pause = self.before_policy_put.lock().take();
+                if let Some(pause) = pause {
+                    pause();
+                }
+            }
+            deadline::decide(
+                &mut self.items.lock(),
+                req,
+                before,
+                self.decision_ms.load(Ordering::Acquire),
+                Self::item_key_str,
+                Self::eval_condition,
+            )?;
+            if lose_reply {
+                return Err(Error::backend_message("policy reply lost"));
+            }
+            if self.lose_ack.swap(false, Ordering::AcqRel) {
+                return Err(Error::backend_message("lost decision acknowledgment"));
+            }
+            Ok(())
         }
         fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
             Err(Error::NotFound)
@@ -781,32 +758,39 @@ mod tests {
         use Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly};
         let table = MockCasPlatformTable::new();
         let a = replica(&table, "a", Advisory);
-        a.try_become_leader(100).unwrap();
+        let t = now_ms();
+        a.try_become_leader(t).unwrap();
         assert_eq!(a.load_mode().unwrap(), Some(Advisory));
         let b = replica(&table, "b", AutoApprove);
-        b.try_become_leader(1101).unwrap();
+        b.try_become_leader(t + 1101).unwrap();
         assert_eq!(b.load_mode().unwrap(), Some(Advisory));
         b.save_mode(ManualOnly).unwrap();
         b.release_lease().unwrap();
-        a.try_become_leader(1200).unwrap();
+        a.try_become_leader(t + 1200).unwrap();
         assert_eq!(a.load_mode().unwrap(), Some(ManualOnly));
     }
 
     #[test]
-    fn subscriber_keeps_leadership_when_approval_renews_the_same_epoch() {
+    fn verification_never_extends_expiry_and_reacquisition_advances_epoch() {
         let table = MockCasPlatformTable::new();
-        let leader = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        let leader = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
         leader.try_become_leader(100).unwrap();
-        let approval = Arc::clone(&leader);
-        *table.before_lease_put.lock() = Some(Box::new(move || {
-            assert_eq!(approval.verify_lease_at(201).unwrap(), 1);
-        }));
+        assert_eq!(leader.verify_lease_at(1099).unwrap(), 1);
+        assert!(leader.verify_lease_at(1100).is_err());
         assert_eq!(
-            leader.try_become_leader(200).unwrap(),
-            LeaseAcquireOutcome::Leader { fence_epoch: 1 }
+            leader.try_become_leader(1100).unwrap(),
+            LeaseAcquireOutcome::Leader { fence_epoch: 2 }
         );
-        assert_eq!(leader.read_lease().unwrap().unwrap().expires_at_ms, 1201);
-        assert_eq!(leader.verify_lease_at(202).unwrap(), 1);
+    }
+
+    fn commit_snapshot(store: &PlatformTableAutopilotStore, state: &PersistedEngineState) {
+        let revision = store.load_engine_state().unwrap().map_or(0, |v| v.0);
+        store
+            .commit(
+                &store.capture(revision).unwrap(),
+                StateWrite::Snapshot(state),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -857,18 +841,19 @@ mod tests {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
         let table = MockCasPlatformTable::new();
         let a = replica(&table, "a", AutoApprove);
-        a.try_become_leader(100).unwrap();
+        let t = u64::MAX - 10000;
+        a.try_become_leader(t).unwrap();
         a.save_mode(ManualOnly).unwrap();
         let key = (a.state_table, MODE_STATE_KEY.to_owned());
         assert!(table.items.lock().remove(&key).is_some());
         let b = replica(&table, "b", AutoApprove);
         assert!(matches!(
-            b.try_become_leader(150).unwrap(),
+            b.try_become_leader(t + 50).unwrap(),
             LeaseAcquireOutcome::Standby { .. }
         ));
         assert!(matches!(b.read_policy(), Err(Error::Corruption(_))));
         a.release_lease().unwrap();
-        for at in [200, 201] {
+        for at in [t + 100, t + 101] {
             assert!(matches!(b.try_become_leader(at), Err(Error::Corruption(_))));
             assert_eq!(b.held_epoch(), None);
             assert!(b.load_mode().is_err());
@@ -950,6 +935,7 @@ mod tests {
     fn audit_mirror_retries_from_first_failed_put_without_failing_snapshot() {
         let mock = MockCasPlatformTable::new();
         let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
+        store.try_become_leader(now_ms()).unwrap();
         let state = audit_state(1, 3);
         let mirrored = |seq| {
             mock.items
@@ -957,8 +943,8 @@ mod tests {
                 .contains_key(&(store.audit_table, format!("{DEFAULT_AUDIT_STREAM}#{seq}")))
         };
         mock.fail_audit_once.store(2, Ordering::Relaxed);
-        store.save_engine_state(&state).unwrap();
-        assert_eq!(store.load_engine_state().unwrap(), Some(state.clone()));
+        commit_snapshot(&store, &state);
+        assert_eq!(store.load_engine_state().unwrap(), Some((1, state.clone())));
         assert!(mirrored(1) && !mirrored(2) && !mirrored(3));
         assert_eq!(
             store.audit_mirror_diagnostics(),
@@ -971,7 +957,7 @@ mod tests {
         );
 
         mock.fail_audit_once.store(1, Ordering::Relaxed);
-        store.save_engine_state(&state).unwrap();
+        commit_snapshot(&store, &state);
         assert!((1..=3).all(mirrored));
         assert_eq!(mock.fail_audit_once.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -989,11 +975,12 @@ mod tests {
     fn audit_mirror_reports_eviction_even_if_first_retained_put_fails() {
         let mock = MockCasPlatformTable::new();
         let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
+        store.try_become_leader(now_ms()).unwrap();
         mock.fail_audit_once.store(1, Ordering::Relaxed);
-        store.save_engine_state(&audit_state(1, 3)).unwrap();
+        commit_snapshot(&store, &audit_state(1, 3));
         let state = audit_state(3, 5);
         mock.fail_audit_once.store(3, Ordering::Relaxed);
-        store.save_engine_state(&state).unwrap();
+        commit_snapshot(&store, &state);
         assert_eq!(
             store.audit_mirror_diagnostics(),
             AuditMirrorDiagnostics {
@@ -1003,9 +990,9 @@ mod tests {
                 last_evicted: Some((1, 2)),
             }
         );
-        store.save_engine_state(&state).unwrap();
+        commit_snapshot(&store, &state);
         store.sync_audit_entries(&[]);
-        store.save_engine_state(&audit_state(4, 6)).unwrap();
+        commit_snapshot(&store, &audit_state(4, 6));
         assert_eq!(
             store.audit_mirror_diagnostics(),
             AuditMirrorDiagnostics {
@@ -1023,31 +1010,21 @@ mod tests {
         let r1 = PlatformTableAutopilotStore::open(mock.client(), "replica-1", 1_000).unwrap();
         let r2 = PlatformTableAutopilotStore::open(mock.client(), "replica-2", 1_000).unwrap();
 
+        let at = now_ms();
+        r1.try_become_leader(at).unwrap();
+        assert!(matches!(
+            r2.try_become_leader(at).unwrap(),
+            LeaseAcquireOutcome::Standby { .. }
+        ));
+        assert!(r2.capture_cursor(None).is_err());
+        let first = r1.capture_cursor(None).unwrap();
+        r1.commit(&first, StateWrite::Cursor(42)).unwrap();
+        let stale = r1.capture_cursor(Some(42)).unwrap();
         assert_eq!(
-            r1.try_become_leader(10_000).unwrap(),
-            LeaseAcquireOutcome::Leader { fence_epoch: 1 }
-        );
-        assert_eq!(
-            r2.try_become_leader(10_100).unwrap(),
-            LeaseAcquireOutcome::Standby {
-                holder_id: "replica-1".into(),
-                fence_epoch: 1,
-            }
-        );
-        assert!(r2.verify_lease_at(10_100).is_err());
-        assert!(r2.save_outbox_cursor(99, 10_100).is_err());
-
-        r1.save_outbox_cursor(42, 10_200).unwrap();
-        assert_eq!(r2.load_outbox_cursor().unwrap(), Some(42));
-
-        // After TTL expiry (11_500 >= 10_200 + 1_000), replica-2 takes over via CAS with epoch=2.
-        assert_eq!(
-            r2.try_become_leader(11_500).unwrap(),
+            r2.try_become_leader(at + 1000).unwrap(),
             LeaseAcquireOutcome::Leader { fence_epoch: 2 }
         );
-        // Stale replica-1 is permanently fenced on both verify_lease_at and cursor writes.
-        assert!(r1.verify_lease_at(11_550).is_err());
-        assert!(r1.save_outbox_cursor(43, 11_550).is_err());
+        assert!(r1.commit(&stale, StateWrite::Cursor(43)).is_err());
         assert_eq!(r2.load_outbox_cursor().unwrap(), Some(42));
     }
 
@@ -1056,6 +1033,7 @@ mod tests {
         calls: AtomicUsize,
         captured_status_mid_rpc: Mutex<Option<ApprovalCardStatus>>,
         captured_rx_mid_rpc: Mutex<Option<PrescriptionStatus>>,
+        takeover: Option<Arc<PlatformTableAutopilotStore>>,
     }
 
     impl ClusterBackend for MidRpcInspectBackend {
@@ -1081,10 +1059,15 @@ mod tests {
         ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, AtomicOrdering::AcqRel);
-                let persisted = self.store.load_engine_state().unwrap().unwrap();
+                let persisted = self.store.load_engine_state().unwrap().unwrap().1;
                 *self.captured_status_mid_rpc.lock() = persisted.cards.first().map(|c| c.status);
                 *self.captured_rx_mid_rpc.lock() =
                     persisted.prescriptions.first().map(|p| p.status);
+                if let Some(next) = &self.takeover {
+                    next.try_become_leader(self.store.read_lease().unwrap().unwrap().expires_at_ms)
+                        .unwrap();
+                    return Ok(serde_json::json!({}));
+                }
                 Err("simulated crash / connection drop mid-RPC".to_owned())
             })
         }
@@ -1104,6 +1087,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             captured_status_mid_rpc: Mutex::new(None),
             captured_rx_mid_rpc: Mutex::new(None),
+            takeover: None,
         });
         let mut eng = AutopilotEngine::with_durability(
             AutopilotConfig::default(),
@@ -1203,6 +1187,172 @@ mod tests {
         .unwrap()
     }
 
+    fn incident() -> AlertEvent {
+        AlertEvent {
+            event_id: "fenced".into(),
+            cluster: "prod".into(),
+            zone: "az-1".into(),
+            subject: "node-1".into(),
+            event_type: "io.gamja.cluster.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: 1_700_000_000_000,
+            summary: "node degraded".into(),
+            details: serde_json::json!({"offline_nodes":1}),
+        }
+    }
+
+    #[test]
+    fn paused_commit_expires_without_takeover_and_renewal_requires_fresh_capture() {
+        let table = MockCasPlatformTable::new();
+        let store = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
+        let t = u64::MAX - 10000;
+        store.try_become_leader(t).unwrap();
+        let old = store.capture(0).unwrap();
+        let state = audit_state(1, 2);
+        let clock = table.clone();
+        *table.before_decision.lock() = Some(Box::new(move || {
+            clock.decision_ms.store(t + 1000, Ordering::Release)
+        }));
+        assert!(store.commit(&old, StateWrite::Snapshot(&state)).is_err());
+        assert_eq!(store.load_engine_state().unwrap(), None);
+        assert_eq!(store.audit_mirror_diagnostics().head, 0);
+        assert!(matches!(
+            store.try_become_leader(t + 900).unwrap(),
+            LeaseAcquireOutcome::Standby { .. }
+        ));
+        assert_eq!(store.held_epoch(), None);
+        assert_eq!(
+            store.try_become_leader(t + 1000).unwrap(),
+            LeaseAcquireOutcome::Leader { fence_epoch: 2 }
+        );
+        let stale = store.capture(0).unwrap();
+        store.try_become_leader(t + 1600).unwrap();
+        assert!(store.commit(&stale, StateWrite::Snapshot(&state)).is_err());
+        commit_snapshot(&store, &state);
+    }
+
+    #[test]
+    fn competing_revisions_and_takeover_before_successor_save_preserve_audit() {
+        let table = MockCasPlatformTable::new();
+        let a = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
+        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+        let t = u64::MAX - 10000;
+        a.try_become_leader(t).unwrap();
+        let first = a.capture(0).unwrap();
+        let second = a.capture(0).unwrap();
+        let state = audit_state(1, 2);
+        assert_eq!(a.commit(&first, StateWrite::Snapshot(&state)).unwrap(), 1);
+        assert!(
+            a.commit(&second, StateWrite::Snapshot(&audit_state(1, 3)))
+                .is_err()
+        );
+        let old = a.capture(1).unwrap();
+        let next = b.clone();
+        *table.before_decision.lock() = Some(Box::new(move || {
+            next.try_become_leader(t + 1000).unwrap();
+        }));
+        assert!(
+            a.commit(&old, StateWrite::Snapshot(&audit_state(1, 4)))
+                .is_err()
+        );
+        assert_eq!(b.load_engine_state().unwrap(), Some((1, state)));
+        assert_eq!(a.audit_mirror_diagnostics().head, 2);
+        assert!(
+            !table
+                .items
+                .lock()
+                .contains_key(&(a.audit_table, "default#3".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_ack_after_timely_rejection_recovers_decision_and_chain() {
+        let table = MockCasPlatformTable::new();
+        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        let t = u64::MAX - 10000;
+        a.try_become_leader(t).unwrap();
+        let mut engine = durable_engine(&a);
+        let id = engine.decide_now(incident()).await.unwrap().blocked_cards[0]
+            .card_id
+            .clone();
+        let before = engine.audit_log().head_hash().to_owned();
+        table.decision_ms.store(t + 999, Ordering::Release);
+        table.lose_ack.store(true, Ordering::Release);
+        assert!(engine.reject_card(&id, "operator", "dismiss", 1).is_err());
+        assert_eq!(engine.audit_log().head_hash(), before);
+        assert_eq!(engine.policy_epoch(), None);
+        table.decision_ms.store(t + 1000, Ordering::Release);
+        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+        b.try_become_leader(t + 1000).unwrap();
+        let restored = durable_engine(&b);
+        assert_eq!(
+            restored.approval_cards()[0].status,
+            ApprovalCardStatus::Rejected
+        );
+        assert_ne!(restored.audit_log().head_hash(), before);
+        restored.audit_log().verify_chain().unwrap();
+        assert_eq!(b.load_engine_state().unwrap().unwrap().0, 2);
+    }
+
+    #[tokio::test]
+    async fn takeover_during_backend_callback_cannot_publish_approval() {
+        let table = MockCasPlatformTable::new();
+        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+        a.try_become_leader(u64::MAX - 10000).unwrap();
+        let backend = Arc::new(MidRpcInspectBackend {
+            store: a.clone(),
+            calls: AtomicUsize::new(0),
+            captured_status_mid_rpc: Mutex::default(),
+            captured_rx_mid_rpc: Mutex::default(),
+            takeover: Some(b.clone()),
+        });
+        let mut engine =
+            AutopilotEngine::with_durability(AutopilotConfig::default(), backend.clone(), a)
+                .unwrap();
+        let id = engine.decide_now(incident()).await.unwrap().blocked_cards[0]
+            .card_id
+            .clone();
+        assert!(engine.approve_card(&id, "operator", 1).await.is_err());
+        assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+        let restored = durable_engine(&b);
+        assert_eq!(
+            restored.approval_cards()[0].status,
+            ApprovalCardStatus::InFlight
+        );
+        restored.audit_log().verify_chain().unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_review_cannot_follow_same_holder_into_reacquired_epoch() {
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
+        let t = u64::MAX - 10000;
+        store.try_become_leader(t).unwrap();
+        let cfg = AutopilotConfig {
+            api_key: Some(crate::config::SecretString::new("test")),
+            ..Default::default()
+        };
+        let mut engine =
+            AutopilotEngine::with_durability(cfg, Arc::new(NoopBackend), store.clone()).unwrap();
+        let crate::PreparedDecide::NeedsTier2Review(plan) =
+            engine.prepare_decide(incident()).await.unwrap()
+        else {
+            panic!()
+        };
+        let committed = store.load_engine_state().unwrap();
+        store.try_become_leader(t + 1000).unwrap();
+        assert!(
+            engine
+                .reject_card("card-1", "operator", "later", 1)
+                .is_err()
+        );
+        engine.reload_from_durability().unwrap();
+        let completed = plan.execute_review().await;
+        assert!(engine.commit_decide(completed).await.is_err());
+        assert_eq!(store.load_engine_state().unwrap(), committed);
+    }
+
     #[tokio::test]
     async fn lost_policy_reply_blocks_auto_review_until_same_holder_reacquires_and_reloads() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
@@ -1267,7 +1417,10 @@ mod tests {
         engine.reload_from_durability().unwrap();
         assert_eq!(engine.tier2_approval_mode(), ManualOnly);
         engine.set_tier2_approval_mode(Advisory).unwrap();
-        assert!(matches!(table.put_item(&delayed), Err(Error::Conflict(_))));
+        assert!(matches!(
+            table.transact_write_before(&delayed.0, delayed.1),
+            Err(Error::Conflict(_))
+        ));
         assert_eq!(store.load_mode().unwrap(), Some(Advisory));
         assert_eq!(engine.tier2_approval_mode(), Advisory);
     }
@@ -1332,9 +1485,9 @@ mod tests {
         assert!(restarted.audit_log().verify_chain().is_ok());
 
         // Tamper the persisted checkpoint anchor_hash and prove restart fails closed.
-        let mut tampered_state = store2.load_engine_state().unwrap().unwrap();
+        let mut tampered_state = store2.load_engine_state().unwrap().unwrap().1;
         tampered_state.audit_checkpoint.anchor_hash[0] ^= 0x01;
-        store2.save_engine_state(&tampered_state).unwrap();
+        commit_snapshot(&store2, &tampered_state);
         let err = AutopilotEngine::with_durability(AutopilotConfig::default(), backend, store2)
             .err()
             .expect("tampered persisted checkpoint must fail restart");

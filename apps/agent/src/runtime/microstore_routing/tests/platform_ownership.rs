@@ -778,6 +778,79 @@ fn no_prepares(router: &MicroStoreTableRouter, id: TableId) -> Result<()> {
     Ok(())
 }
 
+// The agent cannot depend on Autopilot. Exercise the wire contract on both
+// local shards and the real, separately replicated lease and snapshot owners.
+fn takeover_before_snapshot(tables: &dyn TablePort, lease: TableId, state: TableId) -> Result<()> {
+    let number = |v: u64| AttributeValue::N(v.to_string());
+    let text = |v: &str| AttributeValue::S(v.to_owned());
+    let install = |holder: &str, epoch: u64| {
+        tables.put_item(&PutItemReq {
+            table_id: lease,
+            item: [
+                ("lease_key".into(), text("active-leader")),
+                ("holder_id".into(), text(holder)),
+                ("fence_epoch".into(), number(epoch)),
+                ("expires_at_ms".into(), number(u64::MAX)),
+            ]
+            .into(),
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+    };
+    let request = |holder: &str, epoch: u64| TransactWriteReq {
+        client_request_token: Some(format!("takeover-{epoch}")),
+        items: vec![
+            Arc::new(TransactWriteAction::ConditionCheck {
+                table_id: lease,
+                key: key("active-leader"),
+                condition: ConditionExpr {
+                    expression:
+                        "holder_id = :me AND fence_epoch = :epoch AND expires_at_ms = :expiry"
+                            .into(),
+                    expr_attr_names: Default::default(),
+                    expr_attr_values: [
+                        (":me".into(), text(holder)),
+                        (":epoch".into(), number(epoch)),
+                        (":expiry".into(), number(u64::MAX)),
+                    ]
+                    .into(),
+                },
+            }),
+            Arc::new(TransactWriteAction::Put {
+                table_id: state,
+                item: [
+                    ("state_key".into(), text("engine-state")),
+                    ("revision".into(), number(1)),
+                    ("fence_epoch".into(), number(epoch)),
+                ]
+                .into(),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(state_key)".into(),
+                    expr_attr_names: Default::default(),
+                    expr_attr_values: Default::default(),
+                }),
+            }),
+        ],
+    };
+    let snapshot = || {
+        tables.get_item(&GetItemReq {
+            table_id: state,
+            key: key("engine-state"),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+    };
+    install("a", 1)?;
+    let delayed = request("a", 1);
+    install("b", 2)?;
+    assert!(tables.transact_write_before(&delayed, u64::MAX).is_err());
+    assert!(snapshot()?.item.is_none());
+    tables.transact_write_before(&request("b", 2), u64::MAX)?;
+    assert_eq!(snapshot()?.item.unwrap()["fence_epoch"], number(2));
+    Ok(())
+}
+
 fn guarded_request(rows: &[(TableId, &str)]) -> TransactWriteReq {
     TransactWriteReq {
         client_request_token: Some("conditional".into()),
@@ -816,6 +889,7 @@ fn guarded_local_platform_replays_once() -> Result<()> {
     })?;
     let lease = reply.tables[0].table_id;
     let state = reply.tables[1].table_id;
+    takeover_before_snapshot(&tables, lease, state)?;
     let tx = guarded_request(&[(lease, "lease"), (state, "state"), (state, "cursor")]);
     tables.transact_write_before(&tx, u64::MAX)?;
     tables.transact_write_before(&tx, u64::MAX)?;
@@ -891,6 +965,7 @@ impl GuardedCase<'_> {
         a.ensure_platform_tables(&EnsurePlatformTablesRequest {
             tables: vec![platform_specs::tx_decisions_spec()],
         })?;
+        takeover_before_snapshot(&tables, id, state_id)?;
         let mut denied = tx.clone();
         if let TransactWriteAction::Update { table_id, .. } = Arc::make_mut(&mut denied.items[2]) {
             *table_id = decision_table;
