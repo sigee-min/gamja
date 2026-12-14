@@ -37,6 +37,8 @@ impl DeviceQueueLimits {
 /// across Shard `0` and all secondary `MicroStoreShard`s.
 #[derive(Clone)]
 pub struct StoreRuntimeProfile {
+    /// Process-local dependency captured once at store construction.
+    pub decision_clock: Arc<dyn model::time::Clock>,
     pub per_shard_memtable_budget: usize,
     pub wal_group_commit_max: usize,
     pub node_journal_admission: Option<Arc<NodeJournalAdmission>>,
@@ -61,6 +63,7 @@ impl StoreRuntimeProfile {
     /// Derive default single-shard QoS and delta-overlay tuning from [`Limits`].
     pub fn from_limits(limits: &Limits) -> Self {
         Self {
+            decision_clock: Arc::new(model::time::SystemClock),
             per_shard_memtable_budget: default_flush_threshold_bytes(limits),
             wal_group_commit_max: limits.max_write_operations.max(64),
             node_journal_admission: None,
@@ -115,8 +118,12 @@ impl Store {
         profile: &StoreRuntimeProfile,
     ) -> Result<Self> {
         profile.validate()?;
-        let store =
-            Self::new_with_overlay_threshold(group, limits, profile.per_shard_memtable_budget)?;
+        let store = Self::new_with_overlay_threshold(
+            group,
+            limits,
+            profile.per_shard_memtable_budget,
+            profile.decision_clock.clone(),
+        )?;
         store.apply_non_memtable_profile_settings(profile)?;
         Ok(store)
     }

@@ -26,6 +26,7 @@ fn table_observation_roundtrips_owned_schema_and_only_stream_updates() {
             "lsis":[],"payloadIndexes":[],"multiVectorIndexes":[],"sparseIndexes":[],
             "vectorIndexes":[{"name":"vec","vectorAttr":"embedding","dimension":32,"metric":"cosine","quantization":"float32","nlist":16}],
             "ttl":{"attrName":"expires","enabled":true},
+            "throughput":{"readCapacityUnits":0,"writeCapacityUnits":0},
             "stream":"newAndOldImages"
         }),
     );
@@ -40,6 +41,12 @@ fn table_observation_roundtrips_owned_schema_and_only_stream_updates() {
     let observed = table::observation("orders", &reply).unwrap();
     assert_eq!(observed.revision, 9);
     assert!(table::diff(&node, &observed.fields).is_empty());
+    node.desired["throughput"]["readCapacityUnits"] = json!(5);
+    let changes = table::diff(&node, &observed.fields);
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].immutable);
+    assert_eq!(changes[0].path, "/tables/orders/throughput");
+    node.desired["throughput"]["readCapacityUnits"] = json!(0);
     node.desired["stream"] = json!("keysOnly");
     let changes = table::diff(&node, &observed.fields);
     assert_eq!(changes.len(), 1);
@@ -91,6 +98,12 @@ fn policy_edges_come_from_the_live_document_and_ignore_the_parent() {
         Arn::s3_bucket("images").to_gamja_arn(),Arn::s3_object("images","*").to_aws_arn()]},
         {"Resource":Arn::table(region,"root","products").to_aws_arn()},
         {"Resource":Arn::sqs_queue(region,"root","orders").to_aws_arn()}]});
+    let excluded = Arn::s3_bucket("excluded").to_aws_arn();
+    let edges =
+        |statement| bucket_policy::resources(&json!({"Statement":statement}), "orders", region);
+    assert!(edges(json!({"NotResource":excluded})).unwrap().is_empty());
+    assert!(edges(json!({"Resource":"*", "NotResource":excluded})).is_err());
+    assert!(edges(json!({"Effect":"Allow"})).is_err());
     let refs = bucket_policy::resources(&live, "orders", region).unwrap();
     assert_eq!(refs.len(), 3);
     for (kind, name) in [

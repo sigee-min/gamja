@@ -17,7 +17,7 @@ use contracts::{
     },
 };
 use db::{Db, pack, payload, sk, unpack};
-use model::time::{Clock, SystemClock};
+use model::time::Clock;
 use serde::{Deserialize, Serialize};
 use stack::{
     engine::{Lease, StackTarget, StateError},
@@ -77,7 +77,7 @@ impl Handler for TestRegistry {
             id: self.1,
             t: &req.target,
         }
-        .execute(req.op, &SystemClock)
+        .execute(req.op, &model::time::SystemClock)
     }
 }
 
@@ -91,7 +91,7 @@ impl Handler for Service {
             id,
             t: &req.target,
         }
-        .execute(req.op, &SystemClock)
+        .execute(req.op, self.router.decision_clock.as_ref())
     }
 }
 

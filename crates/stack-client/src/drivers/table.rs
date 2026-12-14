@@ -97,6 +97,7 @@ pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
         "multiVectorIndexes",
         "payloadIndexes",
         "ttl",
+        "throughput",
         "stream",
     ];
     let name = json!(node.physical);

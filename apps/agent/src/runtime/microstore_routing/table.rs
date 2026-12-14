@@ -60,10 +60,10 @@ impl MicroStoreTableRouter {
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     ) -> Self {
         Self {
+            decision_clock: router.config().runtime_profile.decision_clock.clone(),
             router,
             publication_client: Arc::default(),
             decision_routes: Arc::default(),
-            decision_clock: Arc::new(model::time::SystemClock),
             config,
             slab,
             maintenance,

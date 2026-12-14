@@ -216,7 +216,7 @@ impl S3GatewayNode {
         Self::start_with_clock(config, Arc::new(model::time::SystemClock)).await
     }
 
-    pub(crate) async fn start_with_clock(
+    pub async fn start_with_clock(
         config: S3GatewayConfig,
         clock: Arc<dyn model::time::Clock>,
     ) -> Result<Self> {

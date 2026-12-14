@@ -1,11 +1,12 @@
-//! RUSTFLAGS="--cfg gamja_stack_clock" cargo test -p stack-client --test data_gateways
+//! Signed operations through the ordinary gateway and agent constructors.
 #![cfg(test)]
-#![cfg(all(gamja_stack_clock, debug_assertions))]
 
 #[path = "../../../apps/controller/tests/common/cluster.rs"]
 mod cluster;
-#[path = "../../../apps/agent/tests/integration/k4_storage.rs"]
-mod k4_storage;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../apps/agent/tests/integration/replicated_pair.rs"]
+mod replicated_pair;
+use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
 
 use contracts::{
     headers,
@@ -17,7 +18,15 @@ use gamja_gw_s3::{S3GatewayConfig, S3GatewayNode};
 use gamja_gw_sqs::{SqsGatewayConfig, SqsGatewayNode};
 use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::{ClusterTlsReloader, PeerRole};
-use model::time::{STACK_CLOCK_MS, now_ms};
+use model::time::{Clock, now_ms};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+struct FixtureTime(AtomicU64);
+impl Clock for FixtureTime {
+    fn now_ms(&self) -> u64 {
+        self.0.load(SeqCst)
+    }
+}
 use parking_lot::Mutex;
 use stack::{
     engine::*,
@@ -28,7 +37,7 @@ use stack_client::{DriverSet, StackRegistryClient};
 use std::{
     io::Write,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::Duration,
 };
 use transport::{
@@ -119,9 +128,35 @@ fn graph(text: &str) -> ResourceGraph {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_data_lifecycle() -> TestResult {
-    // Freeze before starting any service thread. TLS certificates remain valid.
+    Box::pin(exercise(None)).await
+}
+
+const CHILD: &str = "STACK_TEST_REPLICA_ROOT";
+const LOST: i32 = 73;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
+    if let Some(root) = std::env::var_os(CHILD) {
+        return Box::pin(exercise(Some((root.as_ref(), false)))).await;
+    }
+    let dir = tempfile::tempdir()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "signed_recovery_after_process_exit_and_promotion",
+            "--nocapture",
+        ])
+        .env(CHILD, dir.path())
+        .env("TMPDIR", dir.path())
+        .status()?;
+    assert_eq!(status.code(), Some(LOST));
+    Box::pin(exercise(Some((dir.path(), true)))).await
+}
+
+async fn exercise(restart: Option<(&std::path::Path, bool)>) -> TestResult {
     let start = now_ms() / 1000 * 1000;
-    STACK_CLOCK_MS.store(start, Ordering::SeqCst);
+    let gateway = Arc::new(FixtureTime(AtomicU64::new(start)));
+    let storage = Arc::new(FixtureTime(AtomicU64::new(start)));
     let dir = tempfile::tempdir()?;
     let (ctrl, ca_root, seed) = cluster::controller(&dir)?;
     let ca = ca_root.cert_pem().as_bytes();
@@ -141,22 +176,41 @@ async fn signed_data_lifecycle() -> TestResult {
     };
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let pki = leaf(PeerRole::Agent, "agent-1")?;
-    let mut cfg = k4_storage::agent_config(
+    let mut cfg = replicated_pair::k4_agent_cfg(
         "agent-1",
         "rack-a",
         &dir.path().join("data"),
         bind,
         false,
         32,
-        pki.to_str().unwrap(),
     );
     cfg.security.tls_dir = None;
     cfg.cluster = Some(toml::from_str(&format!(
         "controller_seeds=[{seed:?}]
 pki_dir={pki:?}"
     ))?);
-    let agent = gamja_agent::AgentNode::start(cfg)?;
-    let addr = agent.rpc_addr();
+    let mut single = None;
+    let mut pair = None;
+    let addr = if let Some((root, promoted)) = restart {
+        pair.insert(K4ReplicatedAgentPair::start_with_runtime(
+            root,
+            "stack",
+            91,
+            if promoted { 2 } else { 1 },
+            promoted,
+            [1, 2],
+            (&pki, storage.clone()),
+        )?)
+        .primary()
+        .rpc_addr()
+    } else {
+        single
+            .insert(gamja_agent::AgentNode::start_with_clock(
+                cfg,
+                storage.clone(),
+            )?)
+            .rpc_addr()
+    };
     let (cert, key) = material(PeerRole::Controller, "ctrl-1")?;
     let controller = transport::DirectPeerPool::new_mtls(ca, &cert, &key)?;
     let platform = PlatformTableClient::from_unified(Arc::new(
@@ -219,9 +273,9 @@ pki_dir={pki:?}"
         auth.public_origin = origin.into();
         auth.allow_insecure_loopback = true;
     }
-    let s3 = S3GatewayNode::start(s3).await?;
-    let table = TableGatewayNode::start(table).await?;
-    let sqs = SqsGatewayNode::start(sqs).await?;
+    let s3 = S3GatewayNode::start_with_clock(s3, gateway.clone()).await?;
+    let table = TableGatewayNode::start_with_clock(table, gateway.clone()).await?;
+    let sqs = SqsGatewayNode::start_with_clock(sqs, gateway.clone()).await?;
     let edge = EdgeUnderTest::start(
         EdgeRole::Data,
         {
@@ -247,6 +301,7 @@ pki_dir={pki:?}"
             boundary_policy_json: None,
         },
     )?;
+    let edge_addr = edge.addr;
     let client = async |name: &str, actions: &str| -> TestResult<Arc<PublicClient>> {
         let key=authority.create_static_key(&admin.cookie,&admin.csrf_token,auth::static_key::CreateStaticKeyRequest{
             name:name.into(),description:"driver tests".into(),namespace:None,role_arn:None,
@@ -281,14 +336,22 @@ pki_dir={pki:?}"
             expires_at: Some(sts.expiration),
         };
         Ok(Arc::new(PublicClient::new(
-            &format!("http://{}", edge.addr),
+            &format!("http://{edge_addr}"),
             REGION,
             Arc::new(Caller(creds)),
             log.clone(),
             HttpClient::new(HttpClientConfig::default())?,
         )?))
     };
-    let api = client("driver", "*").await?;
+    let api = client(
+        if matches!(restart, Some((_, true))) {
+            "successor"
+        } else {
+            "driver"
+        },
+        "*",
+    )
+    .await?;
     let drivers = DriverSet::standard(api.clone());
     let (cert, key) = material(PeerRole::CliAdmin, "cli-1")?;
     let pool = AgentPool::direct(
@@ -307,6 +370,74 @@ pki_dir={pki:?}"
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();
+    let shutdown = async move || -> TestResult {
+        edge.stop().await;
+        s3.shutdown().await?;
+        table.shutdown().await?;
+        sqs.shutdown().await?;
+        tokio::task::spawn_blocking(move || -> model::Result<()> {
+            if let Some(pair) = pair {
+                pair.primary().retire_pending_datasets(256)?;
+                for shard in pair.primary().microstore_router().shards().iter() {
+                    shard.runtime().read_fence()?;
+                }
+                for agent in [pair.primary(), pair.follower()] {
+                    k4_storage::assert_zero_residual_storage(
+                        agent,
+                        k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES,
+                    )?;
+                }
+                pair.shutdown()?;
+            } else if let Some(agent) = single {
+                agent.retire_pending_datasets(256)?;
+                k4_storage::assert_zero_residual_storage(
+                    &agent,
+                    k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES,
+                )?;
+                agent.shutdown()?;
+            }
+            ctrl.shutdown()
+        })
+        .await??;
+        Ok(())
+    };
+    if let Some((root, promoted)) = restart {
+        let graph = lost_graph();
+        let node = graph.nodes().values().next().unwrap();
+        let idfile = root.join("incarnation");
+        if !promoted {
+            let (id, _) = publish_lost(&target, &state, &drivers, &log, node).await?;
+            model::fs::atomic_write(&idfile, id.as_str().as_bytes(), None)?;
+            std::process::exit(LOST)
+        }
+        let id = model::fs::read_text(&idfile, 1024)?;
+        let before = state.load(&target).await?;
+        assert_eq!(before.pending().len(), 1);
+        assert!(before.inventory().is_empty());
+        let report = apply(&target, &graph, &state, &drivers, &opts).await?;
+        assert!(report.is_success(), "{report:?}");
+        assert_eq!(report.resumed_pending, 1);
+        let after = state.load(&target).await?;
+        assert!(after.pending().is_empty());
+        assert_eq!(after.inventory()[&node.addr].id.as_str(), id);
+        assert!(
+            log.0
+                .lock()
+                .iter()
+                .any(|(_, c)| c.as_ref().is_some_and(|c| c.action == Action::Recover))
+        );
+        assert!(
+            !log.0
+                .lock()
+                .iter()
+                .any(|(_, c)| c.as_ref().is_some_and(|c| c.action == Action::Create))
+        );
+        let empty = ResourceGraph::new(vec![])?;
+        let delete = apply(&target, &empty, &state, &drivers, &opts).await?;
+        assert!(delete.is_success(), "{delete:?}");
+        assert!(state.load(&target).await?.inventory().is_empty());
+        return shutdown().await;
+    }
     let first = apply(&target, &shop, &state, &drivers, &opts).await?;
     assert!(first.is_success(), "{first:?}");
     let created = state.load(&target).await?;
@@ -391,6 +522,14 @@ pki_dir={pki:?}"
         !drift(&target, &shop, &state, &drivers, &defaults)
             .await?
             .has_drift
+    );
+    let capacity = graph(&spec.replace(
+        "[tables.orders]",
+        "[tables.orders]\nthroughput={readCapacityUnits=5,writeCapacityUnits=5}",
+    ));
+    let immutable = plan(&target, &capacity, &state, &drivers, &defaults).await?;
+    assert!(
+        matches!(&immutable.errors[..],[PlanError::ImmutableChange{addr,fields}] if addr==&table_addr && fields==&["/tables/orders/throughput"])
     );
     let gsi = graph(&spec.replace(
         "[tables.orders]",
@@ -581,15 +720,14 @@ name="shop-race"
         "{denied:?}"
     );
     state.release_lease(&target, &holder.1).await?;
-    api.call(
-        ServiceId::S3,
-        http::Request::delete("/shop-race").body(Bytes::new())?,
-    )
-    .await?;
-    let lost = lost_reply(&target, &state, &drivers, &log, &shop.nodes()[&bucket]).await?;
-    api.call(
-        ServiceId::S3,
-        http::Request::delete("/shop-assets").body(Bytes::new())?,
+    let lost = lost_reply(
+        &target,
+        &state,
+        &drivers,
+        &log,
+        &shop.nodes()[&bucket],
+        &storage,
+        &gateway,
     )
     .await?;
     let object = "/shop-lost/data";
@@ -629,6 +767,16 @@ name="shop-race"
         Live::Absent
     ));
 
+    // Retiring a dataset advances the catalog epoch. Keep cleanup of
+    // unrelated buckets out of the lost-reply and bound-delete scenarios.
+    for path in ["/shop-race", "/shop-assets"] {
+        api.call(
+            ServiceId::S3,
+            http::Request::delete(path).body(Bytes::new())?,
+        )
+        .await?;
+    }
+
     let reader =
         DriverSet::standard(client("reader", contracts::iam_actions::s3::LIST_BUCKET).await?);
     let denied = graph(
@@ -665,18 +813,7 @@ name="shop-second"
     let pending = state.load(&target).await?;
     assert_eq!(pending.pending().len(), 1);
     assert_eq!(pending.pending().keys().next().unwrap().logical, "first");
-    edge.stop().await;
-    s3.shutdown().await?;
-    table.shutdown().await?;
-    sqs.shutdown().await?;
-    tokio::task::spawn_blocking(move || -> model::Result<()> {
-        agent.retire_pending_datasets(256)?;
-        k4_storage::assert_zero_residual_storage(&agent, k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES)?;
-        agent.shutdown()?;
-        ctrl.shutdown()
-    })
-    .await??;
-    Ok(())
+    shutdown().await
 }
 
 struct Holder<'a>(&'a StackTarget, Lease, &'a StackRegistryClient);
@@ -694,22 +831,23 @@ impl MutationFence for Holder<'_> {
     }
 }
 
-async fn lost_reply(
-    target: &StackTarget,
-    state: &StackRegistryClient,
-    drivers: &DriverRegistry,
-    log: &Log,
-    unowned: &ResourceNode,
-) -> TestResult<ResourceNode> {
-    let graph = graph(
+fn lost_graph() -> ResourceGraph {
+    graph(
         r#"apiVersion="stack.gamja.io/v1alpha1"
 name="shop"
 [buckets.lost]
 name="shop-lost"
 deletionPolicy="delete"
 "#,
-    );
-    let node = graph.nodes().values().next().unwrap();
+    )
+}
+async fn publish_lost(
+    target: &StackTarget,
+    state: &StackRegistryClient,
+    drivers: &DriverRegistry,
+    log: &Log,
+    node: &ResourceNode,
+) -> TestResult<(PhysicalId, Digest)> {
     let driver = drivers.get(node.addr.kind)?;
     let original = Holder(
         target,
@@ -738,6 +876,21 @@ deletionPolicy="delete"
     // Discard the committed reply before journaling. Only the test knows the ID.
     let id = driver.create(node, &[], &operation_id, &original).await?;
     state.release_lease(target, &original.1).await?;
+    Ok((id, operation_id))
+}
+async fn lost_reply(
+    target: &StackTarget,
+    state: &StackRegistryClient,
+    drivers: &DriverRegistry,
+    log: &Log,
+    unowned: &ResourceNode,
+    storage: &FixtureTime,
+    gateway: &FixtureTime,
+) -> TestResult<ResourceNode> {
+    let graph = lost_graph();
+    let node = graph.nodes().values().next().unwrap();
+    let driver = drivers.get(node.addr.kind)?;
+    let (id, operation_id) = publish_lost(target, state, drivers, log, node).await?;
     assert!(
         matches!(plan(target,&graph,state,drivers,&PlanOptions::default()).await, Err(EngineError::ApplyRequired(addr)) if addr==node.addr)
     );
@@ -770,26 +923,42 @@ deletionPolicy="delete"
             .await?,
         state,
     );
-    gamja_gw_s3::BEFORE_RECOVERY_REPLY
-        .set(|guards| {
-            let deadline = now_ms() / 1000 * 1000 + 1000;
-            STACK_CLOCK_MS.store(deadline - 1, Ordering::SeqCst);
-            guards.check_deadline().unwrap();
-            STACK_CLOCK_MS.store(deadline, Ordering::SeqCst);
-            assert!(matches!(
-                guards.check_deadline(),
-                Err(model::Error::Unauthorized)
-            ));
-        })
-        .unwrap();
-    let start = now_ms();
-    assert!(matches!(
+    // A valid new lease cannot make the released lease usable.
+    let stale = Holder(target, next.1.clone(), state);
+    state.release_lease(target, &next.1).await?;
+    let next = Holder(
+        target,
+        state
+            .acquire_lease(target, "current", DEFAULT_LEASE_TTL)
+            .await?,
+        state,
+    );
+    assert!(
         driver
+            .recover_create(node, &operation_id, &[], Some(&stale))
+            .await
+            .is_err()
+    );
+    let deadline = gateway.now_ms() + 1000;
+    for instant in [deadline - 1, deadline, deadline + 1] {
+        storage.0.store(instant, SeqCst);
+        let result = driver
             .recover_create(node, &operation_id, &[], Some(&next))
-            .await,
-        Err(DriverError::AccessDenied { .. })
-    ));
-    assert_eq!(now_ms(), start + 1000);
+            .await;
+        if instant < deadline {
+            assert!(
+                matches!(&result,Ok(Live::Present{id:observed,..}) if observed==&id),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(DriverError::AccessDenied { .. })),
+                "{result:?}"
+            );
+        }
+        assert_eq!(gateway.now_ms(), deadline - 1000);
+    }
+    gateway.0.store(storage.now_ms(), SeqCst);
     state.release_lease(target, &next.1).await?;
     assert_eq!(
         log.0
@@ -800,4 +969,52 @@ deletionPolicy="delete"
         1
     );
     Ok(node.clone())
+}
+
+#[test]
+fn concurrent_volume_decisions_use_their_own_clock() -> TestResult {
+    use volume::{
+        DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Limits, Store, StoreRuntimeProfile, device::Group,
+    };
+    let dir = tempfile::tempdir()?;
+    let open = |name: &str, clock: Arc<FixtureTime>| {
+        let limits = Limits::default();
+        let profile = StoreRuntimeProfile {
+            decision_clock: clock,
+            ..StoreRuntimeProfile::from_limits(&limits)
+        };
+        Store::new_with_profile(
+            Group::create_image(dir.path().join(name), 16 << 20)?,
+            limits,
+            &profile,
+        )
+    };
+    let early = Arc::new(FixtureTime(AtomicU64::new(99)));
+    let expired = Arc::new(FixtureTime(AtomicU64::new(100)));
+    let a = open("early", early.clone())?;
+    let b = open("expired", expired.clone())?;
+    let commit = |store: &Store, id| {
+        store.commit_kv_ops_before(
+            1,
+            model::KvCommitDeadline {
+                before_ms: 100,
+                operation: model::OperationId(id),
+            },
+            &[],
+            &[KvOp::Put(b"key", b"value")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+    };
+    std::thread::scope(|scope| -> model::Result<()> {
+        let other = scope.spawn(|| commit(&b, 1));
+        assert!(commit(&a, 1)?);
+        assert!(!other.join().unwrap()?);
+        Ok(())
+    })?;
+    expired.0.store(101, SeqCst);
+    assert!(!commit(&b, 2)?);
+    assert!(b.get(b"key")?.is_none());
+    assert_eq!(a.get(b"key")?.unwrap().as_slice(), b"value");
+    assert_eq!(early.now_ms(), 99);
+    Ok(())
 }

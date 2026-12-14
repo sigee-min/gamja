@@ -18,24 +18,41 @@ impl AgentNode {
     /// Open local storage without implicit formatting, enroll/load mTLS credentials, mount all
     /// owner services onto a single `:7000` multiplexed listener, and start `:9090` probes/metrics.
     pub fn start(config: AgentConfig) -> Result<Self> {
-        Self::start_internal(config, None)
+        Self::start_with_clock(config, std::sync::Arc::new(model::time::SystemClock))
+    }
+
+    pub fn start_with_clock(
+        config: AgentConfig,
+        clock: std::sync::Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
+        Self::start_internal(config, None, clock)
     }
 
     /// Start an agent using a pre-bound RPC listener so callers can register peer addresses
     /// before startup without a bind-drop-rebind TOCTOU race.
-    pub fn start_with_listener(
+    pub fn start_with_listener(config: AgentConfig, listener: PreboundListener) -> Result<Self> {
+        Self::start_with_listener_and_clock(
+            config,
+            listener,
+            std::sync::Arc::new(model::time::SystemClock),
+        )
+    }
+
+    pub fn start_with_listener_and_clock(
         mut config: AgentConfig,
         listener: PreboundListener,
+        clock: std::sync::Arc<dyn model::time::Clock>,
     ) -> Result<Self> {
         config.network.rpc_bind = listener.addr();
-        Self::start_internal(config, Some(listener))
+        Self::start_internal(config, Some(listener), clock)
     }
 
     fn start_internal(
         mut config: AgentConfig,
         prebound_listener: Option<PreboundListener>,
+        clock: std::sync::Arc<dyn model::time::Clock>,
     ) -> Result<Self> {
-        let mut storage = storage::open_storage_plane(&config)?;
+        let mut storage = storage::open_storage_plane(&config, clock)?;
         // Enrolled agents always install real per-shard quorum lanes before
         // advertising a Primary. The durable replica identity survives restart.
         if storage.bootstrap_handle.is_some() && config.replication.is_none() {

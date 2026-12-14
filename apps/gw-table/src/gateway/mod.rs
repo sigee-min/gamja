@@ -21,7 +21,7 @@ use crate::{
 };
 use gateway_kit::{
     GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain,
+    remaining_drain, security::open_readonly_gateway_authority_with_tables,
 };
 use model::Result;
 use std::{
@@ -61,6 +61,13 @@ pub struct TableGatewayNode {
 impl TableGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:8000` + `:9090`.
     pub async fn start(config: TableGatewayConfig) -> Result<Self> {
+        Self::start_with_clock(config, Arc::new(model::time::SystemClock)).await
+    }
+
+    pub async fn start_with_clock(
+        config: TableGatewayConfig,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
@@ -73,13 +80,14 @@ impl TableGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
             &pool,
             config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
+            clock,
         )?;
-        let (authority, sync_tracker) = start_authority.await?;
+        let (authority, _, sync_tracker) = start_authority.await?;
 
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(
             pool.clone(),

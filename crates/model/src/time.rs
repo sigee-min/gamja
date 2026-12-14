@@ -28,37 +28,22 @@ pub fn to_unix_parts(t: SystemTime) -> (u64, u32) {
     (d.as_secs(), d.subsec_nanos())
 }
 
-// Explicit dedicated debug build only. All threads in the isolated
-// integration process observe the same instant, including RPC workers.
-#[cfg(all(debug_assertions, gamja_stack_clock))]
-#[doc(hidden)]
-pub static STACK_CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
-fn wall_time() -> SystemTime {
-    #[cfg(all(debug_assertions, gamja_stack_clock))]
-    {
-        let ms = STACK_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst);
-        if ms != 0 {
-            return UNIX_EPOCH + std::time::Duration::from_millis(ms);
-        }
-    }
-    SystemTime::now()
-}
-
 /// Current UNIX timestamp in milliseconds.
+#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
 pub fn now_ms() -> u64 {
-    to_unix_ms(wall_time())
+    to_unix_ms(SystemTime::now())
 }
 
 /// Current UNIX timestamp in seconds.
+#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
 pub fn now_secs() -> u64 {
-    to_unix_secs(wall_time())
+    to_unix_secs(SystemTime::now())
 }
 
 /// Current UNIX timestamp as `(seconds, subsec_nanos)`.
+#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
 pub fn now_parts() -> (u64, u32) {
-    to_unix_parts(wall_time())
+    to_unix_parts(SystemTime::now())
 }
 
 /// Returns `true` when `year` is a leap year in the proleptic Gregorian calendar.

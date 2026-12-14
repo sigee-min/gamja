@@ -54,7 +54,10 @@ impl StoragePlane {
     }
 }
 
-pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
+pub(super) fn open_storage_plane(
+    config: &AgentConfig,
+    decision_clock: Arc<dyn model::time::Clock>,
+) -> Result<StoragePlane> {
     config.validate()?;
     let limits = config.limits.build()?;
     let zero_knob = resolve_zero_knob_limits(config, &limits);
@@ -136,6 +139,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     // and :7000 RPC memory admission.
     let node_memory_budget = Arc::new(volume::budget::MemoryBudget::new(limits.clone())?);
     let mut runtime_profile = volume::StoreRuntimeProfile {
+        decision_clock,
         per_shard_memtable_budget,
         wal_group_commit_max: zero_knob.wal_group_commit_max,
         node_journal_admission: None,

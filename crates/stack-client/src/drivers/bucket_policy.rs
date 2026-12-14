@@ -42,7 +42,12 @@ pub(super) fn resources(
 ) -> Result<std::collections::BTreeMap<ResourceAddr, String>> {
     let mut refs = std::collections::BTreeMap::new();
     for statement in many(document.get("Statement").ok_or_else(invalid)?) {
-        for value in many(statement.get("Resource").ok_or_else(invalid)?) {
+        let resources = match (statement.get("Resource"), statement.get("NotResource")) {
+            (Some(resources), None) => resources,
+            (None, Some(_)) => continue,
+            _ => return Err(invalid()),
+        };
+        for value in many(resources) {
             let raw = value.as_str().ok_or_else(invalid)?;
             if raw == "*" {
                 continue;

@@ -19,7 +19,7 @@ transport = { path = "../transport" }
 tokio = { workspace = true, features = ["rt"] }
 serde_json.workspace = true
 
-[target.'cfg(gamja_stack_clock)'.dev-dependencies]
+[dev-dependencies]
 auth = { path = "../auth" }
 gamja-controller = { path = "../../apps/controller" }
 parking_lot.workspace = true

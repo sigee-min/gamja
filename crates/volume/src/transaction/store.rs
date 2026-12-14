@@ -141,13 +141,19 @@ impl Store {
             .data_capacity();
         let threshold = delta_overlay::default_flush_threshold_bytes(&limits)
             .min((ring_capacity as usize / 2).max(64 * 1024));
-        Self::new_with_overlay_threshold(group, limits, threshold)
+        Self::new_with_overlay_threshold(
+            group,
+            limits,
+            threshold,
+            Arc::new(model::time::SystemClock),
+        )
     }
 
     pub(super) fn new_with_overlay_threshold(
         mut group: Group,
         limits: Limits,
         overlay_threshold_bytes: usize,
+        decision_clock: Arc<dyn model::time::Clock>,
     ) -> Result<Self> {
         if group.is_fenced() {
             return Err(fenced());
@@ -179,6 +185,7 @@ impl Store {
         let store = Self {
             _bg_owner: Some(bg_owner),
             inner: Arc::new(Inner {
+                decision_clock,
                 journal: JournalBackings {
                     segments: std::array::from_fn(|_| OnceLock::new()),
                     init_locks: std::array::from_fn(|_| parking_lot::Mutex::new(())),
