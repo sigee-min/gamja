@@ -93,8 +93,73 @@ impl Tx2pcResolver for PooledTableClient {
         Ok(out)
     }
 
+    fn delivery_port(
+        &self,
+        p: contracts::table::decision::Participant,
+        group: contracts::replication::ReplicaGroupId,
+    ) -> Option<Arc<dyn TablePort>> {
+        let directory = self.directory_for(p.table).ok()?;
+        let range = directory.partitions.iter().find(|r| r.id == p.partition)?;
+        if range.group_id != group {
+            return None;
+        }
+        Some(self.client_for_range(range).ok()?)
+    }
+
     fn refresh_directory(&self, table_id: TableId) {
         let _ = PooledTableClient::refresh_directory(self, table_id);
+    }
+}
+
+impl PooledTableClient {
+    /// Branch point mutations and reads enter on the base owner. A branch
+    /// secondary query enters once on the inherited index owner.
+    pub fn call_branch_table(
+        &self,
+        request: contracts::table::BranchTableRpcReqRef<'_>,
+    ) -> Result<contracts::table::BranchTableRpcResp> {
+        use contracts::table::{BranchTableRpcReqRef as Req, BranchTableRpcResp as Resp};
+        let send = |client: &super::TableClient| match client.call_branch_table(request)? {
+            Resp::Err(error) => Err(error.into_model()),
+            reply => Ok(reply),
+        };
+        if self.controller.is_none() && self.directory_fetcher.is_none() {
+            return send(self.primary_client()?.as_ref());
+        }
+        let (id, key) = match request {
+            Req::PutItem { req, .. } => (
+                req.table_id,
+                self.partition_key_for_item(req.table_id, &req.item)?,
+            ),
+            Req::UpdateItem { req, .. } => (req.table_id, req.key.encode_partition_key()?),
+            Req::DeleteItem { req, .. } => (req.table_id, req.key.encode_partition_key()?),
+            Req::GetItem { req, .. } => (req.table_id, req.key.encode_partition_key()?),
+            Req::Query { req, .. } => {
+                let schema = self.schema_by_id(req.table_id)?;
+                if schema.gsis.is_empty() {
+                    return send(self.primary_client()?.as_ref());
+                }
+                if let Some((index, key)) = req.extract_gsi_partition_key_bytes(&schema) {
+                    return self.execute_with_dir_retry(req.table_id, |dir| {
+                        send(
+                            self.client_for_range(dir.locate_gsi(index, &key)?)?
+                                .as_ref(),
+                        )
+                    });
+                }
+                let key = req
+                    .extract_base_partition_key_bytes(&schema)
+                    .ok_or_else(|| {
+                        model::Error::InvalidArgument("missing query partition key".into())
+                    })?;
+                (req.table_id, key)
+            }
+            _ => return send(self.primary_client()?.as_ref()),
+        };
+        if self.schema_by_id(id)?.gsis.is_empty() {
+            return send(self.primary_client()?.as_ref());
+        }
+        self.execute_for_key(id, &key, send)
     }
 }
 
@@ -161,16 +226,19 @@ impl TablePort for PooledTableClient {
         if !self.is_platform() {
             return Table2pcCoordinator::execute_before(self, req, limit, before_ms);
         }
-        // Platform peers can authorize only the whole transaction. The
-        // owning agent coordinates the shards and talks to the authority.
+        // Route only the first key. The receiving owner authorizes the
+        // complete request and resolves every participant before prepare.
         req.validate_with_limit(limit)?;
-        match self.resolve_actions(req) {
-            Ok(routes) if routes.iter().all(|r| r.group == routes[0].group) => {
-                routes[0].port.transact_write_before(req, before_ms)
-            }
-            Ok(_) => Err(model::Error::FeatureNotActive),
-            Err(e) => Err(e.into_model_error()),
-        }
+        let first = req
+            .items
+            .first()
+            .ok_or_else(|| model::Error::invalid_input("items", "empty transaction"))?;
+        let id = first.table_id();
+        let schema = self.schema_for(id)?;
+        let key = extract_transact_action_key(first, &schema)?;
+        self.execute_for_key(id, &key.encode_partition_key()?, |owner| {
+            owner.transact_write_before(req, before_ms)
+        })
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {

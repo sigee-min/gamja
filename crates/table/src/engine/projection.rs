@@ -4,7 +4,8 @@ mod gsi;
 mod preimage;
 mod split_fence;
 
-pub use gsi::{GsiCandidate, GsiPage, GsiResolver, LocalGsiResolver};
+pub(super) use gsi::project_gsi_entries;
+pub use gsi::{GsiCandidate, GsiOwner, GsiPage, GsiResolver, LocalGsiResolver};
 pub(crate) use preimage::{RowPreimage, load_row_preimage_tx};
 pub use preimage::{load_row_tx, load_row_tx_with_limit};
 pub use split_fence::{
@@ -115,8 +116,15 @@ fn project_transition(
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
     let retirement = super::kv_retirement::owns(schema);
+    let acquired = transition
+        .old
+        .descriptor
+        .as_deref()
+        .is_some_and(contracts::slab::acquisition::row::owned);
     if retirement {
-        super::kv_retirement::release_preimage(tx, &transition, &r_key)?;
+        if !acquired {
+            super::kv_retirement::release_preimage(tx, &transition, &r_key)?;
+        }
         if matches!(kind, TransitionKind::Logical) {
             super::kv_retirement::project(tx, &transition)?;
         }
@@ -135,19 +143,19 @@ fn project_transition(
             None => encode_row_for_write_tx_with_limit(tx, item, None, max_item_bytes)?,
         };
         let logical = stored_row_logical_bytes(&encoded)?;
-        if retirement {
+        if retirement && !contracts::slab::acquisition::row::owned(&encoded) {
             super::kv_retirement::record_pin(tx, &transition, &encoded)?;
         }
-        tx.put_owned(r_key, encoded)?;
+        tx.stage_projected_row(r_key, Some(encoded), transition.old)?;
         logical
     } else {
         if old_item.is_some() {
-            tx.delete_owned(r_key)?;
+            tx.stage_projected_row(r_key, None, transition.old)?;
         }
         0
     };
 
-    if !retirement {
+    if !retirement && !acquired {
         transition.old.schedule_releases(tx);
     }
 
@@ -291,7 +299,7 @@ fn copy_attrs(item: &Item, names: BTreeSet<&str>) -> Item {
     out
 }
 
-fn validate_gsi_key_types(schema: &TableSchema, new_item: Option<&Item>) -> Result<()> {
+pub(super) fn validate_gsi_key_types(schema: &TableSchema, new_item: Option<&Item>) -> Result<()> {
     let Some(item) = new_item else {
         return Ok(());
     };

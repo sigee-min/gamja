@@ -322,7 +322,7 @@ impl TableEngine {
                 return Err(Error::Conflict("peer drop recovery in progress".into()));
             }
             let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit)?;
-            let mut tx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+            let mut tx = self.write_tx_from_snapshot(snap);
             let mut ptrs = Vec::new();
             let mut removed = 0u64;
             let mut more = page.next_cursor.is_some();
@@ -349,7 +349,8 @@ impl TableEngine {
                         continue 'pages;
                     }
                     if tx.staged_len() > 0
-                        && (tx.estimated_tkv1_bytes() + key.len() + 8 >= max_bytes
+                        && (tx.staged_tx_ops() + 5 > self.store.limits().write_limit().operations
+                            || tx.estimated_tkv1_bytes() + key.len() + 8 >= max_bytes
                             || ptrs.len() >= volume::tree::MAX_SCAN)
                     {
                         more = true;
@@ -371,7 +372,9 @@ impl TableEngine {
                             self.bridge.before_write(ctx)?;
                             slab.release_idempotent_batch(&items)?;
                         }
-                    } else {
+                    } else if !(keys::is_stored_row(key)
+                        && contracts::slab::acquisition::row::owned(raw))
+                    {
                         ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
                     }
                     tx.delete(key)?;

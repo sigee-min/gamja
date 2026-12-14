@@ -356,12 +356,15 @@ pub(crate) async fn copy(
     )?;
     let dest_condition =
         S3Condition::from_etags(req.input.if_match.clone(), req.input.if_none_match.clone());
-    let source = authorize(&gateway.state, &req, &bucket, false)?;
+    let (binding, _source_guard) =
+        crate::authentication::copy_source(&gateway.state, &req, &bucket).await?;
+    let source = binding.dataset;
     if !crate::authentication::allowed(
         &gateway.state,
         &req,
         contracts::iam_actions::s3::GET_OBJECT,
         Some(&bucket),
+        binding,
         Some(&key),
     )
     .await?

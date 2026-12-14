@@ -383,6 +383,9 @@ mod tests {
                 auth::authz::AuthzStore::new(authz_tables.clone(), Default::default()).unwrap(),
             );
             authz_store
+                .record_bucket_owner("bucket-a", "root", "1:1")
+                .unwrap();
+            authz_store
                 .put_resource_policy(
                     &auth::authz::ActorAuthority::root(),
                     auth::authz::UpsertResourcePolicyInput {
@@ -529,6 +532,15 @@ mod tests {
             trailing_headers: None,
         };
         crate::authentication::insert_test_identity(&mut req, "ak", "user:ak");
+        crate::authentication::bind_test_bucket(
+            &mut req,
+            "bucket-a",
+            contracts::containers::BucketInstance {
+                dataset: DatasetId(1),
+                revision: 1,
+                owner_generation: 1,
+            },
+        );
         req
     }
 

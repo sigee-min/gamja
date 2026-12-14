@@ -1,10 +1,11 @@
 //! Stack bucket participant. A reserved primary key is deliberately absent
 //! from active/ (including the ordinary creating-record repair pass).
 use super::{
-    Catalog, ContainerRecord, ControlRecord,
+    Catalog, ContainerPhase, ContainerRecord, ControlRecord,
     active::{MAX_ACTIVE, validate_create},
     container_key, decode, encode,
     kv_store::{CONTROL_KEY, KvCondition, KvMutation, put_kv},
+    phase::{Publication, Reservation},
     stack_deploy::Publications,
 };
 use crate::runtime::microstore_routing::MicroStoreTableRouter;
@@ -28,8 +29,17 @@ use stack::{
 };
 use std::sync::Arc;
 
+mod policy;
 const PENDING: &str = "bucket-publication/";
-const STAGED: &str = "reserved";
+
+fn reservation(intent: &Intent) -> Result<Reservation> {
+    match (&intent.address.kind, &intent.mutation) {
+        (ResourceKind::BucketPolicy, _) => Ok(Reservation::Policy),
+        (ResourceKind::Bucket, Mutation::Create) => Ok(Reservation::Create),
+        (ResourceKind::Bucket, Mutation::Delete(_)) => Ok(Reservation::Delete),
+        _ => Err(changed()),
+    }
+}
 
 fn pending_key(name: &str) -> String {
     format!("{PENDING}{name}")
@@ -72,7 +82,7 @@ struct Plan {
     descriptor: Descriptor,
     record: ContainerRecord,
     epoch: u64,
-    action: Action,
+    actions: Vec<Action>,
 }
 
 pub(crate) struct Buckets<'a> {
@@ -173,6 +183,24 @@ impl Catalog {
 }
 
 impl<'a> Buckets<'a> {
+    #[cfg(test)]
+    pub(super) fn planned(
+        catalog: &'a Catalog,
+        descriptor: Descriptor,
+        record: ContainerRecord,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            catalog,
+            plan: Some(Plan {
+                descriptor,
+                record,
+                epoch,
+                actions: vec![],
+            }),
+        }
+    }
+
     pub(crate) fn recovery(catalog: &'a Catalog) -> Self {
         Self {
             catalog,
@@ -200,22 +228,24 @@ impl<'a> Buckets<'a> {
             }),
         };
         let account = &intent.target.account;
-        let action = match intent.mutation {
+        let actions = match intent.mutation {
             Mutation::Create => {
                 let (token, action) = ownership.activate(source, &c, account)?;
                 let mut r = request(&c.name);
                 r.creation_token = Some(token);
                 validate_create(&r)?;
                 c.creation_token = r.creation_token;
-                action
+                vec![action]
             }
             Mutation::Delete(_) => ownership.remove(source, &c, account)?,
             Mutation::Update(_) => return Err(Error::FeatureNotActive),
         };
+        let action = actions.first().ok_or_else(changed)?;
         let schema = tables.get_table_schema(action.table_id())?;
         if !auth_resource_policies_spec().matches_existing(&schema)
+            || actions.iter().any(|a| a.table_id() != schema.id)
             || !matches!(
-                (&intent.mutation, &action),
+                (&intent.mutation, action),
                 (
                     Mutation::Create,
                     Action::Put {
@@ -237,7 +267,7 @@ impl<'a> Buckets<'a> {
             intent: intent.clone(),
             region: scope.region.into(),
             incarnation: PhysicalId(c.bucket_instance_id()),
-            owner_digest: ChunkId::from_bytes(&encode(&(epoch, &c, &action))?).0,
+            owner_digest: ChunkId::from_bytes(&encode(&(epoch, &c, &actions))?).0,
         };
         if matches!(intent.mutation, Mutation::Delete(_))
             && catalog.records.load(&binding_key(&c.name))? != Some(binding(&descriptor)?)
@@ -246,7 +276,7 @@ impl<'a> Buckets<'a> {
         }
         let record = ContainerRecord {
             container: c,
-            phase: STAGED.into(),
+            phase: ContainerPhase::Reserved,
             uid: 0,
             gid: 0,
             mode: 0o755,
@@ -257,7 +287,7 @@ impl<'a> Buckets<'a> {
                 descriptor,
                 record,
                 epoch,
-                action,
+                actions,
             }),
         })
     }
@@ -286,7 +316,7 @@ impl PublicationParticipant for Buckets<'_> {
             .as_ref()
             .filter(|p| p.descriptor == *d)
             .ok_or_else(changed)?;
-        Ok(vec![plan.action.clone()])
+        Ok(plan.actions.clone())
     }
 
     fn prepare(&self, p: &Preparation) -> Result<()> {
@@ -301,7 +331,8 @@ impl PublicationParticipant for Buckets<'_> {
         let c = &plan.record.container;
         let key = container_key(Kind::Bucket, &c.name);
         let ds = DatasetId(c.dataset);
-        let creating = matches!(p.descriptor.intent.mutation, Mutation::Create);
+        let operation = reservation(&p.descriptor.intent)?;
+        let creating = operation == Reservation::Create;
         let mut changes = vec![
             KvMutation {
                 key: pending_key(&c.name),
@@ -313,17 +344,23 @@ impl PublicationParticipant for Buckets<'_> {
         let _closed = if creating {
             cat.ensure_active_capacity_and_unique(&request(&c.name))?;
             cat.active.load().validate_insert(c)?;
-            if cat.records.load(&key)?.is_some() {
+            if cat.records.load(&key)?.is_some()
+                || operation.reserve(None) != Some(plan.record.phase)
+            {
                 return Err(changed());
             }
             None
         } else {
             let closed = cat.gates[c.dataset as usize % 64].close()?;
             let current: ContainerRecord = decode(&cat.records.load(&key)?.ok_or_else(changed)?)?;
-            if current.phase != "active" || encode(&current.container)? != encode(c)? {
+            if operation.reserve(Some(current.phase)) != Some(plan.record.phase)
+                || encode(&current.container)? != encode(c)?
+            {
                 return Err(changed());
             }
-            cat.check_empty(c)?;
+            if operation != Reservation::Policy {
+                cat.check_empty(c)?;
+            }
             changes.push(remove(format!("active/{key}")));
             Some(closed)
         };
@@ -368,40 +405,40 @@ impl PublicationParticipant for Buckets<'_> {
         let key = container_key(Kind::Bucket, name);
         let mut record: ContainerRecord = decode(&cat.records.load(&key)?.ok_or_else(changed)?)?;
         let c = &record.container;
-        if record.phase != STAGED
-            || c.kind != Kind::Bucket
-            || c.name != name
+        let publication = reservation(&d.intent)?
+            .finish(record.phase, outcome)
+            .ok_or_else(changed)?;
+        if !record.matches_identity(Kind::Bucket, name)
             || c.bucket_instance_id() != d.incarnation.as_str()
         {
             return Err(changed());
         }
         let ds = DatasetId(c.dataset);
         let mut changes = vec![remove(pending_key(name))];
-        let activate = match (&d.intent.mutation, outcome) {
-            (Mutation::Create, Outcome::Abort) => {
-                changes.push(remove(key.clone()));
+        let activate = match publication {
+            Publication::Discard => {
+                changes.push(remove(key));
                 false
             }
-            (Mutation::Delete(_), Outcome::Commit) => {
-                changes.extend(cat.retirement_changes(c)?);
+            Publication::Retire => {
+                record.phase = ContainerPhase::Deleting;
+                changes.extend(Catalog::retirement_changes(&record, key)?);
                 false
             }
-            (Mutation::Create, Outcome::Commit) => {
-                cat.microstore_router.pin_dataset_healthy(ds)?;
-                changes.push(put_kv(binding_key(name), binding(d)?));
+            Publication::Bind | Publication::Restore => {
+                if publication == Publication::Bind {
+                    cat.microstore_router.pin_dataset_healthy(ds)?;
+                    changes.push(put_kv(binding_key(name), binding(d)?));
+                }
+                cat.active.load().validate_insert(c)?;
+                record.phase = ContainerPhase::Active;
+                changes.extend([
+                    put_kv(key.clone(), encode(&record)?),
+                    put_kv(format!("active/{key}"), key.into_bytes()),
+                ]);
                 true
             }
-            (Mutation::Delete(_), Outcome::Abort) => true,
-            _ => return Err(changed()),
         };
-        if activate {
-            cat.active.load().validate_insert(c)?;
-            record.phase = "active".into();
-            changes.extend([
-                put_kv(key.clone(), encode(&record)?),
-                put_kv(format!("active/{key}"), key.into_bytes()),
-            ]);
-        }
         let committed = cat.records.commit(|_| Ok(changes))?;
         if activate {
             cat.update_active(|a| a.insert(record.container, None))?;

@@ -4,12 +4,12 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         branch_view::{
-            TableBranchViewExt, apply_branch_transition, is_main_latest_context,
+            BranchTransition, TableBranchViewExt, apply_branch_transition, is_main_latest_context,
             require_writable_branch, selector_from_context,
         },
         codec::row_is_expired,
         pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
-        projection::enforce_split_range_snapshot,
+        projection::{GsiOwner, enforce_split_range_snapshot},
         write_tx::{StagedValue, TableWriteTx},
     },
     expr::{CompiledCondition, compute_put_delete_return},
@@ -27,7 +27,8 @@ use contracts::{
     branch::{BranchId, BranchSelector},
     table::{
         ConditionCheck, DeleteItemReq, DeleteItemResp, Item, PutItemReq, PutItemResp,
-        TableBranchContext, TableConflict, TableId, TableKey, UpdateItemReq, UpdateItemResp,
+        TableBranchContext, TableConflict, TableId, TableKey, TableSchema, UpdateItemReq,
+        UpdateItemResp,
     },
 };
 use model::{Error, Result};
@@ -51,7 +52,7 @@ fn main_history_active(snap: &Snapshot) -> Result<bool> {
 }
 
 struct BranchItemWrite<'a> {
-    table_id: TableId,
+    schema: &'a TableSchema,
     branch_id: &'a BranchId,
     key: &'a TableKey,
     sel: &'a BranchSelector,
@@ -166,7 +167,7 @@ impl TableEngine {
             &self.store,
             PruneOwner::Table,
             max_gen_inclusive,
-            DEFAULT_PRUNE_BATCH,
+            DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
             |keys| self.commit_branch_delete_keys(keys),
         )
     }
@@ -178,7 +179,7 @@ impl TableEngine {
         branch::prune_unretained_history_with(
             &self.store,
             PruneOwner::Table,
-            DEFAULT_PRUNE_BATCH,
+            DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
             |keys| self.commit_branch_delete_keys(keys),
         )
     }
@@ -283,6 +284,7 @@ impl TableEngine {
             };
             charge(key.len(), value_len)?;
         }
+        tx.charge_releases(&mut charge)?;
         if capture_history {
             // Both the timestamp and generation have fixed-width encodings.
             charge(branch::keys::MAIN_LAST_GEN.len(), size_of::<u64>())?;
@@ -355,7 +357,8 @@ impl TableEngine {
         for (k, encoded_opt, change) in &keys_to_capture {
             let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;
             let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);
-            wtx.put_branch_kv(&hk, val)?;
+            let history = wtx.history_value(k, val)?;
+            wtx.put_branch_kv(&hk, &history)?;
             wtx.put_branch_kv(&hgk, &change.encode())?;
         }
         if stamp_marker {
@@ -369,18 +372,24 @@ impl TableEngine {
     fn execute_branch_item_write<T>(
         &self,
         write: BranchItemWrite<'_>,
-        apply: impl FnOnce(&mut TableWriteTx, Option<&Item>, Option<&Item>) -> Result<T>,
+        apply: impl FnOnce(
+            &mut TableWriteTx,
+            BranchTransition<'_>,
+            Option<&Item>,
+            Option<&Item>,
+        ) -> Result<T>,
     ) -> Result<T> {
         let ctx = WriteContext {
-            table_id: write.table_id,
+            table_id: write.schema.id,
             kind: write.kind,
         };
         self.bridge.before_write(&ctx)?;
 
+        let route = self.gsi_route(write.schema, GsiOwner::Base(write.key))?;
         let (returned, pending) = {
             let _branch_guard = lock_overlay(write.branch_id);
-            let _write_guard = self.lock_write_shard(write.table_id);
-            self.run_write_tx_locked_deferred(write.table_id, &ctx, |tx| {
+            let _write_guard = self.lock_write_shard(write.schema.id);
+            self.run_write_tx_locked_deferred(write.schema.id, &ctx, |tx| {
                 let snap = tx
                     .snapshot_ref()
                     .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
@@ -389,8 +398,8 @@ impl TableEngine {
                     return Err(contracts::table::branch_not_active(write.branch_id));
                 }
                 let view = View::open(snap, write.sel)?;
-                enforce_split_range_snapshot(snap, write.table_id, &write.key.pk)?;
-                let r_key = keys::row_key(write.table_id, write.key)?;
+                enforce_split_range_snapshot(snap, write.schema.id, &write.key.pk)?;
+                let r_key = keys::row_key(write.schema.id, write.key)?;
                 let raw = view.get_key(snap, &r_key)?;
                 let old_item = raw
                     .as_ref()
@@ -400,12 +409,23 @@ impl TableEngine {
                     .as_ref()
                     .filter(|_| raw.as_ref().is_some_and(|raw| !row_is_expired(raw)));
                 check_condition(write.cond, logical_old, write.cond_check)?;
-                apply(tx, old_item.as_ref(), logical_old)
+                self.validate_plan(snap, write.schema)?;
+                let result = apply(
+                    tx,
+                    BranchTransition {
+                        branch_id: write.branch_id,
+                        frame_format: self.branch_frame_format.current(),
+                    },
+                    old_item.as_ref(),
+                    logical_old,
+                )?;
+                route.revalidate()?;
+                Ok(result)
             })?
         };
         pending.flush();
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        self.record_write(write.table_id);
+        self.record_write(write.schema.id);
         Ok(returned)
     }
 
@@ -435,7 +455,7 @@ impl TableEngine {
 
         let returned = self.execute_branch_item_write(
             BranchItemWrite {
-                table_id: req.table_id,
+                schema: &schema,
                 branch_id: &branch_id,
                 key: &key,
                 sel,
@@ -443,16 +463,8 @@ impl TableEngine {
                 cond_check: ConditionCheck::Put,
                 kind: WriteOpKind::PutItem,
             },
-            |tx, old_item, logical_old| {
-                apply_branch_transition(
-                    tx,
-                    &branch_id,
-                    &schema,
-                    &key,
-                    old_item,
-                    Some(&req.item),
-                    self.branch_frame_format.current(),
-                )?;
+            |tx, transition, old_item, logical_old| {
+                apply_branch_transition(tx, transition, &schema, &key, old_item, Some(&req.item))?;
                 compute_put_delete_return(req.return_values, logical_old, Some(&req.item))
             },
         )?;
@@ -491,7 +503,7 @@ impl TableEngine {
 
         let returned = self.execute_branch_item_write(
             BranchItemWrite {
-                table_id: req.table_id,
+                schema: &schema,
                 branch_id: &branch_id,
                 key: &req.key,
                 sel,
@@ -499,7 +511,7 @@ impl TableEngine {
                 cond_check: ConditionCheck::Update,
                 kind: WriteOpKind::UpdateItem,
             },
-            |tx, old_item, logical_old| {
+            |tx, transition, old_item, logical_old| {
                 let (new_item, returned) = compiled_update.apply(
                     logical_old,
                     &req.key,
@@ -508,12 +520,11 @@ impl TableEngine {
                 )?;
                 apply_branch_transition(
                     tx,
-                    &branch_id,
+                    transition,
                     &schema,
                     &req.key,
                     old_item,
                     Some(&new_item),
-                    self.branch_frame_format.current(),
                 )?;
                 Ok(returned)
             },
@@ -549,7 +560,7 @@ impl TableEngine {
 
         let returned = self.execute_branch_item_write(
             BranchItemWrite {
-                table_id: req.table_id,
+                schema: &schema,
                 branch_id: &branch_id,
                 key: &req.key,
                 sel,
@@ -557,17 +568,9 @@ impl TableEngine {
                 cond_check: ConditionCheck::Delete,
                 kind: WriteOpKind::DeleteItem,
             },
-            |tx, old_item, logical_old| {
+            |tx, transition, old_item, logical_old| {
                 if old_item.is_some() {
-                    apply_branch_transition(
-                        tx,
-                        &branch_id,
-                        &schema,
-                        &req.key,
-                        old_item,
-                        None,
-                        self.branch_frame_format.current(),
-                    )?;
+                    apply_branch_transition(tx, transition, &schema, &req.key, old_item, None)?;
                 }
                 compute_put_delete_return(req.return_values, logical_old, None)
             },

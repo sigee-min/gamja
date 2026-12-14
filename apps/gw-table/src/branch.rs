@@ -18,7 +18,6 @@ use contracts::{
 use model::cache::ShardedCache;
 use serde_json::Value;
 use std::sync::Arc;
-use transport::AgentPool;
 
 /// Parse optional canonical DynamoDB PascalCase `BranchName` and `AsOfMs` fields from JSON body.
 pub fn parse_table_branch_context(
@@ -163,22 +162,6 @@ pub trait TableBranchPort: Send + Sync {
     ) -> Result<MultiVectorQueryResp, DynamoError>;
 }
 
-pub(crate) fn send_branch_rpc<'a>(
-    pool: &AgentPool,
-    rpc_req: impl Into<BranchTableRpcReqRef<'a>>,
-) -> Result<BranchTableRpcResp, DynamoError> {
-    let client = pool
-        .branch_table_client()
-        .map_err(DynamoErrorMapper::from_model_error)?;
-    let resp = client
-        .call(rpc_req)
-        .map_err(DynamoErrorMapper::from_model_error)?;
-    if let BranchTableRpcResp::Err(err) = resp {
-        return Err(DynamoErrorMapper::from_model_error(err.into_model()));
-    }
-    Ok(resp)
-}
-
 fn internal_err(msg: &'static str) -> DynamoError {
     DynamoErrorMapper::from_model_error(model::Error::backend_message(msg))
 }
@@ -278,7 +261,10 @@ impl LiveTableBackend {
         req: BranchTableRpcReqRef<'_>,
         ctx: &TableBranchContext,
     ) -> Result<BranchTableRpcResp, DynamoError> {
-        let reply = send_branch_rpc(&self.pool, req);
+        let reply = self
+            .pooled
+            .call_branch_table(req)
+            .map_err(DynamoErrorMapper::from_model_error);
         if matches!(&reply, Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException)
             && let Some(name) = &ctx.branch_name
             && let Ok(branch_id) = BranchId::parse(name)

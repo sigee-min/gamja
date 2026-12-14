@@ -69,16 +69,7 @@ pub(crate) fn scan_merged_layers(
         return Ok(());
     }
 
-    // Ordered from highest precedence (`chain[0]`) to lowest (`base`).
-    let mut layers: Vec<MergeLayer<'_>> = Vec::with_capacity(chain.len() + 2);
-    for (idx, bid) in chain.iter().enumerate() {
-        let cutoff = overlay_cutoffs.get(idx).copied().flatten();
-        let scanner = RangeScanner::new_at(snap, bid, cutoff, range)?;
-        if !scanner.is_exhausted() {
-            layers.push(MergeLayer::Overlay(scanner));
-        }
-    }
-
+    let mut layers = overlay_layers(snap, chain, overlay_cutoffs, range)?;
     let pinned_base = match base_snapshot {
         Some(base) if crate::view::effective_latest_gen(base)? == as_of_gen => Some(base),
         _ => None,
@@ -95,6 +86,31 @@ pub(crate) fn scan_merged_layers(
         layers.push(MergeLayer::Base(base));
     }
 
+    merge_layers(layers, range.forward, |key, value| match value {
+        Some(value) => visit(key, value),
+        None => Ok(true),
+    })
+}
+
+/// Stream only the resolved overlay chain, preserving explicit deletions.
+pub fn scan_delta(
+    snap: &Snapshot,
+    view: &crate::View,
+    range: ScanRange<'_>,
+    visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
+) -> Result<()> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    let layers = overlay_layers(snap, &view.chain, &view.overlay_cutoffs, range)?;
+    merge_layers(layers, range.forward, visit)
+}
+
+fn merge_layers(
+    mut layers: Vec<MergeLayer<'_>>,
+    forward: bool,
+    mut visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
+) -> Result<()> {
     loop {
         for layer in &mut layers {
             layer.ensure_buffered()?;
@@ -108,7 +124,7 @@ pub(crate) fn scan_merged_layers(
             let is_better = match best_key {
                 None => true,
                 Some(bk) => {
-                    if range.forward {
+                    if forward {
                         k < bk
                     } else {
                         k > bk
@@ -134,10 +150,7 @@ pub(crate) fn scan_merged_layers(
                     layer.discard_head();
                 }
             }
-            match resolved_val {
-                Some(live_val) => visit(chosen_key, live_val)?,
-                None => true,
-            }
+            visit(chosen_key, resolved_val)?
         };
         chosen.discard_head();
         if !should_continue {
@@ -145,4 +158,23 @@ pub(crate) fn scan_merged_layers(
         }
     }
     Ok(())
+}
+
+fn overlay_layers<'a>(
+    snap: &'a Snapshot,
+    chain: &[BranchId],
+    overlay_cutoffs: &[Option<u64>],
+    range: ScanRange<'a>,
+) -> Result<Vec<MergeLayer<'a>>> {
+    // Ordered from highest precedence (`chain[0]`) to lowest (`base`).
+    let mut layers: Vec<MergeLayer<'_>> = Vec::with_capacity(chain.len() + 2);
+    for (idx, bid) in chain.iter().enumerate() {
+        let cutoff = overlay_cutoffs.get(idx).copied().flatten();
+        let scanner = RangeScanner::new_at(snap, bid, cutoff, range)?;
+        if !scanner.is_exhausted() {
+            layers.push(MergeLayer::Overlay(scanner));
+        }
+    }
+
+    Ok(layers)
 }

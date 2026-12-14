@@ -36,6 +36,26 @@ thread_local! {
 }
 
 impl TableEngine {
+    /// Bound both publication and replay before Pool assigns a journal position.
+    /// History may become active between staging and commit, so reserve its
+    /// worst-case expansion even when the current snapshot has no branch.
+    pub(crate) fn lire_op_limit(&self, requested: usize) -> usize {
+        use volume::{
+            PAGE_BYTES,
+            budget::MAX_WRITE_BYTES,
+            journal::approval::ProjectionOrigin,
+            tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
+        };
+        if !self.bridge.configured() {
+            return requested;
+        }
+        let pages = MAX_WRITE_BYTES / PAGE_BYTES - ProjectionOrigin::max_pages();
+        let per_edit = max_appended_pages([(MAX_KEY_BYTES, Some(MAX_VALUE_BYTES))]);
+        // Leave room for a publication marker, manifest reconciliation or
+        // a retirement intent in addition to the staged edits.
+        requested.min(Self::history_key_limit(pages / per_edit, true).saturating_sub(2))
+    }
+
     #[cfg(test)]
     pub(crate) fn take_lire_visits() -> usize {
         VISITED.replace(0)
@@ -102,7 +122,11 @@ impl TableEngine {
         let keys = LireKeys::new(table, index)?;
         let releases = keys::spfresh_dir_release_prefix(table, index)?;
         let limits = self.store.limits();
-        let limit = (limits.write_limit().operations / 4).clamp(1, volume::tree::MAX_SCAN);
+        // Keep the scan page across commits even when the journal budget
+        // allows only a fraction of the page in one transaction.
+        let scan_limit = (limits.write_limit().operations / 4).clamp(1, volume::tree::MAX_SCAN);
+        // Each replay entry installs a live value and deletes its redo key.
+        let replay_limit = (self.lire_op_limit(limits.write_limit().operations / 2) / 2).max(1);
         let bytes = limits.max_transfer_bytes.min(limits.write_limit().bytes) / 2;
         self.invalidate_spfresh_index(table, index);
         // Exclusive posting access keeps the log immutable except for our
@@ -118,7 +142,7 @@ impl TableEngine {
                 let next = self
                     .store
                     .snapshot()?
-                    .scan_prefix(&keys.prefix, None, limit)?;
+                    .scan_prefix(&keys.prefix, None, scan_limit)?;
                 #[cfg(test)]
                 VISITED.set(VISITED.get() + next.entries.len());
                 offset = 0;
@@ -131,7 +155,7 @@ impl TableEngine {
                     return tx.delete(&keys::lire_commit_key(table)?);
                 }
                 let mut retired = Vec::new();
-                for (key, value) in &entries[offset..] {
+                for (key, value) in entries[offset..].iter().take(replay_limit) {
                     if !tx.is_empty()
                         && tx.estimated_tkv1_bytes() + key.len() * 2 + value.len() + 64 >= bytes
                     {

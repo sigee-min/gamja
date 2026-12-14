@@ -172,6 +172,13 @@ impl<'a> RdbBranchAdapter<'a> {
             KvOp::Put(&pin, &state),
             KvOp::Put(intent, &record),
         ];
+        let edge = view::child_edge(&meta);
+        if let Some(edge) = &edge {
+            ops.push(KvOp::Put(edge, &[]));
+        }
+        if view::initialize_child_index(&snap)? {
+            ops.push(KvOp::Put(view::CHILD_READY, &[]));
+        }
         let stamp = timestamp_key(now, base);
         let bytes = base.to_be_bytes();
         if point.is_latest() && src.branch_id.is_none() {
@@ -394,7 +401,12 @@ impl BranchPort for RdbBranchAdapter<'_> {
         let _writer = lock.lock();
         let _catalog = bkeys::lock_catalog();
         let _overlay = bkeys::lock_overlay(id);
-        self.commit(&store, &[KvOp::Delete(&key)])
+        let edge = view::child_edge(&meta);
+        let mut ops = vec![KvOp::Delete(&key)];
+        if let Some(edge) = &edge {
+            ops.push(KvOp::Delete(edge));
+        }
+        self.commit(&store, &ops)
     }
 
     fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {

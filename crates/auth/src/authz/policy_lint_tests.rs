@@ -426,6 +426,8 @@ async fn http_policy_mutations_preserve_lint_diagnostics_and_persistence_semanti
     assert_eq!(good_role_body["lint"]["valid"], json!(true));
     assert!(auth.authz_store().get_role("finance", "reader")?.is_some());
 
+    auth.authz_store()
+        .record_bucket_owner("ledger", "finance", "1:1")?;
     let good_rp = cli
         .send(
             HttpRequest::put(format!(

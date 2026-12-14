@@ -22,4 +22,29 @@ impl AgentNode {
                 ownership,
             )
     }
+
+    /// Internal signed stack owner operation. Absence of a lease selects
+    /// authorized read-only receipt lookup, which cannot issue a write.
+    pub fn stack_bucket_policy(
+        &self,
+        scope: &stack::publication::Scope<'_>,
+        lease: Option<&stack::engine::Lease>,
+        intent: &stack::publication::Intent,
+        write: &contracts::containers::ownership::PolicyWrite,
+        adapter: &dyn contracts::containers::ownership::BucketPolicy,
+    ) -> std::result::Result<Option<stack::engine::PhysicalId>, stack::engine::StateError> {
+        let stopped = || stack::engine::StateError::Storage("bucket service stopped".into());
+        self.data
+            .catalog
+            .as_ref()
+            .ok_or_else(stopped)?
+            .publish_policy(
+                self.data.table_router.clone().ok_or_else(stopped)?,
+                scope,
+                lease,
+                intent,
+                write,
+                adapter,
+            )
+    }
 }

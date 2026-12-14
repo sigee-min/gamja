@@ -35,6 +35,7 @@ impl Authorizer {
             resource_epoch,
             session_doc_digest: sess_digest,
             resource_bucket: bucket.clone(),
+            bucket_instance: req.bucket_instance,
         };
 
         if let Some(hit) = self.cache.get_effective(&cache_key) {
@@ -147,7 +148,9 @@ impl Authorizer {
         }
 
         if let Some(bucket_name) = bucket
-            && let Some(res_pol) = self.store.get_resource_policy(bucket_name)?
+            && let Some(res_pol) = self
+                .store
+                .resource_policy_for(bucket_name, req.bucket_instance)?
         {
             self.store
                 .load_ns_boundary_cached(&res_pol.authoring_namespace, &mut ns_boundaries)?;

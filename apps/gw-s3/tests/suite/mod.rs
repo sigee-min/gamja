@@ -199,7 +199,7 @@ impl MemCatalog {
                 revision: 1,
                 slot: i as u32,
                 read_only: false,
-                creation_token: None,
+                creation_token: Some(contracts::containers::bucket_creation_token(n, 1, 1)),
             })
             .collect();
         Arc::new(Self(Mutex::new(list)))
@@ -227,7 +227,7 @@ impl Directory for MemCatalog {
             revision: 1,
             slot: 0,
             read_only: r.read_only,
-            creation_token: None,
+            creation_token: r.creation_token,
         };
         g.push(c.clone());
         Ok(c)

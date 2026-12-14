@@ -38,6 +38,10 @@ pub(crate) struct EnsuredSqsTables {
     pub(crate) move_tasks_id: TableId,
 }
 
+#[cfg(feature = "test-support")]
+pub type GenerationIdSource =
+    fn() -> Result<contracts::request_id::Ulid, contracts::request_id::RequestIdError>;
+
 /// Catalog adapter over `_gamja.sqs.queues` and `_gamja.sqs.move_tasks`.
 pub struct SqsCatalog {
     pub(crate) table: Arc<dyn TablePort>,
@@ -46,6 +50,8 @@ pub struct SqsCatalog {
     endpoint_base: String,
     clock: Arc<dyn Clock>,
     tables: Mutex<Option<EnsuredSqsTables>>,
+    #[cfg(feature = "test-support")]
+    generation_id: GenerationIdSource,
 }
 
 impl SqsCatalog {
@@ -72,14 +78,25 @@ impl SqsCatalog {
             endpoint_base: endpoint_base.into().trim_end_matches('/').to_owned(),
             clock,
             tables: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            generation_id: contracts::request_id::Ulid::try_new,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_generation_id(mut self, mint: GenerationIdSource) -> Self {
+        self.generation_id = mint;
+        self
     }
 
     // Independent agents and restarts can share a clock tick. Use the
     // random low bits of a fresh ULID and reserve zero for old rows.
-    fn allocate_generation() -> SqsResult<u64> {
-        let id = contracts::request_id::Ulid::try_new()
-            .map_err(|e| SqsError::internal(e.to_string()))?;
+    fn allocate_generation(&self) -> SqsResult<u64> {
+        #[cfg(feature = "test-support")]
+        let mint = self.generation_id;
+        #[cfg(not(feature = "test-support"))]
+        let mint = contracts::request_id::Ulid::try_new;
+        let id = mint().map_err(|e| SqsError::internal(e.to_string()))?;
         Ok((id.to_u128() as u64).max(1))
     }
 
@@ -160,7 +177,7 @@ impl SqsCatalog {
     fn new_queue(&self, req: &CreateQueueReq, ns: &str, fifo: bool) -> SqsResult<QueueRecord> {
         let pk = Self::queue_pk(ns, &req.queue_name);
         let now = self.clock.now_secs();
-        let generation = Self::allocate_generation()?;
+        let generation = self.allocate_generation()?;
         let mut rec = QueueRecord {
             storage_key: QueueRecord::generation_key(&pk, generation),
             pk,

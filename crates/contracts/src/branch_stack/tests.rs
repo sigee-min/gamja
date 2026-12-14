@@ -246,3 +246,22 @@ fn ssot_guard_no_legacy_branch_manage_or_hand_formatted_branch_arn() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn stack_ids_consume_validated_storage_and_reject_bad_segments() {
+    for (service, index) in [(MemberService::S3, 1), (MemberService::Vector, 123)] {
+        let raw = format!("stk/demo/{}/{index:02}", service.as_str());
+        let ptr = raw.as_ptr();
+        let id = BranchId::try_from(raw).unwrap();
+        assert_eq!(ptr, id.as_bytes().as_ptr());
+        assert_eq!(stack_member_branch_id("demo", service, index).unwrap(), id);
+    }
+    assert_eq!(
+        stack_anchor_branch_id("demo").unwrap().as_str(),
+        "stk/demo/_anchor"
+    );
+    for bad in ["", "..", "a//b", "a b", &"a".repeat(128)] {
+        assert!(stack_member_branch_id(bad, MemberService::S3, 0).is_err());
+        assert!(stack_anchor_branch_id(bad).is_err());
+    }
+}

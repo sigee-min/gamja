@@ -52,6 +52,10 @@ pub trait GsiPartitionRouter: Send + Sync {
     fn current_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         self.directory(table_id)
     }
+    /// Resolve promoted primaries once per distributed branch operation.
+    fn refresh_leaders(&self) -> Result<()> {
+        Ok(())
+    }
     fn target_for_range(&self, range: &PartitionRange) -> Result<GsiPartitionTarget>;
 }
 
@@ -113,6 +117,12 @@ impl DynamicGsiPartitionRouter {
 }
 
 impl GsiPartitionRouter for DynamicGsiPartitionRouter {
+    fn refresh_leaders(&self) -> Result<()> {
+        if let Some(router) = self.slot.load_full() {
+            router.refresh_leaders()?
+        }
+        Ok(())
+    }
     fn current_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         if let Some(router) = self.slot.load_full() {
             return router.current_directory(table_id);
@@ -201,6 +211,9 @@ impl ClusterGsiPartitionRouter {
 }
 
 impl GsiPartitionRouter for ClusterGsiPartitionRouter {
+    fn refresh_leaders(&self) -> Result<()> {
+        self.refresh_group_addrs().map(|_| ())
+    }
     fn current_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         let dir = self
             .controller

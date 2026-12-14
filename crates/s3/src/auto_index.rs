@@ -10,7 +10,7 @@ use auth::{SigV4Request, SigV4Verifier, sigv4::SigV4ErrorKind};
 use bytes::Bytes;
 use contracts::{
     RequestId,
-    authz::{Arn, Principal},
+    authz::Arn,
     auto_rag::{
         AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE, BucketAutoIndexStatus, PutBucketAutoIndexReq,
         ReconcileBucketAutoIndexResp, is_auto_index_id_conflict, is_auto_index_table_conflict,
@@ -105,7 +105,7 @@ pub(crate) async fn handle_http_request(
         Err(resp) => return *resp,
     };
 
-    if let Err(resp) = authorize_request(
+    let admission = match authorize_request(
         state,
         &AutoIndexAuthInput {
             method: &method,
@@ -120,8 +120,9 @@ pub(crate) async fn handle_http_request(
     )
     .await
     {
-        return *resp;
-    }
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
 
     let Some(port) = state.config.security.auto_index.clone() else {
         return json_error(
@@ -131,32 +132,15 @@ pub(crate) async fn handle_http_request(
         );
     };
 
-    let directory = Arc::clone(&state.config.security.bucket_directory);
-    let bucket_check = bucket.clone();
-    let exists = storage_task(move || directory.bucket(&bucket_check)).await;
-    match exists {
-        Ok(Ok(_)) => {}
-        Ok(Err(Error::NotFound)) => {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "NoSuchBucket",
-                &format!("bucket '{bucket}' does not exist"),
-            );
-        }
-        Ok(Err(err)) => return map_model_error(err),
-        Err(_) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalError",
-                "bucket lookup worker failed",
-            );
-        }
-    }
-
     match method {
         Method::GET => {
             let b = bucket.clone();
-            match storage_task(move || port.get_bucket_auto_index(&b)).await {
+            match storage_task(move || {
+                let _guard = admission;
+                port.get_bucket_auto_index(&b)
+            })
+            .await
+            {
                 Ok(Ok(status)) => json_ok(StatusCode::OK, &status),
                 Ok(Err(err)) => map_model_error(err),
                 Err(_) => json_error(
@@ -196,7 +180,12 @@ pub(crate) async fn handle_http_request(
                 include_suffixes: parsed.include_suffixes,
                 max_object_bytes: parsed.max_object_bytes,
             };
-            match storage_task(move || port.put_bucket_auto_index(&req)).await {
+            match storage_task(move || {
+                let _guard = admission;
+                port.put_bucket_auto_index(&req)
+            })
+            .await
+            {
                 Ok(Ok(status)) => json_ok(StatusCode::OK, &status),
                 Ok(Err(err)) => map_model_error(err),
                 Err(_) => json_error(
@@ -208,7 +197,12 @@ pub(crate) async fn handle_http_request(
         }
         Method::POST => {
             let b = bucket.clone();
-            match storage_task(move || port.reconcile_bucket_auto_index(&b)).await {
+            match storage_task(move || {
+                let _guard = admission;
+                port.reconcile_bucket_auto_index(&b)
+            })
+            .await
+            {
                 Ok(Ok(report)) => json_ok(StatusCode::OK, &report),
                 Ok(Err(err)) => map_model_error(err),
                 Err(_) => json_error(
@@ -220,7 +214,12 @@ pub(crate) async fn handle_http_request(
         }
         Method::DELETE => {
             let b = bucket.clone();
-            match storage_task(move || port.delete_bucket_auto_index(&b)).await {
+            match storage_task(move || {
+                let _guard = admission;
+                port.delete_bucket_auto_index(&b)
+            })
+            .await
+            {
                 Ok(Ok(())) => Response::builder()
                     .status(StatusCode::NO_CONTENT)
                     .body(Body::empty())
@@ -255,9 +254,10 @@ struct AutoIndexAuthInput<'a> {
 async fn authorize_request(
     state: &Arc<State>,
     input: &AutoIndexAuthInput<'_>,
-) -> std::result::Result<(), Box<Response<Body>>> {
+) -> std::result::Result<contracts::containers::BucketAdmission, Box<Response<Body>>> {
     let resource = Arn::s3_bucket(input.bucket).to_gamja_arn();
-    let auth_ctx = S3AuthContext {
+    let mut auth_ctx = S3AuthContext {
+        bucket_instance: None,
         action: input.action,
         resource: &resource,
         source_ip: input.transport.source_ip,
@@ -269,7 +269,7 @@ async fn authorize_request(
         request_id: Some(input.req_id),
     };
 
-    if input.headers.contains_key(header::AUTHORIZATION) {
+    let signed = if input.headers.contains_key(header::AUTHORIZATION) {
         let region = extract_sigv4_region(input.headers).unwrap_or("us-east-1");
         let verifier = SigV4Verifier::new(region, &["s3"], 900);
         let validated = verifier
@@ -336,53 +336,50 @@ async fn authorize_request(
             .verify_signature(credential.secret_key.expose_secret())
             .map_err(|e| Box::new(map_sigv4_error(e)))?;
 
-        let allowed = provider
-            .authorize_context(validated.access_key(), session_token.as_deref(), &auth_ctx)
+        Some((provider, validated.access_key().to_owned(), session_token))
+    } else {
+        None
+    };
+    let denied = || {
+        Box::new(json_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "Access Denied",
+        ))
+    };
+    if signed.is_none() && state.config.security.authorizer.is_none() {
+        return Err(denied());
+    }
+    let directory = state.config.security.bucket_directory.clone();
+    let bucket = input.bucket.to_owned();
+    let admission = storage_task(move || directory.admit_bucket(&bucket))
+        .await
+        .map_err(|_| denied())?;
+    auth_ctx.bucket_instance = admission.as_ref().ok().map(|a| a.instance);
+    let allowed = if let Some((provider, key, token)) = signed {
+        provider
+            .authorize_context(&key, token.as_deref(), &auth_ctx)
             .await
-            .map_err(|_| {
-                Box::new(json_error(
-                    StatusCode::FORBIDDEN,
-                    "AccessDenied",
-                    "Access Denied",
-                ))
-            })?;
-        if !allowed {
-            return Err(Box::new(json_error(
-                StatusCode::FORBIDDEN,
-                "AccessDenied",
-                "Access Denied",
-            )));
-        }
-        return Ok(());
-    }
-
-    let Some(authorizer) = &state.config.security.authorizer else {
-        return Err(Box::new(json_error(
-            StatusCode::FORBIDDEN,
-            "AccessDenied",
-            "Access Denied",
-        )));
+    } else {
+        let authorizer = state
+            .config
+            .security
+            .authorizer
+            .as_ref()
+            .ok_or_else(denied)?;
+        crate::authentication::check_anonymous_authorizer(authorizer, &auth_ctx)
     };
-    let decision = match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                let principal = Principal::anonymous();
-                auth_ctx.with_authz_request(None, |req| authorizer.authorize(&principal, &req))
-            })
-        }
-        _ => {
-            let principal = Principal::anonymous();
-            auth_ctx.with_authz_request(None, |req| authorizer.authorize(&principal, &req))
-        }
-    };
-    match decision {
-        Ok(d) if d.is_allow() => Ok(()),
-        _ => Err(Box::new(json_error(
-            StatusCode::FORBIDDEN,
-            "AccessDenied",
-            "Access Denied",
-        ))),
+    if !matches!(allowed, Ok(true)) {
+        return Err(denied());
     }
+    admission.map_err(|err| {
+        Box::new(match err {
+            Error::NotFound => {
+                json_error(StatusCode::NOT_FOUND, "NoSuchBucket", "bucket unavailable")
+            }
+            other => map_model_error(other),
+        })
+    })
 }
 
 fn extract_sigv4_region(headers: &HeaderMap) -> Option<&str> {

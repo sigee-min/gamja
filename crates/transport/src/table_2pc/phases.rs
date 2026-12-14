@@ -20,6 +20,7 @@ const COMMIT_BACKOFF_MAX_MS: u64 = 40;
 struct PreparedEntry {
     decision_id: DecisionId,
     participant: Participant,
+    group: Option<contracts::replication::ReplicaGroupId>,
     port: Arc<dyn TablePort>,
 }
 
@@ -37,6 +38,7 @@ fn entries(id: DecisionId, attempt: u64, resolved: &[ResolvedTxAction]) -> Vec<P
                 partition: meta.partition_id,
                 action: id.action(attempt, meta.index),
             },
+            group: meta.group,
             port: meta.port.clone(),
         })
         .collect()
@@ -131,7 +133,7 @@ impl Attempt {
 type OwnerVote<'a> = &'a mut dyn FnMut(&Reservation) -> model::Result<()>;
 
 pub(super) fn coordinate(
-    authority: &dyn DecisionPort,
+    authority: &dyn super::Tx2pcResolver,
     cursor: &mut Attempt,
     digest: [u8; 32],
     req: &TransactWriteReq,
@@ -144,11 +146,7 @@ pub(super) fn coordinate(
     let mut advanced = !cursor.is_initial();
     let (jobs, mut record) = loop {
         let mut jobs = entries(id, attempt, resolved);
-        let mut routes: Vec<_> = jobs
-            .iter()
-            .zip(resolved)
-            .map(|(j, r)| (j.participant, r.group))
-            .collect();
+        let mut routes: Vec<_> = jobs.iter().map(|j| (j.participant, j.group)).collect();
         routes.sort_unstable();
         let participants = routes.iter().map(|r| r.0).collect();
         let groups = routes.into_iter().filter_map(|r| r.1).collect();
@@ -189,8 +187,46 @@ pub(super) fn coordinate(
             attempt = existing.reservation.attempt;
             continue;
         }
-        if existing.reservation != reservation || expired {
+        if expired {
             return Err(uncertain());
+        }
+        if existing.reservation != reservation {
+            // Reserve checked token, digest and guard. A lost decision reply can
+            // leave a terminal generation pending after the key changed ranges.
+            // Deliver only its recorded actions, never prepare on the new route.
+            if existing.decision.is_none()
+                || existing.settled()
+                || existing.reservation.attempt != attempt
+                || existing.reservation.participants.len() != jobs.len()
+                || existing.reservation.groups.len() != jobs.len()
+            {
+                return Err(uncertain());
+            }
+            let mut refreshed = BTreeSet::new();
+            for job in &mut jobs {
+                let (index, &original) = existing
+                    .reservation
+                    .participants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| {
+                        p.table == job.participant.table && p.action == job.participant.action
+                    })
+                    .ok_or_else(uncertain)?;
+                let group = existing.reservation.groups[index];
+                if (original != job.participant || job.group != Some(group))
+                    && existing.acknowledged.binary_search(&original).is_err()
+                {
+                    if refreshed.insert(original.table) {
+                        authority.refresh_directory(original.table);
+                    }
+                    job.port = authority
+                        .delivery_port(original, group)
+                        .ok_or_else(uncertain)?;
+                }
+                job.participant = original;
+                job.group = Some(group);
+            }
         }
         break (jobs, existing);
     };
@@ -275,48 +311,95 @@ fn run_phase<T: Send + 'static, U: Send + 'static>(
         .map_err(|_| uncertain())
 }
 
+// The source retains prepared locks and completion evidence. A split can
+// change where a new write would go, so never route a decision by user key.
+fn refresh_ports(authority: &dyn super::Tx2pcResolver, jobs: &mut [PreparedEntry]) {
+    let mut refreshed = BTreeSet::new();
+    for job in jobs {
+        if let Some(group) = job.group {
+            if refreshed.insert(job.participant.table) {
+                authority.refresh_directory(job.participant.table);
+            }
+            if let Some(port) = authority.delivery_port(job.participant, group) {
+                job.port = port;
+            }
+        }
+    }
+}
+
 fn deliver(
-    authority: &dyn DecisionPort,
+    authority: &dyn super::Tx2pcResolver,
     record: &mut DecisionRecord,
     outcome: Outcome,
     jobs: Vec<PreparedEntry>,
 ) -> Result<(), Tx2pcError> {
-    let pending = jobs
+    let mut pending: Vec<_> = jobs
         .into_iter()
         .filter(|j| record.acknowledged.binary_search(&j.participant).is_err())
         .collect();
-    let results = run_phase(record.reservation.id, pending, move |job: PreparedEntry| {
-        let delivered = match outcome {
-            Outcome::Commit => commit_entry_with_retry(&job).is_ok(),
-            Outcome::Abort => abort_entry(&job),
-        };
-        (job.participant, delivered)
-    })?;
+    let mut backoff =
+        model::ExponentialBackoff::from_millis(COMMIT_BACKOFF_BASE_MS, COMMIT_BACKOFF_MAX_MS);
     let mut confirmed = true;
-    for (participant, delivered) in results {
-        if !delivered {
-            confirmed = false;
-            continue;
+    for attempt in 0..MAX_COMMIT_ATTEMPTS {
+        if pending.is_empty() {
+            break;
         }
-        // Keep the last successful acknowledgment as settlement evidence.
-        // Continue acknowledging healthy siblings even after an ambiguous RPC.
-        let ack = DecisionRequest::Ack {
-            reservation: record.reservation.clone(),
-            outcome,
-            participant,
-        };
-        match authority.decision(&ack) {
-            Ok(DecisionReply::Record(next))
-                if next.reservation == record.reservation
-                    && next.decision == Some(outcome)
-                    && next.acknowledged.binary_search(&participant).is_ok() =>
-            {
-                *record = next
+        if attempt == 1 {
+            refresh_ports(authority, &mut pending);
+        }
+        let delay = (attempt > 0).then(|| backoff.next_delay());
+        let results = run_phase(
+            record.reservation.id,
+            std::mem::take(&mut pending),
+            move |job: PreparedEntry| {
+                if let Some(delay) = delay {
+                    std::thread::park_timeout(delay);
+                }
+                let result = catch_unwind(AssertUnwindSafe(|| match outcome {
+                    Outcome::Commit => commit_entry(&job),
+                    Outcome::Abort => abort_entry(&job),
+                }));
+                (job, result)
+            },
+        )?;
+        for (job, result) in results {
+            // Only returned RPC errors can be retried. Leave a crashed worker's
+            // participant unacknowledged for recovery on a later request.
+            let Ok(result) = result else {
+                confirmed = false;
+                continue;
+            };
+            if let Err(err) = result {
+                if (outcome == Outcome::Commit && is_retryable_commit_error(&err))
+                    || (attempt == 0 && is_partition_moved_error(&err))
+                {
+                    pending.push(job);
+                } else {
+                    confirmed = false;
+                }
+                continue;
             }
-            _ => confirmed = false,
+            let participant = job.participant;
+            // Keep the last successful acknowledgment as settlement evidence.
+            // Continue acknowledging healthy siblings even after an ambiguous RPC.
+            let ack = DecisionRequest::Ack {
+                reservation: record.reservation.clone(),
+                outcome,
+                participant,
+            };
+            match authority.decision(&ack) {
+                Ok(DecisionReply::Record(next))
+                    if next.reservation == record.reservation
+                        && next.decision == Some(outcome)
+                        && next.acknowledged.binary_search(&participant).is_ok() =>
+                {
+                    *record = next
+                }
+                _ => confirmed = false,
+            }
         }
     }
-    if !confirmed || !record.settled() {
+    if !confirmed || !pending.is_empty() || !record.settled() {
         return Err(uncertain());
     }
     Ok(())
@@ -484,41 +567,21 @@ fn is_retryable_commit_error(err: &model::Error) -> bool {
     }
 }
 
-fn commit_entry_with_retry(entry: &PreparedEntry) -> std::result::Result<(), model::Error> {
-    let mut backoff =
-        model::ExponentialBackoff::from_millis(COMMIT_BACKOFF_BASE_MS, COMMIT_BACKOFF_MAX_MS);
+fn commit_entry(entry: &PreparedEntry) -> model::Result<()> {
     let req = CommitTransactReq {
         decision_id: entry.decision_id,
         table_id: entry.participant.table,
         tx_id: entry.participant.action,
         partition_id: entry.participant.partition,
     };
-    let mut attempt = 0usize;
-    loop {
-        match catch_unwind(AssertUnwindSafe(|| entry.port.commit_transact(&req))) {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(err)) => {
-                attempt += 1;
-                if attempt < MAX_COMMIT_ATTEMPTS && is_retryable_commit_error(&err) {
-                    // Blocking FanoutPool worker thread; bounded backoff between idempotent commit_transact retries.
-                    std::thread::park_timeout(backoff.next_delay());
-                    continue;
-                }
-                return Err(err);
-            }
-            Err(_) => return Err(model::Error::outcome_unknown("2PC commit worker panicked")),
-        }
-    }
+    entry.port.commit_transact(&req)
 }
 
-fn abort_entry(entry: &PreparedEntry) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        entry.port.abort_transact(&AbortTransactReq {
-            decision_id: entry.decision_id,
-            table_id: entry.participant.table,
-            tx_id: entry.participant.action,
-            partition_id: entry.participant.partition,
-        })
-    }))
-    .is_ok_and(|res| res.is_ok())
+fn abort_entry(entry: &PreparedEntry) -> model::Result<()> {
+    entry.port.abort_transact(&AbortTransactReq {
+        decision_id: entry.decision_id,
+        table_id: entry.participant.table,
+        tx_id: entry.participant.action,
+        partition_id: entry.participant.partition,
+    })
 }

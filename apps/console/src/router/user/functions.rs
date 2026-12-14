@@ -13,7 +13,11 @@ use auth::{
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
     sts::{TemporaryCredentials, UserStsScope},
 };
-use contracts::{authz::Arn, headers::amz, iam_actions::lambda};
+use contracts::{
+    authz::{Arn, parse_arn},
+    headers::amz,
+    iam_actions::lambda,
+};
 use function::{
     aws::{
         dlq_router::GAMJA_FUNCTION_TARGET_PREFIX,
@@ -24,6 +28,7 @@ use function::{
         },
         router::FUNCTIONS_PREFIX,
         types::ListFunctionsResponse,
+        validation::parse_function_target,
         wire::{X_AMZN_ERROR_TYPE, X_AMZN_REQUEST_ID},
     },
     dlq::{
@@ -66,6 +71,13 @@ struct TriggerId {
 #[serde(deny_unknown_fields)]
 struct Bucket {
     bucket: String,
+}
+
+#[derive(Serialize)]
+struct NotificationTarget {
+    catalog_arn: String,
+    #[serde(flatten)]
+    rule: s3::notification::FunctionNotificationRule,
 }
 
 struct GatewayRequest {
@@ -235,11 +247,18 @@ impl FunctionClient<'_> {
                 let mut req = GatewayRequest::new(Method::GET, format!("/{bucket}"));
                 req.query = "notification=".into();
                 let response = self.send(req, Service::S3).await?;
-                to_val(
-                    s3::notification::decode_function_notifications(&response.body)
-                        .map_err(|_| gateway_failure())?,
-                )
-                .map_err(Into::into)
+                let rules = s3::notification::decode_function_notifications(&response.body)
+                    .map_err(|_| gateway_failure())?;
+                let targets = rules
+                    .into_iter()
+                    .map(|rule| {
+                        Ok(NotificationTarget {
+                            catalog_arn: catalog_function_arn(&rule.function_arn)?,
+                            rule,
+                        })
+                    })
+                    .collect::<ApiResult<Vec<_>>>()?;
+                Ok(to_val(targets)?)
             }
             _ => Err(Error::NotFound.into()),
         }
@@ -359,6 +378,14 @@ impl GatewayRequest {
             .and_then(|r| r.header("authorization", &authorization))
             .map_err(|_| gateway_failure())
     }
+}
+
+/// Match the unqualified ListFunctions identity while preserving the rule's full target.
+fn catalog_function_arn(raw: &str) -> ApiResult<String> {
+    let arn = parse_arn(raw).map_err(|_| gateway_failure())?;
+    let target =
+        parse_function_target(raw, &arn.region, &arn.namespace).map_err(|_| gateway_failure())?;
+    Ok(Arn::function(&arn.region, &arn.namespace, &target.name, None).to_aws_arn())
 }
 
 fn gateway_failure() -> UserApiError {

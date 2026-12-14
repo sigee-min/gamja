@@ -42,6 +42,9 @@ pub struct SqsConfig {
     pub endpoint_base: String,
     pub max_message_size_cap: usize,
     pub purge_cooldown_secs: u64,
+    /// Only isolated fixtures may substitute the queue generation entropy source.
+    #[cfg(feature = "test-support")]
+    pub generation_id: crate::catalog::GenerationIdSource,
 }
 
 impl Default for SqsConfig {
@@ -51,6 +54,8 @@ impl Default for SqsConfig {
             endpoint_base: "https://sqs.us-east-1.gamja.local".to_owned(),
             max_message_size_cap: EXTENDED_MAX_MESSAGE_SIZE,
             purge_cooldown_secs: 60,
+            #[cfg(feature = "test-support")]
+            generation_id: contracts::request_id::Ulid::try_new,
         }
     }
 }
@@ -70,7 +75,7 @@ pub struct SqsEngine {
     pub(crate) queue_locks: Mutex<HashMap<String, Arc<QueueLifecycleGate>>>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
     pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<dlq::MoveCancel>>>,
-    pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
+    pub(crate) self_weak: std::sync::Weak<Self>,
     pub(crate) stop_tx: watch::Sender<bool>,
     timer_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -134,18 +139,21 @@ impl SqsEngine {
         config: SqsConfig,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        let catalog = Arc::new(SqsCatalog::with_clock(
+        let catalog = SqsCatalog::with_clock(
             table,
             ensure,
             config.region.clone(),
             config.endpoint_base.clone(),
             Arc::clone(&clock),
-        ));
+        );
+        #[cfg(feature = "test-support")]
+        let catalog = catalog.with_generation_id(config.generation_id);
+        let catalog = Arc::new(catalog);
         let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
         let wheel_wake = Arc::new(Notify::new());
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        let engine = Arc::new(Self {
+        let engine = Arc::new_cyclic(|weak| Self {
             config,
             catalog,
             store_router,
@@ -156,12 +164,10 @@ impl SqsEngine {
             queue_locks: Mutex::new(HashMap::new()),
             runtimes: Mutex::new(HashMap::new()),
             active_move_cancels: Mutex::new(HashMap::new()),
-            self_weak: Mutex::new(std::sync::Weak::new()),
+            self_weak: weak.clone(),
             stop_tx,
             timer_task: Mutex::new(None),
         });
-
-        *engine.self_weak.lock() = Arc::downgrade(&engine);
 
         // Start reactive timing-wheel driver if inside a Tokio runtime.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -227,30 +233,65 @@ impl SqsEngine {
         let _ = touched_queues;
     }
 
+    // Catalog reads can create platform tables and cold receives can publish a
+    // generation. Keep synchronous approval and lifecycle guards off RPC workers.
+    pub(crate) fn storage_operation<R: Send + 'static, T: Send + 'static>(
+        &self,
+        req: R,
+        run: impl FnOnce(&Arc<Self>, R) -> SqsResult<T> + Send + 'static,
+    ) -> contracts::sqs::SqsFuture<'_, T> {
+        Box::pin(async move {
+            let engine = self
+                .self_weak
+                .upgrade()
+                .ok_or_else(|| SqsError::internal("SQS engine stopped"))?;
+            // Blocking callers can poll the port directly without a Tokio runtime.
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return run(&engine, req);
+            };
+            handle
+                .spawn_blocking(move || run(&engine, req))
+                .await
+                .map_err(|_| SqsError::internal("SQS storage worker failed"))?
+        })
+    }
+
     pub(crate) async fn receive_with_long_poll(
         &self,
         req: &ReceiveMessageReq,
     ) -> SqsResult<Vec<SqsMessage>> {
-        self.drive_wheel_once();
-        let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-        let wait_secs = req
-            .wait_time_seconds
-            .unwrap_or(queue.receive_wait_time_seconds);
-        if wait_secs > contracts::sqs::MAX_WAIT_TIME_SECS {
-            return Err(SqsError::invalid_param("WaitTimeSeconds must be 0..=20"));
-        }
-
-        let msgs = rt.try_receive(&queue, req)?;
+        let (queue, rt, req, wait_secs, msgs) = self
+            .storage_operation(req.clone(), |engine, req| {
+                engine.drive_wheel_once();
+                let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
+                let wait_secs = req
+                    .wait_time_seconds
+                    .unwrap_or(queue.receive_wait_time_seconds);
+                if wait_secs > contracts::sqs::MAX_WAIT_TIME_SECS {
+                    return Err(SqsError::invalid_param("WaitTimeSeconds must be 0..=20"));
+                }
+                let msgs = rt.try_receive(&queue, &req)?;
+                Ok((queue, rt, req, wait_secs, msgs))
+            })
+            .await?;
         if !msgs.is_empty() || wait_secs == 0 {
             return Ok(msgs);
         }
 
+        let waiters = rt.waiters.clone();
+        let poll = Arc::new((queue, rt, req));
+        let receive = || {
+            self.storage_operation(poll.clone(), |engine, poll| {
+                engine.drive_wheel_once();
+                let (queue, rt, req) = poll.as_ref();
+                rt.try_receive(queue, req)
+            })
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(wait_secs));
         loop {
-            let notified = rt.waiters.notified();
+            let notified = waiters.notified();
             // Re-check after registering `notified` so no wakeup is ever missed.
-            self.drive_wheel_once();
-            let msgs = rt.try_receive(&queue, req)?;
+            let msgs = receive().await?;
             if !msgs.is_empty() {
                 return Ok(msgs);
             }
@@ -261,8 +302,7 @@ impl SqsEngine {
             tokio::select! {
                 _ = notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
-                    self.drive_wheel_once();
-                    return rt.try_receive(&queue, req);
+                    return receive().await;
                 }
             }
         }
@@ -372,7 +412,15 @@ async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::
         let Some(engine) = weak.upgrade().filter(|_| !*stop_rx.borrow_and_update()) else {
             return;
         };
-        engine.drive_wheel_once();
+        if let Err(err) = engine
+            .storage_operation((), |engine, ()| {
+                engine.drive_wheel_once();
+                Ok(())
+            })
+            .await
+        {
+            panic!("SQS wheel driver failed: {err}");
+        }
         let next_ms = engine.wheel.lock().next_deadline_ms();
         let wake = Arc::clone(&engine.wheel_wake);
         let now = engine.clock.now_ms();

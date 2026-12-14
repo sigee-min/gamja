@@ -1340,6 +1340,8 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         // staging preimages. The source branch stays pinned throughout merge,
         // so each row transaction reads exactly one PIN (scan limit 1) and
         // returns before probing TS, regardless of the base table size.
+        // Release tracking must reuse the row preimage and append fresh history
+        // without looking up either key again, even with the durability bridge.
         let pin_reads = report.applied;
         assert_eq!(
             merge,
@@ -1670,7 +1672,7 @@ impl contracts::branch::BranchMergeApplier for InterruptMerge {
     }
     fn apply(
         &self,
-        batch: &[contracts::branch::TypedChange],
+        change: &contracts::branch::TypedChange,
         ctx: &contracts::branch::MergeCtx,
     ) -> Result<contracts::branch::ApplyOutcome> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1679,7 +1681,7 @@ impl contracts::branch::BranchMergeApplier for InterruptMerge {
         {
             before()?;
         }
-        let report = self.inner.apply(batch, ctx)?;
+        let report = self.inner.apply(change, ctx)?;
         if call == self.fail_after {
             return Err(model::Error::OutcomeUnknown(
                 "injected loss after committed service effect".into(),

@@ -99,6 +99,7 @@ async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Resul
 
     // Both requests are unsigned, so the resource policy names the anonymous principal.
     let h = Harness::start_seeded(&["demo"], Duration::ZERO, |_| {}, |authority| {
+        authority.authz_store().record_bucket_owner("demo","root","10:1")?;
         authority.authz_store().put_resource_policy(
             &ActorAuthority::root(),
             UpsertResourcePolicyInput {

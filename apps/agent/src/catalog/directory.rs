@@ -1,5 +1,5 @@
 use super::{
-    Catalog,
+    Catalog, ContainerPhase,
     active::{
         ContainerRecord, ControlRecord, MAX_ACTIVE, RetirePhase, RetiredRecord, container_key,
         decode, encode, validate_create,
@@ -7,7 +7,7 @@ use super::{
     kv_store::{KvCondition, KvMutation, put_kv},
 };
 use contracts::{
-    containers::{Container, Create, Directory, Kind, RetireKind},
+    containers::{BucketLifecycle, Container, Create, Directory, Kind, RetireKind},
     files::{FilesError, FilesMetaPort},
 };
 use model::{DatasetId, Error, Result};
@@ -56,21 +56,30 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn retirement_changes(&self, c: &Container) -> Result<Vec<KvMutation>> {
+    fn retire_active(&self, c: &Container) -> Result<Vec<KvMutation>> {
         let kind = c.kind;
         let k = container_key(kind, &c.name);
         let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
         let mut r: ContainerRecord = decode(&bytes)?;
-        if r.container.dataset != c.dataset || r.container.revision != c.revision {
+        if !r.matches_identity(kind, &c.name)
+            || r.container.dataset != c.dataset
+            || r.container.revision != c.revision
+        {
             return Err(Error::Conflict("retirement incarnation changed".into()));
         }
-        r.phase = "deleting".into();
+        r.phase = r.phase.delete()?;
+        Self::retirement_changes(&r, k)
+    }
+
+    pub(super) fn retirement_changes(r: &ContainerRecord, k: String) -> Result<Vec<KvMutation>> {
+        let c = &r.container;
+        let kind = c.kind;
         let retire_kind = match kind {
             Kind::Bucket => RetireKind::Bucket,
             Kind::Share => RetireKind::Share,
         };
         let mut changes = vec![
-            put_kv(k.clone(), encode(&r)?),
+            put_kv(k.clone(), encode(r)?),
             KvMutation {
                 key: format!("active/{k}"),
                 condition: KvCondition::Any,
@@ -136,6 +145,10 @@ impl Catalog {
         r: &Create,
         mut pending: ContainerRecord,
     ) -> Result<Container> {
+        if !pending.matches_identity(r.kind, &r.name) {
+            return Err(Error::corruption("invalid pending container identity"));
+        }
+        let next = pending.phase.activate()?;
         if pending.container.read_only != r.read_only
             || pending.uid != r.uid.unwrap_or(0)
             || pending.gid != r.gid.unwrap_or(0)
@@ -157,7 +170,7 @@ impl Catalog {
         self.microstore_router
             .pin_dataset_healthy(DatasetId(pending.container.dataset))?;
         self.initialize(&pending)?;
-        pending.phase = "active".into();
+        pending.phase = next;
         let bytes = encode(&pending)?;
         let committed = self.records.commit(|_| Ok(vec![put_kv(k.into(), bytes)]))?;
         let route = self.cached_route(&pending.container)?;
@@ -233,21 +246,40 @@ impl Catalog {
 }
 
 impl Directory for Catalog {
+    fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
+        contracts::validation::validate_bucket_name(name)?;
+        let _guard = self.mutation.lock();
+        if self.is_follower() {
+            return Err(Error::Conflict("bucket lifecycle requires primary".into()));
+        }
+        // Read the watermark before the name. A stale local epoch can
+        // conservatively delay reclamation, never certify a future owner.
+        let retired_through = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        let Some(raw) = self.records.load(&container_key(Kind::Bucket, name))? else {
+            return Ok(BucketLifecycle::Absent { retired_through });
+        };
+        let record: ContainerRecord = decode(&raw)?;
+        record.bucket_lifecycle(name)
+    }
+
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
         self.refresh_from_store_if_stale()?;
         Ok(self.active.load().list(kind))
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
+        Ok(self.bucket_instance(name)?.dataset)
+    }
+    fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
         self.refresh_replica()?;
         if let Some(c) = self.active.load().get(Kind::Bucket, name) {
-            return Ok(DatasetId(c.dataset));
+            return Ok(c.bucket_instance());
         }
         self.refresh_from_store_if_stale()?;
         self.active
             .load()
             .get(Kind::Bucket, name)
-            .map(|c| DatasetId(c.dataset))
+            .map(|c| c.bucket_instance())
             .ok_or(Error::NotFound)
     }
 
@@ -280,16 +312,7 @@ impl Directory for Catalog {
 
         let k = container_key(r.kind, &r.name);
         if let Some(bytes) = self.records.load(&k)? {
-            let pending: ContainerRecord = decode(&bytes)?;
-            if pending.phase == "creating" {
-                return self.resume_pending_create(&k, &r, pending);
-            }
-            if pending.phase != "deleting" {
-                return Err(Error::Conflict("container name is reserved".into()));
-            }
-            return Err(Error::Conflict(
-                "container is currently retiring; retry after cleanup completes".into(),
-            ));
+            return self.resume_pending_create(&k, &r, decode(&bytes)?);
         }
 
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
@@ -316,7 +339,7 @@ impl Directory for Catalog {
             self.active.load().validate_insert(&c)?;
             let pending = ContainerRecord {
                 container: c,
-                phase: "creating".into(),
+                phase: ContainerPhase::Creating,
                 uid: r.uid.unwrap_or(0),
                 gid: r.gid.unwrap_or(0),
                 mode: r.mode.unwrap_or(0o755),
@@ -333,7 +356,7 @@ impl Directory for Catalog {
         self.microstore_router
             .pin_dataset_healthy(DatasetId(record.container.dataset))?;
         self.initialize(&record)?;
-        record.phase = "active".into();
+        record.phase = record.phase.activate()?;
         let bytes = encode(&record)?;
         let activated = self
             .records
@@ -361,7 +384,7 @@ impl Directory for Catalog {
         }
         let _closed = self.gates[c.dataset as usize % 64].close()?;
         self.check_empty(&c)?;
-        let changes = self.retirement_changes(&c)?;
+        let changes = self.retire_active(&c)?;
         let committed = self.records.commit(|_| Ok(changes))?;
         let share_still_bound = self.update_active(|active| {
             active.remove(kind, name);
@@ -442,7 +465,7 @@ mod tests {
                         read_only: false,
                         creation_token: Some(token.into()),
                     },
-                    phase: "creating".into(),
+                    phase: ContainerPhase::Creating,
                     uid: 0,
                     gid: 0,
                     mode: 0o755,

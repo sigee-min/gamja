@@ -114,7 +114,7 @@ impl BranchStore {
 
     /// Create a new branch in a single atomic metadata transaction (`O(1)`, 0 data bytes copied).
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
-        self.create_branch_inner(req, None)
+        self.create_branch_inner(req, None, || self.now_ms())
     }
 
     pub fn create_branch_for_dataset(
@@ -122,7 +122,45 @@ impl BranchStore {
         req: &CreateBranchReq,
         dataset: DatasetId,
     ) -> Result<BranchRef> {
-        self.create_branch_inner(req, Some(dataset))
+        self.create_branch_inner(req, Some(dataset), || self.now_ms())
+    }
+
+    /// One coordinator timestamp identifies the fork across local generations.
+    pub fn create_table_fork(&self, req: &CreateBranchReq, created_ms: u64) -> Result<BranchRef> {
+        if !matches!(req.scope, BranchScope::Table(_)) {
+            return Err(Error::InvalidArgument("expected table scope".into()));
+        }
+        self.create_branch_inner(req, None, || created_ms)
+    }
+
+    /// A latest fork is publishable only if no owner advanced between its
+    /// snapshot and the last owner's capture. Historical cuts are immutable.
+    pub fn verify_table_fork(&self, req: &CreateBranchReq, created_ms: u64) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        let meta = get_branch_from_snapshot(&snap, &req.branch_id)?;
+        let state = read_internal_state_snap(&snap, &req.branch_id, meta.base_generation)?;
+        if meta.created_at_ms != created_ms
+            || meta.status != BranchStatus::Active
+            || meta.scope != req.scope
+            || meta.parent_branch != req.parent_branch
+            || meta.owner != req.owner
+        {
+            return Err(Error::conflict("table fork changed"));
+        }
+        if let Some(parent) = req.parent_branch.as_ref().filter(|p| !p.is_main()) {
+            let parent_meta = get_branch_from_snapshot(&snap, parent)?;
+            if read_internal_state_snap(&snap, parent, parent_meta.base_generation)?
+                .last_overlay_gen
+                != state.base_target_overlay_gen
+            {
+                return Err(Error::conflict("parent advanced during table fork"));
+            }
+        } else if matches!(req.as_of, None | Some(AsOfPoint::Latest))
+            && read_main_last_write_gen_snap(&snap)? != state.base_main_write_gen
+        {
+            return Err(Error::conflict("main advanced during table fork"));
+        }
+        Ok(())
     }
 
     pub(super) fn branch_create_format(&self) -> Result<BranchFrameFormat> {
@@ -136,6 +174,7 @@ impl BranchStore {
         &self,
         req: &CreateBranchReq,
         dataset: Option<DatasetId>,
+        timestamp: impl FnOnce() -> u64,
     ) -> Result<BranchRef> {
         req.validate()?;
         if matches!(req.scope, BranchScope::Database(_)) {
@@ -152,8 +191,7 @@ impl BranchStore {
             self.pin_cache.note_pin_deleted();
             return Err(err);
         }
-        let now_ms = self.now_ms();
-
+        let now_ms = timestamp();
         let _catalog_guard = lock_catalog();
         let _parent_guard = req
             .parent_branch
@@ -203,6 +241,7 @@ impl BranchStore {
                     return Err(err);
                 }
             };
+        let initialize_children = branch::view::initialize_child_index(&snap)?;
         let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let base_generation = match resolved_as_of_gen {
             Some(g) => g,
@@ -243,6 +282,15 @@ impl BranchStore {
                 keys::fork_timestamp_key(&branch_ref),
                 Vec::new(),
             ));
+        }
+        if initialize_children {
+            ops.push(OwnedKvOp::Put(
+                branch::view::CHILD_READY.to_vec(),
+                Vec::new(),
+            ));
+        }
+        if let Some(edge) = branch::view::child_edge(&branch_ref) {
+            ops.push(OwnedKvOp::Put(edge, Vec::new()));
         }
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
         ops.push(scoped_branch_pin(
@@ -286,6 +334,23 @@ impl BranchStore {
     ///    resumable on retry or restart via [`Self::resume_pending_deletions`]).
     /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
+        self.delete_catalog_branch(req, None)
+    }
+
+    pub fn release_table_fork(
+        &self,
+        req: &DeleteBranchReq,
+        table: &str,
+        created_ms: u64,
+    ) -> Result<()> {
+        self.delete_catalog_branch(req, Some((table, created_ms)))
+    }
+
+    fn delete_catalog_branch(
+        &self,
+        req: &DeleteBranchReq,
+        expected: Option<(&str, u64)>,
+    ) -> Result<()> {
         req.validate()?;
         let _catalog_guard = lock_catalog();
         let _overlay_guard = lock_overlay(&req.branch_id);
@@ -295,7 +360,12 @@ impl BranchStore {
         }
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
-        drop(snap_check);
+        if let Some((table, created)) = expected
+            && (branch_ref.created_at_ms != created
+                || !matches!(&branch_ref.scope, BranchScope::Table(name) if name==table))
+        {
+            return Err(Error::conflict("table fork replaced"));
+        }
         if matches!(branch_ref.scope, BranchScope::Database(_)) {
             return Err(Error::InvalidArgument(
                 "database branches require the RDB owner".into(),
@@ -307,22 +377,16 @@ impl BranchStore {
             ));
         }
         if branch_ref.status != BranchStatus::Deleted {
-            let active_branches = self.list_branches(None)?;
-            for other in &active_branches {
-                if other.branch_id != req.branch_id
-                    && other.status != BranchStatus::Deleted
-                    && other.parent_branch.as_ref() == Some(&req.branch_id)
-                {
-                    return Err(Error::Conflict(
-                        format!(
-                            "cannot delete branch '{}' while child branch '{}' is retained",
-                            req.branch_id, other.branch_id
-                        )
-                        .into(),
-                    ));
-                }
+            if branch::view::has_live_child(&snap_check, &req.branch_id)? {
+                return Err(Error::Conflict(
+                    format!(
+                        "cannot delete branch '{}' while a child branch is retained",
+                        req.branch_id
+                    )
+                    .into(),
+                ));
             }
-
+            drop(snap_check);
             // Durable fence: mark branch as Deleted in catalog BEFORE deleting any overlay keys.
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
@@ -425,6 +489,31 @@ impl BranchStore {
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
             OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
         ];
+        // Catalog lock excludes forks. Hold the parent stripe through removal
+        // so a concurrent writer cannot repopulate history after the drain.
+        // The child stripe is already held, and the two can alias.
+        let parent = branch_ref.parent_branch.as_ref().filter(|id| !id.is_main());
+        let _parent = parent
+            .filter(|id| {
+                keys::branch_lock_shard(id) != keys::branch_lock_shard(&branch_ref.branch_id)
+            })
+            .map(lock_overlay);
+        if let (Some(parent), Some(edge)) = (parent, branch::view::child_edge(branch_ref)) {
+            let snap = self.store.snapshot()?;
+            if branch::view::child_index_ready(&snap)? {
+                let children = snap.scan_prefix(&branch::view::child_prefix(parent), None, 2)?;
+                if matches!(children.entries.as_slice(), [(only, _)] if only == &edge)
+                    && !matches!(
+                        get_branch_from_snapshot(&snap, parent)?.scope,
+                        BranchScope::Database(_)
+                    )
+                {
+                    drop(snap);
+                    self.delete_prefix_batches(&keys::branch_ohist_branch_prefix(parent))?;
+                }
+            }
+            final_ops.push(OwnedKvOp::Delete(edge));
+        }
         final_ops.extend(scoped_pins.into_iter().map(OwnedKvOp::Delete));
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();

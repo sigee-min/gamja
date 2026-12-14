@@ -8,6 +8,7 @@ pub mod tx_cdc;
 
 use crate::engine::write_tx::TableWriteTx;
 use bytes::Bytes;
+use contracts::slab::acquisition::row;
 use contracts::{
     slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
     table::{
@@ -44,13 +45,13 @@ pub(super) const MAX_SLAB_PAYLOAD_BYTES: usize =
 const ROW_TAG_INLINE: u8 = 0x00;
 pub(crate) const ROW_TAG_SLAB: u8 = 0x03;
 pub(crate) const ROW_TAG_SLAB_MULTI: u8 = 0x04;
-const ROW_EXPIRED: u8 = 0x80;
+const ROW_EXPIRED: u8 = row::EXPIRED;
 
 pub(crate) fn row_is_expired(raw: &[u8]) -> bool {
     raw.first().is_some_and(|&tag| {
         matches!(
             tag & !ROW_EXPIRED,
-            ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI
+            ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | row::TAG
         ) && tag & ROW_EXPIRED != 0
     })
 }
@@ -63,7 +64,12 @@ pub(crate) fn snapshot_row_is_visible(snap: &Snapshot, row_key: &[u8]) -> Result
 
 pub(crate) fn mark_row_expired(raw: &mut [u8]) -> Result<()> {
     match raw.first_mut() {
-        Some(tag) if matches!(*tag, ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI) => {
+        Some(tag)
+            if matches!(
+                *tag,
+                ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI | row::TAG
+            ) =>
+        {
             *tag |= ROW_EXPIRED;
             Ok(())
         }
@@ -145,6 +151,10 @@ pub(crate) fn decode_slab_row_ptrs(raw: &[u8]) -> Result<Vec<ExtentPtr>> {
         return Ok(Vec::new());
     };
     match row_payload_tag(tag) {
+        row::TAG => Ok(row::references(raw)?
+            .into_iter()
+            .map(|(_, ptr)| ptr)
+            .collect()),
         ROW_TAG_SLAB => Ok(vec![ExtentPtr::decode(rest)?]),
         ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest),
         _ => Ok(Vec::new()),
@@ -397,9 +407,10 @@ pub fn encode_row_for_write_tx_with_limit(
     } else {
         old_raw
     };
-    encode_inline_or_slab_tx(tx, old_raw, |out| {
+    let raw = encode_inline_or_slab_tx(tx, old_raw, |out| {
         encode_item_into_with_limit(item, max_item_bytes, out)
-    })
+    })?;
+    tx.bind_row(raw)
 }
 
 /// Reads and decodes a stored row value from a read-only `volume::Snapshot` + `SlabPort`.
@@ -447,8 +458,8 @@ pub(super) fn decode_row_with(
             check_frame_size(ptr.raw_len as usize, cap)?;
             decode_item_bytes_with_limit(&read_single(slab, &ptr)?, max_item_bytes)
         }
-        ROW_TAG_SLAB_MULTI => {
-            let ptrs = decode_slab_multi_ptrs(body)?;
+        ROW_TAG_SLAB_MULTI | row::TAG => {
+            let ptrs = decode_slab_row_ptrs(raw)?;
             check_frame_size(declared_bytes(&ptrs)?, cap)?;
             let mut chunks = Vec::with_capacity(ptrs.len());
             read_chunks(slab, &ptrs, |chunk| {
@@ -506,7 +517,7 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     match row_payload_tag(tag) {
         ROW_TAG_INLINE => Ok(rest.len()),
         ROW_TAG_SLAB => Ok(ExtentPtr::decode(rest)?.raw_len as usize),
-        ROW_TAG_SLAB_MULTI => declared_bytes(&decode_slab_multi_ptrs(rest)?),
+        ROW_TAG_SLAB_MULTI | row::TAG => declared_bytes(&decode_slab_row_ptrs(raw)?),
         _ => Err(Error::corruption("unknown stored row tag")),
     }
 }

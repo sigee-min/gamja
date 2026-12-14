@@ -1,18 +1,20 @@
-//! Resolve bounded GSI batches against the owners in a single directory snapshot.
+//! Pin one directory for GSI batch resolution and branch owner streams.
 use super::{GsiPartitionRouter, GsiPartitionTarget};
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        BatchGetReq, BatchGetResp, BatchGetTableKeys, Item, KeyScalar, PartitionDirectorySnapshot,
-        PartitionRange, StreamConsumerPort, TableId, TableKey, TablePort, TableSchema,
+        BatchGetReq, BatchGetResp, BatchGetTableKeys, BranchGsiReply, BranchGsiRequest,
+        BranchTableRpcReqRef, BranchTableRpcResp, Item, PartitionDirectorySnapshot, PartitionRange,
+        StreamConsumerPort, TableId, TableKey, TablePort, TableSchema,
         partition_out_of_split_range,
     },
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
-use table::engine::projection::{GsiCandidate, GsiPage, GsiResolver};
+use table::engine::projection::{GsiCandidate, GsiOwner, GsiPage, GsiResolver};
 
 pub trait GsiPeer: StreamConsumerPort {
+    fn branch_call(&self, req: BranchTableRpcReqRef<'_>) -> Result<BranchTableRpcResp>;
     fn fenced_batch_get(
         &self,
         fence: (TableId, u64),
@@ -21,6 +23,9 @@ pub trait GsiPeer: StreamConsumerPort {
 }
 
 impl GsiPeer for transport::TableClient {
+    fn branch_call(&self, req: BranchTableRpcReqRef<'_>) -> Result<BranchTableRpcResp> {
+        self.call_branch_table(req)
+    }
     fn fenced_batch_get(
         &self,
         fence: (TableId, u64),
@@ -37,26 +42,70 @@ pub(super) struct RoutedResolver(pub Arc<dyn GsiPartitionRouter>);
 struct Page<'a> {
     router: &'a dyn GsiPartitionRouter,
     directory: PartitionDirectorySnapshot,
+    owners: BTreeMap<ReplicaGroupId, usize>,
 }
 
 impl GsiResolver for RoutedResolver {
-    fn begin(&self, table: TableId, index: &str, pk: &KeyScalar) -> Result<Box<dyn GsiPage + '_>> {
+    fn begin(&self, table: TableId, owner: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>> {
         let directory = self.0.current_directory(table)?;
         directory.validate()?;
-        let owner = directory.locate_gsi(index, &pk.encode_order_key()?)?;
+        let coordinator = matches!(owner, GsiOwner::Index(..));
+        let owner = owner.locate(&directory)?;
         if directory.table_id != table
             || !matches!(self.0.target_for_range(owner)?, GsiPartitionTarget::Local(id) if id == owner.id)
         {
             return Err(partition_out_of_split_range(table, directory.epoch));
         }
+        let mut owners = BTreeMap::new();
+        if coordinator {
+            for (i, range) in directory.partitions.iter().enumerate() {
+                owners.entry(range.group_id).or_insert(i);
+            }
+        }
         Ok(Box::new(Page {
             router: self.0.as_ref(),
+            owners,
             directory,
         }))
     }
 }
 
 impl GsiPage for Page<'_> {
+    fn branch_directory(
+        &self,
+        _: &table::engine::TableEngine,
+        _: TableId,
+    ) -> Result<PartitionDirectorySnapshot> {
+        if self.owners.len() > 1 {
+            self.router.refresh_leaders()?
+        }
+        Ok(self.directory.clone())
+    }
+    fn branch_call(
+        &self,
+        request: &BranchGsiRequest,
+        local: &dyn Fn() -> Result<BranchGsiReply>,
+    ) -> Result<BranchGsiReply> {
+        let index = self
+            .owners
+            .get(&request.group)
+            .ok_or_else(|| Error::conflict("unknown branch owner"))?;
+        let owner = &self.directory.partitions[*index];
+        match self.router.target_for_range(owner)? {
+            GsiPartitionTarget::Local(id) if id == owner.id => local(),
+            GsiPartitionTarget::Remote {
+                partition_id,
+                client,
+            } if partition_id == owner.id => {
+                match client.branch_call(BranchTableRpcReqRef::Gsi(request))? {
+                    BranchTableRpcResp::Gsi(reply) => Ok(reply),
+                    BranchTableRpcResp::Err(error) => Err(error.into_model()),
+                    _ => Err(Error::corruption("unexpected branch GSI reply")),
+                }
+            }
+            _ => Err(partition_out_of_split_range(request.table, request.epoch)),
+        }
+    }
     fn resolve(
         &self,
         schema: &TableSchema,
@@ -65,9 +114,7 @@ impl GsiPage for Page<'_> {
     ) -> Result<Vec<Option<Item>>> {
         let mut groups: BTreeMap<ReplicaGroupId, (&PartitionRange, Vec<usize>)> = BTreeMap::new();
         for (ordinal, candidate) in candidates.iter().enumerate() {
-            let range = self
-                .directory
-                .locate(&candidate.base.encode_partition_key()?)?;
+            let range = GsiOwner::Base(&candidate.base).locate(&self.directory)?;
             groups
                 .entry(range.group_id)
                 .or_insert_with(|| (range, Vec::new()))

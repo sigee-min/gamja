@@ -57,16 +57,7 @@ pub(in crate::branch) fn read_internal_state_snap(
     branch_id: &BranchId,
     base_generation: u64,
 ) -> Result<State> {
-    if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
-        return Ok(state);
-    }
-    if let Some(Some(state)) = snap.get_with(
-        &keys::branch_pin_key(base_generation, branch_id),
-        State::decode_pin,
-    )? {
-        return Ok(state);
-    }
-    Ok(State::default())
+    Ok(branch::view::read_branch_state_snap(snap, branch_id, base_generation)?.unwrap_or_default())
 }
 
 pub(crate) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {

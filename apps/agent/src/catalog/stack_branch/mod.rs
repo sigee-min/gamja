@@ -44,6 +44,9 @@ pub struct ReconcileReport {
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SagaFaultPoint<'a> {
+    Claimed,
+    Released,
+    MemberCreated,
     AnchorShard(u32),
     CreateMember(usize, &'a contracts::branch_stack::StackMember),
     CompensateDelete(usize, &'a contracts::branch_stack::StackMember),
@@ -73,6 +76,22 @@ pub struct StackBranchService {
     pub(super) fault_hook: Option<SagaFaultHook>,
 }
 
+/// The state index has an inclusive upper bound. Before one lease period
+/// has elapsed there is no eligible timestamp, including zero.
+fn lease_cutoff(now: u64) -> Option<u64> {
+    now.checked_sub(STACK_SAGA_LEASE_MS)
+}
+
+fn lease_expired(updated: u64, now: u64) -> bool {
+    lease_cutoff(now).is_some_and(|cutoff| updated <= cutoff)
+}
+
+enum Recovery {
+    Observed(StackRef),
+    Resumed(StackRef),
+    Deleted,
+}
+
 impl StackBranchService {
     pub fn new(deps: StackBranchDeps) -> Self {
         Self {
@@ -88,6 +107,18 @@ impl StackBranchService {
             #[cfg(test)]
             fault_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    fn crash_at(&self, point: SagaFaultPoint<'_>) -> StackBranchResult<()> {
+        if let Some(hook) = &self.fault_hook
+            && hook(point) == SagaFaultAction::SimulateCrash
+        {
+            return Err(contracts::branch_stack::StackBranchError::Internal(
+                "simulated stack crash".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Override the wall clock (for deterministic lease-expiry and `as_of` tests).
@@ -111,43 +142,27 @@ impl StackBranchService {
     /// Reconcile expired `Creating`, `Compensating`, and `Deleting` stack rows whose 15s lease elapsed.
     pub fn reconcile_once(&self) -> StackBranchResult<ReconcileReport> {
         const BATCH_LIMIT: usize = 64;
-        let cutoff = self.now_ms().saturating_sub(STACK_SAGA_LEASE_MS);
         let mut report = ReconcileReport::default();
+        let Some(cutoff) = lease_cutoff(self.now_ms()) else {
+            return Ok(report);
+        };
         let Some(table_id) = self.registry.existing_table_id()? else {
             return Ok(report);
         };
-
-        for row in self.registry.query_expired_in_state(
-            table_id,
-            StackState::Creating,
-            cutoff,
-            BATCH_LIMIT,
-        )? {
-            match self.resume_creating_row(row) {
-                Ok(_) => report.resumed_creating += 1,
-                Err(_) => report.errors += 1,
-            }
-        }
-        for row in self.registry.query_expired_in_state(
-            table_id,
-            StackState::Compensating,
-            cutoff,
-            BATCH_LIMIT,
-        )? {
-            match self.resume_compensating_row(row) {
-                Ok(_) => report.resumed_compensating += 1,
-                Err(_) => report.errors += 1,
-            }
-        }
-        for row in self.registry.query_expired_in_state(
-            table_id,
-            StackState::Deleting,
-            cutoff,
-            BATCH_LIMIT,
-        )? {
-            match self.resume_deleting_row(row) {
-                Ok(()) => report.resumed_deleting += 1,
-                Err(_) => report.errors += 1,
+        for (state, counter) in [
+            (StackState::Creating, &mut report.resumed_creating),
+            (StackState::Compensating, &mut report.resumed_compensating),
+            (StackState::Deleting, &mut report.resumed_deleting),
+        ] {
+            for row in self
+                .registry
+                .query_expired_in_state(table_id, state, cutoff, BATCH_LIMIT)?
+            {
+                match self.recover(row) {
+                    Ok(Recovery::Observed(_)) => {}
+                    Ok(_) => *counter += 1,
+                    Err(_) => report.errors += 1,
+                }
             }
         }
         Ok(report)
@@ -169,17 +184,11 @@ impl StackBranchPort for StackBranchService {
                 name.to_owned(),
             ));
         };
-        let lease_expired = row.lease_expired(self.now_ms());
-        match row.stack.state {
-            StackState::Creating if lease_expired => self.resume_creating_row(row),
-            StackState::Compensating if lease_expired => self.resume_compensating_row(row),
-            StackState::Deleting if lease_expired => {
-                self.resume_deleting_row(row)?;
-                Err(contracts::branch_stack::StackBranchError::StackNotFound(
-                    name.to_owned(),
-                ))
-            }
-            _ => Ok(row.stack),
+        match self.recover(row)? {
+            Recovery::Observed(stack) | Recovery::Resumed(stack) => Ok(stack),
+            Recovery::Deleted => Err(contracts::branch_stack::StackBranchError::StackNotFound(
+                name.to_owned(),
+            )),
         }
     }
 

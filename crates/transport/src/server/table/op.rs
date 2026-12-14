@@ -506,19 +506,9 @@ pub(super) fn exec_rpc_request(
     };
 
     match req {
-        TableRpcRequest::Decision(request) => {
-            use contracts::table::decision::DecisionPort;
-            if allow_platform || !matches!(role, Some(PeerRole::GatewayTable | PeerRole::Agent)) {
-                return Err(Error::Unauthorized);
-            }
-            let store = crate::table_2pc::decision::DecisionStore {
-                clock: &model::time::SystemClock,
-                table: services.table.as_ref(),
-                directory: require_directory(services)?,
-                ensure: super::require_platform_ensure(services)?,
-            };
-            encode_resp(&TableRpcResponse::Decision(store.decision(&request)?))
-        }
+        TableRpcRequest::Decision(request) => encode_resp(&TableRpcResponse::Decision(
+            super::decision::dispatch(services, role, allow_platform, &request)?,
+        )),
         TableRpcRequest::GetItem(r) => ctx.crud(CrudOp::GetItem(r)),
         TableRpcRequest::Query(r) => ctx.crud(CrudOp::Query(r)),
         TableRpcRequest::Scan(r) => ctx.crud(CrudOp::Scan(r)),

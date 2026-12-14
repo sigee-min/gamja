@@ -7,12 +7,6 @@ use contracts::{slab::acquisition::TableAcquisitions, storage::decode_tkv1_ops};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Distinguish transaction-owned receipts from independently retriable
-/// acquisitions. The digest of the complete owner batch is bound at commit.
-fn owner(operation: &[u8; 32]) -> ChunkId {
-    ChunkId::from_bytes(&[b"table/write/v1/".as_slice(), operation].concat())
-}
-
 #[derive(Default)]
 pub(in crate::approval) struct TableRecovery {
     clean: RwLock<Option<AuthorityTerm>>,
@@ -81,7 +75,7 @@ impl Runtime {
             for (k, v) in &page.entries {
                 let Receipt(id, state) = Receipt::decode(k, v)?;
                 if !matches!(state, State::Prepared | State::Acquired(_))
-                    || id.owner != owner(&id.operation)
+                    || id.owner != Acquisition::table_owner(&id.operation)
                     || recovery.active.lock().get(&id.operation) == Some(&term)
                 {
                     continue;
@@ -126,7 +120,7 @@ impl Group {
         Ok(Acquisition {
             operation: self.operation,
             ordinal,
-            owner: owner(&self.operation),
+            owner: Acquisition::table_owner(&self.operation),
             content,
         })
     }
@@ -141,11 +135,9 @@ impl Group {
     ) -> Result<Option<u64>> {
         let runtime = &self.runtime;
         let store = &runtime.pool().store;
-        let mut ops = decode_tkv1_ops(
-            encoded,
-            &table_kv::tkv1_limits_for_store(store),
-            table_kv::is_allowed_tkv1_kv_key,
-        )?;
+        let mut ops = decode_tkv1_ops(encoded, &table_kv::tkv1_limits_for_store(store), |k| {
+            table_kv::is_allowed_tkv1_kv_key(k) || retirement::row_key(k)
+        })?;
         if ((!self.refs.is_empty() || imports.iter().any(|g| !g.references().is_empty()))
             && !ops.iter().any(|op| matches!(op, Op::Put(..))))
             || imports.iter().any(|g| g.term() != self.term)
@@ -160,7 +152,7 @@ impl Group {
             .chain(imports.iter().flat_map(|g| g.references()))
         {
             if id.owner_shard() != runtime.shard_id()
-                || id.owner != owner(&id.operation)
+                || id.owner != Acquisition::table_owner(&id.operation)
                 || ptr.content_id != id.content
             {
                 return Err(conflict());
@@ -171,6 +163,7 @@ impl Group {
                 Receipt(id, State::Committed(ptr, digest)).encode()?,
             ));
         }
+        let row_keys = retirement::row_intents(&ops, &updates, runtime)?;
         for (k, old, new) in &updates {
             ops.extend([Op::AssertEq(k, old), Op::Put(k, new)]);
         }
@@ -193,11 +186,11 @@ impl Group {
             runtime.submit_kv_batch(scope, batch)
         }?;
         if result.is_some() {
-            for (k, _) in intents {
-                runtime.ack_table_release(self.term, &k).map_err(|e| {
-                    Error::outcome_unknown(format!("table release acknowledgement: {e}"))
-                })?;
-            }
+            let mut keys = row_keys;
+            keys.extend(intents.iter().map(|(key, _)| key.as_slice()));
+            runtime.ack_table_releases(self.term, &keys).map_err(|e| {
+                Error::outcome_unknown(format!("table release acknowledgement: {e}"))
+            })?;
         }
         Ok(result)
     }

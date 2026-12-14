@@ -15,6 +15,68 @@ use serde::{Deserialize, Serialize};
 /// Canonical `:7000` multiplexed RPC path for branch-qualified Table & Vector operations.
 pub const PATH_BRANCH_TABLE_CALL: &str = "/v1/branch/table";
 
+/// A fork is common across groups, while generations are owner-local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchGsiPin {
+    pub fork_ms: u64,
+    pub created_ms: u64,
+    pub base: u64,
+    pub overlay: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchGsiRequest {
+    pub table: super::TableId,
+    pub schema: u64,
+    pub selector: crate::branch::BranchSelector,
+    pub group: super::ReplicaGroupId,
+    pub epoch: u64,
+    pub op: BranchGsiOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BranchGsiOp {
+    Pin,
+    Delta { query: Box<QueryReq>, limit: usize },
+    Rows(Vec<super::TableKey>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchGsiReply {
+    pub group: super::ReplicaGroupId,
+    pub pin: BranchGsiPin,
+    pub data: BranchGsiData,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BranchGsiData {
+    Pin,
+    /// Physical secondary + base key and live membership (false masks inherited).
+    Delta {
+        entries: Vec<(Vec<u8>, bool)>,
+        exhausted: bool,
+    },
+    Rows(Vec<Option<super::Item>>),
+}
+
+/// Agent-only catalog operations for the physical owners of a table fork.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableForkRequest {
+    pub table: super::TableId,
+    pub schema: u64,
+    pub epoch: u64,
+    pub group: super::ReplicaGroupId,
+    pub created_ms: u64,
+    pub op: TableForkOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TableForkOp {
+    Create(crate::branch::CreateBranchReq),
+    Verify(crate::branch::CreateBranchReq),
+    Release(crate::branch::DeleteBranchReq),
+}
+
 /// Wire request routed to [`PATH_BRANCH_TABLE_CALL`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchTableRpcReq {
@@ -58,6 +120,8 @@ pub enum BranchTableRpcReq {
         ctx: TableBranchContext,
         table_name: String,
     },
+    Gsi(Box<BranchGsiRequest>),
+    Fork(Box<TableForkRequest>),
 }
 
 /// Borrowed wire request view routed to [`PATH_BRANCH_TABLE_CALL`].
@@ -106,12 +170,16 @@ pub enum BranchTableRpcReqRef<'a> {
         ctx: &'a TableBranchContext,
         table_name: &'a String,
     },
+    Gsi(&'a BranchGsiRequest),
+    Fork(&'a TableForkRequest),
 }
 
 impl BranchTableRpcReq {
     /// Borrow this owned wire request as a zero-copy [`BranchTableRpcReqRef`].
     pub fn as_ref(&self) -> BranchTableRpcReqRef<'_> {
         match self {
+            Self::Fork(req) => BranchTableRpcReqRef::Fork(req),
+            Self::Gsi(req) => BranchTableRpcReqRef::Gsi(req),
             Self::PutItem { req, ctx } => BranchTableRpcReqRef::PutItem { req, ctx },
             Self::GetItem { req, ctx } => BranchTableRpcReqRef::GetItem { req, ctx },
             Self::UpdateItem { req, ctx } => BranchTableRpcReqRef::UpdateItem { req, ctx },
@@ -182,6 +250,8 @@ pub enum BranchTableRpcResp {
     MultiVectorQuery(MultiVectorQueryResp),
     Err(BranchRpcError),
     TableSchema(Box<TableSchema>),
+    Gsi(BranchGsiReply),
+    Fork,
 }
 
 pub fn encode_branch_table_rpc_req<'a>(

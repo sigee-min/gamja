@@ -21,6 +21,7 @@ const row = {
   payload_digest: 'digest',
 };
 const url = '/console/api/user/functions/';
+const missingInvocation = () => ok({ code: 'InvocationNotFoundException' }, 404);
 const capability = 'dead-letters/permission';
 const permission = (allowed: boolean, target = name) =>
   ok({ action: 'lambda:RedriveDeadLetters', resource: canonical + target, allowed });
@@ -63,8 +64,9 @@ async function choose(user: ReturnType<typeof userEvent.setup>, label: string, o
 }
 
 async function mount(
-  reply: (route: string, body: Record<string, unknown>) => Response,
+  reply: (route: string, body: Record<string, unknown>) => Response | Promise<Response>,
   all: boolean | 'catalog-denied' = false,
+  catalog: (marker?: string) => Response | Promise<Response> = () => ok({ Functions: [fn] }),
 ) {
   const catalogDenied = all === 'catalog-denied';
   const calls = vi.fn(reply);
@@ -73,7 +75,9 @@ async function mount(
     expect(init.method).toBe('POST');
     expect(init.credentials).toBe('same-origin');
     expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('session');
-    if (path === url + 'list') return catalogDenied ? ok({}, 403) : ok({ Functions: [fn] });
+    if (path === url + 'list') {
+      return catalogDenied ? ok({}, 403) : catalog(JSON.parse(String(init.body)).marker);
+    }
     return calls(path.replace(url, ''), JSON.parse(String(init.body)));
   });
   const user = userEvent.setup();
@@ -110,7 +114,7 @@ it('creates a schedule, retains its events, retries late detail and pages throug
         visible = true;
         return ok({});
       case 'invocations/get':
-        return ++reads === 1 ? ok({}, 404) : ok(row);
+        return ++reads === 1 ? missingInvocation() : ok(row);
       case 'invocations/list':
         return ok(body.page ? { invocations: [row] } : { invocations: [], next_page: 'older' });
       default:
@@ -172,10 +176,14 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
   const { tab, user, calls } = await mount((route) => {
     if (route === 'triggers/s3')
       return ok([
-        { function_arn: canonical + name, events: ['s3:ObjectCreated:*'] },
-        { function_arn: canonical + name + ':prod', events: ['s3:ObjectRemoved:*'] },
-        { function_arn: canonical.replace(':root:', ':123456789012:') + name, events: ['foreign'] },
-        { function_arn: canonical + 'worker2', events: ['other'] },
+        { catalog_arn: fn.FunctionArn, function_arn: canonical + name, events: ['s3:ObjectCreated:*'] },
+        { catalog_arn: fn.FunctionArn, function_arn: canonical + name + ':prod', events: ['s3:ObjectRemoved:*'] },
+        {
+          catalog_arn: fn.FunctionArn.replace('000000000000', '123456789012'),
+          function_arn: canonical.replace(':root:', ':123456789012:') + name,
+          events: ['foreign'],
+        },
+        { catalog_arn: fn.FunctionArn + '2', function_arn: canonical + 'worker2', events: ['other'] },
       ]);
     if (route === 'triggers/list')
       return ok({
@@ -199,6 +207,7 @@ it('manages SQS mappings by UUID and scopes S3 notifications to the selected fun
   await choose(user, 'S3 bucket', 'photos');
   expect(await screen.findByText(/s3:ObjectCreated/)).toBeVisible();
   expect(screen.getByText(/s3:ObjectRemoved/)).toBeVisible();
+  expect(screen.getByText(canonical + name + ':prod')).toBeVisible();
   expect(screen.queryByText(/foreign/)).toBeNull();
   expect(screen.queryByText(/other/)).toBeNull();
   expect(calls).toHaveBeenCalledWith('triggers/s3', { bucket: 'photos' });
@@ -296,12 +305,12 @@ it('names the missing action and prevents redrive for a denied principal', async
 
 it('bounds history retry and surfaces authorization errors immediately', async () => {
   vi.useFakeTimers();
-  const fetcher = vi.fn(async () => ok({}, 404));
+  const fetcher = vi.fn(async () => missingInvocation());
   vi.stubGlobal('fetch', fetcher);
-  const read = () =>
+  const read = (signal = new AbortController().signal) =>
     functionClient('token').invocation(
       { function: name, request_id: 'req1', started_ms: 123 },
-      new AbortController().signal,
+      signal,
     );
   const missing = read();
   await vi.runAllTimersAsync();
@@ -310,6 +319,18 @@ it('bounds history retry and surfaces authorization errors immediately', async (
   fetcher.mockResolvedValueOnce(ok({}, 403));
   await expect(read()).rejects.toMatchObject({ status: 403 });
   expect(fetcher).toHaveBeenCalledTimes(6);
+  for (const body of [{}, { code: 'ResourceNotFoundException' }]) {
+    fetcher.mockResolvedValueOnce(ok(body, 404));
+    await expect(read()).rejects.toMatchObject({ status: 404 });
+  }
+  expect(fetcher).toHaveBeenCalledTimes(8);
+  const controller = new AbortController();
+  const cancelled = expect(read(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await vi.advanceTimersByTimeAsync(0);
+  controller.abort();
+  await vi.runAllTimersAsync();
+  await cancelled;
+  expect(fetcher).toHaveBeenCalledTimes(9);
 });
 
 it('fails closed if the gateway revokes a previously granted capability', async () => {
@@ -361,4 +382,124 @@ it('keeps the selected function, tab and stream when switching languages', async
   } finally {
     setLocale(locale);
   }
+});
+
+it('bounds sparse pages, resumes from the last cursor and stops on repetition', async () => {
+  const pages: unknown[] = [];
+  const { user, tab } = await mount((route, body) => {
+    if (route === capability) return permission(true);
+    if (route === 'dead-letters/list') return ok({ dead_letters: [] });
+    pages.push(body.page);
+    return ok({
+      redriven_count: pages.length < 3 ? 0 : 1,
+      next_page: ['a', 'b', 'c', 'c'][pages.length - 1],
+    });
+  });
+  await tab('Dead letters');
+  await user.click(await screen.findByText('Redrive worker'));
+  await screen.findByText('Moved 1 message');
+  expect(pages).toEqual([undefined, 'a', 'b']);
+  await user.click(screen.getByText('Resume redrive'));
+  await screen.findByText(/cursor repeated/);
+  expect(screen.getByText('Moved 2 messages')).toBeVisible();
+  expect(pages).toEqual([undefined, 'a', 'b', 'c']);
+  await user.click(screen.getByText('Resume redrive'));
+  await screen.findByText('Moved 3 messages');
+  expect(pages).toEqual([undefined, 'a', 'b', 'c', 'c']);
+});
+
+it('retains confirmed moves and retries only the failed continuation', async () => {
+  const pages: unknown[] = [];
+  const { user, tab } = await mount((route, body) => {
+    if (route === capability) return permission(true);
+    if (route === 'dead-letters/list') return ok({ dead_letters: [] });
+    pages.push(body.page);
+    if (!body.page) return ok({ redriven_count: 2, next_page: 'retry' });
+    return pages.length === 2 ? ok({}, 503) : ok({ redriven_count: 1 });
+  });
+  await tab('Dead letters');
+  await user.click(await screen.findByText('Redrive worker'));
+  await screen.findByText('Moved 2 messages');
+  await tab('Live trace');
+  await tab('Dead letters');
+  await user.click(await screen.findByText('Resume redrive'));
+  await screen.findByText('Moved 3 messages');
+  expect(pages).toEqual([undefined, 'retry', 'retry']);
+});
+
+it.each(['done', 'more', 'failure'])('settles a %s move after catalog removal', async (outcome) => {
+  let refresh!: (value: Response) => void;
+  let finish!: (value: Response) => void;
+  let initial = true;
+  const { user, tab, calls } = await mount((route) => {
+    if (route === capability) return permission(true);
+    if (route === 'dead-letters/list') return ok({ dead_letters: [] });
+    return new Promise<Response>((resolve) => { finish = resolve; });
+  }, false, () => {
+    if (!initial) return new Promise<Response>((resolve) => { refresh = resolve; });
+    initial = false;
+    return ok({ Functions: [fn] });
+  });
+  await tab('Dead letters');
+  await user.click(screen.getByText('Refresh functions'));
+  await user.click(screen.getByText('Redrive worker'));
+  await act(async () => refresh(ok({ Functions: [] })));
+  const selector = screen.getByRole('combobox', { name: 'Function' });
+  expect(selector).toBeDisabled();
+  await act(async () => finish(outcome === 'failure' ? ok({}, 500) :
+    ok({ redriven_count: 2, next_page: outcome === 'more' ? 'stop' : undefined })));
+  expect(selector).toBeEnabled();
+  expect(screen.getByText(outcome === 'failure' ? 'Moved 0 messages' : 'Moved 2 messages')).toBeVisible();
+  if (outcome !== 'done') expect(screen.getByText(/selected function is unavailable/)).toBeVisible();
+  expect(calls.mock.calls.filter(([route]) => route === 'dead-letters/redrive')).toEqual([
+    ['dead-letters/redrive', { function: name, max_messages: 100 }],
+  ]);
+});
+
+it.each(['catalog', 'Invocation history', 'Triggers', 'Dead letters'])(
+  'retries and resets failed continuations for %s',
+  async (list) => {
+    const tokens: unknown[] = [];
+    function load(token: unknown, first: object) {
+      tokens.push(token);
+      return token ? ok({}, 400) : ok(first);
+    }
+    const { user, tab } = await mount((route, body) => {
+      if (route === capability) return permission(true);
+      if (route === 'triggers/list') return load(body.marker, { EventSourceMappings: [], NextMarker: 'bad' });
+      if (route === 'invocations/list') return load(body.page, { invocations: [], next_page: 'bad' });
+      return load(body.page, { dead_letters: [], next_page: 'bad' });
+    }, false, (marker) => list === 'catalog'
+      ? load(marker, { Functions: [fn], NextMarker: 'bad' })
+      : ok({ Functions: [fn] }));
+    if (list !== 'catalog') await tab(list);
+    await user.click(await screen.findByText('Next page'));
+    await user.click(await screen.findByText('Try again'));
+    await user.click(screen.getByText('First page'));
+    await screen.findByText('Next page');
+    expect(tokens).toEqual([undefined, 'bad', 'bad', undefined]);
+  },
+);
+
+it('skips malformed trace fields and keeps unfamiliar string events newest first', async () => {
+  const { user } = await mount(() => ok({}));
+  const stream = Stream.current;
+  act(() => {
+    const data = { function_name: name, status: 'new' };
+    for (const fields of [{ type: 1 }, { data: { ...data, error_type: {} } }, { time: [] }]) {
+      stream.dispatchEvent(new MessageEvent('cloudevent', {
+        data: JSON.stringify({ id: 'bad', time: 'now', type: 'future.bad', data, ...fields }),
+      }));
+    }
+  });
+  expect(screen.getByRole('alert')).toHaveTextContent('unreadable');
+  await user.type(screen.getByLabelText('Event type'), 'future');
+  act(() => {
+    stream.emit('future.first', 'new');
+    stream.emit('future.second', 'new');
+    stream.emit('future.first', 'new');
+  });
+  expect(screen.getAllByText(/^future[.]/).map((item) => item.textContent)).toEqual([
+    'future.first', 'future.second',
+  ]);
 });

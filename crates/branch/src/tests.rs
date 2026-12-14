@@ -67,6 +67,47 @@ fn merge_progress_codec_contract_and_key_classification() {
 }
 
 #[test]
+fn merge_progress_rejects_replayed_steps_after_decode() -> model::Result<()> {
+    use contracts::branch::{ApplyReport, MergeCtx, MergeStrategy};
+    let mut ctx = MergeCtx {
+        merge_id: "merge-replay".into(),
+        source_branch: BranchId::parse("experiment")?,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::PreferMain,
+        now_ms: 1,
+        cursor: vec![],
+    };
+    let mut progress = codec::MergeProgress {
+        merge_id: ctx.merge_id.clone(),
+        source_branch: ctx.source_branch.clone(),
+        target_branch: ctx.target_branch.clone(),
+        strategy: ctx.strategy,
+        next_cursor: None,
+        applied: 0,
+        skipped: 0,
+        completed: false,
+        committed_generation: None,
+        merged_at_ms: ctx.now_ms,
+    };
+    for (cursor, step, counts) in [
+        (1, ApplyReport::Applied, (1, 0)),
+        (2, ApplyReport::Skipped, (1, 1)),
+    ] {
+        ctx.cursor = vec![cursor];
+        progress.advance(&ctx, step)?;
+        let encoded = codec::encode_merge_progress(&progress)?;
+        let mut decoded = codec::decode_merge_progress(&encoded)?;
+        assert_eq!((decoded.applied, decoded.skipped), counts);
+        assert!(matches!(
+            decoded.advance(&ctx, step),
+            Err(model::Error::Conflict(_))
+        ));
+        assert_eq!(decoded, progress);
+    }
+    Ok(())
+}
+
+#[test]
 fn keyspace_round_trips_and_internal_key_classification() {
     let bid = BranchId::parse("team/exp-1").unwrap();
     assert_eq!(

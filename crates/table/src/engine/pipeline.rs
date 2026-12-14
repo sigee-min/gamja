@@ -554,10 +554,7 @@ impl contracts::branch::TableMergePort for TableEngine {
                         main_version: None,
                     });
                 } else if conflict && merge.strategy == MergeStrategy::PreferMain {
-                    ApplyReport {
-                        applied: 0,
-                        skipped: 1,
-                    }
+                    ApplyReport::Skipped
                 } else {
                     match (&put, &prepared_put_key) {
                         (Some(req), Some(put_key)) => {
@@ -567,10 +564,7 @@ impl contracts::branch::TableMergePort for TableEngine {
                             self.apply_delete_item_tx(tx, &prepared_schema, &delete, None)?;
                         }
                     }
-                    ApplyReport {
-                        applied: 1,
-                        skipped: 0,
-                    }
+                    ApplyReport::Applied
                 };
                 progress.advance(merge, report)?;
                 tx.put_branch_kv(&progress_key, &encode_merge_progress(&progress)?)?;
@@ -578,7 +572,7 @@ impl contracts::branch::TableMergePort for TableEngine {
             })?;
             if let ApplyOutcome::Advanced(report) = outcome {
                 self.bridge.after_commit(&ctx, self.store.generation()?)?;
-                if report.applied != 0 {
+                if report == ApplyReport::Applied {
                     self.record_write(table_id);
                 }
             }

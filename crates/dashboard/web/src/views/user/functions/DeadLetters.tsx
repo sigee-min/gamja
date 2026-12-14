@@ -2,60 +2,31 @@ import { t } from '@/lib/i18n';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState, ResourceView } from '@/components/shared/state';
-import { toastFailure, useToast } from '@/components/shared/notifications';
 import { useResource } from '@/hooks/useResource';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { ApiError, toError } from '@/lib/api/client';
+import type { useRedrive } from './useRedrive';
 import { redriveAction, type FunctionClient } from '@/lib/api/functions';
 import { Pager, rowStyle } from './Controls';
 
 export function DeadLetters({
   api,
   name,
-  busy,
-  setBusy,
+  redrive,
 }: {
   api: FunctionClient;
   name?: string;
-  busy: boolean;
-  setBusy: (value: boolean) => void;
+  redrive: ReturnType<typeof useRedrive>;
 }) {
   const [page, go] = useState<string>();
 
-  const [moved, setMoved] = useState<number>();
-  const { toast } = useToast();
-  const request = useLatestRequest();
+  const { busy, progress } = redrive;
   const letters = useResource(({ signal }) => api.letters(name, page, signal), [], { key: page });
   const permission = useResource(({ signal }) => api.mayRedrive(name, signal), [], { key: name });
   async function move() {
-    const token = request.begin();
-    setBusy(true);
-    setMoved(0);
-    let count = 0;
-    let cursor: string | undefined;
-    try {
-      do {
-        const result = await api.redrive(name, cursor);
-        if (!request.isCurrent(token)) return;
-        count += result.redriven_count;
-        setMoved(count);
-        cursor = result.next_page;
-      } while (cursor);
-      toast(
-        t(count === 1 ? 'functions.redrove_one' : 'functions.redrove_many', { count }),
-        'success',
-      );
-    } catch (error) {
-      if (!request.isCurrent(token)) return;
-      if (error instanceof ApiError && error.status === 403) permission.mutate(() => false);
-      toastFailure(toast, t('functions.stopped', { detail: toError(error).message }), error);
-    } finally {
-      if (request.isCurrent(token)) {
-        setBusy(false);
-        if (page) go(undefined);
-        else void letters.reload();
-      }
-    }
+    const outcome = await redrive.move();
+    if (!letters.scope.isCurrent()) return;
+    if (outcome === 'denied') permission.mutate(() => false);
+    if (page) go(undefined);
+    else void letters.reload();
   }
   return (
     <div className="space-y-3">
@@ -72,7 +43,11 @@ export function DeadLetters({
           }
           onClick={() => void move()}
         >
-          {name ? t('functions.redrive', { name }) : t('functions.redrive_all')}
+          {progress?.cursor
+            ? t('functions.resume')
+            : name
+              ? t('functions.redrive', { name })
+              : t('functions.redrive_all')}
         </Button>
         <Button
           disabled={busy}
@@ -91,20 +66,6 @@ export function DeadLetters({
             ) : null
           }
         </ResourceView>
-        {moved !== undefined && (
-          <span role="status">
-            {t(
-              busy
-                ? moved === 1
-                  ? 'functions.moving_one'
-                  : 'functions.moving_many'
-                : moved === 1
-                  ? 'functions.moved_one'
-                  : 'functions.moved_many',
-              { count: moved },
-            )}
-          </span>
-        )}
       </div>
       <ResourceView resource={letters} subject={t('functions.letters')}>
         {({ dead_letters, next_page }) => (
@@ -128,10 +89,10 @@ export function DeadLetters({
                 )}
               </div>
             ))}
-            {!busy && <Pager page={page} next={next_page} go={go} />}
           </>
         )}
       </ResourceView>
+      {!busy && <Pager page={page} next={letters.data?.next_page} go={go} />}
     </div>
   );
 }

@@ -234,11 +234,20 @@ pub fn decode_transact_action(bytes: &[u8]) -> Result<TransactWriteAction> {
 /// Computes a canonical, deterministic BLAKE3 digest over a [`TransactWriteReq`] using
 /// length-prefixed `GJTB01` binary action frames instead of JSON serialization.
 pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
+    hash_with_scratch(req, &mut model::binary::BinaryWriter::with_capacity(128))
+}
+
+fn hash_with_scratch(
+    req: &TransactWriteReq,
+    writer: &mut model::binary::BinaryWriter,
+) -> Result<[u8; 32]> {
     use super::dto::{MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS};
-    use model::binary::{BinaryWriter, Endian, Magic};
+    use model::binary::{Endian, Magic};
+    use std::io::Write;
 
     const TX_REQ_HASH_MAGIC: &[u8; 6] = &Magic::TableTxReqHash.as_6();
-    let mut writer = BinaryWriter::with_capacity(128 + req.items.len() * 64);
+    let mut sink = model::io::Blake3Sink::new();
+    writer.as_mut_vec().clear();
     writer.write_bytes(TX_REQ_HASH_MAGIC);
     writer.write_opt_str_u16(
         req.client_request_token.as_deref(),
@@ -252,18 +261,18 @@ pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
         "transact_write_items",
         Endian::Big,
     )?;
-    let mut action_buf = Vec::with_capacity(128);
+    sink.write_all(writer.as_bytes())?;
+    // Reuse the bounded header allocation for each independently framed action.
+    let action_buf = writer.as_mut_vec();
     for action in &req.items {
         action_buf.clear();
-        encode_transact_action_into(action, &mut action_buf)?;
-        writer.write_bytes_u32(
-            &action_buf,
-            MAX_WIRE_FRAME_BYTES,
-            "transact_write_action",
-            Endian::Big,
-        )?;
+        encode_transact_action_into(action, action_buf)?;
+        // encode_transact_action_into already enforces MAX_WIRE_FRAME_BYTES.
+        let len = model::binary::checked_u32_len(action_buf.len(), "transact_write_action")?;
+        sink.write_all(&len.to_be_bytes())?;
+        sink.write_all(action_buf)?;
     }
-    Ok(model::ChunkId::from_bytes(writer.as_bytes()).0)
+    Ok(sink.finalize_bytes())
 }
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
@@ -340,5 +349,46 @@ pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
         MAX_WIRE_FRAME_BYTES
     } else {
         MAX_PLATFORM_WIRE_FRAME_BYTES
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+    use crate::table::MAX_TRANSACT_WRITE_ITEMS;
+    use model::binary::BinaryWriter;
+    use std::sync::Arc;
+
+    #[test]
+    fn digest_scratch_stops_growing_after_largest_action() -> Result<()> {
+        let large = Arc::new(TransactWriteAction::Put {
+            table_id: TableId(1),
+            item: Item::from([("data".into(), AttributeValue::B(vec![0; 399 * 1024]))]),
+            condition: None,
+        });
+        let mut req = TransactWriteReq {
+            client_request_token: None,
+            items: vec![large.clone()],
+        };
+        let mut scratch = BinaryWriter::new();
+        hash_with_scratch(&req, &mut scratch)?;
+        // Vec retains its peak capacity across clear() and subsequent smaller frames.
+        let peak = scratch.as_mut_vec().capacity();
+        assert!(scratch.len() >= 399 * 1024);
+        let small = Arc::new(TransactWriteAction::Delete {
+            table_id: TableId(1),
+            key: crate::table::TableKey {
+                pk: crate::table::KeyScalar::String("key".into()),
+                sk: None,
+            },
+            condition: None,
+        });
+        for count in [4, 16, MAX_TRANSACT_WRITE_ITEMS] {
+            req.items.resize(count, small.clone());
+            req.items[count - 2] = large.clone();
+            hash_with_scratch(&req, &mut scratch)?;
+            assert_eq!(scratch.as_mut_vec().capacity(), peak);
+        }
+        Ok(())
     }
 }

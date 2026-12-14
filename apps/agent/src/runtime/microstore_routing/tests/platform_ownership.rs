@@ -1,8 +1,12 @@
 //! Exercise the actual platform RPC with two replicated four-shard groups.
 //! The binary boundary is an mTLS fixture serving the controller reply tested
 //! against Raft replay in controller::table_split::binding.
-use super::super::platform_id_tests::spec;
+use super::super::{
+    platform_id_tests::{Node, spec},
+    table_batch::MicroStoreTx2pcResolver,
+};
 use super::*;
+use contracts::table::decision::*;
 use contracts::{
     controller::ReplicaGroupRecord,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
@@ -27,24 +31,30 @@ struct Pair {
 }
 
 impl Pair {
-    fn open(seed: u8) -> Result<Self> {
-        let primary = MultiDiskFixture::open(4)?;
-        let follower = MultiDiskFixture::open(4)?;
-        let group = ReplicaGroupId([seed; 16]);
-        let open = |node: &MultiDiskFixture, id| -> Result<_> {
-            node.router.install_shard_replication_router();
-            let shard = node.router.primary_shard();
-            Ok(Arc::new(ReplicaApplier::new(
-                group,
-                ReplicaId([id; 16]),
-                shard.runtime().clone(),
-                Arc::new(shard.repl_state()),
-                Arc::new(shard.open_catchup_log(node._dir.path().join("log"), 1 << 20)?),
-            )?))
-        };
-        let leader = open(&primary, seed)?;
-        let peer = open(&follower, seed + 1)?;
-        follower.router.set_all_follower_mode();
+    fn replica(
+        router: &Arc<MicroStoreRouter>,
+        dir: &std::path::Path,
+        group: ReplicaGroupId,
+        id: u8,
+    ) -> Result<Arc<ReplicaApplier>> {
+        router.install_shard_replication_router();
+        let shard = router.primary_shard();
+        Ok(Arc::new(ReplicaApplier::new(
+            group,
+            ReplicaId([id; 16]),
+            shard.runtime().clone(),
+            Arc::new(shard.repl_state()),
+            Arc::new(shard.open_catchup_log(dir.join("log"), 1 << 20)?),
+        )?))
+    }
+    fn link(
+        primary: &MicroStoreRouter,
+        follower: &MicroStoreRouter,
+        leader: &Arc<ReplicaApplier>,
+        peer: &Arc<ReplicaApplier>,
+    ) -> Result<Arc<QuorumCoordinator>> {
+        let group = leader.group();
+        follower.set_all_follower_mode();
         let quorum = QuorumCoordinator::new(
             QuorumConfig::new(group, leader.replica_id(), AuthorityTerm(1)),
             vec![QuorumPeer {
@@ -56,7 +66,17 @@ impl Pair {
             leader.replicated_log().clone(),
         )?;
         leader.attach_coordinator(&quorum);
-        primary.router.attach_quorum_all(&quorum)?;
+        primary.attach_quorum_all(&quorum)?;
+        Ok(quorum)
+    }
+
+    fn open(seed: u8) -> Result<Self> {
+        let primary = MultiDiskFixture::open(4)?;
+        let follower = MultiDiskFixture::open(4)?;
+        let group = ReplicaGroupId([seed; 16]);
+        let leader = Self::replica(&primary.router, primary._dir.path(), group, seed)?;
+        let peer = Self::replica(&follower.router, follower._dir.path(), group, seed + 1)?;
+        let quorum = Self::link(&primary.router, &follower.router, &leader, &peer)?;
         Ok(Self {
             primary,
             follower,
@@ -107,19 +127,28 @@ impl Drop for Pair {
 
 #[test]
 fn platform_ownership_four_shards_promotion_and_stale_directory() -> Result<()> {
-    exercise_groups(false)
+    exercise_groups(false, false)
 }
 
 #[test]
 fn platform_only_on_b_survives_lower_group_return_and_replays_decisions_on_a() -> Result<()> {
-    exercise_groups(true)
+    exercise_groups(true, false)
 }
 
-fn exercise_groups(only_b: bool) -> Result<()> {
-    let left = Pair::open(1)?;
+#[test]
+fn guarded_platform_cross_group_restart_and_promotion() -> Result<()> {
+    exercise_groups(false, true)
+}
+
+fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
+    let mut left = Pair::open(1)?;
     let mut right = Pair::open(4)?;
     let id = left.primary.find_table_id_for_shard(3, 1);
-    let spec = spec(platform_specs::SQS_QUEUES_TABLE, PlatformService::Sqs);
+    let spec = if guarded {
+        platform_specs::autopilot_leases_spec()
+    } else {
+        spec(platform_specs::SQS_QUEUES_TABLE, PlatformService::Sqs)
+    };
     let schema = spec.to_table_schema(id, 1)?;
     let initial_owner = if only_b { &right } else { &left };
     let lower = PartitionRange {
@@ -176,6 +205,23 @@ fn exercise_groups(only_b: bool) -> Result<()> {
         },
         groups: vec![left.record()],
     }));
+    let state_id = right.primary.find_table_id_for_shard(1, 1);
+    let state = platform_specs::autopilot_state_spec().to_table_schema(state_id, 1)?;
+    let state_view = Arc::new(parking_lot::RwLock::new(PlatformDirectoryReply {
+        binding: PlatformTableIdRecord::from_schema(&state)?,
+        directory: PartitionDirectorySnapshot {
+            table_id: state_id,
+            epoch: 1,
+            partitions: vec![PartitionRange {
+                id: PartitionId(11),
+                table_id: state_id,
+                group_id: right.quorum.group(),
+                ..lower.clone()
+            }],
+        },
+        groups: vec![right.record()],
+    }));
+    let published_state = state_view.clone();
     let decision_view = decisions.clone();
     let published = view.clone();
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
@@ -184,6 +230,8 @@ fn exercise_groups(only_b: bool) -> Result<()> {
             || body["create"]["name"] == decision_spec.name
         {
             decision_view.read()
+        } else if guarded && body["table_id"] == serde_json::json!(state_id) {
+            published_state.read()
         } else {
             published.read()
         };
@@ -219,17 +267,20 @@ fn exercise_groups(only_b: bool) -> Result<()> {
         cert.as_bytes(),
         secret.as_bytes(),
     )?;
-    let serve = |node: &MultiDiskFixture, replica: &ReplicaApplier| -> Result<_> {
+    let serve = |router: &Arc<MicroStoreRouter>,
+                 slab: &Arc<dyn SlabPort>,
+                 replica: &ReplicaApplier|
+     -> Result<_> {
         let tables = Arc::new(
             MicroStoreTableRouter::new(
-                node.router.clone(),
+                router.clone(),
                 TableRuntimeConfig {
                     group_id: replica.group(),
                     enrolled: true,
                     platform_authority: Some((controller.clone(), replica.replica_id())),
                     ..Default::default()
                 },
-                node.slab.clone(),
+                slab.clone(),
                 None,
             )
             .with_table_id_authority(Arc::new(controller.clone())),
@@ -239,7 +290,8 @@ fn exercise_groups(only_b: bool) -> Result<()> {
             MultiplexServices::default().with_table(
                 TableServices::new(tables.clone())
                     .with_directory(tables.clone())
-                    .with_platform_ensure(tables.clone()),
+                    .with_platform_ensure(tables.clone())
+                    .with_gateway_decisions(tables.clone()),
             ),
             cert.as_bytes(),
             secret.as_bytes(),
@@ -252,8 +304,8 @@ fn exercise_groups(only_b: bool) -> Result<()> {
         };
         Ok((tables, ep, srv))
     };
-    let (a, ea, sa) = serve(&left.primary, &left.leader)?;
-    let (b, eb, sb) = serve(&right.primary, &right.leader)?;
+    let (a, ea, sa) = serve(&left.primary.router, &left.primary.slab, &left.leader)?;
+    let (b, eb, sb) = serve(&right.primary.router, &right.primary.slab, &right.leader)?;
     let connect = |serial, role| -> Result<_> {
         let (client, key) = leaf(serial, role, "platform-client")?;
         AgentPool::direct(
@@ -261,6 +313,84 @@ fn exercise_groups(only_b: bool) -> Result<()> {
             AgentPoolConfig::mtls(ca.cert_pem().as_bytes(), client.as_bytes(), key.as_bytes())?,
         )
     };
+    if guarded {
+        let pool = connect(3, PeerRole::Autopilot)?;
+        let agents = connect(4, PeerRole::Agent)?;
+        let groups = [left.record(), right.record()];
+        for clients in [&pool, &agents] {
+            clients.replace_topology(1, vec![ea.clone(), eb.clone()], &groups)?;
+        }
+        attach(&a, &left.quorum, &agents)?;
+        attach(&b, &right.quorum, &agents)?;
+        a.engine_for_table(id)?.create_table(&schema)?;
+        b.engine_for_table(state_id)?.create_table(&state)?;
+        let tables = pool.pooled_platform_table();
+        let tx = GuardedCase {
+            a: &a,
+            b: &b,
+            left: &left,
+            right: &right,
+            id,
+            state_id,
+            decision_table,
+            state_view: &state_view,
+        }
+        .interrupt(&pool, ea.address)?;
+        let before = u64::MAX;
+        // Reopen both decision replicas from disk and promote the remote
+        // participant with prepared state still outstanding.
+        sa.shutdown()?;
+        drop(a);
+        let first = std::mem::replace(&mut left.primary._dir, TempDir::new()?);
+        let second = std::mem::replace(&mut left.follower._dir, TempDir::new()?);
+        drop(left);
+        let primary = Node::open(first.path())?;
+        let follower = Node::open(second.path())?;
+        let p = primary.tables(Arc::new(EmbeddedTableIdCatalog));
+        let f = follower.tables(Arc::new(EmbeddedTableIdCatalog));
+        let group = groups[0].group_id;
+        let leader = Pair::replica(&p.router, first.path(), group, 1)?;
+        let peer = Pair::replica(&f.router, second.path(), group, 2)?;
+        let quorum = Pair::link(&p.router, &f.router, &leader, &peer)?;
+        let (restored, er, sr) = serve(&p.router, &p.slab, &leader)?;
+        attach(&restored, &quorum, &agents)?;
+        right.promote()?;
+        let (next, en, sn) = serve(&right.follower.router, &right.follower.slab, &right.peer)?;
+        attach(&next, &right.quorum, &agents)?;
+        for clients in [&pool, &agents] {
+            clients.replace_topology(
+                2,
+                vec![er.clone(), en.clone()],
+                &[groups[0].clone(), right.record()],
+            )?;
+        }
+        let saved = lookup(&restored, &tx, before)?;
+        assert_eq!(saved.decision, Some(Outcome::Commit));
+        let mut cursor = DecisionCursor {
+            bucket: saved.reservation.id.bucket(),
+            after: None,
+        };
+        assert_eq!(restored.recover_decisions(&mut cursor)?, 2);
+        assert!(lookup(&restored, &tx, before)?.settled());
+        tables.transact_write_before(&tx, before)?;
+        assert_eq!(
+            TableConflictReason::of(&tables.transact_write_before(&tx, before - 1).unwrap_err()),
+            Some(TableConflictReason::IdempotencyMismatch)
+        );
+        check_rows(
+            &tables,
+            &[(id, "lease"), (state_id, "state"), (state_id, "cursor")],
+            Some("1"),
+        )?;
+        no_prepares(&restored, id)?;
+        no_prepares(&next, state_id)?;
+        quorum.shutdown();
+        sr.shutdown()?;
+        sn.shutdown()?;
+        sb.shutdown()?;
+        authority.shutdown()?;
+        return Ok(());
+    }
     let pool = connect(3, PeerRole::GatewaySqs)?;
     let tables = PooledTableClient::for_platform(pool.clone(), None);
     if only_b {
@@ -315,8 +445,6 @@ fn exercise_groups(only_b: bool) -> Result<()> {
                 Some(item(pk, "value"))
             );
         }
-        use super::super::table_batch::MicroStoreTx2pcResolver;
-        use contracts::table::decision::*;
 
         let agents = connect(5, PeerRole::Agent)?;
         agents.replace_topology(
@@ -464,6 +592,10 @@ fn exercise_groups(only_b: bool) -> Result<()> {
         v.directory = split.clone();
         v.groups.push(right.record());
     }
+    let agents = connect(5, PeerRole::Agent)?;
+    agents.replace_topology(2, vec![ea.clone(), eb.clone()], &view.read().groups)?;
+    attach(&a, &left.quorum, &agents)?;
+    attach(&b, &right.quorum, &agents)?;
     pool.replace_topology(2, vec![ea.clone(), eb], &view.read().groups)?;
     for pk in ["l", "m", "n"] {
         let bytes = key(pk).encode_partition_key()?;
@@ -477,6 +609,18 @@ fn exercise_groups(only_b: bool) -> Result<()> {
     assert!(is_partition_moved_error(
         &a.put_item(&put("m")).unwrap_err()
     ));
+    // One schema, two ranges. The first key chooses the coordinator.
+    let split_tx = guarded_request(&[(id, "l"), (id, "y")]);
+    assert!(is_partition_moved_error(
+        &b.transact_write_before(&split_tx, u64::MAX).unwrap_err()
+    ));
+    tables.transact_write_before(&split_tx, u64::MAX)?;
+    let record = lookup(&a, &split_tx, u64::MAX)?;
+    assert!(record.settled());
+    assert_eq!(
+        record.reservation.groups,
+        vec![left.quorum.group(), right.quorum.group()]
+    );
     tables.put_item(&put("m"))?;
     let order = right.quorum.committed_order();
     // Deliberately leave the former primary writable while publishing a later term.
@@ -492,7 +636,7 @@ fn exercise_groups(only_b: bool) -> Result<()> {
     assert_eq!(right.quorum.committed_order(), order);
     right.promote()?;
     assert_eq!(right.record(), view.read().groups[1]);
-    let (next, en, sn) = serve(&right.follower, &right.peer)?;
+    let (next, en, sn) = serve(&right.follower.router, &right.follower.slab, &right.peer)?;
     pool.replace_topology(3, vec![ea, en], &view.read().groups)?;
     assert_eq!(
         next.route_key(id, &key("m").encode_partition_key()?)?,
@@ -543,7 +687,6 @@ fn exercise_groups(only_b: bool) -> Result<()> {
 
 #[test]
 fn enrolled_queue_guard_reopens_primary_and_follower_without_serving() -> Result<()> {
-    use super::super::platform_id_tests::Node;
     use contracts::{sqs::SYSTEM_QUEUE_NAMESPACE, table::platform_specs::sqs_queues_spec};
     for queue in ["current", "_gamja.lambda.async"] {
         let mut pair = Pair::open(8)?;
@@ -605,5 +748,518 @@ fn enrolled_queue_guard_reopens_primary_and_follower_without_serving() -> Result
             ));
         }
     }
+    Ok(())
+}
+
+fn lookup(
+    router: &MicroStoreTableRouter,
+    tx: &TransactWriteReq,
+    deadline: u64,
+) -> Result<DecisionRecord> {
+    let id = DecisionId::table(guarded_identity(tx, deadline)?.0);
+    let DecisionReply::Record(r) =
+        MicroStoreTx2pcResolver(router).decision(&DecisionRequest::Lookup(id))?
+    else {
+        panic!("missing decision")
+    };
+    Ok(r)
+}
+
+fn no_prepares(router: &MicroStoreTableRouter, id: TableId) -> Result<()> {
+    let engine = router.engine_for_table(id)?;
+    let snap = engine.engine().store().snapshot()?;
+    for prefix in [b"2pc/".as_slice(), b"2pc_lock/"] {
+        assert!(
+            snap.scan_prefix(&::table::keys::global_meta_key(prefix)?, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+fn guarded_request(rows: &[(TableId, &str)]) -> TransactWriteReq {
+    TransactWriteReq {
+        client_request_token: Some("conditional".into()),
+        items: rows
+            .iter()
+            .map(|&(table_id, pk)| {
+                Arc::new(TransactWriteAction::Update {
+                    table_id,
+                    key: key(pk),
+                    condition: Some(ConditionExpr {
+                        expression: "attribute_not_exists(n)".into(),
+                        expr_attr_names: Default::default(),
+                        expr_attr_values: Default::default(),
+                    }),
+                    update: UpdateExpr {
+                        expression: "ADD n :one".into(),
+                        expr_attr_names: Default::default(),
+                        expr_attr_values: [(":one".into(), AttributeValue::N("1".into()))].into(),
+                    },
+                })
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn guarded_local_platform_replays_once() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let reply = tables.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![
+            platform_specs::autopilot_leases_spec(),
+            platform_specs::autopilot_state_spec(),
+        ],
+    })?;
+    let lease = reply.tables[0].table_id;
+    let state = reply.tables[1].table_id;
+    let tx = guarded_request(&[(lease, "lease"), (state, "state"), (state, "cursor")]);
+    tables.transact_write_before(&tx, u64::MAX)?;
+    tables.transact_write_before(&tx, u64::MAX)?;
+    let record = lookup(&tables, &tx, u64::MAX)?;
+    assert!(record.settled());
+    assert_eq!(record.decision, Some(Outcome::Commit));
+    assert!(record.reservation.groups.is_empty());
+    no_prepares(&tables, lease)?;
+    no_prepares(&tables, state)
+}
+
+fn attach(
+    router: &MicroStoreTableRouter,
+    quorum: &Arc<QuorumCoordinator>,
+    agents: &AgentPool,
+) -> Result<()> {
+    let q = quorum.clone();
+    router.attach_leader_term(move || Ok(q.term()))?;
+    let peers = agents.clone();
+    router.attach_decision_peers(move |group| peers.table_client_for_group(group))
+}
+
+fn check_rows(
+    tables: &PooledTableClient,
+    rows: &[(TableId, &str)],
+    expected: Option<&str>,
+) -> Result<()> {
+    for &(table_id, pk) in rows {
+        let row = tables.get_item(&GetItemReq {
+            table_id,
+            key: key(pk),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })?;
+        assert_eq!(
+            row.item.map(|i| i["n"].clone()),
+            expected.map(|n| AttributeValue::N(n.into()))
+        );
+    }
+    Ok(())
+}
+
+struct GuardedCase<'a> {
+    a: &'a MicroStoreTableRouter,
+    b: &'a MicroStoreTableRouter,
+    left: &'a Pair,
+    right: &'a Pair,
+    id: TableId,
+    state_id: TableId,
+    decision_table: TableId,
+    state_view: &'a parking_lot::RwLock<PlatformDirectoryReply>,
+}
+
+impl GuardedCase<'_> {
+    fn interrupt(self, pool: &AgentPool, address: SocketAddr) -> Result<TransactWriteReq> {
+        let Self {
+            a,
+            b,
+            left,
+            right,
+            id,
+            state_id,
+            decision_table,
+            state_view,
+        } = self;
+        let tables = pool.pooled_platform_table();
+        let rows = [(id, "lease"), (state_id, "state"), (state_id, "cursor")];
+        let mut tx = guarded_request(&rows);
+        let check = || check_rows(&tables, &rows, None);
+        let before = u64::MAX;
+        // A valid first action cannot authorize writes to the decision table.
+        a.ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![platform_specs::tx_decisions_spec()],
+        })?;
+        let mut denied = tx.clone();
+        if let TransactWriteAction::Update { table_id, .. } = Arc::make_mut(&mut denied.items[2]) {
+            *table_id = decision_table;
+        }
+        let order = left.quorum.committed_order();
+        assert!(matches!(
+            tables.transact_write_before(&denied, before),
+            Err(Error::Unauthorized)
+        ));
+        let mut future = right.record();
+        future.term = AuthorityTerm(2);
+        future.leader_replica = right.peer.replica_id();
+        state_view.write().groups[0] = future.clone();
+        assert!(tables.transact_write_before(&tx, before).is_err());
+        assert_eq!(left.quorum.committed_order(), order);
+        state_view.write().groups[0] = right.record();
+        let mut failed = tx.clone();
+        if let TransactWriteAction::Update {
+            condition: Some(c), ..
+        } = Arc::make_mut(&mut failed.items[2])
+        {
+            c.expression = "attribute_exists(n)".into();
+        }
+        assert!(tables.transact_write_before(&failed, before).is_err());
+        let aborted = lookup(a, &failed, before)?;
+        assert_eq!(aborted.decision, Some(Outcome::Abort));
+        assert!(aborted.settled());
+        check()?;
+        no_prepares(a, id)?;
+        no_prepares(b, state_id)?;
+
+        let (ready, mut waiting) = tokio::sync::mpsc::channel(1);
+        let paused = ready.clone();
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = parking_lot::Mutex::new(resume);
+        assert!(
+            a.decision_routes
+                .after_prepare
+                .set(Box::new(move |r| {
+                    paused.blocking_send(Some(r.clone())).unwrap();
+                    resume.lock().recv().unwrap()
+                }))
+                .is_ok()
+        );
+        for (token, deadline) in [("expired", 1), ("timely", before)] {
+            tx.client_request_token = Some(token.into());
+            let port = tables.clone();
+            let request = tx.clone();
+            let done = ready.clone();
+            let task = std::thread::spawn(move || {
+                let result = port.transact_write_before(&request, deadline);
+                let _ = done.blocking_send(None);
+                result
+            });
+            let Some(prepared) = waiting.blocking_recv().unwrap() else {
+                panic!("request ended before prepare: {:?}", task.join());
+            };
+            assert_eq!(prepared.commit_before_ms, Some(deadline));
+            assert_eq!(prepared.digest, guarded_identity(&tx, deadline)?.1);
+            assert_eq!(prepared.id.authority, a.decision_authority()?);
+            assert_eq!(prepared.participants.len(), 3);
+            for (p, group) in prepared.participants.iter().zip(&prepared.groups) {
+                assert_eq!(
+                    (p.partition, *group),
+                    if p.table == id {
+                        (PartitionId(10), left.quorum.group())
+                    } else {
+                        (PartitionId(11), right.quorum.group())
+                    }
+                );
+            }
+            check()?;
+            let read = DecisionRequest::Lookup(prepared.id);
+            assert!(
+                pool.platform_table_client_at(address)?
+                    .decision(&read)
+                    .is_err()
+            );
+            assert!(pool.table_client_at(address)?.decision(&read).is_err());
+            if deadline == before {
+                // Make remote delivery impossible after every participant voted.
+                state_view.write().groups[0] = future.clone();
+            }
+            // Drop the timely Decide reply. The coordinator must look up the exact generation.
+            release.send(deadline == before).unwrap();
+            let err = task.join().unwrap().unwrap_err();
+            assert!(waiting.blocking_recv().unwrap().is_none());
+            let record = lookup(a, &tx, deadline)?;
+            if deadline == before {
+                assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
+                assert_eq!(record.decision, Some(Outcome::Commit));
+                assert!(!record.settled());
+            } else {
+                assert_eq!(record.decision, Some(Outcome::Abort));
+                assert!(record.settled());
+                check()?;
+                no_prepares(a, id)?;
+                no_prepares(b, state_id)?;
+            }
+        }
+
+        Ok(tx)
+    }
+}
+
+fn single_member_sqs_node() -> Result<(
+    MultiDiskFixture,
+    Arc<ReplicaApplier>,
+    Arc<QuorumCoordinator>,
+)> {
+    // Enrolled single-agent deployments use real approval even without peers.
+    let node = MultiDiskFixture::open(4)?;
+    let leader = Pair::replica(&node.router, node._dir.path(), ReplicaGroupId([8; 16]), 8)?;
+    let quorum = QuorumCoordinator::new(
+        QuorumConfig::new(leader.group(), leader.replica_id(), AuthorityTerm(1)),
+        vec![],
+        leader.repl_state().clone(),
+        leader.replicated_log().clone(),
+    )?;
+    leader.attach_coordinator(&quorum);
+    node.router.attach_quorum_all(&quorum)?;
+    Ok((node, leader, quorum))
+}
+
+#[test]
+fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
+    use contracts::sqs::{
+        ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, FUNCTION_DLQ_QUEUE_NAME,
+        ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SqsRpcRequest, SqsRpcResponse,
+        decode_rpc_response, encode_rpc_request,
+    };
+    use tokio::runtime::Builder;
+    use transport::{ExtensionContext, MultiplexRouter, RpcServiceExtension, client::sqs as paths};
+
+    let mut multi = Builder::new_multi_thread();
+    multi.worker_threads(2);
+    for mut builder in [Builder::new_current_thread(), multi] {
+        let (node, _leader, quorum) = single_member_sqs_node()?;
+        let tables = Arc::new(MicroStoreTableRouter::new(
+            node.router.clone(),
+            TableRuntimeConfig::default(),
+            node.slab.clone(),
+            None,
+        ));
+        let extension = crate::runtime::sqs::build_sqs_extension(
+            node.router.clone(),
+            node.slab.clone(),
+            tables.clone(),
+            tables,
+        );
+        let mut routes = MultiplexRouter::new();
+        extension.register(&mut routes)?;
+        let runtime = builder.enable_all().build()?;
+        let call = |path: &str, req: SqsRpcRequest| -> Result<SqsRpcResponse> {
+            let handler = routes.get(path).unwrap().handler();
+            let ctx = ExtensionContext {
+                path: path.into(),
+                headers: Default::default(),
+                peer: Some(pki::PeerPrincipal {
+                    role: PeerRole::GatewayFunction,
+                    node_id: "function".into(),
+                    fingerprint: [0; 16],
+                }),
+                fingerprint: Some([0; 16]),
+                body: encode_rpc_request(&req)?.into(),
+            };
+            let reply =
+                runtime.block_on(async { tokio::spawn(handler.handle(ctx)).await.unwrap() })?;
+            decode_rpc_response(&reply)
+        };
+        let before = quorum.committed_order();
+        let created = call(
+            paths::PATH_SQS_CREATE_QUEUE,
+            SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
+                ..Default::default()
+            }),
+        )?;
+        let SqsRpcResponse::CreateQueue(queue) = created else {
+            panic!("queue creation failed: {created:?}");
+        };
+        assert!(quorum.committed_order() > before);
+        let after_create = quorum.committed_order();
+        // The first poll durably activates the queue even when it has no messages.
+        let receive = || {
+            call(
+                paths::PATH_SQS_RECEIVE_MESSAGE,
+                SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                    queue_url: queue.queue_url.clone(),
+                    wait_time_seconds: Some(0),
+                    ..Default::default()
+                }),
+            )
+        };
+        let received = receive()?;
+        assert!(
+            matches!(&received, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()),
+            "{received:?}"
+        );
+        assert!(quorum.committed_order() > after_create);
+
+        let before_send = quorum.committed_order();
+        let sent = call(
+            paths::PATH_SQS_SEND_MESSAGE,
+            SqsRpcRequest::SendMessage(SendMessageReq {
+                queue_url: queue.queue_url.clone(),
+                message_body: "function event".into(),
+                ..Default::default()
+            }),
+        )?;
+        let SqsRpcResponse::SendMessage(sent) = sent else {
+            panic!("send failed: {sent:?}");
+        };
+        assert!(quorum.committed_order() > before_send);
+        let before_receive = quorum.committed_order();
+        let received = receive()?;
+        let SqsRpcResponse::ReceiveMessage(received) = received else {
+            panic!("receive failed: {received:?}");
+        };
+        assert_eq!(received.messages.len(), 1);
+        let message = &received.messages[0];
+        assert_eq!(message.message_id, sent.message_id);
+        assert_eq!(message.body, "function event");
+        assert!(quorum.committed_order() > before_receive);
+
+        let before_visibility = quorum.committed_order();
+        let changed = call(
+            paths::PATH_SQS_CHANGE_VISIBILITY,
+            SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+                queue_url: queue.queue_url.clone(),
+                receipt_handle: message.receipt_handle.clone(),
+                visibility_timeout: 60,
+                execution: None,
+            }),
+        )?;
+        assert_eq!(changed, SqsRpcResponse::Ack);
+        assert!(quorum.committed_order() > before_visibility);
+        let before_delete = quorum.committed_order();
+        let deleted = call(
+            paths::PATH_SQS_DELETE_MESSAGE,
+            SqsRpcRequest::DeleteMessage(DeleteMessageReq {
+                queue_url: queue.queue_url.clone(),
+                receipt_handle: message.receipt_handle.clone(),
+            }),
+        )?;
+        assert_eq!(deleted, SqsRpcResponse::Ack);
+        assert!(quorum.committed_order() > before_delete);
+        assert!(matches!(receive()?, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()));
+        quorum.shutdown();
+    }
+    Ok(())
+}
+
+#[test]
+fn function_queue_approval_on_wheel_visibility_expiry() -> Result<()> {
+    use contracts::sqs::{CreateQueueReq, ReceiveMessageReq, SendMessageReq, SqsPort};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct ExpiryClock {
+        expired: AtomicBool,
+        observed: Notify,
+    }
+    impl model::time::Clock for ExpiryClock {
+        fn now_ms(&self) -> u64 {
+            if self.expired.load(Ordering::SeqCst) {
+                self.observed.notify_one();
+                12_000
+            } else {
+                10_000
+            }
+        }
+    }
+
+    let (node, _leader, quorum) = single_member_sqs_node()?;
+    let tables = Arc::new(MicroStoreTableRouter::new(
+        node.router.clone(),
+        TableRuntimeConfig::default(),
+        node.slab.clone(),
+        None,
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let clock = Arc::new(ExpiryClock::default());
+    // Handle::block_on runs setup without driving background tasks on a current-thread runtime.
+    let (engine, dlq, source) = runtime.handle().block_on(async {
+        let engine = sqs::SqsEngine::open_with_router_and_clock(
+            Arc::new(crate::runtime::sqs::MicroStoreSqsRouter::new(
+                node.router.clone(),
+            )),
+            node.slab.clone(),
+            tables.clone(),
+            tables,
+            Default::default(),
+            clock.clone(),
+        );
+        let dlq = engine
+            .create_queue(&CreateQueueReq {
+                queue_name: "wheel-dlq".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let source = engine
+            .create_queue(&CreateQueueReq {
+                queue_name: "wheel-source".into(),
+                attributes: [(
+                    "RedrivePolicy".into(),
+                    serde_json::json!({
+                        "deadLetterTargetArn": dlq.queue_arn, "maxReceiveCount": 1
+                    })
+                    .to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine
+            .send_message(&SendMessageReq {
+                queue_url: source.queue_url.clone(),
+                message_body: "expired event".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let received = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: source.queue_url.clone(),
+                visibility_timeout: Some(1),
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(received.messages.len(), 1);
+        (engine, dlq, source)
+    });
+    let before = quorum.committed_order();
+    clock.expired.store(true, Ordering::SeqCst);
+    runtime.block_on(async {
+        // Only the wheel runs until it observes the deadline. Join its in-flight commit
+        // before any receive can opportunistically advance the wheel.
+        clock.observed.notified().await;
+        engine.shutdown().await;
+        assert!(quorum.committed_order() > before);
+        let receive = |queue_url| ReceiveMessageReq {
+            queue_url,
+            wait_time_seconds: Some(0),
+            ..Default::default()
+        };
+        let moved = engine
+            .receive_message(&receive(dlq.queue_url))
+            .await
+            .unwrap();
+        assert_eq!(moved.messages.len(), 1);
+        assert_eq!(moved.messages[0].body, "expired event");
+        assert!(
+            engine
+                .receive_message(&receive(source.queue_url))
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+    });
+    quorum.shutdown();
     Ok(())
 }

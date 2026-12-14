@@ -303,14 +303,23 @@ fn apply_ops_to_store(
     if let Some(slab) = slabs.replay {
         retirement::release_replayed_intents(store, slab, &kv_ops, &guards)?;
     }
-    for op in &kv_ops {
-        if let KvOp::Delete(k) = op
-            && acquisition::release_key(k)
+    if kv_ops
+        .iter()
+        .any(|op| matches!(op,KvOp::Delete(k) if acquisition::release_key(k)))
+    {
+        if !guards.is_empty()
+            || !kv_ops
+                .iter()
+                .all(|op| matches!(op,KvOp::Delete(k) if acquisition::release_key(k)))
         {
-            if !guards.is_empty() || kv_ops.len() != 1 {
-                return Err(Error::corruption("invalid table release acknowledgement"));
+            return Err(Error::corruption("invalid table release acknowledgement"));
+        }
+        // Validate the entire acknowledgement shape before touching any pin.
+        // A partial MetaWal drain retries with the same per-reference tokens.
+        for op in &kv_ops {
+            if let KvOp::Delete(k) = op {
+                acquisition::release_on_ack(store, fabric, k)?;
             }
-            acquisition::release_on_ack(store, fabric, k)?;
         }
     }
     let user_edits = kv_ops.len();

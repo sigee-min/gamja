@@ -3,16 +3,14 @@
 use crate::{
     engine::{
         codec::{encode_lsi_value, encode_row_for_write_tx},
+        projection::{project_gsi_entries, validate_gsi_key_types},
         write_tx::TableWriteTx,
     },
     keys,
 };
-use branch::{
-    codec::{State, decode_ref_with_format, encode_branch_rewrite},
-    keys::{self as br_keys, branch_meta_key, branch_overlay_key, branch_state_key},
-};
+use branch::view::OverlayWrite;
 use contracts::{
-    branch::{BranchFrameFormat, BranchId, BranchSelector, BranchStatus},
+    branch::{BranchFrameFormat, BranchId, BranchSelector},
     table::{Item, TableConflict, TableKey, TableSchema},
 };
 use model::{Error, Result};
@@ -33,86 +31,43 @@ pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<Branc
     Ok(bid)
 }
 
-fn write_overlay_kv(
-    tx: &mut TableWriteTx,
-    branch_id: &BranchId,
-    user_key: &[u8],
-    val_opt: Option<&[u8]>,
-    added_keys: &mut u64,
-    history_gen: Option<u64>,
-) -> Result<()> {
-    let okey = branch_overlay_key(branch_id, user_key)?;
-    let previous = tx.get(&okey)?;
-    if previous.is_none() {
-        *added_keys = added_keys.saturating_add(1);
-    }
-    if let Some(write_gen) = history_gen {
-        let history = br_keys::branch_ohist_key(branch_id, user_key, write_gen)?;
-        tx.put_branch_kv(
-            &history,
-            previous.as_deref().unwrap_or(&br_keys::encode_absent()),
-        )?;
-    }
-    match val_opt {
-        Some(v) => tx.put_branch_kv(&okey, &br_keys::encode_live_value(v)?)?,
-        None => tx.put_branch_kv(&okey, &br_keys::encode_tombstone())?,
-    }
-    Ok(())
+pub(crate) struct BranchTransition<'a> {
+    pub branch_id: &'a BranchId,
+    pub frame_format: BranchFrameFormat,
 }
 
 pub(crate) fn apply_branch_transition(
     tx: &mut TableWriteTx,
-    branch_id: &BranchId,
+    transition: BranchTransition<'_>,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
-    frame_format: BranchFrameFormat,
 ) -> Result<()> {
-    let snap_gen = branch::view::effective_latest_gen(
-        tx.snapshot_ref()
-            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
-    )?;
-    let meta_key = branch_meta_key(branch_id);
-    let meta_raw = tx.get(&meta_key)?.ok_or(Error::NotFound)?;
-    let (mut meta, stored) = decode_ref_with_format(&meta_raw)?;
-    if meta.status != BranchStatus::Active {
-        return Err(contracts::table::branch_not_active(branch_id));
-    }
-    let state_key = branch_state_key(branch_id);
-    let mut state = match tx.get(&state_key)? {
-        Some(existing) if existing.len() == State::ENCODED_BYTES => State::decode(&existing)?,
-        _ => State::default(),
-    };
-    let write_gen =
-        contracts::branch_cow::next_history_generation(snap_gen, state.last_overlay_gen)?;
-    let history_gen = branch::view::has_live_child(
-        tx.snapshot_ref()
-            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
+    let BranchTransition {
         branch_id,
-    )?
-    .then_some(write_gen);
-    let mut added = 0u64;
-    let r_key = keys::row_key(schema.id, key)?;
-
-    if let Some(item) = new_item {
+        frame_format,
+    } = transition;
+    validate_gsi_key_types(schema, new_item)?;
+    let encoded = if let Some(item) = new_item {
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
             return Err(Error::InvalidArgument(
                 "item primary key attributes do not match target key".into(),
             ));
         }
-        let encoded = encode_row_for_write_tx(tx, item, None)?;
-        write_overlay_kv(
-            tx,
-            branch_id,
-            &r_key,
-            Some(&encoded),
-            &mut added,
-            history_gen,
-        )?;
-    } else if old_item.is_some() {
-        write_overlay_kv(tx, branch_id, &r_key, None, &mut added, history_gen)?;
+        Some(encode_row_for_write_tx(tx, item, None)?)
+    } else {
+        None
+    };
+    let snap = tx
+        .snapshot_ref()
+        .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+    let mut write = OverlayWrite::open(snap, branch_id, frame_format, || {
+        contracts::table::branch_not_active(branch_id)
+    })?;
+    if encoded.is_some() || old_item.is_some() {
+        write.stage(keys::row_key(schema.id, key)?, encoded.as_deref())?;
     }
 
     if !schema.lsis.is_empty() {
@@ -136,22 +91,24 @@ pub(crate) fn apply_branch_transition(
                 .as_ref()
                 .map(|sk| keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk))
                 .transpose()?;
-            if let Some(ok) = &old_k
-                && new_k.as_ref() != Some(ok)
+            if let Some(ok) = old_k
+                && new_k.as_ref() != Some(&ok)
             {
-                write_overlay_kv(tx, branch_id, ok, None, &mut added, history_gen)?;
+                write.stage(ok, None)?;
             }
-            if let (Some(nk), Some(item)) = (&new_k, new_item) {
+            if let (Some(nk), Some(item)) = (new_k, new_item) {
                 let enc = encode_lsi_value(item)?;
-                write_overlay_kv(tx, branch_id, nk, Some(&enc), &mut added, history_gen)?;
+                write.stage(nk, Some(&enc))?;
             }
         }
     }
 
-    meta.overlay_key_count = meta.overlay_key_count.saturating_add(added);
-    let encoded_meta = encode_branch_rewrite(&meta, stored, frame_format)?;
-    tx.put_branch_kv(&meta_key, &encoded_meta)?;
-    state.last_overlay_gen = write_gen;
-    tx.put_branch_kv(&state_key, &state.encode())?;
+    project_gsi_entries(schema, key, old_item, new_item, |key, value| {
+        write.stage(key, value.as_deref())
+    })?;
+
+    for (key, value) in write.finish()? {
+        tx.put_branch_kv(&key, &value)?;
+    }
     Ok(())
 }

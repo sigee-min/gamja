@@ -2,10 +2,10 @@ use crate::{Gateway, authentication::authorize};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 mod lifecycle;
 mod ownership;
-pub use ownership::Ownership;
+pub use ownership::{Ownership, PolicyPublisher};
 mod listing;
 mod policy;
-pub(crate) use lifecycle::{create, delete};
+pub(crate) use lifecycle::{create, delete, find_live_bucket};
 pub(crate) use listing::{buckets, list};
 pub(crate) use policy::{delete as delete_policy, get as get_policy, put as put_policy};
 pub(crate) async fn head(

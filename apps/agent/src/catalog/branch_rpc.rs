@@ -2,6 +2,7 @@
 //! Typed `:7000` `BranchRpcHandler` exposing shard-aware [`MicroStoreBranchRouter`],
 //! `pool::block`, and `TableRuntime` branch operations over `/v1/branch/call` and `/v1/branch/table`.
 
+mod table_fork;
 use super::{MicroStoreBranchRouter, StackBranchService};
 use crate::{
     runtime::microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
@@ -104,7 +105,7 @@ impl AgentBranchRpc {
                 .auto_rag()
                 .with_generation_fork(table, as_of, |owner| match owner {
                     Some(id) => self.branch_router.create_generation_branch(req, id),
-                    None => self.branch_router.create_branch(req),
+                    None => self.create_table_fork(req, table),
                 });
         }
         self.branch_router.create_branch(req)
@@ -246,7 +247,7 @@ impl BranchRpcHandler for AgentBranchRpc {
                 Ok(BranchRpcResp::Merge(self.branch_router.merge_branch(&req)?))
             }
             BranchRpcReq::DeleteBranch(req) => {
-                self.branch_router.delete_branch(&req)?;
+                self.release_branch(&req)?;
                 Ok(BranchRpcResp::Unit)
             }
             BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
@@ -321,6 +322,17 @@ impl BranchRpcHandler for AgentBranchRpc {
 
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         Ok(match req {
+            BranchTableRpcReq::Fork(req) => match self.owner_fork(&req) {
+                Ok(()) => BranchTableRpcResp::Fork,
+                Err(error) => BranchTableRpcResp::Err(BranchRpcError::from_model(&error)),
+            },
+            BranchTableRpcReq::Gsi(req) => match self
+                .table_runtime_for(req.table)
+                .and_then(|rt| rt.branch_gsi_owner(&req))
+            {
+                Ok(reply) => BranchTableRpcResp::Gsi(reply),
+                Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
+            },
             BranchTableRpcReq::PutItem { req, ctx } => {
                 match self
                     .table_runtime_for(req.table_id)

@@ -1,14 +1,6 @@
 //! Platform-managed table synchronous GSI projection, directory lookup, and ensure ports.
 
-use crate::{
-    engine::{
-        TableEngine,
-        codec::encode_lsi_value_with_limit,
-        projection::{extract_gsi_keys, project_gsi_item},
-        write_tx::TableWriteTx,
-    },
-    keys,
-};
+use crate::engine::{TableEngine, projection::project_gsi_entries, write_tx::TableWriteTx};
 use contracts::table::{
     EmbeddedTableIdCatalog, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
     EnsuredPlatformTable, Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
@@ -25,36 +17,10 @@ pub(crate) fn project_gsis_sync(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    if schema.gsis.is_empty() {
-        return Ok(());
-    }
-    let max_item_bytes = schema.max_item_bytes();
-    for gsi in &schema.gsis {
-        let gsi_id = keys::deterministic_index_id(&gsi.name);
-        let old_keys = old_item.and_then(|item| extract_gsi_keys(item, gsi).ok().flatten());
-        let new_keys = match new_item {
-            Some(item) => extract_gsi_keys(item, gsi)?,
-            None => None,
-        };
-        let old_k = match &old_keys {
-            Some((gpk, gsk)) => Some(keys::gsi_key(schema.id, gsi_id, gpk, gsk.as_ref(), key)?),
-            None => None,
-        };
-        let new_k = match &new_keys {
-            Some((gpk, gsk)) => Some(keys::gsi_key(schema.id, gsi_id, gpk, gsk.as_ref(), key)?),
-            None => None,
-        };
-        if let Some(ok) = &old_k
-            && new_k.as_ref() != Some(ok)
-        {
-            tx.delete(ok)?;
-        }
-        if let (Some(nk), Some(item)) = (new_k, new_item) {
-            let projected = project_gsi_item(item, schema, gsi);
-            tx.put_owned(nk, encode_lsi_value_with_limit(&projected, max_item_bytes)?)?;
-        }
-    }
-    Ok(())
+    project_gsi_entries(schema, key, old_item, new_item, |key, value| match value {
+        Some(value) => tx.put_owned(key, value),
+        None => tx.delete_owned(key),
+    })
 }
 
 impl TableEngine {

@@ -364,6 +364,13 @@ pub fn assert_primary_to_follower_failover_parity(
             s.shard_id
         );
 
+        let branches = r_shard.branch_store();
+        let child = BranchId::parse(format!("{}/child", s.branch_id))?;
+        assert!(branch::view::has_live_child(
+            &branches.store().snapshot()?,
+            &s.branch_id
+        )?);
+        assert_eq!(branches.open_view(&child, None)?.get(&s.branch_key)?, None);
         let got_br = r_shard
             .branch_store()
             .open_view(&s.branch_id, None)?
@@ -449,6 +456,13 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
             p_shard.branch_store().create_branch(&CreateBranchReq {
                 branch_id: branch_id.clone(),
                 parent_branch: None,
+                scope: BranchScope::Bucket(format!("w18c-pool-s{s}")),
+                as_of: None,
+                owner: None,
+            })?;
+            p_shard.branch_store().create_branch(&CreateBranchReq {
+                branch_id: BranchId::parse(format!("{branch_id}/child"))?,
+                parent_branch: Some(branch_id.clone()),
                 scope: BranchScope::Bucket(format!("w18c-pool-s{s}")),
                 as_of: None,
                 owner: None,
@@ -545,6 +559,8 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
                 .open_view(&branch_id, None)?
                 .put(b"\x82tbl/w18c/gc-key", b"gc-val")?;
 
+            verify_child_retention(&shard.branch_store(), &branch_id, s)?;
+
             // Delete object, revoke & delete block volume, and delete branch on shard `s`.
             shard
                 .user_objects()
@@ -575,5 +591,80 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
         assert_zero_residual_storage(&node.router, POOL_ZERO_RESIDUAL_PREFIXES, &fabric)?;
     }
 
+    Ok(())
+}
+
+fn verify_child_retention(
+    branches: &pool::branch::BranchStore,
+    parent: &BranchId,
+    shard: u32,
+) -> Result<()> {
+    let view = branches.open_view(parent, None)?;
+    let fork = |name: &str| {
+        branches.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse(format!("{parent}/{name}"))?,
+            parent_branch: Some(parent.clone()),
+            scope: BranchScope::Bucket(format!("w18c-gc-s{shard}")),
+            as_of: None,
+            owner: None,
+        })
+    };
+    let key = b"nested";
+    view.put(key, b"v1")?;
+    let first = fork("first")?;
+    view.write_batch(&[(key, Some(b"intermediate")), (key, Some(b"v2"))])?;
+    let second = fork("second")?;
+    view.delete(key)?;
+    let read = |id: &BranchId| branches.open_view(id, None)?.get(key);
+    assert_eq!(read(&first.branch_id)?.as_deref(), Some(b"v1".as_slice()));
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: first.branch_id,
+    })?;
+    assert_eq!(read(&second.branch_id)?.as_deref(), Some(b"v2".as_slice()));
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: second.branch_id,
+    })?;
+    // Either stripe acquisition order is legal. The child's durable cut
+    // identifies which value it must retain after the next parent write.
+    let start = std::sync::Barrier::new(2);
+    let raced = std::thread::scope(|scope| -> Result<_> {
+        let child = scope.spawn(|| {
+            start.wait();
+            fork("raced")
+        });
+        start.wait();
+        view.put(key, b"raced")?;
+        child.join().unwrap()
+    })?;
+    let snap = branches.store().snapshot()?;
+    let state =
+        |id: &BranchId| snap.get_with(&branch::keys::branch_state_key(id), branch::State::decode);
+    let cutoff = state(&raced.branch_id)?.unwrap().base_target_overlay_gen;
+    let latest = state(parent)?.unwrap().last_overlay_gen;
+    drop(snap);
+    view.put(key, b"later")?;
+    assert_eq!(
+        read(&raced.branch_id)?,
+        (cutoff == latest).then(|| b"raced".to_vec())
+    );
+    std::thread::scope(|scope| -> Result<()> {
+        let deletion = scope.spawn(|| {
+            start.wait();
+            branches.delete_branch(&DeleteBranchReq {
+                branch_id: raced.branch_id,
+            })
+        });
+        start.wait();
+        view.put(key, b"leaf")?;
+        deletion.join().unwrap()
+    })?;
+    view.put(key, b"leaf")?;
+    let snap = branches.store().snapshot()?;
+    for prefix in [
+        branch::view::child_prefix(parent),
+        branch::keys::branch_ohist_branch_prefix(parent),
+    ] {
+        assert!(snap.scan_prefix(&prefix, None, 1)?.entries.is_empty());
+    }
     Ok(())
 }

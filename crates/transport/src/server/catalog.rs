@@ -108,7 +108,17 @@ fn dispatch(
     match cmd {
         cat_wire::CMD_LIST => {
             let kind = cat_wire::decode_kind(&mut d)?;
+            let name = cat_wire::decode_opt_string(&mut d)?;
             d.finish()?;
+            if let Some(name) = name {
+                if kind != contracts::containers::Kind::Bucket {
+                    return Err(Error::InvalidArgument(
+                        "expected bucket lifecycle lookup".into(),
+                    ));
+                }
+                cat_wire::encode_lifecycle(&mut enc, &directory.bucket_lifecycle(&name)?)?;
+                return enc.finish();
+            }
             let list = directory.containers(kind)?;
             if list.len() > cat_wire::MAX_CATALOG_CONTAINERS {
                 return Err(Error::Corruption(
@@ -141,17 +151,33 @@ fn dispatch(
         cat_wire::CMD_RESOLVE => {
             let kind = cat_wire::decode_kind(&mut d)?;
             let name = d.string()?;
+            let ttl = d.u32()?.min(cat_wire::MAX_LEASE_TTL_MS);
             d.finish()?;
+            if ttl != 0 {
+                if kind != contracts::containers::Kind::Bucket {
+                    return Err(Error::InvalidArgument("expected bucket admission".into()));
+                }
+                let admission = directory.admit_bucket(&name)?;
+                let id = leases.insert(admission.guard, Duration::from_millis(u64::from(ttl)))?;
+                cat_wire::encode_dataset(&mut enc, admission.instance.dataset);
+                enc.u64(admission.instance.revision);
+                enc.u64(admission.instance.owner_generation);
+                enc.u64(id);
+                enc.u32(ttl);
+                return enc.finish();
+            }
             let dataset = match kind {
-                contracts::containers::Kind::Bucket => directory.bucket(&name)?,
+                contracts::containers::Kind::Bucket => directory.bucket_instance(&name)?,
                 contracts::containers::Kind::Share => directory
                     .containers(contracts::containers::Kind::Share)?
                     .into_iter()
                     .find(|c| c.name == name)
-                    .map(|c| model::DatasetId(c.dataset))
+                    .map(|c| c.bucket_instance())
                     .ok_or(Error::NotFound)?,
             };
-            cat_wire::encode_dataset(&mut enc, dataset);
+            cat_wire::encode_dataset(&mut enc, dataset.dataset);
+            enc.u64(dataset.revision);
+            enc.u64(dataset.owner_generation);
         }
         cat_wire::CMD_LEASE_ENTER => {
             let dataset = cat_wire::decode_dataset(&mut d)?;

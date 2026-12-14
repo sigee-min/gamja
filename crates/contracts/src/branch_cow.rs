@@ -41,6 +41,8 @@ pub const HIST_GEN: &[u8] = b"\x82branch_hgen/";
 pub const BRANCH_OHIST_PREFIX: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
 pub const BRANCH_STATE_PREFIX: &[u8] = b"\x82branch_state/";
+/// Published only after all existing branch state has been indexed.
+pub const BRANCH_CHILD_READY: &[u8] = b"\x82branch_state/\0child-ready";
 /// Durable stack snapshot anchor & incarnation fence prefix: `\x82branch_anchor/<stack_id>`.
 pub const BRANCH_ANCHOR_PREFIX: &[u8] = b"\x82branch_anchor/";
 /// Main trunk mutation tracker key.

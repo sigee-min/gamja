@@ -1,8 +1,14 @@
 use crate::{Gateway, authentication::resolve_actor_authority};
 use auth::authz::AuthzStore;
-use contracts::containers::{Container, Create, Directory, Kind};
+use contracts::containers::{BucketLifecycle, Container, Create, Directory, Kind};
 use gateway_kit::security::GatewayAuthorizer;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
+
+#[derive(Clone, Default)]
+pub(crate) struct Observation {
+    pub(crate) live: Option<Container>,
+    retired_through: u64,
+}
 
 pub(crate) async fn create(
     g: &Gateway,
@@ -22,9 +28,15 @@ pub(crate) async fn create(
         None
     };
     let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
+    let expected = r
+        .extensions
+        .get::<Observation>()
+        .cloned()
+        .unwrap_or_default();
     let name = r.input.bucket;
     g.blocking(move || {
-        create_with_ownership(
+        create_checked(
+            expected,
             dir.as_ref(),
             authorizer.as_ref(),
             &name,
@@ -41,10 +53,19 @@ pub(crate) async fn delete(
 ) -> S3Result<S3Response<DeleteBucketOutput>> {
     let authorizer = g.state.config.security.authorizer.clone();
     let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
+    let expected = r
+        .extensions
+        .get::<Observation>()
+        .and_then(|o| o.live.clone());
     let name = r.input.bucket;
     g.blocking(move || {
         let store = authorizer.as_deref().map(auth::authz::Authorizer::store);
-        delete_with_ownership(dir.as_ref(), store.map(std::sync::Arc::as_ref), &name)
+        delete_checked(
+            expected,
+            dir.as_ref(),
+            store.map(std::sync::Arc::as_ref),
+            &name,
+        )
     })
     .await?;
     Ok(S3Response::new(DeleteBucketOutput::default()))
@@ -56,12 +77,17 @@ pub(crate) async fn delete(
 /// - Otherwise reserve ownership (`Creating`, `generation + 1`, unique `creation_token`) BEFORE
 ///   calling `dir.create` with that exact `creation_token`, then activate with the catalog
 ///   instance ID `(dataset:revision)` and `creation_token`, rolling back on failure.
-fn create_with_ownership(
+fn create_checked(
+    observation: Observation,
     dir: &dyn Directory,
     authorizer: Option<&GatewayAuthorizer>,
     name: &str,
     owner_namespace: Option<&str>,
 ) -> S3Result<()> {
+    let current = observation.live;
+    if current.as_ref().is_some_and(|c| c.name != name) {
+        return Err(s3s::s3_error!(OperationAborted));
+    }
     let Some(authorizer) = authorizer else {
         dir.create(Create {
             kind: Kind::Bucket,
@@ -77,7 +103,7 @@ fn create_with_ownership(
     };
     let owner_namespace = owner_namespace.ok_or_else(|| s3s::s3_error!(AccessDenied))?;
     let store = authorizer.store();
-    if let Some(live) = find_live_bucket(dir, name)? {
+    if let Some(live) = current {
         let instance_id = live.bucket_instance_id();
         if let Some(healed) = store
             .reconcile_published_bucket_owner(name, &instance_id, live.creation_token.as_deref())
@@ -90,8 +116,13 @@ fn create_with_ownership(
             "bucket already exists".into(),
         )));
     }
-    let reserved = super::ownership::reserve(authorizer.tables(), name, owner_namespace)
-        .map_err(crate::object::storage_error)?;
+    let reserved = super::ownership::reserve(
+        authorizer.tables(),
+        name,
+        owner_namespace,
+        observation.retired_through,
+    )
+    .map_err(crate::object::storage_error)?;
     let token = reserved.creation_token.as_deref().ok_or_else(|| {
         crate::object::storage_error(model::Error::Corruption("missing creation token".into()))
     })?;
@@ -141,17 +172,21 @@ fn create_with_ownership(
 /// - Exclusively mark the bucket instance's ownership `Deleting` with a per-attempt token and
 ///   lease BEFORE `dir.delete`.
 /// - On `dir.delete` failure:
-///   - If the catalog confirms this exact bucket instance is still live -> restore `Active`.
-///   - If the catalog confirms absence or a different live instance -> finalize deletion.
+///   - If the catalog confirms this exact instance is active or reserved -> restore `Active`.
+///   - If the catalog confirms retirement of this revision -> finalize deletion.
 ///   - If the catalog lookup itself fails -> preserve the recoverable `Deleting` state (NEVER
 ///     finalize deletion on unknown lookup error) and return the error.
 /// - On `dir.delete` success -> finalize deletion guarded by `(instance_id, generation, attempt_id)`.
-fn delete_with_ownership(
+fn delete_checked(
+    current: Option<Container>,
     dir: &dyn Directory,
     store: Option<&AuthzStore>,
     name: &str,
 ) -> S3Result<()> {
-    let c = find_live_bucket(dir, name)?.ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+    let c = current.ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+    if c.name != name {
+        return Err(s3s::s3_error!(OperationAborted));
+    }
     let instance_id = c.bucket_instance_id();
     let deleting_token = match store {
         Some(store) => store
@@ -161,8 +196,15 @@ fn delete_with_ownership(
     };
     if let Err(err) = dir.delete(Kind::Bucket, name, c.revision) {
         if let (Some(store), Some((generation, attempt_id))) = (store, deleting_token) {
-            match find_live_bucket(dir, name) {
-                Ok(Some(live)) if live.bucket_instance_id() == instance_id => {
+            // A publication can hide the parent until projection, including
+            // on abort. Only the durable lifecycle lookup can prove retirement.
+            match dir.bucket_lifecycle(name) {
+                Ok(BucketLifecycle::Active(live) | BucketLifecycle::Reserved(live))
+                    if live.kind == Kind::Bucket
+                        && live.name == name
+                        && live.creation_token == c.creation_token
+                        && live.bucket_instance() == c.bucket_instance() =>
+                {
                     let _ = store.restore_bucket_owner_active(
                         name,
                         &instance_id,
@@ -170,7 +212,9 @@ fn delete_with_ownership(
                         attempt_id,
                     );
                 }
-                Ok(None) | Ok(Some(_)) => {
+                Ok(BucketLifecycle::Absent { retired_through })
+                    if c.revision <= retired_through =>
+                {
                     let _ = store.finalize_delete_bucket_owner(
                         name,
                         &instance_id,
@@ -178,9 +222,8 @@ fn delete_with_ownership(
                         attempt_id,
                     );
                 }
-                Err(_) => {
-                    // Catalog lookup failed: preserve Deleting state so ownership is never
-                    // dropped while bucket existence is unknown; a later retry recovers it.
+                Ok(_) | Err(_) => {
+                    // No retirement proof. Leave Deleting recoverable.
                 }
             }
         }
@@ -197,17 +240,41 @@ fn delete_with_ownership(
     Ok(())
 }
 
-fn find_live_bucket(dir: &dyn Directory, name: &str) -> S3Result<Option<Container>> {
-    Ok(dir
-        .containers(Kind::Bucket)
+pub(crate) fn find_live_bucket(dir: &dyn Directory, name: &str) -> S3Result<Observation> {
+    match dir
+        .bucket_lifecycle(name)
         .map_err(crate::object::storage_error)?
-        .into_iter()
-        .find(|c| c.name == name))
+    {
+        BucketLifecycle::Absent { retired_through } => Ok(Observation {
+            live: None,
+            retired_through,
+        }),
+        BucketLifecycle::Active(c) if c.kind == Kind::Bucket && c.name == name => Ok(Observation {
+            live: Some(c),
+            retired_through: 0,
+        }),
+        _ => Err(s3s::s3_error!(OperationAborted)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn create_with_ownership(
+        dir: &dyn Directory,
+        auth: Option<&GatewayAuthorizer>,
+        name: &str,
+        ns: Option<&str>,
+    ) -> S3Result<()> {
+        create_checked(find_live_bucket(dir, name)?, dir, auth, name, ns)
+    }
+    fn delete_with_ownership(
+        dir: &dyn Directory,
+        auth: Option<&AuthzStore>,
+        name: &str,
+    ) -> S3Result<()> {
+        delete_checked(find_live_bucket(dir, name)?.live, dir, auth, name)
+    }
     use auth::authz::BucketOwnerState;
     use contracts::{table::PlatformTableClient, test_support::MemTable};
     use model::{DatasetId, Error, Result};
@@ -232,6 +299,17 @@ mod tests {
     }
 
     impl Directory for TestDirectory {
+        fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
+            let retired_through = self.next_id.load(Ordering::SeqCst);
+            Ok(self
+                .containers(Kind::Bucket)?
+                .into_iter()
+                .find(|c| c.name == name)
+                .map_or(
+                    BucketLifecycle::Absent { retired_through },
+                    BucketLifecycle::Active,
+                ))
+        }
         fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
             if self.fail_list.load(Ordering::SeqCst) {
                 return Err(Error::backend_message("simulated catalog list failure"));
@@ -628,11 +706,11 @@ mod tests {
         let auth = authz_store();
         let store = auth.store();
 
+        let stale = find_live_bucket(&dir, "delta").unwrap();
         create_with_ownership(&dir, Some(&auth), "delta", Some("team-a")).unwrap();
         let c1 = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
         let id1 = c1.bucket_instance_id();
 
-        // Concurrent Delete B is rejected while Delete A holds an unexpired lease.
         let (gen_a, attempt_a) = store
             .mark_bucket_owner_deleting_at(
                 "delta",
@@ -643,6 +721,18 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+
+        // The stale observation predates c1, so it cannot prove retirement
+        // or replace Delete A's ownership and lease.
+        let deleting = store.get_bucket_owner_record("delta").unwrap().unwrap();
+        assert_eq!(deleting.state, BucketOwnerState::Deleting);
+        assert!(create_checked(stale, &dir, Some(&auth), "delta", Some("racer")).is_err());
+        assert_eq!(
+            store.get_bucket_owner_record("delta").unwrap().unwrap(),
+            deleting
+        );
+
+        // Concurrent Delete B is rejected while Delete A holds an unexpired lease.
         assert!(
             store
                 .mark_bucket_owner_deleting_at(

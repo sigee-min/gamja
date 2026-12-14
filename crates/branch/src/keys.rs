@@ -457,3 +457,17 @@ pub fn decode_branch_ohist_key(key: &[u8]) -> Result<(BranchId, &[u8], u64)> {
     let (user_key, write_gen) = decode_hist_suffix(&rest[sep + 1..])?;
     Ok((branch_id, user_key, write_gen))
 }
+
+/// Extract the underlying user key for a versioned or overlay descriptor.
+/// Unwrapped keys are not branch values.
+pub fn versioned_user_key(key: &[u8]) -> Result<Option<&[u8]>> {
+    if key.starts_with(HIST) {
+        Ok(Some(decode_branch_hist_key(key)?.0))
+    } else if key.starts_with(OHIST) {
+        Ok(Some(decode_branch_ohist_key(key)?.1))
+    } else if key.starts_with(OVERLAY) {
+        Ok(Some(decode_branch_overlay_key(key)?.1))
+    } else {
+        Ok(None)
+    }
+}

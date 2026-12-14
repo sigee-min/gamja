@@ -3,11 +3,14 @@
 //! [`OverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
 
 mod catalog;
+mod write;
 
 pub use catalog::{
-    get_branch_from_snapshot, has_live_child, list_branches_from_snapshot,
+    CHILD_READY, child_edge, child_index_ready, child_prefix, get_branch_from_snapshot,
+    has_live_child, initialize_child_index, list_branches_from_snapshot, needs_overlay_history,
     stored_branch_from_snapshot,
 };
+pub use write::OverlayWrite;
 
 use crate::{
     codec::State,
@@ -120,7 +123,7 @@ fn read_branch_overlay_at(
         .transpose()
 }
 
-fn read_branch_state_snap(
+pub fn read_branch_state_snap(
     snap: &Snapshot,
     branch_id: &BranchId,
     base_generation: u64,

@@ -466,7 +466,8 @@ fn rpc_fixture(
             MultiplexServices::default().with_table(
                 TableServices::new(tables.clone())
                     .with_directory(tables.clone())
-                    .with_platform_ensure(tables.clone()),
+                    .with_platform_ensure(tables.clone())
+                    .with_gateway_decisions(tables.clone()),
             ),
             cert.as_bytes(),
             key.as_bytes(),

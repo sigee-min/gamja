@@ -3,28 +3,23 @@
 //! durable retryable compensation, crash resume, and idempotent delete saga.
 
 use super::{
-    StackBranchService,
-    cut::{member_dataset, shard_pin_targets},
+    Recovery, StackBranchService,
+    cut::{PlanIndex, member_dataset},
+    lease_expired,
     registry::StackRow,
 };
 use contracts::{
     branch::{AsOfPoint, BranchOwner, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
-        CreateStackReq, MemberService, MemberSpec, STACK_SAGA_LEASE_MS, StackAuthContext,
-        StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
-        generate_stack_ulid, stack_arn, stack_member_branch_id,
+        CreateStackReq, MemberService, MemberSpec, StackAuthContext, StackBranchError,
+        StackBranchResult, StackMember, StackRef, StackState, generate_stack_ulid, stack_arn,
+        stack_member_branch_id,
     },
     containers::Directory,
 };
 use model::Error;
 use pool::{MicroStoreShard, branch::AnchorPhase};
 use std::{collections::BTreeSet, sync::Arc};
-
-impl StackRow {
-    pub(super) fn lease_expired(&self, now: u64) -> bool {
-        now >= self.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS)
-    }
-}
 
 impl StackBranchService {
     pub(super) fn execute_create(
@@ -93,6 +88,9 @@ impl StackBranchService {
         };
 
         let mut row = StackRow {
+            index: PlanIndex::build(&stack.members, &shard_cuts)?,
+            anchored_count: 0,
+            cuts_published: req.as_of != AsOfPoint::Latest,
             stack,
             row_etag: 1,
             lease_epoch: 1,
@@ -102,32 +100,37 @@ impl StackBranchService {
         // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
         // before publishing any per-stack anchors or member branches.
         row.row_etag = self.registry.insert_creating(&row)?;
+        #[cfg(test)]
+        self.crash_at(super::SagaFaultPoint::Claimed)?;
         self.drive_create_saga(row)
     }
 
-    /// Only the winner of the incarnation and revision CAS can enter a saga phase.
-    fn claim_lease(&self, mut row: StackRow, now: u64) -> StackBranchResult<StackRow> {
-        row.lease_epoch = row
-            .lease_epoch
-            .checked_add(1)
-            .ok_or_else(|| StackBranchError::Internal("stack lease epoch exhausted".into()))?;
-        row.stack.updated_at_ms = now;
-        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
-        Ok(row)
+    /// Discovery never grants ownership. Read the clock again and condition
+    /// the claim on the exact incarnation, version and epoch just observed.
+    pub(super) fn recover(&self, mut row: StackRow) -> StackBranchResult<Recovery> {
+        let now = self.now_ms();
+        if !lease_expired(row.stack.updated_at_ms, now) {
+            return Ok(Recovery::Observed(row.stack));
+        }
+        match row.stack.state {
+            StackState::Ready | StackState::Failed => Ok(Recovery::Observed(row.stack)),
+            StackState::Creating => {
+                self.registry.takeover(&mut row, now)?;
+                self.drive_create_saga(row).map(Recovery::Resumed)
+            }
+            StackState::Compensating => {
+                self.registry.takeover(&mut row, now)?;
+                self.drive_compensate_saga(row).map(Recovery::Resumed)
+            }
+            StackState::Deleting => {
+                self.registry.takeover(&mut row, now)?;
+                self.drive_delete_saga(row).map(|()| Recovery::Deleted)
+            }
+        }
     }
 
-    pub(super) fn resume_creating_row(&self, row: StackRow) -> StackBranchResult<StackRef> {
-        let row = self.claim_lease(row, self.now_ms())?;
-        self.drive_create_saga(row)
-    }
-
-    pub(super) fn resume_compensating_row(&self, row: StackRow) -> StackBranchResult<StackRef> {
-        let row = self.claim_lease(row, self.now_ms())?;
-        self.drive_compensate_saga(row)
-    }
-
-    fn ensure_lease_active(&self, row: &StackRow) -> StackBranchResult<()> {
-        if row.lease_expired(self.now_ms()) {
+    pub(super) fn ensure_lease_active(&self, row: &StackRow) -> StackBranchResult<()> {
+        if lease_expired(row.stack.updated_at_ms, self.now_ms()) {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,
             });
@@ -136,7 +139,7 @@ impl StackBranchService {
     }
 
     fn drive_create_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
-        if row.stack.as_of_ms == 0 && row.shard_cuts.iter().any(|cut| cut.base_generation == 0) {
+        if !row.cuts_published {
             self.ensure_lease_active(&row)?;
             if let Err(err) = self.capture_latest_cut(&mut row) {
                 return self.enter_compensation(row, "cut", err.to_string());
@@ -144,7 +147,8 @@ impl StackBranchService {
             Self::validate_cut_vector(&row)?;
             self.ensure_lease_active(&row)?;
             row.stack.updated_at_ms = self.now_ms();
-            row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+            row.cuts_published = true;
+            row.row_etag = self.registry.publish_cuts(&row)?;
         } else {
             Self::validate_cut_vector(&row)?;
         }
@@ -180,7 +184,8 @@ impl StackBranchService {
                     Err(msg) => return self.enter_compensation(row, "anchor", msg),
                 };
                 let cut = &row.shard_cuts[cut_idx];
-                let (datasets, pin_non_dataset_members) = shard_pin_targets(&row, shard_id)?;
+                let targets = &row.index.targets[cut_idx];
+                let datasets = &targets.datasets;
                 let _admissions = match datasets
                     .iter()
                     .map(|dataset| self.catalog.enter(*dataset))
@@ -193,26 +198,29 @@ impl StackBranchService {
                     &row.stack.stack_id,
                     cut,
                     row.lease_epoch,
-                    &datasets,
-                    pin_non_dataset_members,
+                    datasets,
+                    targets.non_dataset,
                 ) {
                     Ok(anchor) => {
                         let was_anchored = row.shard_cuts[cut_idx].anchored;
                         let expected_gen = row.shard_cuts[cut_idx].base_generation;
-                        if expected_gen != 0 && anchor.base_generation != expected_gen {
+                        if anchor.base_generation != expected_gen
+                            || anchor.base_timestamp_ms != cut.base_timestamp_ms
+                        {
                             return self.enter_compensation(
                                 row,
                                 "anchor",
                                 format!(
-                                    "shard {shard_id} anchored generation mismatch ({} != {expected_gen})",
+                                    "shard {shard_id} anchored cut mismatch ({} != {expected_gen})",
                                     anchor.base_generation,
                                 ),
                             );
                         }
                         row.shard_cuts[cut_idx].anchored = true;
-                        row.shard_cuts[cut_idx].base_generation = anchor.base_generation;
-                        row.shard_cuts[cut_idx].base_timestamp_ms = anchor.base_timestamp_ms;
-                        if !was_anchored {
+                        // Each activation is durable and replay re-fences every shard.
+                        // Checkpoint the completed phase once before creating members.
+                        if !was_anchored && cut_idx + 1 == row.shard_cuts.len() {
+                            row.anchored_count = cut_idx + 1;
                             row.stack.updated_at_ms = self.now_ms();
                             row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
                         }
@@ -262,11 +270,8 @@ impl StackBranchService {
             if let Err(msg) = self.verify_member_identity(&member) {
                 return self.enter_compensation(row, &label, msg);
             }
-            let Some(cut) = row
-                .shard_cuts
-                .iter()
-                .find(|c| c.shard_id == member.shard_id && c.anchored)
-            else {
+            let cut = &row.shard_cuts[row.index.member_cuts[idx]];
+            if !cut.anchored {
                 return self.enter_compensation(
                     row,
                     &label,
@@ -283,6 +288,8 @@ impl StackBranchService {
                 &owner,
             ) {
                 Ok((base_generation, base_timestamp_ms)) => {
+                    #[cfg(test)]
+                    self.crash_at(super::SagaFaultPoint::MemberCreated)?;
                     row.stack.members[idx].base_generation = base_generation;
                     row.stack.members[idx].base_timestamp_ms = base_timestamp_ms;
                     row.stack.step = (idx + 1) as u32;
@@ -307,6 +314,8 @@ impl StackBranchService {
         // Release shard anchors idempotently, then transition `Creating -> Ready`.
         self.ensure_lease_active(&row)?;
         self.release_all_anchors(&row)?;
+        #[cfg(test)]
+        self.crash_at(super::SagaFaultPoint::Released)?;
         row.stack.state = StackState::Ready;
         row.stack.updated_at_ms = self.now_ms();
         row.stack.error = None;
@@ -322,7 +331,9 @@ impl StackBranchService {
     ) -> StackBranchResult<StackRef> {
         row.stack.state = StackState::Compensating;
         row.stack.error = Some(format!("{member}: {message}"));
-        self.resume_compensating_row(row)?;
+        self.registry.takeover(&mut row, self.now_ms())?;
+
+        self.drive_compensate_saga(row)?;
         Err(StackBranchError::MemberCreateFailed {
             member: member.to_owned(),
             message,
@@ -388,14 +399,15 @@ impl StackBranchService {
     pub(super) fn resume_deleting_row(&self, mut row: StackRow) -> StackBranchResult<()> {
         let now = self.now_ms();
         if !matches!(row.stack.state, StackState::Ready | StackState::Failed)
-            && !row.lease_expired(now)
+            && !lease_expired(row.stack.updated_at_ms, now)
         {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,
             });
         }
         row.stack.state = StackState::Deleting;
-        self.drive_delete_saga(self.claim_lease(row, now)?)
+        self.registry.takeover(&mut row, now)?;
+        self.drive_delete_saga(row)
     }
 
     fn drive_delete_saga(&self, row: StackRow) -> StackBranchResult<()> {

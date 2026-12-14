@@ -14,9 +14,89 @@ use std::sync::Arc;
 
 pub struct Ownership;
 
+/// Constructed from the validated signing context at the gateway boundary.
+pub struct PolicyPublisher<'a> {
+    pub authorizer: &'a auth::authz::Authorizer,
+    pub inline_policy: Option<&'a str>,
+    pub session_policy: Option<&'a str>,
+}
+
+impl contracts::containers::ownership::BucketPolicy for PolicyPublisher<'_> {
+    fn authorize(
+        &self,
+        principal: &contracts::authz::Principal,
+        bucket: &Container,
+        action: &str,
+    ) -> Result<()> {
+        let owner = self
+            .authorizer
+            .store()
+            .get_bucket_owner(&bucket.name)?
+            .ok_or(Error::Unauthorized)?;
+        if owner.owner_namespace != principal.namespace()
+            || owner.active_instance(&bucket.name)? != bucket.bucket_instance()
+            || owner.creation_token != bucket.creation_token
+        {
+            return Err(Error::Unauthorized);
+        }
+        let arn = contracts::authz::Arn::s3_bucket(&bucket.name).to_gamja_arn();
+        let mut req = auth::authz::AuthzRequest::new(action, &arn);
+        req.bucket_instance = Some(bucket.bucket_instance());
+        req.inline_policy_json = self.inline_policy;
+        req.session_policy_json = self.session_policy;
+        if principal.auth_method() != contracts::authz::AuthMethod::SigV4
+            || !self
+                .authorizer
+                .authorize_with_freshness(
+                    principal,
+                    &req,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )?
+                .is_allow()
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn actions(
+        &self,
+        source: OwnerSource,
+        bucket: &Container,
+        principal: &contracts::authz::Principal,
+        write: &contracts::containers::ownership::PolicyWrite,
+    ) -> Result<Vec<TransactWriteAction>> {
+        use auth::authz::store::PolicyCondition;
+        let (plan, store) = Plan::open(source)?;
+        let owner = store
+            .get_bucket_owner(&bucket.name)?
+            .ok_or(Error::Unauthorized)?;
+        if owner.owner_namespace != principal.namespace()
+            || owner.creation_token != bucket.creation_token
+            || write.parent_id != bucket.bucket_instance_id()
+        {
+            return Err(Error::Unauthorized);
+        }
+        let condition = write
+            .expected_revision
+            .map_or(PolicyCondition::Create, PolicyCondition::Revision);
+        store.write_bucket_policy(
+            &auth::authz::ActorAuthority::from_principal(principal),
+            &bucket.name,
+            bucket.bucket_instance(),
+            Some(condition),
+            write.document.clone(),
+        )?;
+        Ok(std::mem::take(&mut *plan.writes.lock())
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect())
+    }
+}
+
 struct Plan {
     source: OwnerSource,
-    row: Mutex<Option<(GetItemReq, GetItemResp)>>,
+    rows: Mutex<Vec<(GetItemReq, GetItemResp)>>,
     writes: Mutex<Vec<Arc<TransactWriteAction>>>,
 }
 
@@ -29,7 +109,7 @@ impl Plan {
         let schema = source.schema.clone();
         let plan = Arc::new(Self {
             source,
-            row: Mutex::default(),
+            rows: Mutex::default(),
             writes: Mutex::default(),
         });
         let store = AuthzStore::new(
@@ -41,10 +121,9 @@ impl Plan {
 
     // The first CAS checks the durable preimage. The second CAS was
     // produced entirely against the private intermediate image.
-    fn finish(&self) -> Result<TransactWriteAction> {
-        let mut writes = self.writes.lock();
-        let last = writes.pop().ok_or_else(invalid)?;
-        let [first] = writes.as_slice() else {
+    fn finish(&self) -> Result<Vec<TransactWriteAction>> {
+        let writes = self.writes.lock();
+        let [first, last, rest @ ..] = writes.as_slice() else {
             return Err(invalid());
         };
         let TransactWriteAction::Put {
@@ -54,13 +133,15 @@ impl Plan {
         else {
             return Err(invalid());
         };
-        let mut last = Arc::unwrap_or_clone(last);
+        let mut last = last.as_ref().clone();
         match &mut last {
             TransactWriteAction::Put { condition, .. }
             | TransactWriteAction::Delete { condition, .. } => *condition = Some(first.clone()),
             _ => return Err(invalid()),
         }
-        Ok(last)
+        Ok(std::iter::once(last)
+            .chain(rest.iter().map(|a| a.as_ref().clone()))
+            .collect())
     }
 }
 
@@ -83,7 +164,8 @@ impl BucketOwnership for Ownership {
         }
         let owner =
             store.record_bucket_owner(&bucket.name, account, &bucket.bucket_instance_id())?;
-        Ok((owner.creation_token.ok_or_else(invalid)?, plan.finish()?))
+        let [action] = plan.finish()?.try_into().map_err(|_| invalid())?;
+        Ok((owner.creation_token.ok_or_else(invalid)?, action))
     }
 
     fn remove(
@@ -91,7 +173,7 @@ impl BucketOwnership for Ownership {
         source: OwnerSource,
         bucket: &Container,
         account: &str,
-    ) -> Result<TransactWriteAction> {
+    ) -> Result<Vec<TransactWriteAction>> {
         let (plan, store) = Plan::open(source)?;
         let id = bucket.bucket_instance_id();
         let owner = store
@@ -118,14 +200,20 @@ pub(super) fn reserve(
     tables: &PlatformTableClient,
     name: &str,
     account: &str,
+    retired_through: u64,
 ) -> Result<BucketOwnerRecord> {
     let port = tables.tables().clone();
     let (plan, store) = Plan::open(OwnerSource {
         schema: tables.ensure().clone(),
         read: Arc::new(move |req| port.get_item(req)),
     })?;
-    let live = store.get_bucket_owner(name)?.and_then(|r| r.bucket_id);
-    let reserved = store.reserve_bucket_owner(name, account, live.as_deref())?;
+    if let Some(row) = store.get_bucket_owner_record(name)?
+        && row.state != BucketOwnerState::Creating
+        && !row.deleting_through(name, retired_through)?
+    {
+        return Err(Error::Conflict("bucket ownership is still reserved".into()));
+    }
+    let reserved = store.reserve_bucket_owner(name, account, None)?;
     let items = std::mem::take(&mut *plan.writes.lock());
     if items.len() != 1 {
         return Err(invalid());
@@ -139,41 +227,41 @@ pub(super) fn reserve(
 
 impl TablePort for Plan {
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let mut row = self.row.lock();
-        if let Some((first, resp)) = row.as_ref() {
-            if first != req {
-                return Err(invalid());
-            }
+        let mut rows = self.rows.lock();
+        if let Some((_, resp)) = rows.iter().find(|(r, _)| r == req) {
             return Ok(resp.clone());
         }
+        if rows.len() >= 4 {
+            return Err(invalid());
+        }
         let resp = (self.source.read)(req)?;
-        *row = Some((req.clone(), resp.clone()));
+        rows.push((req.clone(), resp.clone()));
         Ok(resp)
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let [action] = req.items.as_slice() else {
-            return Err(invalid());
-        };
-        let mut row = self.row.lock();
-        let (read, resp) = row.as_mut().ok_or_else(invalid)?;
-        if read.table_id != action.table_id() {
+        if req.items.is_empty() || req.items.len() > 3 {
             return Err(invalid());
         }
-        resp.item = match action.as_ref() {
-            TransactWriteAction::Put {
+        if let [action] = req.items.as_slice() {
+            let mut rows = self.rows.lock();
+            let [(read, resp)] = rows.as_mut_slice() else {
+                return Err(invalid());
+            };
+            if read.table_id != action.table_id() {
+                return Err(invalid());
+            }
+            let TransactWriteAction::Put {
                 item,
                 condition: Some(_),
                 ..
-            } => Some(item.clone()),
-            TransactWriteAction::Delete {
-                key,
-                condition: Some(_),
-                ..
-            } if *key == read.key => None,
-            _ => return Err(invalid()),
-        };
-        self.writes.lock().push(action.clone());
+            } = action.as_ref()
+            else {
+                return Err(invalid());
+            };
+            resp.item = Some(item.clone());
+        }
+        self.writes.lock().extend(req.items.iter().cloned());
         Ok(TransactWriteResp { committed_at_ms: 0 })
     }
     fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
@@ -224,9 +312,9 @@ mod tests {
                 read: Arc::new(move |req| port.get_item(req)),
             }
         };
-        let apply = |action| {
+        let apply = |actions: Vec<TransactWriteAction>| {
             tables.tables().transact_write(&TransactWriteReq {
-                items: vec![Arc::new(action)],
+                items: actions.into_iter().map(Arc::new).collect(),
                 client_request_token: None,
             })
         };
@@ -243,9 +331,9 @@ mod tests {
         let (token, create) = Ownership.activate(source(), &c, "acme")?;
         c.creation_token = Some(token);
         assert!(store.get_bucket_owner_record("orders")?.is_none());
-        apply(create.clone())?;
-        assert!(apply(create).is_err());
-        assert!(reserve(&tables, "orders", "racer").is_err());
+        apply(vec![create.clone()])?;
+        assert!(apply(vec![create]).is_err());
+        assert!(reserve(&tables, "orders", "racer", 0).is_err());
         assert!(Ownership.remove(source(), &c, "other").is_err());
         let delete = Ownership.remove(source(), &c, "acme")?;
         assert_eq!(

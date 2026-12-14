@@ -10,7 +10,9 @@ pub use lease::SharedDatasetLease;
 use super::{ClientConfig, Connection};
 use crate::wire::{Encoder, catalog as cat_wire};
 use cache::ResolutionCache;
-use contracts::containers::{Container, Create, Directory, Kind, UploadActivity};
+use contracts::containers::{
+    BucketAdmission, BucketInstance, Container, Create, Directory, Kind, UploadActivity,
+};
 use lease::SharedLeaseManager;
 use model::{DatasetId, Error, Result};
 use std::{sync::Arc, time::Duration};
@@ -92,16 +94,27 @@ impl CatalogClient {
     /// Resolve a container name (`Bucket` or `Share`) to its authoritative `DatasetId`,
     /// using the short-TTL resolution cache on warm hits.
     pub fn resolve(&self, kind: Kind, name: &str) -> Result<DatasetId> {
+        Ok(self.resolve_instance(kind, name)?.dataset)
+    }
+    fn resolve_instance(
+        &self,
+        kind: Kind,
+        name: &str,
+    ) -> Result<contracts::containers::BucketInstance> {
         if let Some(dataset) = self.shared.resolution.get(kind, name) {
             return Ok(dataset);
         }
         let mut enc = Encoder::request(cat_wire::CMD_RESOLVE);
         cat_wire::encode_kind(&mut enc, kind);
         enc.string(name)?;
-        match self
-            .connection
-            .message(cat_wire::PATH, enc, cat_wire::decode_dataset)
-        {
+        enc.u32(0); // resolve only
+        match self.connection.message(cat_wire::PATH, enc, |d| {
+            Ok(contracts::containers::BucketInstance {
+                dataset: cat_wire::decode_dataset(d)?,
+                revision: d.u64()?,
+                owner_generation: d.u64()?,
+            })
+        }) {
             Ok(dataset) => {
                 self.shared.resolution.insert(kind, name, dataset);
                 Ok(dataset)
@@ -134,11 +147,13 @@ pub(super) fn acquire_remote_lease(
     let mut enc = Encoder::request(cat_wire::CMD_LEASE_ENTER);
     cat_wire::encode_dataset(&mut enc, dataset);
     enc.u32(ttl_ms);
+    let requested_at = std::time::Instant::now();
     let (lease_id, granted_ttl) =
         connection.message(cat_wire::PATH, enc, |d| Ok((d.u64()?, d.u32()?)))?;
     Ok((
         RemoteCatalogLease {
             connection: connection.clone(),
+            requested_at,
             lease_id,
             released: false,
         },
@@ -152,6 +167,7 @@ pub(super) fn acquire_remote_lease(
 /// reactor workers never block on synchronous network RPC.
 pub struct RemoteCatalogLease {
     connection: Connection,
+    requested_at: std::time::Instant,
     lease_id: u64,
     released: bool,
 }
@@ -190,9 +206,24 @@ fn send_lease_release(connection: &Connection, lease_id: u64) -> Result<()> {
 }
 
 impl Directory for CatalogClient {
+    fn bucket_lifecycle(&self, name: &str) -> Result<contracts::containers::BucketLifecycle> {
+        let mut enc = Encoder::request(cat_wire::CMD_LIST);
+        cat_wire::encode_kind(&mut enc, Kind::Bucket);
+        cat_wire::encode_opt_string(&mut enc, Some(name))?;
+        let state = self
+            .connection
+            .message(cat_wire::PATH, enc, cat_wire::decode_lifecycle)?;
+        if let contracts::containers::BucketLifecycle::Active(c) = &state {
+            self.shared
+                .resolution
+                .record_containers(Kind::Bucket, std::slice::from_ref(c));
+        }
+        Ok(state)
+    }
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
         let mut enc = Encoder::request(cat_wire::CMD_LIST);
         cat_wire::encode_kind(&mut enc, kind);
+        cat_wire::encode_opt_string(&mut enc, None)?;
         let list = self.connection.message(cat_wire::PATH, enc, |d| {
             let count = d.u32()? as usize;
             if count > cat_wire::MAX_CATALOG_CONTAINERS {
@@ -242,6 +273,49 @@ impl Directory for CatalogClient {
         Ok(Box::new(lease))
     }
 
+    fn admit_bucket(&self, name: &str) -> Result<BucketAdmission> {
+        // A resolution alone is never an admission. Reuse only a live slot,
+        // otherwise obtain both fields from the same peer in one round trip.
+        let leases = &self.shared.leases;
+        if let Some(instance) = self.shared.resolution.get(Kind::Bucket, name)
+            && let Some(guard) = leases.try_fast_enter(instance.dataset)
+        {
+            return Ok(BucketAdmission {
+                instance,
+                guard: Box::new(guard),
+            });
+        }
+        let mut enc = Encoder::request(cat_wire::CMD_RESOLVE);
+        cat_wire::encode_kind(&mut enc, Kind::Bucket);
+        enc.string(name)?;
+        enc.u32(cat_wire::DEFAULT_LEASE_TTL_MS);
+        let requested_at = std::time::Instant::now();
+        let (instance, lease_id, ttl) = self.connection.message(cat_wire::PATH, enc, |d| {
+            let instance = BucketInstance {
+                dataset: cat_wire::decode_dataset(d)?,
+                revision: d.u64()?,
+                owner_generation: d.u64()?,
+            };
+            Ok((instance, d.u64()?, d.u32()?))
+        })?;
+        let lease = RemoteCatalogLease {
+            connection: self.connection.clone(),
+            requested_at,
+            lease_id,
+            released: false,
+        };
+        let guard =
+            leases.enter_with_grant(&self.connection, instance.dataset, Some((lease, ttl)))?;
+        self.shared.resolution.insert(Kind::Bucket, name, instance);
+        Ok(BucketAdmission {
+            instance,
+            guard: Box::new(guard),
+        })
+    }
+
+    fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
+        self.resolve_instance(Kind::Bucket, name)
+    }
     fn bucket(&self, name: &str) -> Result<DatasetId> {
         self.resolve(Kind::Bucket, name)
     }

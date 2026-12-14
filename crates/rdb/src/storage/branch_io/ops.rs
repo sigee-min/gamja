@@ -287,7 +287,7 @@ pub(crate) fn commit_at(
         {
             return Err(Error::conflict("inactive RDB branch"));
         }
-        let has_child = branch::view::has_live_child(&pre_snap, &bid)?;
+        let has_child = branch::view::needs_overlay_history(&pre_snap, &bid)?;
         let mut state = read_branch_state_snap(&pre_snap, &bid)?;
         let overlay_gen =
             contracts::branch_cow::next_history_generation(0, state.last_overlay_gen)?

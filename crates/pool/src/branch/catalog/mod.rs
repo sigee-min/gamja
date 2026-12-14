@@ -21,7 +21,6 @@ pub(crate) use pin_cache::{
 };
 #[cfg(test)]
 pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub(super) use query::read_internal_state_snap;
 pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 
 use super::overlay::BranchOverlayView;

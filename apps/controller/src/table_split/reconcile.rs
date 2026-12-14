@@ -198,7 +198,8 @@ pub fn reconcile_table_split(
         return Ok(false);
     };
 
-    if op.target_group.members.len() > 1
+    let replicated = binding::replicated(store, &op)?;
+    if replicated
         && matches!(
             op.phase,
             TableSplitPhase::Preparing | TableSplitPhase::Sealing
@@ -227,7 +228,7 @@ pub fn reconcile_table_split(
         .ok_or(Error::NotFound)?;
     let source_client = binding::client(consensus, &source, &source_agent)?;
 
-    if op.phase == TableSplitPhase::Aborting && op.target_group.members.len() > 1 {
+    if op.phase == TableSplitPhase::Aborting && replicated {
         // Restore service even while the replacement group is still converging.
         // Keep Aborting until the live target acknowledges idempotent cleanup.
         op.validate()?;

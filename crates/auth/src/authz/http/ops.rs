@@ -311,7 +311,7 @@ impl Authority {
         caller: CallerAuth,
         body: HttpExplainBody,
     ) -> Result<Response<Full<Bytes>>> {
-        let target_principal = resolve_target_principal(
+        let target_principal = resolve_explain_principal(
             caller.principal.as_ref(),
             body.role_arn.as_deref(),
             body.principal_arn.as_deref(),
@@ -327,7 +327,7 @@ impl Authority {
         let viewer = caller.principal;
         let res = self
             .run_authz_blocking(move || {
-                let mut req = AuthzRequest::new(&body.action, &body.resource);
+                let mut req = authorizer.control_plane_request(&body.action, &body.resource)?;
                 req.source_ip = body.source_ip;
                 req.secure_transport = body.secure_transport;
                 req.s3_prefix = body.s3_prefix.as_deref();
@@ -367,7 +367,7 @@ impl Authority {
                 return Err(Error::Unauthorized);
             }
         }
-        resolve_target_principal(
+        resolve_explain_principal(
             caller.principal.as_ref(),
             role_arn,
             None,
@@ -400,11 +400,7 @@ impl Authority {
         let target_principal = self.resolve_capability_target(caller, role_arn).await?;
         let authorizer = self.authorizer().clone();
         self.run_authz_blocking(move || {
-            let reqs: Vec<AuthzRequest<'_>> = checks
-                .iter()
-                .map(|(action, resource)| AuthzRequest::new(action, resource))
-                .collect();
-            authorizer.capabilities(&target_principal, &reqs)
+            authorizer.control_plane_capabilities(&target_principal, &checks)
         })
         .await
     }
@@ -510,17 +506,6 @@ pub(crate) fn build_session_principal(
 
 /// Build a target [`Principal`] for `Authorizer::explain` from role/assumed-role ARN, tags, and claims.
 pub fn resolve_explain_principal(
-    caller: Option<&Principal>,
-    role_arn: Option<&str>,
-    principal_arn: Option<&str>,
-    session_name: Option<&str>,
-    tags: BTreeMap<String, String>,
-    claims: BTreeMap<String, Vec<String>>,
-) -> Result<Principal> {
-    resolve_target_principal(caller, role_arn, principal_arn, session_name, tags, claims)
-}
-
-fn resolve_target_principal(
     caller: Option<&Principal>,
     role_arn: Option<&str>,
     principal_arn: Option<&str>,

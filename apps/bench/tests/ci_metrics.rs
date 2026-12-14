@@ -129,3 +129,36 @@ fn supports_filter_and_atomic_json_out_and_rejects_invalid_flags() {
         .unwrap();
     assert!(!bad_flag.status.success());
 }
+
+#[test]
+fn sqs_fixture_pins_the_persisted_queue_generation() {
+    use contracts::sqs::{CreateQueueReq, SqsPort};
+
+    let dir = tempfile::tempdir().unwrap();
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let engine = bench::ci_metrics::open_sqs_fixture(dir.path(), &format).unwrap();
+    let req = CreateQueueReq {
+        queue_name: "ci-metrics-q".into(),
+        ..Default::default()
+    };
+    bench::ci_metrics::build_current_thread_rt()
+        .unwrap()
+        .block_on(engine.create_queue(&req))
+        .unwrap();
+    let pk = sqs::catalog::SqsCatalog::queue_pk("root", &req.queue_name);
+    assert_eq!(
+        engine.queue_storage_key(&pk).unwrap(),
+        format!("{pk}#{:016x}", 1_234_567_890_123_456_789_u64)
+    );
+}
+
+#[test]
+fn rdb_and_preceding_stores_have_stable_distinct_pin_cache_keys() {
+    use bench::ci_metrics::StoreFixture::{Rdb, Sqs, Table, Volume};
+
+    for (fixture, id) in [(Volume, 1_u128), (Table, 2), (Sqs, 3), (Rdb, 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fixture.open(dir.path()).unwrap();
+        assert_eq!(store.id(), id.to_be_bytes());
+    }
+}

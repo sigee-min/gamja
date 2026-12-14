@@ -38,6 +38,7 @@ enum AbortBehavior {
 #[derive(Default)]
 struct MockState {
     actions: Vec<Arc<TransactWriteAction>>,
+    split: bool,
     commit_calls: usize,
     abort_calls: usize,
     prepared: Vec<(DecisionId, TransactId)>,
@@ -94,8 +95,11 @@ impl TablePort for MockParticipant {
     fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
         Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        assert!(req.client_request_token.is_none());
+        Ok(TransactWriteResp {
+            committed_at_ms: 42,
+        })
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
@@ -134,6 +138,12 @@ impl TablePort for MockParticipant {
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
         let mut state = self.state.lock();
         state.commit_calls += 1;
+        if state.split {
+            return Err(contracts::table::partition_out_of_split_range(
+                req.table_id,
+                2,
+            ));
+        }
         state.held_locks.remove(&(req.tx_id, req.partition_id));
         Ok(())
     }
@@ -161,6 +171,7 @@ impl TablePort for MockParticipant {
 type Routes = Vec<(PartitionId, Arc<dyn TablePort>)>;
 
 struct StaticResolver {
+    split: Option<(Arc<MockParticipant>, Arc<MockParticipant>)>,
     attempts: Mutex<Vec<u64>>,
     lose_decision_reply: std::sync::atomic::AtomicBool,
     decisions: Arc<TestDecisions>,
@@ -172,6 +183,7 @@ struct StaticResolver {
 impl StaticResolver {
     fn new(ports: Routes) -> Self {
         Self {
+            split: None,
             ports,
             refreshed: None,
             attempts: Default::default(),
@@ -192,6 +204,22 @@ impl DecisionPort for StaticResolver {
             self.attempts.lock().push(r.attempt);
         }
         let reply = self.decisions.decision(request)?;
+        if matches!(
+            request,
+            DecisionRequest::Decide {
+                outcome: Outcome::Commit,
+                ..
+            }
+        ) && let Some((old, promoted)) = &self.split
+        {
+            assert!(
+                matches!(&reply, DecisionReply::Record(r) if r.decision == Some(Outcome::Commit))
+            );
+            let mut state = old.state.lock();
+            assert_eq!(state.commit_calls, 0);
+            state.split = true;
+            promoted.state.lock().held_locks = std::mem::take(&mut state.held_locks);
+        }
         if matches!(request, DecisionRequest::Decide { .. })
             && self.lose_decision_reply.swap(false, Ordering::SeqCst)
         {
@@ -205,7 +233,11 @@ impl Tx2pcResolver for StaticResolver {
         &self,
         req: &TransactWriteReq,
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
-        let ports = if self.refresh_count() == 0 {
+        let split = self
+            .split
+            .as_ref()
+            .is_some_and(|(old, _)| old.state.lock().split);
+        let ports = if self.refresh_count() == 0 && !split {
             &self.ports
         } else {
             self.refreshed.as_ref().unwrap_or(&self.ports)
@@ -215,7 +247,10 @@ impl Tx2pcResolver for StaticResolver {
             .iter()
             .enumerate()
             .map(|(index, (pid, port))| ResolvedTxAction {
-                group: None,
+                group: self
+                    .split
+                    .as_ref()
+                    .map(|_| contracts::replication::ReplicaGroupId([1; 16])),
                 index,
                 table_id: TableId(42),
                 partition_id: *pid,
@@ -223,6 +258,17 @@ impl Tx2pcResolver for StaticResolver {
                 port: Arc::clone(port),
             })
             .collect())
+    }
+
+    fn delivery_port(
+        &self,
+        p: Participant,
+        group: contracts::replication::ReplicaGroupId,
+    ) -> Option<Arc<dyn TablePort>> {
+        assert_eq!(self.refresh_count(), 1);
+        assert_eq!(p.partition, PartitionId(1));
+        assert_eq!(group, contracts::replication::ReplicaGroupId([1; 16]));
+        Some(self.split.as_ref()?.1.clone())
     }
 
     fn refresh_directory(&self, _table_id: TableId) {
@@ -360,6 +406,41 @@ fn lost_decision_reply_defers_all_delivery_and_replay_skips_prepare() {
     }
 }
 
+thread_local! {
+    pub(super) static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn digest_is_only_computed_for_reservations() {
+    for local in [true, false] {
+        for tokenized in [true, false] {
+            let mut req = three_item_req("route");
+            if !tokenized {
+                req.client_request_token = None;
+            }
+            let peer = MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok);
+            let resolver = StaticResolver::new(
+                (1..=3)
+                    .map(|i| {
+                        (
+                            PartitionId(if local { 1 } else { i }),
+                            peer.clone() as Arc<dyn TablePort>,
+                        )
+                    })
+                    .collect(),
+            );
+            DIGEST_CALLS.set(0);
+            let resp = Table2pcCoordinator::execute(&resolver, &req).unwrap();
+            let reserved = tokenized || !local;
+            assert_eq!(DIGEST_CALLS.get(), usize::from(reserved));
+            assert_eq!(resolver.attempts.lock().len(), usize::from(reserved));
+            if !reserved {
+                assert_eq!(resp.committed_at_ms, 42);
+            }
+        }
+    }
+}
+
 #[test]
 fn automatic_refresh_preserves_identity_and_advances_each_action() {
     for tokenized in [true, false] {
@@ -380,7 +461,9 @@ fn automatic_refresh_preserves_identity_and_advances_each_action() {
         if !tokenized {
             req.client_request_token = None;
         }
+        DIGEST_CALLS.set(0);
         Table2pcCoordinator::execute(&resolver, &req).unwrap();
+        assert_eq!(DIGEST_CALLS.get(), 1);
         assert_eq!(resolver.refresh_count(), 1);
         assert_eq!(*resolver.attempts.lock(), [1, 2]);
         assert_eq!(moved.snapshot(), (1, 0, 1, 0));
@@ -610,4 +693,131 @@ fn large_puts_share_allocations_through_reordered_failure_and_retry() {
         assert_eq!(buffers.len(), count);
         assert_eq!(buffers.values().sum::<usize>(), count * BYTES);
     }
+}
+
+#[test]
+fn streaming_digest_matches_buffered_wire_at_boundaries() -> Result<()> {
+    use contracts::table::{
+        KeyScalar, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS, MAX_WIRE_FRAME_BYTES, TableKey,
+        encode_transact_action_into, hash_transact_write_req,
+    };
+    use model::binary::{BinaryWriter, Endian, Magic};
+
+    let delete = Arc::new(TransactWriteAction::Delete {
+        table_id: TableId(42),
+        key: TableKey {
+            pk: KeyScalar::String("delete".into()),
+            sk: None,
+        },
+        condition: None,
+    });
+    for count in [0, 1, 2, MAX_TRANSACT_WRITE_ITEMS] {
+        let mut items = vec![delete.clone(); count];
+        if let Some(first) = items.first_mut() {
+            *first = put_action(&"a".repeat(399 * 1024));
+        }
+        for token in [
+            None,
+            Some("x".into()),
+            Some("é".repeat(MAX_REQ_TOKEN_BYTES / 2)),
+        ] {
+            let req = TransactWriteReq {
+                items: items.clone(),
+                client_request_token: token,
+            };
+            // Frozen pre-streaming layout, including the per-action frame lengths.
+            let mut wire = BinaryWriter::new();
+            wire.write_bytes(&Magic::TableTxReqHash.as_6());
+            wire.write_opt_str_u16(
+                req.client_request_token.as_deref(),
+                MAX_REQ_TOKEN_BYTES,
+                "client_request_token",
+                Endian::Big,
+            )?;
+            wire.write_len_u32(
+                count,
+                MAX_TRANSACT_WRITE_ITEMS,
+                "transact_write_items",
+                Endian::Big,
+            )?;
+            for action in &req.items {
+                let mut frame = Vec::new();
+                encode_transact_action_into(action, &mut frame)?;
+                wire.write_bytes_u32(
+                    &frame,
+                    MAX_WIRE_FRAME_BYTES,
+                    "transact_write_action",
+                    Endian::Big,
+                )?;
+            }
+            assert_eq!(
+                hash_transact_write_req(&req)?,
+                model::ChunkId::from_bytes(wire.as_bytes()).0
+            );
+        }
+    }
+    let mut invalid = three_item_req(&"x".repeat(MAX_REQ_TOKEN_BYTES + 1));
+    assert!(hash_transact_write_req(&invalid).is_err());
+    invalid.client_request_token = None;
+    invalid.items.resize(MAX_TRANSACT_WRITE_ITEMS + 1, delete);
+    assert!(hash_transact_write_req(&invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn split_after_decision_delivers_to_promoted_source_once() {
+    for lose_reply in [false, true] {
+        check_split_delivery(lose_reply);
+    }
+}
+
+fn check_split_delivery(lose_reply: bool) {
+    let peer = || MockParticipant::new(PrepareBehavior::Ok, AbortBehavior::Ok);
+    let old = peer();
+    let promoted = peer();
+    let upper = peer();
+    let siblings = [peer(), peer(), peer()];
+    let mut routes: Routes = vec![(PartitionId(1), old.clone())];
+    for (i, sibling) in siblings.iter().enumerate() {
+        routes.push((PartitionId(i as u64 + 2), sibling.clone()));
+    }
+    let mut resolver = StaticResolver::new(routes.clone());
+    resolver.split = Some((old.clone(), promoted.clone()));
+    // The key now maps to the new upper partition. Its prepared action
+    // remains on the original partition, under a new primary.
+    routes[0] = (PartitionId(5), upper.clone());
+    resolver.refreshed = Some(routes);
+    let mut req = three_item_req("post-decision-split");
+    req.items.push(put_action("d"));
+    if lose_reply {
+        resolver.lose_decision_reply.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            Table2pcCoordinator::execute(&resolver, &req),
+            Err(Tx2pcError::OutcomeUnknown(_))
+        ));
+        assert_eq!(promoted.snapshot(), (0, 0, 0, 1));
+    }
+    let first = Table2pcCoordinator::execute(&resolver, &req).unwrap();
+    let replay = Table2pcCoordinator::execute(&resolver, &req).unwrap();
+    assert_eq!(first.committed_at_ms, replay.committed_at_ms);
+    assert_eq!(resolver.refresh_count(), 1);
+    assert_eq!(old.snapshot(), (1, usize::from(!lose_reply), 0, 0));
+    assert_eq!(promoted.snapshot(), (0, 1, 0, 0));
+    assert_eq!(upper.snapshot(), (0, 0, 0, 0));
+    for sibling in siblings {
+        assert_eq!(sibling.snapshot(), (1, 1, 0, 0));
+    }
+    let (id, action) = old.state.lock().prepared[0];
+    let DecisionReply::Record(record) = resolver.decision(&DecisionRequest::Lookup(id)).unwrap()
+    else {
+        panic!("missing decision")
+    };
+    assert_eq!(record.decision, Some(Outcome::Commit));
+    assert_eq!(record.reservation.attempt, 1);
+    assert!(record.settled());
+    assert!(record.acknowledged.contains(&Participant {
+        table: TableId(42),
+        partition: PartitionId(1),
+        action
+    }));
 }

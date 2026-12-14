@@ -28,10 +28,7 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
     let marker = storage::ensure_repo(state, repo)?;
 
     for _ in 0..8 {
-        let counters = storage::counters(state)?;
-        if counters.uploads >= state.config.max_uploads {
-            return Err(Error::busy());
-        }
+        storage::quota_stripes::check_upload_slot(state)?;
         let id = wire::id()?;
         let value = Upload {
             binding: Binding {
@@ -52,11 +49,7 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
         };
         match storage::create_upload_tx(state, &key(&id), &value, state.config.max_uploads) {
             Ok(()) => return Ok(value),
-            Err(error) if matches!(error.status, 409) => {
-                if storage::counters(state)?.uploads >= state.config.max_uploads {
-                    return Err(Error::busy());
-                }
-            }
+            Err(error) if error.status == 409 => continue,
             Err(error) => return Err(error),
         }
     }

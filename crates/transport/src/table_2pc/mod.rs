@@ -127,6 +127,16 @@ pub trait Tx2pcResolver: contracts::table::decision::DecisionPort {
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError>;
 
     fn refresh_directory(&self, _table_id: TableId) {}
+
+    /// Reopen the original prepared partition on its current primary.
+    /// Local shard resolvers have no remote primary to refresh.
+    fn delivery_port(
+        &self,
+        _participant: contracts::table::decision::Participant,
+        _group: contracts::replication::ReplicaGroupId,
+    ) -> Option<Arc<dyn TablePort>> {
+        None
+    }
 }
 
 /// Extracts and validates the primary [`TableKey`] targeted by `action` against `schema`.
@@ -179,10 +189,7 @@ impl Table2pcCoordinator {
         req.validate_with_limit(max_item_bytes)
             .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
 
-        let req_digest = hash_transact_write_req(req)
-            .map_err(|e| Tx2pcError::Validation(format!("invalid transaction payload: {e}")))?;
-
-        Self::execute_with_refresh(resolver, req, base_tx_for_request(req)?, req_digest, None)
+        Self::execute_with_refresh(resolver, req, base_tx_for_request(req)?, None)
     }
 
     /// Even a co-located guarded request uses the common reservation here.
@@ -195,7 +202,7 @@ impl Table2pcCoordinator {
     ) -> Result<()> {
         req.validate_with_limit(limit)?;
         let (base, digest) = contracts::table::decision::guarded_identity(req, before_ms)?;
-        Self::execute_with_refresh(resolver, req, base, digest, Some(before_ms))
+        Self::execute_with_refresh(resolver, req, base, Some((digest, before_ms)))
             .map(drop)
             .map_err(Tx2pcError::into_model_error)
     }
@@ -233,20 +240,21 @@ impl Table2pcCoordinator {
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
         base: TransactId,
-        req_digest: [u8; 32],
-        commit_before_ms: Option<u64>,
+        guarded: Option<([u8; 32], u64)>,
     ) -> std::result::Result<TransactWriteResp, Tx2pcError> {
         // Even a request without a client token has one identity across refreshes.
         let mut attempt = phases::Attempt::initial(base);
-        match Self::execute_once(resolver, req, &mut attempt, req_digest, commit_before_ms) {
-            Ok(resp) => Ok(resp),
+        let (mut digest, before_ms) = guarded.unzip();
+        let mut execute =
+            || Self::execute_once(resolver, req, &mut attempt, &mut digest, before_ms);
+        match execute() {
             Err(Tx2pcError::PartitionMoved(tables)) => {
                 for tid in tables {
                     resolver.refresh_directory(tid);
                 }
-                Self::execute_once(resolver, req, &mut attempt, req_digest, commit_before_ms)
+                execute()
             }
-            Err(err) => Err(err),
+            result => result,
         }
     }
 
@@ -254,7 +262,7 @@ impl Table2pcCoordinator {
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
         attempt: &mut phases::Attempt,
-        req_digest: [u8; 32],
+        req_digest: &mut Option<[u8; 32]>,
         commit_before_ms: Option<u64>,
     ) -> std::result::Result<TransactWriteResp, Tx2pcError> {
         let resolved = resolver.resolve_actions(req)?;
@@ -282,10 +290,23 @@ impl Table2pcCoordinator {
             };
         }
 
+        // A directory refresh reuses the original reservation identity.
+        let digest = match *req_digest {
+            Some(digest) => digest,
+            None => {
+                #[cfg(test)]
+                tests::DIGEST_CALLS.set(tests::DIGEST_CALLS.get() + 1);
+                let digest = hash_transact_write_req(req).map_err(|e| {
+                    Tx2pcError::Validation(format!("invalid transaction payload: {e}"))
+                })?;
+                *req_digest = Some(digest);
+                digest
+            }
+        };
         phases::coordinate(
             resolver,
             attempt,
-            req_digest,
+            digest,
             req,
             &resolved,
             commit_before_ms,

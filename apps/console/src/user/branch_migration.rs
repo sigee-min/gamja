@@ -156,6 +156,13 @@ impl MigrationPass {
                 );
                 continue;
             };
+            // The catalog synthesizes main. It can never accept an owner, even
+            // when both legacy fields are otherwise valid.
+            if branch_id.is_main() {
+                self.unresolved = true;
+                metrics.conflict_total.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let Some(owner) = parse_legacy_owner_bytes(&raw_owner) else {
                 self.unresolved = true;
                 metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
@@ -349,6 +356,45 @@ mod tests {
             as_of: None,
             owner: None,
         })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reserved_main_does_not_starve_later_owners_after_restart() -> Result<()> {
+        let owners = Arc::new(InMemoryOwnerStateBackend::default());
+        let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
+            BranchFrameFormat::Gjbr02,
+        ));
+        seed_branch(&branches, "z")?;
+        for id in ["main", "z"] {
+            owners.save_legacy_branch_owner(id, b"alice")?;
+        }
+        for expected in [1, 0] {
+            let ops = test_user_ops(None)
+                .await
+                .with_branch_catalog(branches.clone())
+                .with_owner_state_backend(owners.clone());
+            assert_eq!(
+                ops.run_branch_owner_migration().await?,
+                MigrationOutcome::Unresolved
+            );
+            let metrics = ops.branch_migration_metrics.snapshot();
+            assert_eq!(
+                (metrics.adopted_total, metrics.deleted_total),
+                (expected, expected)
+            );
+            assert_eq!(metrics.conflict_total, 1);
+            assert_eq!(
+                owners.find_legacy_branch_owner("main")?,
+                Some(b"alice".to_vec())
+            );
+            assert_eq!(owners.find_legacy_branch_owner("z")?, None);
+            assert_eq!(
+                branches.get_branch(&BranchId::parse("z")?)?.owner,
+                Some(BranchOwner::parse("alice")?)
+            );
+            assert!(!owners.branch_owner_migration_done()?);
+        }
         Ok(())
     }
 

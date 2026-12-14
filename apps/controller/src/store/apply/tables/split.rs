@@ -60,8 +60,8 @@ fn split_groups(
         return Ok(None);
     }
     let target = target.ok_or_else(|| ApplyRejection::conflict("missing live split target"))?;
-    if !binding::eligible(&source)
-        || !binding::eligible(&target)
+    if !source.is_quorum_group()
+        || !target.is_quorum_group()
         || !binding::successor(&op.target_group, &target)
     {
         return Err(ApplyRejection::conflict("invalid replicated split topology").into());
@@ -76,6 +76,16 @@ fn split_groups(
     drop(groups);
     let agents = tx.open_table(AGENTS_TABLE.def())?;
     for group in [&source, &target] {
+        if group.members.len() == 1 {
+            // A lone heartbeat from a larger group is insufficient.
+            crate::store::platform_ownership::verify_group(group, |id| {
+                Ok(AGENTS_TABLE
+                    .get_from(&agents, id.as_bytes().as_slice())?
+                    .map(std::sync::Arc::new))
+            })
+            .map_err(|_| ApplyRejection::conflict("unconfirmed single-member split group"))?;
+            continue;
+        }
         for &id in &group.members {
             if !AGENTS_TABLE
                 .get_from(&agents, id.as_bytes().as_slice())?
@@ -215,12 +225,18 @@ pub(super) fn apply_split_transition(
         None if op.phase != TableSplitPhase::Purging => {
             // Serialize the decision with FlipPartitionDirectory. A promotion alone
             // is resumable and cannot authorize abandoning a replicated transfer.
-            if op.target_group.members.len() > 1 && op.phase != TableSplitPhase::Aborting {
+            if op.phase != TableSplitPhase::Aborting {
                 let groups = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
                 let target = REPLICA_GROUPS_TABLE
-                    .get_from(&groups, op.target_group.group_id.as_bytes().as_slice())?
-                    .ok_or_else(|| ApplyRejection::conflict("missing split target"))?;
-                if crate::store::same_membership(&op.target_group.members, &target.members) {
+                    .get_from(&groups, op.target_group.group_id.as_bytes().as_slice())?;
+                if target.is_none()
+                    && (op.source_group.members.len() != 1 || op.target_group.members.len() != 1)
+                {
+                    return Err(ApplyRejection::conflict("missing split target").into());
+                }
+                if target.is_some_and(|target| {
+                    crate::store::same_membership(&op.target_group.members, &target.members)
+                }) {
                     return Err(
                         ApplyRejection::conflict("split target membership unchanged").into(),
                     );

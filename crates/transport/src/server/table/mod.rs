@@ -2,6 +2,7 @@
 //! using strict `GJTB01` / `GJTBS1` binary framing bounded by `MemoryReserve`.
 
 mod admin;
+mod decision;
 mod op;
 mod platform;
 mod split;
@@ -66,6 +67,7 @@ pub struct TableServices {
     pub directory: Option<Arc<dyn PartitionDirectoryPort>>,
     pub split: Option<Arc<dyn TableSplitPort>>,
     pub platform_ensure: Option<Arc<dyn PlatformTableEnsurePort>>,
+    pub gateway_decisions: Option<Arc<dyn contracts::table::decision::DecisionPort>>,
     pub ddl: Option<Arc<dyn TableDdlPort>>,
 }
 
@@ -79,6 +81,7 @@ impl TableServices {
             directory: None,
             split: None,
             platform_ensure: None,
+            gateway_decisions: None,
             ddl: None,
         }
     }
@@ -96,6 +99,7 @@ impl TableServices {
             directory: None,
             split: None,
             platform_ensure: None,
+            gateway_decisions: None,
             ddl: None,
         }
     }
@@ -127,6 +131,14 @@ impl TableServices {
 
     pub fn with_platform_ensure(mut self, ensure: Arc<dyn PlatformTableEnsurePort>) -> Self {
         self.platform_ensure = Some(ensure);
+        self
+    }
+
+    pub fn with_gateway_decisions(
+        mut self,
+        decisions: Arc<dyn contracts::table::decision::DecisionPort>,
+    ) -> Self {
+        self.gateway_decisions = Some(decisions);
         self
     }
 
