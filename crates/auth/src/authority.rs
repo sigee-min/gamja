@@ -94,7 +94,15 @@ impl Authority {
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
         sts::migrate_persisted_sts_roles(records.clone()).await?;
-        let auth = Self::assemble(tables, config, records, master, policy_gen).await?;
+        let auth = Self::assemble(
+            tables,
+            config,
+            records,
+            master,
+            policy_gen,
+            Arc::new(model::time::SystemClock),
+        )
+        .await?;
         auth.recover_workload_registry().await?;
         let idp_dir = Arc::clone(&auth.idp_directory);
         auth.run_state_blocking("SCIM lookup index backfill worker failed", move || {
@@ -110,6 +118,7 @@ impl Authority {
         records: AuthTable,
         master: [u8; 32],
         policy_gen: u64,
+        clock: Arc<dyn model::time::Clock>,
     ) -> Result<Arc<Self>> {
         let idp_oidc = Arc::new(oidc::IdpOidcStore::new(
             tables.clone(),
@@ -131,7 +140,7 @@ impl Authority {
             config.ports.authz_denial_sink.clone(),
             config.ports.authz_denial_record_sink.clone(),
         );
-        let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
+        let last_security_sync_ms = Arc::new(AtomicU64::new(clock.now_ms()));
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
         let local_authz_epochs = authz_store.local_epochs_handle();
         let trusted_local_issuers = Arc::new(RwLock::new(BTreeSet::new()));
@@ -149,6 +158,8 @@ impl Authority {
                     .saturating_mul(1_000),
                 config.authz.effective_cache_bytes,
             )
+            // Install the clock before attaching the shared freshness watermark.
+            .with_clock(clock)
             .with_shared_epochs(
                 last_security_sync_ms.clone(),
                 local_revocation_epoch.clone(),

@@ -10,6 +10,7 @@ use contracts::{
     auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     containers::{Container, Create, Directory, Kind as ContainerKind},
     events::CloudEvent,
+    stack_rpc::mutation::{ServiceCall, ServiceOwner, ServiceReply},
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
@@ -421,7 +422,7 @@ fn start_agent_with_tables(
     outbox: Arc<MemAutoRag>,
     objects: Arc<PrincipalRecordingObjects>,
     mtls: &TestMtls,
-    boundary: Arc<gateway_kit::http::test_support::stack::Boundary>,
+    boundary: Arc<dyn ServiceOwner>,
 ) -> Result<ServerHandle> {
     let objs = ObjectServices::scoped()
         .with_scope("user", objects as Arc<dyn contracts::ObjectService>)
@@ -479,6 +480,25 @@ impl Harness {
         adjust: impl FnOnce(&mut S3GatewayConfig),
         seed: impl FnOnce(&auth::Authority) -> Result<()>,
     ) -> Result<Self> {
+        Self::start_with_clock(
+            buckets,
+            delay,
+            adjust,
+            seed,
+            Arc::new(model::time::SystemClock),
+            |owner| owner,
+        )
+        .await
+    }
+
+    async fn start_with_clock(
+        buckets: &[&str],
+        delay: Duration,
+        adjust: impl FnOnce(&mut S3GatewayConfig),
+        seed: impl FnOnce(&auth::Authority) -> Result<()>,
+        clock: Arc<dyn model::time::Clock>,
+        wrap: impl FnOnce(Arc<dyn ServiceOwner>) -> Arc<dyn ServiceOwner>,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let tables = Arc::new(MemTable::new());
         let platform = PlatformTableClient::from_unified(Arc::clone(&tables));
@@ -508,7 +528,7 @@ impl Harness {
             Arc::clone(&outbox),
             Arc::clone(&objects),
             &mtls,
-            boundary.clone(),
+            wrap(boundary.clone()),
         )?;
         let mut cfg = base_cfg(
             &dir.path().join("spool"),
@@ -516,7 +536,7 @@ impl Harness {
             &mtls.client_tls_dir,
         );
         adjust(&mut cfg);
-        let gw = S3GatewayNode::start(cfg).await?;
+        let gw = S3GatewayNode::start_with_clock(cfg, clock).await?;
         let console_tables = transport::AgentPool::direct(
             transport::AgentEndpoint::direct(agent.address()),
             transport::AgentPoolConfig::mtls(&mtls.ca, &mtls.console_cert, &mtls.console_key)?,
@@ -720,11 +740,80 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         SignedCall, h2_send, signed_h2_request,
         stack::{Change, context},
     };
+    use model::time::Clock;
     use std::sync::atomic::Ordering::SeqCst;
-    let h = Harness::start(&["orders"], Duration::ZERO, |cfg| {
-        cfg.base.plane_isolation = Some(gateway_kit::http::test_support::single_slot_planes());
-    })
-    .await?;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    struct FixtureClock(AtomicU64);
+    impl Clock for FixtureClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(SeqCst)
+        }
+    }
+
+    struct RecoveryBoundary {
+        inner: Arc<dyn ServiceOwner>,
+        clock: Arc<FixtureClock>,
+        expire: Arc<AtomicBool>,
+    }
+    impl ServiceOwner for RecoveryBoundary {
+        fn execute(&self, call: ServiceCall) -> Result<ServiceReply> {
+            if matches!(call.effect, contracts::stack_rpc::mutation::Effect::Recover) {
+                // The real wall clock has already passed this evidence's second.
+                // Sampling it anywhere on the recovery path would reject a live proof.
+                let guards = &call.evaluation.guards;
+                guards.check_deadline(self.clock.as_ref())?;
+                assert!(matches!(
+                    guards.check_deadline(&model::time::SystemClock),
+                    Err(Error::Unauthorized)
+                ));
+                if self.expire.swap(false, SeqCst) {
+                    // Cross the IAM second after authorization, before the gateway
+                    // receives the reply. Check both edges against this exact proof.
+                    let deadline = (self.clock.now_secs() + 1) * 1000;
+                    self.clock.0.store(deadline - 1, SeqCst);
+                    guards.check_deadline(self.clock.as_ref())?;
+                    self.clock.0.store(deadline, SeqCst);
+                    assert!(matches!(
+                        guards.check_deadline(self.clock.as_ref()),
+                        Err(Error::Unauthorized)
+                    ));
+                }
+            }
+            self.inner.execute(call)
+        }
+    }
+
+    let clock = Arc::new(FixtureClock(AtomicU64::new((now_secs() - 10) * 1000 - 1)));
+    let expire = Arc::new(AtomicBool::new(false));
+    let (controlled, system) = tokio::join!(
+        Harness::start_with_clock(
+            &["orders"],
+            Duration::ZERO,
+            |cfg| {
+                cfg.base.plane_isolation =
+                    Some(gateway_kit::http::test_support::single_slot_planes());
+            },
+            |_| Ok(()),
+            clock.clone(),
+            |inner| Arc::new(RecoveryBoundary {
+                inner,
+                clock: clock.clone(),
+                expire: expire.clone()
+            })
+        ),
+        Harness::start(&["demo"], Duration::ZERO, |_| {})
+    );
+    let h = controlled?;
+    let system = system?;
+    let system_clock = system.gw.authority().authorizer().clock();
+    let before = model::time::now_ms();
+    let sampled = system_clock.now_ms();
+    assert!((before..=model::time::now_ms()).contains(&sampled));
+    assert_eq!(
+        h.gw.authority().authorizer().clock().now_ms(),
+        clock.now_ms()
+    );
     let plane = h.gw.plane();
     let reads = || h.catalog.1.load(SeqCst);
     h.boundary.prepare()?;
@@ -931,6 +1020,13 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         } else {
             "/orders?policy"
         };
+        expire.store(true, SeqCst);
+        let expired = h2_send(&h.edge_tls, h.gw.s3_addr(), read(path)).await;
+        assert!(!expire.load(SeqCst));
+        assert_eq!(expired.status(), http::StatusCode::FORBIDDEN);
+        assert_eq!(h.boundary.committed.load(SeqCst), index + 1);
+        assert_eq!(plane.snapshot().control.inflight, 0);
+        // A fresh authorization in the next second succeeds.
         let before = reads();
         let response = h2_send(&h.edge_tls, h.gw.s3_addr(), read(path)).await;
         assert_eq!(reads(), before + 1);
@@ -1003,6 +1099,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         assert_eq!(h.boundary.committed.load(SeqCst), 3);
     }
     assert_eq!(h.catalog.bucket("orders")?, DatasetId(11));
+    system.shutdown().await?;
     h.shutdown().await
 }
 

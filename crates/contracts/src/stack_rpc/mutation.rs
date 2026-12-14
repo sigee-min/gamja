@@ -353,8 +353,8 @@ pub trait ServiceOwner: Send + Sync {
 }
 
 impl EpochGuards {
-    pub fn check_deadline(&self) -> Result<()> {
-        if model::time::now_ms() >= self.deadline
+    pub fn check_deadline(&self, clock: &dyn model::time::Clock) -> Result<()> {
+        if clock.now_ms() >= self.deadline
             || [
                 self.policy,
                 self.resource,
@@ -367,4 +367,24 @@ impl EpochGuards {
         }
         Ok(())
     }
+}
+
+#[test]
+fn serialized_deadline_resamples_the_verifying_clock() -> Result<()> {
+    struct Fixed(u64);
+    impl model::time::Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+    let proof = EpochGuards::new(Some(1), Some(2), None, None, 1000)?;
+    let bytes = super::encode(&proof)?;
+    let restored: EpochGuards = super::decode(&bytes)?;
+    restored.check_deadline(&Fixed(999))?;
+    assert!(matches!(
+        restored.check_deadline(&Fixed(1000)),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(super::encode(&restored)?, bytes);
+    Ok(())
 }

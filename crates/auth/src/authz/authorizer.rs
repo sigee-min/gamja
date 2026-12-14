@@ -102,6 +102,10 @@ impl Authorizer {
         }
     }
 
+    pub fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         let now_ms = clock.now_ms();
         self.clock = clock;

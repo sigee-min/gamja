@@ -229,7 +229,7 @@ async fn live_allow_is_fenced_by_each_epoch_and_key_revocation() -> Result<()> {
             worm_lock_id: None,
         },
         incident_id: "deployment".into(),
-        quarantined_at_ms: now_ms(),
+        quarantined_at_ms: model::time::now_ms(),
         quarantined_by: "controller".into(),
     };
     tables

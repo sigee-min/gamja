@@ -36,6 +36,7 @@ pub fn open_readonly_gateway_authority(
         metrics_bind,
         security_max_staleness_secs,
         auth_cfg,
+        Arc::new(model::time::SystemClock),
     )?;
     Ok((probes, async move {
         let (authority, _, tracker) = start.await?;
@@ -77,6 +78,7 @@ pub fn open_readonly_gateway_authority_with_tables(
     metrics_bind: Option<SocketAddr>,
     security_max_staleness_secs: u64,
     auth_cfg: auth::Config,
+    clock: Arc<dyn model::time::Clock>,
 ) -> Result<(
     GatewayProbes,
     impl Future<Output = Result<BoundAuthority>> + Send,
@@ -89,7 +91,9 @@ pub fn open_readonly_gateway_authority_with_tables(
             let mut config = Box::new(auth_cfg);
             let mut backoff = ExponentialBackoff::from_millis(50, 1_000);
             loop {
-                match Authority::open_readonly_classified(tables.clone(), config).await? {
+                match Authority::open_readonly_classified(tables.clone(), config, clock.clone())
+                    .await?
+                {
                     ReadonlyAuthorityOpen::Ready(authority) => return Ok((authority, tables)),
                     ReadonlyAuthorityOpen::NotInitialized(retry_config) => config = retry_config,
                 }
@@ -511,6 +515,7 @@ mod tests {
             Authority::open_readonly_classified(
                 fn_pool_cold.platform_tables(),
                 Box::new(make_cfg()?),
+                Arc::new(model::time::SystemClock),
             ),
         )
         .await

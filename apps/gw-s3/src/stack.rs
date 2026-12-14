@@ -170,7 +170,9 @@ impl s3::bucket::StackPort for StackS3 {
                 })
                 .await
                 .map_err(Error::backend)??;
-                call.evaluation.guards.check_deadline()?;
+                call.evaluation
+                    .guards
+                    .check_deadline(self.authority.authorizer().clock())?;
                 reply
             }
             ServiceReply::Missing if recover => reply,

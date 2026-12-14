@@ -42,7 +42,7 @@ impl ServiceOwner for Owners {
             region: &e.region,
             guards: e.guards,
         };
-        scope.guards.check_deadline()?;
+        scope.guards.check_deadline(&model::time::SystemClock)?;
         let kind = match c.kind {
             Kind::Table if !is_platform_table_name(&c.name) => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
@@ -64,7 +64,7 @@ impl ServiceOwner for Owners {
         };
         let svc = &self.registry;
         let prior = svc.replay(&scope, &c.lease, &intent).map_err(unknown)?;
-        scope.guards.check_deadline()?;
+        scope.guards.check_deadline(&model::time::SystemClock)?;
         if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
             return self.bucket(&scope, &c, &intent, request.effect, prior);
         }
@@ -104,7 +104,7 @@ impl ServiceOwner for Owners {
                     }
                     _ => return Err(Error::Unauthorized),
                 };
-                scope.guards.check_deadline()?;
+                scope.guards.check_deadline(&model::time::SystemClock)?;
                 return Ok(ServiceReply::Recovered {
                     incarnation: id.0,
                     binding,
@@ -248,7 +248,7 @@ impl Owners {
             } else {
                 bucket.revision
             };
-            scope.guards.check_deadline()?;
+            scope.guards.check_deadline(&model::time::SystemClock)?;
             return Ok(ServiceReply::Recovered {
                 incarnation: id.0,
                 revision,
