@@ -1,15 +1,13 @@
 //! Hash commands: `HGET`, `HSET`, `HMGET`, `HGETALL`, `HDEL`, `HINCRBY`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bytes::Bytes;
 use contracts::table::{
     AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction,
 };
 
-use super::schema::{
-    self, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
-};
+use super::schema::{self, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyType, Keyspace, MAX_CMD_KEYS};
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
@@ -264,102 +262,7 @@ pub(super) fn cmd_hgetall(
 
 /// `HDEL key field [field ...]`
 pub fn cmd_hdel(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() < 2 {
-        return arity_err("HDEL");
-    }
-    let fields = &args[1..];
-    if fields.len() > MAX_CMD_KEYS {
-        return RespValue::error(format!("ERR too many fields (max {MAX_CMD_KEYS})"));
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-
-    let mut seen = HashSet::with_capacity(fields.len());
-    let mut unique: Vec<&[u8]> = Vec::with_capacity(fields.len());
-    for f in fields {
-        if let Err(e) = schema::hash_sk(0, f) {
-            return e;
-        }
-        if seen.insert(f.as_ref()) {
-            unique.push(f.as_ref());
-        }
-    }
-
-    match hdel_atomic(engine, ks, &args[0], &pk, &unique) {
-        Ok(n) => RespValue::integer(n as i64),
-        Err(e) => e,
-    }
-}
-
-fn hdel_atomic(
-    engine: &KvEngine,
-    ks: &Keyspace,
-    raw_key: &[u8],
-    pk: &str,
-    operands: &[&[u8]],
-) -> Result<u64, RespValue> {
-    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let Some(prev) = engine
-            .get_collection_meta(pk)?
-            .filter(|m| m.is_live(engine.now_ms()))
-        else {
-            return Ok(0);
-        };
-        if prev.kind != KeyType::Hash {
-            return Err(RespValue::error(ERR_WRONGTYPE));
-        }
-
-        let mut keys = Vec::with_capacity(operands.len());
-        for &f in operands {
-            let sk = schema::hash_sk(prev.version, f)?;
-            keys.push(schema::table_key(pk.to_owned(), sk));
-        }
-        let existing = engine.batch_get_field_keys(&keys)?;
-        if existing.is_empty() {
-            if !engine.collection_unchanged(pk, Some(&prev))? {
-                continue;
-            }
-            return Ok(0);
-        }
-
-        let removed = existing.len() as u64;
-        let mut next = prev.clone();
-        next.len = next.len.saturating_sub(removed);
-        next.rev = KeyMeta::next_rev(Some(&prev));
-
-        let mut actions = Vec::with_capacity(existing.len() + 2);
-        for item in existing {
-            if let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) {
-                actions.push(TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: schema::table_key(pk.to_owned(), sk.clone()),
-                    condition: None,
-                });
-            }
-        }
-        if next.len == 0 {
-            let publication = engine.publication(pk, Some(&prev), false)?;
-            publication.retire(engine, pk, &mut actions);
-            let idx = schema::key_index_key(ks, raw_key)?;
-            actions.push(TransactWriteAction::Delete {
-                table_id: engine.table_id(),
-                key: idx,
-                condition: None,
-            });
-        } else {
-            let publication = engine.publication(pk, Some(&prev), false)?;
-            publication.publish(engine, pk, &mut next, &mut actions);
-        }
-
-        match engine.transact_write_cond(actions) {
-            Ok(()) => return Ok(removed),
-            Err(WriteErr::Conflict) => continue,
-            Err(WriteErr::Fatal(e)) => return Err(e),
-        }
-    }
-    Err(conflict_err())
+    super::removal::HDEL.remove(engine, ks, args)
 }
 
 /// `HINCRBY key field increment`
