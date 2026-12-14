@@ -305,38 +305,26 @@ fn merge_telemetry(
 #[cfg(test)]
 mod fanout_tests {
     use super::*;
-    use contracts::{
-        agent::NodeState,
-        controller::{AgentRecord, ReplicaGroupRecord},
-        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
-        table::{
-            AbortTransactReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
-            BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-            DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq,
-            HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
-            PartitionId, PartitionRange, PlatformService, PollCdcReq, PollCdcResp,
-            PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, StreamConsumerPort, TableName, TableOwnership,
-            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-            VectorQueryResp, VectorSearchPort,
-        },
+    use contracts::table::{
+        AbortTransactReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema,
+        MultiVectorQueryReq, MultiVectorQueryResp, PartitionRange, PollCdcReq, PollCdcResp,
+        PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, StreamConsumerPort, TableName, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     };
     use model::{Error, Result};
     use parking_lot::{Condvar, Mutex};
     use std::{
         collections::BTreeMap,
-        net::Ipv4Addr,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
     };
-    use transport::{
-        AgentEndpoint, ControllerHandler, ControllerHttpResponse, DescribeTableReply,
-        ListTablesReply, MultiplexServices, ServerConfig, ServerHandle, TableServices,
-        start_controller_tls,
-    };
+    use transport::{AgentEndpoint, MultiplexServices, TableServices};
 
     struct MockBarrier {
         count: Mutex<usize>,
@@ -527,90 +515,6 @@ mod fanout_tests {
         }
     }
 
-    fn agent_record(endpoint: &AgentEndpoint) -> AgentRecord {
-        AgentRecord {
-            replica_id: endpoint.replica_id.unwrap(),
-            pool_id: "pool".into(),
-            node_id: endpoint.node_id.clone(),
-            rpc_addr: endpoint.address.to_string(),
-            role: ReplicaRole::Primary,
-            node_state: NodeState::Active,
-            rack: String::new(),
-            metrics_addr: None,
-            last_heartbeat_ms: 1,
-            last_status: None,
-            zone: None,
-            media_class: None,
-            tier_role: None,
-            labels: BTreeMap::new(),
-            primary_affinity: None,
-        }
-    }
-
-    fn start_table_controller(
-        topology: (Vec<AgentRecord>, Vec<ReplicaGroupRecord>),
-        tables: [DescribeTableReply; 2],
-    ) -> Result<(ServerHandle, ControllerClient, Arc<AtomicUsize>)> {
-        let discovery_calls = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::clone(&discovery_calls);
-        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
-            let body = match req.path.as_str() {
-                "/v1/ctrl/watch-delta" => {
-                    calls.fetch_add(1, Ordering::AcqRel);
-                    let body = contracts::test_support::watch_delta_snapshot_body(
-                        &req.body,
-                        1,
-                        &topology.0,
-                        &topology.1,
-                    )
-                    .unwrap();
-                    return Box::pin(async move { ControllerHttpResponse::binary(200, body) });
-                }
-                "/v1/ctrl/tables/list" => {
-                    let request: ListTablesRequest = serde_json::from_slice(&req.body).unwrap();
-                    let platform = request.scope == ListTablesScope::PlatformOnly;
-                    let reply = ListTablesReply {
-                        tables: vec![tables[usize::from(platform)].schema.clone()],
-                        last_evaluated_table_name: None,
-                    };
-                    Some(serde_json::to_vec(&reply).unwrap())
-                }
-                "/v1/ctrl/tables/describe" => {
-                    let request: DescribeTableRequest = serde_json::from_slice(&req.body).unwrap();
-                    tables
-                        .iter()
-                        .find(|table| {
-                            request.table_id == Some(table.schema.id)
-                                || request.table_name.as_deref() == Some(table.schema.name.as_str())
-                        })
-                        .map(|reply| serde_json::to_vec(reply).unwrap())
-                }
-                _ => None,
-            };
-            Box::pin(async move {
-                match body {
-                    Some(body) => ControllerHttpResponse::json(200, body),
-                    None => ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
-                }
-            })
-        });
-        let mtls = crate::test_mtls::get();
-        let server = start_controller_tls(
-            ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
-            MultiplexServices::default().with_controller_api(handler),
-            &mtls.srv_cert,
-            &mtls.srv_key,
-            &mtls.ca,
-        )?;
-        let client = ControllerClient::connect_mtls(
-            vec![format!("https://{}", server.address())],
-            &mtls.ca,
-            &mtls.cli_cert,
-            &mtls.cli_key,
-        )?;
-        Ok((server, client, discovery_calls))
-    }
-
     #[cfg(all(feature = "user", feature = "admin"))]
     #[test]
     fn controller_table_views_keep_pool_destinations_when_discovery_disagrees() -> Result<()> {
@@ -625,6 +529,106 @@ mod fanout_tests {
 
     #[cfg(all(feature = "user", feature = "admin"))]
     fn assert_controller_table_metrics(controller_leader_mismatch: bool) -> Result<()> {
+        use contracts::{
+            agent::NodeState,
+            controller::{AgentRecord, ReplicaGroupRecord},
+            replication::ReplicaRole,
+            replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+            table::{PartitionId, PlatformService, TableOwnership},
+        };
+        use std::net::Ipv4Addr;
+        use transport::{
+            ControllerHandler, ControllerHttpResponse, DescribeTableReply, ListTablesReply,
+            ServerConfig, ServerHandle, start_controller_tls,
+        };
+        fn agent_record(endpoint: &AgentEndpoint) -> AgentRecord {
+            AgentRecord {
+                replica_id: endpoint.replica_id.unwrap(),
+                pool_id: "pool".into(),
+                node_id: endpoint.node_id.clone(),
+                rpc_addr: endpoint.address.to_string(),
+                role: ReplicaRole::Primary,
+                node_state: NodeState::Active,
+                rack: String::new(),
+                metrics_addr: None,
+                last_heartbeat_ms: 1,
+                last_status: None,
+                zone: None,
+                media_class: None,
+                tier_role: None,
+                labels: BTreeMap::new(),
+                primary_affinity: None,
+            }
+        }
+
+        fn start_table_controller(
+            topology: (Vec<AgentRecord>, Vec<ReplicaGroupRecord>),
+            tables: [DescribeTableReply; 2],
+        ) -> Result<(ServerHandle, ControllerClient, Arc<AtomicUsize>)> {
+            let discovery_calls = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&discovery_calls);
+            let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+                let body = match req.path.as_str() {
+                    "/v1/ctrl/watch-delta" => {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        let body = contracts::test_support::watch_delta_snapshot_body(
+                            &req.body,
+                            1,
+                            &topology.0,
+                            &topology.1,
+                        )
+                        .unwrap();
+                        return Box::pin(async move { ControllerHttpResponse::binary(200, body) });
+                    }
+                    "/v1/ctrl/tables/list" => {
+                        let request: ListTablesRequest = serde_json::from_slice(&req.body).unwrap();
+                        let platform = request.scope == ListTablesScope::PlatformOnly;
+                        let reply = ListTablesReply {
+                            tables: vec![tables[usize::from(platform)].schema.clone()],
+                            last_evaluated_table_name: None,
+                        };
+                        Some(serde_json::to_vec(&reply).unwrap())
+                    }
+                    "/v1/ctrl/tables/describe" => {
+                        let request: DescribeTableRequest =
+                            serde_json::from_slice(&req.body).unwrap();
+                        tables
+                            .iter()
+                            .find(|table| {
+                                request.table_id == Some(table.schema.id)
+                                    || request.table_name.as_deref()
+                                        == Some(table.schema.name.as_str())
+                            })
+                            .map(|reply| serde_json::to_vec(reply).unwrap())
+                    }
+                    _ => None,
+                };
+                Box::pin(async move {
+                    match body {
+                        Some(body) => ControllerHttpResponse::json(200, body),
+                        None => {
+                            ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.to_vec())
+                        }
+                    }
+                })
+            });
+            let mtls = crate::test_mtls::get();
+            let server = start_controller_tls(
+                ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
+                MultiplexServices::default().with_controller_api(handler),
+                &mtls.srv_cert,
+                &mtls.srv_key,
+                &mtls.ca,
+            )?;
+            let client = ControllerClient::connect_mtls(
+                vec![format!("https://{}", server.address())],
+                &mtls.ca,
+                &mtls.cli_cert,
+                &mtls.cli_key,
+            )?;
+            Ok((server, client, discovery_calls))
+        }
+
         let tid = TableId(42);
         let mut platform_schema = sample_schema(43, "_gamja.console.metrics");
         platform_schema.ownership = TableOwnership::PlatformManaged {

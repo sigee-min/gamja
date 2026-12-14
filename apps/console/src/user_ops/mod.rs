@@ -285,11 +285,13 @@ pub(crate) fn fixture_user_ops(
 }
 
 #[cfg(test)]
+mod failing_write_table;
+#[cfg(test)]
 pub(crate) mod tests {
+    use super::failing_write_table::test_failing_write_tables;
     use super::*;
     use crate::{
-        shared::error_mapper::ConsoleErrorMapper,
-        shared::tests::{test_failing_write_tables, test_tables},
+        shared::error_mapper::ConsoleErrorMapper, shared::tests::test_tables,
         user_volumes_hooks::VolumeOwnerMeta,
     };
     use http::StatusCode;

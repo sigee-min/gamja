@@ -449,9 +449,9 @@ mod tests {
         let (empty_filter, _) = view.collect_usage(Some(&[]), 16, 16)?;
         assert!(empty_filter.is_empty());
 
-        view.create_repository("repo-a")?;
-        view.create_repository("repo-bad")?;
-        view.create_repository("repo-c")?;
+        view.console.create_repository("repo-a")?;
+        view.console.create_repository("repo-bad")?;
+        view.console.create_repository("repo-c")?;
 
         let (single, _) = view.collect_usage(Some(&["repo-b-missing".into()]), 16, 16)?;
         assert_eq!(single.len(), 1);

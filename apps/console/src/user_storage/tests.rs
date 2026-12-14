@@ -1,9 +1,9 @@
 use super::{
     Catalog as UserCatalog, RemoteBucketStorage,
     share_usage::collect_share_usage,
-    shares::{CONTAINER_CACHE_TTL, FilesPortFactory, new_file_share_storage},
+    shares::{FilesPortFactory, new_file_share_storage},
 };
-use auth::user::storage::Storage;
+use auth::user::{remote_files::SHARE_CACHE_TTL, storage::Storage};
 use contracts::{
     ObjectService,
     containers::{Container, Create, Directory as ContainerDirectory, Kind as CK},
@@ -272,7 +272,7 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
     assert!(st.supports_mkdir("alpha") && cat.calls() == (2, 2));
     st.set_cache_ttl(Duration::ZERO);
     assert!(st.buckets().len() == 1 && cat.calls().0 == 3);
-    st.set_cache_ttl(CONTAINER_CACHE_TTL);
+    st.set_cache_ttl(SHARE_CACHE_TTL);
     cat.buckets
         .write()
         .push(ctr(CK::Bucket, "beta", 2, 1, false));
@@ -389,7 +389,7 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
     assert_eq!(st.shares().unwrap().len(), 1);
     st.set_cache_ttl(Duration::ZERO);
     assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
-    st.set_cache_ttl(CONTAINER_CACHE_TTL);
+    st.set_cache_ttl(SHARE_CACHE_TTL);
     cat.shares
         .write()
         .push(ctr(CK::Share, "media", 11, 2, false));
