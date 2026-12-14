@@ -12,7 +12,9 @@ use model::Error;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, future::Future};
 
+mod operations;
 mod request;
+pub use operations::*;
 
 const MAX_RESOURCE_BYTES: usize = 255;
 
@@ -69,10 +71,10 @@ impl MemberService {
         }
     }
 
-    /// Returns `true` for services supported in Phase A1 (S3, Table, Vector).
+    /// Returns `true` for services supported by the stack registry.
     #[inline]
     pub const fn is_supported(self) -> bool {
-        matches!(self, Self::S3 | Self::Table | Self::Vector)
+        matches!(self, Self::S3 | Self::Table | Self::Vector | Self::Rdb)
     }
 }
 
@@ -86,6 +88,8 @@ impl fmt::Display for MemberService {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StackState {
     Creating,
+    Merging,
+    RollingBack,
     Ready,
     Compensating,
     Deleting,
@@ -96,6 +100,8 @@ impl StackState {
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Merging => "Merging",
+            Self::RollingBack => "RollingBack",
             Self::Creating => "Creating",
             Self::Ready => "Ready",
             Self::Compensating => "Compensating",
@@ -106,6 +112,8 @@ impl StackState {
 
     pub fn parse(raw: &str) -> StackBranchResult<Self> {
         match raw {
+            "Merging" => Ok(Self::Merging),
+            "RollingBack" => Ok(Self::RollingBack),
             "Creating" => Ok(Self::Creating),
             "Ready" => Ok(Self::Ready),
             "Compensating" => Ok(Self::Compensating),
@@ -411,6 +419,14 @@ pub type StackBranchResult<T> = std::result::Result<T, StackBranchError>;
 
 /// Canonical port for creating, inspecting, listing, and deleting multi-resource stack branches.
 pub trait StackBranchPort: Send + Sync {
+    fn diff(&self, req: Admitted<StackDiffReq>) -> StackBranchResult<StackDiffPage>;
+    fn merge(&self, req: Admitted<MergeReq>) -> StackBranchResult<StackRef>;
+    fn promote(&self, req: Admitted<Promote>) -> StackBranchResult<()>;
+    fn create_restore_point(
+        &self,
+        req: Admitted<CreateRestorePoint>,
+    ) -> StackBranchResult<RestorePoint>;
+    fn rollback(&self, req: Admitted<RollbackReq>) -> StackBranchResult<RollbackReport>;
     fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef>;
     fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef>;
     fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>>;

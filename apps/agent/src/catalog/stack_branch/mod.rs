@@ -3,6 +3,7 @@
 //! and periodic lease-expiry reconciliation for requests admitted by trusted peers.
 
 mod cut;
+mod operations;
 mod registry;
 mod saga;
 #[cfg(test)]
@@ -11,10 +12,7 @@ pub(super) mod tests;
 use super::{Catalog, MicroStoreBranchRouter};
 use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
-    branch_stack::{
-        CreateStackReq, ListStackReq, Page, STACK_SAGA_LEASE_MS, StackAuthContext, StackBranchPort,
-        StackBranchResult, StackRef, StackState, validate_stack_name,
-    },
+    branch_stack::{STACK_SAGA_LEASE_MS, StackBranchResult, StackRef, StackState},
     table::{PlatformTableEnsurePort, TablePort},
 };
 use model::time::{Clock, SystemClock};
@@ -36,6 +34,8 @@ pub struct ReconcileReport {
     pub resumed_creating: usize,
     pub resumed_compensating: usize,
     pub resumed_deleting: usize,
+    pub resumed_merging: usize,
+    pub resumed_rollback: usize,
     pub errors: usize,
 }
 
@@ -47,6 +47,10 @@ pub(crate) enum SagaFaultPoint<'a> {
     Claimed,
     Released,
     MemberCreated,
+    MemberApplied,
+    SqlPage,
+    Checked,
+    RestoreCleanup,
     AnchorShard(u32),
     CreateMember(usize, &'a contracts::branch_stack::StackMember),
     CompensateDelete(usize, &'a contracts::branch_stack::StackMember),
@@ -153,6 +157,8 @@ impl StackBranchService {
             (StackState::Creating, &mut report.resumed_creating),
             (StackState::Compensating, &mut report.resumed_compensating),
             (StackState::Deleting, &mut report.resumed_deleting),
+            (StackState::Merging, &mut report.resumed_merging),
+            (StackState::RollingBack, &mut report.resumed_rollback),
         ] {
             for row in self
                 .registry
@@ -165,42 +171,15 @@ impl StackBranchService {
                 }
             }
         }
-        Ok(report)
-    }
-}
-
-impl StackBranchPort for StackBranchService {
-    fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
-        ctx.validate()?;
-        self.execute_create(ctx, req)
-    }
-
-    fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef> {
-        ctx.validate()?;
-        validate_stack_name(name)?;
-
-        let Some(row) = self.registry.get(ctx, name)? else {
-            return Err(contracts::branch_stack::StackBranchError::StackNotFound(
-                name.to_owned(),
-            ));
-        };
-        match self.recover(row)? {
-            Recovery::Observed(stack) | Recovery::Resumed(stack) => Ok(stack),
-            Recovery::Deleted => Err(contracts::branch_stack::StackBranchError::StackNotFound(
-                name.to_owned(),
-            )),
+        for row in self
+            .registry
+            .expired_pins(table_id, self.now_ms(), BATCH_LIMIT)?
+        {
+            match self.resume_deleting_row(row) {
+                Ok(()) => report.resumed_deleting += 1,
+                Err(_) => report.errors += 1,
+            }
         }
-    }
-
-    fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
-        ctx.validate()?;
-        self.registry
-            .list_scoped(ctx, req.prefix.as_deref(), &req.page)
-    }
-
-    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
-        ctx.validate()?;
-        validate_stack_name(name)?;
-        self.execute_delete(ctx, name)
+        Ok(report)
     }
 }

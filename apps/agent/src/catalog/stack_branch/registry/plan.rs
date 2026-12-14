@@ -1,4 +1,4 @@
-//! Write-once records keyed by incarnation. Only checkpoints participate in GSIs.
+//! Write-once records keyed by incarnation. Restore pins also participate in the deadline index.
 use super::*;
 use contracts::table::{BatchGetReq, BatchGetTableKeys, MAX_BATCH_GET_ITEMS};
 use std::collections::BTreeSet;
@@ -122,7 +122,7 @@ impl StackRegistry {
         Ok(rows)
     }
 
-    fn batch_records(
+    pub(super) fn batch_records(
         &self,
         table_id: TableId,
         mut keys: Vec<TableKey>,

@@ -82,6 +82,12 @@ pub fn decode_branch_rpc_resp(bytes: &[u8]) -> Result<BranchRpcResp> {
 /// Typed binary-framed request routed to `/v1/branch/stack`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StackBranchRpcReq {
+    Diff(crate::branch_stack::Admitted<crate::branch_stack::StackDiffReq>),
+    Merge(crate::branch_stack::Admitted<crate::branch_stack::MergeReq>),
+    Promote(crate::branch_stack::Admitted<crate::branch_stack::Promote>),
+    CreateRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::CreateRestorePoint>),
+    Rollback(crate::branch_stack::Admitted<crate::branch_stack::RollbackReq>),
+
     Create {
         ctx: StackAuthContext,
         req: CreateStackReq,
@@ -101,8 +107,11 @@ pub enum StackBranchRpcReq {
 }
 
 /// Typed binary-framed reply returned by `/v1/branch/stack`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StackBranchRpcResp {
+    Diff(StackBranchResult<crate::branch_stack::StackDiffPage>),
+    RestorePoint(StackBranchResult<crate::branch_stack::RestorePoint>),
+    Rollback(StackBranchResult<crate::branch_stack::RollbackReport>),
     Stack(StackBranchResult<StackRef>),
     Page(StackBranchResult<Page<StackRef>>),
     Unit(StackBranchResult<()>),

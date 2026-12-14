@@ -49,6 +49,31 @@ impl<'a> RdbBranchAdapter<'a> {
         Self { engine, session }
     }
 
+    /// The agent uses the SQL owner's routing and sequence domain, never a volume generation.
+    pub fn stack_identity(&self, name: &str) -> Result<(u32, [u8; 16])> {
+        let db = self.database(name)?;
+        if db.parent_db_id.is_some() || db.branch_id.is_some() {
+            return Err(Error::conflict("stack requires a root database"));
+        }
+        let store = self
+            .engine
+            .store_for_database(db.db_id)
+            .map_err(Error::backend)?;
+        Ok((db.db_id, store.id()))
+    }
+
+    pub fn stack_sequence(&self, name: &str, expected_store: [u8; 16]) -> Result<u64> {
+        let db = self.database(name)?;
+        let store = self
+            .engine
+            .store_for_database(db.db_id)
+            .map_err(Error::backend)?;
+        if store.id() != expected_store || db.parent_db_id.is_some() || db.branch_id.is_some() {
+            return Err(Error::conflict("SQL stack placement changed"));
+        }
+        read_persisted_commit_seq_snap(&store.snapshot()?)
+    }
+
     pub(super) fn database(&self, name: &str) -> Result<DatabaseMeta> {
         self.engine
             .catalog
@@ -361,11 +386,15 @@ impl BranchPort for RdbBranchAdapter<'_> {
                 )],
             )?;
         }
-        if let Some(db) = &db {
-            self.engine
-                .reclaim_database_storage(&writer, cluster, db)
-                .map_err(Error::backend)?;
-        }
+        let cleanup = db
+            .as_ref()
+            .map(|db| {
+                self.engine
+                    .reclaim_database_storage(&writer, db)
+                    .map(|indexes| (db, indexes))
+            })
+            .transpose()
+            .map_err(Error::backend)?;
         let port = self.engine.store_router.durability_for_store(&store)?;
         let slab = self.engine.slab.as_ref();
         delete_overlay_prefix_with_toast(
@@ -392,10 +421,9 @@ impl BranchPort for RdbBranchAdapter<'_> {
         pin_cache_for_store(store.id()).note_pin_deleted();
         prune_unpinned_rdb_history_durable(&writer, &store, slab, port.as_ref(), floor)?;
         drop(writer);
-        if let Some(db) = db {
+        if let Some((db, indexes)) = cleanup {
             self.engine
-                .catalog
-                .delete_database(cluster, &db.name)
+                .delete_database_catalog(cluster, db, &indexes)
                 .map_err(Error::backend)?;
         }
         let _writer = lock.lock();
@@ -413,7 +441,7 @@ impl BranchPort for RdbBranchAdapter<'_> {
         self.diff(req)
     }
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
-        self.merge(req)
+        self.merge_pass(req, MergePass::Apply, || Ok(()))
     }
     fn resolve_as_of(&self, point: AsOfPoint) -> Result<u64> {
         let db = self.database(&self.session.database)?;

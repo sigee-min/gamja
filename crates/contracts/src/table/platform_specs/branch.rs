@@ -5,6 +5,8 @@ use super::{
     Projection, key_attr, spec,
 };
 
+pub const BRANCH_RESTORE_POINTS_TABLE: &str = "_gamja.branch.restore_points";
+
 /// Canonical stack branch registry table (`_gamja.branch.stacks`).
 pub const BRANCH_STACKS_TABLE: &str = "_gamja.branch.stacks";
 
@@ -99,5 +101,15 @@ pub fn branch_stacks_spec() -> EnsurePlatformTableSpec {
 
 /// Complete ordered set of `_gamja.branch.*` platform table specifications.
 pub fn branch_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
-    vec![branch_stacks_spec()]
+    vec![
+        branch_stacks_spec(),
+        spec(
+            PlatformService::Branch,
+            BRANCH_RESTORE_POINTS_TABLE,
+            (attrs::PK, AttributeType::String),
+            Some(("name", AttributeType::String)),
+            vec![],
+            Some("expires_at"),
+        ),
+    ]
 }

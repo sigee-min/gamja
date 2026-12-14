@@ -7,6 +7,24 @@ use crate::{
 };
 use model::{DatasetId, ObjectVersion, PreparedReceipt, Result};
 
+/// Internal phase selected by the trusted stack coordinator. A preflight
+/// executes the same candidate and conflict checks without claiming a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergePass {
+    Check,
+    Apply,
+    Restore { safety_generation: u64 },
+}
+
+impl MergePass {
+    pub fn restore_cut(self) -> Option<u64> {
+        match self {
+            Self::Restore { safety_generation } => Some(safety_generation),
+            _ => None,
+        }
+    }
+}
+
 /// Decoded primary table row key and optional decoded item from a branch overlay snapshot.
 #[derive(Clone, Debug)]
 pub struct DecodedTableRow {

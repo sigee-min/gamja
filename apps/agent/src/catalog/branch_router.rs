@@ -96,7 +96,7 @@ impl MicroStoreBranchRouter {
         }
     }
 
-    fn database_port<'a>(
+    pub(super) fn database_port<'a>(
         &'a self,
         session: &'a contracts::rdb::RdbSessionContext,
     ) -> Result<rdb::storage::branch_io::RdbBranchAdapter<'a>> {
@@ -417,24 +417,41 @@ impl MicroStoreBranchRouter {
     }
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        self.merge_pass(req, contracts::branch::MergePass::Apply, || Ok(()))
+    }
+
+    pub(super) fn merge_pass(
+        &self,
+        req: &MergeBranchReq,
+        pass: contracts::branch::MergePass,
+        check_lease: impl Fn() -> Result<()>,
+    ) -> Result<MergeReport> {
         let Destination::Shard(shard) = self.destination(Operation::Merge(req))? else {
-            return self.database_port(&Default::default())?.merge_branch(req);
+            return self
+                .database_port(&Default::default())?
+                .merge_pass(req, pass, check_lease);
         };
         let (report, _) = shard
             .branch_store()
             .with_merge_registry(Arc::clone(&self.merge_registry))
-            .merge_branch_checked(req, contracts::branch::MAX_BRANCH_DIFF_LIMIT, |merge_id| {
-                for other in self.router.shards().iter() {
-                    if other.shard_id != shard.shard_id
-                        && other.branch_store().has_merge_id(merge_id)?
-                    {
-                        return Err(Error::Conflict(
-                            "merge_id is already bound on another shard".into(),
-                        ));
+            .merge_branch_checked(
+                req,
+                contracts::branch::MAX_BRANCH_DIFF_LIMIT,
+                pass,
+                |merge_id| {
+                    for other in self.router.shards().iter() {
+                        if other.shard_id != shard.shard_id
+                            && other.branch_store().has_merge_id(merge_id)?
+                        {
+                            return Err(Error::Conflict(
+                                "merge_id is already bound on another shard".into(),
+                            ));
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+                check_lease,
+            )?;
         Ok(report)
     }
 

@@ -9,7 +9,7 @@ use super::{
     registry::StackRow,
 };
 use contracts::{
-    branch::{AsOfPoint, BranchOwner, BranchScope, CreateBranchReq, DeleteBranchReq},
+    branch::{AsOfPoint, BranchOwner, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
         CreateStackReq, MemberService, MemberSpec, StackAuthContext, StackBranchError,
         StackBranchResult, StackMember, StackRef, StackState, generate_stack_ulid, stack_arn,
@@ -26,6 +26,7 @@ impl StackBranchService {
         &self,
         ctx: &StackAuthContext,
         req: CreateStackReq,
+        pin_expiry_ms: Option<u64>,
     ) -> StackBranchResult<StackRef> {
         req.validate()?;
         if !self
@@ -88,6 +89,7 @@ impl StackBranchService {
         };
 
         let mut row = StackRow {
+            operation: None,
             index: PlanIndex::build(&stack.members, &shard_cuts)?,
             anchored_count: 0,
             cuts_published: req.as_of != AsOfPoint::Latest,
@@ -99,7 +101,7 @@ impl StackBranchService {
 
         // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
         // before publishing any per-stack anchors or member branches.
-        row.row_etag = self.registry.insert_creating(&row)?;
+        row.row_etag = self.registry.insert_creating(&row, pin_expiry_ms)?;
         #[cfg(test)]
         self.crash_at(super::SagaFaultPoint::Claimed)?;
         self.drive_create_saga(row)
@@ -114,6 +116,10 @@ impl StackBranchService {
         }
         match row.stack.state {
             StackState::Ready | StackState::Failed => Ok(Recovery::Observed(row.stack)),
+            StackState::Merging | StackState::RollingBack => {
+                self.registry.takeover(&mut row, now)?;
+                self.drive_operation(row)
+            }
             StackState::Creating => {
                 self.registry.takeover(&mut row, now)?;
                 self.drive_create_saga(row).map(Recovery::Resumed)
@@ -135,6 +141,14 @@ impl StackBranchService {
                 state: row.stack.state,
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn advance(&self, row: &mut StackRow, idx: usize) -> StackBranchResult<()> {
+        self.ensure_lease_active(row)?;
+        row.stack.step = (idx + 1) as u32;
+        row.stack.updated_at_ms = self.now_ms();
+        row.row_etag = self.registry.cas_update(row, row.row_etag)?;
         Ok(())
     }
 
@@ -278,13 +292,17 @@ impl StackBranchService {
                     format!("missing anchored cut for shard {}", member.shard_id),
                 );
             };
-            let cut_gen = cut.base_generation;
+            let point = match (member.service, cut.latest) {
+                (MemberService::Rdb, true) => AsOfPoint::Generation(member.base_generation),
+                (MemberService::Rdb, false) => AsOfPoint::TimestampMs(member.base_timestamp_ms),
+                _ => AsOfPoint::Generation(cut.base_generation),
+            };
 
             match self.create_member_branch_fenced(
                 &member,
                 &row.stack.stack_id,
                 row.lease_epoch,
-                cut_gen,
+                point,
                 &owner,
             ) {
                 Ok((base_generation, base_timestamp_ms)) => {
@@ -292,9 +310,7 @@ impl StackBranchService {
                     self.crash_at(super::SagaFaultPoint::MemberCreated)?;
                     row.stack.members[idx].base_generation = base_generation;
                     row.stack.members[idx].base_timestamp_ms = base_timestamp_ms;
-                    row.stack.step = (idx + 1) as u32;
-                    row.stack.updated_at_ms = self.now_ms();
-                    row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+                    self.advance(&mut row, idx)?;
                 }
                 Err(MemberMutationErr::Fenced) => {
                     return Err(StackBranchError::StackBusy {
@@ -398,7 +414,10 @@ impl StackBranchService {
 
     pub(super) fn resume_deleting_row(&self, mut row: StackRow) -> StackBranchResult<()> {
         let now = self.now_ms();
-        if !matches!(row.stack.state, StackState::Ready | StackState::Failed)
+        if matches!(
+            row.stack.state,
+            StackState::Merging | StackState::RollingBack
+        ) || !matches!(row.stack.state, StackState::Ready | StackState::Failed)
             && !lease_expired(row.stack.updated_at_ms, now)
         {
             return Err(StackBranchError::StackBusy {
@@ -410,8 +429,9 @@ impl StackBranchService {
         self.drive_delete_saga(row)
     }
 
-    fn drive_delete_saga(&self, row: StackRow) -> StackBranchResult<()> {
+    pub(super) fn drive_delete_saga(&self, row: StackRow) -> StackBranchResult<()> {
         self.fence_all_anchors(&row, AnchorPhase::Deleting)?;
+        self.delete_restore_pins(&row)?;
 
         for (idx, member) in row.stack.members.iter().enumerate().rev() {
             #[cfg(not(test))]
@@ -493,7 +513,7 @@ impl StackBranchService {
         member: &StackMember,
         stack_id: &str,
         lease_epoch: u64,
-        base_generation: u64,
+        point: AsOfPoint,
         owner: &BranchOwner,
     ) -> Result<(u64, u64), MemberMutationErr> {
         let shard = self
@@ -503,9 +523,33 @@ impl StackBranchService {
             branch_id: member.branch_id.clone(),
             parent_branch: None,
             scope: member_scope(member.service, &member.resource),
-            as_of: Some(AsOfPoint::Generation(base_generation)),
+            as_of: Some(point),
             owner: Some(owner.clone()),
         };
+        if member.service == MemberService::Rdb {
+            let session = Default::default();
+            let db = self
+                .branch_router
+                .database_port(&session)
+                .map_err(|e| MemberMutationErr::Failed(e.to_string()))?;
+            let created = match db.get_branch(&member.branch_id) {
+                Err(Error::NotFound) => db.create_branch(&req),
+                Ok(existing)
+                    if existing.scope != req.scope
+                        || existing.owner != req.owner
+                        || match point {
+                            AsOfPoint::Generation(seq) => existing.base_generation != seq,
+                            AsOfPoint::TimestampMs(ms) => existing.base_timestamp_ms != ms,
+                            AsOfPoint::Latest => true,
+                        } =>
+                {
+                    return Err(MemberMutationErr::Fenced);
+                }
+                result => result,
+            }
+            .map_err(|e| MemberMutationErr::Failed(e.to_string()))?;
+            return Ok((created.base_generation, created.base_timestamp_ms));
+        }
         let dataset = member_dataset(member).map_err(MemberMutationErr::Failed)?;
         let _admission = dataset
             .map(|dataset| self.catalog.enter(dataset))
@@ -526,7 +570,7 @@ impl StackBranchService {
         }
     }
 
-    fn delete_member_branch_fenced(
+    pub(super) fn delete_member_branch_fenced(
         &self,
         member: &StackMember,
         stack_id: &str,
@@ -536,6 +580,19 @@ impl StackBranchService {
         let shard = self
             .healthy_shard_by_id(member.shard_id)
             .map_err(StackBranchError::Internal)?;
+        if member.service == MemberService::Rdb {
+            return match self
+                .branch_router
+                .database_port(&Default::default())
+                .and_then(|db| {
+                    db.delete_branch(&DeleteBranchReq {
+                        branch_id: member.branch_id.clone(),
+                    })
+                }) {
+                Ok(()) | Err(Error::NotFound) => Ok(()),
+                Err(e) => Err(StackBranchError::Internal(e.to_string())),
+            };
+        }
         match shard.branch_store().fenced_delete_branch(
             &DeleteBranchReq {
                 branch_id: member.branch_id.clone(),
@@ -574,7 +631,7 @@ impl StackBranchService {
         Ok(shard)
     }
 
-    fn verify_member_identity(&self, member: &StackMember) -> Result<(), String> {
+    pub(super) fn verify_member_identity(&self, member: &StackMember) -> Result<(), String> {
         let spec = MemberSpec::new(member.service, &member.resource);
         let current = self
             .resolve_existing_member(&spec)
@@ -601,11 +658,12 @@ enum MemberMutationErr {
     Failed(String),
 }
 
-fn member_scope(service: MemberService, resource: &str) -> BranchScope {
+pub(super) fn member_scope(service: MemberService, resource: &str) -> BranchScope {
     match service {
         MemberService::S3 => BranchScope::Bucket(resource.to_owned()),
         MemberService::Table | MemberService::Vector => BranchScope::Table(resource.to_owned()),
-        MemberService::Rdb | MemberService::Kv => BranchScope::Namespace(resource.to_owned()),
+        MemberService::Rdb => BranchScope::Database(resource.to_owned()),
+        MemberService::Kv => BranchScope::Namespace(resource.to_owned()),
     }
 }
 

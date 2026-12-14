@@ -160,10 +160,13 @@ mod tests {
             signing_credential: None,
             authz_principal: None,
         };
+        let ctx = ops.stack_context(&caller).await.unwrap();
         let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Action":"*","Resource":"*"},
             {"Effect":"Deny","Action":contracts::iam_actions::s3::GET_OBJECT,
-             "Resource":contracts::authz::Arn::s3_object("blocked-bucket","*").to_gamja_arn()}
+             "Resource":contracts::authz::Arn::s3_object("blocked-bucket","*").to_gamja_arn()},
+            {"Effect":"Deny","Action":contracts::iam_actions::dynamodb::PUT_ITEM,
+             "Resource":contracts::authz::Arn::table(&ctx.region,&ctx.account,"blocked-table").to_gamja_arn()}
         ]});
         ops.authority
             .authz_store()
@@ -244,6 +247,32 @@ mod tests {
                     .map(|p| (p.action.to_owned(), p.resource_arn, Some(id)))
                     .collect::<Vec<_>>()
             );
+        }
+
+        use contracts::branch_stack::{Promote, RollbackReq, StackBranchError, StackScope};
+        let auth = ConsoleStackAuthorizer {
+            ops: &ops,
+            caller: &caller,
+        };
+        for (table, deny) in [("allowed-table", false), ("blocked-table", true)] {
+            let scope = StackScope {
+                name: "example".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "allowed-bucket"),
+                    MemberSpec::new(MemberService::Table, table),
+                ],
+            };
+            let promote = Promote.authorize(ctx.clone(), scope.clone(), &auth).await;
+            let rollback = RollbackReq::AsOfMs(1)
+                .authorize(ctx.clone(), scope, &auth)
+                .await;
+            if deny {
+                assert!(matches!(promote, Err(StackBranchError::Unauthorized(_))));
+                assert!(matches!(rollback, Err(StackBranchError::Unauthorized(_))));
+            } else {
+                promote.unwrap();
+                rollback.unwrap();
+            }
         }
     }
 }

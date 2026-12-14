@@ -101,6 +101,21 @@ impl StackBranchService {
                 continue;
             };
             // Each stable generation and approval watermark brackets this instant.
+            // SQL history uses commit sequences. Capture them inside the
+            // same double collect, before any member clone can advance main.
+            for member in &mut row.stack.members {
+                if member.service == MemberService::Rdb {
+                    let store = self
+                        .healthy_shard_by_id(member.shard_id)
+                        .map_err(StackBranchError::Internal)?
+                        .store_id();
+                    member.base_generation = self
+                        .branch_router
+                        .database_port(&Default::default())
+                        .and_then(|db| db.stack_sequence(&member.resource, store))
+                        .map_err(cut_error)?;
+                }
+            }
             let timestamp_ms = self.now_ms();
             if sample()?.as_ref() == Some(&before) {
                 // Keep an interrupted attempt out of the registry, including compensation.
@@ -225,6 +240,25 @@ impl StackBranchService {
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
                     resource_id: format!("table:{}", schema.id.0),
+                })
+            }
+            MemberService::Rdb => {
+                let (oid, id) = self
+                    .branch_router
+                    .database_port(&Default::default())
+                    .and_then(|db| db.stack_identity(&spec.resource))
+                    .map_err(cut_error)?;
+                let shard = self
+                    .branch_router
+                    .router()
+                    .shards()
+                    .iter()
+                    .find(|s| s.store_id() == id)
+                    .cloned()
+                    .ok_or_else(|| StackBranchError::Internal("database not mounted".into()))?;
+                Ok(ResolvedMember {
+                    shard_id: shard.shard_id,
+                    resource_id: format!("database:{oid}"),
                 })
             }
             other => Err(StackBranchError::UnsupportedService(other)),

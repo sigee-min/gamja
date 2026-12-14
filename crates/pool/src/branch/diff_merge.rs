@@ -64,6 +64,7 @@ pub(super) fn diff_branches(
         registry,
         source_ref: &source_ref,
         decode_payload: false,
+        restore_cut: None,
         merge_candidates: false,
     };
     let page = scan_typed_page(&mut scan_ctx, &req.target_branch, after.as_deref(), limit)?;
@@ -97,9 +98,10 @@ pub(super) fn merge_branch_with_page_size(
     registry: &MergeApplierRegistry,
     req: &MergeBranchReq,
     now_ms: u64,
-    page_size: usize,
+    (page_size, pass, check_lease): (usize, contracts::branch::MergePass, impl Fn() -> Result<()>),
     check_identity: impl FnOnce(&str) -> Result<()>,
 ) -> Result<MergeReport> {
+    use contracts::branch::MergePass;
     bridge.before_write(0)?;
     let page_limit = page_size.clamp(1, MAX_BRANCH_DIFF_LIMIT);
     let binding_key = keys::branch_merge_binding_key(&req.source_branch);
@@ -193,6 +195,7 @@ pub(super) fn merge_branch_with_page_size(
                     registry,
                     source_ref: &source,
                     decode_payload: false,
+                    restore_cut: pass.restore_cut(),
                     merge_candidates: true,
                 };
                 let page = scan_typed_page(
@@ -236,7 +239,8 @@ pub(super) fn merge_branch_with_page_size(
                 cursor = page.last_raw_key;
             };
             if overflow || !conflicts.entries.is_empty() {
-                if source.status == BranchStatus::Merging
+                if pass != MergePass::Check
+                    && source.status == BranchStatus::Merging
                     && !matches!(source.scope, BranchScope::Table(_))
                     && has_no_committed_effects(&progress)
                 {
@@ -258,6 +262,10 @@ pub(super) fn merge_branch_with_page_size(
                 return Ok(report(&progress, conflicts.entries));
             }
         }
+        if pass == MergePass::Check {
+            return Ok(report(&progress, vec![]));
+        }
+        check_lease()?;
         drop(snap);
         if recovering {
             // Persist the recovery policy before the writer consumes the existing cursor.
@@ -293,6 +301,7 @@ pub(super) fn merge_branch_with_page_size(
     };
 
     loop {
+        check_lease()?;
         let snap = store.snapshot()?;
         let mut scan_ctx = ScanCtx {
             history_index_visits: 0,
@@ -301,6 +310,7 @@ pub(super) fn merge_branch_with_page_size(
             registry,
             source_ref: &source_ref,
             decode_payload: true,
+            restore_cut: pass.restore_cut(),
             merge_candidates: true,
         };
         let page = scan_typed_page(

@@ -33,7 +33,16 @@ fn conflict(e: &BranchDiffEntry) -> bool {
 }
 
 impl RdbBranchAdapter<'_> {
-    pub(super) fn merge(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+    /// Each row expands into multiple index, history and overlay mutations.
+    /// Bound a single atomic write independently of the read-only diff limit.
+    pub const MERGE_PAGE_ROWS: usize = 32;
+
+    pub fn merge_pass(
+        &self,
+        req: &MergeBranchReq,
+        pass: MergePass,
+        check_lease: impl Fn() -> Result<()>,
+    ) -> Result<MergeReport> {
         req.validate()?;
         if self.session.read_only {
             return Err(Error::Unauthorized);
@@ -64,10 +73,12 @@ impl RdbBranchAdapter<'_> {
             committed_generation: None,
             merged_at_ms: 0,
         };
-        let store = self
-            .engine
-            .pin_store_for_database(db.db_id)
-            .map_err(Error::backend)?;
+        let store = if pass == MergePass::Check {
+            self.engine.store_for_database(db.db_id)
+        } else {
+            self.engine.pin_store_for_database(db.db_id)
+        }
+        .map_err(Error::backend)?;
         for shard in self.engine.store_router.all_stores() {
             if let Some(prior) = shard.snapshot()?.get_with(&key, decode_merge_progress)? {
                 if shard.id() != store.id()
@@ -98,16 +109,23 @@ impl RdbBranchAdapter<'_> {
                         .ok_or_else(|| Error::corruption("short SQL merge cursor"))?;
                     Ok((
                         model::binary::read_u64_be(revision)?,
-                        model::hex::encode(&keys::branch_overlay_key(&req.source_branch, raw)?),
+                        model::hex::encode(&if pass.restore_cut().is_some() {
+                            keys::branch_hist_key(raw, u64::MAX)?
+                        } else {
+                            keys::branch_overlay_key(&req.source_branch, raw)?
+                        }),
                     ))
                 })
                 .transpose()?;
-            let (cut, delta) = self.delta(&DiffBranchReq {
-                source_branch: req.source_branch.clone(),
-                target_branch: req.target_branch.clone(),
-                cursor: resume.as_ref().map(|(_, key)| key.clone()),
-                limit: None,
-            })?;
+            let (cut, delta) = self.delta(
+                &DiffBranchReq {
+                    source_branch: req.source_branch.clone(),
+                    target_branch: req.target_branch.clone(),
+                    cursor: resume.as_ref().map(|(_, key)| key.clone()),
+                    limit: Some(Self::MERGE_PAGE_ROWS),
+                },
+                pass.restore_cut(),
+            )?;
             if resume.is_some_and(|(revision, _)| revision != cut.source_revision) {
                 return Err(Error::conflict(
                     "SQL merge source changed; start a new merge",
@@ -130,18 +148,26 @@ impl RdbBranchAdapter<'_> {
                 }
                 preflight = false;
             }
+            if pass == MergePass::Check {
+                return Ok(report(progress, vec![]));
+            }
             progress.next_cursor = delta
                 .page
                 .next_cursor
                 .as_deref()
                 .map(|cursor| -> Result<_> {
                     let key = model::hex::decode_vec(cursor)?;
-                    let (_, raw) = keys::decode_branch_overlay_key(&key)?;
+                    let raw = if pass.restore_cut().is_some() {
+                        keys::decode_branch_hist_key(&key)?.0
+                    } else {
+                        keys::decode_branch_overlay_key(&key)?.1
+                    };
                     Ok([cut.source_revision.to_be_bytes().as_slice(), raw].concat())
                 })
                 .transpose()?;
             progress.completed = progress.next_cursor.is_none();
             progress.merged_at_ms = now_ms();
+            check_lease()?;
             self.apply_page(&db, &cut, &delta, &mut progress)?;
             if progress.completed {
                 return Ok(report(progress, vec![]));

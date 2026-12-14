@@ -26,6 +26,7 @@ pub(super) struct DeltaCut {
     snap: Snapshot,
     meta: BranchRef,
     prefix: Vec<u8>,
+    restore_cut: Option<u64>,
 }
 
 #[derive(Default)]
@@ -41,7 +42,7 @@ fn hash(row: Option<&[SqlValue]>) -> Option<String> {
 impl RdbBranchAdapter<'_> {
     pub(super) fn diff(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         let _schema = self.engine.schema_guard.lock();
-        Ok(self.delta(req)?.1.page)
+        Ok(self.delta(req, None)?.1.page)
     }
 
     fn schema(
@@ -104,7 +105,11 @@ impl RdbBranchAdapter<'_> {
         Ok((tables, drift))
     }
 
-    pub(super) fn delta(&self, req: &DiffBranchReq) -> Result<(DeltaCut, Delta)> {
+    pub(super) fn delta(
+        &self,
+        req: &DiffBranchReq,
+        restore_cut: Option<u64>,
+    ) -> Result<(DeltaCut, Delta)> {
         req.validate()?;
         let meta = self.get_branch(&req.source_branch)?;
         let BranchScope::Database(name) = &meta.scope else {
@@ -140,7 +145,12 @@ impl RdbBranchAdapter<'_> {
                 .last_overlay_gen,
             seq: read_persisted_commit_seq_snap(&snap)?,
             tables,
-            prefix: keys::branch_overlay_key(&req.source_branch, &db_row_prefix(main.db_id))?,
+            restore_cut,
+            prefix: if restore_cut.is_some() {
+                [keys::HIST, &db_row_prefix(main.db_id)].concat()
+            } else {
+                keys::branch_overlay_key(&req.source_branch, &db_row_prefix(main.db_id))?
+            },
             snap,
             meta,
         };
@@ -186,6 +196,27 @@ impl RdbBranchAdapter<'_> {
                 break;
             }
             for (key, value) in &page.entries {
+                let (raw, value) = if cut.restore_cut.is_some() {
+                    let (raw, seq) = keys::decode_branch_hist_key(key)?;
+                    if seq <= cut.meta.base_generation {
+                        cursor = Some(key.to_vec());
+                        continue;
+                    }
+                    if cursor.as_deref().is_some_and(|prev| prev >= key.as_slice()) {
+                        continue;
+                    }
+                    if let Some(safety) = cut.restore_cut
+                        && branch::view::changed_after(&cut.snap, safety, raw)?
+                    {
+                        return Err(Error::conflict("SQL row changed after safety cut"));
+                    }
+                    (raw, None)
+                } else {
+                    (
+                        keys::decode_branch_overlay_key(key)?.1,
+                        Some(value.as_ref()),
+                    )
+                };
                 let oid = model::binary::read_u32_be(
                     key.get(prefix.len()..prefix.len() + 4)
                         .ok_or_else(|| Error::corruption("short RDB overlay key"))?,
@@ -194,7 +225,11 @@ impl RdbBranchAdapter<'_> {
                     .tables
                     .get(&oid)
                     .ok_or_else(|| Error::conflict("RdbSchemaDrift"))?;
-                let (_, raw) = keys::decode_branch_overlay_key(key)?;
+                let next = if cut.restore_cut.is_some() {
+                    keys::branch_hist_key(raw, u64::MAX)?
+                } else {
+                    key.to_vec()
+                };
                 if let Some((entry, row)) = self.row(&cut.snap, &cut.meta, t, raw, value)? {
                     let size = row.as_ref().map_or(0, |r| encode_order_key(r).len()) + key.len();
                     bytes = bytes.saturating_add(size);
@@ -212,7 +247,7 @@ impl RdbBranchAdapter<'_> {
                     delta.page.entries.push(entry);
                     delta.rows.push((oid, row));
                 }
-                cursor = Some(key.to_vec());
+                cursor = Some(next);
             }
         }
         Ok(delta)
@@ -224,7 +259,7 @@ impl RdbBranchAdapter<'_> {
         meta: &BranchRef,
         t: &TableMeta,
         key: &[u8],
-        value: &[u8],
+        value: Option<&[u8]>,
     ) -> Result<Option<(BranchDiffEntry, Option<Vec<SqlValue>>)>> {
         let types = t
             .columns
@@ -236,14 +271,21 @@ impl RdbBranchAdapter<'_> {
             .as_deref()
             .map(decode)
             .transpose()?;
-        let row = match keys::decode_overlay_value(value)? {
-            keys::OverlayEntry::Tombstone => None,
-            keys::OverlayEntry::Live(raw) => Some(decode(raw)?),
+        let main = snap.get_with(key, decode)?;
+        let (base, row) = if let Some(value) = value {
+            (
+                base,
+                match keys::decode_overlay_value(value)? {
+                    keys::OverlayEntry::Tombstone => None,
+                    keys::OverlayEntry::Live(raw) => Some(decode(raw)?),
+                },
+            )
+        } else {
+            (main.clone(), base)
         };
         if base == row {
             return Ok(None);
         }
-        let main = snap.get_with(key, decode)?;
         let vals = row
             .as_ref()
             .or(base.as_ref())
