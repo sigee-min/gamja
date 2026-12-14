@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 const TID: TableId = TableId(1706);
 
-struct Trace {
+pub(super) struct Trace {
+    lose_ack: bool,
     replica: Arc<ReplicatedTableKvBridge>,
-    events: parking_lot::Mutex<Vec<&'static str>>,
+    pub(super) events: parking_lot::Mutex<Vec<&'static str>>,
 }
 
 impl KvDurabilityPort for Trace {
@@ -30,6 +31,9 @@ impl KvDurabilityPort for Trace {
     fn commit_kv_ops(&self, id: u64, ops: &[u8]) -> Result<bool> {
         let committed = self.replica.commit_kv_ops(id, ops)?;
         self.events.lock().push("replicated");
+        if self.lose_ack {
+            return Err(Error::OutcomeUnknown("lost binding acknowledgment".into()));
+        }
         Ok(committed)
     }
 
@@ -40,9 +44,14 @@ impl KvDurabilityPort for Trace {
     }
 }
 
-fn exercise_shard(cluster: &K4TableCluster, shard: usize, round: u64) -> Result<()> {
-    let store = cluster.primary_stores[shard].clone();
+pub(super) fn traced_engine(
+    cluster: &K4TableCluster,
+    shard: usize,
+    lose_ack: bool,
+) -> (TableEngine, Arc<Trace>) {
+    let store = &cluster.primary_stores[shard];
     let trace = Arc::new(Trace {
+        lose_ack,
         replica: ReplicatedTableKvBridge::primary(
             store.clone(),
             cluster.follower_stores[shard].clone(),
@@ -53,8 +62,14 @@ fn exercise_shard(cluster: &K4TableCluster, shard: usize, round: u64) -> Result<
         store.clone(),
         trace.clone(),
         cluster.slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        cluster.primary_engines[shard].branch_frame_format.clone(),
     );
+    (engine, trace)
+}
+
+fn exercise_shard(cluster: &K4TableCluster, shard: usize, round: u64) -> Result<()> {
+    let store = cluster.primary_stores[shard].clone();
+    let (engine, trace) = traced_engine(cluster, shard, false);
     for pk in ["a", "b", "c"] {
         let mut item = make_item(pk, 1, 1, "tag", "split", None, None);
         item.insert(
@@ -130,21 +145,13 @@ fn resume_suffix(
 ) -> Result<()> {
     trace.events.lock().clear();
     if shard == 1 {
-        let (range_start, range_end) = row_pk_bounds(TID, &[], None)?;
         let bytes = engine.export_range_snapshot(TID, &[], None)?;
-        let page = crate::engine::split_codec::decode_split_snapshot(
+        let mut page = crate::engine::split_codec::decode_split_snapshot(
             crate::engine::split::SplitSnapshotHeader::read(&bytes)?,
         )?;
-        let mut window = SplitReconcileWindow {
-            page: &page,
-            table_id: TID,
-            op_id: 19,
-            range_start,
-            range_end,
-            after_row_key: cursor.as_deref(),
-            is_final_page: true,
-            live_row_keys: Vec::new(),
-        };
+        page.after_row_key = cursor;
+        page.rows.clear();
+        let (mut window, _) = SplitReconcileWindow::validate(&mut page, NonZeroU64::new(19))?;
         let import = WriteContext {
             table_id: TID,
             kind: WriteOpKind::SplitImport,
@@ -156,7 +163,7 @@ fn resume_suffix(
                 .is_err()
         );
         assert_eq!(*trace.events.lock(), ["approved"]);
-        window.op_id = 0;
+        window.op = None;
         engine.reconcile_deleted_rows_in_window(&import, &window)?;
     } else {
         let req = SplitPurgeReq {
@@ -245,7 +252,7 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
     put(&source, TID, plum)?;
     let warm = source.export_range_snapshot(TID, &start, None)?;
     let mut parsed = decode_split_snapshot(SplitSnapshotHeader::read(&warm)?)?;
-    let (delayed, _) = SplitReconcileWindow::validate(&mut parsed, 47)?;
+    let (delayed, _) = SplitReconcileWindow::validate(&mut parsed, NonZeroU64::new(47))?;
     let ctx = WriteContext {
         table_id: TID,
         kind: WriteOpKind::SplitImport,
@@ -267,8 +274,15 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
             // Suspend the first import immediately after admission. Catch-up
             // must invalidate even this already admitted batch and sweep.
             engine.bridge.before_write(&ctx)?;
-            assert!(!engine.execute_write_tx(TID, &ctx, |tx| delayed.bind(tx))?);
-            engine.execute_write_tx(TID, &ctx, |tx| delayed.check(tx))?;
+            let step =
+                |phase| engine.execute_write_tx(TID, &ctx, |tx| delayed.transition(tx, phase));
+            for (phase, expected) in [
+                (Phase::Bind, Transition::Claim),
+                (Phase::Inspect, Transition::Resume),
+                (Phase::Write, Transition::Resume),
+            ] {
+                assert_eq!(step(phase)?, expected);
+            }
             assert!(engine.seal_split_range(&seal).is_err());
         } else {
             assert_eq!(engine.import_range_snapshot_for_op(&warm, 47)?, 2);
@@ -279,47 +293,14 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
             Err(Error::Conflict(_))
         ));
         assert!(engine.import_range_snapshot_for_op(&catch_up, 48).is_err());
-        let trace = Arc::new(Trace {
-            replica: ReplicatedTableKvBridge::primary(
-                cluster.primary_stores[shard].clone(),
-                cluster.follower_stores[shard].clone(),
-            ),
-            events: Default::default(),
-        });
-        let traced = TableEngine::with_bridge(
-            cluster.primary_stores[shard].clone(),
-            trace.clone(),
-            cluster.slab.clone(),
-            engine.branch_frame_format.clone(),
-        );
+        let (traced, trace) = traced_engine(&cluster, shard, false);
         assert_eq!(traced.import_range_snapshot_for_op(&catch_up, 47)?, 2);
-        if shard == 0 {
-            assert_eq!(
-                *trace.events.lock(),
-                [
-                    "approved",
-                    "replicated",
-                    "replicated",
-                    "after",
-                    "replicated",
-                    "after"
-                ]
-            );
-        } else {
-            assert_eq!(
-                *trace.events.lock(),
-                [
-                    "approved",
-                    "replicated",
-                    "replicated",
-                    "after",
-                    "replicated",
-                    "after",
-                    "replicated",
-                    "after"
-                ]
-            );
+        let mut expected = vec!["approved", "replicated"];
+        // A completed warm import also requires a deletion sweep.
+        for _ in 0..(2 + usize::from(shard != 0)) {
+            expected.extend(["replicated", "after"]);
         }
+        assert_eq!(*trace.events.lock(), expected);
         let state = engine.split_state(TID)?;
         assert!(state.epoch > state.import.as_ref().unwrap().source_epoch);
         assert_eq!(state, cluster.follower_engines[shard].split_state(TID)?);
@@ -345,41 +326,28 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
                 ))
             };
             let before = generations()?;
-            assert!(matches!(
-                engine.import_range_snapshot_for_op(&wrong_epoch, 47),
-                Err(Error::Conflict(_))
-            ));
-            assert!(matches!(
-                engine.import_range_snapshot_for_op(&warm, 47),
-                Err(Error::Conflict(_))
-            ));
+            for invalid in [&wrong_epoch, &warm] {
+                assert!(matches!(
+                    engine.import_range_snapshot_for_op(invalid, 47),
+                    Err(Error::Conflict(_))
+                ));
+            }
             assert_eq!(engine.import_range_snapshot_for_op(&catch_up, 47)?, 2);
             engine.bridge.before_write(&ctx)?;
-            assert!(
-                engine
-                    .execute_write_tx(TID, &ctx, |tx| delayed.check(tx))
-                    .is_err()
-            );
-            assert!(
-                engine
-                    .reconcile_deleted_rows_in_window(&ctx, &delayed)
-                    .is_err()
-            );
-            assert!(
-                engine
-                    .execute_write_tx(TID, &ctx, |tx| delayed.finish(tx))
-                    .is_err()
-            );
+            for phase in [Phase::Write, Phase::Finish] {
+                let result = engine.execute_write_tx(TID, &ctx, |tx| delayed.transition(tx, phase));
+                assert!(matches!(result, Err(Error::Conflict(_))));
+            }
+            let sweep = engine.reconcile_deleted_rows_in_window(&ctx, &delayed);
+            assert!(matches!(sweep, Err(Error::Conflict(_))));
             assert_eq!(generations()?, before);
             for replica in [engine, &cluster.follower_engines[shard]] {
-                assert_eq!(
-                    get(replica, TID, tkey("pear", Some(1)), true)?,
-                    Some(row("pear", 2))
-                );
-                assert_eq!(
-                    get(replica, TID, tkey("quince", Some(1)), true)?,
-                    Some(row("quince", 3))
-                );
+                for (pk, version) in [("pear", 2), ("quince", 3)] {
+                    assert_eq!(
+                        get(replica, TID, tkey(pk, Some(1)), true)?,
+                        Some(row(pk, version))
+                    );
+                }
                 assert!(get(replica, TID, tkey("plum", Some(1)), true)?.is_none());
             }
         }
