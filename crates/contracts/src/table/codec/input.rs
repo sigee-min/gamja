@@ -6,18 +6,21 @@ pub fn decode_attribute_chunks_with_limit(
     chunks: &[Bytes],
     max_bytes: usize,
 ) -> Result<AttributeValue> {
-    let remaining = chunks
-        .iter()
-        .try_fold(0usize, |n, chunk| n.checked_add(chunk.len()))
-        .ok_or_else(|| Error::corruption("table wire frame size overflow"))?;
-    decode_attribute_input(
-        FrameInput {
+    decode_attribute_input(FrameInput::from_chunks(chunks)?, max_bytes)
+}
+
+impl<'a> FrameInput<'a> {
+    pub(super) fn from_chunks(chunks: &'a [Bytes]) -> Result<Self> {
+        let remaining = chunks
+            .iter()
+            .try_fold(0usize, |n, chunk| n.checked_add(chunk.len()))
+            .ok_or_else(|| Error::corruption("table wire frame size overflow"))?;
+        Ok(Self {
             head: &[],
             chunks,
             remaining,
-        },
-        max_bytes,
-    )
+        })
+    }
 }
 
 pub(super) struct FrameInput<'a> {

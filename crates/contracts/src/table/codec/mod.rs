@@ -19,8 +19,7 @@ mod schema;
 pub use cdc::encoded_cdc_record_wire_bytes;
 pub(crate) use frame::{Reader, Writer};
 use frame::{
-    decode_framed, decode_framed_with_limits, encode_framed, encode_framed_into,
-    encode_framed_into_with_limits,
+    decode_framed, decode_framed_with_limits, encode_framed, encode_framed_into_with_limits,
 };
 pub use platform::{
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
@@ -183,8 +182,7 @@ pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format enforcing `max_bytes`.
 pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
-    let mut total_bytes = 0usize;
-    AttributeValue::validate_map_inner(item, 0, &mut total_bytes, max_bytes)?;
+    // The outer map is wire framing. Only nested maps consume item bytes and depth.
     encode_framed_into_with_limits(
         FrameKind::AttributeValue,
         out,
@@ -192,7 +190,33 @@ pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<
         max_bytes,
         |w| {
             w.u8(6);
-            w.write_map_entries(item, 0)
+            w.write_item(item)
+        },
+    )
+}
+
+/// Read the map tag followed by the same top-level item used in table requests.
+pub fn decode_item_with_limit(bytes: &[u8], limit: usize) -> Result<Item> {
+    decode_item_input(bytes.into(), limit)
+}
+
+pub fn decode_item_chunks_with_limit(chunks: &[bytes::Bytes], limit: usize) -> Result<Item> {
+    decode_item_input(FrameInput::from_chunks(chunks)?, limit)
+}
+
+fn decode_item_input(bytes: FrameInput<'_>, limit: usize) -> Result<Item> {
+    decode_framed_with_limits(
+        bytes,
+        FrameKind::AttributeValue,
+        frame_cap_for_item_limit(limit),
+        limit,
+        |r| {
+            if r.u8()? != 6 {
+                return Err(Error::corruption(
+                    "expected map attribute for encoded table item",
+                ));
+            }
+            r.read_item()
         },
     )
 }
@@ -222,25 +246,65 @@ fn decode_attribute_input(bytes: FrameInput<'_>, max_bytes: usize) -> Result<Att
 
 /// Encodes a `TransactWriteAction` directly into `out` in `GJTB01` format without `serde_json`.
 pub fn encode_transact_action_into(action: &TransactWriteAction, out: &mut Vec<u8>) -> Result<()> {
-    action.validate()?;
-    encode_framed_into(FrameKind::TransactAction, out, |w| {
-        w.write_tx_action(action)
-    })
+    encode_transact_action_into_with_limit(action, MAX_ITEM_BYTES, out)
+}
+
+/// Encode an action using the same item and frame limits as its RPC class.
+pub fn encode_transact_action_into_with_limit(
+    action: &TransactWriteAction,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    action.validate_with_limit(limit)?;
+    encode_framed_into_with_limits(
+        FrameKind::TransactAction,
+        out,
+        frame_cap_for_item_limit(limit),
+        limit,
+        |w| w.write_tx_action(action),
+    )
 }
 
 /// Decodes a `GJTB01`-framed `TransactWriteAction`.
 pub fn decode_transact_action(bytes: &[u8]) -> Result<TransactWriteAction> {
-    decode_framed(bytes, FrameKind::TransactAction, |r| r.read_tx_action())
+    decode_transact_action_with_limit(bytes, MAX_ITEM_BYTES)
+}
+
+/// Decode a prepared action using the class persisted with its lock.
+pub fn decode_transact_action_with_limit(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<TransactWriteAction> {
+    decode_framed_with_limits(
+        bytes,
+        FrameKind::TransactAction,
+        frame_cap_for_item_limit(limit),
+        limit,
+        |r| r.read_tx_action(),
+    )
 }
 
 /// Computes a canonical, deterministic BLAKE3 digest over a [`TransactWriteReq`] using
 /// length-prefixed `GJTB01` binary action frames instead of JSON serialization.
 pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
-    hash_with_scratch(req, &mut model::binary::BinaryWriter::with_capacity(128))
+    hash_transact_write_req_with_limit(req, MAX_ITEM_BYTES)
+}
+
+/// The limit controls admission only. It is never included in the digest.
+pub fn hash_transact_write_req_with_limit(
+    req: &TransactWriteReq,
+    limit: usize,
+) -> Result<[u8; 32]> {
+    hash_with_scratch(
+        req,
+        limit,
+        &mut model::binary::BinaryWriter::with_capacity(128),
+    )
 }
 
 fn hash_with_scratch(
     req: &TransactWriteReq,
+    limit: usize,
     writer: &mut model::binary::BinaryWriter,
 ) -> Result<[u8; 32]> {
     use super::dto::{MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS};
@@ -268,8 +332,7 @@ fn hash_with_scratch(
     let action_buf = writer.as_mut_vec();
     for action in &req.items {
         action_buf.clear();
-        encode_transact_action_into(action, action_buf)?;
-        // encode_transact_action_into already enforces MAX_WIRE_FRAME_BYTES.
+        encode_transact_action_into_with_limit(action, limit, action_buf)?;
         let len = model::binary::checked_u32_len(action_buf.len(), "transact_write_action")?;
         sink.write_all(&len.to_be_bytes())?;
         sink.write_all(action_buf)?;
@@ -373,7 +436,7 @@ mod digest_tests {
             items: vec![large.clone()],
         };
         let mut scratch = BinaryWriter::new();
-        hash_with_scratch(&req, &mut scratch)?;
+        hash_with_scratch(&req, MAX_ITEM_BYTES, &mut scratch)?;
         // Vec retains its peak capacity across clear() and subsequent smaller frames.
         let peak = scratch.as_mut_vec().capacity();
         assert!(scratch.len() >= 399 * 1024);
@@ -388,7 +451,7 @@ mod digest_tests {
         for count in [4, 16, MAX_TRANSACT_WRITE_ITEMS] {
             req.items.resize(count, small.clone());
             req.items[count - 2] = large.clone();
-            hash_with_scratch(&req, &mut scratch)?;
+            hash_with_scratch(&req, MAX_ITEM_BYTES, &mut scratch)?;
             assert_eq!(scratch.as_mut_vec().capacity(), peak);
         }
         Ok(())

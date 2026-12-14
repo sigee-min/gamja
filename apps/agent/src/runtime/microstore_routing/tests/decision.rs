@@ -3,6 +3,178 @@ use super::*;
 use contracts::table::decision::*;
 use transport::table_2pc::Tx2pcResolver;
 
+fn sized_put(table_id: TableId, pk: &str, value: &str, size: usize) -> Arc<TransactWriteAction> {
+    let item = [
+        (pk.to_owned(), AttributeValue::S(value.into())),
+        (
+            "v".into(),
+            AttributeValue::B(vec![42; size - pk.len() - value.len() - 1]),
+        ),
+    ]
+    .into();
+    Arc::new(TransactWriteAction::Put {
+        table_id,
+        item,
+        condition: None,
+    })
+}
+
+#[test]
+fn transaction_limits_keep_canonical_bytes_and_separate_rpc_frame_caps() -> Result<()> {
+    // GJTB01 Put on table 42 with pk="a", v=0x2a and no condition.
+    let mut canonical = Vec::new();
+    encode_transact_action_into_with_limit(
+        &sized_put(TableId(42), "pk", "a", 5),
+        MAX_PLATFORM_ITEM_BYTES,
+        &mut canonical,
+    )?;
+    assert_eq!(
+        model::hex::encode(&canonical),
+        "474a544230310701000000000000002a0000000200000002706b000000000161000000017602000000012a00"
+    );
+    for (limit, frame) in [
+        (MAX_ITEM_BYTES, MAX_WIRE_FRAME_BYTES),
+        (MAX_PLATFORM_ITEM_BYTES, MAX_PLATFORM_WIRE_FRAME_BYTES),
+    ] {
+        let action = sized_put(TableId(42), "pk", "a", limit);
+        let mut bytes = Vec::new();
+        encode_transact_action_into_with_limit(&action, limit, &mut bytes)?;
+        assert_eq!(decode_transact_action_with_limit(&bytes, limit)?, *action);
+        let mut req = TransactWriteReq {
+            items: vec![action.clone()],
+            client_request_token: Some("token".into()),
+        };
+        let digest = hash_transact_write_req_with_limit(&req, limit)?;
+        if limit == MAX_ITEM_BYTES {
+            let mut ordinary = vec![];
+            encode_transact_action_into(&action, &mut ordinary)?;
+            assert_eq!(ordinary, bytes);
+            assert_eq!(digest, hash_transact_write_req(&req)?);
+            assert_eq!(
+                digest,
+                hash_transact_write_req_with_limit(&req, MAX_PLATFORM_ITEM_BYTES)?
+            );
+            assert_eq!(
+                guarded_identity(&req, 123)?,
+                guarded_identity_with_limit(&req, 123, MAX_PLATFORM_ITEM_BYTES)?
+            );
+        } else {
+            assert!(bytes.len() > MAX_WIRE_FRAME_BYTES);
+            assert!(decode_transact_action(&bytes).is_err());
+            assert!(hash_transact_write_req(&req).is_err());
+        }
+        let encode = |req| {
+            if limit == MAX_ITEM_BYTES {
+                encode_rpc_request(&TableRpcRequest::TransactWrite(req))
+            } else {
+                encode_platform_rpc_request(&TableRpcRequest::TransactWrite(req))
+            }
+        };
+        assert!(encode(req.clone())?.len() <= frame);
+        req.items[0] = sized_put(TableId(42), "pk", "a", limit + 1);
+        assert!(hash_transact_write_req_with_limit(&req, limit).is_err());
+        assert!(encode(req.clone()).is_err());
+        req.items = (0..=frame / limit)
+            .map(|i| sized_put(TableId(42), "pk", &i.to_string(), limit))
+            .collect();
+        req.validate_with_limit(limit)?;
+        assert!(encode(req).unwrap_err().to_string().contains("wire frame"));
+    }
+    Ok(())
+}
+
+#[test]
+fn transaction_limits_follow_schema_on_local_and_distributed_routes() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let id = |shard| {
+        (1000..2000)
+            .map(TableId)
+            .find(|id| {
+                tables
+                    .shard_for_table(*id)
+                    .is_ok_and(|s| s.shard_id == shard)
+            })
+            .unwrap()
+    };
+    let user = id(0);
+    let platform = id(1);
+    let peer = id(2);
+    tables.create_table_with_id(&user_schema(user, "user_limits"))?;
+    tables.create_table_with_id(&user_schema(peer, "peer_limits"))?;
+    tables.create_table_with_id(
+        &platform_specs::autopilot_leases_spec().to_table_schema(platform, 1)?,
+    )?;
+    let guarded = TransactWriteReq {
+        items: vec![sized_put(platform, "lease_key", "guarded", 401 * 1024)],
+        client_request_token: Some("large-guarded".into()),
+    };
+    tables.transact_write_before(&guarded, u64::MAX)?;
+    tables.transact_write_before(&guarded, u64::MAX)?;
+    // Bypass coordinator preflight to exercise local token hashing and schema checks.
+    for tid in [user, platform] {
+        let engine = tables.engine_for_table(tid)?;
+        let req = TransactWriteReq {
+            items: vec![sized_put(
+                tid,
+                if tid == user { "pk" } else { "lease_key" },
+                "direct",
+                401 * 1024,
+            )],
+            client_request_token: Some("local-large".into()),
+        };
+        let result = engine.engine().transact_write(&req);
+        if tid == user {
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(ref msg)) if msg.contains("item exceeds"))
+            );
+        } else {
+            assert_eq!(result?, engine.engine().transact_write(&req)?);
+        }
+    }
+    for distributed in [false, true] {
+        for (tid, pk, limit) in [
+            (user, "pk", MAX_ITEM_BYTES),
+            (platform, "lease_key", MAX_PLATFORM_ITEM_BYTES),
+        ] {
+            for size in [401 * 1024, limit, limit + 1] {
+                let name = format!("{distributed}-{size}");
+                let mut req = TransactWriteReq {
+                    items: vec![sized_put(tid, pk, &name, size)],
+                    client_request_token: None,
+                };
+                if distributed {
+                    req.items.push(sized_put(peer, "pk", "peer", 32));
+                }
+                let result = tables.transact_write(&req);
+                if size <= limit {
+                    result?;
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::InvalidArgument(ref msg)) if msg.contains("item exceeds"))
+                    );
+                }
+                let read = tables.get_item(&GetItemReq {
+                    table_id: tid,
+                    key: key(&name),
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: Default::default(),
+                })?;
+                assert_eq!(
+                    read.item
+                        .as_ref()
+                        .map(|it| validated_item_bytes(it, limit))
+                        .transpose()?,
+                    (size <= limit).then_some(size)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn quorum_decision_survives_promotion_and_demoted_authority_fails_closed() -> Result<()> {
     promotion(None)

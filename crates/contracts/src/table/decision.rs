@@ -150,6 +150,14 @@ pub fn guarded_identity(
     req: &super::TransactWriteReq,
     before_ms: u64,
 ) -> Result<(TransactId, [u8; 32])> {
+    guarded_identity_with_limit(req, before_ms, super::MAX_ITEM_BYTES)
+}
+
+pub fn guarded_identity_with_limit(
+    req: &super::TransactWriteReq,
+    before_ms: u64,
+    limit: usize,
+) -> Result<(TransactId, [u8; 32])> {
     let token = req.client_request_token.as_deref().ok_or_else(|| {
         Error::invalid_input("client_request_token", "commit deadline requires a token")
     })?;
@@ -158,7 +166,7 @@ pub fn guarded_identity(
     let digest = model::ChunkId::from_bytes(
         &[
             domain.as_slice(),
-            &super::hash_transact_write_req(req)?,
+            &super::hash_transact_write_req_with_limit(req, limit)?,
             &before_ms.to_be_bytes(),
         ]
         .concat(),
