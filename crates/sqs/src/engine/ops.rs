@@ -57,15 +57,15 @@ fn batch_err(id: &str, err: SqsError) -> BatchResultErrorEntry {
 
 impl SqsPort for SqsEngine {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async move {
-            self.validate_redrive_target(&req.attributes)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.validate_redrive_target(&req.attributes)?;
             let ns = if req.namespace.is_empty() {
                 "root"
             } else {
                 req.namespace.as_str()
             };
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
-            let lifecycle = self.queue_lifecycle_lock(&pk);
+            let lifecycle = engine.queue_lifecycle_lock(&pk);
             let lc_guard = lifecycle.state.read();
             if matches!(*lc_guard, crate::engine::QueueLifecycle::Deleting(_)) {
                 return Err(SqsError::new(
@@ -73,17 +73,19 @@ impl SqsPort for SqsEngine {
                     "A queue with this name is currently being deleted",
                 ));
             }
-            let (resp, _) = self.catalog.create_queue(req)?;
+            let (resp, _) = engine.catalog.create_queue(&req)?;
             Ok(resp)
         })
     }
 
     fn delete_queue<'a>(&'a self, req: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move { self.delete_queue_fenced(&req.queue_url) })
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.delete_queue_fenced(&req.queue_url)
+        })
     }
 
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let ns_owned = req
                 .queue_owner_aws_account_id
                 .as_deref()
@@ -95,7 +97,7 @@ impl SqsPort for SqsEngine {
                 None => req.namespace.as_str(),
             };
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
-            let queue = self.catalog.get_queue_by_pk(&pk)?;
+            let queue = engine.catalog.get_queue_by_pk(&pk)?;
             Ok(GetQueueUrlResp {
                 queue_url: queue.queue_url,
             })
@@ -106,35 +108,35 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a GetQueueAttributesReq,
     ) -> SqsFuture<'a, GetQueueAttributesResp> {
-        Box::pin(async move {
-            self.drive_wheel_once();
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.drive_wheel_once();
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             Ok(GetQueueAttributesResp {
-                attributes: self.queue_attributes_map(&queue, &rt, &req.attribute_names)?,
+                attributes: engine.queue_attributes_map(&queue, &rt, &req.attribute_names)?,
             })
         })
     }
 
     fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            self.validate_redrive_target(&req.attributes)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.validate_redrive_target(&req.attributes)?;
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.with_active_queue_lifecycle(&pk, || {
-                self.catalog.set_queue_attributes(&pk, &req.attributes)?;
+            engine.with_active_queue_lifecycle(&pk, || {
+                engine.catalog.set_queue_attributes(&pk, &req.attributes)?;
                 Ok(())
             })
         })
     }
 
     fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let ns = if req.namespace.is_empty() {
                 "root"
             } else {
                 req.namespace.as_str()
             };
-            let (queue_urls, next_token) = self.catalog.list_queues(
+            let (queue_urls, next_token) = engine.catalog.list_queues(
                 ns,
                 req.queue_name_prefix.as_deref(),
                 req.next_token.as_deref(),
@@ -148,36 +150,36 @@ impl SqsPort for SqsEngine {
     }
 
     fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            let now = self.clock.now_ms();
-            if self.config.purge_cooldown_secs > 0
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
+            let now = engine.clock.now_ms();
+            if engine.config.purge_cooldown_secs > 0
                 && queue.last_purge_ms > 0
                 && now.saturating_sub(queue.last_purge_ms)
-                    < self.config.purge_cooldown_secs.saturating_mul(1000)
+                    < engine.config.purge_cooldown_secs.saturating_mul(1000)
             {
                 return Err(SqsError::new(
                     SqsErrorCode::PurgeQueueInProgress,
                     "Only one PurgeQueue operation on a queue is allowed every 60 seconds.",
                 ));
             }
-            self.with_active_queue_lifecycle(&queue.pk, || {
+            engine.with_active_queue_lifecycle(&queue.pk, || {
                 rt.purge()?;
-                self.catalog.record_purge(&queue.pk, now)
+                engine.catalog.record_purge(&queue.pk, now)
             })
         })
     }
 
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            rt.send_message(&queue, crate::cell::SendMessageInput::from_req(req))
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
+            rt.send_message(&queue, crate::cell::SendMessageInput::from_req(&req))
         })
     }
 
     fn send_message_by_id<'a>(&'a self, req: &'a SendMessageByIdReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.message.queue_url)?;
             // Durable caller IDs share the marker store with redrive transfer IDs.
             let id = format!("send:{}", req.dedup_id);
             rt.send_message_by_id(&queue, &req.message, &id)
@@ -185,8 +187,8 @@ impl SqsPort for SqsEngine {
     }
 
     fn send_redriven_message<'a>(&'a self, req: &'a SendRedrivenMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.message.queue_url)?;
             let id = redrive_transfer_dedup_id(&req.source_queue_url, &req.source_message_id);
             rt.send_message_by_id(&queue, &req.message, &id)
         })
@@ -196,14 +198,14 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a SendMessageBatchReq,
     ) -> SqsFuture<'a, SendMessageBatchResp> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             validate_batch_structure(req.entries.iter().map(|e| e.id.as_str()), req.entries.len())?;
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             let mut resp = SendMessageBatchResp::default();
             let mut total_bytes = 0usize;
             for entry in &req.entries {
                 total_bytes = total_bytes.saturating_add(entry.message_body.len());
-                if total_bytes > self.config.max_message_size_cap {
+                if total_bytes > engine.config.max_message_size_cap {
                     return Err(SqsError::new(
                         SqsErrorCode::BatchRequestTooLong,
                         "Batch requests cannot be longer than maximum allowed bytes.",
@@ -239,8 +241,8 @@ impl SqsPort for SqsEngine {
     }
 
     fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             rt.delete_message(&queue, &req.receipt_handle)
         })
     }
@@ -249,9 +251,9 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a DeleteMessageBatchReq,
     ) -> SqsFuture<'a, DeleteMessageBatchResp> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             validate_batch_structure(req.entries.iter().map(|e| e.id.as_str()), req.entries.len())?;
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             let mut resp = DeleteMessageBatchResp::default();
             for entry in &req.entries {
                 match rt.delete_message(&queue, &entry.receipt_handle) {
@@ -269,8 +271,8 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a ChangeMessageVisibilityReq,
     ) -> SqsFuture<'a, contracts::sqs::ExecutionAdmission> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             if queue.namespace != contracts::sqs::SYSTEM_QUEUE_NAMESPACE
                 || queue.queue_name != contracts::sqs::FUNCTION_ASYNC_QUEUE_NAME
             {
@@ -278,7 +280,7 @@ impl SqsPort for SqsEngine {
                     "Execution requires the internal async queue",
                 ));
             }
-            rt.claim_execution(&queue, req)
+            rt.claim_execution(&queue, &req)
         })
     }
 
@@ -286,8 +288,8 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a ChangeMessageVisibilityReq,
     ) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             rt.change_visibility(&queue, &req.receipt_handle, req.visibility_timeout)
         })
     }
@@ -296,9 +298,9 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a ChangeMessageVisibilityBatchReq,
     ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             validate_batch_structure(req.entries.iter().map(|e| e.id.as_str()), req.entries.len())?;
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             let mut resp = ChangeMessageVisibilityBatchResp::default();
             for entry in &req.entries {
                 match rt.change_visibility(&queue, &entry.receipt_handle, entry.visibility_timeout)
@@ -316,43 +318,43 @@ impl SqsPort for SqsEngine {
     }
 
     fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.with_active_queue_lifecycle(&pk, || {
-                self.catalog.add_permission(req)?;
+            engine.with_active_queue_lifecycle(&pk, || {
+                engine.catalog.add_permission(&req)?;
                 Ok(())
             })
         })
     }
 
     fn remove_permission<'a>(&'a self, req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.with_active_queue_lifecycle(&pk, || {
-                self.catalog.remove_permission(req)?;
+            engine.with_active_queue_lifecycle(&pk, || {
+                engine.catalog.remove_permission(&req)?;
                 Ok(())
             })
         })
     }
 
     fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.with_active_queue_lifecycle(&pk, || {
-                self.catalog.tag_queue(&req.queue_url, &req.tags)
+            engine.with_active_queue_lifecycle(&pk, || {
+                engine.catalog.tag_queue(&req.queue_url, &req.tags)
             })
         })
     }
 
     fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.with_active_queue_lifecycle(&pk, || {
-                self.catalog.untag_queue(&req.queue_url, &req.tag_keys)
+            engine.with_active_queue_lifecycle(&pk, || {
+                engine.catalog.untag_queue(&req.queue_url, &req.tag_keys)
             })
         })
     }
@@ -361,8 +363,8 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a ListQueueTagsReq,
     ) -> SqsFuture<'a, ListQueueTagsResp> {
-        Box::pin(async move {
-            let queue = self.catalog.get_queue_by_url(&req.queue_url, "root")?;
+        self.storage_operation(req.clone(), |engine, req| {
+            let queue = engine.catalog.get_queue_by_url(&req.queue_url, "root")?;
             Ok(ListQueueTagsResp { tags: queue.tags })
         })
     }
@@ -371,9 +373,9 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a ListDeadLetterSourceQueuesReq,
     ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
-        Box::pin(async move {
-            let queue = self.catalog.get_queue_by_url(&req.queue_url, "root")?;
-            let (queue_urls, next_token) = self.catalog.list_dlq_source_queues(
+        self.storage_operation(req.clone(), |engine, req| {
+            let queue = engine.catalog.get_queue_by_url(&req.queue_url, "root")?;
+            let (queue_urls, next_token) = engine.catalog.list_dlq_source_queues(
                 &queue.queue_arn,
                 req.next_token.as_deref(),
                 req.max_results,
@@ -389,26 +391,28 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a StartMessageMoveTaskReq,
     ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-        Box::pin(async move { self.start_move_task_impl(req).await })
+        self.storage_operation(req.clone(), |engine, req| engine.start_move_task_impl(&req))
     }
 
     fn cancel_message_move_task<'a>(
         &'a self,
         req: &'a CancelMessageMoveTaskReq,
     ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
-        Box::pin(async move { self.cancel_move_task_impl(req).await })
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.cancel_move_task_impl(&req)
+        })
     }
 
     fn list_message_move_tasks<'a>(
         &'a self,
         req: &'a ListMessageMoveTasksReq,
     ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
-        Box::pin(async move { self.list_move_tasks_impl(req) })
+        self.storage_operation(req.clone(), |engine, req| engine.list_move_tasks_impl(&req))
     }
 
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
-        Box::pin(async move {
-            let queue = self.catalog.get_queue_by_url(queue_url, "root")?;
+        self.storage_operation(queue_url.to_owned(), |engine, queue_url| {
+            let queue = engine.catalog.get_queue_by_url(&queue_url, "root")?;
             Ok(QueueAuthzInfo {
                 queue_arn: queue.queue_arn,
                 namespace: queue.namespace,
@@ -418,9 +422,9 @@ impl SqsPort for SqsEngine {
     }
 
     fn peek_messages<'a>(&'a self, req: &'a PeekMessagesReq) -> SqsFuture<'a, PeekMessagesResp> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            rt.peek_messages(&queue, req)
+        self.storage_operation(req.clone(), |engine, req| {
+            let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
+            rt.peek_messages(&queue, &req)
         })
     }
 
@@ -428,6 +432,6 @@ impl SqsPort for SqsEngine {
         &'a self,
         req: &'a ClaimMessageByCursorReq,
     ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
-        Box::pin(async move { self.claim_by_cursor_impl(req) })
+        self.storage_operation(req.clone(), |engine, req| engine.claim_by_cursor_impl(&req))
     }
 }
