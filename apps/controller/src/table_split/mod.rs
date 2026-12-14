@@ -224,7 +224,7 @@ pub(crate) fn execute_split_partition(
     if let Some(previous) = store.get_table_split_op(req.table_id) {
         reconcile_table_split(consensus, req.table_id)?;
         // A retry with an implicit median must not split the lower half again.
-        if previous.target_group.members.len() > 1 {
+        if binding::replicated(store, &previous)? {
             return reconcile::recovered_reply(store, &req, previous).map_err(Into::into);
         }
     }

@@ -49,6 +49,12 @@ impl batch_read::BatchRoute for ShardReads {
 type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
 
 pub(crate) struct MicroStoreTx2pcResolver<'a>(pub(crate) &'a MicroStoreTableRouter);
+impl DecisionPort for MicroStoreTableRouter {
+    fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
+        MicroStoreTx2pcResolver(self).decision(request)
+    }
+}
+
 impl DecisionPort for MicroStoreTx2pcResolver<'_> {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
         if !request.is_valid() {

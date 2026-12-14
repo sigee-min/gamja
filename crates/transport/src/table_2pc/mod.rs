@@ -127,6 +127,16 @@ pub trait Tx2pcResolver: contracts::table::decision::DecisionPort {
     ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError>;
 
     fn refresh_directory(&self, _table_id: TableId) {}
+
+    /// Reopen the original prepared partition on its current primary.
+    /// Local shard resolvers have no remote primary to refresh.
+    fn delivery_port(
+        &self,
+        _participant: contracts::table::decision::Participant,
+        _group: contracts::replication::ReplicaGroupId,
+    ) -> Option<Arc<dyn TablePort>> {
+        None
+    }
 }
 
 /// Extracts and validates the primary [`TableKey`] targeted by `action` against `schema`.
