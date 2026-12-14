@@ -428,9 +428,64 @@ impl MicroStoreTableRouter {
         Arc::new(ParticipantAuthority { template, engines })
     }
 
-    /// Continue even across empty buckets and revisit failed deliveries on the
-    /// next pass. A reservation can expire before any participant prepares.
+    /// One replicated scheduling hint per group, outside the decision table.
+    /// A single byte starts a bucket. Within a bucket the last logical ID
+    /// supplies both the bucket and the exclusive seek, even after settlement.
+    pub(super) fn recover_decision_tick(&self) -> Result<usize> {
+        use contracts::storage::{KvBatchOp, encode_tkv1_ops};
+        let shard = self.router.primary_shard();
+        shard.runtime().require_writable()?;
+        let key = ::table::keys::global_meta_key(b"2pc_recovery")?;
+        let saved = shard.snapshot()?.get(&key)?;
+        let start = match saved.as_deref() {
+            None => DecisionCursor::default(),
+            Some(&[bucket]) => DecisionCursor {
+                bucket,
+                after: None,
+            },
+            Some(bytes) if bytes.len() == DecisionId::ENCODED_LEN => {
+                let id = DecisionId::decode_from(&mut model::binary::ByteCursor::new(bytes))?;
+                DecisionCursor {
+                    bucket: id.bucket(),
+                    after: Some(id),
+                }
+            }
+            Some(_) => return Err(Error::corruption("invalid decision recovery cursor")),
+        };
+        let mut cursor = start;
+        // At most eight probes, stopping at the first nonempty page. An empty
+        // pass takes 32 successful ticks (160 seconds at the default cadence).
+        let result = self.recover_pages(&mut cursor, 8);
+        if cursor != start {
+            let guard = match saved.as_deref() {
+                Some(old) => KvBatchOp::AssertEq(&key, old),
+                None => KvBatchOp::AssertAbsent(&key),
+            };
+            let mut bytes = Vec::new();
+            let edit = if cursor == DecisionCursor::default() {
+                KvBatchOp::Delete(&key)
+            } else {
+                match cursor.after {
+                    Some(id) => id.encode_into(&mut bytes),
+                    None => bytes.push(cursor.bucket),
+                }
+                KvBatchOp::Put(&key, &bytes)
+            };
+            // A competing worker may already have advanced the hint. A lost
+            // reply replays only idempotent decision and participant operations.
+            let batch = encode_tkv1_ops([guard, edit], 256)?;
+            shard
+                .runtime()
+                .commit_table_kv_batch_conditional(0, batch.into())?;
+        }
+        result
+    }
+
     pub fn recover_decisions(&self, cursor: &mut DecisionCursor) -> Result<usize> {
+        self.recover_pages(cursor, 1)
+    }
+
+    fn recover_pages(&self, cursor: &mut DecisionCursor, probes: usize) -> Result<usize> {
         let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
         match self.get_table_schema_by_name(&name) {
             Err(Error::NotFound) => return Ok(0),
@@ -441,16 +496,34 @@ impl MicroStoreTableRouter {
             }
         }
         let authority = MicroStoreTx2pcResolver(self);
-        let DecisionReply::Page { records, next } =
-            authority.decision(&DecisionRequest::Unresolved {
+        for _ in 0..probes {
+            let request = DecisionRequest::Unresolved {
                 cursor: *cursor,
                 limit: MAX_DECISION_PAGE,
-            })?
-        else {
-            return Err(Error::outcome_unknown("missing decision page"));
-        };
-        *cursor = next.unwrap_or_default();
+            };
+            // Revisit an unavailable bucket next pass without starving the rest.
+            *cursor = DecisionCursor {
+                bucket: cursor.bucket.wrapping_add(1),
+                after: None,
+            };
+            let DecisionReply::Page { records, next } = authority.decision(&request)? else {
+                return Err(Error::outcome_unknown("missing decision page"));
+            };
+            *cursor = next.unwrap_or_default();
+            if !records.is_empty() {
+                return self.recover_records(records);
+            }
+            if next.is_none() {
+                break;
+            }
+        }
+        Ok(0)
+    }
+
+    fn recover_records(&self, records: Vec<DecisionRecord>) -> Result<usize> {
+        let authority = MicroStoreTx2pcResolver(self);
         let mut count = 0;
+        let mut failure = None;
         for mut r in records {
             if r.decision.is_none() && self.decision_clock.now_ms() >= r.deadline_ms {
                 // Publish the abort before delivering anything. A concurrent
@@ -460,9 +533,14 @@ impl MicroStoreTableRouter {
                     revision: r.revision,
                     outcome: Outcome::Abort,
                     votes: Vec::new(),
-                })?;
-                let DecisionReply::Record(winner) = reply else {
-                    continue;
+                });
+                let winner = match reply {
+                    Ok(DecisionReply::Record(winner)) => winner,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
                 };
                 if winner.reservation != r.reservation {
                     continue;
@@ -511,11 +589,15 @@ impl MicroStoreTableRouter {
                     }),
                 };
                 if result.is_ok() {
-                    r.acknowledge(&authority, *p)?;
-                    count += 1;
+                    match r.acknowledge(&authority, *p) {
+                        Ok(_) => count += 1,
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
                 }
             }
         }
-        Ok(count)
+        failure.map_or(Ok(count), Err)
     }
 }
