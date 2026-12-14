@@ -691,7 +691,7 @@ fn undecided_survives_restart_until_abort_cas() -> Result<()> {
             .unwrap(),
         None
     );
-    assert!(release(&t, &lease));
+    assert!(release(&live, &lease));
     let next = acquire(&live, "other");
     let svc = StackPublicationService::new(Arc::new(live));
     assert_eq!(
