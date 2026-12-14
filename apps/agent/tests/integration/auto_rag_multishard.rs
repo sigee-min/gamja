@@ -793,191 +793,196 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
     Ok(())
 }
 
-#[test]
-fn replicated_publication_retires_replaced_pins_on_both_agents() -> Result<()> {
-    use super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
-    use contracts::auto_rag::{
-        AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_PUBLICATION_PREFIX, AutoRagEventKind,
-        AutoRagObjectEvent,
-    };
-    use table::auto_rag::AutoRagWorker;
-    const CHILD: &str = "RAG_PUBLICATION_CRASH_ROOT";
-    const LOST_REPLY: i32 = 73;
-    let policy = CreateAutoRagPolicyReq {
-        policy_id: "orchard-ledger".into(),
-        source_bucket: "harvest".into(),
-        prefix_filter: "fruit/pears/".into(),
-        target_table: "pear_chunks".into(),
-        vector_index_name: None,
-        sparse_index_name: Some("pear_words".into()),
-        chunk_tokens: 4096,
-        chunk_overlap: 0,
-        sparse_bm25: true,
-        dense_embed: None,
-        max_object_bytes: 1 << 20,
-        enabled: true,
-    }
-    .into_policy(1_700_000_000_000)?;
-    let worker = |router: &MicroStoreTableRouter, id| -> Result<_> {
-        Ok(
-            AutoRagWorker::zero_egress(router.metadata_authority_engine()?.engine().clone())
-                .with_table_target(Arc::new(router.engine_for_table(id)?.engine().clone())),
-        )
-    };
-    let chunks = |body: &str| {
-        let mut chunks = vec![body.repeat(850).into_bytes()];
-        for _ in 0..10 {
-            chunks.push(b"harvest".to_vec());
+mod durability {
+    use super::*;
+    #[test]
+    fn replicated_publication_retires_replaced_pins_on_both_agents() -> Result<()> {
+        use super::super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
+        use contracts::auto_rag::{
+            AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_PUBLICATION_PREFIX,
+            AutoRagEventKind, AutoRagObjectEvent,
+        };
+        use table::auto_rag::AutoRagWorker;
+        const CHILD: &str = "RAG_PUBLICATION_CRASH_ROOT";
+        const LOST_REPLY: i32 = 73;
+        let policy = CreateAutoRagPolicyReq {
+            policy_id: "orchard-ledger".into(),
+            source_bucket: "harvest".into(),
+            prefix_filter: "fruit/pears/".into(),
+            target_table: "pear_chunks".into(),
+            vector_index_name: None,
+            sparse_index_name: Some("pear_words".into()),
+            chunk_tokens: 4096,
+            chunk_overlap: 0,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1 << 20,
+            enabled: true,
         }
-        chunks
-    };
-    let mut event = AutoRagObjectEvent {
-        event_id: "first".into(),
-        kind: AutoRagEventKind::Put,
-        bucket: policy.source_bucket.clone(),
-        object_key: format!("fruit/pears/{}ledger.txt", "orchard/".repeat(38)),
-        etag: Some("initial".into()),
-        content_type: Some("text/plain".into()),
-        timestamp_ms: 123,
-        payload: None,
-        source_chunks: Some(chunks("pears ")),
-    };
-    let rows = |router: &MicroStoreTableRouter, id| {
-        indexed_rows(router, id, &event.bucket, &event.object_key)
-    };
-    let assert_drained = |pair: &K4ReplicatedAgentPair, id| -> Result<()> {
-        for shard in pair.primary().microstore_router().shards().iter() {
-            shard.runtime().read_fence()?;
-        }
-        for node in [pair.primary(), pair.follower()] {
-            assert_zero_residual_storage(
-                node,
-                &[
-                    AUTO_RAG_PUBLICATION_PREFIX,
-                    AUTO_RAG_IDX_PREFIX,
-                    AUTO_RAG_DOC_PREFIX,
-                    &table::keys::row_prefix(id)?,
-                    &table::keys::cdc_prefix(id)?,
-                    &table::keys::cdc_pin_prefix(id)?,
-                    &table::keys::cdc_release_prefix(id)?,
-                ],
+        .into_policy(1_700_000_000_000)?;
+        let worker = |router: &MicroStoreTableRouter, id| -> Result<_> {
+            Ok(
+                AutoRagWorker::zero_egress(router.metadata_authority_engine()?.engine().clone())
+                    .with_table_target(Arc::new(router.engine_for_table(id)?.engine().clone())),
+            )
+        };
+        let chunks = |body: &str| {
+            let mut chunks = vec![body.repeat(850).into_bytes()];
+            for _ in 0..10 {
+                chunks.push(b"harvest".to_vec());
+            }
+            chunks
+        };
+        let mut event = AutoRagObjectEvent {
+            event_id: "first".into(),
+            kind: AutoRagEventKind::Put,
+            bucket: policy.source_bucket.clone(),
+            object_key: format!("fruit/pears/{}ledger.txt", "orchard/".repeat(38)),
+            etag: Some("initial".into()),
+            content_type: Some("text/plain".into()),
+            timestamp_ms: 123,
+            payload: None,
+            source_chunks: Some(chunks("pears ")),
+        };
+        let rows = |router: &MicroStoreTableRouter, id| {
+            indexed_rows(router, id, &event.bucket, &event.object_key)
+        };
+        let assert_drained = |pair: &K4ReplicatedAgentPair, id| -> Result<()> {
+            for shard in pair.primary().microstore_router().shards().iter() {
+                shard.runtime().read_fence()?;
+            }
+            for node in [pair.primary(), pair.follower()] {
+                assert_zero_residual_storage(
+                    node,
+                    &[
+                        AUTO_RAG_PUBLICATION_PREFIX,
+                        AUTO_RAG_IDX_PREFIX,
+                        AUTO_RAG_DOC_PREFIX,
+                        &table::keys::row_prefix(id)?,
+                        &table::keys::cdc_prefix(id)?,
+                        &table::keys::cdc_pin_prefix(id)?,
+                        &table::keys::cdc_release_prefix(id)?,
+                    ],
+                )?;
+            }
+            Ok(())
+        };
+        if let Some(root) = std::env::var_os(CHILD) {
+            let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag", 86, 1, false)?;
+            let router = pair.primary().table_router().unwrap();
+            let spec = default_rag_table_schema(TableId(2000), &policy)?.into();
+            let id =
+                create_on_non_primary_shard(&pair.primary().microstore_router(), &router, &spec)?;
+            let w = worker(&router, id)?;
+            w.upsert_policy(&policy)?;
+            // A projection exceeding the Pool page budget must cancel the
+            // entire plan, including all candidate pins on both agents.
+            let mut oversized = event.clone();
+            oversized.source_chunks.as_mut().unwrap().extend(
+                (0..contracts::table::MAX_BATCH_WRITE_ITEMS)
+                    .map(|i| format!("oversized {i}").into_bytes()),
+            );
+            let rejected =
+                w.process_event_for_generation(&policy, &oversized, Some(id), 0, false)?;
+            assert!(!rejected.succeeded, "{rejected:?}");
+            assert!(rows(&router, id)?.is_empty());
+            assert!(rejected.error.unwrap().contains("page budget"));
+            assert_drained(&pair, id)?;
+            let staged = w.stage_backfill_chunk_for_generation(
+                &policy,
+                vec![(event.clone(), None)],
+                id,
+                0,
+                true,
             )?;
+            assert_eq!(staged.failed, 0, "{:?}", w.list_dlq(None, 1, None)?);
+            assert_eq!(
+                rows(&router, id)?.len(),
+                event.source_chunks.as_ref().unwrap().len()
+            );
+            let contender = worker(&router, id)?;
+            assert_eq!(contender.recover_publications(1)?, 0);
+            let duplicate =
+                contender.process_event_for_generation(&policy, &event, Some(id), 0, false)?;
+            assert!(!duplicate.succeeded, "{duplicate:?}");
+            assert!(duplicate.error.unwrap().contains("publication pending"));
+            assert_eq!(w.stats(&policy.policy_id)?.indexed_objects, 0);
+            // Exit between the target decision and metadata CAS without running destructors.
+            std::process::exit(LOST_REPLY);
         }
-        Ok(())
-    };
-    if let Some(root) = std::env::var_os(CHILD) {
-        let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag", 86, 1, false)?;
-        let router = pair.primary().table_router().unwrap();
-        let spec = default_rag_table_schema(TableId(2000), &policy)?.into();
-        let id = create_on_non_primary_shard(&pair.primary().microstore_router(), &router, &spec)?;
-        let w = worker(&router, id)?;
-        w.upsert_policy(&policy)?;
-        // A projection exceeding the Pool page budget must cancel the
-        // entire plan, including all candidate pins on both agents.
-        let mut oversized = event.clone();
-        oversized.source_chunks.as_mut().unwrap().extend(
-            (0..contracts::table::MAX_BATCH_WRITE_ITEMS)
-                .map(|i| format!("oversized {i}").into_bytes()),
-        );
-        let rejected = w.process_event_for_generation(&policy, &oversized, Some(id), 0, false)?;
-        assert!(!rejected.succeeded, "{rejected:?}");
-        assert!(rows(&router, id)?.is_empty());
-        assert!(rejected.error.unwrap().contains("page budget"));
-        assert_drained(&pair, id)?;
-        let staged = w.stage_backfill_chunk_for_generation(
-            &policy,
-            vec![(event.clone(), None)],
-            id,
-            0,
-            true,
-        )?;
-        assert_eq!(staged.failed, 0, "{:?}", w.list_dlq(None, 1, None)?);
-        assert_eq!(
-            rows(&router, id)?.len(),
-            event.source_chunks.as_ref().unwrap().len()
-        );
-        let contender = worker(&router, id)?;
-        assert_eq!(contender.recover_publications(1)?, 0);
-        let duplicate =
-            contender.process_event_for_generation(&policy, &event, Some(id), 0, false)?;
-        assert!(!duplicate.succeeded, "{duplicate:?}");
-        assert!(duplicate.error.unwrap().contains("publication pending"));
-        assert_eq!(w.stats(&policy.policy_id)?.indexed_objects, 0);
-        // Exit between the target decision and metadata CAS without running destructors.
-        std::process::exit(LOST_REPLY);
-    }
-    let root = tempfile::tempdir()?;
-    let status = std::process::Command::new(std::env::current_exe()?)
+        let root = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "auto_rag_multishard::replicated_publication_retires_replaced_pins_on_both_agents",
+            "auto_rag_multishard::durability::replicated_publication_retires_replaced_pins_on_both_agents",
         ])
         .env(CHILD, root.path())
         .env("TMPDIR", root.path())
         .status()?;
-    assert_eq!(status.code(), Some(LOST_REPLY));
-    let mut pair = K4ReplicatedAgentPair::start_in(root.path(), "rag", 86, 2, true)?;
-    let id;
-    {
-        let router = pair.primary().table_router().unwrap();
-        id = router
-            .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?
-            .id;
-        let w = worker(&router, id)?;
-        router.step_auto_rag()?;
-        assert_eq!(w.recover_publications(1)?, 0);
-        assert_eq!(w.stats(&policy.policy_id)?.indexed_objects, 1);
-        let initial = rows(&router, id)?;
-        assert_eq!(initial.len(), event.source_chunks.as_ref().unwrap().len());
-        let raw = table::engine::codec::encode_item_bytes(&initial[0])?;
-        let content = contracts::slab::ContentId::from_bytes(&raw);
-        // An unrelated dedup owner on the former primary must survive both
-        // replacement and any repeated delivery of the retirement record.
-        for node in [pair.primary(), pair.follower()] {
-            assert_eq!(node.slab_fabric().cas_index().refcount_of(content), Some(1));
-        }
-        let unrelated = pair.follower().slab_fabric().put(&raw)?;
-        event.source_chunks = Some(chunks("fruit "));
-        event.etag = Some("second".into());
-        let result = w.process_event_for_generation(&policy, &event, Some(id), 0, false)?;
-        assert!(result.succeeded, "{result:?}");
-        let replaced = rows(&router, id)?;
-        assert_eq!(replaced.len(), initial.len());
-        assert_ne!(replaced[0], initial[0]);
-        assert_eq!(&replaced[1..], &initial[1..]);
-        for (node, expected) in [(pair.primary(), 0), (pair.follower(), 1)] {
-            assert_eq!(
-                node.slab_fabric()
-                    .cas_index()
-                    .refcount_of(content)
-                    .unwrap_or(0),
-                expected
-            );
-        }
-        pair.follower().slab_fabric().release(&unrelated)?;
-        event.kind = AutoRagEventKind::Delete;
-        event.source_chunks = None;
-        let result = w.process_event_for_generation(&policy, &event, Some(id), 0, false)?;
-        assert!(result.succeeded, "{result:?}");
-        assert!(rows(&router, id)?.is_empty());
+        assert_eq!(status.code(), Some(LOST_REPLY));
+        let mut pair = K4ReplicatedAgentPair::start_in(root.path(), "rag", 86, 2, true)?;
+        let id;
+        {
+            let router = pair.primary().table_router().unwrap();
+            id = router
+                .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?
+                .id;
+            let w = worker(&router, id)?;
+            router.step_auto_rag()?;
+            assert_eq!(w.recover_publications(1)?, 0);
+            assert_eq!(w.stats(&policy.policy_id)?.indexed_objects, 1);
+            let initial = rows(&router, id)?;
+            assert_eq!(initial.len(), event.source_chunks.as_ref().unwrap().len());
+            let raw = table::engine::codec::encode_item_bytes(&initial[0])?;
+            let content = contracts::slab::ContentId::from_bytes(&raw);
+            // An unrelated dedup owner on the former primary must survive both
+            // replacement and any repeated delivery of the retirement record.
+            for node in [pair.primary(), pair.follower()] {
+                assert_eq!(node.slab_fabric().cas_index().refcount_of(content), Some(1));
+            }
+            let unrelated = pair.follower().slab_fabric().put(&raw)?;
+            event.source_chunks = Some(chunks("fruit "));
+            event.etag = Some("second".into());
+            let result = w.process_event_for_generation(&policy, &event, Some(id), 0, false)?;
+            assert!(result.succeeded, "{result:?}");
+            let replaced = rows(&router, id)?;
+            assert_eq!(replaced.len(), initial.len());
+            assert_ne!(replaced[0], initial[0]);
+            assert_eq!(&replaced[1..], &initial[1..]);
+            for (node, expected) in [(pair.primary(), 0), (pair.follower(), 1)] {
+                assert_eq!(
+                    node.slab_fabric()
+                        .cas_index()
+                        .refcount_of(content)
+                        .unwrap_or(0),
+                    expected
+                );
+            }
+            pair.follower().slab_fabric().release(&unrelated)?;
+            event.kind = AutoRagEventKind::Delete;
+            event.source_chunks = None;
+            let result = w.process_event_for_generation(&policy, &event, Some(id), 0, false)?;
+            assert!(result.succeeded, "{result:?}");
+            assert!(rows(&router, id)?.is_empty());
 
-        // Sparse projections retain CDC images independently of the rows.
-        // Reclaim only after their full retention window, without wall-clock sleeps.
-        let engine = router.engine_for_table(id)?.engine().clone();
-        let count = initial.len() + 1 + replaced.len();
-        assert_eq!(engine.table_metrics(id)?.cdc_events_pending, count as u64);
-        assert_eq!(
-            table::workers::GsiApplier::new(&engine).reclaim_expired_cdc(id, count)?,
-            0
-        );
-        let expired = model::time::now_ms() + table::engine::cdc_gate::CDC_STREAM_RETENTION_MS;
-        let engine = engine.with_clock(Arc::new(move || expired));
-        let applier = table::workers::GsiApplier::new(&engine);
-        assert_eq!(applier.reclaim_expired_cdc(id, count)?, count);
-        assert_eq!(applier.reclaim_expired_cdc(id, count)?, 0);
+            // Sparse projections retain CDC images independently of the rows.
+            // Reclaim only after their full retention window, without wall-clock sleeps.
+            let engine = router.engine_for_table(id)?.engine().clone();
+            let count = initial.len() + 1 + replaced.len();
+            assert_eq!(engine.table_metrics(id)?.cdc_events_pending, count as u64);
+            assert_eq!(
+                table::workers::GsiApplier::new(&engine).reclaim_expired_cdc(id, count)?,
+                0
+            );
+            let expired = model::time::now_ms() + table::engine::cdc_gate::CDC_STREAM_RETENTION_MS;
+            let engine = engine.with_clock(Arc::new(move || expired));
+            let applier = table::workers::GsiApplier::new(&engine);
+            assert_eq!(applier.reclaim_expired_cdc(id, count)?, count);
+            assert_eq!(applier.reclaim_expired_cdc(id, count)?, 0);
+        }
+        assert_drained(&pair, id)?;
+        pair.restart(true)?;
+        assert_drained(&pair, id)?;
+        pair.shutdown()
     }
-    assert_drained(&pair, id)?;
-    pair.restart(true)?;
-    assert_drained(&pair, id)?;
-    pair.shutdown()
 }

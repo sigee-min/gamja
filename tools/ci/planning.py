@@ -47,8 +47,8 @@ def scheduled(scope):
     if not scope["full"]:
         raise SystemExit("Nightly requires full workspace scope")
     budgets = tiers.budgets(tiers.CONFIG.read_text())
-    heavy = sorted(tiers.heavy_cases())
-    costs = profile_costs(scoped_timings(load_timings(), scope), budgets, len(heavy))
+    heavy = len(tiers.modules("heavy"))
+    costs = profile_costs(scoped_timings(load_timings(), scope), budgets, heavy)
     return {
         "scope": scope, "tier": "nightly", "version": 1,
         "active_jobs": [1], "expected": {"heavy-nightly": True},
@@ -56,7 +56,7 @@ def scheduled(scope):
         "budgets": budgets,
         "cache_inputs": {"profile": "dev", "rustflags": os.getenv("RUSTFLAGS", ""),
                          "incremental": os.getenv("CARGO_INCREMENTAL", "")},
-        "heavy_cases": heavy, "serial_seconds": costs,
+        "heavy_modules": heavy, "serial_seconds": costs,
     }
 
 
