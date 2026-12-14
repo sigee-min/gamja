@@ -281,7 +281,7 @@ impl ApprovalJournal {
             return Ok(Some(0));
         }
         self.healthy()?;
-        let _scan = self.scan_lock()?;
+        let mut positions = self.scan_lock()?;
         let (checkpoint_order, checkpoint_term) = self.checkpoint_cursor()?;
         if order == checkpoint_order {
             return Ok(Some(checkpoint_term));
@@ -289,16 +289,36 @@ impl ApprovalJournal {
         if order < checkpoint_order || order > self.order.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut found = None;
-        let mut streams = self.streams()?;
-        merge(&mut streams, usize::MAX, |_, _, decision| {
-            if decision.order >= order {
-                found = (decision.order == order).then_some(decision.term);
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        Ok(found)
+        // Truncation clears positions under this lock. Checkpointed entries were
+        // excluded above, so every remaining indexed term is still immutable.
+        let hint = positions
+            .0
+            .range(checkpoint_order..=order)
+            .next_back()
+            .map(|(_, c)| *c);
+        if let Some(c) = hint
+            && c.order == order
+        {
+            return Ok(Some(c.term));
+        }
+        let (mut streams, resumed) = self.streams_from(hint.map_or(0, |c| c.order), hint)?;
+        let (start, term) = resumed.map_or((0, 0), |c| (c.order, c.term));
+        let mut lanes = streams.each_ref().map(|s| s.cursor);
+        merge_from(
+            &mut streams,
+            usize::try_from(order - start).unwrap_or(usize::MAX),
+            start,
+            term,
+            |payload, record, decision| {
+                if decision.order > order {
+                    return Ok(false);
+                }
+                lanes[payload.lane()] = record.cut;
+                positions.remember(self.position(decision.order, decision.term, lanes));
+                Ok(true)
+            },
+        )?;
+        Ok(positions.at(order).map(|c| c.term))
     }
 
     /// Remove every durable record with order `> order`, on both lanes.

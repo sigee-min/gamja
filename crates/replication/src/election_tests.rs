@@ -1006,3 +1006,63 @@ fn incremental_commits_resume_both_lane_cuts_until_checkpoint_and_reopen() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn sequential_predecessors_and_replaced_suffix_match_exhaustive_replay() -> Result<()> {
+    for n in [20, 40] {
+        let dir = tempfile::tempdir()?;
+        let (journal, log) = durable_lane(dir.path(), true)?;
+        let mut visits = 0;
+        let mut elapsed = std::time::Duration::ZERO;
+        for order in 1..=n {
+            append_entries(&journal, order, 1, 1, 64)?;
+            let before = journal.proof_read_count();
+            let start = std::time::Instant::now();
+            assert_eq!(log.term_at(order)?, Some(AuthorityTerm(1)));
+            elapsed += start.elapsed();
+            visits += journal.proof_read_count() - before;
+        }
+        eprintln!("predecessors={n} visits={visits} lookup_time={elapsed:?}");
+        assert!(visits <= 2 * n);
+        assert_eq!(log.committed_floor()?, 0);
+        drop((log, journal));
+        let store = open_store(dir.path(), false)?;
+        let journal = RealJournalPort::open(&store, false)?;
+        let archive = Arc::new(CatchupLog::open(
+            dir.path().join("archive"),
+            store.clone(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?);
+        let follower = ReplicaApplier::new(
+            grp_id(GROUP),
+            rep_id(2),
+            journal.clone(),
+            Arc::new(ReplState::new(store)),
+            archive,
+        )?;
+        let log = follower.replicated_log().clone();
+        let wrong = dummy_batch(grp_id(GROUP), 2, n + 1, 2, payload(n + 1));
+        assert!(
+            matches!(follower.replicate_batch(&wrong)?,ReplicateReply::LogGap{last_durable_order,..} if last_durable_order==n-1)
+        );
+        drop(follower);
+        assert_eq!(log.term_at(n)?, None);
+        append_entries(&journal, n, 1, 2, 64)?;
+        let verify = |journal: &RealJournalPort, log: &crate::ReplicatedLog| -> Result<()> {
+            let entries = journal
+                .read_log(0, None, usize::MAX, usize::MAX, false)?
+                .entries;
+            assert_eq!(entries.len() as u64, n);
+            assert_eq!(log.term_at(n)?, Some(AuthorityTerm(2)));
+            for e in entries {
+                assert_eq!(log.term_at(e.order)?, Some(AuthorityTerm(e.term)));
+            }
+            Ok(())
+        };
+        verify(&journal, &log)?;
+        drop((log, journal));
+        let (journal, log) = durable_lane(dir.path(), false)?;
+        verify(&journal, &log)?;
+    }
+    Ok(())
+}
