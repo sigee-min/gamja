@@ -3,7 +3,7 @@
 ## Starting a change
 
 - Branches, commits and collaboration — [GitHub Flow](.agents/skills/github-flow/SKILL.md)
-- Component ownership and shared primitives — [Architecture skill](.agents/skills/gamja-architecture/SKILL.md)
+- Check the owning crate and its public contracts before editing a shared interface.
 
 ## Choosing checks
 
@@ -21,5 +21,4 @@
 
 ## Preparing a pull request
 
-- Change summary, verification evidence and review checklist —
-  [PR template](.github/pull_request_template.md)
+- Summarize the change and verification in the [PR template](.github/pull_request_template.md).
