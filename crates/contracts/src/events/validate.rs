@@ -138,9 +138,23 @@ fn validate_filter_patterns(filter: &HookEventFilter) -> Result<()> {
     Ok(())
 }
 
+/// `outbox-{sequence}-{generation}-{hook_id}` with two decimal u64 fields.
+pub const MAX_HOOK_DLQ_ENTRY_ID_BYTES: usize = "outbox---".len()
+    + 2 * (u64::MAX.ilog10() as usize + 1)
+    + crate::validation::MAX_IDENTIFIER_BYTES;
+
+/// Replay accepts both engine-issued and outbox-issued dead-letter identifiers.
+pub fn validate_hook_dlq_entry_id(id: &str) -> Result<()> {
+    crate::validation::validate_identifier(
+        id,
+        MAX_HOOK_DLQ_ENTRY_ID_BYTES,
+        "invalid hook DLQ entry_id",
+    )
+}
+
 fn validate_hook_id(id: &str) -> Result<()> {
     if id.is_empty()
-        || id.len() > 128
+        || id.len() > crate::validation::MAX_IDENTIFIER_BYTES
         || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))

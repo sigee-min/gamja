@@ -177,7 +177,7 @@ pub(super) async fn handle_hooks_routes(
                 Ok(v) => v,
                 Err(err) => return error_response(err),
             };
-            if let Err(err) = body.validate() {
+            if let Err(err) = contracts::events::validate_hook_dlq_entry_id(&body.entry_id) {
                 return error_response(err);
             }
             match consensus

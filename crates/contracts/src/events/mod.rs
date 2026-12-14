@@ -27,9 +27,9 @@ pub use types::{
     data_plane_events, is_user_scoped_hook_id, scope_user_hook_id, user_hook_prefix,
 };
 pub use validate::{
-    is_user_allowed_event_type, validate_hook_scope_binding, validate_hook_url,
-    validate_hook_url_with_loopback, validate_tenant_scoped_filter,
-    validate_tenant_subject_pattern,
+    MAX_HOOK_DLQ_ENTRY_ID_BYTES, is_user_allowed_event_type, validate_hook_dlq_entry_id,
+    validate_hook_scope_binding, validate_hook_url, validate_hook_url_with_loopback,
+    validate_tenant_scoped_filter, validate_tenant_subject_pattern,
 };
 
 #[cfg(test)]

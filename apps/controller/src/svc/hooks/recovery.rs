@@ -44,7 +44,7 @@ fn registration(id: &str, url: &str) -> ControllerCommand {
     ControllerCommand::UpsertHook {
         hook: Box::new(HookUpsertRequest {
             id: id.into(),
-            name: format!("custom-{id}"),
+            name: id.into(),
             url: url.into(),
             preset: Default::default(),
             secret: None,
@@ -107,6 +107,12 @@ fn engine(store: &ControllerStore) -> HookEngine {
 }
 
 async fn endpoint(status: u16) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    endpoint_with_status(move |_| status).await
+}
+
+async fn endpoint_with_status(
+    status: impl Fn(usize) -> u16 + Send + 'static,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/events", listener.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
@@ -118,7 +124,7 @@ async fn endpoint(status: u16) -> (String, Arc<AtomicUsize>, tokio::task::JoinHa
             if socket.read(&mut buf).await.unwrap_or(0) == 0 {
                 continue;
             }
-            hits.fetch_add(1, Ordering::SeqCst);
+            let status = status(hits.fetch_add(1, Ordering::SeqCst));
             let resp = format!(
                 "HTTP/1.1 {status} Reply\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -126,6 +132,94 @@ async fn endpoint(status: u16) -> (String, Arc<AtomicUsize>, tokio::task::JoinHa
         }
     });
     (url, count, task)
+}
+
+async fn replay_request(consensus: &Arc<ConsensusEngine>, id: &str, expected: u16) {
+    let request = transport::control::HookDlqReplayRequest {
+        entry_id: id.into(),
+    };
+    assert_eq!(request.validate().is_ok(), expected != 400, "{id}");
+    let response = crate::ops_api::handle_request(
+        consensus,
+        transport::ControllerHttpRequest {
+            path: "/v1/ctrl/hooks/dlq/replay".into(),
+            content_type: "application/json".into(),
+            body: serde_json::to_vec(&request).unwrap(),
+            fingerprint: Some([1; 16]),
+            peer: Some(pki::PeerPrincipal {
+                role: PeerRole::CliAdmin,
+                node_id: "operator".into(),
+                fingerprint: [1; 16],
+            }),
+            remote_addr: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        expected,
+        "{id}: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    if expected == 200 {
+        let record: HookDeliveryRecord = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(record.status, HookDeliveryStatus::Delivered);
+    }
+}
+
+#[tokio::test]
+async fn replay_long_outbox_id_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, hits, server) =
+        endpoint_with_status(|attempt| if attempt == 0 { 503 } else { 200 }).await;
+    let hook = "h".repeat(128);
+    let entry_id = {
+        let store = open(&dir);
+        register(&store, &hook, &url);
+        let rec = record(&store);
+        engine(&store)
+            .dispatch_with_progress(&rec.event, 100, progress(&store, &rec).await)
+            .await
+            .unwrap();
+        let entries = store.list_hook_dlq().unwrap();
+        assert_eq!(entries.len(), 1);
+        let id = entries[0].entry_id.clone();
+        assert_eq!(
+            id,
+            format!(
+                "outbox-{}-{}-{hook}",
+                rec.seq,
+                store.hook_registrations().1[0].incarnation
+            )
+        );
+        id
+    };
+
+    let store = open(&dir);
+    let config = serde_json::from_value(serde_json::json!({
+        "cluster_id": "dlq-replay", "group_id": store.group_id(), "replica_id": store.replica_id(),
+        "node_id": "ctrl-1", "bind": "127.0.0.1:7443", "advertise_addr": "https://127.0.0.1:7443",
+        "state_dir": dir.path(), "allow_loopback_hooks": true
+    }))
+    .unwrap();
+    let consensus =
+        ConsensusEngine::new(config, store.clone(), vec![], vec![], Default::default()).unwrap();
+
+    // Missing but valid selectors must reach lookup on the controller.
+    for (seq, generation) in [(42, 0), (42, 17), (u64::MAX, u64::MAX)] {
+        let id = format!("outbox-{seq}-{generation}-{hook}");
+        replay_request(&consensus, &id, 404).await;
+    }
+    let max = format!("outbox-{}-{}-{hook}", u64::MAX, u64::MAX);
+    assert_eq!(max.len(), contracts::events::MAX_HOOK_DLQ_ENTRY_ID_BYTES);
+    for invalid in ["", "bad/id", "bad id", &format!("{max}x")] {
+        replay_request(&consensus, invalid, 400).await;
+    }
+    replay_request(&consensus, &entry_id, 200).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(store.list_hook_dlq().unwrap().is_empty());
+    consensus.shutdown();
+    server.abort();
 }
 
 #[tokio::test]

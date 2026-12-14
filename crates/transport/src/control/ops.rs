@@ -66,7 +66,9 @@ pub struct HookIdRequest {
 
 impl HookIdRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.hook_id.is_empty() || self.hook_id.len() > 128 {
+        if self.hook_id.is_empty()
+            || self.hook_id.len() > contracts::validation::MAX_IDENTIFIER_BYTES
+        {
             return Err(Error::InvalidArgument("invalid hook_id".into()));
         }
         Ok(())
@@ -90,10 +92,7 @@ pub struct HookDlqReplayRequest {
 
 impl HookDlqReplayRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.entry_id.is_empty() || self.entry_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid hook DLQ entry_id".into()));
-        }
-        Ok(())
+        contracts::events::validate_hook_dlq_entry_id(&self.entry_id)
     }
 }
 
