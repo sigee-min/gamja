@@ -44,6 +44,8 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
     for store in [primary, follower] {
         store.commit_kv_ops(
             &[
+                // These synthetic versions must have the same durable head as real writes.
+                KvOp::Put(keys::MAIN_LAST_GEN, &2u64.to_be_bytes()),
                 KvOp::Put(&first, &[keys::OVERLAY_TOMBSTONE]),
                 KvOp::Put(&second, &live),
             ],
@@ -55,6 +57,7 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
         events: Mutex::default(),
     });
     let generation = primary.generation()?;
+    let floor = keys::history_floor(&primary.snapshot()?, keys::TABLE_FLOOR)?;
     let engine = TableEngine::with_bridge(
         primary.clone(),
         port.clone(),
@@ -62,6 +65,15 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     assert_eq!(primary.generation()?, generation);
+    for store in [primary, follower] {
+        let snap = store.snapshot()?;
+        assert!(
+            snap.scan_prefix(keys::HIST_GEN_META, None, 1)?
+                .entries
+                .is_empty()
+        );
+        assert_eq!(keys::history_floor(&snap, keys::TABLE_FLOOR)?, floor);
+    }
     assert!(matches!(engine.branch_history_backfill_error().as_deref(),
         Some(Error::Conflict(msg)) if msg == "backfill rejected"));
     assert!(branch::is_branch_history_index_pending(
@@ -159,6 +171,26 @@ fn opening_failure_and_bounded_retry_survive_restart_and_promotion() -> Result<(
                 );
             }
             assert_zero_residual_storage(stores, &[tid], &cluster.slab)?;
+        }
+        // Rebuilding the change index must never revive a pruned generation.
+        cluster.restart();
+        for store in cluster
+            .primary_stores
+            .iter()
+            .chain(&cluster.follower_stores)
+        {
+            let snap = store.snapshot()?;
+            assert!(
+                snap.scan_prefix(keys::HIST_GEN_META, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+            assert_eq!(keys::history_floor(&snap, keys::TABLE_FLOOR)?, 2);
+            let resolve = |g| {
+                branch::resolve_as_of_snapshot(&snap, contracts::branch::AsOfPoint::Generation(g))
+            };
+            assert!(matches!(resolve(1), Err(Error::NotFound)));
+            assert_eq!(resolve(2)?, 2);
         }
     }
     Ok(())

@@ -21,7 +21,7 @@ pub fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
 }
 
 pub(super) fn retained(snap: &Snapshot, generation: u64) -> Result<u64> {
-    for owner in [keys::POOL_FLOOR, keys::TABLE_FLOOR, keys::RDB_FLOOR] {
+    for owner in keys::HISTORY_FLOORS {
         if generation < keys::history_floor(snap, owner)? {
             return Err(Error::NotFound);
         }

@@ -31,11 +31,13 @@ pub const OVERLAY: &[u8] = BRANCH_OVERLAY_PREFIX;
 pub const HIST: &[u8] = BRANCH_HIST_PREFIX;
 /// Metadata prefix for the generation-ordered branch history change index (`ready` marker & backfill cursor).
 pub const HIST_GEN_META: &[u8] = b"\x82branch_hgen_meta/";
-// Highest removed write per independent maintenance owner. A cut at
-// exactly that generation needs only preimages strictly after it.
-pub const POOL_FLOOR: &[u8] = b"\x82branch_hgen_meta/floor/pool";
-pub const TABLE_FLOOR: &[u8] = b"\x82branch_hgen_meta/floor/table";
-pub const RDB_FLOOR: &[u8] = b"\x82branch_hgen_meta/floor/rdb";
+// Pruning permanently invalidates earlier cuts, even if the change index
+// is dropped and rebuilt. Keep its per-owner floors outside index metadata.
+pub const POOL_FLOOR: &[u8] = b"\x82branch_floor/pool";
+pub const TABLE_FLOOR: &[u8] = b"\x82branch_floor/table";
+pub const RDB_FLOOR: &[u8] = b"\x82branch_floor/rdb";
+
+pub(crate) const HISTORY_FLOORS: [&[u8]; 3] = [POOL_FLOOR, TABLE_FLOOR, RDB_FLOOR];
 
 pub fn history_floor(snap: &volume::Snapshot, key: &[u8]) -> Result<u64> {
     Ok(snap
@@ -140,6 +142,7 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(STATE)
         || key.starts_with(ANCHOR)
         || key.starts_with(MERGE_PROGRESS)
+        || HISTORY_FLOORS.contains(&key)
         || key == MAIN_LAST_GEN
 }
 
