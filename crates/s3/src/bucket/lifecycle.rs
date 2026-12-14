@@ -711,18 +711,6 @@ mod tests {
         let c1 = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
         let id1 = c1.bucket_instance_id();
 
-        // A pre-authorized create that saw absence before c1 existed
-        // cannot take over its Deleting row while c1 is reserved.
-        assert!(create_checked(stale, &dir, Some(&auth), "delta", Some("racer")).is_err());
-        assert_eq!(
-            store
-                .get_bucket_owner_record("delta")
-                .unwrap()
-                .unwrap()
-                .state,
-            BucketOwnerState::Deleting
-        );
-        // Concurrent Delete B is rejected while Delete A holds an unexpired lease.
         let (gen_a, attempt_a) = store
             .mark_bucket_owner_deleting_at(
                 "delta",
@@ -733,6 +721,18 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+
+        // The stale observation predates c1, so it cannot prove retirement
+        // or replace Delete A's ownership and lease.
+        let deleting = store.get_bucket_owner_record("delta").unwrap().unwrap();
+        assert_eq!(deleting.state, BucketOwnerState::Deleting);
+        assert!(create_checked(stale, &dir, Some(&auth), "delta", Some("racer")).is_err());
+        assert_eq!(
+            store.get_bucket_owner_record("delta").unwrap().unwrap(),
+            deleting
+        );
+
+        // Concurrent Delete B is rejected while Delete A holds an unexpired lease.
         assert!(
             store
                 .mark_bucket_owner_deleting_at(
