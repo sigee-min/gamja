@@ -308,7 +308,10 @@ fn lease_fence_deadline_ms(lease_expires_at_ms: u64, lease_ttl_ms: u64) -> u64 {
 }
 
 fn effective_concurrency(mapping: &EventSourceMappingRecord, node_cap: usize) -> usize {
-    if matches!(mapping.source, super::EventSource::Schedule(_)) {
+    if matches!(
+        mapping.source,
+        super::EventSource::Schedule(_) | super::EventSource::TableStream(_)
+    ) {
         return 1;
     }
 
@@ -340,11 +343,7 @@ fn record_outcome(
         }
         PollOutcome::Error { processing_result } => {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            let shift = state.consecutive_failures.saturating_sub(1).min(30);
-            let delay = cfg
-                .initial_backoff
-                .saturating_mul(1u32 << shift)
-                .min(cfg.max_backoff);
+            let delay = cfg.retry_delay(state.consecutive_failures);
             state.backoff_until = Some(Instant::now() + delay);
             set_pending_result(state, processing_result, write_in_flight);
             true

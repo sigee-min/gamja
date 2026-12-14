@@ -52,6 +52,8 @@ mod esm_tables;
 
 #[path = "esm_integration/schedule.rs"]
 mod schedule;
+#[path = "esm_integration/table_stream.rs"]
+mod table_stream;
 
 const REGION: &str = "us-east-1";
 const NS: &str = "acme";
@@ -248,6 +250,7 @@ type InvokeHandler = Arc<dyn Fn(Value) -> InvocationOutcome + Send + Sync>;
 struct MockRuntime {
     bridge: Arc<dyn InternalPlatformBridge>,
     invocations: Arc<Mutex<Vec<Value>>>,
+    invocation_roles: Mutex<Vec<String>>,
     handler: Arc<Mutex<InvokeHandler>>,
     in_flight: Arc<AtomicUsize>,
     max_observed_in_flight: Arc<AtomicUsize>,
@@ -268,6 +271,7 @@ impl MockRuntime {
         Self {
             bridge,
             invocations: Arc::new(Mutex::new(Vec::new())),
+            invocation_roles: Mutex::default(),
             handler: Arc::new(Mutex::new(default_handler)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             max_observed_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -292,6 +296,7 @@ impl FunctionRuntime for MockRuntime {
         _slot: Self::Slot,
         req: InvocationRequest,
     ) -> FunctionResult<InvocationOutcome> {
+        self.invocation_roles.lock().push(req.role_arn);
         let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_observed_in_flight.fetch_max(cur, Ordering::SeqCst);
         let event: Value = serde_json::from_slice(&req.payload).unwrap_or(Value::Null);
@@ -316,7 +321,7 @@ impl SqsPollerRuntime for MockRuntime {
         &self,
         _namespace: &str,
         _function_name: &str,
-        _role_arn: &str,
+        role_arn: &str,
         _timeout_secs: u32,
     ) -> FunctionResult<Arc<TemporaryCredentials>> {
         Ok(Arc::new(TemporaryCredentials {
@@ -324,7 +329,7 @@ impl SqsPollerRuntime for MockRuntime {
             secret_access_key: contracts::SecretString::from("secret"),
             session_token: "token".into(),
             expiration: model::time::now_secs() + 3600,
-            principal: ROLE.into(),
+            principal: role_arn.into(),
         }))
     }
 

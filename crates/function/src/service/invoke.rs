@@ -129,18 +129,30 @@ where
         payload: String,
     ) -> FunctionResult<AsyncInvocationEnvelope> {
         let snapshot = self.resolve(ns, target).await?;
-        Ok(AsyncInvocationEnvelope {
+        Ok(Self::snapshot_envelope(
+            ns, target, &snapshot, request_id, payload,
+        ))
+    }
+
+    pub(crate) fn snapshot_envelope(
+        ns: &str,
+        target: &FunctionTarget,
+        snapshot: &FunctionSnapshot,
+        request_id: String,
+        payload: String,
+    ) -> AsyncInvocationEnvelope {
+        AsyncInvocationEnvelope {
             request_id,
             namespace: ns.to_owned(),
             function_name: target.name.clone(),
             qualifier: target.qualifier.as_ref().map(ToString::to_string),
-            function_instance_id: Some(snapshot.instance_id),
+            function_instance_id: Some(snapshot.instance_id.clone()),
             payload,
             enqueued_at_ms: now_ms(),
             attempt: 0,
             first_attempt_ms: None,
             failure: None,
-        })
+        }
     }
 
     pub(crate) async fn dispatch_schedule_event(

@@ -129,7 +129,7 @@ pub fn handle_get_shard_iterator(
         }
         "AT_SEQUENCE_NUMBER" => {
             let seq = parse_sequence_number(seq_num_opt)?;
-            check_in_generation_bounds(seq, &generation)?;
+            check_in_generation_bounds(seq, &generation, iter_type == "AT_SEQUENCE_NUMBER")?;
             if seq <= effective_hwm {
                 check_not_trimmed(seq, oldest_in_gen, effective_hwm)?;
                 verify_sequence_retained(port.as_ref(), schema.id, partition_id, seq)?;
@@ -138,7 +138,7 @@ pub fn handle_get_shard_iterator(
         }
         "AFTER_SEQUENCE_NUMBER" => {
             let seq = parse_sequence_number(seq_num_opt)?;
-            check_in_generation_bounds(seq, &generation)?;
+            check_in_generation_bounds(seq, &generation, iter_type == "AT_SEQUENCE_NUMBER")?;
             let next = seq
                 .checked_add(1)
                 .ok_or_else(|| DynamoError::validation("SequenceNumber overflow"))?;
@@ -166,7 +166,9 @@ pub fn handle_get_shard_iterator(
         region: parsed.region,
     };
     let encoded = encode_iterator_token(streams_ctx.token_key, &token)?;
-    Ok(json!({ "ShardIterator": encoded }))
+    Ok(
+        json!({ "ShardIterator": encoded, "SequenceNumber": super::format_sequence_number(next_seq) }),
+    )
 }
 
 /// Handle `DynamoDBStreams_20120810.GetRecords`.
@@ -303,6 +305,7 @@ pub fn handle_get_records(
 fn check_in_generation_bounds(
     seq: u64,
     generation: &contracts::table::StreamGeneration,
+    inclusive: bool,
 ) -> Result<(), DynamoError> {
     if seq < generation.activation_seq {
         return Err(DynamoError::new(
@@ -314,7 +317,7 @@ fn check_in_generation_bounds(
         ));
     }
     if let Some(closure) = generation.closure_seq
-        && seq > closure
+        && seq > closure.saturating_add(u64::from(inclusive))
     {
         return Err(DynamoError::validation(format!(
             "SequenceNumber {seq} exceeds closed shard ending sequence {closure}"

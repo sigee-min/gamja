@@ -121,52 +121,10 @@ pub fn compute_deletable_messages<'a>(
     if !report_batch_item_failures {
         return Ok(messages.iter().collect());
     }
-    let trimmed = std::str::from_utf8(response_payload)
-        .map_err(|_| "PROBLEM: Invalid UTF-8 in batchItemFailures response".to_owned())?
-        .trim();
-    if trimmed.is_empty() || trimmed == "null" {
-        return Ok(messages.iter().collect());
-    }
-    let value: Value = serde_json::from_str(trimmed)
-        .map_err(|_| "PROBLEM: Invalid JSON in batchItemFailures response".to_owned())?;
-    let Some(obj) = value.as_object() else {
-        return Err("PROBLEM: batchItemFailures response must be a JSON object".to_owned());
-    };
-    let failed_ids: HashSet<&str> = match obj.get("batchItemFailures") {
-        None | Some(Value::Null) => HashSet::new(),
-        Some(Value::Array(items)) => {
-            let mut ids = HashSet::with_capacity(items.len());
-            for item in items {
-                let Some(id) = item
-                    .as_object()
-                    .and_then(|o| o.get("itemIdentifier"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Err(
-                        "PROBLEM: Invalid itemIdentifier in batchItemFailures response".to_owned(),
-                    );
-                };
-                ids.insert(id);
-            }
-            ids
-        }
-        Some(_) => {
-            return Err("PROBLEM: batchItemFailures must be an array or null".to_owned());
-        }
-    };
-
-    if failed_ids.is_empty() {
-        return Ok(messages.iter().collect());
-    }
-
-    let batch_ids: HashSet<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
-    if let Some(unknown) = failed_ids.iter().find(|id| !batch_ids.contains(**id)) {
-        return Err(format!(
-            "PROBLEM: Unknown itemIdentifier '{unknown}' in batchItemFailures response"
-        ));
-    }
-
+    let failed_ids = super::pull::batch_failures(
+        response_payload,
+        messages.iter().map(|m| m.message_id.as_str()),
+    )?;
     let mut deletable = Vec::with_capacity(messages.len());
     let mut failed_groups: HashSet<&str> = HashSet::new();
     for msg in messages {

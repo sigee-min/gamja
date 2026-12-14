@@ -41,6 +41,11 @@ pub struct EsmSupervisorConfig {
 }
 
 impl EsmSupervisorConfig {
+    pub(super) fn retry_delay(&self, failures: u32) -> Duration {
+        self.initial_backoff
+            .saturating_mul(1u32 << failures.saturating_sub(1).min(30))
+            .min(self.max_backoff)
+    }
     pub fn from_gateway(owner_id: String, max_isolates: usize) -> Self {
         Self {
             owner_id,

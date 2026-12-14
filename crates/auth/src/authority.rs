@@ -514,6 +514,8 @@ impl Authority {
     /// Note: does NOT advance `Authorizer::last_security_sync_ms`; composite security sync
     /// records sync freshness only when quarantine, revocation epoch, and authz epoch all succeed.
     pub fn sync_authz_epoch(&self) -> Result<bool> {
+        // A pending publication deliberately has not advanced the epoch yet.
+        self.authz_store.sync_publications()?;
         let (remote_policy, remote_resource) = self.authz_store.epoch_pair()?;
         self.local_authz_epochs
             .observe_pair(remote_policy, remote_resource);

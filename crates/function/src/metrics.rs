@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Atomic counters exposed via `gw-function`'s `/metrics` endpoint.
 #[derive(Debug, Default)]
 pub struct FunctionMetrics {
+    esm_records_trimmed_total: AtomicU64,
     events_lost_total: AtomicU64,
     schedule_dispatches_expired_total: AtomicU64,
     invocation_records_dropped_total: AtomicU64,
@@ -14,10 +15,19 @@ pub struct FunctionMetrics {
 impl FunctionMetrics {
     pub const fn new() -> Self {
         Self {
+            esm_records_trimmed_total: AtomicU64::new(0),
             events_lost_total: AtomicU64::new(0),
             schedule_dispatches_expired_total: AtomicU64::new(0),
             invocation_records_dropped_total: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn add_trimmed(&self, count: u64) {
+        self.esm_records_trimmed_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+    pub fn esm_records_trimmed(&self) -> u64 {
+        self.esm_records_trimmed_total.load(Ordering::Relaxed)
     }
 
     pub fn inc_events_lost(&self) {
@@ -51,7 +61,7 @@ impl FunctionMetrics {
     /// Render Prometheus OpenMetrics text for `/metrics`.
     pub fn render_prometheus(&self) -> String {
         format!(
-            "# HELP function_events_lost_total Total failed function events dropped because writing to the default DLQ failed.\n\
+            "# HELP esm_records_trimmed_total Total stream records skipped due to trimming.\n# TYPE esm_records_trimmed_total counter\nesm_records_trimmed_total {}\n# HELP function_events_lost_total Total failed function events dropped because writing to the default DLQ failed.\n\
              # TYPE function_events_lost_total counter\n\
              function_events_lost_total {}\n\
              # HELP function_invocation_records_dropped_total Total invocation records dropped because the bounded async writer was saturated.\n\
@@ -60,6 +70,7 @@ impl FunctionMetrics {
              # HELP function_schedule_dispatches_expired_total Total pending schedule dispatches expired before confirmation.\n\
              # TYPE function_schedule_dispatches_expired_total counter\n\
              function_schedule_dispatches_expired_total {}\n",
+            self.esm_records_trimmed(),
             self.events_lost(),
             self.invocation_records_dropped(),
             self.schedule_dispatches_expired(),

@@ -53,6 +53,7 @@ pub enum EventSource {
     #[default]
     Sqs,
     Schedule(Schedule),
+    TableStream(TableStream),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +115,10 @@ impl EventSourceMappingRecord {
         }
         let source = scoped_source_arn(&self.event_source_arn, &target.region, &self.namespace)
             .map_err(|_| FunctionError::Service("corrupt stored EventSourceArn".into()))?;
-        if (source.service == "scheduler") != matches!(self.source, EventSource::Schedule(_)) {
+        if (source.canonical_service() == "table")
+            != matches!(self.source, EventSource::TableStream(_))
+            || (source.service == "scheduler") != matches!(self.source, EventSource::Schedule(_))
+        {
             return Err(FunctionError::Service(
                 "corrupt stored event source type".into(),
             ));
@@ -154,9 +158,24 @@ pub(crate) fn scoped_source_arn(raw: &str, region: &str, namespace: &str) -> Fun
         return Ok(arn);
     }
 
+    if arn.canonical_service() == "table" {
+        let mut parts = arn.resource.split('/');
+        if let (Some("table"), Some(name), Some("stream"), Some(label), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) && !label.is_empty()
+            && contracts::table::TableName::validate_str(name).is_ok()
+        {
+            return Ok(arn);
+        }
+        return Err(FunctionError::invalid("Expected a DynamoDB stream ARN"));
+    }
     let (arn_region, arn_ns, queue_name) = parse_queue_arn(raw).map_err(|_| {
         FunctionError::invalid(
-            "Invalid EventSourceArn: expected a Gamja schedule ARN or SQS queue ARN",
+            "Invalid EventSourceArn: expected a schedule, DynamoDB stream or SQS queue ARN",
         )
     })?;
     if is_system_queue(&arn_ns, &queue_name) {
@@ -188,4 +207,21 @@ impl EsmLease {
 pub struct LeasedEventSourceMapping {
     pub record: EventSourceMappingRecord,
     pub lease: EsmLease,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StartingPosition {
+    TrimHorizon,
+    Latest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableStream {
+    pub starting_position: StartingPosition,
+    pub positions_initialized: bool,
+    pub maximum_retry_attempts: i32,
+    pub bisect_batch_on_function_error: bool,
+    pub destination: Option<String>,
+    pub drained_shards: std::collections::BTreeSet<String>,
 }

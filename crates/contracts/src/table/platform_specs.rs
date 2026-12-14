@@ -39,9 +39,10 @@ pub use function::{
     FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_INVOCATIONS_TABLE,
     FUNCTION_INVOCATIONS_TTL_ATTR, FUNCTION_ROW_PAYLOAD_ATTR, function_alias_target_key,
     function_alias_target_key_from_payload, function_alias_target_range, function_aliases_spec,
-    function_event_invoke_configs_spec, function_event_source_mapping_claims_spec,
-    function_event_source_mappings_spec, function_functions_spec, function_invocations_spec,
-    function_platform_table_specs, function_policies_spec, function_versions_spec,
+    function_esm_checkpoints_spec, function_event_invoke_configs_spec,
+    function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
+    function_functions_spec, function_invocations_spec, function_platform_table_specs,
+    function_policies_spec, function_versions_spec,
 };
 pub use kvstore::{
     KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE, KVSTORE_PUBSUB_TABLE, kvstore_clusters_spec,

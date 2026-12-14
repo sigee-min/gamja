@@ -602,7 +602,7 @@ fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
         assert!(rec["dynamodb"].get("NewImage").is_none());
     }
 
-    // Generation 1 rejects pre-activation seq 1 (TrimmedDataAccessException) and post-closure seq 5 (ValidationException).
+    // Generation 1 rejects pre-activation seq 1 (TrimmedDataAccessException) and post-closure seq 6 (ValidationException).
     assert_eq!(
         handle_get_shard_iterator(
             &json!({
@@ -625,7 +625,7 @@ fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
                 "StreamArn": gen1_arn,
                 "ShardId": gen1_shard,
                 "ShardIteratorType": "AT_SEQUENCE_NUMBER",
-                "SequenceNumber": "5",
+                "SequenceNumber": "6",
             }),
             cluster.as_ref(),
             cluster.as_ref(),
@@ -1771,4 +1771,68 @@ async fn real_aws_sdk_dynamodbstreams_reads_ordered_events_across_all_view_types
     }
 
     server_task.abort();
+}
+
+#[test]
+fn iterator_positions_round_trip_across_closure() {
+    let ctx = StreamDispatchContext {
+        caller_namespace: "root",
+        token_key: &[22; 32],
+        now_ms: 1_712_750_600_000,
+    };
+    let cluster = MockStreamCluster::new();
+    cluster.insert_table(make_schema(42, "items", false, 0, 0), vec![1, 2, 3, 4]);
+    let ms = ctx.now_ms - 1000;
+    let label = format_stream_label(ms);
+    cluster.enable_stream("items", StreamViewType::OldImage, ms);
+    let iterator = |partition: u64, kind: &str, seq: Option<&str>| {
+        let mut req = json!({"StreamArn":format!("arn:aws:dynamodb:us-east-1:000000000000:table/items/stream/{label}"),"ShardId":format!("shardId-{partition:020}-{label}"),"ShardIteratorType":kind});
+        if let Some(seq) = seq {
+            req["SequenceNumber"] = json!(seq);
+        }
+        handle_get_shard_iterator(&req, cluster.as_ref(), cluster.as_ref(), &ctx).unwrap()
+    };
+    let read = |it: &serde_json::Value| {
+        handle_get_records(
+            &json!({"ShardIterator":it["ShardIterator"]}),
+            cluster.as_ref(),
+            cluster.as_ref(),
+            &ctx,
+        )
+        .unwrap()
+    };
+    let latest = iterator(1, "LATEST", None);
+    for seq in 1..=2 {
+        cluster.push_record(make_record(
+            42,
+            1,
+            seq,
+            CdcEventKind::Insert,
+            "k",
+            None,
+            Some("v"),
+        ));
+    }
+    for it in [
+        latest,
+        iterator(1, "TRIM_HORIZON", None),
+        iterator(1, "AT_SEQUENCE_NUMBER", Some("1")),
+        iterator(1, "AFTER_SEQUENCE_NUMBER", Some("1")),
+    ] {
+        assert!(it["SequenceNumber"].is_string());
+        assert_eq!(
+            it["SequenceNumber"],
+            read(&it)["Records"][0]["dynamodb"]["SequenceNumber"]
+        );
+    }
+    let ends = [iterator(1, "LATEST", None), iterator(2, "LATEST", None)];
+    cluster.disable_stream("items");
+    for (partition, end) in [1, 2].into_iter().zip(ends) {
+        let resumed = iterator(
+            partition,
+            "AT_SEQUENCE_NUMBER",
+            end["SequenceNumber"].as_str(),
+        );
+        assert_eq!(read(&resumed), json!({"Records":[]}));
+    }
 }

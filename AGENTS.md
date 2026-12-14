@@ -1,5 +1,11 @@
 # Gamja
 
+- Delete or simplify existing code before adding more.
+- Give each concept one authoritative source of truth.
+- Avoid temporary guards, duplicate branches and unnecessary wrappers.
+- Verify claims by running the relevant checks and showing their output.
+- Finish and verify one small unit of work at a time.
+
 ## GitHub Collaboration
 
 - Follow GitHub Flow for repository changes: create a purpose-scoped branch from the default branch and integrate via pull request. Do not use Git worktrees. Follow the [GitHub Flow rules](.agents/skills/github-flow/SKILL.md).

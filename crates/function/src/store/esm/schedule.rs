@@ -1,20 +1,14 @@
 //! Atomic schedule checkpoint and pending dispatch persistence.
 
-use super::{EsmRow, PlatformFunctionMetadataStore};
+use super::PlatformFunctionMetadataStore;
 use crate::{
     FunctionResult,
     esm::{
-        EventSource, EventSourceMappingRecord, EventSourceMappingState,
+        EventSource, EventSourceMappingRecord,
         schedule::{PendingScheduleDispatch, ScheduleSlotStore},
     },
 };
 use async_trait::async_trait;
-
-fn holds_schedule_lease(row: &EsmRow, owner: &str, now_ms: u64) -> bool {
-    row.row.record.state == EventSourceMappingState::Enabled
-        && row.lease.owner.as_deref() == Some(owner)
-        && row.lease.expires_at_ms > now_ms
-}
 
 #[async_trait]
 impl ScheduleSlotStore for PlatformFunctionMetadataStore {
@@ -39,7 +33,7 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
             let Some(mut old) = store.read_esm_row(&namespace, &uuid)? else {
                 return Ok(false);
             };
-            if !holds_schedule_lease(&old, &owner, pending.claimed_at_ms)
+            if !super::holds_lease(&old, &owner, pending.claimed_at_ms)
                 || old.row.record.revision_id != revision
                 || old.pending_schedule.is_some()
             {
@@ -77,7 +71,7 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
             let Some(row) = store.read_esm_row(&namespace, &uuid)? else {
                 return Ok(None);
             };
-            Ok(if holds_schedule_lease(&row, &owner, now_ms) {
+            Ok(if super::holds_lease(&row, &owner, now_ms) {
                 row.pending_schedule
             } else {
                 None

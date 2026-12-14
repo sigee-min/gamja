@@ -5,6 +5,7 @@
 //! invokes the function, and settles messages via `DeleteMessageBatch` with optional
 //! `ReportBatchItemFailures` partial-failure and FIFO `MessageGroupId` ordering support.
 
+use super::pull::{json_call, mapping_target};
 use super::{
     poller::{EventSourcePoller, PollOutcome},
     record::{ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_OK, EventSourceMappingRecord},
@@ -13,13 +14,10 @@ use super::{
 use crate::service::TraceFailure;
 use crate::{
     FunctionError, FunctionResult, FunctionService,
-    aws::{
-        types::{InvocationType, LogType},
-        validation::{FunctionTarget, Qualifier},
-    },
+    aws::types::{InvocationType, LogType},
     ports::{
-        CodeBundleStore, FunctionMetadataStore, FunctionRuntime, InternalCallRequest,
-        InternalCallResponse, InternalPlatformBridge, InternalService,
+        CodeBundleStore, FunctionMetadataStore, FunctionRuntime, InternalCallResponse,
+        InternalPlatformBridge, InternalService,
     },
     runtime::V8FunctionRuntime,
     service::{InvokeInput, InvokeOutput},
@@ -28,7 +26,7 @@ use async_trait::async_trait;
 use auth::TemporaryCredentials;
 use bytes::Bytes;
 use contracts::sqs::{MAX_WAIT_TIME_SECS, parse_queue_arn, queue_aws_arn};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
+use http::{HeaderValue, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -37,8 +35,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const X_AMZ_TARGET: HeaderName = HeaderName::from_static("x-amz-target");
-const SQS_JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/x-amz-json-1.0");
 const SQS_RECEIVE_TARGET: HeaderValue = HeaderValue::from_static("AmazonSQS.ReceiveMessage");
 const SQS_DELETE_BATCH_TARGET: HeaderValue =
     HeaderValue::from_static("AmazonSQS.DeleteMessageBatch");
@@ -543,25 +539,19 @@ where
         call: SqsCall<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<InternalCallResponse>, String> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, SQS_JSON_CONTENT_TYPE);
-        headers.insert(X_AMZ_TARGET, call.target);
-        let req = InternalCallRequest {
-            service: InternalService::Sqs,
-            method: Method::POST,
-            path: "/".to_owned(),
-            query: String::new(),
-            headers,
-            body: call.body,
-            credentials: Arc::clone(call.creds),
-            timeout: call.timeout,
-        };
-        let bridge = self.service.runtime().internal_bridge();
-        let res = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            res = bridge.call(req) => res,
-        };
+        let res = json_call(
+            self.service.runtime().internal_bridge().as_ref(),
+            InternalService::Sqs,
+            call.target,
+            call.body,
+            call.creds,
+            call.timeout,
+            cancel,
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let op_name = call.op_name;
         let queue_arn = call.queue_arn;
         let resp =
@@ -603,16 +593,4 @@ struct SqsCall<'a> {
     body: Bytes,
     creds: &'a Arc<TemporaryCredentials>,
     timeout: Duration,
-}
-
-fn mapping_target(mapping: &EventSourceMappingRecord) -> FunctionResult<FunctionTarget> {
-    let qualifier = mapping
-        .qualifier
-        .as_deref()
-        .map(Qualifier::parse)
-        .transpose()?;
-    Ok(FunctionTarget {
-        name: mapping.function_name.clone(),
-        qualifier,
-    })
 }
