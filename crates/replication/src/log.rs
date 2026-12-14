@@ -12,10 +12,10 @@
 //! * `archive.last >= checkpoint`, since commit archives before it projects;
 //! * truncation never reaches below [`ReplicatedLog::committed_floor`].
 //!
-//! Every shipper (leader `LogGap` repair, `FetchLog`) reads through [`ReplicatedLog::read`].
+//! Leader gap repair uses [`ReplicatedLog::read`]. Peer pulls use only the committed archive.
 
-use crate::CatchupLog;
 use crate::catchup::FetchSlice;
+use crate::{CatchupLog, leader_match::LeaderMatch};
 use bytes::Bytes;
 use contracts::replication::{
     AuthorityTerm, LogCursor, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReplicaGroupId, ReplicaId,
@@ -122,6 +122,8 @@ pub struct ReplicatedLog {
     /// Serializes archive extension and projection so commit progresses in one order,
     /// and holds the sequential journal read cursor at the archive tail.
     commit: Mutex<ArchiveState>,
+    /// Follower lock order: apply, commit, journal. Truncation invalidates the same proof fences consume.
+    pub(super) apply_lock: Mutex<LeaderMatch>,
 }
 
 impl ReplicatedLog {
@@ -139,6 +141,7 @@ impl ReplicatedLog {
             journal: Arc::downgrade(journal),
             archive,
             commit: Mutex::new(ArchiveState::default()),
+            apply_lock: Mutex::default(),
         }))
     }
 
@@ -289,6 +292,10 @@ impl ReplicatedLog {
 
     /// Remove the uncommitted suffix after `order`. Committed entries are never removed.
     pub fn truncate_after(&self, order: u64) -> Result<()> {
+        self.truncate_locked(order, &mut self.apply_lock.lock())
+    }
+
+    pub(super) fn truncate_locked(&self, order: u64, proof: &mut LeaderMatch) -> Result<()> {
         let mut commit = self.commit.lock();
         let floor = self.committed_floor()?;
         if order < floor {
@@ -302,6 +309,7 @@ impl ReplicatedLog {
         if commit.cursor.is_some_and(|cursor| cursor.order() > order) {
             commit.cursor = None;
         }
+        proof.truncate(order);
         self.journal()?.truncate_after(order)
     }
 

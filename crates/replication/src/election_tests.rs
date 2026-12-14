@@ -35,12 +35,15 @@ struct Replica {
 
 impl Replica {
     fn create(dir: &Path, n: u8) -> Result<Self> {
+        Self::create_in(dir, n, grp_id(GROUP))
+    }
+    fn create_in(dir: &Path, n: u8, lane: ReplicaGroupId) -> Result<Self> {
         let image = dir.join(format!("r{n}.img"));
         let group = Group::create_image(&image, 64 << 20)?;
         let store = Arc::new(Store::new(group, Limits::default())?);
         let clog = dir.join(format!("clog-{n}"));
         let journal = Arc::new(MemoryJournal::default());
-        let applier = Self::open_applier(n, store, &clog, journal.clone())?;
+        let applier = Self::open_applier(lane, n, store, &clog, journal.clone())?;
         Ok(Self {
             id: rep_id(n),
             image,
@@ -51,6 +54,7 @@ impl Replica {
     }
 
     fn open_applier(
+        lane: ReplicaGroupId,
         n: u8,
         store: Arc<Store>,
         clog: &Path,
@@ -62,7 +66,7 @@ impl Replica {
             DEFAULT_MAX_CATCHUP_BYTES,
         )?);
         Ok(Arc::new(ReplicaApplier::new(
-            grp_id(GROUP),
+            lane,
             rep_id(n),
             journal,
             Arc::new(ReplState::new(store)),
@@ -79,13 +83,14 @@ impl Replica {
             journal,
             applier,
         } = self;
+        let lane = applier.group();
         drop(applier);
         journal.crash();
         let store = Arc::new(Store::new(
             Group::open(std::slice::from_ref(&image))?,
             Limits::default(),
         )?);
-        let applier = Self::open_applier(n, store, &clog, journal.clone())?;
+        let applier = Self::open_applier(lane, n, store, &clog, journal.clone())?;
         Ok(Self {
             id,
             image,
@@ -115,7 +120,7 @@ impl Replica {
         } else {
             self.journal.last_term()
         };
-        let mut batch = dummy_batch(grp_id(GROUP), term, order, prev_term, payload(order));
+        let mut batch = dummy_batch(self.applier.group(), term, order, prev_term, payload(order));
         batch.leader_commit = commit;
         match self.applier.replicate_batch(&batch)? {
             ReplicateReply::Accepted { .. } => Ok(()),
@@ -463,6 +468,9 @@ fn longer_divergent_tail_converges_through_catch_up() -> Result<()> {
     leader.applier.promote_to_term(AuthorityTerm(3), 3)?;
     leader.applier.observe_term(AuthorityTerm(3))?;
 
+    follower.applier.catch_up_from(leader.applier.as_ref())?;
+    assert_eq!(follower.applier.last_log().order, 8);
+    leader.applier.replicated_log().commit_through(3)?;
     let report = follower.applier.catch_up_from(leader.applier.as_ref())?;
     assert_eq!(report.durable_order, 3);
     assert_eq!(follower.journal.history(), vec![(1, 1), (2, 1), (3, 2)]);
@@ -544,7 +552,7 @@ fn crash_between_append_and_archive_reopens_and_keeps_replicating() -> Result<()
             max_bytes: MAX_FETCH_LOG_BYTES as u32,
         })?;
     }
-    assert_eq!(orders, vec![(1, 1), (2, 1), (3, 2), (4, 2), (5, 2)]);
+    assert_eq!(orders, vec![(1, 1), (2, 1), (3, 2), (4, 2)]);
 
     // A graceful shutdown hands the final commit index to the follower.
     coordinator.shutdown();
@@ -850,5 +858,91 @@ fn fetch_log_reply_is_cursor_pruned_and_catch_up_fails_closed_on_pruned_empty_re
     };
     let err = follower.applier.catch_up_from(&leader).unwrap_err();
     assert!(CatchupLog::is_log_gap_pruned(&err), "unexpected err: {err}");
+    Ok(())
+}
+
+#[test]
+fn peer_probe_never_certifies_speculative_tail_across_restart_and_failover() -> Result<()> {
+    for shard in 0..4 {
+        let group = crate::derive_shard_group_id(grp_id(GROUP), shard);
+        let dir = tempfile::tempdir()?;
+        let node = |n| Replica::create_in(dir.path(), n, group);
+        let (a, b, c, d, e) = (node(1)?, node(2)?, node(3)?, node(4)?, node(5)?);
+        for r in [&a, &b, &d, &e] {
+            r.append(1, 1)?;
+        }
+        let mut x = dummy_batch(group, 1, 2, 1, Bytes::from_static(b"X"));
+        x.leader_commit = 1;
+        b.applier.replicate_batch(&x)?;
+        let fence = |read_order| ReadFenceRequest {
+            group,
+            term: AuthorityTerm(2),
+            leader: a.id,
+            read_order,
+        };
+        b.applier.read_fence(fence(0))?;
+        let c = c.restart(3)?;
+        // C can recover the committed boundary from B, but not X.
+        assert_eq!(c.applier.catch_up_from(&*b.applier)?.durable_order, 1);
+        a.applier.promote_to_term(AuthorityTerm(2), 1)?;
+        let primary = a.applier.assume_leadership(
+            QuorumConfig::new(group, a.id, AuthorityTerm(2)),
+            vec![partitioned(b.id), partitioned(c.id), d.peer(), e.peer()],
+        )?;
+        lead(&a, &primary, 2, 2)?;
+        assert_eq!(primary.committed_order(), 2);
+        c.applier.read_fence(fence(2))?;
+        assert_eq!(c.journal.projected_order(), 1);
+        let c = c.restart(3)?;
+        assert_eq!(c.applier.last_log().order, 1);
+        let mut y = dummy_batch(group, 2, 2, 1, payload(2));
+        y.entries[0] = entry(2);
+        y.leader_commit = 1;
+        for r in [&b, &c] {
+            assert!(matches!(
+                r.applier.replicate_batch(&y)?,
+                ReplicateReply::Accepted {
+                    durable_order: 2,
+                    ..
+                }
+            ));
+            r.applier.read_fence(fence(2))?;
+            assert_eq!(r.journal.projected_order(), 2);
+            assert_eq!(r.journal.payloads(), a.journal.payloads());
+        }
+        primary.shutdown();
+        let c = c.restart(3)?;
+        c.applier.promote_to_term(AuthorityTerm(3), 2)?;
+        let next = c.applier.assume_leadership(
+            QuorumConfig::new(group, c.id, AuthorityTerm(3)),
+            vec![partitioned(a.id), b.peer(), d.peer(), e.peer()],
+        )?;
+        lead(&c, &next, 3, 3)?;
+        next.shutdown();
+        assert_eq!(c.journal.payloads()[1], payload(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn truncation_caps_same_term_fence_at_surviving_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = Replica::create(dir.path(), 3)?;
+    c.append(1, 1)?;
+    let wrong = dummy_batch(grp_id(GROUP), 2, 2, 2, payload(2));
+    assert!(matches!(
+        c.applier.replicate_batch(&wrong),
+        Err(Error::Corruption(_))
+    ));
+    c.append_with_commit(2, 2, 1)?;
+    c.append_with_commit(3, 2, 1)?;
+    c.applier.replicated_log().truncate_after(2)?;
+    c.applier.read_fence(ReadFenceRequest {
+        group: grp_id(GROUP),
+        term: AuthorityTerm(2),
+        leader: rep_id(1),
+        read_order: 3,
+    })?;
+    assert_eq!(c.journal.projected_order(), 2);
     Ok(())
 }

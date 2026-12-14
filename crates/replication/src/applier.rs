@@ -1,7 +1,6 @@
 //! Tier 1 `QuorumReplica` implementation for deterministic follower apply,
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
-use super::leader_match::LeaderMatch;
 use super::{
     ApprovalApplyPort, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
     ReplicatedLog,
@@ -46,8 +45,6 @@ pub struct ReplicaApplier {
     log: Arc<ReplicatedLog>,
     coordinator: Mutex<Option<Weak<QuorumCoordinator>>>,
     on_step_down: Mutex<Option<StepDownHook>>,
-    /// Serializes log mutation and holds the prefix proven to match the current term's leader.
-    apply_lock: Mutex<LeaderMatch>,
 }
 
 impl ReplicaApplier {
@@ -78,7 +75,6 @@ impl ReplicaApplier {
             log,
             coordinator: Mutex::new(None),
             on_step_down: Mutex::new(None),
-            apply_lock: Mutex::new(LeaderMatch::default()),
         })
     }
 
@@ -132,7 +128,7 @@ impl ReplicaApplier {
         term.validate()?;
         #[cfg(any(test, feature = "test-diagnostics"))]
         let probe = self.trace_apply(term, 0, false);
-        let _guard = self.apply_lock.lock();
+        let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
         let meta = self.state.advance_term(term)?;
@@ -168,7 +164,7 @@ impl ReplicaApplier {
         new_term.validate()?;
         #[cfg(any(test, feature = "test-diagnostics"))]
         let probe = self.trace_apply(new_term, min_required_order, false);
-        let _guard = self.apply_lock.lock();
+        let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
 
@@ -240,12 +236,8 @@ impl ReplicaApplier {
         Ok(coordinator)
     }
 
-    /// Pull `leader`'s log after this replica's committed floor via bounded `FetchLog` rounds,
-    /// replacing any divergent uncommitted suffix and applying what the leader holds.
-    ///
-    /// Starting from the committed floor (not the local log end) lets a longer divergent tail
-    /// be verified entry by entry and replaced, instead of hiding the leader's entries.
-    pub fn catch_up_from(&self, leader: &dyn QuorumReplica) -> Result<CatchupReport> {
+    /// Pull only a peer's committed prefix. A probe term is not leader authority.
+    pub fn catch_up_from(&self, peer: &dyn QuorumReplica) -> Result<CatchupReport> {
         let mut applied_batches = 0u64;
         let mut applied_entries = 0u64;
         let mut last_term = self.current_term()?;
@@ -253,7 +245,7 @@ impl ReplicaApplier {
 
         loop {
             let min_term = self.current_term()?;
-            let reply = leader.fetch_log(FetchLogRequest {
+            let reply = peer.fetch_log(FetchLogRequest {
                 group: self.group,
                 requester: self.replica,
                 min_term,
@@ -265,7 +257,7 @@ impl ReplicaApplier {
             if reply.term < min_term {
                 return Err(Error::Conflict(
                     format!(
-                        "FetchLog leader term {} precedes local term {min_term}",
+                        "FetchLog peer term {} precedes local term {min_term}",
                         reply.term
                     )
                     .into(),
@@ -280,14 +272,26 @@ impl ReplicaApplier {
                     reply.earliest_retained_order,
                 ));
             }
-            if reply.batches.is_empty() {
+            if reply.batches.is_empty() || cursor >= reply.leader_commit {
                 break;
             }
 
-            let start = cursor;
-            for batch in reply.batches {
+            for mut batch in reply.batches {
+                if cursor >= reply.leader_commit {
+                    break;
+                }
+                if batch.prev_order != cursor {
+                    return Err(Error::Conflict("noncontiguous peer catch-up".into()));
+                }
+                // Older peers can include a speculative tail in their final page.
+                let committed = reply.leader_commit.min(batch.leader_commit);
+                if committed <= cursor {
+                    return Err(Error::Conflict("peer supplied uncommitted suffix".into()));
+                }
+                batch.entries.retain(|entry| entry.order <= committed);
+                batch.leader_commit = batch.last_order();
                 let entry_count = batch.entries.len() as u64;
-                let before = self.runtime.last_order();
+                let before = self.log.committed_floor()?;
                 match self.apply_batch(&batch, Some(reply.term))? {
                     ReplicateReply::Accepted {
                         term,
@@ -306,24 +310,14 @@ impl ReplicaApplier {
                                 .into(),
                         ));
                     }
-                    ReplicateReply::LogGap {
-                        last_durable_order, ..
-                    } => {
-                        // A divergent suffix was removed: resume from the reported cursor.
-                        if last_durable_order >= start {
-                            return Err(Error::Conflict(
-                                format!(
-                                    "catch-up made no progress at local order {last_durable_order}"
-                                )
-                                .into(),
-                            ));
-                        }
-                        cursor = last_durable_order;
-                        break;
+                    ReplicateReply::LogGap { .. } => {
+                        return Err(Error::Conflict(
+                            "peer catch-up lost its committed predecessor".into(),
+                        ));
                     }
                 }
             }
-            if cursor == start || (!reply.has_more && cursor > start) {
+            if !reply.has_more || cursor >= reply.leader_commit {
                 break;
             }
         }
@@ -376,7 +370,7 @@ impl ReplicaApplier {
 
     /// Raft `AppendEntries`: accept `batch` only where this log matches the leader at
     /// `(prev_order, prev_term)`, replacing a conflicting uncommitted suffix.
-    fn apply_batch(
+    pub(super) fn apply_batch(
         &self,
         batch: &ReplicatedBatch,
         authority_term: Option<AuthorityTerm>,
@@ -396,7 +390,7 @@ impl ReplicaApplier {
 
         #[cfg(any(test, feature = "test-diagnostics"))]
         let probe = self.trace_apply(rpc_term, batch.last_order(), false);
-        let mut leader_match = self.apply_lock.lock();
+        let mut leader_match = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
 
@@ -420,19 +414,26 @@ impl ReplicaApplier {
             last_durable_term: cursor.term,
         };
 
-        // Log matching at the predecessor. The committed prefix is identical on every replica
-        // (Leader Completeness), so only an uncommitted predecessor needs its term checked.
+        // Match the predecessor, including the exact committed boundary. Older committed
+        // predecessors may already be pruned; their overlapping entries are compared below.
         let local = self.log.last_log()?;
         if batch.prev_order > local.order {
             return Ok(gap(local));
         }
         let floor = self.log.committed_floor()?;
-        if batch.prev_order > floor {
-            let held = self.log.term_at(batch.prev_order)?.ok_or_else(|| {
-                Error::Corruption("held uncommitted replicated entry has no term".into())
-            })?;
+        if batch.prev_order >= floor && batch.prev_order != 0 {
+            let held = self
+                .log
+                .term_at(batch.prev_order)?
+                .ok_or_else(|| Error::Corruption("held replicated entry has no term".into()))?;
             if held != batch.prev_term {
-                self.log.truncate_after(batch.prev_order - 1)?;
+                if batch.prev_order == floor {
+                    return Err(Error::Corruption(
+                        "replicated predecessor conflicts with committed boundary".into(),
+                    ));
+                }
+                self.log
+                    .truncate_locked(batch.prev_order - 1, &mut leader_match)?;
                 return Ok(gap(self.log.last_log()?));
             }
         }
@@ -450,7 +451,8 @@ impl ReplicaApplier {
                             "replicated batch conflicts with a committed log entry".into(),
                         ));
                     }
-                    self.log.truncate_after(held.order - 1)?;
+                    self.log
+                        .truncate_locked(held.order - 1, &mut leader_match)?;
                     break;
                 }
                 if held != batch.entries[matched] {
@@ -491,7 +493,9 @@ impl ReplicaApplier {
         }
 
         let matched_through = batch.last_order();
-        leader_match.record(meta.current_term, matched_through);
+        if authority_term.is_none() {
+            leader_match.record(meta.current_term, batch.leader, matched_through);
+        }
         self.log
             .commit_through(batch.leader_commit.min(matched_through))?;
         self.runtime.notify_checkpoint_if_needed();
@@ -501,13 +505,6 @@ impl ReplicaApplier {
             durable_order: matched_through,
         })
     }
-    pub(crate) fn apply_batch_rpc(
-        &self,
-        batch: &ReplicatedBatch,
-        authority_term: Option<AuthorityTerm>,
-    ) -> Result<ReplicateReply> {
-        self.apply_batch(batch, authority_term)
-    }
 
     pub(crate) fn read_fence_rpc(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
         request.validate()?;
@@ -516,7 +513,7 @@ impl ReplicaApplier {
         }
         #[cfg(any(test, feature = "test-diagnostics"))]
         let probe = self.trace_apply(request.term, request.read_order, true);
-        let leader_match = self.apply_lock.lock();
+        let leader_match = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
         let mut meta = self
@@ -533,7 +530,9 @@ impl ReplicaApplier {
             meta = self.state.advance_term(request.term)?;
             self.notify_step_down(request.term);
         }
-        if let Some(through) = leader_match.through(meta.current_term, request.read_order) {
+        if let Some(through) =
+            leader_match.through(meta.current_term, request.leader, request.read_order)
+        {
             self.log.commit_through(through)?;
         }
         let last = self.last_log();
@@ -551,7 +550,7 @@ impl ReplicaApplier {
         }
         #[cfg(any(test, feature = "test-diagnostics"))]
         let probe = self.trace_apply(request.term, request.last_order, false);
-        let _guard = self.apply_lock.lock();
+        let _guard = self.log.apply_lock.lock();
         #[cfg(any(test, feature = "test-diagnostics"))]
         let _hold = probe.acquired();
         let candidate_log = LogCursor::new(request.last_term, request.last_order);
@@ -572,7 +571,7 @@ impl ReplicaApplier {
         on_stale: impl FnOnce(AuthorityTerm) -> Result<R>,
         on_ready: impl FnOnce(AuthorityTerm, &dyn ApprovalApplyPort) -> Result<R>,
     ) -> Result<R> {
-        let _guard = self.apply_lock.lock();
+        let _guard = self.log.apply_lock.lock();
         let mut meta = self
             .state
             .load_meta()?
