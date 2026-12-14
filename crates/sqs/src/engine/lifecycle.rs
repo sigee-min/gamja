@@ -11,7 +11,10 @@ use crate::{
 };
 use contracts::sqs::{SqsError, SqsResult};
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 // Serialize only local route pin/unpin operations. Activation and retirement
 // are ordered exclusively by durable cell predicates outside these locks.
@@ -31,6 +34,7 @@ pub(crate) enum QueueLifecycle {
 /// instead of blocking behind `QueueRuntime::drain_writers`.
 pub(crate) struct QueueLifecycleGate {
     delete_serial: Mutex<()>,
+    completed: AtomicU64,
     pub(crate) state: parking_lot::RwLock<QueueLifecycle>,
 }
 
@@ -38,19 +42,78 @@ impl QueueLifecycleGate {
     fn new_active() -> Self {
         Self {
             delete_serial: Mutex::new(()),
+            completed: AtomicU64::new(0),
             state: parking_lot::RwLock::new(QueueLifecycle::Active),
+        }
+    }
+
+    fn complete_delete(&self, state: &mut QueueLifecycle, generation: u64) {
+        if *state == QueueLifecycle::Deleting(generation) {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+            *state = QueueLifecycle::Active;
+        }
+    }
+}
+
+/// A caller pins the gate before waiting on either lock. Only the registry
+/// and these leases own strong references.
+pub(super) struct QueueLifecycleLease<'a> {
+    engine: &'a SqsEngine,
+    pk: &'a str,
+    gate: Option<Arc<QueueLifecycleGate>>,
+    completed_at_entry: u64,
+}
+
+impl std::ops::Deref for QueueLifecycleLease<'_> {
+    type Target = QueueLifecycleGate;
+
+    fn deref(&self) -> &Self::Target {
+        let Some(gate) = self.gate.as_deref() else {
+            unreachable!("only Drop takes the gate from a lease")
+        };
+        gate
+    }
+}
+
+impl QueueLifecycleLease<'_> {
+    fn lock_delete(&self, replay: Option<u64>) -> SqsResult<parking_lot::MutexGuard<'_, ()>> {
+        let guard = self.delete_serial.lock();
+        // URL deletes lack a generation. A waiter that predates completion
+        // must never resolve its reusable URL against a replacement queue.
+        if replay.is_none() && self.completed.load(Ordering::Relaxed) != self.completed_at_entry {
+            return Err(SqsError::non_existent_queue());
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for QueueLifecycleLease<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.engine.queue_locks.lock();
+        // Drop our reference under the registry lock so simultaneous releases
+        // cannot both see another caller and leave an idle gate behind.
+        drop(self.gate.take());
+        if locks
+            .get(self.pk)
+            .is_some_and(|gate| Arc::strong_count(gate) == 1)
+        {
+            locks.remove(self.pk);
         }
     }
 }
 
 impl SqsEngine {
-    pub(crate) fn queue_lifecycle_lock(&self, pk: &str) -> Arc<QueueLifecycleGate> {
+    pub(super) fn queue_lifecycle_lock<'a>(&'a self, pk: &'a str) -> QueueLifecycleLease<'a> {
         let mut locks = self.queue_locks.lock();
-        Arc::clone(
-            locks
-                .entry(pk.to_owned())
-                .or_insert_with(|| Arc::new(QueueLifecycleGate::new_active())),
-        )
+        let gate = locks
+            .entry(pk.to_owned())
+            .or_insert_with(|| Arc::new(QueueLifecycleGate::new_active()));
+        QueueLifecycleLease {
+            engine: self,
+            pk,
+            gate: Some(Arc::clone(gate)),
+            completed_at_entry: gate.completed.load(Ordering::Relaxed),
+        }
     }
 
     pub(crate) fn with_active_queue_lifecycle<T>(
@@ -82,17 +145,9 @@ impl SqsEngine {
     fn lock_for_install<'a>(
         &self,
         active: &QueueRecord,
-        lifecycle: &'a Arc<QueueLifecycleGate>,
+        lifecycle: &'a QueueLifecycleGate,
     ) -> SqsResult<parking_lot::RwLockWriteGuard<'a, QueueLifecycle>> {
         let mut lc_guard = lifecycle.state.write();
-        if !self
-            .queue_locks
-            .lock()
-            .get(&active.pk)
-            .is_some_and(|cur| Arc::ptr_eq(cur, lifecycle))
-        {
-            return Err(SqsError::non_existent_queue());
-        }
         // Never infer age from unequal random generations. Revalidate
         // under the per-key installation lock before touching a resident.
         if self.catalog.get_queue_by_pk(&active.pk)?.generation != active.generation {
@@ -155,7 +210,7 @@ impl SqsEngine {
         let live = live.ok_or_else(|| SqsError::internal("SQS activation contention"))?;
 
         // Another opener may have installed the runtime, or deletion may have
-        // detached this lifecycle while the conditional activation was in flight.
+        // retired this generation while the conditional activation was in flight.
         let lc_guard = self.lock_for_install(&active, &lifecycle)?;
         if let Some(rt) = self.resident_runtime(&active) {
             return Ok(rt);
@@ -243,26 +298,16 @@ impl SqsEngine {
         tombstone: impl FnOnce() -> SqsResult<Option<QueueRecord>>,
     ) -> SqsResult<()> {
         let lifecycle = self.queue_lifecycle_lock(pk);
-        let _del_guard = lifecycle.delete_serial.lock();
+        let _del_guard = lifecycle.lock_delete(replay)?;
 
         // 1. Persist durable `deleting = true` tombstone and detach/fence any resident runtime
         //    under `state.write()`, then release `state.write()` before waiting for in-flight
         //    writers to drain so concurrent callers immediately observe `Deleting` and fail closed.
         let (queue, resident) = {
             let mut lc_guard = lifecycle.state.write();
-            if !self
-                .queue_locks
-                .lock()
-                .get(pk)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &lifecycle))
-            {
-                return Err(SqsError::non_existent_queue());
-            }
             let Some(queue) = tombstone()? else {
-                if let QueueLifecycle::Deleting(owner) = *lc_guard
-                    && replay == Some(owner)
-                {
-                    self.queue_locks.lock().remove(pk);
+                if let Some(generation) = replay {
+                    lifecycle.complete_delete(&mut lc_guard, generation);
                 }
                 return Ok(());
             };
@@ -315,12 +360,147 @@ impl SqsEngine {
         // 4. Remove the durable catalog tombstone last so retries remain possible on error.
         self.catalog.delete_queue_tombstone(&queue)?;
 
-        // Detach the lifecycle gate entry while leaving `*lifecycle.state == Deleting` on this Arc
-        // so any concurrent opener waiting on the old Arc wakes up to `Deleting` and fails closed.
-        let state = lifecycle.state.write();
-        if *state == QueueLifecycle::Deleting(queue.generation) {
-            self.queue_locks.lock().remove(&queue.pk);
-        }
+        // Allow recreation on this same gate even if old callers are still waiting.
+        lifecycle.complete_delete(&mut lifecycle.state.write(), queue.generation);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SqsConfig;
+    use bytes::Bytes;
+    use contracts::{
+        slab::{CompactReport, ExtentPtr, SlabPort},
+        sqs::{CreateQueueReq, SqsPort},
+    };
+    use model::{Result, cdc::Sketch};
+    use std::io::Read;
+    use table::engine::TableEngine;
+    use volume::{Limits, Store, device::Group};
+
+    // Empty queue operations must never touch slab storage.
+    struct InlineSlab;
+    impl SlabPort for InlineSlab {
+        fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
+            unreachable!()
+        }
+        fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+            unreachable!()
+        }
+        fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+            unreachable!()
+        }
+        fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+            unreachable!()
+        }
+        fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+            unreachable!()
+        }
+        fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
+            unreachable!()
+        }
+        fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+            unreachable!()
+        }
+        fn release(&self, _: &ExtentPtr) -> Result<()> {
+            unreachable!()
+        }
+        fn compact(&self) -> Result<CompactReport> {
+            unreachable!()
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, Arc<SqsEngine>) {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("lifecycle.img"), 32 << 20).unwrap();
+        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let tables = Arc::new(TableEngine::new(
+            store.clone(),
+            slab.clone(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
+        (
+            dir,
+            SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default()),
+        )
+    }
+
+    #[test]
+    fn absent_delete_replay_reclaims_every_gate() {
+        let (_dir, engine) = fixture();
+        const N: usize = 128;
+        for count in [N, 2 * N] {
+            for i in 0..count {
+                let pk = SqsCatalog::queue_pk("root", &format!("gone-{count}-{i}"));
+                engine.finish_queue_delete(&pk, 1, 2).unwrap();
+                engine.finish_queue_delete(&pk, 1, 2).unwrap();
+            }
+            assert_eq!(engine.queue_locks.lock().len(), 0);
+            assert!(engine.runtimes.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn waiter_keeps_same_gate_through_delete_and_recreation() {
+        let (_dir, engine) = fixture();
+        let req = CreateQueueReq {
+            namespace: "root".into(),
+            queue_name: "recreated".into(),
+            ..Default::default()
+        };
+        let (created, _) = engine.catalog.create_queue(&req).unwrap();
+        let old = engine
+            .catalog
+            .mark_queue_deleting_by_url(&created.queue_url, "root")
+            .unwrap();
+        let pk = old.pk.as_str();
+        assert!(
+            engine
+                .finish_queue_delete(pk, old.generation, old.revision + 1)
+                .is_err()
+        );
+        assert!(engine.queue_locks.lock().is_empty());
+
+        std::thread::scope(|scope| {
+            engine
+                .delete_under_gate(pk, Some(old.generation), || {
+                    let (ready, waiting) = std::sync::mpsc::channel();
+                    let engine = &engine;
+                    let req = &req;
+                    let generation = old.generation;
+                    scope.spawn(move || {
+                        let waiter = engine.queue_lifecycle_lock(pk);
+                        assert!(waiter.delete_serial.try_lock().is_none());
+                        ready.send(()).unwrap();
+                        let serial = waiter.lock_delete(Some(generation)).unwrap();
+                        let newcomer = engine.queue_lifecycle_lock(pk);
+                        assert!(std::ptr::eq(&*waiter, &*newcomer));
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap();
+                        runtime.block_on(engine.create_queue(req)).unwrap();
+                        drop(serial);
+                        assert!(waiter.lock_delete(None).is_err());
+                        assert!(newcomer.lock_delete(None).is_ok());
+                    });
+                    waiting.recv().unwrap();
+                    Ok(Some(old.clone()))
+                })
+                .unwrap();
+        });
+        assert!(engine.queue_locks.lock().is_empty());
+        let current = engine.catalog.get_queue_by_pk(pk).unwrap();
+        assert_ne!(current.generation, old.generation);
+        engine
+            .finish_queue_delete(pk, old.generation, old.revision)
+            .unwrap();
+        assert_eq!(
+            engine.catalog.get_queue_by_pk(pk).unwrap().generation,
+            current.generation
+        );
+        assert!(engine.queue_locks.lock().is_empty());
     }
 }
