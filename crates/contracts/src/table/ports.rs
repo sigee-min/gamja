@@ -39,6 +39,11 @@ pub trait TablePort: Send + Sync {
     fn query_settled(&self, _req: &QueryReq) -> Result<QueryResp> {
         Err(Error::FeatureNotActive)
     }
+    /// Read one table on one snapshot. Never fan out, paginate, or merge
+    /// partial responses across snapshots. Unsupported adapters fail closed.
+    fn batch_get_snapshot(&self, _entry: &super::BatchGetTableKeys) -> Result<BatchGetResp> {
+        Err(Error::FeatureNotActive)
+    }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp>;
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp>;
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp>;

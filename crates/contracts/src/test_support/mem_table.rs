@@ -722,6 +722,13 @@ impl TablePort for MemTable {
         query_rows(schema, rows, req)
     }
 
+    fn batch_get_snapshot(&self, entry: &crate::table::BatchGetTableKeys) -> Result<BatchGetResp> {
+        self.batch_get(&BatchGetReq {
+            tables: vec![entry.clone()],
+            page_bytes: None,
+        })
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
         let st = self.state.lock();

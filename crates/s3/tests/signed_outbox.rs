@@ -20,16 +20,6 @@ use std::{
     time::Duration,
 };
 
-async fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
-    tokio::time::timeout(timeout, async {
-        while !ready() {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .is_ok()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_s3_publications_deliver_configured_function_events() -> Result<()> {
     use contracts::{
@@ -71,7 +61,7 @@ async fn signed_s3_publications_deliver_configured_function_events() -> Result<(
         cert.as_bytes(),
         key.as_bytes(),
     )?;
-    let bucket = catalog.create(create_bucket_req("signed-events"))?;
+
     let (cert, key) = pki.leaf(PeerRole::Controller, "ctrl-1");
     let controller = transport::DirectPeerPool::new_mtls(ca, cert.as_bytes(), key.as_bytes())?;
     let platform = PlatformTableClient::from_unified(Arc::new(
@@ -84,10 +74,17 @@ async fn signed_s3_publications_deliver_configured_function_events() -> Result<(
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
     let authority = auth::Authority::new(platform.clone(), auth_cfg).await?;
-    let owner = authority.authz_store().record_bucket_owner(
+    let mut create = create_bucket_req("signed-events");
+    let reserved = authority
+        .authz_store()
+        .reserve_bucket_owner(&create.name, "root", None)?;
+    create.creation_token = reserved.creation_token.clone();
+    let bucket = catalog.create(create)?;
+    let owner = authority.authz_store().activate_bucket_owner(
         &bucket.name,
-        "root",
-        &format!("{}:{}", bucket.dataset, bucket.revision),
+        reserved.generation,
+        &bucket.bucket_instance().id(),
+        reserved.creation_token.as_deref().unwrap(),
     )?;
     let admin = authority
         .local_login(
@@ -236,14 +233,8 @@ async fn signed_s3_publications_deliver_configured_function_events() -> Result<(
         assert_eq!(xml.matches("<Deleted>").count(), if quiet { 0 } else { 2 });
     }
 
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            invoker.snapshot().len() >= 7 && count_s3_event_keys_all_shards(node).ok() == Some(0)
-        })
-        .await,
-        "deliveries: {:?}",
-        invoker.snapshot()
-    );
+    dispatcher.drain_all_shards_once()?;
+    assert_eq!(count_s3_event_keys_all_shards(node)?, 0);
     let events: BTreeMap<_, _> = invoker
         .snapshot()
         .into_iter()
@@ -270,12 +261,9 @@ async fn signed_s3_publications_deliver_configured_function_events() -> Result<(
         let deleted = call(Method::DELETE, &format!("/signed-events/{key}"), &[], b"").await;
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT, "{deleted:?}");
     }
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            invoker.snapshot().len() == 10 && count_s3_event_keys_all_shards(node).ok() == Some(0)
-        })
-        .await
-    );
+    dispatcher.drain_all_shards_once()?;
+    assert_eq!(invoker.snapshot().len(), 10);
+    assert_eq!(count_s3_event_keys_all_shards(node)?, 0);
     gateway.shutdown().await?;
     catalog.delete(ContainerKind::Bucket, &bucket.name, bucket.revision)?;
     node.retire_pending_datasets(256)?;

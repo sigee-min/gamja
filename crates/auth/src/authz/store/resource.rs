@@ -223,13 +223,19 @@ impl AuthzStore {
         &self,
         bucket: &str,
         instance: Option<BucketInstance>,
-    ) -> Result<(Option<ResourcePolicyRecord>, contracts::s3_events::S3EventOwner)> {
+    ) -> Result<(
+        Option<ResourcePolicyRecord>,
+        contracts::s3_events::S3EventOwner,
+    )> {
         use contracts::s3_events::S3EventOwner;
         validate_bucket_name(bucket)?;
         let key = resource_s3_key(bucket);
         let owner_key = bucket_owner_s3_key(bucket);
         let rows = self.resources.load_snapshot_pair(&key, &owner_key)?;
-        let policy = rows.get(&key).map(|raw| super::decode_json(raw)).transpose()?;
+        let policy = rows
+            .get(&key)
+            .map(|raw| super::decode_json(raw))
+            .transpose()?;
         if let Some(row) = &policy {
             verify_binding(bucket, row, instance)?;
         }
@@ -245,10 +251,13 @@ impl AuthzStore {
             return Err(Error::Unauthorized);
         }
         validate_namespace(&owner.owner_namespace)?;
-        Ok((policy, S3EventOwner::Verified {
-            namespace: owner.owner_namespace,
-            bucket_generation: format!("{}:{}", active.id(), active.owner_generation),
-        }))
+        Ok((
+            policy,
+            S3EventOwner::Verified {
+                namespace: owner.owner_namespace,
+                bucket_generation: format!("{}:{}", active.id(), active.owner_generation),
+            },
+        ))
     }
 
     pub fn put_resource_policy(

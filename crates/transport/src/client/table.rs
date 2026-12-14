@@ -227,6 +227,16 @@ impl TablePort for TableClient {
         }
     }
 
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
+        self.batch_get(&BatchGetReq {
+            tables: vec![entry.clone()],
+            page_bytes: None,
+        })
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         match self.call_op(&TableRpcRequest::BatchGet(req.clone()))? {
             TableRpcResponse::BatchGet(r) => Ok(r),

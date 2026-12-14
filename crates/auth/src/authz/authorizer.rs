@@ -271,32 +271,6 @@ impl Authorizer {
         Ok(tracer.into_eval_trace(decision))
     }
 
-    /// Bind Console and simulation checks to the active owner. S3 data-plane
-    /// callers must instead carry the instance from their admission lease.
-    pub fn control_plane_request<'a>(
-        &self,
-        action: &'a str,
-        resource: &'a str,
-    ) -> Result<AuthzRequest<'a>> {
-        let mut req = AuthzRequest::new(action, resource);
-        req.bucket_instance = self.store.simulation_instance(resource)?;
-        Ok(req)
-    }
-
-    /// Bound the batch before resolving any owners.
-    pub fn control_plane_capabilities(
-        &self,
-        principal: &Principal,
-        checks: &[(String, String)],
-    ) -> Result<Vec<CapabilityResult>> {
-        Self::validate_batch_size(checks.len())?;
-        let reqs = checks
-            .iter()
-            .map(|(action, resource)| self.control_plane_request(action, resource))
-            .collect::<Result<Vec<_>>>()?;
-        self.capabilities(principal, &reqs)
-    }
-
     fn validate_batch_size(count: usize) -> Result<()> {
         if count > MAX_CAPABILITIES_BATCH {
             return Err(Error::InvalidArgument(
@@ -414,13 +388,13 @@ impl Authorizer {
         // LiveControlPlane so cached-mode entries can never be mistaken for a live generation).
         let (effective, owner, grant) = match freshness {
             VerificationFreshness::CachedDataPlane => {
-                let (entry,grant) = self.load_or_build_effective_set(
+                let (entry, grant) = self.load_or_build_effective_set(
                     principal,
                     req,
                     snapshot.policy_epoch,
                     snapshot.resource_epoch,
                 )?;
-                (entry.set, entry.owner.unwrap_or_default(),grant)
+                (entry.set, entry.owner.unwrap_or_default(), grant)
             }
             VerificationFreshness::LiveControlPlane => {
                 let input = self.build_live_effective_input(principal, req)?;
@@ -441,7 +415,9 @@ impl Authorizer {
         } else {
             None
         };
-        Ok(PreparedEval::Policy(effective, lazy, now_secs, owner, grant))
+        Ok(PreparedEval::Policy(
+            effective, lazy, now_secs, owner, grant,
+        ))
     }
 
     pub(super) fn evaluate_inner<T: Tracer>(

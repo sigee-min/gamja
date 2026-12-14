@@ -33,6 +33,7 @@ use std::sync::{
 #[derive(Default)]
 pub(crate) struct CountingMemTable {
     pub inner: MemTable,
+    pub after_snapshot: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub get_calls: AtomicUsize,
     pub batch_get_calls: AtomicUsize,
     pub query_calls: AtomicUsize,
@@ -136,6 +137,21 @@ impl TablePort for CountingMemTable {
         *self.last_query_projection.lock() = req.projection_expr.clone();
         self.inner.query(req)
     }
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
+        let result = self.batch_get(&BatchGetReq {
+            tables: vec![entry.clone()],
+            page_bytes: None,
+        })?;
+        let hook = self.after_snapshot.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(result)
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_get_calls.fetch_add(1, Ordering::AcqRel);
         let key_count: usize = req.tables.iter().map(|t| t.keys.len()).sum();

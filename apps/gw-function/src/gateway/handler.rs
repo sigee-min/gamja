@@ -414,7 +414,9 @@ impl FunctionGatewayApp {
             http::HeaderValue::from_static("Event"),
         );
         let req = MatchedRequest::new(req);
-        if let Err(error) = req.body_limit(self.service.policy(), Some(req.request().body.len() as u64)) {
+        if let Err(error) =
+            req.body_limit(self.service.policy(), Some(req.request().body.len() as u64))
+        {
             return LambdaHttpResponse::error(&error, &req_id.to_string());
         }
         self.dispatch_verified_service(preauth, req, req_id, transport, verified)

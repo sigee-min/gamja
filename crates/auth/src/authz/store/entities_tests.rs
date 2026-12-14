@@ -355,3 +355,174 @@ fn load_role_bundle_deduplicates_shared_boundary_and_handles_missing_or_corrupt_
     ));
     Ok(())
 }
+
+#[test]
+fn two_warm_gateways_bind_event_owner_to_the_admitted_policy_revision() -> Result<()> {
+    use contracts::s3_events::S3EventOwner;
+    let (table, writer) = setup_store();
+    let gateway = || -> Result<Authorizer> {
+        Ok(Authorizer::new(
+            Arc::new(AuthzStore::new(table.into_client(), Default::default())?),
+            Arc::new(QuarantineSet::new()),
+            Arc::new(DenialEmitter::new(Duration::from_secs(60), None)),
+            120_000,
+            1 << 20,
+        ))
+    };
+    let gateways = [gateway()?, gateway()?];
+    let access_key = "AKIAEXAMPLESNAPSHOT";
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::StaticKey,
+        arn: format!("arn:gamja:iam::root:static/{access_key}"),
+        namespace: "root".into(),
+        userid: access_key.into(),
+        role_name: None,
+        role_session_name: None,
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: vec![],
+        tags: Default::default(),
+        transitive_tag_keys: vec![],
+        claims: Default::default(),
+        auth_method: AuthMethod::StaticKey,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: Some(access_key.into()),
+        service_account_id: None,
+        peer_node_id: None,
+    })?;
+
+    let bucket = "snapshot-bucket";
+    let resource = "arn:gamja:s3:::snapshot-bucket/item";
+    let root = ActorAuthority::root();
+    let policy = |effect: &str| {
+        format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Principal":"*","Action":"{}","Resource":"{resource}"}}]}}"#,
+            s3::PUT_OBJECT
+        )
+    };
+    let first = writer
+        .record_bucket_owner(bucket, "root", "7:1")?
+        .active_instance(bucket)?;
+    writer.write_bucket_policy(&root, bucket, first, None, Some(policy("Allow")))?;
+    let mut req = AuthzRequest::new(s3::PUT_OBJECT, resource);
+    req.bucket_instance = Some(first);
+    let authorize = |gw: &Authorizer, request: &AuthzRequest<'_>| {
+        gw.authorize_s3_publication(&principal, request)
+    };
+    let expected = |ns: &str, i: contracts::containers::BucketInstance| S3EventOwner::Verified {
+        namespace: ns.into(),
+        bucket_generation: format!("{}:{}", i.id(), i.owner_generation),
+    };
+    let observe = |gw: &Authorizer| -> Result<()> {
+        let (p, r) = writer.epoch_pair()?;
+        gw.store().local_epochs_handle().observe_pair(p, r);
+        Ok(())
+    };
+    for gw in &gateways {
+        observe(gw)?;
+        table.reset_read_counts();
+        let (decision, owner) = authorize(gw, &req)?;
+        assert!(decision.is_allow(), "{decision:?}");
+        assert_eq!(owner, expected("root", first));
+        assert_eq!(table.batch_get_key_counts(), [2]);
+        assert_eq!(table.last_batch_get_consistent(), Some(true));
+    }
+    table.reset_read_counts();
+    for gw in &gateways {
+        let (decision, owner) = authorize(gw, &req)?;
+        assert!(decision.is_allow());
+        assert_eq!(owner, expected("root", first));
+    }
+    assert_eq!(table.read_calls(), 0);
+    // A cold credential must not populate the cache with a different
+    // revision under a warm grant, even for the same bucket instance.
+    let key = crate::authz::store::resource_s3_key(bucket);
+    let mut row = writer.resource_policy_for(bucket, Some(first))?.unwrap();
+    let original = encode_json(&row)?;
+    row.revision += 1;
+    writer.resources.save(&key, &encode_json(&row)?)?;
+    let unrelated = allow_policy(s3::GET_OBJECT, resource);
+    let mut racing = AuthzRequest::new(s3::PUT_OBJECT, resource).with_inline_policy(&unrelated);
+    racing.bucket_instance = Some(first);
+    assert!(matches!(
+        authorize(&gateways[0], &racing),
+        Err(Error::Unauthorized)
+    ));
+    writer.resources.save(&key, &original)?;
+
+    let publish = |effect: &str| -> Result<()> {
+        let write = || writer.write_bucket_policy(&root, bucket, first, None, Some(policy(effect)));
+        let before = writer.epoch_pair()?;
+        for gw in &gateways {
+            assert!(matches!(write(), Err(Error::ResourceExhausted(_))));
+            assert_eq!(writer.epoch_pair()?, before);
+            gw.store().sync_publications()?;
+        }
+        write()?;
+        Ok(())
+    };
+    publish("Deny")?;
+    // Neither gateway has observed the new epoch. Retiring the outgoing
+    // grant alone must already make its cached allow unreachable.
+    for gw in &gateways {
+        let (decision, owner) = authorize(gw, &req)?;
+        assert!(!decision.is_allow());
+        assert_eq!(owner, S3EventOwner::Unverified);
+    }
+    publish("Allow")?;
+    for gw in &gateways {
+        let (decision, owner) = authorize(gw, &req)?;
+        assert!(decision.is_allow());
+        assert_eq!(owner, expected("root", first));
+    }
+    // Commit a recreation after the read fence, before evaluating a cold
+    // credential. A post-decision owner lookup would label the old grant
+    // with team-b or lose its verified source.
+    let replacement = AuthzStore::new(table.into_client(), Default::default())?;
+    *table.after_snapshot.lock() = Some(Box::new(move || {
+        let (generation, attempt) = replacement
+            .mark_bucket_owner_deleting(bucket, &first.id(), None)
+            .unwrap()
+            .unwrap();
+        replacement
+            .finalize_delete_bucket_owner(bucket, &first.id(), generation, attempt)
+            .unwrap();
+        replacement
+            .record_bucket_owner(bucket, "team-b", "7:2")
+            .unwrap();
+    }));
+    let (decision, owner) = authorize(&gateways[0], &racing)?;
+    assert!(decision.is_allow());
+    assert_eq!(owner, expected("root", first));
+    let second = writer
+        .get_bucket_owner(bucket)?
+        .unwrap()
+        .active_instance(bucket)?;
+    assert_ne!(first, second);
+    req.bucket_instance = Some(second);
+    // No epoch observation between recreation and the first access.
+    for gw in &gateways {
+        let (decision, owner) = authorize(gw, &req)?;
+        assert!(!decision.is_allow());
+        assert_eq!(owner, S3EventOwner::Unverified);
+    }
+    let inline = allow_policy(s3::PUT_OBJECT, resource);
+    let req = req.with_inline_policy(&inline);
+    for gw in &gateways {
+        let (decision, owner) = authorize(gw, &req)?;
+        assert!(decision.is_allow());
+        assert_eq!(owner, expected("team-b", second));
+    }
+    assert!(writer.publication_snapshot(bucket, Some(first)).is_err());
+    let all = allow_policy(s3::PUT_OBJECT, "arn:gamja:s3:::*");
+    let mut missing = AuthzRequest::new(s3::PUT_OBJECT, "arn:gamja:s3:::missing-bucket/item")
+        .with_inline_policy(&all);
+    missing.bucket_instance = Some(first);
+    let (decision, owner) = authorize(&gateways[0], &missing)?;
+    assert!(decision.is_allow());
+    assert_eq!(owner, S3EventOwner::Unverified);
+    Ok(())
+}
