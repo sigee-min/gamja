@@ -69,7 +69,7 @@ libc = { version = "0.2.191", features = ["extra_traits", "std"] }
 libzstd-rs-sys = { version = "0.0.1-prerelease.2", features = ["export-symbols", "rust-allocator"] }
 litemap = { version = "0.8.3", default-features = false, features = ["alloc"] }
 lock_api = { version = "0.4.14", features = ["arc_lock", "atomic_usize"] }
-memchr = { version = "2.8.3", features = ["alloc", "std"] }
+memchr = { version = "2.8.4", features = ["alloc", "std"] }
 miniz_oxide = { version = "0.9.1", features = ["simd", "simd-adler32", "with-alloc"] }
 mio = { version = "1.2.5", default-features = false, features = ["net", "os-ext", "os-poll"] }
 num-traits = { version = "0.2.19", features = ["i128", "std"] }
@@ -133,7 +133,7 @@ cc = { version = "1.11.2", default-features = false, features = ["parallel"] }
 displaydoc = { version = "0.2.7", features = ["std"] }
 either = { version = "1.19.0", features = ["std", "use_std"] }
 libc = { version = "0.2.191", features = ["std"] }
-memchr = { version = "2.8.3", features = ["alloc", "std"] }
+memchr = { version = "2.8.4", features = ["alloc", "std"] }
 prettyplease = { version = "0.2.37", default-features = false, features = ["verbatim"] }
 proc-macro2 = { version = "1.0.107", features = ["proc-macro", "span-locations"] }
 quote = { version = "1.0.47", features = ["proc-macro"] }
