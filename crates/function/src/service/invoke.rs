@@ -8,9 +8,7 @@ use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
         types::{InvocationType, LogType},
-        validation::{
-            FunctionTarget, MAX_ASYNC_PAYLOAD_BYTES, MAX_LOG_TAIL_BYTES, Qualifier, function_arn,
-        },
+        validation::{FunctionTarget, MAX_LOG_TAIL_BYTES, Qualifier, function_arn},
     },
     ports::{
         CodeBundleStore, FunctionErrorKind, FunctionMetadataStore, FunctionRuntime,
@@ -72,7 +70,7 @@ where
     R: FunctionRuntime,
 {
     pub(crate) fn async_payload_limit(&self) -> usize {
-        MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
+        InvocationType::Event.payload_limit(self.policy.max_payload_bytes)
     }
 
     pub(crate) async fn invoke(
@@ -81,22 +79,6 @@ where
         target: &FunctionTarget,
         input: InvokeInput,
     ) -> FunctionResult<InvokeOutput> {
-        let max_payload = if input.invocation_type == InvocationType::Event {
-            self.async_payload_limit()
-        } else {
-            self.policy.max_payload_bytes
-        };
-        if input.payload.len() > max_payload {
-            let kind = match input.invocation_type {
-                InvocationType::Event => "Event",
-                InvocationType::RequestResponse => "RequestResponse",
-                InvocationType::DryRun => "DryRun",
-            };
-            return Err(FunctionError::RequestTooLarge(format!(
-                "{} byte payload is too large for the {kind} invocation type (limit {max_payload} bytes)",
-                input.payload.len()
-            )));
-        }
         let payload = if input.payload.is_empty() {
             Bytes::from_static(b"{}")
         } else {

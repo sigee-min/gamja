@@ -8,8 +8,8 @@ use bytes::Bytes;
 use function::{
     FunctionError,
     aws::{
-        LambdaHttpRequest, LambdaHttpResponse, classify_request, execute,
-        router::{LambdaRoute, request_body_limit},
+        LambdaHttpRequest, LambdaHttpResponse, execute,
+        router::{LambdaRoute, MatchedRequest, body_too_large},
         types::InvocationType,
         wire::X_AMZ_INVOCATION_TYPE,
     },
@@ -139,26 +139,24 @@ impl FunctionGatewayApp {
                     Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
                 }
             }
-            let policy = self.service.policy();
-            let limit = request_body_limit(
-                &parts.method,
-                parts.uri.path(),
-                policy.max_body_bytes,
-                policy.max_payload_bytes,
+            let transport = self.verifier.resolve_edge_transport(
+                peer.map(|addr| addr.ip()),
+                gateway_kit::http::verified_peer(&parts.extensions),
+                &parts.headers,
             );
-            let declared = parts
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok());
+            let matched = MatchedRequest::new(LambdaHttpRequest {
+                request_id: id.clone(),
+                method: parts.method,
+                path: parts.uri.path().to_owned(),
+                query: parts.uri.query().unwrap_or_default().to_owned(),
+                headers: parts.headers,
+                body: Bytes::new(),
+            });
             let exact_size = body.size_hint().exact();
-            if [declared, exact_size]
-                .into_iter()
-                .flatten()
-                .any(|len| len > limit as u64)
-            {
-                return LambdaHttpResponse::error(&body_too_large(limit), &id);
-            }
+            let limit = match matched.body_limit(self.service.policy(), exact_size) {
+                Ok(limit) => limit,
+                Err(error) => return LambdaHttpResponse::error(&error, &id),
+            };
             // HTTP framing guarantees the exact length when present. Chunked requests reserve
             // their entire route limit so concurrent streams cannot collectively overrun the budget.
             let reserved = exact_size.map_or(limit, |size| size as usize);
@@ -184,19 +182,7 @@ impl FunctionGatewayApp {
                 }
                 Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
             };
-            let transport = self.verifier.resolve_edge_transport(
-                peer.map(|addr| addr.ip()),
-                gateway_kit::http::verified_peer(&parts.extensions),
-                &parts.headers,
-            );
-            let req = LambdaHttpRequest {
-                request_id: id.clone(),
-                method: parts.method,
-                path: parts.uri.path().to_owned(),
-                query: parts.uri.query().unwrap_or_default().to_owned(),
-                headers: parts.headers,
-                body,
-            };
+            let req = matched.with_body(body);
             // Keep tracking invocations and writes if the connection drops or the response times out.
             let task = tokio::spawn(with_request_id_span(req_id, async move {
                 let mut body_permit = body_permit;
@@ -217,18 +203,20 @@ impl FunctionGatewayApp {
     async fn dispatch(
         &self,
         preauth: PreAuthPermit,
-        req: LambdaHttpRequest,
+        matched: MatchedRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
         body_permit: &mut OwnedSemaphorePermit,
     ) -> LambdaHttpResponse {
+        let req = matched.request();
         if self.verifier.has_service_invocation_headers(&req.headers) {
             return self
-                .dispatch_service_invocation(preauth, req, req_id, transport)
+                .dispatch_service_invocation(preauth, matched, req_id, transport)
                 .await;
         }
-        let plane_class = classify_function_plane(&req.method, &req.path, &req.headers);
-        let freshness = freshness_for_function_route(&req.method, &req.path, &req.headers);
+        let kind = matched.plane_kind();
+        let plane_class = classify_function_plane(kind);
+        let freshness = freshness_for_function_route(kind);
         let sig_request = SigV4Request {
             method: req.method.as_str(),
             path: &req.path,
@@ -253,9 +241,10 @@ impl FunctionGatewayApp {
                 return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
             }
         };
-        let classified = match classify_request(&req, self.service.region(), session.namespace()) {
+        let used = req.body.len().div_ceil(BODY_PERMIT_BYTES);
+        let classified = match matched.classify(self.service.region(), session.namespace()) {
             Ok(classified) => classified,
-            Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+            Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
         };
         let resource_policy = match classified.route() {
             LambdaRoute::Invoke { target, .. } => match self
@@ -264,7 +253,7 @@ impl FunctionGatewayApp {
                 .await
             {
                 Ok(policy) => policy,
-                Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+                Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
             },
             _ => None,
         };
@@ -279,33 +268,31 @@ impl FunctionGatewayApp {
         )
         .await
         {
-            return LambdaHttpResponse::error(&error, &req.request_id);
+            return LambdaHttpResponse::error(&error, &req_id.to_string());
         }
         let _plane_permit = match preauth.handoff(plane_class) {
             Ok(permit) => permit,
-            Err(rej) => return plane_rejection_response(rej, &req.request_id),
+            Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
         };
-        if classified.authorization().s3_code_arn.is_some() {
-            // The parsed S3 route owns its inputs. Free the raw JSON and keep a charge for
-            // the parsed request at its wire size while the ZIP uses the same budget.
-            let used = req.body.len().div_ceil(BODY_PERMIT_BYTES);
-            drop(req);
+        let s3_fetcher = classified.s3_fetcher(|| {
+            // Keep charging the parsed S3 request while the download uses the same budget.
             let reserved = body_permit.num_permits();
             if used < reserved {
                 drop(body_permit.split(reserved - used));
             }
-        }
-        let s3_fetcher = self.s3_client.for_session(&session);
+            self.s3_client.for_session(&session)
+        });
         execute(&self.service, classified, s3_fetcher).await
     }
 
     async fn dispatch_service_invocation(
         &self,
         preauth: PreAuthPermit,
-        req: LambdaHttpRequest,
+        matched: MatchedRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> LambdaHttpResponse {
+        let req = matched.request();
         if !req.query.is_empty() {
             return LambdaHttpResponse::error(
                 &FunctionError::AccessDenied(
@@ -341,9 +328,9 @@ impl FunctionGatewayApp {
             }
         };
         let source_ns = verified.claims.source_account.clone();
-        let classified = match classify_request(&req, self.service.region(), &source_ns) {
+        let classified = match matched.classify(self.service.region(), &source_ns) {
             Ok(c) => c,
-            Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+            Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
         };
         let target = match classified.route() {
             LambdaRoute::Invoke { target, input }
@@ -360,7 +347,7 @@ impl FunctionGatewayApp {
                         "service principals may only invoke functions asynchronously or via DryRun"
                             .into(),
                     ),
-                    &req.request_id,
+                    &req_id.to_string(),
                 );
             }
         };
@@ -370,7 +357,7 @@ impl FunctionGatewayApp {
             .await
         {
             Ok(policy) => policy,
-            Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+            Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
         };
         if let Err(error) = auth_sigv4::authorize_service(
             &self.verifier,
@@ -382,18 +369,14 @@ impl FunctionGatewayApp {
         )
         .await
         {
-            return LambdaHttpResponse::error(&error, &req.request_id);
+            return LambdaHttpResponse::error(&error, &req_id.to_string());
         }
         let _plane_permit = match preauth.handoff(PlaneClass::Data) {
             Ok(permit) => permit,
-            Err(rej) => return plane_rejection_response(rej, &req.request_id),
+            Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
         };
         execute(&self.service, classified, None).await
     }
-}
-
-fn body_too_large(limit: usize) -> FunctionError {
-    FunctionError::RequestTooLarge(format!("Request exceeds {limit} bytes"))
 }
 
 fn deadline_error() -> FunctionError {
