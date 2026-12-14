@@ -128,6 +128,10 @@ impl MigrationRun {
         wtx: &mut write_tx::TableWriteTx,
         raw: &[u8],
     ) -> Result<()> {
+        if contracts::slab::acquisition::row::owned(raw) {
+            // The row transition itself carries the guarded retirement.
+            return Ok(());
+        }
         let seq = self.next_rel_seq;
         self.next_rel_seq = self
             .next_rel_seq

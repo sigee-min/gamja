@@ -404,7 +404,10 @@ impl TableEngine {
         now_ms: u64,
     ) -> Result<()> {
         let key = &row.key;
-        let raw = row.raw;
+        // The source descriptor proves the source pin only. Bind the
+        // destination descriptor to its own preflight group.
+        let rebound = row.pin.0.rebind_import(row.raw)?;
+        let raw = rebound.as_slice();
         if !super::kv_retirement::owns(schema)
             && SecondaryProjections::for_schema(schema).is_empty()
         {

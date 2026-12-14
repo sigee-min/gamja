@@ -1082,3 +1082,6 @@ fn full_drop_intent_resumes_after_promotion_at_store_limit() -> Result<()> {
     counts(&pair, ptr.content_id, 0, 0);
     pair.shutdown()
 }
+
+#[path = "row_retirement.rs"]
+mod row_retirement;

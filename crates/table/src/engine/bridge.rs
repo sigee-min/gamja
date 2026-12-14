@@ -41,6 +41,9 @@ pub struct WriteContext {
 pub(crate) struct BridgeSlot(Option<Arc<dyn KvDurabilityPort>>);
 
 impl BridgeSlot {
+    pub(crate) fn configured(&self) -> bool {
+        self.0.is_some()
+    }
     pub(crate) fn table_acquisitions(
         &self,
     ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {

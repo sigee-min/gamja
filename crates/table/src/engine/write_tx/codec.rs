@@ -77,12 +77,16 @@ impl TableWriteTx {
                 None => TableKvOp::AssertAbsent(key),
                 Some(v) => TableKvOp::AssertEq(key, v),
             });
-            return encode_tkv1_ops(
-                predicates.chain(ops).collect::<Vec<_>>(),
-                self.estimated_bytes,
-            );
+            let mut guarded = predicates.chain(ops).collect::<Vec<_>>();
+            self.append_row_releases(&mut guarded)?;
+            return encode_tkv1_ops(guarded, self.estimated_bytes);
         }
-        encode_tkv1_ops(ops, self.estimated_bytes)
+        if self.row_releases.is_empty() {
+            return encode_tkv1_ops(ops, self.estimated_bytes);
+        }
+        let mut batch = ops.collect::<Vec<_>>();
+        self.append_row_releases(&mut batch)?;
+        encode_tkv1_ops(batch, self.estimated_bytes)
     }
 
     pub(super) fn requires_cow_generation(&self) -> bool {

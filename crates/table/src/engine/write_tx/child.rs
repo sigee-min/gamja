@@ -14,6 +14,7 @@ pub(super) struct SavepointUndo {
     multivec_deltas_len: usize,
     pending_slab_commits_len: usize,
     pending_slab_releases_len: usize,
+    row_releases_len: usize,
 }
 
 impl SavepointUndo {
@@ -29,6 +30,7 @@ impl SavepointUndo {
             multivec_deltas_len: tx.multivec_deltas.len(),
             pending_slab_commits_len: tx.staged_extents.len(),
             pending_slab_releases_len: tx.pending_slab_releases.len(),
+            row_releases_len: tx.row_releases.len(),
         }
     }
 
@@ -78,6 +80,7 @@ impl Drop for SavepointGuard<'_> {
                 }
             }
         }
+        self.tx.row_releases.truncate(sp.row_releases_len);
         self.tx.estimated_bytes = sp.estimated_bytes;
         self.tx.tx_ops = sp.tx_ops;
         self.tx.hybrid_extent_added = sp.hybrid_extent_added;

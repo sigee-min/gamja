@@ -166,7 +166,7 @@ impl TableEngine {
             &self.store,
             PruneOwner::Table,
             max_gen_inclusive,
-            DEFAULT_PRUNE_BATCH,
+            DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
             |keys| self.commit_branch_delete_keys(keys),
         )
     }
@@ -178,7 +178,7 @@ impl TableEngine {
         branch::prune_unretained_history_with(
             &self.store,
             PruneOwner::Table,
-            DEFAULT_PRUNE_BATCH,
+            DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
             |keys| self.commit_branch_delete_keys(keys),
         )
     }
@@ -283,6 +283,7 @@ impl TableEngine {
             };
             charge(key.len(), value_len)?;
         }
+        tx.charge_releases(&mut charge)?;
         if capture_history {
             // Both the timestamp and generation have fixed-width encodings.
             charge(branch::keys::MAIN_LAST_GEN.len(), size_of::<u64>())?;
@@ -355,7 +356,8 @@ impl TableEngine {
         for (k, encoded_opt, change) in &keys_to_capture {
             let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;
             let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);
-            wtx.put_branch_kv(&hk, val)?;
+            let history = wtx.history_value(k, val)?;
+            wtx.put_branch_kv(&hk, &history)?;
             wtx.put_branch_kv(&hgk, &change.encode())?;
         }
         if stamp_marker {
