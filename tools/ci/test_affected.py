@@ -222,6 +222,36 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.metadata = affected.load_workspace_metadata()
 
+    def test_shared_contract_fixtures(self):
+        fixture = "crates/contracts/src/test_support/table_port.rs"
+        packages = affected.workspace_packages(self.metadata)
+        direct = {p["name"] for p in packages if any(
+            d["name"] == "contracts" and "test-support" in d["features"] for d in p["dependencies"]
+        )}
+        # gw-rdb reaches contracts/test-support via gateway-kit. Bench runs on main.
+        expected = (direct | {"contracts", "gamja-gw-rdb"}) - {targets.METRICS_PACKAGE}
+        for path in (fixture, "crates/contracts/src/test_support/deleted.rs"):
+            scope = affected.ci_scope([path], self.metadata)
+            self.assertEqual(set(scope["test_packages"]), expected)
+            self.assertIn("lib", scope["targets"]["contracts"])
+            self.assertIn("test:integration", scope["targets"]["gamja-agent"])
+            self.assertFalse(scope["fallback"])
+
+        old = json.loads(json.dumps(self.metadata))
+        hooks = next(p for p in old["packages"] if p["name"] == "hooks")
+        hooks["dependencies"].append(dict(name="contracts", kind="dev", features=["test-support"],
+                                          uses_default_features=False))
+        mixed = affected.ci_scope([fixture, "crates/hooks/tests/only.rs"], self.metadata, base_metadata=old)
+        self.assertEqual(set(mixed["test_packages"]), expected | {"hooks"})
+
+        production = "crates/contracts/src/lib.rs"
+        broad = set(affected.ci_scope([production], self.metadata)["test_packages"])
+        self.assertTrue(broad - expected)
+        mixed = affected.ci_scope([fixture, production], self.metadata)
+        self.assertTrue(broad | expected <= set(mixed["test_packages"]))
+        del hooks["dependencies"][-1]["features"]
+        self.assertEqual(set(affected.ci_scope([fixture], old)["test_packages"]), broad)
+
     def test_directory_entry_point_owns_its_sibling_modules(self):
         scope = affected.ci_scope(["crates/sqs/tests/catalog_delete_race/support.rs"], self.metadata)
         self.assertEqual(scope["targets"], {"sqs": ["test:catalog_delete_race"]})
