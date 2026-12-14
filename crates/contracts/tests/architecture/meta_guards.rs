@@ -1244,18 +1244,16 @@ fn meta_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
 // Wave 18 — Permanent Constitutional Lockdown Meta-Guards (Item 18-10)
 // ---------------------------------------------------------------------------
 
-/// Required constitutional law & Hard-Cut Gate markers across repository skills, `AGENTS.md`,
-/// and `.github/pull_request_template.md`.
+/// The root guide links to the canonical documents. The skills and PR template
+/// independently carry the constitutional laws and Hard-Cut Gate markers.
 const CONSTITUTIONAL_DOC_MARKERS: &[(&str, &[&str])] = &[
     (
         "AGENTS.md",
         &[
-            "Structural Hard-Cut & Anti-Regression Constitution",
-            "Law 1",
-            "Law 2",
-            "Law 3",
-            "Law 4",
-            "Hard-Cut, SSOT & Storage Invariant Gate (Zero Legacy Residue)",
+            "](.agents/skills/gamja-architecture/SKILL.md)",
+            "](.github/pull_request_template.md)",
+            "](.agents/skills/github-flow/SKILL.md)",
+            "](tools/ci/README.md)",
         ],
     ),
     (
@@ -2412,7 +2410,7 @@ fn wave18_constitutional_lockdown_meta_guards() {
     let root = workspace_root();
     let mut violations = Vec::new();
 
-    // 1. Doc parity: all 4 constitutional documents carry the 4 Laws & Hard-Cut Gate markers.
+    // 1. Check the root navigation links and the markers in each canonical document.
     for &(rel, markers) in CONSTITUTIONAL_DOC_MARKERS {
         let path = root.join(rel);
         let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
