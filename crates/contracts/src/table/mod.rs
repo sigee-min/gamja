@@ -36,8 +36,7 @@ pub mod tkv1;
 /// 4-byte binary framing magic for Tier 1 Approval Journal `TKV1` table KV batches.
 pub const TKV1_MAGIC: &[u8; 4] = &model::binary::Magic::TableKvMutation.as_4();
 
-/// Reserved `volume::Store` keyspace prefix for all table engine records.
-pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
+pub use crate::storage::TABLE_KEY_PREFIX;
 
 pub const ROW_TAG: &[u8] = b"/row/";
 pub const MIG_TAG: &[u8] = b"/mig/";
