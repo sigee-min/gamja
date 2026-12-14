@@ -72,7 +72,8 @@ impl AsyncGateway for RdbGatewayNode {
     }
 
     fn exit_future(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        self.exit_future()
+        self.lifecycle
+            .exit_future("RDB gateway listeners stopped unexpectedly")
     }
 
     fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {

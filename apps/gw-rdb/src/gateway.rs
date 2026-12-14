@@ -12,43 +12,18 @@ use crate::{
 };
 use contracts::rdb::RdbPort;
 use gateway_kit::{
-    GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain,
+    AsyncGateway, PlaneIsolation, bootstrap_gateway_mtls_async, lifecycle::GatewayLifecycle,
+    open_readonly_gateway_authority,
 };
 use model::Result;
-use std::{
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    net::TcpListener,
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
-use transport::{BootstrapHandle, MetricsServerHandle};
-
-const COMPONENT: &str = "gamja-gw-rdb";
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
 /// Running stateless `gamja-gw-rdb` server handle.
 pub struct RdbGatewayNode {
     pg_addr: SocketAddr,
     data_api_addr: SocketAddr,
-    metrics_addr: Option<SocketAddr>,
-    drain_timeout: Duration,
-    ready: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
-    exited: Option<oneshot::Receiver<()>>,
-    task: Option<JoinHandle<Result<()>>>,
-    sync_task: Option<JoinHandle<()>>,
-    plane: Arc<PlaneIsolation>,
-    authority: Option<Arc<auth::Authority>>,
-    metrics: Option<MetricsServerHandle>,
-    bootstrap: Option<BootstrapHandle>,
+    pub(crate) lifecycle: GatewayLifecycle,
 }
 
 impl RdbGatewayNode {
@@ -140,56 +115,35 @@ impl RdbGatewayNode {
         let data_listener = TcpListener::bind(config.data_api_bind).await?;
         let data_api_addr = data_listener.local_addr()?;
 
-        let (stop, stopping) = watch::channel(false);
-        let (exited_tx, exited) = oneshot::channel();
-        let sync_task = Some(gateway_kit::security::spawn_authority_security_sync(
-            COMPONENT,
-            stop.subscribe(),
-            sync_tracker,
-            pool.clone(),
-            Arc::clone(&authority),
-            auth::Authority::replace_quarantine_list,
-        ));
-
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.base.drain_timeout_seconds);
-        let stop_pg = stopping.clone();
-        let stop_data = stopping;
-        let task = tokio::spawn(async move {
-            let pg_fut = serve_pgwire(pg_listener, pg_server, max_conns, drain, stop_pg);
-            let data_fut = serve_data_api(
-                data_listener,
-                data_tls,
-                data_app,
-                max_conns,
-                req_timeout,
-                drain,
-                stop_data,
-            );
-            let (pg_res, data_res) = tokio::join!(pg_fut, data_fut);
-            let _ = exited_tx.send(());
-            pg_res.and(data_res)
-        });
-
-        let metrics_plane = Arc::clone(&plane);
-        let (ready, metrics, metrics_addr) =
-            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
-        ready.store(true, Ordering::Release);
+        let lifecycle = probes.start(
+            (Self::SERVICE_NAME, "RDB gateway listeners"),
+            drain,
+            bootstrap_handle,
+            plane,
+            (authority, sync_tracker),
+            |stopping| async move {
+                let pg_fut =
+                    serve_pgwire(pg_listener, pg_server, max_conns, drain, stopping.clone());
+                let data_fut = serve_data_api(
+                    data_listener,
+                    data_tls,
+                    data_app,
+                    max_conns,
+                    req_timeout,
+                    drain,
+                    stopping,
+                );
+                let (pg_res, data_res) = tokio::join!(pg_fut, data_fut);
+                pg_res.and(data_res)
+            },
+        );
 
         Ok(Self {
             pg_addr,
             data_api_addr,
-            metrics_addr,
-            drain_timeout: drain,
-            ready,
-            stop,
-            exited: Some(exited),
-            task: Some(task),
-            sync_task,
-            plane,
-            authority: Some(authority),
-            metrics,
-            bootstrap: Some(bootstrap_handle),
+            lifecycle,
         })
     }
 
@@ -202,45 +156,14 @@ impl RdbGatewayNode {
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
+        self.lifecycle.metrics_addr
     }
 
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
-        self.authority.as_ref()
+        Some(self.lifecycle.authority())
     }
 
-    pub(crate) fn exit_future(
-        &mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        gateway_kit::listener_exit_future(
-            self.exited.take(),
-            "RDB gateway listeners stopped unexpectedly",
-        )
-    }
-
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listeners, drain planes, quiesce Authority, stop probes.
-    pub async fn shutdown(mut self) -> Result<()> {
-        let auth = self.authority.take();
-        let plane = Arc::clone(&self.plane);
-        drain_async_gateway(
-            GatewayDrainSpec {
-                drain_timeout: self.drain_timeout,
-                ready: self.ready,
-                metrics: self.metrics.take(),
-                stop: self.stop,
-                sync_task: self.sync_task.take(),
-                listener_task: self.task.take(),
-                listener_label: "RDB gateway listeners",
-                bootstrap: self.bootstrap.take(),
-            },
-            |deadline| async move {
-                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
-                if let Some(auth) = auth {
-                    auth.quiesce(remaining_drain(deadline)).await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+    pub async fn shutdown(self) -> Result<()> {
+        self.lifecycle.shutdown().await
     }
 }

@@ -20,42 +20,17 @@ use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
 use gateway_kit::{
-    GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async, drain_async_gateway,
-    remaining_drain, security::open_readonly_gateway_authority_with_tables,
+    AsyncGateway, PlaneIsolation, bootstrap_gateway_mtls_async, lifecycle::GatewayLifecycle,
+    security::open_readonly_gateway_authority_with_tables,
 };
 use model::Result;
-use std::{
-    net::SocketAddr,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::{
-    net::TcpListener,
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
-use transport::{BootstrapHandle, MetricsServerHandle};
-
-const COMPONENT: &str = "gamja-gw-table";
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 
 /// Running stateless `gamja-gw-table` server handle.
 pub struct TableGatewayNode {
     http_addr: SocketAddr,
-    metrics_addr: Option<SocketAddr>,
-    drain_timeout: Duration,
-    ready: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
-    exited: Option<oneshot::Receiver<()>>,
-    task: Option<JoinHandle<Result<()>>>,
-    sync_task: Option<JoinHandle<()>>,
-    plane: Arc<PlaneIsolation>,
-    authority: Option<Arc<auth::Authority>>,
-    metrics: Option<MetricsServerHandle>,
-    bootstrap: Option<BootstrapHandle>,
+    pub(crate) lifecycle: GatewayLifecycle,
 }
 
 impl TableGatewayNode {
@@ -139,42 +114,21 @@ impl TableGatewayNode {
         let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
-        let (stop, stopping) = watch::channel(false);
-        let (exited_tx, exited) = oneshot::channel();
-        let sync_task = Some(gateway_kit::security::spawn_authority_security_sync(
-            COMPONENT,
-            stop.subscribe(),
-            sync_tracker,
-            pool.clone(),
-            Arc::clone(&authority),
-            auth::Authority::replace_quarantine_list,
-        ));
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let task = tokio::spawn(async move {
-            let res = serve_http(listener, tls, app, max_conns, req_timeout, stopping).await;
-            let _ = exited_tx.send(());
-            res
-        });
-
-        let metrics_plane = Arc::clone(&plane);
-        let (ready, metrics, metrics_addr) =
-            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
-        ready.store(true, Ordering::Release);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
+        let lifecycle = probes.start(
+            (Self::SERVICE_NAME, "Table HTTP listener"),
+            drain,
+            bootstrap_handle,
+            plane,
+            (authority, sync_tracker),
+            |stopping| serve_http(listener, tls, app, max_conns, req_timeout, stopping),
+        );
 
         Ok(Self {
             http_addr,
-            metrics_addr,
-            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
-            ready,
-            stop,
-            exited: Some(exited),
-            task: Some(task),
-            sync_task,
-            plane,
-            authority: Some(authority),
-            metrics,
-            bootstrap: Some(bootstrap_handle),
+            lifecycle,
         })
     }
 
@@ -183,59 +137,28 @@ impl TableGatewayNode {
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
+        self.lifecycle.metrics_addr
     }
 
     #[cfg(test)]
     pub(crate) fn authority(&self) -> Option<&Arc<auth::Authority>> {
-        self.authority.as_ref()
+        Some(self.lifecycle.authority())
     }
 
     #[cfg(test)]
     pub(crate) fn sync_quarantine_now(&self) -> Result<()> {
-        let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
+        let Some(pool) = self.lifecycle.agent_pool() else {
             return Ok(());
         };
         gateway_kit::security::sync_security_state(
-            boot.agent_pool(),
-            |records| auth.replace_quarantine_list(records),
+            pool,
+            |records| self.lifecycle.authority().replace_quarantine_list(records),
             || Ok(()),
             || Ok(()),
         )
     }
 
-    pub(crate) fn exit_future(
-        &mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        gateway_kit::listener_exit_future(
-            self.exited.take(),
-            "Table HTTP listener stopped unexpectedly",
-        )
-    }
-
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, drain planes, quiesce Authority, stop probes.
-    pub async fn shutdown(mut self) -> Result<()> {
-        let auth = self.authority.take();
-        let plane = Arc::clone(&self.plane);
-        drain_async_gateway(
-            GatewayDrainSpec {
-                drain_timeout: self.drain_timeout,
-                ready: self.ready,
-                metrics: self.metrics.take(),
-                stop: self.stop,
-                sync_task: self.sync_task.take(),
-                listener_task: self.task.take(),
-                listener_label: "Table HTTP listener",
-                bootstrap: self.bootstrap.take(),
-            },
-            |deadline| async move {
-                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
-                if let Some(auth) = auth {
-                    auth.quiesce(remaining_drain(deadline)).await?;
-                }
-                Ok(())
-            },
-        )
-        .await
+    pub async fn shutdown(self) -> Result<()> {
+        self.lifecycle.shutdown().await
     }
 }
