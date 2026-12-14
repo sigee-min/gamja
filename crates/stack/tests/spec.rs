@@ -791,3 +791,202 @@ fn policy_budget_counts_normalized_json_and_preserves_string_whitespace() {
         Some(PolicyDocument::Object(json!({"data": "a \" b c"})));
     assert_eq!(digest(&validated), digest(&validate(&spec).unwrap()));
 }
+
+#[test]
+fn zip_digest_ignores_file_metadata_and_discovery_order() {
+    use stack::package::pack;
+    use std::{
+        io::{Read, Seek, Write},
+        time::{Duration, UNIX_EPOCH},
+    };
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"import './lib/helper.js';").unwrap();
+    let helper = ("lib/helper.js", b"export default 42;".as_slice());
+    for (i, seconds) in [1_000_000_000, 1_700_000_000].into_iter().enumerate() {
+        let modified = UNIX_EPOCH + Duration::from_secs(seconds);
+        file.set_modified(modified).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode([0o600, 0o755][i]))
+                .unwrap();
+        }
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        let mut files = [helper, ("index.js", bytes.as_slice())];
+        files.rotate_left(i);
+        assert_eq!(
+            pack(files).unwrap().sha256,
+            "efdeef920ff48c9d10b7b2f359caafe53145532dd33562f41018839a12c290ed"
+        );
+    }
+}
+
+#[test]
+fn package_paths_cannot_shadow_directories() {
+    let files = ["lib/index.js", "lib.js", "lib"].map(|name| (name, b"".as_slice()));
+    assert!(stack::package::pack(files).is_err());
+    assert!(stack::package::pack(files.into_iter().rev()).is_err());
+}
+
+fn graph(spec: &StackSpec) -> stack::engine::ResourceGraph {
+    stack::lower::lower(
+        &validate(spec).unwrap(),
+        &stack::lower::MainTarget {
+            region: "us-east-1",
+            account: "acme",
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn lowering_scopes_secret_grants_to_managed_roles_and_preserves_code() {
+    use stack::engine::{ResourceAddr, ResourceKind::*};
+    let mut input = full();
+    let other = "arn:gamja:secretsmanager:us-east-1:acme:secret:shop/queue";
+    let external = "arn:gamja:iam::acme:role/external";
+    input["functions"]["consumer"]["role"] = json!("worker");
+    input["functions"]["consumer"]["env"] = json!({"REGION":"us-east-1"});
+    input["functions"]["consumer"]["secrets"] =
+        json!({"QUEUE":{"secretArn":other},"DB":{"secretArn":ARN}});
+    input["functions"]["timer"]["role"] = json!(external);
+    input["functions"]["timer"]["secrets"] =
+        json!({"CLOCK":{"secretArn":"arn:gamja:secretsmanager:us-east-1:acme:secret:clock"}});
+    let graph = graph(&decode(input.clone()));
+    let node = |kind, name: &str| graph.node(&ResourceAddr::new(kind, name)).unwrap();
+    for name in ["consumer", "timer", "ingest"] {
+        let desired = &node(Function, name).desired;
+        assert_eq!(desired["code"], input["functions"][name]["code"]);
+        assert!(desired.get("secrets").is_none());
+    }
+    assert_eq!(
+        node(Function, "ingest").desired["env"],
+        json!({"DB_PASSWORD_SECRET_ARN":ARN})
+    );
+    assert_eq!(
+        node(Function, "consumer").desired["env"],
+        json!({"REGION":"us-east-1","DB_SECRET_ARN":ARN,"QUEUE_SECRET_ARN":other})
+    );
+    let timer = node(Function, "timer");
+    assert_eq!(timer.desired["role"], external);
+    assert!(timer.deps.is_empty());
+    assert!(
+        graph
+            .node(&ResourceAddr::new(IamRole, "external"))
+            .is_none()
+    );
+    assert!(node(IamRole, "other").desired.get("inlinePolicy").is_none());
+    let role = node(IamRole, "worker");
+    assert_eq!(
+        role.desired["inlinePolicy"],
+        json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":[ARN,other]}]})
+    );
+    assert_eq!(
+        role.desired["trust"]["document"],
+        json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"system:serviceaccount:shop:worker"}}}]})
+    );
+    let policy = node(IamPolicy, "reader");
+    assert_eq!(
+        policy.desired["Statement"][0]["Resource"],
+        json!(["arn:gamja:s3:::assets", "arn:gamja:s3:::assets/*"])
+    );
+    for (parent, child) in [
+        (policy, role),
+        (role, node(Function, "consumer")),
+        (role, node(Function, "ingest")),
+        (node(Bucket, "assets"), node(AutoIndex, "assets")),
+    ] {
+        assert!(child.deps.contains(&parent.addr));
+        assert!(graph.level_of(&parent.addr).unwrap() < graph.level_of(&child.addr).unwrap());
+    }
+}
+
+#[test]
+fn lowering_rejects_conflicting_env_unresolved_secrets_and_ambiguous_subjects() {
+    let mut input = full();
+    input["functions"]["ingest"]["env"]["DB_PASSWORD_SECRET_ARN"] = json!("collision");
+    assert_error(
+        &errors(input),
+        SpecErrorKind::EnvSecretConflict,
+        "/functions/ingest/env/DB_PASSWORD_SECRET_ARN",
+    );
+    let mut input = full();
+    input["functions"]["ingest"]["secrets"]["DB_PASSWORD"] =
+        json!({"secretKeyRef":{"name":"db","key":"password"}});
+    let validated = validate(&decode(input)).unwrap();
+    assert!(
+        stack::lower::lower(
+            &validated,
+            &stack::lower::MainTarget {
+                region: "us-east-1",
+                account: "acme"
+            }
+        )
+        .is_err()
+    );
+    let mut input = full();
+    input["iam"]["roles"]["worker"]["trust"]["kubernetesServiceAccount"]["namespace"] =
+        json!("shop:other");
+    assert_error(
+        &errors(input),
+        SpecErrorKind::InvalidName,
+        "/iam/roles/worker/trust",
+    );
+    let mut input = full();
+    input["functions"]["ingest"]["role"] = json!("arn:gamja:iam::acme:policy/foo");
+    assert_error(
+        &errors(input),
+        SpecErrorKind::InvalidName,
+        "/functions/ingest/role",
+    );
+}
+
+#[test]
+fn auto_index_preserves_omission_false_and_bucket_contract_limits() {
+    use stack::engine::{ResourceAddr, ResourceKind};
+    let addr = ResourceAddr::new(ResourceKind::AutoIndex, "assets");
+    let mut input = value();
+    input["buckets"]["assets"] = json!({});
+    assert!(graph(&decode(input.clone())).node(&addr).is_none());
+    for options in [
+        json!({"enabled":false}),
+        json!({"enabled":true,"providerId":"local","includePrefixes":["docs/"],"includeSuffixes":[],"maxObjectBytes":268435456}),
+    ] {
+        input["buckets"]["assets"]["autoIndex"] = options.clone();
+        let spec = decode(input.clone());
+        assert_eq!(parse_toml(&to_toml(&spec)).unwrap(), spec);
+        assert_eq!(
+            serde_json::to_value(&spec).unwrap()["buckets"]["assets"]["autoIndex"],
+            options
+        );
+        let graph = graph(&spec);
+        let node = graph.node(&addr).unwrap();
+        assert_eq!(node.desired, options);
+        assert_eq!(node.deletion, stack::engine::DeletionPolicy::Delete);
+        assert!(
+            graph
+                .node(&ResourceAddr::new(ResourceKind::Bucket, "assets"))
+                .unwrap()
+                .desired
+                .get("autoIndex")
+                .is_none()
+        );
+    }
+    for invalid in [
+        json!({"providerId":""}),
+        json!({"includePrefixes":vec!["a";65]}),
+        json!({"includeSuffixes":[""]}),
+        json!({"maxObjectBytes":0}),
+        json!({"maxObjectBytes":268435457}),
+    ] {
+        input["buckets"]["assets"]["autoIndex"] = invalid;
+        assert_error(
+            &errors(input.clone()),
+            SpecErrorKind::InvalidAutoIndex,
+            "/buckets/assets/autoIndex",
+        );
+    }
+}

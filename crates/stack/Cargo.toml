@@ -11,6 +11,7 @@ contracts = { path = "../contracts", features = ["sqs"] }
 futures-util.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true
+rawzip.workspace = true
 regex.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -21,6 +22,7 @@ toml.workspace = true
 
 [dev-dependencies]
 allocation-counter.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]
