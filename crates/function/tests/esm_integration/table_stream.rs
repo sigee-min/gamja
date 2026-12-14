@@ -762,7 +762,7 @@ mod checkpoint_failure {
     impl TablePort for Fault {
         fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
             for action in &req.items {
-                if let TransactWriteAction::Put { item, .. } = action
+                if let TransactWriteAction::Put { item, .. } = action.as_ref()
                     && let Some(AttributeValue::S(next)) = item.get("next_sequence_number")
                 {
                     let mut writes = self.writes.lock();
