@@ -3,7 +3,8 @@
 use crate::keys;
 use contracts::branch_cow::pins;
 use model::{DatasetId, Result};
-use volume::{PageCursorIter, Snapshot, tree::MAX_SCAN};
+use std::ops::ControlFlow;
+use volume::{Snapshot, tree::MAX_SCAN};
 
 /// Visit active pin generations, including released versions' branch generation pins.
 pub fn visit_history_pins(
@@ -19,28 +20,44 @@ pub(crate) fn visit_history_pins_with_expiry(
     snap: &Snapshot,
     now_ms: u64,
     mut visit: impl FnMut(u64) -> Result<()>,
-    mut expired: impl FnMut(&[u8]) -> Result<()>,
+    expired: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    for prefix in [keys::PIN, pins::PREFIX] {
-        if !snap.may_contain_prefix(prefix) {
-            continue;
-        }
-        PageCursorIter::from_fetcher(prefix, MAX_SCAN, |after: Option<&[u8]>, limit| {
-            snap.scan_prefix(prefix, after, limit)
-        })
-        .visit(|key, value| {
-            if prefix == keys::PIN {
-                return visit(keys::decode_branch_pin_key(key)?.0);
-            }
+    snap.scan_prefix_iter(keys::PIN, MAX_SCAN)
+        .visit(|key, _| visit(keys::decode_branch_pin_key(key)?.0))?;
+    visit_dataset_pins(
+        snap,
+        now_ms,
+        |generation| {
+            visit(generation)?;
+            Ok(ControlFlow::Continue(()))
+        },
+        expired,
+    )
+    .map(drop)
+}
+
+/// Check dataset pins after the legacy pin cache has ruled out branch pins.
+pub fn has_active_dataset_pin(snap: &Snapshot, now_ms: u64) -> Result<bool> {
+    visit_dataset_pins(snap, now_ms, |_| Ok(ControlFlow::Break(())), |_| Ok(()))
+        .map(|found| found.is_some())
+}
+
+fn visit_dataset_pins(
+    snap: &Snapshot,
+    now_ms: u64,
+    mut visit: impl FnMut(u64) -> Result<ControlFlow<()>>,
+    mut expired: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Option<()>> {
+    snap.scan_prefix_iter(pins::PREFIX, MAX_SCAN)
+        .visit_until(|key, value| {
             let pin = pins::decode(key, value)?;
             if pin.kind.active(now_ms) {
                 visit(pin.generation)
             } else {
-                expired(key)
+                expired(key)?;
+                Ok(ControlFlow::Continue(()))
             }
-        })?;
-    }
-    Ok(())
+        })
 }
 
 /// Check the shard-local fences for a retired or retiring dataset.
