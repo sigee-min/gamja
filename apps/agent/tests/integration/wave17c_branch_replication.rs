@@ -31,12 +31,18 @@ fn assert_branched_overlay(router: &MicroStoreRouter, shard: u32) -> Result<()> 
         ms.branch_store().get_branch(&id).is_ok(),
         "shard {shard} branch catalog missing on follower"
     );
-    let diff = ms.branch_store().diff_branches(&DiffBranchReq {
-        source_branch: id,
-        target_branch: BranchId::main(),
-        cursor: None,
-        limit: Some(64),
-    })?;
+    // This direct follower read bypasses the agent branch router, which
+    // normally attaches the main object service for typed bucket diffs.
+    let registry = pool::branch::MergeApplierRegistry::new().with_s3_objects(ms.user_objects());
+    let diff = ms
+        .branch_store()
+        .with_merge_registry(std::sync::Arc::new(registry))
+        .diff_branches(&DiffBranchReq {
+            source_branch: id,
+            target_branch: BranchId::main(),
+            cursor: None,
+            limit: Some(64),
+        })?;
     assert!(
         diff.entries
             .iter()

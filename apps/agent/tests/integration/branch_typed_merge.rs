@@ -615,6 +615,69 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
         }))?;
         Ok(id)
     };
+    {
+        // Main is unchanged since the fork. Only HEAD can distinguish the
+        // existing object from an already absent key when interpreting deletes.
+        let live = objs
+            .put_object_bytes(ds, "registry-live", b"keep", ObjectCondition::Any, b"")?
+            .into_info();
+        let source = pin("registry")?;
+        let req = test_merge_req(&source, "registry-retry");
+        let reader_only = pool::branch::MergeApplierRegistry::new().with_s3_objects(objs.clone());
+        let applier_only = pool::branch::MergeApplierRegistry::new().with_applier(applier.clone());
+        for populated in [false, true] {
+            if populated {
+                let view = store.open_view(&source, None)?;
+                for key in ["registry-live", "registry-absent"] {
+                    view.delete(&contracts::branch_cow::branch_obj_key(ds, key)?)?;
+                }
+            }
+            for (registry, missing) in [(&reader_only, "applier"), (&applier_only, "reader")] {
+                let broken = shard
+                    .branch_store()
+                    .with_merge_registry(Arc::new(registry.clone()));
+                if populated {
+                    let diff = broken.diff_branches(&DiffBranchReq {
+                        source_branch: source.clone(),
+                        target_branch: BranchId::main(),
+                        cursor: None,
+                        limit: None,
+                    });
+                    if missing == "reader" {
+                        assert!(matches!(diff, Err(model::Error::InvalidArgument(_))));
+                    } else {
+                        assert_eq!(diff?.entries.len(), 1);
+                    }
+                }
+                let err = broken.merge_branch(&req).unwrap_err();
+                assert!(
+                    matches!(err, model::Error::InvalidArgument(ref reason) if reason.contains(missing)),
+                    "{err:?}"
+                );
+                assert_eq!(store.get_branch(&source)?.status, BranchStatus::Active);
+                assert!(matches!(
+                    store.merge_progress("registry-retry"),
+                    Err(model::Error::NotFound)
+                ));
+                assert_eq!(objs.head_object(ds, "registry-live")?.version, live.version);
+            }
+        }
+        let report = store.merge_branch(&req)?;
+        assert_eq!((report.applied, report.skipped), (1, 0));
+        assert!(report.conflicts.is_empty());
+        assert_eq!(store.merge_branch(&req)?, report);
+        for key in ["registry-live", "registry-absent"] {
+            assert!(matches!(
+                objs.head_object(ds, key),
+                Err(model::Error::NotFound)
+            ));
+        }
+        store.delete_branch(&DeleteBranchReq { branch_id: source })?;
+        assert!(matches!(
+            store.get_branch(&req.source_branch),
+            Err(model::Error::NotFound)
+        ));
+    }
     let before = pin("before-update")?;
     let before_info = objs.head_object(ds, "existing.txt")?;
     let after_info = objs
@@ -2052,6 +2115,15 @@ fn table_diff_historical_bases_ancestry_and_convergent_conflict() -> Result<()> 
     node.shutdown()
 }
 
+fn merge_replay_body() -> Vec<u8> {
+    let mut body = vec![0; 512 * 1024];
+    blake3::Hasher::new()
+        .update(b"journal replay")
+        .finalize_xof()
+        .fill(&mut body[..256 * 1024]);
+    body
+}
+
 fn replicate_bucket_prefix(
     primary: &AgentNode,
 ) -> Result<(DatasetId, model::ObjectInfo, model::ObjectInfo)> {
@@ -2103,7 +2175,7 @@ fn replicate_bucket_prefix(
     };
     assert_eq!(report.applied, 1);
     let previous = shard.user_objects().head_object(dataset, "key")?;
-    let id = stage("replicated-change", b"after")?;
+    let id = stage("replicated-change", &merge_replay_body())?;
     let objects = shard.user_objects();
     let registry = pool::branch::MergeApplierRegistry::new()
         .with_s3_objects(objects.clone())
@@ -2147,7 +2219,11 @@ fn verify_bucket_prefix(
     assert_eq!(current.reference, expected.reference);
     let mut bytes = vec![];
     objects.get_range(&current, 0, current.size, &mut bytes)?;
-    assert_eq!(bytes, b"after");
+    assert_eq!(bytes, merge_replay_body());
+    assert_eq!(
+        current.content_hash,
+        Some(model::ChunkId::from_bytes(&bytes))
+    );
     let changes = store.changed_since(Some(&key), 0, None, 4)?;
     assert_eq!(changes.keys.len(), 2);
     let (history, index) = branch_hist_pair_keys(&key, changes.keys[1].generation)?;

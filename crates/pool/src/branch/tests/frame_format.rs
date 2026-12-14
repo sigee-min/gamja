@@ -23,6 +23,14 @@ use model::{DatasetId, Error, OperationId, Result};
 use std::{io::Cursor, sync::Arc};
 use volume::{Limits, Store};
 
+fn bucket_branches(pool: &Pool, source: &BranchFrameFormatSource) -> BranchStore {
+    let objects = pool.user_objects();
+    let registry = MergeApplierRegistry::new()
+        .with_applier(Arc::new(S3MergeApplier::new(objects.clone())))
+        .with_s3_objects(objects);
+    BranchStore::new(pool.raw_store(), source.clone()).with_merge_registry(Arc::new(registry))
+}
+
 fn raw_ref_bytes(store: &Store, id: &BranchId) -> Result<Vec<u8>> {
     let snap = store.snapshot()?;
     let raw = snap
@@ -171,7 +179,7 @@ fn gjbr01_mutates_legacy_frames_and_refuses_new_branches() -> Result<()> {
     let pool = Pool::create_image(dir.path().join("gjbr01.img"), 128 << 20, Limits::default())?;
     let store = pool.raw_store();
     let source = BranchFrameFormatSource::new_gjbr01();
-    let branches = BranchStore::new(Arc::clone(&store), source.clone());
+    let branches = bucket_branches(&pool, &source);
     assert_eq!(branches.branch_frame_format()?, BranchFrameFormat::Gjbr01);
 
     // 1. Delete an existing GJBR01 branch.
@@ -354,7 +362,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     let pool = Pool::create_image(dir.path().join("gjbr02.img"), 128 << 20, Limits::default())?;
     let store = pool.raw_store();
     let source = BranchFrameFormatSource::new_gjbr01();
-    let branches = BranchStore::new(Arc::clone(&store), source.clone());
+    let branches = bucket_branches(&pool, &source);
     let alice = owner("alice");
     let bob = owner("bob");
 
@@ -520,7 +528,7 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
     let pool = Pool::create_image(dir.path().join("pending.img"), 64 << 20, Limits::default())?;
     let store = pool.raw_store();
     let source = BranchFrameFormatSource::new_gjbr01();
-    let branches = BranchStore::new(store.clone(), source.clone());
+    let branches = bucket_branches(&pool, &source);
     let target = BranchId::parse("pending-target")?;
     let child = BranchId::parse("pending-child")?;
     let plain = BranchId::parse("pending-delete")?;
