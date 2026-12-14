@@ -622,17 +622,14 @@ fn settled_merge_preserves_main_across_promotion() -> Result<()> {
     pair.shutdown()
 }
 
-// The preflight and apply scans each issue one HEAD for this single-key branch.
-struct PutOnApplyHead {
+struct ObserveHead {
+    before: Box<dyn Fn(usize) -> Result<()> + Send + Sync>,
     objects: Arc<dyn ObjectService>,
     calls: std::sync::atomic::AtomicUsize,
 }
-impl ObjectService for PutOnApplyHead {
+impl ObjectService for ObserveHead {
     fn head_object(&self, ds: DatasetId, key: &str) -> Result<model::ObjectInfo> {
-        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            self.objects
-                .put_object_bytes(ds, key, b"B", ObjectCondition::Any, b"")?;
-        }
+        (self.before)(self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst))?;
         self.objects.head_object(ds, key)
     }
     fn put_object(
@@ -895,7 +892,14 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
             ObjectCondition::Any,
             b"",
         )?;
-        let injected = Arc::new(PutOnApplyHead {
+        let writer = objs.clone();
+        let injected = Arc::new(ObserveHead {
+            before: Box::new(move |call| {
+                if call == 1 {
+                    writer.put_object_bytes(ds, key, b"B", ObjectCondition::Any, b"")?;
+                }
+                Ok(())
+            }),
             objects: objs.clone(),
             calls: 0.into(),
         });
@@ -1321,12 +1325,121 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
     assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
     drop(snap);
+    {
+        // Admission must not hold the catalog lock while calling HEAD. Replace
+        // the source mid-scan and verify the stale snapshot cannot fence it.
+        let stale = pin("stale-admission")?;
+        store
+            .open_view(&stale, None)?
+            .delete(&contracts::branch_cow::branch_obj_key(ds, "existing.txt")?)?;
+        let concurrent = store.clone();
+        let original = stale.clone();
+        let observed = Arc::new(ObserveHead {
+            objects: objs.clone(),
+            calls: 0.into(),
+            before: Box::new(move |_| {
+                concurrent.create_branch_for_dataset(
+                    &CreateBranchReq {
+                        branch_id: BranchId::parse("unrelated")?,
+                        parent_branch: None,
+                        scope: BranchScope::Bucket(bucket_name.into()),
+                        as_of: None,
+                        owner: None,
+                    },
+                    ds,
+                )?;
+                concurrent.delete_branch(&DeleteBranchReq {
+                    branch_id: original.clone(),
+                })?;
+                concurrent.create_branch_for_dataset(
+                    &CreateBranchReq {
+                        branch_id: original.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Bucket(bucket_name.into()),
+                        as_of: None,
+                        owner: None,
+                    },
+                    ds,
+                )?;
+                Ok(())
+            }),
+        });
+        let racing = store.clone().with_merge_registry(Arc::new(
+            store
+                .merge_registry()
+                .as_ref()
+                .clone()
+                .with_s3_objects(observed),
+        ));
+        assert!(matches!(
+            racing.merge_branch(&test_merge_req(&stale, "stale-id")),
+            Err(model::Error::Conflict(_))
+        ));
+        assert!(!store.has_merge_id("stale-id")?);
+        for branch_id in [stale, BranchId::parse("unrelated")?] {
+            store.delete_branch(&DeleteBranchReq { branch_id })?;
+        }
+
+        // Interrupt after every durable effect. One immutable scan and at most
+        // one lookahead per resumed key keep HEAD visits linear.
+        let id = pin("interrupted-admission")?;
+        let selector = BranchSelector {
+            branch_name: Some(id.to_string()),
+            as_of_ms: None,
+        };
+        const N: usize = 12;
+        for i in 0..N {
+            objs.put_object_bytes(
+                ds,
+                &selector.encode_envelope(&format!("effect-{i:02}"))?,
+                b"item",
+                ObjectCondition::Any,
+                b"",
+            )?;
+        }
+        let counter = Arc::new(ObserveHead {
+            objects: objs.clone(),
+            calls: 0.into(),
+            before: Box::new(|_| Ok(())),
+        });
+        let req = test_merge_req(&id, "admit-once");
+        for i in 1..=N {
+            let interrupted = store.clone().with_merge_registry(Arc::new(
+                store
+                    .merge_registry()
+                    .as_ref()
+                    .clone()
+                    .with_s3_objects(counter.clone())
+                    .with_applier(Arc::new(InterruptMerge {
+                        inner: applier.clone(),
+                        calls: 0.into(),
+                        fail_after: 1,
+                        before: None,
+                    })),
+            ));
+            assert!(matches!(
+                interrupted.merge_branch(&req),
+                Err(model::Error::OutcomeUnknown(_))
+            ));
+            assert_eq!(store.merge_progress("admit-once")?.applied, i as u64);
+        }
+        assert!(counter.calls.load(std::sync::atomic::Ordering::SeqCst) <= 4 * N);
+        assert_eq!(store.merge_branch(&req)?.applied, N as u64);
+        store.delete_branch(&DeleteBranchReq { branch_id: id })?;
+    }
     // Deterministic admission failures must not fence a branch or publish a prefix.
     let oversized = pin("oversized-branch")?;
     let selector = BranchSelector {
         branch_name: Some(oversized.to_string()),
         as_of_ms: None,
     };
+    objs.put_object_bytes(
+        ds,
+        &selector.encode_envelope("first-small")?,
+        b"x",
+        ObjectCondition::Any,
+        b"",
+    )?;
     objs.put_object_bytes(
         ds,
         &selector.encode_envelope("oversized")?,
@@ -1340,6 +1453,10 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     ));
     assert_eq!(store.get_branch(&oversized)?.status, BranchStatus::Active);
     assert!(!store.has_merge_id("oversized-merge")?);
+    assert!(matches!(
+        objs.head_object(ds, "first-small"),
+        Err(model::Error::NotFound)
+    ));
     assert!(matches!(
         objs.head_object(ds, "oversized"),
         Err(model::Error::NotFound)

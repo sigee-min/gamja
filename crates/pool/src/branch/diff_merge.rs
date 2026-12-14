@@ -121,8 +121,6 @@ pub(super) fn merge_branch_with_page_size(
     let merge_key = keys::branch_merge_key(&merge_id)?;
 
     let (source_ref, mut progress) = {
-        let _catalog = keys::lock_catalog();
-        let _source = keys::lock_overlay(&req.source_branch);
         let snap = store.snapshot()?;
         let (mut source, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
         let binding = snap.get(&binding_key)?;
@@ -183,10 +181,9 @@ pub(super) fn merge_branch_with_page_size(
             }
         };
 
-        // A fresh preflight (and the remaining suffix on resume) sees a single immutable
-        // snapshot. Table application also checks the pinned base at the owning writer so a
-        // concurrent main mutation cannot silently overwrite a conflict after this scan.
-        {
+        // The binding and Merging fence are committed only after admission.
+        // Check-only calls still need a live conflict report.
+        if source.status == BranchStatus::Active || pass == MergePass::Check {
             let mut conflicts = Conflicts::default();
             let mut cursor = progress.next_cursor.clone();
             let overflow = 'pages: loop {
@@ -241,21 +238,6 @@ pub(super) fn merge_branch_with_page_size(
                 cursor = page.last_raw_key;
             };
             if overflow || !conflicts.entries.is_empty() {
-                if pass != MergePass::Check
-                    && source.status == BranchStatus::Merging
-                    && !matches!(source.scope, BranchScope::Table(_))
-                    && has_no_committed_effects(&progress)
-                {
-                    drop(snap);
-                    unfence_zero_effect_merge_locked(
-                        store,
-                        bridge,
-                        &mut source,
-                        format,
-                        &binding_key,
-                        &merge_key,
-                    )?;
-                }
                 if overflow {
                     return Err(Error::ResourceExhausted(
                         "merge conflict report exceeds entry or key byte limit".into(),
@@ -268,7 +250,20 @@ pub(super) fn merge_branch_with_page_size(
             return Ok(report(&progress, vec![]));
         }
         check_lease()?;
-        drop(snap);
+        // Do not serialize unrelated catalog operations behind the scan. Recheck
+        // the incarnation and overlay generation under the lifecycle lock order.
+        let _catalog = keys::lock_catalog();
+        let _source = keys::lock_overlay(&req.source_branch);
+        let live = store.snapshot()?;
+        let state = keys::branch_state_key(&req.source_branch);
+        if stored_branch_from_snapshot(&live, &req.source_branch)? != (source.clone(), format)
+            || live.get(&state)?.as_deref() != snap.get(&state)?.as_deref()
+            || live.get(&binding_key)?.as_deref() != binding.as_deref()
+            || live.get(&merge_key)?.as_deref() != snap.get(&merge_key)?.as_deref()
+        {
+            return Err(Error::conflict("merge source changed during admission"));
+        }
+        drop((live, snap));
         if recovering {
             // Persist the recovery policy before the writer consumes the existing cursor.
             progress.strategy = req.strategy;
@@ -302,6 +297,13 @@ pub(super) fn merge_branch_with_page_size(
         (source, progress)
     };
 
+    // Interrupted callers should not have to rebuild a full page to make
+    // one more durable step. Grow back to normal batches on forward progress.
+    let mut batch = if progress.next_cursor.is_some() {
+        1
+    } else {
+        page_limit
+    };
     loop {
         check_lease()?;
         let snap = store.snapshot()?;
@@ -319,8 +321,9 @@ pub(super) fn merge_branch_with_page_size(
             &mut scan_ctx,
             &req.target_branch,
             progress.next_cursor.as_deref(),
-            page_limit,
+            batch,
         )?;
+        batch = (batch * 2).min(page_limit);
         drop(snap);
 
         // Execute in raw-key order; service appliers advance this exact cursor in the same
