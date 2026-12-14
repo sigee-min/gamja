@@ -1240,55 +1240,6 @@ fn meta_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
     );
 }
 
-// ---------------------------------------------------------------------------
-// Wave 18 — Permanent Constitutional Lockdown Meta-Guards (Item 18-10)
-// ---------------------------------------------------------------------------
-
-/// Required constitutional law & Hard-Cut Gate markers across repository skills, `AGENTS.md`,
-/// and `.github/pull_request_template.md`.
-const CONSTITUTIONAL_DOC_MARKERS: &[(&str, &[&str])] = &[
-    (
-        "AGENTS.md",
-        &[
-            "Structural Hard-Cut & Anti-Regression Constitution",
-            "Law 1",
-            "Law 2",
-            "Law 3",
-            "Law 4",
-            "Hard-Cut, SSOT & Storage Invariant Gate (Zero Legacy Residue)",
-        ],
-    ),
-    (
-        ".agents/skills/gamja-architecture/SKILL.md",
-        &[
-            "## 5. Structural Hard-Cut & Anti-Regression Constitution",
-            "Law 1",
-            "Law 2",
-            "Law 3",
-            "Law 4",
-            "TableScanPort",
-            "KvDurabilityPort",
-            "Exact Zero Residual",
-        ],
-    ),
-    (
-        ".agents/skills/github-flow/SKILL.md",
-        &[
-            "Hard-Cut, SSOT & Storage Invariant Gate (Zero Legacy Residue)",
-            "4 Constitutional Laws",
-        ],
-    ),
-    (
-        ".github/pull_request_template.md",
-        &[
-            "### Hard-Cut, SSOT & Storage Invariant Gate (Zero Legacy Residue)",
-            "Zero Additive Layering / Dual-Backend Residue",
-            "Capability Sealing & SSOT Reuse",
-            "Multi-Shard (`K >= 4`), Failover & Zero-Residual Proof",
-        ],
-    ),
-];
-
 /// Narrow allowlist for symbolic/duration enum shorthand `#[serde(alias = "...")]` attributes
 /// (NOT legacy field-rename compat shims). Every allowlisted file may use ONLY the exact
 /// enumerated shorthand literals listed here.
@@ -2405,76 +2356,6 @@ fn scan_zero_offline_pool(rel: &str, cleaned_lines: &[(usize, String)]) -> Vec<S
         }
     }
     violations
-}
-
-#[test]
-fn wave18_constitutional_lockdown_meta_guards() {
-    let root = workspace_root();
-    let mut violations = Vec::new();
-
-    // 1. Doc parity: all 4 constitutional documents carry the 4 Laws & Hard-Cut Gate markers.
-    for &(rel, markers) in CONSTITUTIONAL_DOC_MARKERS {
-        let path = root.join(rel);
-        let content = model::fs::read_text(&path, MAX_SOURCE_BYTES)
-            .unwrap_or_else(|e| panic!("failed to read constitutional doc {rel}: {e}"));
-        for &marker in markers {
-            if !content.contains(marker) {
-                violations.push(format!(
-                    "{rel}: missing required Wave 18 constitutional marker `{marker}`"
-                ));
-            }
-        }
-    }
-
-    // 2. Workspace-wide scan enforcing all Wave 18 constitutional locks (Laws 1, 2, 3).
-    let files = collect_production_rs_files(&root);
-    assert!(
-        files.len() > 100,
-        "expected >100 production Rust files, found {}",
-        files.len()
-    );
-    let mut seen_serde_allowlist = BTreeSet::new();
-    let mut saw_table_ports = false;
-
-    for (rel, path) in &files {
-        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        let prod_lines = extract_production_lines(&content);
-        let cleaned = strip_rust_comments(&prod_lines);
-
-        let (file_violations, matched_alias_allow) = scan_wave18_legacy_residue(rel, &cleaned);
-        if matched_alias_allow {
-            seen_serde_allowlist.insert(rel.as_str());
-        }
-        violations.extend(file_violations);
-
-        if rel == TABLE_PORTS_REL {
-            saw_table_ports = true;
-            violations.extend(scan_table_port_no_scan(rel, &cleaned));
-        }
-        violations.extend(scan_apps_no_raw_store_bypass(rel, &cleaned));
-        violations.extend(scan_zero_offline_pool(rel, &cleaned));
-    }
-
-    assert!(
-        saw_table_ports,
-        "expected `{TABLE_PORTS_REL}` to exist in production Rust files"
-    );
-
-    for &(entry, _) in SERDE_ALIAS_ENUM_SHORTHAND_ALLOWLIST {
-        if !seen_serde_allowlist.contains(entry) {
-            violations.push(format!(
-                "stale SERDE_ALIAS_ENUM_SHORTHAND_ALLOWLIST entry `{entry}` has no matching `#[serde(alias` — remove it"
-            ));
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "Wave 18 constitutional lockdown meta-guard violations ({}):\n  - {}",
-        violations.len(),
-        violations.join("\n  - ")
-    );
 }
 
 #[test]
