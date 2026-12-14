@@ -56,6 +56,14 @@ impl AutopilotEngine {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        // A missing snapshot is virgin. Older snapshots cannot prove consumption.
+        self.circuit_breaker.window = state.approval_window.unwrap_or_else(|| {
+            if revision == 0 {
+                Default::default()
+            } else {
+                crate::decision::review::ApprovalWindow::unknown(super::now_ms())
+            }
+        });
         self.cards = state.cards.into_iter().map(Arc::new).collect();
         self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
         self.decision.restore_history(state.prescriptions);
@@ -120,6 +128,7 @@ impl AutopilotEngine {
             .as_mut()
             .ok_or_else(|| AutopilotError::Unavailable("missing commit fence".into()))?;
         let state = PersistedEngineState {
+            approval_window: Some(self.circuit_breaker.window.clone()),
             cards: self
                 .cards
                 .iter()
@@ -159,15 +168,18 @@ impl AutopilotEngine {
     ) -> Result<ApprovedCardExecution, AutopilotError> {
         self.begin_mutation()?;
         let audit_actor = AuditLog::human_actor(human_user);
-        self.execute_card_approval(CardDecisionParams {
-            card_id,
-            decided_by: human_user,
-            audit_actor: &audit_actor,
-            reason: "approved by human operator",
-            audit_status: "approved_by_human",
-            audit_detail: None,
-            now_ms,
-        })
+        self.execute_card_approval(
+            CardDecisionParams {
+                card_id,
+                decided_by: human_user,
+                audit_actor: &audit_actor,
+                reason: "approved by human operator",
+                audit_status: "approved_by_human",
+                audit_detail: None,
+                now_ms,
+            },
+            None,
+        )
         .await
     }
 
@@ -176,6 +188,7 @@ impl AutopilotEngine {
     pub(super) async fn approve_card_with_actor(
         &mut self,
         card_id: &str,
+        reservation: crate::decision::HourlyCircuitBreaker,
         actor: &str,
         reason: &str,
         now_ms: u64,
@@ -186,21 +199,25 @@ impl AutopilotEngine {
             "approved_by_actor"
         };
         let detail = self.build_card_audit_detail(card_id, reason);
-        self.execute_card_approval(CardDecisionParams {
-            card_id,
-            decided_by: actor,
-            audit_actor: actor,
-            reason,
-            audit_status: status_label,
-            audit_detail: Some(detail),
-            now_ms,
-        })
+        self.execute_card_approval(
+            CardDecisionParams {
+                card_id,
+                decided_by: actor,
+                audit_actor: actor,
+                reason,
+                audit_status: status_label,
+                audit_detail: Some(detail),
+                now_ms,
+            },
+            Some(reservation),
+        )
         .await
     }
 
     async fn execute_card_approval(
         &mut self,
         params: CardDecisionParams<'_>,
+        reservation: Option<crate::decision::HourlyCircuitBreaker>,
     ) -> Result<ApprovedCardExecution, AutopilotError> {
         let idx = self.find_pending_card(params.card_id)?;
         self.cards[idx]
@@ -259,7 +276,13 @@ impl AutopilotEngine {
             "approval_in_flight",
             in_flight_detail.clone(),
         );
+        // The pending card ID identifies its only dispatch. Publish the charge
+        // and InFlight in one revision, after every suppression path.
+        let previous = reservation.map(|next| std::mem::replace(&mut self.circuit_breaker, next));
         if let Err(err) = self.persist_engine_state() {
+            if let Some(previous) = previous {
+                self.circuit_breaker = previous;
+            }
             self.cards[idx] = prev_card;
             if let Some(status) = prev_rx_status {
                 self.decision
@@ -767,6 +790,7 @@ mod tests {
             prescriptions: Vec::new(),
             audit_entries: legacy.entries().iter().cloned().collect(),
             audit_checkpoint: AuditCheckpoint::default(),
+            approval_window: None,
         };
         let store = Arc::new(StubDurability {
             state: Some(persisted),
@@ -833,6 +857,7 @@ mod tests {
                     prescriptions: Vec::new(),
                     audit_entries: Vec::new(),
                     audit_checkpoint: bad_checkpoint,
+                    approval_window: None,
                 }),
                 fail_save: false,
             });

@@ -44,6 +44,8 @@ const DEFAULT_AUDIT_STREAM: &str = "default";
 /// Durable snapshot of [`crate::AutopilotEngine`] approval cards, prescriptions, and audit chain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedEngineState {
+    #[serde(default)]
+    pub approval_window: Option<crate::decision::review::ApprovalWindow>,
     pub cards: Vec<HumanApprovalCard>,
     pub next_card_seq: u64,
     #[serde(default)]
@@ -1296,31 +1298,190 @@ mod tests {
 
     #[tokio::test]
     async fn takeover_during_backend_callback_cannot_publish_approval() {
+        for mode in [
+            Tier2ApprovalMode::ManualOnly,
+            Tier2ApprovalMode::AutoApprove,
+        ] {
+            let table = MockCasPlatformTable::new();
+            let a = Arc::new(replica(&table, "a", mode));
+            let b = Arc::new(replica(&table, "b", mode));
+            a.try_become_leader(u64::MAX - 10000).unwrap();
+            let backend = Arc::new(MidRpcInspectBackend {
+                store: a.clone(),
+                calls: AtomicUsize::new(0),
+                captured_status_mid_rpc: Mutex::default(),
+                captured_rx_mid_rpc: Mutex::default(),
+                takeover: Some(b.clone()),
+            });
+            let mut engine =
+                AutopilotEngine::with_durability(capped_config(), backend.clone(), a).unwrap();
+            if mode == Tier2ApprovalMode::AutoApprove {
+                let plan = eligible(&mut engine, "node-1").await;
+                assert!(engine.commit_decide(plan.approving_review()).await.is_err());
+            } else {
+                let id = engine.decide_now(incident()).await.unwrap().blocked_cards[0]
+                    .card_id
+                    .clone();
+                assert!(engine.approve_card(&id, "operator", 1).await.is_err());
+            }
+            assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+            let restored = capped(&b);
+            assert_eq!(
+                restored.circuit_breaker_status().count,
+                u32::from(mode == Tier2ApprovalMode::AutoApprove)
+            );
+            assert_eq!(
+                restored.approval_cards()[0].status,
+                ApprovalCardStatus::InFlight
+            );
+            restored.audit_log().verify_chain().unwrap();
+        }
+    }
+
+    fn capped_config() -> AutopilotConfig {
+        AutopilotConfig {
+            api_key: Some(crate::config::SecretString::new("test")),
+            tier2_max_auto_approvals_per_hour: 1,
+            ..Default::default()
+        }
+    }
+
+    fn capped(store: &Arc<PlatformTableAutopilotStore>) -> AutopilotEngine {
+        AutopilotEngine::with_durability(capped_config(), Arc::new(NoopBackend), store.clone())
+            .unwrap()
+    }
+
+    async fn eligible(engine: &mut AutopilotEngine, id: &str) -> Box<crate::PendingDecideReview> {
+        let mut event = incident();
+        event.event_id = id.into();
+        event.subject = id.into();
+        let crate::PreparedDecide::NeedsTier2Review(plan) =
+            engine.prepare_decide(event).await.unwrap()
+        else {
+            panic!()
+        };
+        plan
+    }
+
+    #[tokio::test]
+    async fn last_slot_survives_replay_restart_and_takeover() {
         let table = MockCasPlatformTable::new();
-        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
-        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
-        a.try_become_leader(u64::MAX - 10000).unwrap();
-        let backend = Arc::new(MidRpcInspectBackend {
-            store: a.clone(),
-            calls: AtomicUsize::new(0),
-            captured_status_mid_rpc: Mutex::default(),
-            captured_rx_mid_rpc: Mutex::default(),
-            takeover: Some(b.clone()),
-        });
-        let mut engine =
-            AutopilotEngine::with_durability(AutopilotConfig::default(), backend.clone(), a)
-                .unwrap();
-        let id = engine.decide_now(incident()).await.unwrap().blocked_cards[0]
-            .card_id
-            .clone();
-        assert!(engine.approve_card(&id, "operator", 1).await.is_err());
-        assert_eq!(backend.calls.load(Ordering::Acquire), 1);
-        let restored = durable_engine(&b);
-        assert_eq!(
-            restored.approval_cards()[0].status,
-            ApprovalCardStatus::InFlight
+        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
+        let t = u64::MAX - 10000;
+        a.try_become_leader(t).unwrap();
+        let mut engine = capped(&a);
+        let first = eligible(&mut engine, "node-1").await;
+        let mut rival = capped(&a);
+        // Both writers pass validation at the same revision. Let the rival
+        // commit its last-slot claim just before the first writer's CAS.
+        let duplicate = first.approving_review();
+        let runtime = tokio::runtime::Handle::current();
+        *table.before_decision.lock() = Some(Box::new(move || {
+            let approved =
+                std::thread::spawn(move || runtime.block_on(rival.commit_decide(duplicate)))
+                    .join()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                approved.blocked_cards[0].status,
+                ApprovalCardStatus::Approved
+            );
+        }));
+        assert!(
+            engine
+                .commit_decide(first.approving_review())
+                .await
+                .is_err()
         );
-        restored.audit_log().verify_chain().unwrap();
+        assert_eq!(engine.circuit_breaker_status().count, 0);
+        engine.reload_from_durability().unwrap();
+        assert!(
+            engine
+                .commit_decide(first.approving_review())
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.circuit_breaker_status().count, 1);
+        let mut restarted = capped(&a);
+        let second = eligible(&mut restarted, "node-2").await;
+        let pending = restarted
+            .commit_decide(second.approving_review())
+            .await
+            .unwrap();
+        assert_eq!(pending.blocked_cards[0].status, ApprovalCardStatus::Pending);
+        let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::AutoApprove));
+        b.try_become_leader(t + 1000).unwrap();
+        let mut follower = capped(&b);
+        let third = eligible(&mut follower, "node-3").await;
+        let pending = follower
+            .commit_decide(third.approving_review())
+            .await
+            .unwrap();
+        let card = &pending.blocked_cards[0];
+        assert_eq!(card.status, ApprovalCardStatus::Pending);
+        assert_eq!(
+            card.ai_review.as_ref().unwrap().fallback_reason.as_deref(),
+            Some("circuit_breaker_tripped:1/1")
+        );
+        follower
+            .approve_card(&card.card_id, "operator", now_ms())
+            .await
+            .unwrap();
+        assert_eq!(capped(&b).circuit_breaker_status().count, 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_consumption_is_unknown_until_a_full_window_passes() {
+        let table = MockCasPlatformTable::new();
+        let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
+        a.try_become_leader(u64::MAX - 10000).unwrap();
+        commit_snapshot(&a, &PersistedEngineState::default());
+        let mut engine = capped(&a);
+        assert!(engine.circuit_breaker_status().tripped);
+        let plan = eligible(&mut engine, "node-1").await;
+        let result = engine.commit_decide(plan.approving_review()).await.unwrap();
+        assert_eq!(result.blocked_cards[0].status, ApprovalCardStatus::Pending);
+        let restarted = capped(&a);
+        assert!(restarted.circuit_breaker_status().tripped);
+        assert!(
+            !restarted
+                .circuit_breaker()
+                .status(now_ms() + crate::decision::CIRCUIT_BREAKER_WINDOW_MS)
+                .tripped
+        );
+    }
+
+    #[tokio::test]
+    async fn reservation_follows_the_fenced_decision_even_on_lost_ack() {
+        for lost_ack in [false, true] {
+            let table = MockCasPlatformTable::new();
+            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
+            let t = u64::MAX - 10000;
+            a.try_become_leader(t).unwrap();
+            let mut engine = capped(&a);
+            let plan = eligible(&mut engine, "node-1").await;
+            if lost_ack {
+                table.lose_ack.store(true, Ordering::Release);
+            } else {
+                table.decision_ms.store(t + 1000, Ordering::Release);
+            }
+            assert!(engine.commit_decide(plan.approving_review()).await.is_err());
+            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::AutoApprove));
+            b.try_become_leader(t + 1000).unwrap();
+            let recovered = capped(&b);
+            assert_eq!(
+                recovered.circuit_breaker_status().count,
+                u32::from(lost_ack)
+            );
+            assert_eq!(
+                recovered.approval_cards()[0].status,
+                if lost_ack {
+                    ApprovalCardStatus::InFlight
+                } else {
+                    ApprovalCardStatus::Pending
+                }
+            );
+        }
     }
 
     #[tokio::test]
