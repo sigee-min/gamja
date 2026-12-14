@@ -103,7 +103,7 @@ impl UserRouterState {
         if let Some(id) =
             extract_segment_between(ctx.path, "/console/api/user/webhooks/dlq/", "/replay")
         {
-            validate_segment_id(id)?;
+            contracts::events::validate_hook_dlq_entry_id(id)?;
             return self.user_ops.replay_webhook_dlq(ctx.auth, id).await;
         }
         if let Some(id) =

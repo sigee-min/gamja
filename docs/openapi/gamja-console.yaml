@@ -75,6 +75,18 @@ components:
         type: string
         minLength: 1
         maxLength: 128
+    HookDlqEntryId:
+      name: id
+      in: path
+      required: true
+      description: Hook dead-letter entry ID returned by the DLQ listing.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 177
+        pattern: '^[A-Za-z0-9._-]+$'
+        not:
+          enum: ['.', '..']
     TableName:
       name: table
       in: path
@@ -1682,7 +1694,7 @@ paths:
         - SessionCookie: []
           CsrfToken: []
       parameters:
-        - $ref: '#/components/parameters/SegmentId'
+        - $ref: '#/components/parameters/HookDlqEntryId'
       responses:
         '200':
           description: Replay delivery result
@@ -2657,7 +2669,7 @@ paths:
         - SessionCookie: []
           CsrfToken: []
       parameters:
-        - $ref: '#/components/parameters/SegmentId'
+        - $ref: '#/components/parameters/HookDlqEntryId'
       responses:
         '200':
           description: Replay result
