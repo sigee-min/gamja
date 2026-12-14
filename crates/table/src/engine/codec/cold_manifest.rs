@@ -1,6 +1,10 @@
 //! One forward-only decoder for inline and slab-backed cold manifest frames.
 //! Visitors must keep their results private until the trailer has been verified.
 
+use crate::{
+    engine::{hybrid::codec::ColdSparseManifest, vector_tiering::ColdVectorManifest},
+    keys::ColdManifestKind,
+};
 use bytes::{Buf, Bytes};
 use contracts::slab::{ExtentPtr, PTR_DELTA_BYTES, SlabPort};
 use model::{
@@ -143,6 +147,22 @@ thread_local! {
     pub(crate) static PEAK_CHUNK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The owner and all nested pointers are authoritative only on success.
+pub(crate) fn visit_nested(
+    kind: ColdManifestKind,
+    raw: &[u8],
+    source: &[ExtentPtr],
+    slab: &dyn SlabPort,
+    mut visit: impl FnMut(ExtentPtr) -> Result<()>,
+) -> Result<()> {
+    let reader = ManifestReader::stored(raw, source, slab);
+    match kind {
+        ColdManifestKind::Dense => ColdVectorManifest::visit(reader, |_, ptr, _| visit(ptr))?,
+        ColdManifestKind::Sparse => ColdSparseManifest::visit(reader, |_, ptr| visit(ptr))?,
+    };
+    Ok(())
+}
+
 /// Stream inner references first, then the extents holding the manifest itself.
 /// Only the terminal callback (no next ordinal) may make staged releases visible.
 pub(crate) fn visit_release_batches(
@@ -153,12 +173,9 @@ pub(crate) fn visit_release_batches(
     capacity: usize,
     mut emit: impl FnMut(&[ExtentPtr], Option<u64>) -> Result<()>,
 ) -> Result<()> {
-    use crate::{
-        engine::{hybrid::codec::ColdSparseManifest, vector_tiering::ColdVectorManifest},
-        keys::ColdManifestKind,
-    };
     let source = super::decode_slab_row_ptrs(raw)?;
-    let reader = ManifestReader::stored(raw, &source, slab);
+    let kind = ColdManifestKind::from_key(key)
+        .ok_or_else(|| Error::corruption("invalid drop manifest key"))?;
     let mut seen = 0u64;
     let mut batch = Vec::with_capacity(capacity);
     {
@@ -173,12 +190,7 @@ pub(crate) fn visit_release_batches(
             }
             Ok(())
         };
-        match ColdManifestKind::from_key(key)
-            .ok_or_else(|| Error::corruption("invalid drop manifest key"))?
-        {
-            ColdManifestKind::Dense => ColdVectorManifest::visit(reader, |_, ptr, _| visit(ptr))?,
-            ColdManifestKind::Sparse => ColdSparseManifest::visit(reader, |_, ptr| visit(ptr))?,
-        };
+        visit_nested(kind, raw, &source, slab, &mut visit)?;
         for ptr in source {
             visit(ptr)?;
         }

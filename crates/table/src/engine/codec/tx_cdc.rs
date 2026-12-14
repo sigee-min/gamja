@@ -54,6 +54,7 @@ pub(crate) struct RowLock {
     pub participant: Participant,
     pub decision: DecisionId,
     pub expiry: u64,
+    pub incarnation: Option<u64>,
 }
 
 impl RowLock {
@@ -72,7 +73,11 @@ impl RowLock {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         seal_blake3_frame_with(LOCK_REC_MAGIC, Self::HEADER_LEN, |out| {
-            self.write_header(out)
+            self.write_header(out)?;
+            if let Some(id) = self.incarnation {
+                out.extend_from_slice(&id.to_be_bytes());
+            }
+            Ok(())
         })
     }
 
@@ -82,7 +87,11 @@ impl RowLock {
             LOCK_REC_MAGIC,
             Self::HEADER_LEN,
         )?);
-        let lock = Self::read_header(&mut cur)?;
+        let mut lock = Self::read_header(&mut cur)?;
+        // Older standalone locks have only the shared prepare header.
+        if !cur.is_empty() {
+            lock.incarnation = Some(cur.read_u64_be()?);
+        }
         cur.finish()?;
         Ok(lock)
     }
@@ -102,6 +111,7 @@ impl RowLock {
             },
             decision,
             expiry,
+            incarnation: None,
         })
     }
 }
@@ -133,6 +143,7 @@ impl PreparedTxRecord {
             },
             decision: self.decision_id,
             expiry: self.expires_at_ms,
+            incarnation: Some(self.incarnation),
         }
     }
 
@@ -228,6 +239,7 @@ impl PreparedTxRecord {
         let RowLock {
             decision: decision_id,
             expiry: expires_at_ms,
+            incarnation: _,
             participant:
                 Participant {
                     action: tx_id,

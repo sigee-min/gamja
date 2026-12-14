@@ -193,7 +193,7 @@ impl TableEngine {
                 if &key.pk != pk || generation(&key)? > through {
                     return Err(Error::corruption("invalid retirement range"));
                 }
-                enforce_no_active_2pc_lock(tx, raw, None)?;
+                enforce_no_active_2pc_lock(tx, raw)?;
                 let old = load_row_preimage_tx(tx, raw, schema.max_item_bytes())?;
                 apply_item_transition(
                     tx,
