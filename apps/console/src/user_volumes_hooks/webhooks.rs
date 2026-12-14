@@ -13,9 +13,9 @@ use auth::user::storage::Storage;
 use contracts::authz::Arn;
 use contracts::{
     events::{
-        HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest, MAX_HOOK_FILTER_PATTERNS,
-        is_user_scoped_hook_id, scope_user_hook_id, user_hook_prefix, validate_hook_scope_binding,
-        validate_tenant_subject_pattern,
+        HookConfig, HookDlqPage, HookDlqQuery, HookEventFilter, HookUpsertRequest,
+        MAX_HOOK_FILTER_PATTERNS, is_user_scoped_hook_id, scope_user_hook_id, user_hook_prefix,
+        validate_hook_scope_binding, validate_tenant_subject_pattern,
     },
     iam_actions,
     table::is_platform_table_name,
@@ -125,19 +125,25 @@ impl UserOpsService {
         Ok(serde_json::json!({ "deleted": true, "hook_id": id }))
     }
 
-    pub async fn list_webhook_dlq(&self, auth: &UserHttpAuth) -> ApiResult<Vec<HookDlqEntry>> {
+    pub async fn list_webhook_dlq(
+        &self,
+        auth: &UserHttpAuth,
+        mut query: HookDlqQuery,
+    ) -> ApiResult<HookDlqPage> {
         let prefix = user_hook_prefix(&auth.principal);
-        let entries = self
-            .run_ops_blocking("list hook dlq failed", |ops| ops.list_hook_dlq())
+        query.hook_prefix = prefix.clone();
+        let mut page = self
+            .run_ops_blocking("list hook dlq failed", move |ops| ops.list_hook_dlq(query))
             .await?;
-        Ok(entries
-            .into_iter()
-            .filter_map(|mut e| {
-                let raw = e.hook_id.strip_prefix(&prefix)?.to_owned();
-                e.hook_id = raw;
-                Some(e)
-            })
-            .collect())
+        page.entries.retain_mut(|e| {
+            if let Some(raw) = e.hook_id.strip_prefix(&prefix) {
+                e.hook_id = raw.to_owned();
+                true
+            } else {
+                false
+            }
+        });
+        Ok(page)
     }
 
     pub async fn replay_webhook_dlq(
@@ -150,7 +156,11 @@ impl UserOpsService {
         let matched = self
             .run_ops_blocking("dlq lookup failed", move |ops| {
                 Ok(ops
-                    .list_hook_dlq()?
+                    .list_hook_dlq(HookDlqQuery {
+                        entry_id: Some(target_id.clone()),
+                        ..Default::default()
+                    })?
+                    .entries
                     .into_iter()
                     .find(|e| e.entry_id == target_id))
             })

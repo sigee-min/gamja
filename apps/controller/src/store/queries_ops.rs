@@ -1,7 +1,7 @@
 use super::ControllerStore;
 use super::snapshot::PersistentMap;
 use contracts::{
-    events::{HookConfig, HookDlqEntry, OutboxEventRecord},
+    events::{HookConfig, HookDlqEntry, HookDlqPage, HookDlqQuery, OutboxEventRecord},
     ops::{
         ClusterFeatureGate, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy,
         SnapshotSchedule, TenantQuota,
@@ -15,7 +15,7 @@ use transport::control::RuntimeLimitsReply;
 use transport::control::ScrubIopsLimitRecord;
 
 impl ControllerStore {
-    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<OutboxEventRecord> {
+    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<u64> {
         self.outbox_tx.subscribe()
     }
 
@@ -37,12 +37,7 @@ impl ControllerStore {
 
     /// Return `true` if at least one enabled webhook is configured in the replicated store.
     pub fn has_enabled_hooks(&self) -> bool {
-        self.snapshot
-            .load()
-            .ops
-            .hooks
-            .values()
-            .any(|h| h.hook.enabled)
+        self.snapshot.load().ops.enabled_hooks != 0
     }
 
     pub fn list_outbox_events(
@@ -99,19 +94,108 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_hook_dlq(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
-        Ok(self
-            .snapshot
+    #[cfg(test)]
+    pub fn retained_hook_bytes(&self) -> usize {
+        self.snapshot.load().ops.dlq_bytes
+    }
+
+    #[cfg(test)]
+    pub fn assert_hook_progress_drained(&self) {
+        let ops = &self.snapshot.load().ops;
+        assert!(ops.hook_batch.is_empty() && ops.hook_outcomes.is_empty());
+        assert!(ops.hook_dlq.is_empty() && ops.dlq_order.is_empty());
+        assert_eq!(ops.dlq_bytes, 0);
+        let tx = self.db.begin_read().unwrap();
+        for table in [
+            super::HOOK_BATCH.def(),
+            super::HOOK_OUTCOMES.def(),
+            super::HOOK_DLQ_TABLE.def(),
+        ] {
+            assert!(
+                tx.open_table(table)
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+
+    pub fn hook_dlq_count(&self) -> usize {
+        self.snapshot.load().ops.hook_dlq.len()
+    }
+    pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
+        let ops = &self.snapshot.load().ops;
+        let mut page = HookDlqPage::default();
+        if let Some(id) = query.entry_id {
+            contracts::events::validate_hook_dlq_entry_id(&id)?;
+            if let Some(entry) = ops
+                .hook_dlq
+                .get(id.as_str())
+                .filter(|e| e.hook_id.starts_with(&query.hook_prefix))
+            {
+                page.entries.push((**entry).clone());
+            }
+            return Ok(page);
+        }
+        let start = query.cursor.as_deref().unwrap_or(&query.hook_prefix);
+        let limit = query.limit.unwrap_or(50);
+        if !start.starts_with(&query.hook_prefix)
+            || start.len() > 1024
+            || !(1..=100).contains(&limit)
+        {
+            return Err(Error::InvalidArgument("invalid DLQ cursor or limit".into()));
+        }
+        // Reserve space for the envelope, delimiters and escaped continuation.
+        let mut remaining = 256 * 1024usize - 8192;
+        let mut previous: Option<&str> = None;
+        for (key, id) in ops.dlq_order.range_from(start) {
+            if !key.starts_with(&query.hook_prefix) {
+                break;
+            }
+            if Some(key.as_ref()) == query.cursor.as_deref() {
+                continue;
+            }
+            let entry = ops
+                .hook_dlq
+                .get(id)
+                .ok_or_else(|| Error::Corruption("missing hook summary".into()))?;
+            let size = serde_json::to_vec(entry.as_ref())
+                .map_err(Error::backend)?
+                .len()
+                + 1;
+            if page.entries.len() == limit || size > remaining {
+                if previous.is_none() {
+                    return Err(Error::ResourceExhausted(
+                        "hook summary exceeds page budget".into(),
+                    ));
+                }
+                page.next_cursor = previous.map(str::to_owned);
+                break;
+            }
+            remaining -= size;
+            page.entries.push((**entry).clone());
+            previous = Some(key);
+        }
+        Ok(page)
+    }
+
+    #[cfg(test)]
+    pub fn test_dlq_payloads(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
+        self.snapshot
             .load()
             .ops
             .hook_dlq
             .values()
-            .cloned()
-            .collect())
+            .map(|e| self.get_hook_dlq(&e.entry_id)?.ok_or(Error::NotFound))
+            .collect()
     }
 
     pub fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<Arc<HookDlqEntry>>> {
-        Ok(self.snapshot.load().ops.hook_dlq.get(entry_id).cloned())
+        Ok(super::HOOK_DLQ_TABLE
+            .get_read(&self.db.begin_read()?, entry_id.as_bytes())?
+            .map(Arc::new))
     }
 
     pub fn list_tenant_quotas(&self) -> Result<Vec<Arc<TenantQuota>>> {

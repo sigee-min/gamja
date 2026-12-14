@@ -149,11 +149,15 @@ impl ControllerHooks {
         consensus: &Arc<ConsensusEngine>,
         entry_id: &str,
     ) -> Result<HookDeliveryRecord> {
-        self.sync_from_store(consensus.store())?;
-        let persisted = consensus
-            .store()
-            .get_hook_dlq(entry_id)?
+        let authority = consensus.require_leader()?;
+        let store = consensus.store().clone();
+        let id = entry_id.to_owned();
+        let persisted = tokio::task::spawn_blocking(move || store.get_hook_dlq(&id))
+            .await
+            .map_err(Error::backend)??
             .ok_or(Error::NotFound)?;
+        consensus.require_leader_term(authority)?;
+        self.sync_from_store(consensus.store())?;
 
         let report = match self.engine.replay_dlq_entry(&persisted).await {
             Ok(report) => report,
@@ -195,7 +199,7 @@ impl ControllerHooks {
         {
             return Err(Error::NotFound);
         }
-        if target_hook_id.is_none() && !self.engine.list_hooks().iter().any(|h| h.enabled) {
+        if target_hook_id.is_none() && !consensus.store().has_enabled_hooks() {
             return Ok(());
         }
 
@@ -226,7 +230,7 @@ impl ControllerHooks {
                 let revision = self.last_synced_hooks_rev.load(Ordering::Acquire);
                 progress.admit(rec).await?;
                 self.engine
-                    .dispatch_with_progress(&rec.event, now_ms(), progress)
+                    .dispatch_outbox(&rec.event, now_ms(), progress)
                     .await?;
                 if consensus.store().raft_meta().domain_revisions.hooks != revision {
                     return Err(Error::OutcomeUnknown(
@@ -412,7 +416,7 @@ async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &Shut
 }
 
 async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
-    rx: &mut tokio::sync::broadcast::Receiver<OutboxEventRecord>,
+    rx: &mut tokio::sync::broadcast::Receiver<u64>,
     signal: &ShutdownSignal,
     catchup_interval: Duration,
     driver: &D,
@@ -428,8 +432,8 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
             biased;
             _ = signal.wait_shutdown_async() => break,
             recv = rx.recv() => match recv {
-                Ok(record) => {
-                    if record.seq > driver.current_cursor() {
+                Ok(seq) => {
+                    if seq > driver.current_cursor() {
                         drain_outbox_catchup(driver, signal).await;
                     }
                 }
@@ -648,7 +652,7 @@ mod tests {
         }
 
         fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
-            self.store.list_outbox_events(cursor, limit)
+            self.store.hook_dispatch_batch(cursor, limit)
         }
 
         async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
@@ -656,6 +660,12 @@ mod tests {
                 return Err(Error::OutcomeUnknown(
                     "injected persist_dlq_entry failure".into(),
                 ));
+            }
+            if !self.store.hook_record_pinned(record.seq) {
+                commit_store_cmd(
+                    &self.store,
+                    &ControllerCommand::PinHookBatch { first: record.seq },
+                );
             }
             self.dispatched.lock().push(record.seq);
             Ok(())
@@ -688,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn outbox_dispatch_loop_exits_immediately_on_shutdown_and_cancels_inflight() {
         // 1. Idle receiver exits immediately on ShutdownSignal without timeout polling.
-        let (_tx, mut rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
+        let (_tx, mut rx) = tokio::sync::broadcast::channel::<u64>(4);
         let signal = ShutdownSignal::new();
         let signal_task = signal.clone();
         let idle_driver = HangingDriver {
@@ -706,7 +716,7 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(100));
 
         // 2. Slow in-flight webhook dispatch is cancelled promptly when shutdown arrives.
-        let (tx2, mut rx2) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
+        let (tx2, mut rx2) = tokio::sync::broadcast::channel::<u64>(4);
         let signal2 = ShutdownSignal::new();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let rec = make_test_outbox_event(1);
@@ -724,7 +734,7 @@ mod tests {
             )
             .await;
         });
-        let _ = tx2.send(rec);
+        let _ = tx2.send(rec.seq);
         entered_rx.await.unwrap();
         let t1 = std::time::Instant::now();
         signal2.notify_shutdown();
@@ -738,8 +748,9 @@ mod tests {
         let gid = contracts::replication::ReplicaGroupId([1; 16]);
         let rid = contracts::replication::ReplicaId([2; 16]);
         let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
-        let (lag_tx, mut lag_rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(2);
+        let (lag_tx, mut lag_rx) = tokio::sync::broadcast::channel::<u64>(2);
 
+        let mut published = store.subscribe_outbox();
         // Commit 8 outbox events and overflow the capacity-2 broadcast channel so `lag_rx` sees `Lagged`.
         for i in 1..=8u64 {
             let rec = make_test_outbox_event(i);
@@ -750,7 +761,8 @@ mod tests {
                     created_at_ms: i,
                 },
             );
-            let _ = lag_tx.send(rec);
+            assert_eq!(published.try_recv().unwrap(), i);
+            let _ = lag_tx.send(rec.seq);
         }
 
         // Start as non-leader so initial catch-up does not run yet; force `RecvError::Lagged` path.
@@ -778,7 +790,7 @@ mod tests {
                 created_at_ms: 9,
             },
         );
-        let _ = lag_tx.send(rec9);
+        let _ = lag_tx.send(rec9.seq);
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while store.outbox_dispatch_cursor() < 9 {
@@ -1104,7 +1116,7 @@ mod tests {
             },
         );
         assert_eq!(reopened.raft_meta().hook_dlq_head_seq, 2);
-        let all_dlq = reopened.list_hook_dlq().unwrap();
+        let all_dlq = reopened.test_dlq_payloads().unwrap();
         assert_eq!(all_dlq.len(), 2);
         assert!(all_dlq.iter().any(|e| e.entry_id == e1.entry_id));
         assert!(all_dlq.iter().any(|e| e.entry_id == e2.entry_id));
@@ -1209,7 +1221,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec1.status, HookDeliveryStatus::DeadLetter);
-        let dlq_entries = store.list_hook_dlq().unwrap();
+        let dlq_entries = store.test_dlq_payloads().unwrap();
         assert_eq!(dlq_entries.len(), 1);
         let entry_id = dlq_entries[0].entry_id.clone();
         assert_eq!(dlq_entries[0].attempts, 3);
@@ -1226,7 +1238,7 @@ mod tests {
         // 3. Successful replay removes the entry from Raft HOOK_DLQ.
         let rec3 = hooks_b.replay_dlq(&consensus, &entry_id).await.unwrap();
         assert_eq!(rec3.status, HookDeliveryStatus::Delivered);
-        assert!(store.list_hook_dlq().unwrap().is_empty());
+        assert!(store.test_dlq_payloads().unwrap().is_empty());
 
         consensus.shutdown();
         srv.abort();

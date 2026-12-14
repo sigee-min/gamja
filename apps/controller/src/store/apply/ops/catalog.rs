@@ -63,7 +63,7 @@ pub(super) fn apply_upsert_hook(
                 revision
             }
         };
-    hook.validate_with_loopback(ctx.allow_loopback_hooks)
+    hook.validate_with_loopback(ctx.loopback_admitted)
         .map_err(ApplyRejection::invalid)?;
     // A delete can remove the source of a patch, and rotation can make a
     // previously returned preview stale. Neither value is a replacement key.
@@ -115,21 +115,44 @@ pub(super) fn apply_delete_hook(
     finish_audited_op(tx, meta, audit, delta)
 }
 
+// Replicated admission limit, independent of local memory and startup options.
+// Leave room in the default 64 MiB controller image for progress and recovery.
+const MAX_DLQ_BYTES: usize = 4 * 1024 * 1024;
+
 pub(super) fn apply_upsert_hook_dlq(
+    ctx: crate::store::apply::ApplyContext<'_>,
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     entry: HookDlqEntry,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_DLQ_TABLE.def())?;
-    if tbl.get(entry.entry_id.as_bytes())?.is_none() {
+    let key = entry.entry_id.as_bytes();
+    let bytes = HOOK_DLQ_TABLE.codec().encode(&entry)?;
+    let previous = tbl
+        .get(key)?
+        .map(|v| v.value().len() + key.len())
+        .unwrap_or_default();
+    let total = ctx
+        .dlq_bytes
+        .get()
+        .checked_sub(previous)
+        .and_then(|n| n.checked_add(key.len() + bytes.len()))
+        .ok_or_else(|| model::Error::Corruption("invalid hook byte accounting".into()))?;
+    // Already over budget after upgrade? Permit draining or shrinking only.
+    if total > MAX_DLQ_BYTES && total > ctx.dlq_bytes.get() {
+        return Err(ApplyRejection::resource_exhausted("hook dead letter byte limit").into());
+    }
+    if previous == 0 {
         meta.hook_dlq_head_seq = meta.hook_dlq_head_seq.saturating_add(1);
     }
-    HOOK_DLQ_TABLE.put_into(&mut tbl, entry.entry_id.as_bytes(), &entry)?;
+    tbl.insert(key, bytes.as_slice())?;
+    ctx.dlq_bytes.set(total);
     drop(tbl);
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
-            dlq_changes: vec![(entry.entry_id.clone(), Some(entry))],
+            dlq_changes: vec![(entry.entry_id.clone(), Some(entry.map_event(Into::into)))],
+            dlq_bytes: Some(total),
             ..OpsSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -144,15 +167,25 @@ pub(super) fn apply_upsert_hook_dlq(
 }
 
 pub(super) fn apply_remove_hook_dlq(
+    ctx: crate::store::apply::ApplyContext<'_>,
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     entry_id: String,
 ) -> ApplyResult {
-    let _ = HOOK_DLQ_TABLE.delete(tx, entry_id.as_bytes())?;
+    let mut tbl = tx.open_table(HOOK_DLQ_TABLE.def())?;
+    if let Some(old) = tbl.remove(entry_id.as_bytes())? {
+        ctx.dlq_bytes.set(
+            ctx.dlq_bytes
+                .get()
+                .checked_sub(entry_id.len() + old.value().len())
+                .ok_or_else(|| model::Error::Corruption("invalid hook byte accounting".into()))?,
+        );
+    }
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
             dlq_changes: vec![(entry_id, None)],
+            dlq_bytes: Some(ctx.dlq_bytes.get()),
             ..OpsSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -203,7 +236,7 @@ pub(super) fn apply_upsert_tenant_quota(
             warn_at_pct: quota.limits.warn_at_pct,
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
     meta.domain_revisions.quota = meta.domain_revisions.quota.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)

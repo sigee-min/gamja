@@ -412,7 +412,7 @@ fn emit_agent_state_change_event(
             to: record.node_state.as_str(),
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, delta, evt, record.last_heartbeat_ms)?;
+    append_outbox_event_in_tx(tx, meta, delta, evt, record.last_heartbeat_ms)?;
     Ok(())
 }
 
@@ -489,7 +489,7 @@ fn record_failover_audit(
                 sub_quorum_fail_closed: grp.sub_quorum_fail_closed,
             })?,
         );
-        let _ = append_outbox_event_in_tx(tx, meta, delta, evt, audit_input.timestamp_ms)?;
+        append_outbox_event_in_tx(tx, meta, delta, evt, audit_input.timestamp_ms)?;
     }
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     Ok(Box::new(append_audit_entry(

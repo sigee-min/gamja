@@ -38,7 +38,7 @@ pub(super) fn apply_record_outbox_event(
     if event.event_type == contracts::security_shield::RANSOMWARE_EVENT {
         shield::increment_suspected_alerts_in_tx(tx, &mut delta)?;
     }
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, event, created_at_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, event, created_at_ms)?;
     meta.revision = meta.revision.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
@@ -88,7 +88,7 @@ pub(super) fn apply_set_scrub_iops(
             iops_limit: config.iops_limit,
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
     meta.domain_revisions.limits = meta.domain_revisions.limits.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)
@@ -130,7 +130,7 @@ pub(super) fn apply_set_rebalance_throttle(
             mbps: config.mbps,
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
     meta.domain_revisions.limits = meta.domain_revisions.limits.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)

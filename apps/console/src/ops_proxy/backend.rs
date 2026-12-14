@@ -320,7 +320,9 @@ mod tests {
         ));
         assert!(is_503(svc.list_outbox(0, 10).unwrap_err()));
         assert!(is_503(svc.hooks().list_hooks().unwrap_err()));
-        assert!(is_503(svc.hooks().list_hook_dlq().unwrap_err()));
+        assert!(is_503(
+            svc.hooks().list_hook_dlq(Default::default()).unwrap_err()
+        ));
 
         // Test-only InMemoryOpsBackend round-trips cleanly when wired explicitly.
         let mem = Arc::new(InMemoryOpsBackend::new(test_provider()));

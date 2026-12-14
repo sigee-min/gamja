@@ -1,3 +1,4 @@
+import { Pager } from '@/components/shared/CursorPager';
 import * as React from 'react';
 import { loadBackupSchedules } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
@@ -61,7 +62,9 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const hooks = useResource(async (options) => (await getHooks(options)).hooks ?? [], [], {
     pollKey: refreshKey,
   });
-  const dlq = useResource(async (options) => (await getHookDlq(options)).entries ?? [], [], {
+  const [cursor, setCursor] = React.useState<string>();
+  const dlq = useResource((options) => getHookDlq(options, cursor), [cursor], {
+    key: cursor ?? '',
     pollKey: refreshKey,
   });
   const events = useResource(
@@ -141,7 +144,8 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
 
       <TabsContent value="dlq" className="space-y-4">
         <ResourceNotice subject={t('automation.subject_dlq')} resource={dlq} />
-        <DlqTab dlq={dlq.data ?? []} csrfToken={csrfToken} onReload={reloadAll} />
+        <Pager page={cursor} next={dlq.data?.next_cursor ?? undefined} go={setCursor} />
+        <DlqTab dlq={dlq.data?.entries ?? []} csrfToken={csrfToken} onReload={reloadAll} />
       </TabsContent>
 
       <TabsContent value="dr" className="space-y-4">

@@ -422,6 +422,38 @@ impl<E> HookDlqEntry<E> {
     }
 }
 
+/// Only the event identity is retained in the list index. Replay reads the durable body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEventSummary {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+}
+
+impl From<CloudEvent> for HookEventSummary {
+    fn from(event: CloudEvent) -> Self {
+        Self {
+            id: event.id,
+            event_type: event.event_type,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HookDlqQuery {
+    pub cursor: Option<String>,
+    pub hook_prefix: String,
+    pub entry_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct HookDlqPage {
+    pub entries: Vec<HookDlqEntry<HookEventSummary>>,
+    pub next_cursor: Option<String>,
+}
+
 /// Sequenced transactional outbox record pairing a monotonically increasing sequence with an event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

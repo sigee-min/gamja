@@ -357,7 +357,7 @@ async fn term_change_fences_retries_and_queued_targets_then_resumes() {
         transfer
     );
     assert!(result.is_err());
-    assert!(eng.store().list_hook_dlq().unwrap().is_empty());
+    assert!(eng.store().test_dlq_payloads().unwrap().is_empty());
     assert!(eng.store().hook_record_pinned(records[0].seq));
     // Close the old endpoint. Any retry or newly admitted sibling would
     // have left another connection in the accept queue.

@@ -224,7 +224,23 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         }
         hook_outcomes.insert(target, ());
     }
-    let hook_dlq = HOOK_DLQ_TABLE.load_arc_map(tx, |e: &HookDlqEntry| e.entry_id.as_str())?;
+    let mut hook_dlq = PersistentMap::<Arc<str>, _>::new();
+    let mut dlq_bytes = 0;
+    for row in tx.open_table(HOOK_DLQ_TABLE.def())?.iter()? {
+        let (k, v) = row?;
+        dlq_bytes += k.value().len() + v.value().len();
+        let entry: HookDlqEntry<contracts::events::HookEventSummary> =
+            serde_json::from_slice(v.value())
+                .map_err(|_| model::Error::Corruption("corrupt hook_dlq record".into()))?;
+        if k.value() != entry.entry_id.as_bytes() {
+            return Err(model::Error::Corruption("invalid dead letter key".into()));
+        }
+        hook_dlq.insert(
+            Arc::from(entry.entry_id.as_str()),
+            super::ops::summary(entry),
+        );
+    }
+
     let quotas = TENANT_QUOTAS_TABLE.load_arc_map(tx, |q: &TenantQuota| q.tenant_id.as_str())?;
     let ilm_policies = ILM_POLICIES_TABLE.load_arc_map(tx, |p: &IlmPolicy| p.policy_id.as_str())?;
     let snapshot_schedules =
@@ -232,10 +248,16 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
 
     Ok(OpsSnapshot {
         outbox,
+        enabled_hooks: hooks.values().filter(|h| h.hook.enabled).count(),
         hooks,
         hook_batch,
         hook_outcomes,
+        dlq_order: hook_dlq
+            .iter()
+            .map(|(id, e)| (Arc::from(format!("{}/{id}", e.hook_id)), id.clone()))
+            .collect(),
         hook_dlq,
+        dlq_bytes,
         quotas,
         ilm_policies,
         snapshot_schedules,

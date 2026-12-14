@@ -1,20 +1,33 @@
 use super::{PersistentMap, delta_helpers::apply_arc_map_delta};
 use crate::store::{HookRegistration, HookTarget, MAX_OUTBOX_EVENTS};
 use contracts::{
-    events::{HookDlqEntry, OutboxEventRecord},
+    events::{HookDlqEntry, HookEventSummary, OutboxEventRecord},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 use std::sync::Arc;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
+
+// Bound diagnostic previews in both delta and cold-load indexes. Raw replay
+// reads the complete error and event from the authoritative row.
+pub(super) fn summary(
+    mut entry: HookDlqEntry<HookEventSummary>,
+) -> Arc<HookDlqEntry<HookEventSummary>> {
+    model::text::truncate_utf8_in_place(&mut entry.last_error, 4096);
+    entry.last_error.shrink_to_fit();
+    Arc::new(entry)
+}
 
 /// Operational policies, event outbox/hooks, and runtime limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshot {
     pub(in crate::store) hook_batch: PersistentMap<u64, Arc<OutboxEventRecord>>,
     pub(in crate::store) outbox: PersistentMap<u64, Arc<OutboxEventRecord>>,
+    pub(in crate::store) enabled_hooks: usize,
     pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookRegistration>>,
     pub(in crate::store) hook_outcomes: PersistentMap<HookTarget, ()>,
-    pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry>>,
+    pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry<HookEventSummary>>>,
+    pub(in crate::store) dlq_order: PersistentMap<Arc<str>, Arc<str>>,
+    pub(in crate::store) dlq_bytes: usize,
     pub(in crate::store) quotas: PersistentMap<Arc<str>, Arc<TenantQuota>>,
     pub(in crate::store) ilm_policies: PersistentMap<Arc<str>, Arc<IlmPolicy>>,
     pub(in crate::store) snapshot_schedules: PersistentMap<Arc<str>, Arc<SnapshotSchedule>>,
@@ -30,7 +43,8 @@ pub(in crate::store) struct OpsSnapshotDelta {
     pub(in crate::store) hook_changes: Vec<(String, Option<HookRegistration>)>,
     pub(in crate::store) hook_outcomes: Vec<HookTarget>,
     pub(in crate::store) completed_through: u64,
-    pub(in crate::store) dlq_changes: Vec<(String, Option<HookDlqEntry>)>,
+    pub(in crate::store) dlq_changes: Vec<(String, Option<HookDlqEntry<HookEventSummary>>)>,
+    pub(in crate::store) dlq_bytes: Option<usize>,
     pub(in crate::store) upsert_quotas: Vec<TenantQuota>,
     pub(in crate::store) upsert_ilm_policies: Vec<IlmPolicy>,
     pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
@@ -45,6 +59,7 @@ impl OpsSnapshotDelta {
         self.hook_changes.extend(other.hook_changes);
         self.hook_outcomes.extend(other.hook_outcomes);
         self.completed_through = self.completed_through.max(other.completed_through);
+        self.dlq_bytes = other.dlq_bytes.or(self.dlq_bytes);
         self.dlq_changes.extend(other.dlq_changes);
         self.upsert_quotas.extend(other.upsert_quotas);
         self.upsert_ilm_policies.extend(other.upsert_ilm_policies);
@@ -65,7 +80,15 @@ impl OpsSnapshot {
                 self.outbox.pop_first();
             }
         }
-        apply_changes(&mut self.hooks, delta.hook_changes);
+        for (id, next) in delta.hook_changes {
+            let previous = if let Some(next) = next {
+                self.enabled_hooks += usize::from(next.hook.enabled);
+                self.hooks.insert(id.into(), Arc::new(next))
+            } else {
+                self.hooks.remove(id.as_str())
+            };
+            self.enabled_hooks -= usize::from(previous.is_some_and(|r| r.hook.enabled));
+        }
         for rec in delta.pinned {
             self.hook_batch.insert(rec.seq, rec);
         }
@@ -86,7 +109,21 @@ impl OpsSnapshot {
         {
             self.hook_outcomes.pop_first();
         }
-        apply_changes(&mut self.hook_dlq, delta.dlq_changes);
+        if let Some(bytes) = delta.dlq_bytes {
+            self.dlq_bytes = bytes;
+        }
+        for (id, value) in delta.dlq_changes {
+            if let Some(prev) = self.hook_dlq.remove(id.as_str()) {
+                self.dlq_order
+                    .remove(format!("{}/{id}", prev.hook_id).as_str());
+            }
+            if let Some(entry) = value {
+                let id: Arc<str> = id.into();
+                self.dlq_order
+                    .insert(format!("{}/{id}", entry.hook_id).into(), id.clone());
+                self.hook_dlq.insert(id, summary(entry));
+            }
+        }
         apply_arc_map_delta(&mut self.quotas, delta.upsert_quotas, Vec::new(), |q| {
             q.tenant_id.as_str()
         });
@@ -114,17 +151,5 @@ impl OpsSnapshot {
             Vec::new(),
             |r| r.target.as_str(),
         );
-    }
-}
-
-// A single Raft batch may delete and recreate the same registration, or
-// consume a dead letter just created by a completion. Preserve apply order.
-fn apply_changes<T>(map: &mut PersistentMap<Arc<str>, Arc<T>>, changes: Vec<(String, Option<T>)>) {
-    for (id, value) in changes {
-        if let Some(value) = value {
-            map.insert(id.into(), Arc::new(value));
-        } else {
-            map.remove(id.as_str());
-        }
     }
 }

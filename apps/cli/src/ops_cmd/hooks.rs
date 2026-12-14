@@ -15,7 +15,7 @@ const HOOK_USAGE: &str = "Usage:
   gamja hook add --id <id> --name <name> --url <url> [--preset webhook|slack|discord|teams|pagerduty|opsgenie] [--secret <val>] [--dedup-secs <n>] [--min-severity info|warning|critical] [--event-type <pat>]... [--subject <pat>]... [--disabled]
   gamja hook delete <hook-id>
   gamja hook test <hook-id>
-  gamja hook dlq
+  gamja hook dlq [--cursor <cursor>]
   gamja hook replay <entry-id>";
 
 pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -35,7 +35,17 @@ pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
             let hook_id = text(id_os)?;
             format.present(&ctrl.test_hook(hook_id)?)
         }
-        [sub] if sub == "dlq" => format.present(&ctrl.list_hook_dlq()?),
+        [sub, rest @ ..] if sub == "dlq" => {
+            let cursor = match rest {
+                [] => None,
+                [flag, id] if flag == "--cursor" => Some(text(id)?.to_owned()),
+                _ => return Err(Error::InvalidArgument(HOOK_USAGE.into())),
+            };
+            format.present(&ctrl.list_hook_dlq(contracts::events::HookDlqQuery {
+                cursor,
+                ..Default::default()
+            })?)
+        }
         [sub, rest @ ..] if sub == "replay" => {
             if let [entry_os] = rest {
                 return format.present(&ctrl.replay_hook_dlq(text(entry_os)?)?);

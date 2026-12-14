@@ -21,7 +21,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
     let meta = store.raft_meta();
     let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
-    let dlq = store.list_hook_dlq()?;
+    let dlq = store.hook_dlq_count();
     let mut checks = Vec::new();
 
     let quorum_ok = consensus.has_active_quorum();
@@ -120,13 +120,13 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
     checks.push(DoctorCheckItem {
         id: "events.hook_dlq".into(),
         category: "events".into(),
-        status: if dlq.is_empty() {
+        status: if dlq == 0 {
             DoctorCheckStatus::Pass
         } else {
             DoctorCheckStatus::Warn
         },
-        summary: format!("dlq_entries={}", dlq.len()),
-        remediation: (!dlq.is_empty())
+        summary: format!("dlq_entries={}", dlq),
+        remediation: (dlq != 0)
             .then(|| "Replay failed webhook deliveries via /v1/ctrl/hooks/dlq/replay".to_owned()),
     });
 

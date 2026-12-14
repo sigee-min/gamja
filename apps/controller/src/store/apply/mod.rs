@@ -122,18 +122,19 @@ fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
 
 #[derive(Clone, Copy)]
 pub(super) struct ApplyContext<'a> {
-    // O(1) structural clone of the applied snapshot plus pins created by
-    // earlier commands in this transaction. The cursor excludes retired pins.
+    // Both projections start at the committed snapshot and track earlier
+    // commands in this transaction, including removals.
+    dlq_bytes: &'a std::cell::Cell<usize>,
     hook_batch: &'a std::cell::RefCell<super::snapshot::PersistentMap<u64, Arc<OutboxEventRecord>>>,
     pub(super) hook_identity_version: u8,
-    pub(super) allow_loopback_hooks: bool,
+    pub(super) loopback_admitted: bool,
     pub(super) max_dedup_entries: usize,
 }
 
 pub(super) fn apply_locked(
     db: &Database,
     snapshot: &ArcSwap<ControllerReadSnapshot>,
-    outbox_tx: &tokio::sync::broadcast::Sender<OutboxEventRecord>,
+    outbox_tx: &tokio::sync::broadcast::Sender<u64>,
     guard: &mut StoreInner,
     target_commit: u64,
 ) -> Result<Vec<(u64, ApplyOutcome)>> {
@@ -159,15 +160,18 @@ pub(super) fn apply_locked(
         let LoggedCommand {
             command: cmd,
             hook_identity_version,
+            loopback_admitted,
         } = LoggedCommand::<ControllerCommand>::CODEC.decode(&entry.payload)?;
         if hook_identity_version > 1 {
             return Err(Error::Corruption("unknown hook identity version".into()));
         }
         let hook_batch = std::cell::RefCell::new(snapshot.load().ops.hook_batch.clone());
+        let dlq_bytes = std::cell::Cell::new(snapshot.load().ops.dlq_bytes);
         let ctx = ApplyContext {
+            dlq_bytes: &dlq_bytes,
             hook_batch: &hook_batch,
             hook_identity_version,
-            allow_loopback_hooks: guard.allow_loopback_hooks,
+            loopback_admitted,
             max_dedup_entries: guard.max_dedup_entries,
         };
 
@@ -183,7 +187,7 @@ pub(super) fn apply_locked(
             ControllerCommand::Batch { .. } | ControllerCommand::Deduplicated(_)
         );
         let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd, ctx)?;
-        let outbox_events = delta.ops.outbox_events.clone();
+        let prior_head = pre_apply_meta.outbox_head_seq;
         if is_top_level_leaf && matches!(outcome, ApplyOutcome::Rejected { .. }) {
             // Structural rollback guarantee: discard any staged writes in `tx` and commit only
             // the advanced Raft applied cursor with unmodified state-machine metadata.
@@ -210,8 +214,8 @@ pub(super) fn apply_locked(
         guard.meta = next_meta;
         let next_snap = snapshot.load().apply_delta(&guard.meta, &guard.log, delta);
         snapshot.store(Arc::new(next_snap));
-        for evt in outbox_events {
-            let _ = outbox_tx.send(evt);
+        for prev in prior_head..guard.meta.outbox_head_seq {
+            let _ = outbox_tx.send(prev + 1);
         }
         results.push((next_order, outcome));
     }

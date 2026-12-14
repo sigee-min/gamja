@@ -10,7 +10,8 @@ import {
   testUserWebhook,
   upsertUserWebhook,
 } from '@/lib/api';
-import type { HookConfig, HookDlqEntry, HookPreset } from '@/lib/types';
+import type { HookConfig, HookPreset } from '@/lib/types';
+import { replayHookPages } from '@/lib/replayHookPages';
 import { t } from '@/lib/i18n';
 
 export interface CreateUserWebhookInput {
@@ -36,13 +37,12 @@ async function loadOptionalWebhooks(): Promise<HookConfig[]> {
   }
 }
 
-async function loadOptionalWebhookDlq(): Promise<HookDlqEntry[]> {
+async function loadOptionalWebhookDlq(cursor?: string): ReturnType<typeof getUserWebhookDlq> {
   try {
-    const res = await getUserWebhookDlq();
-    return res.entries ?? [];
+    return await getUserWebhookDlq(undefined, cursor);
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
-      return [];
+      return { entries: [] };
     }
     throw err;
   }
@@ -56,7 +56,10 @@ export function useUserWebhooks(csrfToken: string) {
   const [saving, setSaving] = React.useState(false);
 
   const hooksResource = useResource<HookConfig[]>(loadOptionalWebhooks, []);
-  const dlqResource = useResource<HookDlqEntry[]>(loadOptionalWebhookDlq, []);
+  const [cursor, setCursor] = React.useState<string>();
+  const dlqResource = useResource(() => loadOptionalWebhookDlq(cursor), [cursor], {
+    key: cursor ?? '',
+  });
 
   const loadAll = React.useCallback(async () => {
     await Promise.all([hooksResource.reload(), dlqResource.reload()]);
@@ -217,30 +220,31 @@ export function useUserWebhooks(csrfToken: string) {
   );
 
   const replayAll = React.useCallback(async () => {
-    const entries = dlqResource.data ?? [];
+    const entries = dlqResource.data?.entries ?? [];
     if (entries.length === 0 || replayingAll) return;
     setReplayingAll(true);
-    let okCount = 0;
-    let errCount = 0;
-    for (const entry of entries) {
-      try {
-        await replayUserWebhookDlq(entry.entry_id, csrfToken);
-        okCount += 1;
-      } catch {
-        errCount += 1;
-      }
+    try {
+      const { succeeded, failed } = await replayHookPages(
+        (cursor) => getUserWebhookDlq(undefined, cursor),
+        (id) => replayUserWebhookDlq(id, csrfToken),
+      );
+      toast(
+        t('webhooks.replay_finished', { ok: succeeded, failed }),
+        failed > 0 ? 'warning' : 'success',
+      );
+    } catch (err) {
+      toastFailure(toast, t('webhooks.replay_failed'), err);
+    } finally {
+      await loadAll();
+      setReplayingAll(false);
     }
-    toast(
-      t('webhooks.replay_finished', { ok: okCount, failed: errCount }),
-      errCount > 0 ? 'warning' : 'success',
-    );
-    await loadAll();
-    setReplayingAll(false);
   }, [csrfToken, dlqResource.data, loadAll, replayingAll, toast]);
 
   return {
     hooksResource,
     dlqResource,
+    cursor,
+    setCursor,
     busyHookId,
     busyDlqId,
     replayingAll,
