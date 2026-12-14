@@ -372,6 +372,8 @@ pub(super) fn pump_reader_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
 
     #[tokio::test]
     async fn current_thread_stream_read_wakes_without_polling_and_preserves_rx_on_wouldblock() {
@@ -436,68 +438,75 @@ mod tests {
         Ok(())
     }
 
+    struct BufferGuard(Arc<AtomicBool>);
+
+    impl Drop for BufferGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct LifetimeToken {
+        buffer_dropped: Arc<AtomicBool>,
+        completion: Option<oneshot::Sender<bool>>,
+    }
+
+    impl Drop for LifetimeToken {
+        fn drop(&mut self) {
+            // Snapshot the order here. A later buffer drop cannot repair an early release.
+            let dropped = self.buffer_dropped.load(Ordering::Acquire);
+            let _ = self.completion.take().unwrap().send(dropped);
+        }
+    }
+
+    fn observe_release() -> (BufferGuard, Arc<LifetimeToken>, oneshot::Receiver<bool>) {
+        let buffer = BufferGuard(Arc::new(AtomicBool::new(false)));
+        let (tx, rx) = oneshot::channel();
+        let token = Arc::new(LifetimeToken {
+            buffer_dropped: buffer.0.clone(),
+            completion: Some(tx),
+        });
+        (buffer, token, rx)
+    }
+
+    #[tokio::test]
+    async fn release_before_first_poll_retains_the_observed_drop_order() {
+        let (buffer, token, released) = observe_release();
+        drop(token);
+        drop(buffer);
+        assert!(!released.await.expect("missing early release observation"));
+
+        let (buffer, token, released) = observe_release();
+        drop(buffer);
+        drop(token);
+        assert!(released.await.expect("missing release observation"));
+    }
+
     #[tokio::test]
     async fn spawn_on_rpc_aborts_on_drop_and_releases_lifetime_token_after_future_drops() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        let (buffer, token, released) = observe_release();
+        let (started_tx, started) = oneshot::channel();
+        let call = tokio::spawn(scope_rpc_lifetime(
+            token,
+            spawn_on_rpc(async move {
+                let _buffer = buffer;
+                started_tx.send(()).unwrap();
+                std::future::pending::<Result<()>>().await
+            }),
+        ));
 
-        struct OrderGuard {
-            flag: Arc<AtomicBool>,
-            must_see_true: Option<Arc<AtomicBool>>,
-            notify: Arc<tokio::sync::Notify>,
-        }
-        impl Drop for OrderGuard {
-            fn drop(&mut self) {
-                if let Some(ref prev) = self.must_see_true {
-                    assert!(
-                        prev.load(Ordering::Acquire),
-                        "lifetime token dropped before RPC future finished dropping its buffers"
-                    );
-                }
-                self.flag.store(true, Ordering::Release);
-                self.notify.notify_waiters();
+        started.await.expect("RPC dropped before start");
+        // Poll the receiver before triggering cancellation on the caller runtime.
+        let (observed, ()) = tokio::join!(biased;
+            released,
+            async {
+                call.abort();
+                assert!(call.await.unwrap_err().is_cancelled());
             }
-        }
-
-        let fut_dropped = Arc::new(AtomicBool::new(false));
-        let token_dropped = Arc::new(AtomicBool::new(false));
-        let token_notify = Arc::new(tokio::sync::Notify::new());
-        let started = Arc::new(tokio::sync::Notify::new());
-
-        let token = Arc::new(OrderGuard {
-            flag: Arc::clone(&token_dropped),
-            must_see_true: Some(Arc::clone(&fut_dropped)),
-            notify: Arc::clone(&token_notify),
-        });
-        let fut_guard = OrderGuard {
-            flag: Arc::clone(&fut_dropped),
-            must_see_true: None,
-            notify: Arc::new(tokio::sync::Notify::new()),
-        };
-        let started_tx = Arc::clone(&started);
-
-        let call = tokio::spawn(async move {
-            scope_rpc_lifetime(
-                token,
-                spawn_on_rpc(async move {
-                    let _buf_guard = fut_guard;
-                    started_tx.notify_one();
-                    std::future::pending::<Result<()>>().await
-                }),
-            )
-            .await
-        });
-
-        started.notified().await;
-        call.abort();
-        let _ = call.await;
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !token_dropped.load(Ordering::Acquire) {
-                token_notify.notified().await;
-            }
-        })
-        .await
-        .expect("aborted RPC task must drop future and release lifetime token");
-        assert!(fut_dropped.load(Ordering::Acquire));
+        );
+        assert!(
+            observed.expect("lifetime token closed without reporting cleanup"),
+            "lifetime token released before the RPC buffer dropped"
+        );
     }
 }
