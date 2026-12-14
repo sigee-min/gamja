@@ -1598,6 +1598,7 @@ async fn mock_sqs(
                 .await;
             let (status, resp_body) = match signature {
                 Ok((key, _)) if key.starts_with("ASIA") => {
+                    assert_eq!(parts.headers[amz::TARGET], "AmazonSQS.SendMessage");
                     let token = parts
                         .headers
                         .get(amz::SECURITY_TOKEN)

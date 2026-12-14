@@ -7,11 +7,10 @@ use crate::{
 };
 use auth::TemporaryCredentials;
 use bytes::{BufMut, Bytes};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use serde_json::Value;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
-const X_AMZ_TARGET: HeaderName = HeaderName::from_static("x-amz-target");
 const JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/x-amz-json-1.0");
 
 pub(super) async fn json_call(
@@ -25,7 +24,7 @@ pub(super) async fn json_call(
 ) -> FunctionResult<InternalCallResponse> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, JSON_CONTENT_TYPE);
-    headers.insert(X_AMZ_TARGET, target);
+    headers.insert(contracts::headers::amz::TARGET, target);
     let req = InternalCallRequest {
         service,
         method: Method::POST,
