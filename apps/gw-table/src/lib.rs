@@ -92,7 +92,8 @@ impl AsyncGateway for TableGatewayNode {
     }
 
     fn exit_future(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        self.exit_future()
+        self.lifecycle
+            .exit_future("Table HTTP listener stopped unexpectedly")
     }
 
     fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {
