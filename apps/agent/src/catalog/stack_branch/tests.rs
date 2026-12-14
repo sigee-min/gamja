@@ -1981,6 +1981,69 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
 }
 
 #[test]
+fn placement_uses_catalog_bindings_and_keeps_fallback_out_of_stack_plans() -> Result<()> {
+    use MemberService::*;
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("photos");
+    let old = fx.create_kv_table("orders");
+    fx.create_vector_table("vectors");
+    let check = |kind, name: &str| -> Result<()> {
+        let member = fx
+            .stack
+            .resolve_existing_member(&MemberSpec::new(kind, name))?;
+        let scope = super::saga::member_scope(kind, name);
+        assert_eq!(
+            member.shard_id,
+            fx.branch_router.shard_for_scope(&scope)?.shard_id
+        );
+        Ok(())
+    };
+    check(S3, "photos")?;
+    check(Table, "orders")?;
+    check(Vector, "vectors")?;
+    fx.table_router.delete_table(old)?;
+    for (service, name) in [(S3, "dataset-123"), (Table, "orders"), (Vector, "missing")] {
+        let scope = super::saga::member_scope(service, name);
+        fx.branch_router.shard_for_scope(&scope)?;
+        assert!(matches!(
+            fx.stack
+                .resolve_existing_member(&MemberSpec::new(service, name)),
+            Err(StackBranchError::MemberNotFound { .. })
+        ));
+    }
+    assert_ne!(fx.create_kv_table("orders"), old);
+    check(Table, "orders")?;
+    assert!(matches!(
+        fx.stack
+            .resolve_existing_member(&MemberSpec::new(Kv, "unknown")),
+        Err(StackBranchError::UnsupportedService(Kv))
+    ));
+    let (stack, _db) = operations::sql_stack(
+        fx.router.clone(),
+        fx.slab.clone(),
+        fx.tables(),
+        fx.catalog.clone(),
+        &fx.clock,
+    );
+    let session = contracts::rdb::RdbSessionContext::default();
+    let (_, owner) = stack
+        .branch_router
+        .database_port(&session)?
+        .stack_identity(&session.database)?;
+    let sql = stack.resolve_existing_member(&MemberSpec::new(Rdb, &session.database))?;
+    assert_eq!(
+        fx.router.shard_by_id(sql.shard_id).unwrap().store_id(),
+        owner
+    );
+    assert!(
+        stack
+            .resolve_existing_member(&MemberSpec::new(Rdb, "missing"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn finding8_member_identity_persisted_and_verified_across_recovery() {
     let mut fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("id-photos");

@@ -229,63 +229,37 @@ impl StackBranchService {
         &self,
         spec: &MemberSpec,
     ) -> StackBranchResult<ResolvedMember> {
+        let missing = || StackBranchError::MemberNotFound {
+            service: spec.service,
+            resource: spec.resource.clone(),
+        };
         match spec.service {
             MemberService::S3 => {
-                let dataset = match self.catalog.bucket(&spec.resource) {
-                    Ok(ds) => ds,
-                    Err(Error::NotFound) => {
-                        return Err(StackBranchError::MemberNotFound {
-                            service: spec.service,
-                            resource: spec.resource.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        return Err(StackBranchError::Internal(format!(
-                            "lookup bucket '{}': {err}",
-                            spec.resource
-                        )));
-                    }
-                };
-                let shard = self
+                let (dataset, shard) = self
                     .branch_router
-                    .router()
-                    .shard_for_dataset_healthy(dataset)
-                    .map_err(|e| StackBranchError::Internal(format!("bucket shard: {e}")))?;
+                    .bucket_placement(&spec.resource)
+                    .map_err(cut_error)?
+                    .ok_or_else(missing)?;
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
                     resource_id: ResourceId::Dataset(dataset),
                 })
             }
             MemberService::Table | MemberService::Vector => {
-                let table_name = TableName::parse(&spec.resource).map_err(|e| {
+                let name = TableName::parse(&spec.resource).map_err(|e| {
                     StackBranchError::InvalidArgument(format!(
                         "invalid table name '{}': {e}",
                         spec.resource
                     ))
                 })?;
-                let schema = match self.table_router.get_table_schema_by_name(&table_name) {
-                    Ok(s) => s,
-                    Err(Error::NotFound) => {
-                        return Err(StackBranchError::MemberNotFound {
-                            service: spec.service,
-                            resource: spec.resource.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        return Err(StackBranchError::Internal(format!(
-                            "lookup table '{}': {err}",
-                            spec.resource
-                        )));
-                    }
-                };
-                let shard = self
+                let (id, shard) = self
                     .branch_router
-                    .router()
-                    .shard_for_key_healthy(&schema.id.0.to_be_bytes())
-                    .map_err(|e| StackBranchError::Internal(format!("table shard: {e}")))?;
+                    .table_placement(&name)
+                    .map_err(cut_error)?
+                    .ok_or_else(missing)?;
                 Ok(ResolvedMember {
                     shard_id: shard.shard_id,
-                    resource_id: ResourceId::Table(schema.id),
+                    resource_id: ResourceId::Table(id),
                 })
             }
             MemberService::Rdb => {

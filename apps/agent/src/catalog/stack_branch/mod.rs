@@ -73,7 +73,6 @@ pub(crate) type SagaFaultHook = Arc<dyn Fn(SagaFaultPoint<'_>) -> SagaFaultActio
 pub struct StackBranchService {
     pub(super) branch_router: Arc<MicroStoreBranchRouter>,
     pub(super) catalog: Arc<Catalog>,
-    pub(super) table_router: Arc<MicroStoreTableRouter>,
     registry: StackRegistry,
     pub(super) clock: Arc<dyn Clock>,
     #[cfg(test)]
@@ -101,12 +100,7 @@ impl StackBranchService {
         Self {
             branch_router: deps.branch_router,
             catalog: deps.catalog,
-            registry: StackRegistry::new(
-                deps.table_port,
-                deps.ensure_port,
-                deps.table_router.clone(),
-            ),
-            table_router: deps.table_router,
+            registry: StackRegistry::new(deps.table_port, deps.ensure_port, deps.table_router),
             clock: Arc::new(SystemClock),
             #[cfg(test)]
             fault_hook: None,
