@@ -122,9 +122,11 @@ impl TableEngine {
         let keys = LireKeys::new(table, index)?;
         let releases = keys::spfresh_dir_release_prefix(table, index)?;
         let limits = self.store.limits();
+        // Keep the scan page across commits even when the journal budget
+        // allows only a fraction of the page in one transaction.
+        let scan_limit = (limits.write_limit().operations / 4).clamp(1, volume::tree::MAX_SCAN);
         // Each replay entry installs a live value and deletes its redo key.
-        let limit = (self.lire_op_limit(limits.write_limit().operations / 2) / 2)
-            .clamp(1, volume::tree::MAX_SCAN);
+        let replay_limit = (self.lire_op_limit(limits.write_limit().operations / 2) / 2).max(1);
         let bytes = limits.max_transfer_bytes.min(limits.write_limit().bytes) / 2;
         self.invalidate_spfresh_index(table, index);
         // Exclusive posting access keeps the log immutable except for our
@@ -140,7 +142,7 @@ impl TableEngine {
                 let next = self
                     .store
                     .snapshot()?
-                    .scan_prefix(&keys.prefix, None, limit)?;
+                    .scan_prefix(&keys.prefix, None, scan_limit)?;
                 #[cfg(test)]
                 VISITED.set(VISITED.get() + next.entries.len());
                 offset = 0;
@@ -153,7 +155,7 @@ impl TableEngine {
                     return tx.delete(&keys::lire_commit_key(table)?);
                 }
                 let mut retired = Vec::new();
-                for (key, value) in &entries[offset..] {
+                for (key, value) in entries[offset..].iter().take(replay_limit) {
                     if !tx.is_empty()
                         && tx.estimated_tkv1_bytes() + key.len() * 2 + value.len() + 64 >= bytes
                     {
