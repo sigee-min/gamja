@@ -13,6 +13,7 @@ mod ddl_generation;
 pub mod gc_roots;
 #[cfg(test)]
 mod history_backfill_tests;
+mod hot_cache;
 pub mod hybrid;
 pub mod hybrid_search;
 pub(crate) mod kv_retirement;

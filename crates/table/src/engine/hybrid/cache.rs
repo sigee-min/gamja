@@ -4,6 +4,7 @@ use crate::{
     engine::{
         CowMap, TableEngine,
         codec::decode_raw_or_slab,
+        hot_cache::HotCache,
         hybrid::codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_mv_doc_tokens,
             decode_payload_doc, decode_sparse_bucket, to_bm25_params, to_mv_compression,
@@ -16,8 +17,7 @@ use crate::{
 use contracts::table::{
     MultiVectorIndexSpec, SparseIndexSpec, SparseMetric, TableId, TableKey, TableSchema,
 };
-use model::Error;
-use model::{CachePadded, ClockCache, Result};
+use model::{Error, Result};
 use parking_lot::{RwLock, RwLockReadGuard};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -32,7 +32,6 @@ use volume::Snapshot;
 /// Maximum number of decoded hot sparse buckets retained per [`CachedSparseIndex`].
 /// Bounds resident posting-list memory on large BM25 corpora via CLOCK (Second-Chance) eviction.
 pub(crate) const MAX_HOT_SPARSE_BUCKETS: usize = 16;
-const HOT_SPARSE_SHARDS: usize = 16;
 
 pub(crate) struct PayloadIndexState {
     pub version: u64,
@@ -47,94 +46,6 @@ pub(crate) struct CachedPayloadIndex {
 
 pub(crate) type HotSparseBucket = Arc<BTreeMap<u32, Arc<PostingList>>>;
 
-#[inline]
-fn hot_sparse_shard_index(bucket_id: u32, mask: usize) -> usize {
-    let mixed = bucket_id ^ (bucket_id >> 8) ^ (bucket_id >> 16);
-    (mixed as usize) & mask
-}
-
-pub(crate) struct HotSparseBuckets {
-    max_buckets: usize,
-    shard_mask: usize,
-    shards: [CachePadded<RwLock<ClockCache<u32, HotSparseBucket>>>; HOT_SPARSE_SHARDS],
-}
-
-impl HotSparseBuckets {
-    pub(crate) fn new() -> Self {
-        Self::with_capacity(MAX_HOT_SPARSE_BUCKETS)
-    }
-
-    pub(crate) fn with_capacity(max_buckets: usize) -> Self {
-        let use_multi = max_buckets >= HOT_SPARSE_SHARDS;
-        let shard_mask = if use_multi { HOT_SPARSE_SHARDS - 1 } else { 0 };
-        let shards = if max_buckets == 0 {
-            std::array::from_fn(|_| CachePadded::new(RwLock::new(ClockCache::new(1))))
-        } else if use_multi {
-            let base = max_buckets / HOT_SPARSE_SHARDS;
-            let rem = max_buckets % HOT_SPARSE_SHARDS;
-            std::array::from_fn(|idx| {
-                CachePadded::new(RwLock::new(ClockCache::new(base + usize::from(idx < rem))))
-            })
-        } else {
-            std::array::from_fn(|idx| {
-                let cap = if idx == 0 { max_buckets } else { 1 };
-                CachePadded::new(RwLock::new(ClockCache::new(cap)))
-            })
-        };
-        Self {
-            max_buckets,
-            shard_mask,
-            shards,
-        }
-    }
-
-    #[inline]
-    fn shard(&self, bucket_id: u32) -> &RwLock<ClockCache<u32, HotSparseBucket>> {
-        &self.shards[hot_sparse_shard_index(bucket_id, self.shard_mask)]
-    }
-
-    pub(crate) fn get(&self, bucket_id: u32) -> Option<HotSparseBucket> {
-        if self.max_buckets == 0 {
-            return None;
-        }
-        self.shard(bucket_id).read().get(&bucket_id).cloned()
-    }
-
-    pub(crate) fn insert_if_absent(
-        &self,
-        bucket_id: u32,
-        bucket: HotSparseBucket,
-    ) -> HotSparseBucket {
-        if self.max_buckets == 0 {
-            return bucket;
-        }
-        let mut cache = self.shard(bucket_id).write();
-        if let Some(existing) = cache.get(&bucket_id) {
-            return Arc::clone(existing);
-        }
-        cache.insert(bucket_id, Arc::clone(&bucket));
-        bucket
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        if self.max_buckets == 0 {
-            return 0;
-        }
-        (0..=self.shard_mask)
-            .map(|idx| self.shards[idx].read().len())
-            .sum()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains_bucket(&self, bucket_id: u32) -> bool {
-        if self.max_buckets == 0 {
-            return false;
-        }
-        self.shard(bucket_id).read().get(&bucket_id).is_some()
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static SPARSE_LENGTH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -148,7 +59,7 @@ pub(crate) struct CachedSparseIndex {
     pub doc_count: u64,
     pub doc_lens: DocLenTable,
     pub cold_manifest: Option<Arc<ColdSparseManifest>>,
-    hot_buckets: HotSparseBuckets,
+    hot_buckets: HotCache<HotSparseBucket>,
 }
 
 impl CachedSparseIndex {
@@ -349,7 +260,7 @@ impl TableEngine {
             doc_count: meta.doc_count,
             doc_lens,
             cold_manifest,
-            hot_buckets: HotSparseBuckets::new(),
+            hot_buckets: HotCache::new(MAX_HOT_SPARSE_BUCKETS, MAX_HOT_SPARSE_BUCKETS),
         });
         Ok(self.vector_registry.sparse_indexes().insert_unless(
             (table_id, sidx_id),
@@ -488,7 +399,7 @@ mod tests {
             doc_count: 1,
             doc_lens: DocLenTable::from_iter([(7, 10)]),
             cold_manifest: cold,
-            hot_buckets: HotSparseBuckets::new(),
+            hot_buckets: HotCache::new(MAX_HOT_SPARSE_BUCKETS, MAX_HOT_SPARSE_BUCKETS),
         }
     }
 
@@ -537,28 +448,23 @@ mod tests {
 
     #[test]
     fn sparse_hot_clock_sharding_and_cold_cache_hit() -> Result<()> {
-        // 1. Hot CLOCK eviction + 16-shard alignment + concurrent fill.
+        // 1. Hot CLOCK eviction and concurrent fill.
         let (b0, b1, b2) = (bucket(0), bucket(1), bucket(2));
-        let dis = HotSparseBuckets::with_capacity(0);
+        let dis = HotCache::new(0, 0);
         assert!(Arc::ptr_eq(&dis.insert_if_absent(0, b0.clone()), &b0) && dis.len() == 0);
-        let clk = HotSparseBuckets::with_capacity(2);
+        let clk = HotCache::new(2, 2);
         clk.insert_if_absent(0, b0.clone());
         clk.insert_if_absent(1, b1.clone());
         assert!(Arc::ptr_eq(&clk.get(0).unwrap(), &b0));
         clk.insert_if_absent(2, b2);
         assert!(
             clk.len() == 2
-                && clk.contains_bucket(0)
-                && !clk.contains_bucket(1)
-                && clk.contains_bucket(2)
+                && clk.get(0).is_some()
+                && clk.get(1).is_none()
+                && clk.get(2).is_some()
                 && Arc::ptr_eq(&clk.insert_if_absent(0, bucket(9)), &b0)
         );
-        assert_eq!(
-            std::mem::align_of::<CachePadded<RwLock<ClockCache<u32, HotSparseBucket>>>>(),
-            model::CACHE_LINE_ALIGN
-        );
-        let sh = HotSparseBuckets::with_capacity(64);
-        assert_eq!(sh.shard_mask, HOT_SPARSE_SHARDS - 1);
+        let sh = HotCache::new(64, 64);
         std::thread::scope(|s| {
             for t in 0..4u32 {
                 let c = &sh;
@@ -632,6 +538,10 @@ mod tests {
 
         let local_slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
         let ptr = local_slab.put(&enc)?;
+        let mut tagged = vec![crate::engine::codec::ROW_TAG_SLAB];
+        ptr.encode_into(&mut tagged)?;
+        store.transaction_wait(Duration::from_secs(5), |tx| tx.put(&pkey, &tagged))?;
+        let snap = store.snapshot()?;
         let cm = Arc::new(ColdSparseManifest {
             manifest_epoch: 1,
             buckets: BTreeMap::from([(bid, vec![ptr])]),
@@ -645,6 +555,14 @@ mod tests {
             tier.clone(),
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
+        let hot = mk_sparse(None);
+        let read = || hot.get_or_load_posting_list(&ceng, &snap, tid, sidx_id, term_id);
+        let first = read()?.unwrap();
+        assert_eq!(tier.1.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first, &read()?.unwrap()));
+        assert_eq!(tier.1.swap(0, Ordering::Relaxed), 1);
+        assert!(!Arc::ptr_eq(&first, &h1));
+
         let cc = mk_sparse(Some(cm));
         let c1 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
