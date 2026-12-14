@@ -2992,7 +2992,56 @@ fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
 }
 
 #[test]
+fn recovery_preserves_query_failure_and_services_later_states() -> Result<()> {
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    fx.create_bucket("scope-photos");
+    let ctx = alice_ctx();
+    fx.stack.create(&ctx, scoped_req("remove"))?;
+    crash_service(&fx, |p| matches!(p, SagaFaultPoint::DeleteMember(..)))
+        .delete(&ctx, "remove")
+        .unwrap_err();
+    crashing_stack(&fx)
+        .create(&ctx, scoped_req("resume"))
+        .unwrap_err();
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = calls.clone();
+    let port = contracts::test_support::HookedTable::new(fx.tables()).on_query(move |port, req| {
+        assert_eq!(req.limit, 64);
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(Error::backend_message("transport unavailable"));
+        }
+        port.query(req)
+    });
+    let svc = StackBranchService::new(StackBranchDeps {
+        branch_router: fx.branch_router.clone(),
+        catalog: fx.catalog.clone(),
+        table_router: fx.tables(),
+        table_port: Arc::new(port),
+        ensure_port: fx.tables(),
+    })
+    .with_clock(fx.clock.clone());
+    assert!(
+        matches!(svc.reconcile_once(), Err(StackBranchError::Internal(msg)) if msg.contains("transport unavailable"))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert!(fx.stack.registry.get(&ctx, "remove")?.is_none());
+    assert_eq!(svc.reconcile_once()?.resumed_creating, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 12);
+    Ok(())
+}
+
+#[test]
 fn reconcile_resumes_after_a_full_batch_without_regions() {
+    malformed_pages(false);
+}
+
+#[test]
+fn reconcile_resumes_after_invalid_and_mixed_pages() {
+    malformed_pages(true);
+}
+
+fn malformed_pages(mixed: bool) {
     use contracts::table::platform_specs::{branch_stack_attrs as attrs, branch_stack_pk};
     let fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("scope-photos");
@@ -3020,18 +3069,29 @@ fn reconcile_resumes_after_a_full_batch_without_regions() {
             .unwrap()
     };
     let mut template = read(branch_stack_pk(&ctx.account, name));
-    template.remove(attrs::REGION);
+
     template.insert(
         attrs::UPDATED_AT_MS.into(),
         AttributeValue::N((fx.clock.now_ms() - 1).to_string()),
     );
     let mut malformed = Vec::new();
-    for i in 0..64 {
+    for i in 0..(64 + usize::from(mixed)) {
         let bad_name = format!("bad-{i:02}");
         let pk = branch_stack_pk(&ctx.account, &bad_name);
         let mut item = template.clone();
         item.insert(attrs::PK.into(), AttributeValue::S(pk.clone()));
         item.insert(attrs::STACK_NAME.into(), AttributeValue::S(bad_name));
+        match if mixed { i % 4 } else { 1 } {
+            0 => item.remove(attrs::ROW_ETAG),
+            1 => item.remove(attrs::REGION),
+            2 => item.remove(attrs::CUTS_PUBLISHED),
+            _ => item.insert(
+                attrs::STACK_ID.into(),
+                AttributeValue::S(
+                    contracts::branch_stack::generate_stack_ulid(fx.clock.now_ms()).unwrap(),
+                ),
+            ),
+        };
         fx.table_router
             .put_item(&PutItemReq {
                 table_id,
@@ -3045,7 +3105,10 @@ fn reconcile_resumes_after_a_full_batch_without_regions() {
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
     assert_eq!(
         fx.stack.reconcile_once().unwrap(),
-        ReconcileReport::default()
+        ReconcileReport {
+            errors: 64,
+            ..Default::default()
+        }
     );
     assert_eq!(
         reg.get(&ctx, name).unwrap().unwrap().stack.state,
@@ -3055,6 +3118,7 @@ fn reconcile_resumes_after_a_full_batch_without_regions() {
         fx.stack.reconcile_once().unwrap(),
         ReconcileReport {
             resumed_creating: 1,
+            errors: usize::from(mixed),
             ..Default::default()
         }
     );
@@ -3099,6 +3163,7 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
                 StackState::Creating,
                 cutoff,
                 1,
+                &mut 0,
             )
             .unwrap();
         assert_eq!(candidates.len(), usize::from(expired));

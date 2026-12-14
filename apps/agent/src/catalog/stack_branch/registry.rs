@@ -153,6 +153,7 @@ impl StackRegistry {
                 .filter(|item| in_scope(item, ctx))
                 .into_iter()
                 .collect(),
+            |_, err| Err(err),
             decode_row,
         )
         .map(|mut rows| rows.pop())
@@ -349,7 +350,7 @@ impl StackRegistry {
             .into_iter()
             .filter(|row| in_scope(row, ctx))
             .collect();
-        let items = self.hydrate(table_id, checkpoints, decode_listing)?;
+        let items = self.hydrate(table_id, checkpoints, |_, err| Err(err), decode_listing)?;
 
         // The query never reads past the page budget. Even a wholly foreign
         // page must resume at the backend's complete, opaque GSI position.
@@ -394,13 +395,38 @@ impl StackRegistry {
         state: StackState,
         cutoff_ms: u64,
         limit: usize,
+        errors: &mut usize,
     ) -> StackBranchResult<Vec<StackRow>> {
-        let checkpoints = self
-            .due(table_id, state.as_str(), cutoff_ms, limit)?
-            .into_iter()
-            .filter(|item| stored_scope(item).is_some())
-            .collect();
-        self.hydrate(table_id, checkpoints, decode_row)
+        let checkpoints = self.due(table_id, state.as_str(), cutoff_ms, limit)?;
+        self.hydrate_recovery(table_id, checkpoints, errors)
+    }
+
+    fn hydrate_recovery(
+        &self,
+        table_id: TableId,
+        mut items: Vec<Item>,
+        errors: &mut usize,
+    ) -> StackBranchResult<Vec<StackRow>> {
+        items.retain(|item| {
+            let valid = matches!(
+                (stored_scope(item), item.get(attrs::STACK_NAME), item.get(attrs::PK)),
+                (Some((account, _)), Some(AttributeValue::S(name)), Some(AttributeValue::S(pk)))
+                    if branch_stack_pk(account, name) == *pk
+            );
+            if !valid {
+                malformed(item, errors);
+            }
+            valid
+        });
+        self.hydrate(
+            table_id,
+            items,
+            |item, _| {
+                malformed(item, errors);
+                Ok(())
+            },
+            decode_row,
+        )
     }
 
     pub(super) fn expired_pins(
@@ -408,25 +434,38 @@ impl StackRegistry {
         table_id: TableId,
         now: u64,
         limit: usize,
+        errors: &mut usize,
     ) -> StackBranchResult<Vec<StackRow>> {
         let mut pins = BTreeMap::new();
         for item in self.due(table_id, RESTORE_PIN, now, limit)? {
-            pins.insert(req_str(&item, CHECKPOINT)?, req_str(&item, attrs::PK)?);
+            match (req_str(&item, CHECKPOINT), req_str(&item, attrs::PK)) {
+                (Ok(name), Ok(pk))
+                    if !name.is_empty()
+                        && name.len() <= contracts::table::MAX_PARTITION_KEY_BYTES =>
+                {
+                    pins.insert(name, pk);
+                }
+                _ => malformed(&item, errors),
+            }
         }
         let records = self.batch_records(table_id, pins.keys().cloned().map(key).collect())?;
         let mut expired = Vec::new();
         for (name, item) in records {
             // Never follow a stale index entry to a replacement or an active rollback.
-            if matches!(
-                StackState::parse(&req_str(&item, attrs::STATE)?)?,
-                StackState::Ready | StackState::Failed
-            ) && pins.get(&name)
-                == Some(&StackPlanPart::Members.pk(&req_str(&item, attrs::STACK_ID)?))
-            {
-                expired.push(item);
+            match (
+                req_str(&item, attrs::STATE).and_then(|s| StackState::parse(&s)),
+                req_str(&item, attrs::STACK_ID),
+            ) {
+                (Ok(StackState::Ready | StackState::Failed), Ok(id))
+                    if pins.get(&name) == Some(&StackPlanPart::Members.pk(&id)) =>
+                {
+                    expired.push(item)
+                }
+                (Err(_), _) | (_, Err(_)) => malformed(&item, errors),
+                _ => {}
             }
         }
-        self.hydrate(table_id, expired, decode_row)
+        self.hydrate_recovery(table_id, expired, errors)
     }
 
     fn due(
@@ -477,6 +516,20 @@ impl StackRegistry {
         }
         Ok(resp.items)
     }
+}
+
+fn malformed(item: &Item, errors: &mut usize) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    *errors += 1;
+    let mut hash = DefaultHasher::new();
+    if let Some(AttributeValue::S(pk)) = item.get(attrs::PK) {
+        pk.hash(&mut hash);
+    }
+    model::log::warn(
+        "agent.stack",
+        "invalid_recovery_row",
+        &[model::log::Field::u64("key_hash", hash.finish())],
+    );
 }
 
 // A regional deployment may isolate registries, but shared tables must be safe too.
