@@ -1,23 +1,15 @@
 //! Policy, Role, Bucket Resource Policy CRUD, bundle resolution, and cursor-paginated listing.
 
-use super::{
-    AuthzStore, condition_for, decode_json, encode_json, ns_counts_key, ns_key, policy_key,
-    resource_s3_key, role_key,
-};
+use super::{AuthzStore, decode_json, encode_json, ns_counts_key, ns_key, policy_key, role_key};
 use crate::authz::types::{
     ActorAuthority, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord,
-    NamespaceCounts, NamespaceRecord, PolicyInput, PolicyRef, ResolvedRoleBundle,
-    ResourcePolicyRecord, RoleRecord, RoleUpsertInput, UpsertPolicyInput,
-    UpsertResourcePolicyInput, UpsertRoleInput, validate_optional_text,
+    NamespaceCounts, NamespaceRecord, PolicyInput, PolicyRef, ResolvedRoleBundle, RoleRecord,
+    RoleUpsertInput, UpsertPolicyInput, UpsertRoleInput, validate_optional_text,
 };
 use crate::cas::CasStep;
 use crate::table_store::{AuthRecordMutation, RecordCondition};
-use contracts::{
-    authz::{
-        PolicyKind, canonical_role_key, validate_namespace, validate_policy_name,
-        validate_role_name,
-    },
-    validation::validate_bucket_name,
+use contracts::authz::{
+    PolicyKind, canonical_role_key, validate_namespace, validate_policy_name, validate_role_name,
 };
 use model::{ChunkId, Error, Result, time::now_secs};
 use std::{
@@ -405,93 +397,6 @@ impl AuthzStore {
                     epoch_mut,
                 ],
                 output: next_epoch,
-            })
-        })
-    }
-
-    /// Create or update an S3 bucket resource policy (`authz-resource/v1/s3/<bucket>`).
-    pub fn put_resource_policy(
-        &self,
-        actor: &ActorAuthority,
-        input: UpsertResourcePolicyInput,
-    ) -> Result<(ResourcePolicyRecord, u64)> {
-        self.put_resource_policy_with_policy(
-            actor,
-            input.bucket,
-            input.authoring_namespace,
-            PolicyInput::Raw(input.policy_json),
-        )
-    }
-
-    pub(crate) fn put_resource_policy_with_policy(
-        &self,
-        actor: &ActorAuthority,
-        bucket: String,
-        authoring_namespace: String,
-        policy: PolicyInput,
-    ) -> Result<(ResourcePolicyRecord, u64)> {
-        validate_bucket_name(&bucket)?;
-        validate_namespace(&authoring_namespace)?;
-        if !actor.can_mutate_namespace(&authoring_namespace) {
-            return Err(Error::Unauthorized);
-        }
-        let policy_json = policy.into_validated_json(PolicyKind::Resource)?;
-        let rkey = resource_s3_key(&bucket);
-        let record = ResourcePolicyRecord {
-            bucket,
-            authoring_namespace,
-            policy_json,
-            updated_at: now_secs(),
-        };
-        let encoded = encode_json(&record)?;
-        let epoch =
-            self.commit_resource_cas_epoch("authz resource policy CAS contention", || {
-                let existing =
-                    self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?;
-                let condition = condition_for(existing.as_ref().map(|(_, r)| r));
-                let (next_res, combined, epoch_mut) = self.bump_resource_epoch_mutation()?;
-                Ok(CasStep::Apply {
-                    changes: vec![
-                        AuthRecordMutation::put(rkey.clone(), condition, encoded.clone())
-                            .with_epoch(combined),
-                        epoch_mut,
-                    ],
-                    output: (combined, next_res),
-                })
-            })?;
-        Ok((record, epoch))
-    }
-
-    pub fn get_resource_policy(&self, bucket: &str) -> Result<Option<ResourcePolicyRecord>> {
-        validate_bucket_name(bucket)?;
-        self.resources
-            .load(&resource_s3_key(bucket))?
-            .map(|raw| decode_json(&raw))
-            .transpose()
-    }
-
-    pub fn delete_resource_policy(&self, actor: &ActorAuthority, bucket: &str) -> Result<u64> {
-        validate_bucket_name(bucket)?;
-        let rkey = resource_s3_key(bucket);
-        self.commit_resource_cas_epoch("authz resource policy delete contention", || {
-            let Some((existing, raw)) =
-                self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            if !actor.can_mutate_namespace(&existing.authoring_namespace) {
-                return Err(Error::Unauthorized);
-            }
-            let (next_res, combined, epoch_mut) = self.bump_resource_epoch_mutation()?;
-            Ok(CasStep::Apply {
-                changes: vec![
-                    AuthRecordMutation::delete(
-                        rkey.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                    ),
-                    epoch_mut,
-                ],
-                output: (combined, next_res),
             })
         })
     }

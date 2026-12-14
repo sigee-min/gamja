@@ -5,7 +5,7 @@ use super::error_mapper::{ApiResult, UserApiError};
 use auth::sts::SigningCredential;
 use auth::{
     Authority,
-    authz::{ActorAuthority, AuthzRequest, UpsertNamespaceInput, UpsertRoleInput},
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
     http::front_door::{CsrfOriginGuard, ParsedAuthorization},
 };
 use contracts::authz::Principal;
@@ -258,7 +258,7 @@ pub(crate) async fn require_ordered<A: AsRef<str> + Send + 'static>(
     let allowed = authority
         .run_authz_blocking(move || {
             for (action, resource) in checks {
-                let mut req = AuthzRequest::new(action.as_ref(), &resource);
+                let mut req = authorizer.control_plane_request(action.as_ref(), &resource)?;
                 req.request_id = id;
                 #[cfg(all(test, feature = "user"))]
                 if let Some(trace) = &trace {
@@ -295,9 +295,7 @@ pub(crate) async fn authorize_batch(
         let authorizer = authority.authorizer().clone();
         let owned = checks.to_vec();
         let results = tokio::task::spawn_blocking(move || {
-            let reqs: Vec<AuthzRequest<'_>> =
-                owned.iter().map(|(a, r)| AuthzRequest::new(a, r)).collect();
-            authorizer.capabilities(&principal, &reqs)
+            authorizer.control_plane_capabilities(&principal, &owned)
         })
         .await
         .map_err(|_| {
@@ -328,3 +326,6 @@ pub(crate) async fn authorize_batch(
 fn console_role(caller: &ConsoleHttpAuth) -> Option<&'static str> {
     (caller.principal == "admin").then_some("arn:gamja:iam::root:role/Administrator")
 }
+
+#[cfg(all(test, feature = "user"))]
+mod bucket_policy_tests;

@@ -37,10 +37,13 @@ impl PooledCatalogClient {
 
 impl Directory for PooledCatalogClient {
     delegate_pooled! {
+        fn bucket_lifecycle(&self, name: &str) -> Result<contracts::containers::BucketLifecycle>;
         fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>>;
         fn create(&self, request: Create) -> Result<Container>;
         fn delete(&self, kind: ContainerKind, name: &str, revision: u64) -> Result<()>;
         fn bucket(&self, name: &str) -> Result<DatasetId>;
+        fn admit_bucket(&self, name: &str) -> Result<contracts::containers::BucketAdmission>;
+        fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance>;
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {

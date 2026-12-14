@@ -53,7 +53,8 @@ struct SlotRemoteLease {
 
 impl SlotRemoteLease {
     fn from_granted(lease: RemoteCatalogLease, granted_ttl_ms: u32) -> (Self, Instant) {
-        let now = Instant::now();
+        // A delayed reply cannot extend a server grant.
+        let now = lease.requested_at;
         let ttl = Duration::from_millis(u64::from(granted_ttl_ms.max(1)));
         let renew_delay = (ttl / 2).max(Duration::from_millis(5));
         let expires_at = now + ttl;
@@ -160,7 +161,7 @@ impl SharedLeaseManager {
         }
     }
 
-    fn try_fast_enter(&self, dataset: DatasetId) -> Option<SharedDatasetLease> {
+    pub(super) fn try_fast_enter(&self, dataset: DatasetId) -> Option<SharedDatasetLease> {
         let slot = self.shards[shard_index(dataset)]
             .read()
             .get(&dataset)
@@ -218,6 +219,15 @@ impl SharedLeaseManager {
         connection: &Connection,
         dataset: DatasetId,
     ) -> Result<SharedDatasetLease> {
+        self.enter_with_grant(connection, dataset, None)
+    }
+
+    pub(super) fn enter_with_grant(
+        self: &Arc<Self>,
+        connection: &Connection,
+        dataset: DatasetId,
+        mut grant: Option<(RemoteCatalogLease, u32)>,
+    ) -> Result<SharedDatasetLease> {
         if let Some(lease) = self.try_fast_enter(dataset) {
             return Ok(lease);
         }
@@ -247,11 +257,18 @@ impl SharedLeaseManager {
                 }
                 continue;
             }
-            let (lease, granted_ttl_ms) =
-                acquire_remote_lease(&slot.connection, dataset, slot.timings.lease_ttl_ms)?;
+            let (lease, granted_ttl_ms) = match grant.take() {
+                Some(grant) => grant,
+                None => acquire_remote_lease(&slot.connection, dataset, slot.timings.lease_ttl_ms)?,
+            };
             if slot.retired.load(Ordering::SeqCst) {
                 let _ = lease.release();
                 continue;
+            }
+            if lease.requested_at.elapsed() >= Duration::from_millis(u64::from(granted_ttl_ms)) {
+                return Err(model::Error::Conflict(
+                    "catalog grant expired during admission".into(),
+                ));
             }
             let old = slot.install_remote(lease, granted_ttl_ms);
             slot.active_refs.fetch_add(1, Ordering::SeqCst);

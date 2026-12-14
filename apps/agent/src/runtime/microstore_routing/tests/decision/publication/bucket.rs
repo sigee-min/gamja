@@ -80,8 +80,13 @@ impl BucketOwnership for Fixture {
             },
         ))
     }
-    fn remove(&self, source: OwnerSource, c: &Container, _: &str) -> Result<TransactWriteAction> {
-        Ok(TransactWriteAction::Delete {
+    fn remove(
+        &self,
+        source: OwnerSource,
+        c: &Container,
+        _: &str,
+    ) -> Result<Vec<TransactWriteAction>> {
+        Ok(vec![TransactWriteAction::Delete {
             table_id: owner_table(source)?,
             key: owner_key(),
             condition: Some(ConditionExpr {
@@ -92,7 +97,7 @@ impl BucketOwnership for Fixture {
                     AttributeValue::S(c.bucket_instance_id()),
                 )]),
             }),
-        })
+        }])
     }
 }
 
@@ -208,6 +213,22 @@ fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
     assert!(cat.containers(Kind::Bucket)?.is_empty());
     assert!(cat.enter(ds).is_err());
     assert!(cat.create(ordinary()).is_err());
+    if p.descriptor.intent.address.kind == ResourceKind::BucketPolicy && !cat.is_follower() {
+        let contracts::containers::BucketLifecycle::Reserved(parent) =
+            cat.bucket_lifecycle("orders")?
+        else {
+            panic!("prepared policy must preserve the lifecycle parent");
+        };
+        assert_eq!(
+            parent.bucket_instance_id(),
+            p.descriptor.incarnation.as_str()
+        );
+        assert!(cat.delete(Kind::Bucket, "orders", parent.revision).is_err());
+        assert!(matches!(
+            cat.bucket_lifecycle("orders")?,
+            contracts::containers::BucketLifecycle::Reserved(_)
+        ));
+    }
     Ok(())
 }
 
@@ -503,3 +524,5 @@ fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Re
     assert!(recovery.pending(None, 2)?.entries.is_empty());
     Ok(())
 }
+
+mod policy;

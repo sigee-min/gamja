@@ -401,6 +401,8 @@ async fn http_explain_hides_unreadable_policies_and_redacts_cross_account_condit
             .to_string(),
         },
     )?;
+    auth.authz_store()
+        .record_bucket_owner("audit-bucket", "ns-target", "1:1")?;
     auth.authz_store().put_resource_policy(
         &root,
         UpsertResourcePolicyInput {

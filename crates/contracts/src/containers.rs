@@ -92,6 +92,24 @@ pub struct Create {
     #[serde(default)]
     pub creation_token: Option<String>,
 }
+/// The incarnation and guard are issued together. Keep the guard through use.
+pub struct BucketAdmission {
+    pub instance: BucketInstance,
+    pub guard: Box<dyn Send + Sync>,
+}
+
+/// Lifecycle lookups must account for parents temporarily hidden from admission.
+#[derive(Clone, Debug)]
+pub enum BucketLifecycle {
+    /// Only revisions at or below the observed catalog epoch are proven
+    /// retired. A stale miss cannot displace a newer Deleting owner.
+    Absent {
+        retired_through: u64,
+    },
+    Active(Container),
+    Reserved(Container),
+}
+
 /// Control and admission directory for buckets and file shares.
 ///
 /// Implementations own lifecycle transactions, active-container bounds, and per-dataset
@@ -99,6 +117,40 @@ pub struct Create {
 /// completion so closing or deleted containers reject new work cleanly, and lookups for
 /// missing containers return [`model::Error::NotFound`].
 pub trait Directory: Send + Sync {
+    /// Directories with publication reservations must override this lookup.
+    /// Only a definitive absence permits recovery to retire ownership.
+    fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
+        let mut matches = self
+            .containers(Kind::Bucket)?
+            .into_iter()
+            .filter(|c| c.name == name && c.kind == Kind::Bucket);
+        let live = matches.next();
+        if matches.next().is_some() {
+            return Err(model::Error::Unauthorized);
+        }
+        Ok(live.map_or(
+            BucketLifecycle::Absent { retired_through: 0 },
+            BucketLifecycle::Active,
+        ))
+    }
+
+    fn bucket_instance(&self, name: &str) -> Result<BucketInstance> {
+        match self.bucket_lifecycle(name)? {
+            BucketLifecycle::Active(c) => Ok(c.bucket_instance()),
+            _ => Err(model::Error::NotFound),
+        }
+    }
+    /// Remote implementations coalesce the guard with name resolution.
+    fn admit_bucket(&self, name: &str) -> Result<BucketAdmission> {
+        let instance = self.bucket_instance(name)?;
+        let guard = self.enter(instance.dataset)?;
+        if self.bucket_instance(name)? != instance {
+            return Err(model::Error::Conflict(
+                "bucket changed during admission".into(),
+            ));
+        }
+        Ok(BucketAdmission { instance, guard })
+    }
     /// Bounded by the service's fixed active-container limit.
     fn containers(&self, kind: Kind) -> Result<Vec<Container>>;
     fn create(&self, request: Create) -> Result<Container>;
@@ -119,10 +171,52 @@ pub trait UploadActivity: Send + Sync {
     fn has_pending(&self, dataset: DatasetId) -> Result<bool>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct BucketInstance {
+    pub dataset: DatasetId,
+    pub revision: u64,
+    /// Zero means admission supplied no verifiable owner token. Such an
+    /// instance can never select a stored resource policy.
+    pub owner_generation: u64,
+}
+
+/// The ownership reservation and the catalog share this token format.
+pub fn bucket_creation_token(bucket: &str, generation: u64, attempt: u64) -> String {
+    format!("{bucket}:{generation}:{attempt}")
+}
+
+pub fn bucket_owner_generation(bucket: &str, token: &str) -> Option<u64> {
+    let (name, suffix) = token.split_once(':')?;
+    let (generation, attempt) = suffix.split_once(':')?;
+    let positive = |part: &str| {
+        if part.starts_with(['0', '+']) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    positive(attempt)?;
+    (name == bucket).then_some(positive(generation)?)
+}
+impl BucketInstance {
+    pub fn id(self) -> String {
+        format!("{}:{}", self.dataset.0, self.revision)
+    }
+}
 impl Container {
+    pub fn bucket_instance(&self) -> BucketInstance {
+        BucketInstance {
+            dataset: DatasetId(self.dataset),
+            revision: self.revision,
+            owner_generation: self
+                .creation_token
+                .as_deref()
+                .and_then(|token| bucket_owner_generation(&self.name, token))
+                .unwrap_or_default(),
+        }
+    }
     /// Stable S3 ownership identity across deletion and same-name recreation.
     pub fn bucket_instance_id(&self) -> String {
-        format!("{}:{}", self.dataset, self.revision)
+        self.bucket_instance().id()
     }
 }
 
@@ -155,6 +249,30 @@ pub mod ownership {
             source: OwnerSource,
             bucket: &Container,
             account: &str,
-        ) -> Result<TransactWriteAction>;
+        ) -> Result<Vec<TransactWriteAction>>;
+    }
+
+    #[derive(Clone, Debug, serde::Serialize)]
+    pub struct PolicyWrite {
+        pub parent_id: String,
+        pub expected_revision: Option<u64>,
+        pub document: Option<String>,
+    }
+
+    /// Implemented by the trusted S3 adapter. Authorization is repeated on replay.
+    pub trait BucketPolicy: Send + Sync {
+        fn authorize(
+            &self,
+            principal: &crate::authz::Principal,
+            bucket: &Container,
+            action: &str,
+        ) -> Result<()>;
+        fn actions(
+            &self,
+            source: OwnerSource,
+            bucket: &Container,
+            principal: &crate::authz::Principal,
+            write: &PolicyWrite,
+        ) -> Result<Vec<TransactWriteAction>>;
     }
 }

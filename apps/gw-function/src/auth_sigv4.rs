@@ -59,18 +59,9 @@ pub(crate) async fn authorize(
     }
 
     if let Some(s3_arn) = route.s3_code_arn {
-        let bucket = s3_code_bucket(&s3_arn)?;
-        let owner_namespace = session
-            .bucket_owner_namespace(&bucket)
-            .await
-            .map_err(map_error)?;
-        if owner_namespace.as_deref() != Some(session.namespace()) {
-            return Err(FunctionError::AccessDenied(
-                "cross-namespace S3 bucket access is not allowed".into(),
-            ));
-        }
+        s3_code_bucket(&s3_arn)?;
         authorizer
-            .authorize_session_with_freshness(
+            .authorize_owned_s3_object(
                 session,
                 SigV4AuthzInput {
                     action: contracts::iam_actions::s3::GET_OBJECT.into(),

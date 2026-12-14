@@ -1,4 +1,4 @@
-use contracts::containers::{Container, Kind};
+use contracts::containers::{BucketInstance, Container, Kind};
 use model::{DatasetId, ShardedCache, ShardedTtlClockCache};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ impl<T> KindPair<T> {
 }
 
 pub(super) struct ResolutionCache {
-    entries: KindPair<ShardedTtlClockCache<String, DatasetId>>,
+    entries: KindPair<ShardedTtlClockCache<String, BucketInstance>>,
     known_datasets: KindPair<ShardedCache<String, DatasetId>>,
 }
 
@@ -52,21 +52,21 @@ impl ResolutionCache {
         }
     }
 
-    pub(super) fn get(&self, kind: Kind, name: &str) -> Option<DatasetId> {
+    pub(super) fn get(&self, kind: Kind, name: &str) -> Option<BucketInstance> {
         self.entries.by_kind(kind).get(name)
     }
 
-    pub(super) fn insert(&self, kind: Kind, name: &str, dataset: DatasetId) {
+    pub(super) fn insert(&self, kind: Kind, name: &str, dataset: BucketInstance) {
         self.entries.by_kind(kind).insert(name.to_owned(), dataset);
         self.known_datasets
             .by_kind(kind)
-            .insert(name.to_owned(), dataset);
+            .insert(name.to_owned(), dataset.dataset);
     }
 
     pub(super) fn invalidate(&self, kind: Kind, name: &str) -> Option<DatasetId> {
         let from_entry = self.entries.by_kind(kind).remove(name);
         let from_known = self.known_datasets.by_kind(kind).remove(name);
-        from_known.or(from_entry)
+        from_known.or(from_entry.map(|i| i.dataset))
     }
 
     pub(super) fn record_containers(&self, kind: Kind, containers: &[Container]) {
@@ -90,7 +90,15 @@ mod tests {
 
         // Exceed total cap (4096) with live unexpired entries and verify per-shard and total bounds.
         for i in 0..5000u64 {
-            cache.insert(Kind::Bucket, &format!("live-{i}"), DatasetId(i + 1));
+            cache.insert(
+                Kind::Bucket,
+                &format!("live-{i}"),
+                BucketInstance {
+                    dataset: DatasetId(i + 1),
+                    revision: 1,
+                    owner_generation: 0,
+                },
+            );
         }
         for shard_idx in 0..RESOLUTION_CACHE_SHARDS {
             assert!(cache.entries.buckets.shard_len(shard_idx).unwrap() <= per_shard);
@@ -128,7 +136,15 @@ mod tests {
                 scope.spawn(move || {
                     for i in 0..128u64 {
                         let name = format!("tenant-{t}-bucket-{i}");
-                        c.insert(Kind::Bucket, &name, DatasetId(t * 1000 + i + 1));
+                        c.insert(
+                            Kind::Bucket,
+                            &name,
+                            BucketInstance {
+                                dataset: DatasetId(t * 1000 + i + 1),
+                                revision: 1,
+                                owner_generation: 0,
+                            },
+                        );
                         let _ = c.get(Kind::Bucket, &name);
                         if i % 4 == 0 {
                             assert_eq!(

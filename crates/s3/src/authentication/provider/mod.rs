@@ -16,6 +16,7 @@ pub type S3LazyTagLoader<'a> = &'a (
 
 /// Rich S3 request authorization context forwarded to `auth::authz::Authorizer`.
 pub struct S3AuthContext<'a> {
+    pub bucket_instance: Option<contracts::containers::BucketInstance>,
     pub action: &'a str,
     pub resource: &'a str,
     pub source_ip: Option<std::net::IpAddr>,
@@ -30,6 +31,7 @@ pub struct S3AuthContext<'a> {
 impl<'a> S3AuthContext<'a> {
     pub fn new(action: &'a str, resource: &'a str) -> Self {
         Self {
+            bucket_instance: None,
             action,
             resource,
             source_ip: None,
@@ -48,6 +50,7 @@ impl<'a> S3AuthContext<'a> {
         f: impl FnOnce(auth::authz::AuthzRequest<'_>) -> R,
     ) -> R {
         let mut req = auth::authz::AuthzRequest::new(self.action, self.resource);
+        req.bucket_instance = self.bucket_instance;
         req.source_ip = self.source_ip;
         req.secure_transport = self.secure_transport;
         req.s3_prefix = self.s3_prefix;

@@ -7,7 +7,7 @@ use super::{
     kv_store::{KvCondition, KvMutation, put_kv},
 };
 use contracts::{
-    containers::{Container, Create, Directory, Kind, RetireKind},
+    containers::{BucketLifecycle, Container, Create, Directory, Kind, RetireKind},
     files::{FilesError, FilesMetaPort},
 };
 use model::{DatasetId, Error, Result};
@@ -233,21 +233,54 @@ impl Catalog {
 }
 
 impl Directory for Catalog {
+    fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
+        contracts::validation::validate_bucket_name(name)?;
+        let _guard = self.mutation.lock();
+        if self.is_follower() {
+            return Err(Error::Conflict("bucket lifecycle requires primary".into()));
+        }
+        // Read the watermark before the name. A stale local epoch can
+        // conservatively delay reclamation, never certify a future owner.
+        let retired_through = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        let Some(raw) = self.records.load(&container_key(Kind::Bucket, name))? else {
+            return Ok(BucketLifecycle::Absent { retired_through });
+        };
+        let record: ContainerRecord = decode(&raw)?;
+        if record.container.name != name || record.container.kind != Kind::Bucket {
+            return Err(Error::corruption("invalid bucket lifecycle identity"));
+        }
+        match record.phase.as_str() {
+            "active" => Ok(BucketLifecycle::Active(record.container)),
+            super::bucket::STAGED => Ok(BucketLifecycle::Reserved(record.container)),
+            "deleting" => Ok(BucketLifecycle::Absent {
+                retired_through: record.container.revision,
+            }),
+            // A pending create can still publish this revision.
+            "creating" => Ok(BucketLifecycle::Absent {
+                retired_through: record.container.revision.saturating_sub(1),
+            }),
+            _ => Err(Error::corruption("invalid bucket lifecycle phase")),
+        }
+    }
+
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
         self.refresh_from_store_if_stale()?;
         Ok(self.active.load().list(kind))
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
+        Ok(self.bucket_instance(name)?.dataset)
+    }
+    fn bucket_instance(&self, name: &str) -> Result<contracts::containers::BucketInstance> {
         self.refresh_replica()?;
         if let Some(c) = self.active.load().get(Kind::Bucket, name) {
-            return Ok(DatasetId(c.dataset));
+            return Ok(c.bucket_instance());
         }
         self.refresh_from_store_if_stale()?;
         self.active
             .load()
             .get(Kind::Bucket, name)
-            .map(|c| DatasetId(c.dataset))
+            .map(|c| c.bucket_instance())
             .ok_or(Error::NotFound)
     }
 

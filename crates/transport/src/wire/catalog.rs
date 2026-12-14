@@ -2,7 +2,7 @@
 //! commands `80..=86`).
 
 use super::{Decoder, Encoder};
-use contracts::containers::{Container, Create, Kind};
+use contracts::containers::{BucketLifecycle, Container, Create, Kind};
 use model::{DatasetId, Error, Result};
 
 pub(crate) const PATH: &str = "/v1/catalog";
@@ -36,6 +36,34 @@ pub(crate) fn decode_kind(dec: &mut Decoder<'_>) -> Result<Kind> {
         _ => Err(Error::InvalidArgument(
             "invalid catalog container kind".into(),
         )),
+    }
+}
+
+pub(crate) fn encode_lifecycle(enc: &mut Encoder, state: &BucketLifecycle) -> Result<()> {
+    match state {
+        BucketLifecycle::Absent { retired_through } => {
+            enc.u8(0);
+            enc.u64(*retired_through);
+        }
+        BucketLifecycle::Active(c) => {
+            enc.u8(1);
+            encode_container(enc, c)?;
+        }
+        BucketLifecycle::Reserved(c) => {
+            enc.u8(2);
+            encode_container(enc, c)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn decode_lifecycle(dec: &mut Decoder<'_>) -> Result<BucketLifecycle> {
+    match dec.u8()? {
+        0 => Ok(BucketLifecycle::Absent {
+            retired_through: dec.u64()?,
+        }),
+        1 => Ok(BucketLifecycle::Active(decode_container(dec)?)),
+        2 => Ok(BucketLifecycle::Reserved(decode_container(dec)?)),
+        _ => Err(Error::corruption("invalid bucket lifecycle state")),
     }
 }
 
@@ -140,7 +168,7 @@ fn decode_opt_u32(dec: &mut Decoder<'_>) -> Result<Option<u32>> {
     }
 }
 
-fn encode_opt_string(enc: &mut Encoder, val: Option<&str>) -> Result<()> {
+pub(crate) fn encode_opt_string(enc: &mut Encoder, val: Option<&str>) -> Result<()> {
     match val {
         None => {
             enc.u8(0);
@@ -153,7 +181,7 @@ fn encode_opt_string(enc: &mut Encoder, val: Option<&str>) -> Result<()> {
     }
 }
 
-fn decode_opt_string(dec: &mut Decoder<'_>) -> Result<Option<String>> {
+pub(crate) fn decode_opt_string(dec: &mut Decoder<'_>) -> Result<Option<String>> {
     match dec.u8()? {
         0 => Ok(None),
         1 => Ok(Some(dec.string()?)),

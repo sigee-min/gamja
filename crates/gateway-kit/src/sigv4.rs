@@ -226,7 +226,7 @@ impl GatewaySigV4Authorizer {
         run_authorizer_blocking(
             Arc::clone(authority.authorizer()),
             principal,
-            (input, &[]),
+            (input, &[], None),
             (None, None),
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
             VerificationFreshness::CachedDataPlane,
@@ -400,6 +400,7 @@ impl GatewaySigV4Authorizer {
             &[],
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
             freshness,
+            None,
         )
         .await
     }
@@ -436,7 +437,7 @@ impl GatewaySigV4Authorizer {
     where
         F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
     {
-        Self::authorize_actions(verified, input, &[], tag_loader, freshness).await
+        Self::authorize_actions(verified, input, &[], tag_loader, freshness, None).await
     }
 
     /// Authorize an already-verified SigV4 session for a request that any of several
@@ -457,6 +458,48 @@ impl GatewaySigV4Authorizer {
             equivalent_actions,
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
             VerificationFreshness::CachedDataPlane,
+            None,
+        )
+        .await
+    }
+
+    /// The Function code-source preflight already needs the active owner.
+    /// Use that single read for both tenant isolation and S3 policy binding.
+    pub async fn authorize_owned_s3_object(
+        &self,
+        verified: &VerifiedSigV4Session,
+        input: SigV4AuthzInput,
+        freshness: VerificationFreshness,
+    ) -> Result<(), GatewaySigV4Error> {
+        let denied = || {
+            GatewaySigV4Error::AccessDenied(
+                "cross-namespace S3 bucket access is not allowed".into(),
+            )
+        };
+        let bucket = contracts::authz::parse_s3_arn(&input.resource_arn)
+            .map_err(|_| denied())?
+            .bucket;
+        let store = verified.authz_store();
+        let (namespace, instance) = tokio::task::spawn_blocking(move || {
+            let owner = store
+                .get_bucket_owner(&bucket)?
+                .ok_or(model::Error::Unauthorized)?;
+            let instance = owner.active_instance(&bucket)?;
+            Ok::<_, model::Error>((owner.owner_namespace, instance))
+        })
+        .await
+        .map_err(|_| denied())?
+        .map_err(|_| denied())?;
+        if namespace != verified.namespace() {
+            return Err(denied());
+        }
+        Self::authorize_actions(
+            verified,
+            input,
+            &[],
+            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            freshness,
+            Some(instance),
         )
         .await
     }
@@ -467,6 +510,7 @@ impl GatewaySigV4Authorizer {
         equivalent_actions: &'static [&'static str],
         tag_loader: Option<F>,
         freshness: VerificationFreshness,
+        bucket_instance: Option<contracts::containers::BucketInstance>,
     ) -> Result<(), GatewaySigV4Error>
     where
         F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
@@ -478,7 +522,7 @@ impl GatewaySigV4Authorizer {
             run_authorizer_blocking(
                 authorizer,
                 principal,
-                (input, equivalent_actions),
+                (input, equivalent_actions, bucket_instance),
                 (inline, sess_pol),
                 tag_loader,
                 freshness,
@@ -518,7 +562,7 @@ impl GatewaySigV4Authorizer {
         run_authorizer_blocking(
             Arc::clone(authority.authorizer()),
             Principal::anonymous(),
-            (input, &[]),
+            (input, &[], None),
             (None, None),
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
             VerificationFreshness::CachedDataPlane,

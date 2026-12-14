@@ -368,6 +368,7 @@ fn store_cursor_pagination_and_dual_arn_resolution() -> Result<()> {
         },
     )?;
     for b in ["b1", "b2", "b3"] {
+        store.record_bucket_owner(b, "root", "1:1")?;
         store.put_resource_policy(
             &root,
             UpsertResourcePolicyInput {

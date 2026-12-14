@@ -229,6 +229,10 @@ impl RoleRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourcePolicyRecord {
+    pub bucket_id: String,
+    pub owner_generation: u64,
+    /// Resource epoch at publication. Removal and recreation cannot reuse a revision.
+    pub revision: u64,
     pub bucket: String,
     pub authoring_namespace: String,
     pub policy_json: String,
@@ -376,6 +380,7 @@ pub struct AuthzRequest<'a> {
     pub leading_keys: &'a [String],
     pub inline_policy_json: Option<&'a str>,
     pub session_policy_json: Option<&'a str>,
+    pub bucket_instance: Option<contracts::containers::BucketInstance>,
     pub resource_policy_json: Option<&'a str>,
     pub resource_policy_namespace: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
@@ -405,6 +410,7 @@ impl<'a> AuthzRequest<'a> {
             leading_keys: &[],
             inline_policy_json: None,
             session_policy_json: None,
+            bucket_instance: None,
             resource_policy_json: None,
             resource_policy_namespace: None,
             allow_console_admin: None,
