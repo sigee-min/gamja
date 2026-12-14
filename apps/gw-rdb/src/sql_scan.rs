@@ -16,6 +16,14 @@ pub(crate) fn markers(sql: &str) -> impl Iterator<Item = (usize, Marker<'_>)> {
             let start = i;
             i += 1;
             match bytes[start] {
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                    while bytes
+                        .get(i)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+                    {
+                        i += 1;
+                    }
+                }
                 b';' => return Some((start, Marker::Semicolon)),
                 // Doubled quotes close and immediately reopen protected spans.
                 quote @ (b'\'' | b'"') => {

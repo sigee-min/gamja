@@ -53,6 +53,20 @@ fn sql_markers_ignore_protected_text_across_protocols() {
             assert_eq!(split_sql_statements(&sql), [sql.as_str()]);
         }
     }
+    for ident in ["a$b$", "a$1", "_a$2"] {
+        let first = format!("SELECT {ident}, :param");
+        let sql = format!("{first}; SELECT $1");
+        assert_eq!(
+            rewrite_named_sql(&sql),
+            (
+                format!("SELECT {ident}, $1; SELECT $1"),
+                vec!["param".to_owned()]
+            )
+        );
+        assert_eq!(count_positional_params(&first).unwrap(), 0);
+        assert_eq!(count_positional_params(&sql).unwrap(), 1);
+        assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT $1"]);
+    }
     assert!(split_sql_statements(" ; ; \n").is_empty());
 }
 
