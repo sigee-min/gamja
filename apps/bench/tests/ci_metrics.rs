@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
+#[path = "ci_metrics/s3_events.rs"]
+mod s3_events;
+
 use std::{
     process::Command,
     time::{Duration, Instant},

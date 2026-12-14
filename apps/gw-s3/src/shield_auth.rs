@@ -297,6 +297,12 @@ mod tests {
         let owner = store
             .record_bucket_owner("docs", "tenant-a", "12:3")
             .unwrap();
+        // Mirror the request admission performed by the HTTP gateway. The
+        // earlier name-only context cannot identify this bucket instance.
+        let put = s3::S3AuthContext {
+            bucket_instance: Some(owner.active_instance("docs").unwrap()),
+            ..put
+        };
         let result = (rc.policy)(&put).unwrap();
         assert!(result.allowed);
         assert_eq!(
@@ -306,6 +312,9 @@ mod tests {
                 bucket_generation: format!("12:3:{}", owner.generation),
             }
         );
+        let hit = (rc.policy)(&put).unwrap();
+        assert!(hit.allowed);
+        assert_eq!(hit.owner, result.owner);
         store.put_resource_policy(
             &auth::authz::ActorAuthority::root(),
             auth::authz::UpsertResourcePolicyInput {

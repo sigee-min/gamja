@@ -683,6 +683,8 @@ dependencies = [
  "gamja-agent",
  "gamja-controller",
  "http",
+ "kv",
+ "metadata",
  "model",
  "parking_lot 0.13.0",
  "pki",
