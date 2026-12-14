@@ -21,6 +21,7 @@ toml.workspace = true
 
 [dev-dependencies]
 allocation-counter.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]

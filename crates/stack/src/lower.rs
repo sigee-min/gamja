@@ -3,11 +3,14 @@ use crate::{
     engine::{
         DeletionPolicy, EngineError, ResourceAddr, ResourceGraph, ResourceKind as K, ResourceNode,
     },
-    spec::ValidatedStack,
+    spec::{SECRET_ARN_SUFFIX, SecretRef, Trust, ValidatedStack},
 };
-use contracts::authz::arn::Arn;
-use serde_json::Value;
-use std::collections::BTreeMap;
+use contracts::{
+    authz::arn::Arn,
+    iam_actions::{secretsmanager, sts},
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub trait TargetResolver {
     fn physical(&self, addr: &ResourceAddr, name: Option<&str>) -> String;
@@ -115,11 +118,50 @@ fn many(v: &mut Value) -> &mut [Value] {
     }
 }
 
+// Collect once across all functions so a shared role receives one sorted,
+// duplicate-free statement. External role ARNs never create a managed edge.
+fn prepare_functions(stack: &ValidatedStack, root: &mut Value) -> Result<(), EngineError> {
+    let spec = stack.as_spec();
+    let mut grants = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for (name, function) in &spec.functions {
+        let desired = &mut root["functions"][name];
+        let role = function
+            .role
+            .as_deref()
+            .filter(|r| spec.iam.roles.contains_key(*r));
+        for (key, reference) in &function.secrets {
+            let SecretRef::SecretArn { secret_arn } = reference else {
+                return Err(invalid(&format!("/functions/{name}/secrets")));
+            };
+            desired["env"][format!("{key}{SECRET_ARN_SUFFIX}")] = json!(secret_arn);
+            if let Some(role) = role {
+                grants.entry(role).or_default().insert(secret_arn.as_str());
+            }
+        }
+        desired
+            .as_object_mut()
+            .ok_or_else(|| invalid(name))?
+            .remove("secrets");
+    }
+    for (role, resources) in grants {
+        root["iam"]["roles"][role]["inlinePolicy"] = json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": secretsmanager::GET_SECRET_VALUE,
+                "Resource": resources
+            }]
+        });
+    }
+    Ok(())
+}
+
 pub fn lower(
     stack: &ValidatedStack,
     target: &dyn TargetResolver,
 ) -> Result<ResourceGraph, EngineError> {
-    let root = serde_json::to_value(stack.as_spec()).map_err(|e| invalid(&e.to_string()))?;
+    let mut root = serde_json::to_value(stack.as_spec()).map_err(|e| invalid(&e.to_string()))?;
+    prepare_functions(stack, &mut root)?;
     let mut names = BTreeMap::new();
     let mut arns = BTreeMap::new();
     for path in stack.1.keys() {
@@ -163,7 +205,20 @@ pub fn lower(
             }
             K::BucketPolicy | K::IamPolicy => resolve(&mut desired, &arns)?,
             K::IamRole => {
-                if let Some(p) = desired.pointer_mut("/trust/document") {
+                if let Trust::KubernetesServiceAccount { namespace, name } =
+                    &stack.as_spec().iam.roles[&addr.logical].trust
+                {
+                    let subject = format!("system:serviceaccount:{namespace}:{name}");
+                    desired["trust"] = json!({"document": {
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Principal": "*",
+                            "Action": sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+                            "Condition": {"StringEquals": {"gamja:sub": subject}}
+                        }]
+                    }});
+                } else if let Some(p) = desired.pointer_mut("/trust/document") {
                     resolve(p, &arns)?
                 }
             }
