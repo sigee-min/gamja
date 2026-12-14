@@ -399,15 +399,6 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     Ok(())
 }
 
-fn object_merge_store(shard: &pool::MicroStoreShard) -> pool::branch::BranchStore {
-    let objects = shard.user_objects();
-    shard.branch_store().with_merge_registry(Arc::new(
-        pool::branch::MergeApplierRegistry::new()
-            .with_s3_objects(objects.clone())
-            .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objects))),
-    ))
-}
-
 #[test]
 fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
     use contracts::{
@@ -441,7 +432,7 @@ fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
         let shard = stores.shard_for_dataset_healthy(ds)?;
         let rt = shard.runtime();
         let objs = shard.user_objects();
-        let store = object_merge_store(&shard);
+        let store = replay_store(&shard);
         for strategy in [MergeStrategy::FailOnConflict, MergeStrategy::PreferMain] {
             for (body, meta) in [(b"B", b"".as_slice()), (b"A", b""), (b"A", b"new")] {
                 let key = format!("pending-{}", cases.len());
@@ -509,7 +500,7 @@ fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
     let stores = open()?;
     let shard = stores.shard_for_dataset_healthy(ds)?;
     let objs = shard.user_objects();
-    let store = object_merge_store(&shard);
+    let store = replay_store(&shard);
     for (req, b, report) in cases {
         let replay = store.merge_branch(&req)?;
         if req.strategy == MergeStrategy::PreferMain {
@@ -543,7 +534,7 @@ fn settled_merge_preserves_main_across_promotion() -> Result<()> {
     {
         let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
         let objs = shard.user_objects();
-        let store = object_merge_store(&shard);
+        let store = replay_store(&shard);
         for (key, strategy) in [
             ("same", MergeStrategy::FailOnConflict),
             ("meta", MergeStrategy::PreferMain),
@@ -597,7 +588,7 @@ fn settled_merge_preserves_main_across_promotion() -> Result<()> {
     {
         let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
         let objs = shard.user_objects();
-        let store = object_merge_store(&shard);
+        let store = replay_store(&shard);
         for (req, b, report) in cases {
             let replay = store.merge_branch(&req)?;
             assert_eq!(replay.conflicts, report.conflicts);
@@ -1659,15 +1650,36 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         })?;
         assert_eq!(page.entries.len(), changed_rows as usize);
 
-        let (report, merge_stats) = bs.merge_branch_with_page_size(
-            &MergeBranchReq {
-                source_branch: br,
-                target_branch: BranchId::main(),
-                strategy: MergeStrategy::FailOnConflict,
-                merge_id: Some("ac6-merge".into()),
-            },
+        let request = MergeBranchReq {
+            source_branch: br,
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FailOnConflict,
+            merge_id: Some("ac6-merge".into()),
+        };
+        // Check stops just before lifecycle locks. Apply reaches its first
+        // lease check just after revalidation, before writing the source fence.
+        // Measure that interval independently of the row and index work below.
+        use contracts::branch::MergePass;
+        let (_, check) =
+            bs.merge_branch_checked(&request, 100, MergePass::Check, |_| Ok(()), || Ok(()))?;
+        let before = store.logical_key_reads();
+        let admitted = std::cell::OnceCell::new();
+        let (report, merge_stats) = bs.merge_branch_checked(
+            &request,
             100,
+            MergePass::Apply,
+            |_| Ok(()),
+            || {
+                admitted.get_or_init(|| store.logical_key_reads() - before);
+                Ok(())
+            },
         )?;
+        // Unlocked preflight can race source replacement (live ref), overlay
+        // writes (live and snapshot state), rebinding (live binding) or a
+        // changed cursor (live and snapshot progress bytes). These six point
+        // reads occur once per admission, independent of table and delta size.
+        let admission_reads = admitted.into_inner().unwrap() - check.total_data_reads();
+        assert_eq!(admission_reads, 1 + 2 + 1 + 2);
         assert_eq!(report.applied, changed_rows as u64);
         // Each diff row checks visibility once. Merge checks it seven times:
         // preflight, key and payload decoding, merge validation, put preparation,
@@ -1684,7 +1696,7 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
         let pin_reads = report.applied;
         assert_eq!(
             merge,
-            12 + 26 * changed_rows as u64 + 7 * marker_reads + pin_reads
+            12 + admission_reads + 26 * changed_rows as u64 + 7 * marker_reads + pin_reads
         );
         Ok((diff, merge))
     }
