@@ -19,51 +19,82 @@ fn live_key(qhash: &[u8; 8]) -> [u8; LIVE_PREFIX.len() + 8] {
     key
 }
 
+// Shared shard metadata, never a queue tombstone. Bound the namespace to 256
+// stripes per store regardless of queue churn. Use a different hash byte from
+// the routing stripe so that queues on the same shard spread across epochs.
+fn epoch_key(qhash: &[u8; 8]) -> Vec<u8> {
+    [
+        contracts::storage::SQS_KEY_PREFIX,
+        b"activation/",
+        &[qhash[1]],
+    ]
+    .concat()
+}
+
+fn fresh_token() -> SqsResult<[u8; 16]> {
+    Ok(contracts::request_id::Ulid::try_new()
+        .map_err(|e| SqsError::internal(e.to_string()))?
+        .to_u128()
+        .to_be_bytes())
+}
+
 impl CellDurableStore {
-    fn live_token(&self, key: &[u8]) -> SqsResult<Option<[u8; 16]>> {
+    fn read_token(&self, key: &[u8]) -> SqsResult<Option<[u8; 16]>> {
         self.store
             .snapshot()
             .and_then(|snap| {
                 snap.get_with(key, |raw| {
                     raw.try_into()
-                        .map_err(|_| model::Error::corruption("invalid SQS live generation"))
+                        .map_err(|_| model::Error::corruption("invalid SQS generation token"))
                 })
             })
             .map_err(SqsError::from_model_error)
     }
 
-    /// Activate after catalog validation and route admission, outside engine locks.
-    /// Concurrent openers share the winner's token. Sends never mint tokens.
+    /// Standalone cells have no catalog to revalidate on an epoch conflict.
     pub fn open_generation(&self, qhash: [u8; 8]) -> SqsResult<LiveGeneration> {
-        let key = live_key(&qhash);
-        let token = if let Some(token) = self.live_token(&key)? {
-            token
-        } else {
-            let candidate = contracts::request_id::Ulid::try_new()
-                .map_err(|e| SqsError::internal(e.to_string()))?
-                .to_u128()
-                .to_be_bytes();
-            if self.commit_guarded_kv_ops(
-                u64::from_be_bytes(qhash),
-                (&key, None),
-                &[],
-                &[KvOp::Put(&key, &candidate)],
-            )? {
-                candidate
-            } else {
-                self.live_token(&key)?
-                    .ok_or_else(SqsError::non_existent_queue)?
-            }
-        };
-        Ok(LiveGeneration { qhash, token })
+        self.try_open_generation(qhash, || Ok(()))?
+            .ok_or_else(SqsError::non_existent_queue)
     }
 
-    /// The catalog tombstone already exists. All admitted cold opens have
-    /// drained, so revocation precedes cleanup without holding a route lock.
+    /// Sample the stripe *before* validating the catalog. Retirement either
+    /// deletes our winning token or changes the epoch under our CAS. A loser
+    /// without a winning token must repeat both reads, even for a stripe collision.
+    pub(crate) fn try_open_generation(
+        &self,
+        qhash: [u8; 8],
+        validate: impl FnOnce() -> SqsResult<()>,
+    ) -> SqsResult<Option<LiveGeneration>> {
+        let key = live_key(&qhash);
+        if let Some(token) = self.read_token(&key)? {
+            return Ok(Some(LiveGeneration { qhash, token }));
+        }
+        let epoch = epoch_key(&qhash);
+        let observed = self.read_token(&epoch)?;
+        validate()?;
+        let candidate = fresh_token()?;
+        let token = if self.commit_guarded_kv_ops(
+            u64::from_be_bytes(qhash),
+            (&key, None),
+            &[(&epoch, observed.as_ref().map(<[u8; 16]>::as_slice))],
+            &[KvOp::Put(&key, &candidate)],
+        )? {
+            Some(candidate)
+        } else {
+            self.read_token(&key)?
+        };
+        Ok(token.map(|token| LiveGeneration { qhash, token }))
+    }
+
+    /// Rotate even when the queue never opened. An absent live key alone
+    /// cannot distinguish first activation from completed retirement.
     pub(crate) fn retire_generation(&self, qhash: &[u8; 8]) -> SqsResult<()> {
         self.commit_durable_kv_ops(
             u64::from_be_bytes(*qhash),
-            &[KvOp::Delete(&live_key(qhash))],
+            &[
+                KvOp::Delete(&live_key(qhash)),
+                KvOp::Put(&epoch_key(qhash), &fresh_token()?),
+            ],
         )
     }
 
@@ -82,7 +113,7 @@ impl CellDurableStore {
             guards,
             ops,
         )?;
-        if !committed && (guards.is_empty() || self.live_token(&key)? != Some(live.token)) {
+        if !committed && (guards.is_empty() || self.read_token(&key)? != Some(live.token)) {
             return Err(SqsError::non_existent_queue());
         }
         Ok(committed)

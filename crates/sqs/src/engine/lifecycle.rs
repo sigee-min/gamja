@@ -10,41 +10,14 @@ use crate::{
     },
 };
 use contracts::sqs::{SqsError, SqsResult};
-use parking_lot::{Condvar, Mutex};
-use std::{collections::BTreeMap, sync::Arc};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
-// Cold open takes lifecycle state then the route stripe for validation and pinning.
-// An activation may block on quorum. Track only outstanding opens per generation
-// so retirement can drain them without holding either lock over the write.
-struct RouteGate {
-    opening: Mutex<BTreeMap<[u8; 8], usize>>,
-    drained: Condvar,
-}
-
-fn route_gate(hash: &[u8; 8]) -> &'static RouteGate {
-    static GATES: [RouteGate; 256] = [const {
-        RouteGate {
-            opening: Mutex::new(BTreeMap::new()),
-            drained: Condvar::new(),
-        }
-    }; 256];
+// Serialize only local route pin/unpin operations. Activation and retirement
+// are ordered exclusively by durable cell predicates outside these locks.
+fn route_gate(hash: &[u8; 8]) -> &'static Mutex<()> {
+    static GATES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
     &GATES[usize::from(hash[0])]
-}
-
-struct Activation([u8; 8]);
-
-impl Drop for Activation {
-    fn drop(&mut self) {
-        let gate = route_gate(&self.0);
-        let mut opening = gate.opening.lock();
-        if let Some(count) = opening.get_mut(&self.0) {
-            *count -= 1;
-            if *count == 0 {
-                opening.remove(&self.0);
-                gate.drained.notify_all();
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,8 +124,8 @@ impl SqsEngine {
             return Ok(rt);
         }
         let qhash = queue_hash(&active.storage_key);
-        let (durable, activation) = {
-            let mut opening = route_gate(&qhash).opening.lock();
+        let durable = {
+            let _route = route_gate(&qhash).lock();
             if self.catalog.get_queue_by_pk(&active.pk)?.generation != active.generation {
                 return Err(SqsError::non_existent_queue());
             }
@@ -160,14 +133,26 @@ impl SqsEngine {
                 .store_router
                 .open_queue_handles(active.storage_key.as_bytes())
                 .map_err(SqsError::from_model_error)?;
-            let durable =
-                CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
-            *opening.entry(qhash).or_default() += 1;
-            (durable, Activation(qhash))
+            CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability)
         };
         drop(lc_guard);
-        let live = durable.open_generation(qhash)?;
-        drop(activation);
+        let validate = || {
+            let current = self.catalog.get_queue_by_pk(&active.pk)?;
+            if current.generation != active.generation || current.storage_key != active.storage_key
+            {
+                return Err(SqsError::non_existent_queue());
+            }
+            Ok(())
+        };
+        // A different queue on this stripe can retire during activation.
+        let mut live = None;
+        for _ in 0..8 {
+            live = durable.try_open_generation(qhash, validate)?;
+            if live.is_some() {
+                break;
+            }
+        }
+        let live = live.ok_or_else(|| SqsError::internal("SQS activation contention"))?;
 
         // Another opener may have installed the runtime, or deletion may have
         // detached this lifecycle while the conditional activation was in flight.
@@ -305,13 +290,7 @@ impl SqsEngine {
         }
         let qhash = queue_hash(&queue.storage_key);
         let durable = {
-            let gate = route_gate(&qhash);
-            let mut opening = gate.opening.lock();
-            // The committed tombstone excludes new admissions. Wait only for
-            // this generation, releasing the stripe during the wait.
-            while opening.contains_key(&qhash) {
-                gate.drained.wait(&mut opening);
-            }
+            let _route = route_gate(&qhash).lock();
             if let Some(rt) = &resident {
                 rt.durable.clone()
             } else {
@@ -327,7 +306,7 @@ impl SqsEngine {
 
         // 3. Release the durable route pin ONLY after every writer is fenced/drained and purged.
         {
-            let _route = route_gate(&qhash).opening.lock();
+            let _route = route_gate(&qhash).lock();
             self.store_router
                 .unpin_queue(queue.storage_key.as_bytes())
                 .map_err(SqsError::from_model_error)?;

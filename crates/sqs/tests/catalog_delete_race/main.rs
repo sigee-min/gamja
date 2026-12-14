@@ -629,3 +629,61 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
         promoted.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn peer_retirement_invalidates_first_activation_before_commit() {
+    let mut h = Harness::new();
+    h.mirror_cells();
+    // Independent lifecycle registries share the catalog and durable cell writer.
+    // No runtime or live key exists when the sender starts its first activation.
+    let sender = h.open_engine(false);
+    let peer = h.open_engine(false);
+    let name = "cold-activation";
+    let url = create_q(&peer, name, None).await;
+    let pk = sqs::catalog::SqsCatalog::queue_pk("root", name);
+    let old_key = sender.queue_storage_key(&pk).unwrap();
+    let (entered, release) = h.router.pause_commit(&old_key);
+    let opener = sender.clone();
+    let old_url = url.clone();
+    let late = spawn_rt(move || async move {
+        opener
+            .send_message(&SendMessageReq {
+                queue_url: old_url,
+                message_body: "obsolete".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    entered.wait();
+    assert_eq!(h.kv_keys(), 0);
+    peer.delete_queue(&DeleteQueueReq {
+        queue_url: url.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(create_q(&peer, name, None).await, url);
+    assert_ne!(peer.queue_storage_key(&pk).unwrap(), old_key);
+    send(&peer, &url).await;
+    release.wait();
+    assert_eq!(
+        late.join().unwrap().unwrap_err().code,
+        SqsErrorCode::NonExistentQueue
+    );
+    assert!(!h.router.pinned(&old_key));
+    assert_eq!(h.kv_keys(), 2); // Only the replacement live token and message.
+    sender.shutdown().await;
+    peer.shutdown().await;
+
+    h.promote_cells();
+    assert_eq!(h.kv_keys(), 2);
+    let promoted = h.open_engine(false);
+    promoted
+        .get_queue_attributes(&GetQueueAttributesReq {
+            queue_url: url.clone(),
+            attribute_names: vec!["ApproximateNumberOfMessages".into()],
+        })
+        .await
+        .unwrap();
+    verify_replacement(&h, &url).await;
+    promoted.shutdown().await;
+}
