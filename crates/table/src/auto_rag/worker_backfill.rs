@@ -119,7 +119,11 @@ impl AutoRagWorker {
                     "Auto-RAG backfill generation changed",
                 ));
             }
-            result.intent.finish(&self.engine)?;
+            if !self.finish_publication(&result.intent)? {
+                return Err(model::Error::conflict(
+                    "Auto-RAG source changed during backfill",
+                ));
+            }
             committed += 1;
         }
         Ok(committed)

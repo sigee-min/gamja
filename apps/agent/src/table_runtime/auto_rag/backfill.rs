@@ -344,17 +344,19 @@ impl AutoRagRuntime {
         let mut pending: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)> =
             Vec::with_capacity(matched.len());
         for (obj, prev) in matched.into_iter().zip(existing) {
-            if prev.as_ref().is_some_and(|p| {
-                can_skip(
-                    p,
-                    obj.content_type.as_deref(),
-                    &obj.key,
-                    &obj.etag,
-                    obj.size,
-                )
-            }) {
+            if !worker.has_source()
+                && prev.as_ref().is_some_and(|p| {
+                    can_skip(
+                        p,
+                        obj.content_type.as_deref(),
+                        &obj.key,
+                        &obj.etag,
+                        obj.size,
+                    )
+                })
+            {
                 ok_total = ok_total.saturating_add(1);
-            } else if obj.size <= policy.max_object_bytes || prev.is_some() {
+            } else if worker.has_source() || obj.size <= policy.max_object_bytes || prev.is_some() {
                 pending.push((obj, prev));
             }
         }
@@ -448,56 +450,39 @@ fn stage_backfill_sub_batch(
     let mut events = Vec::with_capacity(sub_batch.len());
     let mut read_fail = 0u64;
     for (obj, prev) in sub_batch {
-        let ts = now_ms();
-        let read = if obj.size > policy.max_object_bytes {
-            Ok(None)
-        } else {
-            reader.read_object(
-                &policy.source_bucket,
-                &obj.key,
-                None,
-                policy.max_object_bytes,
-            )
-        };
-        let (kind, payload) = match read {
-            Ok(Some(bytes)) => (AutoRagEventKind::Put, Some(bytes)),
-            Ok(None) | Err(Error::NotFound) => {
-                if prev.is_none() {
-                    continue;
-                }
-                (AutoRagEventKind::Delete, None)
-            }
-            Err(err) => {
-                let evt = AutoRagObjectEvent {
-                    event_id: super::runtime::synthetic_event_id()?,
-                    kind: AutoRagEventKind::Put,
-                    bucket: policy.source_bucket.clone(),
-                    object_key: obj.key,
-                    etag: Some(obj.etag),
-                    content_type: obj.content_type,
-                    timestamp_ms: ts,
-                    payload: None,
-                    source_chunks: None,
-                };
-                if generation == 0 {
-                    let _ = worker.record_policy_failure(policy, &evt, &err);
-                }
-                read_fail = read_fail.saturating_add(1);
-                continue;
-            }
-        };
-        let evt = AutoRagObjectEvent {
+        let mut evt = AutoRagObjectEvent {
             event_id: super::runtime::synthetic_event_id()?,
-            kind,
+            kind: AutoRagEventKind::Put,
             bucket: policy.source_bucket.clone(),
             object_key: obj.key,
             etag: Some(obj.etag),
             content_type: obj.content_type,
-            timestamp_ms: ts,
-            payload,
+            timestamp_ms: now_ms(),
+            payload: None,
             source_chunks: None,
         };
-        if kind == AutoRagEventKind::Delete {
+        // Catalog workers fetch the authoritative snapshot after observing
+        // the target. Offline readers supply the payload here.
+        if !worker.has_source() {
+            let read = if obj.size > policy.max_object_bytes {
+                Ok(None)
+            } else {
+                reader.read_object(&evt.bucket, &evt.object_key, None, policy.max_object_bytes)
+            };
+            match read {
+                Ok(Some(bytes)) => evt.payload = Some(bytes),
+                Ok(None) | Err(Error::NotFound) if prev.is_none() => continue,
+                Ok(None) | Err(Error::NotFound) => evt.kind = AutoRagEventKind::Delete,
+                Err(err) => {
+                    if generation == 0 {
+                        worker.record_policy_failure(policy, &evt, &err)?;
+                    }
+                    read_fail = read_fail.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+        if evt.kind == AutoRagEventKind::Delete {
             let outcome = worker.process_event_for_generation(
                 policy,
                 &evt,
@@ -540,6 +525,7 @@ fn catch_up_page(
         let (page, _) = reader.list_objects(bucket, &key, None, 1)?;
         let object = page.into_iter().next().filter(|obj| obj.key == key);
         let payload = match &object {
+            _ if worker.has_source() => None,
             Some(obj) if obj.size <= policy.max_object_bytes => {
                 match reader.read_object(bucket, &key, None, policy.max_object_bytes) {
                     Ok(bytes) => bytes,

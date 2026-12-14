@@ -17,6 +17,7 @@ pub(crate) enum Completion {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Intent {
+    pub(super) source: Option<source::Stamp>,
     pub(crate) policy: String,
     pub(super) bucket: String,
     pub(super) key: String,
@@ -84,6 +85,9 @@ impl Intent {
                 w.write_bytes(expected);
             }
         }
+        if let Some(stamp) = &self.source {
+            w.write_bytes(&stamp.encode());
+        }
         if let Some(hash) = self.index {
             w.write_bytes(&hash);
         }
@@ -122,6 +126,11 @@ impl Intent {
                     expected: r.read_bytes()?,
                 },
                 _ => return Err(Error::corruption("invalid publication mode")),
+            },
+            source: if r.remaining().len() > 32 {
+                Some(source::Stamp::decode(&r.read_bytes::<49>()?)?)
+            } else {
+                None
             },
             index: if r.is_empty() {
                 None

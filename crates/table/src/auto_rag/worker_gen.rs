@@ -92,7 +92,11 @@ impl AutoRagWorker {
                 Completion::Normal,
             ) {
                 Ok(success) => {
-                    success.intent.finish(&self.engine)?;
+                    if !self.finish_publication(&success.intent)? {
+                        return Err(Error::conflict(
+                            "Auto-RAG source changed during publication",
+                        ));
+                    }
                     Ok(AutoRagProcessOutcome {
                         policy_id: policy.policy_id.clone(),
                         succeeded: true,
@@ -152,7 +156,9 @@ impl AutoRagWorker {
             admission: Admission::Worker(generation),
             completion,
         };
-        let seen = publication.observe()?;
+        let mut seen = publication.observe()?;
+        let current = self.hydrate(event, policy.max_object_bytes, &mut seen)?;
+        let event = current.as_ref().unwrap_or(event);
         let prev = self.get_index_record_for_generation(
             &policy.policy_id,
             generation,

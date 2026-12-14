@@ -2816,6 +2816,40 @@ fn explicit_hidden_generation_keeps_serving_manifest_after_promotion() -> Result
             last_reconciled_ms: None,
             updated_at_ms: req.now_ms,
         })?;
+        // A bucket rebind after target commit prevents acknowledgement. The
+        // hidden delete must leave both the dirty key and serving stats intact.
+        struct Absent(model::DatasetId);
+        impl crate::auto_rag::SourceAuthority for Absent {
+            fn dataset(&self, _: &str) -> Result<model::DatasetId> {
+                Ok(self.0)
+            }
+            fn head(&self, _: model::DatasetId, _: &str) -> Result<Option<model::ObjectInfo>> {
+                Ok(None)
+            }
+            fn read(&self, _: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
+                unreachable!("absent object")
+            }
+        }
+        let repair = |dataset| {
+            worker
+                .clone()
+                .with_source(Arc::new(Absent(model::DatasetId(dataset))))
+                .bind_bucket(req.bucket)
+        };
+        let event = publication_event(1);
+        worker.mark_generation_dirty(id, 7, &event.object_key)?;
+        let before = worker.stats(id)?;
+        let outcome = repair(1)?.execute_policy_event_for_generation(
+            &policy,
+            &event,
+            Some(hidden),
+            7,
+            crate::auto_rag::publication::Completion::Repair,
+        )?;
+        assert!(!repair(2)?.finish_publication(&outcome.intent)?);
+        assert_eq!(worker.dirty_generation_keys(id, 7, 2)?, [event.object_key]);
+        assert_eq!(worker.stats(id)?, before);
+
         let staged = indexer
             .index_object_into_table_id(
                 IndexObjectRequest {
