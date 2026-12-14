@@ -4,7 +4,7 @@ use auth::authz::{AuthzStore, BucketOwnerRecord, BucketOwnerState};
 use contracts::{
     containers::{
         Container,
-        ownership::{BucketOwnership, OwnerSource},
+        ownership::{BucketOwnership, OwnerSource, PolicyPlan},
     },
     table::*,
 };
@@ -65,9 +65,9 @@ impl contracts::containers::ownership::BucketPolicy for PolicyPublisher<'_> {
         bucket: &Container,
         principal: &contracts::authz::Principal,
         write: &contracts::containers::ownership::PolicyWrite,
-    ) -> Result<Vec<TransactWriteAction>> {
+    ) -> Result<PolicyPlan> {
         use auth::authz::store::PolicyCondition;
-        let (plan, store) = Plan::open(source)?;
+        let (_, store) = Plan::open(source)?;
         let owner = store
             .get_bucket_owner(&bucket.name)?
             .ok_or(Error::Unauthorized)?;
@@ -80,17 +80,13 @@ impl contracts::containers::ownership::BucketPolicy for PolicyPublisher<'_> {
         let condition = write
             .expected_revision
             .map_or(PolicyCondition::Create, PolicyCondition::Revision);
-        store.write_bucket_policy(
+        store.plan_bucket_policy(
             &auth::authz::ActorAuthority::from_principal(principal),
             &bucket.name,
             bucket.bucket_instance(),
-            Some(condition),
+            condition,
             write.document.clone(),
-        )?;
-        Ok(std::mem::take(&mut *plan.writes.lock())
-            .into_iter()
-            .map(Arc::unwrap_or_clone)
-            .collect())
+        )
     }
 }
 

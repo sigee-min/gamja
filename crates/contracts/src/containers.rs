@@ -259,6 +259,84 @@ pub mod ownership {
         pub document: Option<String>,
     }
 
+    pub const BUCKET_OWNER_S3_PREFIX: &str = "authz-bucket-owner/v1/s3/";
+
+    /// Exact revision guard used by auth record writes, including owner closure.
+    pub fn revision_condition(rev: model::ChunkId) -> crate::table::ConditionExpr {
+        crate::table::ConditionExpr {
+            expression: "rev = :rev".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: [(
+                ":rev".into(),
+                crate::table::AttributeValue::B(rev.0.to_vec()),
+            )]
+            .into(),
+        }
+    }
+
+    /// Only a conditional put on this physical owner's exact preimage can
+    /// cross the coordination boundary. The policy store owns the value.
+    pub struct PolicyClose {
+        bucket: String,
+        instance: super::BucketInstance,
+        action: TransactWriteAction,
+    }
+
+    impl PolicyClose {
+        pub fn new(
+            bucket: &str,
+            instance: super::BucketInstance,
+            previous: model::ChunkId,
+            action: TransactWriteAction,
+        ) -> Result<Self> {
+            use crate::table::AttributeValue::{B, S};
+            let key = format!("{BUCKET_OWNER_S3_PREFIX}{bucket}");
+            if let TransactWriteAction::Put {
+                item,
+                condition: Some(condition),
+                ..
+            } = &action
+                && item.len() == 6
+                && item.get("key_bucket") == Some(&S("all".into()))
+                && item.get("pk") == Some(&S("other".into()))
+                && item.get("sk") == Some(&S(key.clone()))
+                && item.get("full_key") == Some(&S(key))
+                && let Some(B(value)) = item.get("val")
+                && item.get("rev") == Some(&B(model::ChunkId::from_bytes(value).0.to_vec()))
+                && condition == &revision_condition(previous)
+            {
+                return Ok(Self {
+                    bucket: bucket.into(),
+                    instance,
+                    action,
+                });
+            }
+            Err(model::Error::Unauthorized)
+        }
+
+        pub fn into_action(self, bucket: &Container) -> Result<TransactWriteAction> {
+            if self.bucket != bucket.name || self.instance != bucket.bucket_instance() {
+                return Err(model::Error::Unauthorized);
+            }
+            Ok(self.action)
+        }
+
+        pub fn table_id(&self) -> crate::table::TableId {
+            self.action.table_id()
+        }
+    }
+
+    /// Coordination never carries final actions or a success receipt.
+    pub enum PolicyPlan {
+        Close(Box<PolicyClose>),
+        Draining,
+        Publish(Vec<TransactWriteAction>),
+    }
+
+    pub fn publication_pending() -> model::Error {
+        model::Error::ResourceExhausted("bucket policy publication pending".into())
+    }
+
     /// Implemented by the trusted S3 adapter. Authorization is repeated on replay.
     pub trait BucketPolicy: Send + Sync {
         fn authorize(
@@ -273,6 +351,6 @@ pub mod ownership {
             bucket: &Container,
             principal: &crate::authz::Principal,
             write: &PolicyWrite,
-        ) -> Result<Vec<TransactWriteAction>>;
+        ) -> Result<PolicyPlan>;
     }
 }

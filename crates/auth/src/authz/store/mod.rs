@@ -7,6 +7,7 @@
 
 mod bucket_owner;
 mod entities;
+pub(crate) mod publication;
 mod resource;
 pub use resource::PolicyCondition;
 mod external_roles;
@@ -43,7 +44,7 @@ pub const AUTHZ_RESOURCE_EPOCH_KEY: &str = "authz-resource/v1/epoch";
 pub const AUTHZ_NS_COUNT_KEY: &str = "authz/v1/meta/ns_count";
 pub(super) const NS_PREFIX: &str = "authz/v1/ns/";
 pub(super) const RESOURCE_S3_PREFIX: &str = "authz-resource/v1/s3/";
-pub(super) const BUCKET_OWNER_S3_PREFIX: &str = "authz-bucket-owner/v1/s3/";
+use contracts::containers::ownership::BUCKET_OWNER_S3_PREFIX;
 const LEGACY_RBAC_POLICY_KEY: &str = "auth/v1/rbac/policy";
 const LEGACY_MAPPING_PREFIX: &str = "auth/v1/mapping/";
 
@@ -191,6 +192,7 @@ pub struct AuthzStore {
     pub(super) authz: AuthTable,
     pub(super) resources: AuthTable,
     pub(super) quotas: AuthzQuotas,
+    publication: publication::Registry,
     external_roles: external_roles::CandidateCache,
     local_epochs: Arc<AuthzEpochTracker>,
 }
@@ -203,6 +205,7 @@ impl AuthzStore {
             resources: AuthTable::new(tables.clone(), AuthTableKind::ResourcePolicies),
             tables,
             quotas,
+            publication: publication::Registry::new()?,
             external_roles: Default::default(),
             local_epochs: Arc::new(AuthzEpochTracker::new()),
         })

@@ -273,19 +273,7 @@ impl AuthTable {
             actions.push(self.build_counter_action(table_id, counter).into());
         }
         for change in changes {
-            let condition = self.build_condition(&change.condition);
-            let action = match &change.value {
-                Some(bytes) => TransactWriteAction::Put {
-                    table_id,
-                    item: self.build_item(&change.key, bytes, change.ttl_secs, change.epoch),
-                    condition,
-                },
-                None => TransactWriteAction::Delete {
-                    table_id,
-                    key: self.table_key(&change.key),
-                    condition,
-                },
-            };
+            let action = self.record_action(table_id, change);
             actions.push(action.into());
         }
         self.client.tables().transact_write(&TransactWriteReq {
@@ -293,6 +281,26 @@ impl AuthTable {
             items: actions,
         })?;
         Ok(())
+    }
+
+    pub(crate) fn record_action(
+        &self,
+        table_id: contracts::table::TableId,
+        change: &AuthRecordMutation,
+    ) -> TransactWriteAction {
+        let condition = self.build_condition(&change.condition);
+        match &change.value {
+            Some(bytes) => TransactWriteAction::Put {
+                table_id,
+                item: self.build_item(&change.key, bytes, change.ttl_secs, change.epoch),
+                condition,
+            },
+            None => TransactWriteAction::Delete {
+                table_id,
+                key: self.table_key(&change.key),
+                condition,
+            },
+        }
     }
 
     /// Fetch counter stripe state via strongly-consistent `BatchGet` chunks.

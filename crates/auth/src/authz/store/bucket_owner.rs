@@ -102,6 +102,7 @@ impl AuthzStore {
                     ),
                 };
                 let record = BucketOwnerRecord {
+                    publication: None,
                     bucket: bucket.to_owned(),
                     owner_namespace: owner_namespace.to_owned(),
                     bucket_id: None,
@@ -502,7 +503,13 @@ impl AuthzStore {
             .load(&bucket_owner_s3_key(bucket))?
             .map(|raw| decode_json::<BucketOwnerRecord>(&raw))
             .transpose()?;
-        Ok(record.filter(|rec| rec.state == BucketOwnerState::Active && rec.bucket_id.is_some()))
+        Ok(record
+            .filter(|rec| rec.state == BucketOwnerState::Active && rec.bucket_id.is_some())
+            .map(|mut rec| {
+                // Internal holder membership is not part of the public ownership view.
+                rec.publication = None;
+                rec
+            }))
     }
 
     /// Load the raw `BucketOwnerRecord` regardless of lifecycle state (for recovery diagnostics

@@ -53,7 +53,12 @@ pub(super) struct EvalSnapshot {
 
 enum PreparedEval {
     PrePolicyDeny(EvalStage, &'static str, DenyReason),
-    Policy(Arc<EffectiveSet>, Option<LazyResourceContext>, u64),
+    Policy(
+        Arc<EffectiveSet>,
+        Option<LazyResourceContext>,
+        u64,
+        Option<Arc<super::store::publication::Grant>>,
+    ),
 }
 
 /// Unified 4-stage IAM authorization evaluator with bounded `EffectiveSet` caching.
@@ -182,7 +187,7 @@ impl Authorizer {
                 };
                 Ok(self.finalize_deny(principal, req, reason, snapshot.now_ms, build_trace))
             }
-            PreparedEval::Policy(effective, lazy, now_secs) => {
+            PreparedEval::Policy(effective, lazy, now_secs, _grant) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 match evaluate(&effective, &ctx, &mut NoTrace) {
                     Decision::Allow => Ok(Decision::Allow),
@@ -385,7 +390,7 @@ impl Authorizer {
 
         // Stage 4: Policy evaluation (cached EffectiveSet on CachedDataPlane; live store read on
         // LiveControlPlane so cached-mode entries can never be mistaken for a live generation).
-        let effective = match freshness {
+        let (effective, grant) = match freshness {
             VerificationFreshness::CachedDataPlane => self.load_or_build_effective_set(
                 principal,
                 req,
@@ -395,7 +400,7 @@ impl Authorizer {
             VerificationFreshness::LiveControlPlane => {
                 let bucket = extract_s3_bucket_from_resource(req.resource);
                 let input = self.build_effective_input(principal, req, bucket.as_deref())?;
-                Arc::new(EffectiveSet::build(input)?)
+                (Arc::new(EffectiveSet::build(input)?), None)
             }
         };
         let ctx_needs = needs(&effective, req.action);
@@ -408,7 +413,7 @@ impl Authorizer {
         } else {
             None
         };
-        Ok(PreparedEval::Policy(effective, lazy, now_secs))
+        Ok(PreparedEval::Policy(effective, lazy, now_secs, grant))
     }
 
     pub(super) fn evaluate_inner<T: Tracer>(
@@ -424,7 +429,7 @@ impl Authorizer {
                 tracer.record_stage(stage, StageOutcome::Denied, detail);
                 Ok(Decision::Deny(reason))
             }
-            PreparedEval::Policy(effective, lazy, now_secs) => {
+            PreparedEval::Policy(effective, lazy, now_secs, _grant) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 Ok(evaluate(&effective, &ctx, tracer))
             }

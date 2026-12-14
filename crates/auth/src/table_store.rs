@@ -210,7 +210,7 @@ impl AuthTable {
         self.inline_calls.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn resolve_ro(&self) -> Result<Option<TableId>> {
+    pub(crate) fn resolve_ro(&self) -> Result<Option<TableId>> {
         self.client.ensure_or_resolve(&self.spec)
     }
 
@@ -263,14 +263,9 @@ impl AuthTable {
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: BTreeMap::new(),
             }),
-            RecordCondition::Revision(rev) => Some(ConditionExpr {
-                expression: "rev = :rev".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":rev".to_owned(),
-                    AttributeValue::B(rev.0.to_vec()),
-                )]),
-            }),
+            RecordCondition::Revision(rev) => {
+                Some(contracts::containers::ownership::revision_condition(*rev))
+            }
         }
     }
 
