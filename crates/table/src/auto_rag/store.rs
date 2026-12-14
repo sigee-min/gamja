@@ -398,6 +398,7 @@ mod tests {
 
     fn dlq_record_at_size(size: usize, seed: u8) -> Result<AutoRagDlqRecord> {
         let mut rec = AutoRagDlqRecord {
+            source: contracts::auto_rag::codec::DlqSource::Unbound,
             entry: AutoRagDlqEntry {
                 entry_id: "failure".into(),
                 policy_id: "policy".into(),

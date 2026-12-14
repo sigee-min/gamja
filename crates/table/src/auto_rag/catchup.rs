@@ -74,6 +74,9 @@ impl AutoRagWorker {
             pending.generation,
             super::publication::Completion::Repair,
         )?;
-        outcome.intent.finish(&self.engine)
+        if !self.finish_publication(&outcome.intent)? {
+            return Err(Error::conflict("Auto-RAG source changed during repair"));
+        }
+        Ok(())
     }
 }

@@ -12,9 +12,9 @@ mod policy;
 mod stats;
 
 pub use dlq::{
-    AUTO_RAG_DLQ_ENTRY_MAGIC, AUTO_RAG_DLQ_RECORD_MAGIC, AutoRagDlqRecord, decode_dlq_entry,
-    decode_dlq_record, encode_dlq_entry, encode_dlq_record, encode_dlq_record_with_prefix,
-    project_dlq_record_entry,
+    AUTO_RAG_DLQ_ENTRY_MAGIC, AUTO_RAG_DLQ_RECORD_MAGIC, AutoRagDlqRecord, DlqSource,
+    decode_dlq_entry, decode_dlq_record, encode_dlq_entry, encode_dlq_record,
+    encode_dlq_record_with_prefix, project_dlq_record_entry,
 };
 pub use index::{
     AUTO_RAG_IDX_MAGIC, decode_chunk_index, encode_chunk_index, encode_chunk_index_with_prefix,
@@ -240,6 +240,7 @@ mod tests {
         )?;
 
         let dlq_record = AutoRagDlqRecord {
+            source: DlqSource::Unbound,
             entry: dlq_entry.clone(),
             event: AutoRagObjectEvent {
                 event_id: "evt-1".into(),
@@ -289,6 +290,7 @@ mod tests {
         ));
 
         let delete_rec = AutoRagDlqRecord {
+            source: DlqSource::Unbound,
             entry: dlq_entry,
             event: AutoRagObjectEvent {
                 event_id: "evt-2".into(),

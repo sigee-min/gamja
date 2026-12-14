@@ -28,6 +28,16 @@ impl AutoRagWorker {
         let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
             if let Some(expected) = retry_of {
+                let busy = crate::auto_rag::publication::source::reservation(
+                    &crate::auto_rag::publication::object_id(
+                        &record.event.bucket,
+                        &record.event.object_key,
+                    ),
+                );
+                if tx.contains_key(&busy)? {
+                    return Err(Error::conflict("Auto-RAG source publication pending"));
+                }
+                tx.guard_key(&busy, None)?;
                 if !tx.value_equals(&key, expected)? {
                     return Err(Error::Conflict("Auto-RAG DLQ changed during retry".into()));
                 }
